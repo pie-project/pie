@@ -525,9 +525,22 @@ impl Port {
                     proc.cached_tokens = Some(proc.cached_tokens.unwrap_or(0) + tokens);
                 }
             }
+            Event::Waiting(pid, tokens) => {
+                let id = schedule::plex_id(pid);
+                if let Some(proc) = self.procs.get_mut(&id)
+                    && proc.state == State::Waiting
+                {
+                    proc.cached_tokens = Some(tokens);
+                }
+            }
             Event::Started(pid) | Event::Resumed(pid) => {
                 let id = schedule::plex_id(pid);
                 if let Some(proc) = self.procs.get_mut(&id) {
+                    if proc.state == State::Waiting {
+                        // What it found while waiting is its fires' to count
+                        // from its start.
+                        proc.cached_tokens = None;
+                    }
                     proc.state = State::Running;
                     host.started(&id.to_string());
                 }
