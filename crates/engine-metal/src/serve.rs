@@ -742,6 +742,7 @@ impl Shell {
             profile,
             placed: None,
             ruled: None,
+            context_declared: false,
             ane_cache: None,
             addressing: Addressing::Seats,
         })
@@ -791,6 +792,7 @@ pub struct PreparedLoad<'a> {
     placed: Option<Placed>,
     /// The top rung the ruling picked, once this load is laid at it.
     ruled: Option<engine::load::TopRung>,
+    context_declared: bool,
     /// Where the Neural Engine keeps its compiled programs
     /// ([`DeviceBoot::cache`](crate::DeviceBoot::cache)).
     ane_cache: Option<std::path::PathBuf>,
@@ -1096,14 +1098,8 @@ impl PoolRoom<'_> {
             .saturating_sub(chunk * u64::from(total));
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
-        if total < least.saturating_add(span).saturating_add(tables_chunks) {
-            return Err(Fault::Residency(format!(
-                "one working set takes {least} chunks of {chunk} bytes beside the \
-                 activation's {span} and the tables' {tables_chunks}, and the room holds \
-                 {total} once the buffers' whole tiles ({slack} bytes past the range) are \
-                 counted"
-            )));
-        }
+        let state = total.saturating_sub(span).saturating_sub(tables_chunks);
+        engine::chunk::fit(u64::from(state) * chunk, chunk, 0, least).map_err(Fault::FitShort)?;
         // The last buffer holds the span: a leftover too small for it
         // goes, at most one span and segment of state.
         let left = total % per;
@@ -1164,6 +1160,10 @@ impl PoolRoom<'_> {
 }
 
 impl PreparedLoad<'_> {
+    pub(crate) fn set_context_declared(&mut self, declared: bool) {
+        self.context_declared = declared;
+    }
+
     /// The scratch the compiled axes reserve, which the load wires beside the
     /// weights and the kv pool.
     #[must_use]
@@ -1204,6 +1204,7 @@ impl PreparedLoad<'_> {
             profile,
             placed,
             ruled,
+            context_declared,
             ane_cache,
             addressing,
         } = self;
@@ -1645,6 +1646,7 @@ impl PreparedLoad<'_> {
         // chunked to it; said by name.
         let unweighed = boot.measure == engine::rates::Measuring::Skip
             && !chip.rates().complete(&crate::rates::KEYS);
+        let mut narrower = None;
         if let Some((counts, rungs, live, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled)
         {
             let (live, rungs) = (*live, rungs.clone());
@@ -1691,37 +1693,10 @@ impl PreparedLoad<'_> {
                 engine::load::line_of(&pick, pick.tokens, pick.span_bytes, live, chip.tuned())
             );
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
-            if pick.tokens < asked {
-                budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
-                boot.budget = budgets.tokens.clone();
-                let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
-                drop(scratch);
-                return PreparedLoad {
-                    boot,
-                    device,
-                    chip,
-                    tuning,
-                    outside,
-                    keepalive,
-                    budgets,
-                    compiled,
-                    profile,
-                    placed: Some(Placed {
-                        handles,
-                        weights,
-                        ane,
-                        recipe,
-                        weight_caches,
-                    }),
-                    ruled: Some(pick),
-                    ane_cache,
-                    addressing,
-                }
-                .load();
-            }
+            narrower = (pick.tokens < asked).then_some(pick);
         }
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
-        let (paging, pool_bytes, layout) = PoolRoom {
+        let room = PoolRoom {
             rows: &rows,
             act: &act,
             page_size,
@@ -1735,8 +1710,67 @@ impl PreparedLoad<'_> {
             parts_bound,
             addressing,
             adapter_plane: weights.widest_bank_plane(),
-        }
-        .lay()?;
+        };
+        let declared_pages = u64::from(seated_paging.pages_per_slot);
+        let layout = match narrower {
+            Some(_) => None,
+            None => match room.lay() {
+                Err(Fault::FitShort(_)) if context_declared && declared_pages > 1 => {
+                    let pages = engine::fit::pages_within(declared_pages, 0, |pages| {
+                        u64::from(
+                            (PoolRoom {
+                                context: (pages as u32).saturating_mul(page_size),
+                                ..room
+                            })
+                            .lay()
+                            .is_err(),
+                        )
+                    });
+                    // If this fire leaves no page, a smaller context can free its staging buffers.
+                    let pages = if pages == 0 {
+                        declared_pages / 2
+                    } else {
+                        pages
+                    };
+                    boot.context = (pages as u32).saturating_mul(page_size);
+                    None
+                }
+                layout => Some(layout?),
+            },
+        };
+        let Some((paging, pool_bytes, layout)) = layout else {
+            let (compiled, ruled) = if let Some(pick) = narrower {
+                budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
+                boot.budget = budgets.tokens.clone();
+                (compile_axes(&boot.trace, &budgets, &profile)?, Some(pick))
+            } else {
+                (compiled, None)
+            };
+            drop(scratch);
+            return PreparedLoad {
+                boot,
+                device,
+                chip,
+                tuning,
+                outside,
+                keepalive,
+                budgets,
+                compiled,
+                profile,
+                placed: Some(Placed {
+                    handles,
+                    weights,
+                    ane,
+                    recipe,
+                    weight_caches,
+                }),
+                ruled,
+                context_declared,
+                ane_cache,
+                addressing,
+            }
+            .load();
+        };
 
         {
             let acct = accounting(pool_bytes);

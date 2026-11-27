@@ -642,6 +642,7 @@ impl Engine for Metal {
         // or one sequence when the pool fills what is left.
         let kv_pool = match residency.device_kv_budget {
             Some(budget) => budget,
+            None if budgets.context_declared => 0,
             None => {
                 sequence_demand(&trace, budgets.page_size, budgets.max_context).map_err(fault)?
             }
@@ -743,6 +744,7 @@ impl Engine for Metal {
             prepared
                 .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
             prepared.set_ane_cache(self.boot.cache.clone());
+            prepared.set_context_declared(budgets.context_declared);
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,
                 Err(Fault::FitShort(short)) => {
@@ -765,6 +767,15 @@ impl Engine for Metal {
             );
         }
 
+        let context = shell.paging().context();
+        if budgets.context_declared && context < budgets.max_context {
+            engine::fit::say_context_cut(
+                budgets.max_context,
+                context,
+                "one working set at it does not fit beside the largest fire's activations",
+            );
+            budgets.max_context = context;
+        }
         told_within(&mut budgets, shell.budget());
         shell
             .seat_disk_kv(
