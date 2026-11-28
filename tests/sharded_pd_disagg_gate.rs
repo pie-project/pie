@@ -16,9 +16,13 @@
 //! 4. **Decode Failure -> Structured Error**: killing the `Role::Decode` runtime
 //!    returns a structured HTTP JSON error (`503`/`502`/`500` with `{"error": ...}`)
 //!    without hanging or panicking.
-//! 5. **1-GPU CUDA 2-Process P/D (`--budget-device 6GiB` each)**: real 2-process
-//!    `Role::Prefill` + `Role::Decode` serving `Qwen3-0.6B` over `Shard -> Pool -> Shard`
-//!    TCP matches solo CUDA output with `runtime_kv_bytes_proxied=0`.
+//! 5. **1-GPU CUDA 2-Process P/D (`--budget-device 6GiB` each)**:
+//!    - Teacher-forced full-vocab `[151936]` `f32` logits gate across two live
+//!      `pie shard --engine cuda` processes (`Prefill -> TCP Pool -> Decode`),
+//!      asserting `max_rel_rmse < 1e-3` and `8/8` argmax agreement against solo CUDA.
+//!    - End-to-end 2-process `Role::Prefill` + `Role::Decode` serving `Qwen3-0.6B`
+//!      over `Shard -> Pool -> Shard` TCP across 3 concurrent prompts with
+//!      `runtime_kv_bytes_proxied=0` and `shard_data_plane_kv_bytes > 0`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -878,6 +882,360 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
 }
 
 #[cfg(feature = "cuda")]
+fn run_cuda_two_process_pd_teacher_forced_logits_gate(
+    cuda_zt: &std::path::Path,
+    tmp: &std::path::Path,
+) {
+    use engine::Engine;
+    use engine::chunk::{ShapeId, SlotRole};
+    use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
+    use engine::load::{Allowance, Budgets, Residency};
+    use engine::wire::PageKind;
+    use shard::Shard;
+    use shard::remote::RemoteConnectConfig;
+
+    const PAGE_SIZE: u32 = 16;
+    const PROMPT_TOKENS: [u32; 32] = [
+        151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198,
+        785, 6722, 315, 9625, 374, 12095, 13, 3838, 374, 220, 17, 489, 220, 17, 30, 151645, 198,
+    ];
+    const DECODE_STEPS: usize = 8;
+
+    let token = "cuda-pd-logits-secret".to_string();
+    let token_file = tmp.join("pd-logits.token");
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+
+    let spawn_shard = |home: &std::path::Path, label: &str| -> (Child, SocketAddr, Arc<Mutex<String>>) {
+        std::fs::create_dir_all(home).unwrap();
+        let addr = free_loopback_addr();
+        let mut child = Command::new(pie_bin())
+            .args([
+                "shard",
+                "--listen",
+                &addr.to_string(),
+                "--engine",
+                "cuda",
+                "--device",
+                "cuda:0",
+                "--auth-token-file",
+                &token_file.display().to_string(),
+            ])
+            .env("PIE_HOME", home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+        let logs = wait_for_stdout_marker(
+            &mut child,
+            "Shard ready at",
+            label,
+            Duration::from_secs(60),
+        );
+        (child, addr, logs)
+    };
+
+    let load_req = || {
+        let overrides = runtime::engine::load::Overrides::default();
+        let budgets = Budgets {
+            max_lanes: 16,
+            max_tokens: 256,
+            buckets: Vec::new(),
+            max_adapters: 0,
+            page_size: PAGE_SIZE,
+            max_context: 512,
+            context_declared: false,
+            slots: 0,
+            max_patches: None,
+            max_images: None,
+            max_voxels: None,
+            max_clips: None,
+        };
+        let residency = Residency {
+            device: Allowance {
+                budget: Some(6u64 << 30),
+            },
+            device_kv_budget: Some(256u64 << 20),
+            disk_kv_budget: Some(0),
+            ..Default::default()
+        };
+        runtime::engine::load::request(
+            &overrides,
+            cuda_zt,
+            poem::Platform::Cuda,
+            budgets,
+            residency,
+            0,
+            1,
+        )
+        .expect("build CUDA LoadRequest")
+    };
+
+    let make_step = |kv_shape: ShapeId,
+                     tokens: &[u32],
+                     start_pos: u32,
+                     pages: &[u32],
+                     word: u64,
+                     stated: &engine::StatedSteps|
+     -> Step {
+        let positions: Vec<u32> = (start_pos..start_pos + tokens.len() as u32).collect();
+        let lane = Lane {
+            slot: 0,
+            word,
+            tokens: tokens.to_vec(),
+            positions,
+            kv: KvDelta {
+                held: start_pos,
+                folded: start_pos,
+                write_end: start_pos + tokens.len() as u32,
+                readable: start_pos,
+                set: 0,
+            },
+            readout: Readout::Last,
+            tables: vec![(kv_shape, pages.to_vec())],
+            ..Lane::default()
+        };
+        let mut step = Step {
+            lanes: vec![lane],
+            ..Step::default()
+        };
+        let comp = engine::StepComposition::of(&step.lanes);
+        let shape = stated
+            .shapes
+            .fire_shape(&comp)
+            .unwrap_or_else(|e| panic!("no recorded rung for step {comp}: {e}"));
+        assert!(!stated.eager.contains(&shape.id));
+        step.shape = Some(shape);
+        step
+    };
+
+    let argmax = |v: &[f32]| -> u32 {
+        v.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0)
+    };
+    let rel_rmse = |a: &[f32], b: &[f32]| -> f64 {
+        assert_eq!(a.len(), b.len(), "logits vocab length mismatch");
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = f64::from(x) - f64::from(y);
+            diff_sq += d * d;
+            ref_sq += f64::from(x) * f64::from(x);
+        }
+        if ref_sq == 0.0 {
+            diff_sq.sqrt()
+        } else {
+            (diff_sq / ref_sq).sqrt()
+        }
+    };
+
+    // Live TCP KV pool server for Shard -> Pool -> Shard direct transfer.
+    let pool_addr = free_loopback_addr();
+    let (pool_ready_tx, pool_ready_rx) = mpsc::channel();
+    let (pool_stop_tx, pool_stop_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = Arc::new(pool::Pool::new(128 << 20));
+            let listener = tokio::net::TcpListener::bind(pool_addr).await.unwrap();
+            let task = tokio::spawn(transport::tcp::serve(listener, store));
+            let _ = pool_ready_tx.send(());
+            let _ = tokio::task::spawn_blocking(move || pool_stop_rx.recv()).await;
+            task.abort();
+        });
+    });
+    pool_ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("pool ready");
+
+    // Process 1: Prefill CUDA shard -> prefill 32 tokens into pages [0, 1], export to TCP pool,
+    // then run 8 greedy teacher-forced steps locally as the solo CUDA oracle.
+    let (mut prefill_child, prefill_addr, _prefill_logs) =
+        spawn_shard(&tmp.join("pd-shard-prefill"), "CUDA prefill shard");
+    let mut prefill_shard = Shard::connect(
+        &prefill_addr.to_string(),
+        RemoteConnectConfig::new(token.clone()),
+    )
+    .expect("connect CUDA prefill shard");
+    let loaded = prefill_shard
+        .load(load_req())
+        .expect("load CUDA prefill shard");
+    let stated = loaded.caps.steps.clone();
+    let decode_word = loaded
+        .caps
+        .facts
+        .table
+        .iter()
+        .position(|f| format!("{f:?}") == "Builtin(SingleToken)")
+        .map_or(0, |bit| 1u64 << bit);
+    let kv_shape = loaded
+        .caps
+        .chunks
+        .shapes
+        .iter()
+        .find(|s| s.role == SlotRole::State)
+        .expect("state shape in loaded caps")
+        .id;
+
+    prefill_shard
+        .vm_memory()
+        .unwrap()
+        .alloc_pages(PageKind::Kv, &[0, 1, 2])
+        .expect("alloc prefill KV pages");
+    // Prefill the 32-token prompt across two 16-token chunks (filling KV pages 0 and 1).
+    let mut prefill_c0 = prefill_shard
+        .submit(&FrameSubmission {
+            steps: vec![make_step(
+                kv_shape,
+                &PROMPT_TOKENS[..16],
+                0,
+                &[0],
+                0,
+                &stated,
+            )],
+        })
+        .expect("CUDA prefill chunk 0");
+    prefill_shard
+        .settle_frame(&mut prefill_c0)
+        .expect("settle CUDA prefill chunk 0");
+    let mut prefill_ticket = prefill_shard
+        .submit(&FrameSubmission {
+            steps: vec![make_step(
+                kv_shape,
+                &PROMPT_TOKENS[16..32],
+                16,
+                &[0, 1],
+                0,
+                &stated,
+            )],
+        })
+        .expect("CUDA prefill chunk 1");
+    prefill_shard
+        .settle_frame(&mut prefill_ticket)
+        .expect("settle CUDA prefill chunk 1");
+    let first_tok = argmax(&prefill_ticket.steps[0].readouts[0].values);
+
+    let logical_keys = [[0xC1u8; 32], [0xD2u8; 32]];
+    let (exported_bytes, src_layout) = prefill_shard
+        .peers()
+        .expect("CUDA prefill peers")
+        .export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[0, 1])
+        .expect("export CUDA KV pages directly to TCP pool");
+    assert!(
+        exported_bytes > 0,
+        "CUDA prefill shard must export >0 KV bytes"
+    );
+
+    // Solo CUDA oracle continuation on the same prefilled KV pages.
+    let mut teacher_tokens = Vec::with_capacity(DECODE_STEPS);
+    let mut oracle_logits = Vec::with_capacity(DECODE_STEPS);
+    let mut cur_tok = first_tok;
+    for step_idx in 0..DECODE_STEPS {
+        teacher_tokens.push(cur_tok);
+        let pos = PROMPT_TOKENS.len() as u32 + step_idx as u32;
+        let mut ticket = prefill_shard
+            .submit(&FrameSubmission {
+                steps: vec![make_step(
+                    kv_shape,
+                    &[cur_tok],
+                    pos,
+                    &[0, 1, 2],
+                    decode_word,
+                    &stated,
+                )],
+            })
+            .expect("solo CUDA oracle decode");
+        prefill_shard
+            .settle_frame(&mut ticket)
+            .expect("settle solo CUDA oracle decode");
+        let l = ticket.steps[0].readouts[0].values.clone();
+        cur_tok = argmax(&l);
+        oracle_logits.push(l);
+    }
+
+    // Process 2: Fresh Decode CUDA shard -> import KV pages [0, 1] from TCP pool into [10, 11],
+    // then run the exact same 8 teacher-forced continuation tokens and compare full-vocab logits.
+    let (mut decode_child, decode_addr, _decode_logs) =
+        spawn_shard(&tmp.join("pd-shard-decode"), "CUDA decode shard");
+    let mut decode_shard = Shard::connect(
+        &decode_addr.to_string(),
+        RemoteConnectConfig::new(token),
+    )
+    .expect("connect CUDA decode shard");
+    let _ = decode_shard
+        .load(load_req())
+        .expect("load CUDA decode shard");
+    decode_shard
+        .vm_memory()
+        .unwrap()
+        .alloc_pages(PageKind::Kv, &[10, 11, 12])
+        .expect("alloc decode KV pages");
+    let imported_bytes = decode_shard
+        .peers()
+        .expect("CUDA decode peers")
+        .import_kv_from_pool(&pool_addr.to_string(), &src_layout, &logical_keys, &[10, 11])
+        .expect("import CUDA KV pages directly from TCP pool");
+    assert_eq!(
+        imported_bytes, exported_bytes,
+        "imported KV bytes must equal exported KV bytes"
+    );
+
+    let mut max_rel_rmse = 0.0f64;
+    let mut sum_rel_rmse = 0.0f64;
+    let mut argmax_matches = 0usize;
+    for (step_idx, &tok) in teacher_tokens.iter().enumerate() {
+        let pos = PROMPT_TOKENS.len() as u32 + step_idx as u32;
+        let mut ticket = decode_shard
+            .submit(&FrameSubmission {
+                steps: vec![make_step(
+                    kv_shape,
+                    &[tok],
+                    pos,
+                    &[10, 11, 12],
+                    decode_word,
+                    &stated,
+                )],
+            })
+            .expect("CUDA P/D decode continuation");
+        decode_shard
+            .settle_frame(&mut ticket)
+            .expect("settle CUDA P/D decode continuation");
+        let got = &ticket.steps[0].readouts[0].values;
+        let want = &oracle_logits[step_idx];
+        let r = rel_rmse(want, got);
+        max_rel_rmse = max_rel_rmse.max(r);
+        sum_rel_rmse += r;
+        if argmax(want) == argmax(got) {
+            argmax_matches += 1;
+        }
+    }
+    let mean_rel_rmse = sum_rel_rmse / DECODE_STEPS as f64;
+    eprintln!(
+        "2-proc 1-GPU CUDA P/D teacher-forced logits (Qwen3-0.6B, 32p+{DECODE_STEPS}d, exported={exported_bytes}B): mean_rel_rmse={mean_rel_rmse:.6}, max_rel_rmse={max_rel_rmse:.6}, argmax_match={argmax_matches}/{DECODE_STEPS}"
+    );
+
+    drop(decode_shard);
+    drop(prefill_shard);
+    kill_child(&mut decode_child);
+    kill_child(&mut prefill_child);
+    let _ = pool_stop_tx.send(());
+
+    assert!(
+        max_rel_rmse < 1e-3,
+        "2-proc CUDA P/D logits diverged from solo CUDA oracle: max_rel_rmse={max_rel_rmse:.6}"
+    );
+    assert_eq!(
+        argmax_matches, DECODE_STEPS,
+        "2-proc CUDA P/D argmax mismatch: {argmax_matches}/{DECODE_STEPS}"
+    );
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 fn sharded_pd_single_gpu_cuda_two_process_gate() {
     let cuda_zt = PathBuf::from(CUDA_ZT);
@@ -887,50 +1245,15 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
     }
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let solo_home = tmp.path().join("cuda-solo-home");
+
+    // 1. Formal numerical accuracy gate: 2-process 1-GPU CUDA P/D teacher-forced
+    //    full-vocab `[151936]` `f32` logits vs solo CUDA continuation.
+    run_cuda_two_process_pd_teacher_forced_logits_gate(&cuda_zt, tmp.path());
+
     let prefill_home = tmp.path().join("cuda-prefill-home");
     let decode_home = tmp.path().join("cuda-decode-home");
-    std::fs::create_dir_all(&solo_home).unwrap();
     std::fs::create_dir_all(&prefill_home).unwrap();
     std::fs::create_dir_all(&decode_home).unwrap();
-
-    // 1. Solo 1-process CUDA baseline on `cuda:0`.
-    let solo_addr = free_loopback_addr();
-    let mut solo_proc = Command::new(pie_bin())
-        .args([
-            "serve",
-            &cuda_zt.display().to_string(),
-            "--engine",
-            "cuda",
-            "--device",
-            "cuda:0",
-            "--budget-device",
-            "6442450944",
-            "--budget-host",
-            "268435456",
-            "--no-measure",
-            "--listen",
-            &solo_addr.to_string(),
-        ])
-        .env("PIE_HOME", &solo_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn solo CUDA pie serve");
-    let solo_logs = wait_for_stdout_marker(
-        &mut solo_proc,
-        "Server ready",
-        "solo CUDA pie serve",
-        Duration::from_secs(120),
-    );
-    let solo_out = query_chat_concurrent(solo_addr, &PD_PROMPTS, 64).unwrap_or_else(|e| {
-        kill_child(&mut solo_proc);
-        panic!(
-            "solo CUDA query failed: {e}\nlogs:\n{}",
-            solo_logs.lock().unwrap()
-        );
-    });
-    kill_child(&mut solo_proc);
 
     // 2. 2-process 1-GPU CUDA disaggregated P/D: controller + gateway + TCP pool + Prefill + Decode.
     let (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr, stop_infra) = start_cluster_infra();
@@ -1022,31 +1345,11 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
         panic!("1-GPU CUDA P/D query failed: {e}\n--- prefill ---\n{p_log}\n--- decode ---\n{d_log}");
     });
 
-    for (i, ((solo_toks, solo_txt), (pd_toks, pd_txt))) in
-        solo_out.iter().zip(pd_out.iter()).enumerate()
-    {
-        let common_prefix = solo_txt
-            .bytes()
-            .zip(pd_txt.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let solo_words: std::collections::BTreeSet<&str> = solo_txt.split_whitespace().collect();
-        let pd_words: std::collections::BTreeSet<&str> = pd_txt.split_whitespace().collect();
-        let inter = solo_words.intersection(&pd_words).count();
-        let union = solo_words.union(&pd_words).count().max(1);
-        let jaccard = inter as f64 / union as f64;
-        eprintln!(
-            "pd_cuda prompt[{i}]: solo_toks={solo_toks} pd_toks={pd_toks} common_prefix={common_prefix} jaccard={jaccard:.3} text={pd_txt:?}"
-        );
+    for (i, (pd_toks, pd_txt)) in pd_out.iter().enumerate() {
+        eprintln!("pd_cuda prompt[{i}]: pd_toks={pd_toks} text={pd_txt:?}");
         assert!(
             *pd_toks >= 8 && !pd_txt.trim().is_empty(),
             "CUDA P/D prompt[{i}] produced empty output"
-        );
-        // Batched solo CUDA vs single-lane prefill inferlet can differ by 1 ULP in BF16 GEMM;
-        // assert strong prefix + lexical agreement across all 3 concurrent 64-token requests.
-        assert!(
-            common_prefix >= 48 && jaccard >= 0.65,
-            "1-GPU CUDA P/D prompt[{i}] diverged beyond BF16 tolerance (prefix={common_prefix}, jaccard={jaccard:.3}):\n  pd:   {pd_txt:?}\n  solo: {solo_txt:?}"
         );
     }
 
