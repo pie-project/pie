@@ -50,7 +50,9 @@ fn install_linux_pdeathsig(parent_pid: u32) {
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
         if libc::getppid() as u32 != parent_pid {
-            libc::kill(0, libc::SIGTERM);
+            let pid = libc::getpid();
+            let target = if libc::getpgrp() == pid { 0 } else { pid };
+            libc::kill(target, libc::SIGTERM);
             std::thread::sleep(std::time::Duration::from_millis(250));
             libc::_exit(1);
         }
@@ -64,9 +66,13 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
         .name("pie-pdeath-kqueue".to_string())
         .spawn(move || {
             let terminate_self = || {
-                // SAFETY: terminating own process group then exiting on parent death.
+                // SAFETY: if we lead our own process group (e.g. `NodeSupervisor` child),
+                // signal the group so grandchildren die too; otherwise signal only self so
+                // we never hit an enclosing launcher/test runner sharing our pgrp.
                 unsafe {
-                    libc::kill(0, libc::SIGTERM);
+                    let pid = libc::getpid();
+                    let target = if libc::getpgrp() == pid { 0 } else { pid };
+                    libc::kill(target, libc::SIGTERM);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 unsafe {
