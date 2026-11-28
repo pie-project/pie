@@ -2,10 +2,12 @@ extern crate self as poem_ir;
 
 pub mod canon;
 pub mod check;
+pub mod cover;
 pub mod fact;
 pub mod guard;
 pub mod operands;
 pub mod ops;
+pub mod pack;
 pub mod request;
 pub mod residency;
 pub mod trace;
@@ -15,6 +17,11 @@ pub use check::classes::{
     Class, ClassSet, ClassTable, Fault as ClassFault, fact_width, resolve_classes,
 };
 pub use check::{Fault, check, checked};
+pub use cover::{
+    Binding, BindingId, Cover, CoverError, CoverId, ExecCapability, LayoutReq, Realization,
+    RealizeGuard,
+};
+pub use pack::{PackBinding, PackDigest, PackError, Piepack};
 pub use fact::{Builtin, Fact, Facts, SwitchDecl};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};

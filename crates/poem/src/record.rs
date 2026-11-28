@@ -70,6 +70,7 @@ impl Recorder {
                 outputs: Vec::new(),
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
+                covers: Vec::new(),
             })),
             at: Rc::new(Cell::new(None)),
             once: Rc::default(),

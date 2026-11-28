@@ -13,8 +13,10 @@ name = "poem_ir"
 path = "src/lib.rs"
 
 [dependencies]
+blake3 = "1"
 dtype = { package = "pie-dtype", path = "../dtype" }
 poem-ir-macros = { package = "pie-poem-ir-macros", path = "../poem-ir-macros" }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 
 [lints]

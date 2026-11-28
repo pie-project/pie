@@ -172,6 +172,7 @@ fn migrate_case(rig: &mut Rig, head_dim: usize) {
     let trace = Trace {
         facts: Default::default(),
         inputs: Vec::new(),
+        covers: Vec::new(),
         name: String::from("kv_migrate_probe"),
         platform: Platform::Metal,
         params: Vec::new(),

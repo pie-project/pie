@@ -181,8 +181,11 @@ impl Pass {
     fn propagate(&mut self) -> Result<(), String> {
         for at in 0..self.trace.nodes.len() {
             let node = self.trace.nodes[at].clone();
-            if matches!(node.op, Operation::Collective(_)) {
-                return Err("the trace already states a collective".into());
+            if matches!(
+                &node.op,
+                Operation::Collective(c) if c.comm() == poem_ir::CommId::Tp
+            ) {
+                return Err("the trace already states a tensor-parallel collective".into());
             }
             let (op, outs) = rules::apply(self, &node.op)?;
             let mut ids = Vec::new();

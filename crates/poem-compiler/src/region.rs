@@ -19,7 +19,8 @@ pub(crate) fn coalesce_breaking(
     let mut regions: Vec<Region> = Vec::new();
     let mut outs: Vec<ValueId> = Vec::new();
     let mut open_axis: Option<RowAxis> = None;
-    let break_after = routed_breaks(trace);
+    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let break_after = routed_breaks(trace, &cover_of);
 
     for (j, node) in trace.nodes.iter().enumerate() {
         let j = j as u32;
@@ -32,10 +33,14 @@ pub(crate) fn coalesce_breaking(
         );
         let mask = classes.node_mask[j as usize].clone();
 
-        let joins = axis.is_none() || open_axis.is_none() || open_axis == axis;
-        let joins = joins && !(j > 0 && break_after.contains(&(j - 1))) && !breaks.contains(&j);
+        // A top-level Cover::span is indivisible: never break mid-cover.
+        let same_cover = j > 0 && cover_of[j as usize].is_some() && cover_of[j as usize] == cover_of[(j - 1) as usize];
+        let joins = same_cover
+            || ((axis.is_none() || open_axis.is_none() || open_axis == axis)
+                && !(j > 0 && break_after.contains(&(j - 1)))
+                && !breaks.contains(&j));
         match regions.last_mut() {
-            Some(open) if open.phase == phase && open.mask == mask && joins => {
+            Some(open) if (same_cover || (open.phase == phase && open.mask == mask)) && joins => {
                 open.nodes.end = j + 1;
                 open.collective |= collective;
                 open.ep_collective |= ep_collective;
@@ -64,7 +69,16 @@ pub(crate) fn coalesce_breaking(
     Ok(regions)
 }
 
-fn routed_breaks(trace: &Trace) -> std::collections::BTreeSet<u32> {
+fn routed_breaks(
+    trace: &Trace,
+    cover_of: &[Option<poem_ir::CoverId>],
+) -> std::collections::BTreeSet<u32> {
+    let clamp_end = |at: u32| -> u32 {
+        match cover_of.get(at as usize).copied().flatten() {
+            Some(cid) => trace.covers[cid.0 as usize].span.end - 1,
+            None => at,
+        }
+    };
     let mut breaks = std::collections::BTreeSet::new();
     let mut outs: Vec<ValueId> = Vec::new();
     let mut ins: Vec<ValueId> = Vec::new();
@@ -72,7 +86,7 @@ fn routed_breaks(trace: &Trace) -> std::collections::BTreeSet<u32> {
         if !is_router(node) {
             continue;
         }
-        breaks.insert(r as u32);
+        breaks.insert(clamp_end(r as u32));
         outs.clear();
         node.op.outputs(&mut outs);
         let mut last: Option<u32> = None;
@@ -84,7 +98,7 @@ fn routed_breaks(trace: &Trace) -> std::collections::BTreeSet<u32> {
             }
         }
         if let Some(last) = last {
-            breaks.insert(last);
+            breaks.insert(clamp_end(last));
         }
     }
     breaks

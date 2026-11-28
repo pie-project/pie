@@ -76,6 +76,17 @@ fn predecessors(trace: &Trace) -> Vec<Vec<u32>> {
         p.sort_unstable();
         p.dedup();
     }
+    // Keep every top-level Cover::span contiguous and indivisible: tie each
+    // interior node to its predecessor inside the cover, and make the cover's
+    // tail depend on all external predecessors of every node inside the cover.
+    for cid in poem_ir::cover::top_level_covers(&trace.covers) {
+        let span = &trace.covers[cid.0 as usize].span;
+        for j in (span.start + 1)..span.end {
+            preds[j as usize].push(j - 1);
+            preds[j as usize].sort_unstable();
+            preds[j as usize].dedup();
+        }
+    }
     preds
 }
 

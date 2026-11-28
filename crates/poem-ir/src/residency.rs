@@ -177,6 +177,13 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
             }
         }
     }
+    // Any param declared `LayoutReq::DeviceResident` by a `Cover` stays resident
+    // on device rather than being host-streamed (Poem 3.0 Rev 2).
+    for (p, slot) in out.iter_mut().enumerate() {
+        if crate::cover::requires_device_resident(trace, p as u32) {
+            *slot = Residency::Resident;
+        }
+    }
     out
 }
 

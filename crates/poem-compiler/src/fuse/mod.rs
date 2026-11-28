@@ -13,6 +13,7 @@
 
 pub mod anchor;
 pub mod chain;
+pub mod cover;
 pub mod flags;
 pub mod rules;
 mod search;

@@ -4363,8 +4363,10 @@ dependencies = [
 name = "pie-poem-ir"
 version = "0.6.0"
 dependencies = [
+ "blake3",
  "pie-dtype",
  "pie-poem-ir-macros",
+ "postcard",
  "serde",
 ]
 

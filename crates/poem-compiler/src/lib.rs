@@ -65,9 +65,21 @@ pub fn compile_axes(
     budgets: &Budgets,
     profile: &DeviceProfile,
 ) -> Result<CompiledModel, Error> {
+    compile_axes_with_order(trace, budgets, profile, None)
+}
+
+/// [`compile_axes`] under an externally frozen Layer 1 [`ClassOrder`]
+/// ([`layout::freeze_order`]) so heterogeneous pipeline stages keep identical
+/// token row order while computing stage-local [`FallbackTable`]s.
+pub fn compile_axes_with_order(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    frozen_order: Option<&ClassOrder>,
+) -> Result<CompiledModel, Error> {
     accept(trace, budgets, profile)?;
     let analysis = analysis::analyze(trace)?;
-    temporal::plan(trace, analysis, budgets, profile)
+    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order)
 }
 
 fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {

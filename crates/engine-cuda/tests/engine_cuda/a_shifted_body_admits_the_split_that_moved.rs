@@ -53,6 +53,7 @@ impl Build {
                 outputs: Vec::new(),
                 drafter: None,
                 inputs: Vec::new(),
+                covers: Vec::new(),
             },
         }
     }

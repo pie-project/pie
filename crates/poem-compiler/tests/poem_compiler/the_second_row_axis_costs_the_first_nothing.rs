@@ -92,5 +92,6 @@ fn tower_and_trunk() -> Trace {
         }],
         drafter: None,
         inputs: Vec::new(),
+        covers: Vec::new(),
     }
 }

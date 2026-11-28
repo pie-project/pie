@@ -300,6 +300,8 @@ pub(super) fn rule(op: &Operation) -> Rule {
     // reduce.)
     let name = op.name();
     match name {
+        "collective.dispatch" => Rule::Whole,
+        "collective.combine" => Rule::Linear { follow: &["y"] },
         "linear.moe_sigmoid_gate_add" => Rule::Linear {
             follow: &["routed", "shared"],
         },

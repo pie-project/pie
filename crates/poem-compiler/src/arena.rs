@@ -350,6 +350,9 @@ pub enum Placement {
         width: Dim,
         dtype: Dtype,
     },
+    /// An SSA intermediate strictly contained inside a class-total [`poem_ir::Cover`]
+    /// that never escapes `cover.span` (0 Arena bytes; Poem 3.0 Axiom 1).
+    Elided,
 }
 
 impl Placement {
@@ -362,7 +365,8 @@ impl Placement {
             | Placement::Cache(_)
             | Placement::Alias(_)
             | Placement::Struct(_)
-            | Placement::Capture { .. } => 0,
+            | Placement::Capture { .. }
+            | Placement::Elided => 0,
         }
     }
 
@@ -625,7 +629,7 @@ pub(crate) fn carve(
     conc: &Concurrency,
 ) -> Result<ArenaMap, Error> {
     let mut placements = rectangles(trace, budgets, classes)?;
-    fold_in_place(trace, &mut placements)?;
+    fold_in_place(trace, classes, &mut placements)?;
     fold_merges(trace, &mut placements)?;
     flatten(&mut placements);
     let (mut spans, live_in) = lives(trace, &placements, classes);
@@ -669,12 +673,16 @@ fn rectangles(
     classes: &ClassTable,
 ) -> Result<Vec<Placement>, Error> {
     let carved = voxel_carve(trace, classes);
+    let elided = poem_ir::cover::elided_values(trace, classes);
     trace
         .values
         .iter()
         .enumerate()
         .map(|(id, decl)| {
             let value = ValueId(id as u32);
+            if elided[id] {
+                return Ok(Placement::Elided);
+            }
             match &decl.def {
                 Def::Input(which) => Ok(Placement::Runtime(*which)),
                 Def::Weight(i) => Ok(Placement::Param(*i)),
@@ -888,14 +896,16 @@ pub fn elem_bytes(dtype: Dtype) -> Option<u64> {
     }
 }
 
-fn fold_in_place(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error> {
-    let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
-    for node in &trace.nodes {
-        pairs.clear();
-        node.op.aliases(&mut pairs);
-        for (out, overwritten) in &pairs {
-            share(placements, Share::InPlace, *overwritten, *out)?;
+fn fold_in_place(
+    trace: &Trace,
+    classes: &ClassTable,
+    placements: &mut [Placement],
+) -> Result<(), Error> {
+    for (out, overwritten) in poem_ir::cover::effective_aliases(trace, classes) {
+        if matches!(placements.get(out.0 as usize), Some(Placement::Elided)) {
+            continue;
         }
+        share(placements, Share::InPlace, overwritten, out)?;
     }
     Ok(())
 }
@@ -1509,5 +1519,71 @@ mod tests {
                 shares: p,
             }),
         );
+    }
+
+    #[test]
+    fn cover_elides_internal_intermediates_enforces_alias_intersection_and_stays_atomic() {
+        use poem_ir::{Binding, Cover, Elemwise, ExecCapability, Realization, RealizeGuard};
+
+        let mut b = Build::new();
+        let x = b.input(64);
+        let y = b.op(x, 64, Guard::Always); // node 0: produces arena tensor y
+        let z = b.value(Def::Op(1), crate::fixture::act(64));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Elemwise::ResidualAdd {
+                x,
+                y,
+                gate: None,
+                y_out: z,
+            }
+            .into(),
+            guard: Guard::Always,
+            layer: Some(0),
+        }); // node 1: aliases (z, y)
+        let out = b.op(z, 64, Guard::Always); // node 2: consumes z -> out
+        b.out(out);
+
+        // Baseline without covers: z aliases y, y is in Arena, out is in Arena.
+        let classes = resolve_classes(&b.trace).expect("resolves");
+        let regions = region::coalesce(&b.trace, &classes).expect("coalesces");
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
+        let plain = carve(&b.trace, &budget(), &classes, &conc).expect("plain carves");
+        assert!(matches!(plain.placements[z.0 as usize], Placement::Alias(_)));
+
+        // Add an unconditional Cover over 1..3 (ResidualAdd + Rmsnorm) whose
+        // realization forbids aliasing (aliases: []) and does not export z.
+        b.trace.covers.push(Cover {
+            span: 1..3,
+            children: vec![],
+            ins: vec![x, y],
+            outs: vec![out],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Unconditional,
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::SynthRegion(0x9999),
+                aliases: vec![],
+                layout_reqs: vec![],
+                cost_us: 1.5,
+            }],
+        });
+
+        // 1. Region coalescing never breaks inside Cover::span even when a break
+        // is requested at node 2.
+        let forced_breaks: std::collections::BTreeSet<u32> = [2u32].into_iter().collect();
+        let covered_regions =
+            region::coalesce_breaking(&b.trace, &classes, &forced_breaks).expect("coalesces");
+        assert!(
+            covered_regions
+                .iter()
+                .any(|r| r.nodes.start <= 1 && r.nodes.end >= 3),
+            "cover 1..3 must remain inside one region: {covered_regions:?}"
+        );
+
+        // 2. Arena elides internal intermediate z (0 bytes) and does NOT fold z into y.
+        let covered_conc = Concurrency::sequential(&covered_regions, b.trace.nodes.len());
+        let covered = carve(&b.trace, &budget(), &classes, &covered_conc).expect("covered carves");
+        assert_eq!(covered.placements[z.0 as usize], Placement::Elided);
+        assert_eq!(covered.placements[z.0 as usize].bytes(), 0);
+        assert!(covered.placements[out.0 as usize].bytes() > 0);
     }
 }

@@ -191,6 +191,7 @@ fn the_kv_write_round_trips() {
         let kv_trace = |dtype: Dtype| Trace {
             facts: Default::default(),
             inputs: Vec::new(),
+            covers: Vec::new(),
             name: String::from("kv_size_probe"),
             platform: Platform::Metal,
             params: Vec::new(),
@@ -375,6 +376,7 @@ fn the_pre_estimate_sizes_packed_kv_exactly_at_any_head_dim() {
         Trace {
             facts: Default::default(),
             inputs: Vec::new(),
+            covers: Vec::new(),
             name: String::from("kv_estimate_probe"),
             platform: Platform::Metal,
             params: Vec::new(),

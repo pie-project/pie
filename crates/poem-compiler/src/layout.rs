@@ -14,6 +14,86 @@ const CROSSOVER_ROWS: f32 = 512.0;
 
 const CROSSOVER_SMS: f32 = 82.0;
 
+/// Device-independent canonical profile used to freeze Layer 1 [`ClassOrder`]
+/// before stage projection so heterogeneous PP stages agree on token row order.
+#[must_use]
+pub fn canonical_profile() -> DeviceProfile {
+    DeviceProfile::default()
+}
+
+/// Freezes a device-independent canonical [`ClassOrder`] for `trace`'s capture
+/// regions using [`canonical_profile`]. Two shards with different local
+/// [`DeviceProfile`]s always obtain the exact same [`ClassOrder`].
+#[must_use]
+pub fn freeze_order(trace: &Trace, regions: &[Region], classes: &ClassTable) -> ClassOrder {
+    let count = classes.classes.len();
+    if count == 0 {
+        return ClassOrder::Identity;
+    }
+    let matrix = constraint_matrix(regions, count);
+    let canonical = canonical_profile();
+    let groupable: BTreeMap<&Vec<Leaf>, bool> = matrix.keys().map(|mask| (mask, false)).collect();
+    let (tree, _) = choose(trace, regions, &matrix, &groupable, count, &canonical);
+    ClassOrder::Seriated(tree)
+}
+
+/// Computes a stage-local [`FallbackTable`] under an externally frozen
+/// [`ClassOrder`] using this shard's local [`DeviceProfile`], `lattice`, and
+/// `ceiling`. Any constraining mask with more than 1 contiguous run under
+/// `order` receives a stage-local fallback (`Grouped`, `Copy`, or `Split`).
+#[must_use]
+pub fn fallback_for_order(
+    trace: &Trace,
+    regions: &[Region],
+    classes: &ClassTable,
+    order: &ClassOrder,
+    lattice: &[u32],
+    ceiling: u32,
+    profile: &DeviceProfile,
+) -> FallbackTable {
+    let count = classes.classes.len();
+    if count == 0 {
+        return FallbackTable::default();
+    }
+    let frontier: Vec<Leaf> = match order {
+        ClassOrder::Identity => (0..count as Leaf).collect(),
+        ClassOrder::Seriated(tree) => tree.frontier().to_vec(),
+    };
+    let matrix = constraint_matrix(regions, count);
+    let mut rows: Vec<FallbackRow> = Vec::new();
+    for (mask, stated_by) in &matrix {
+        let runs = PqTree::runs(&frontier, mask);
+        if runs <= 1 {
+            continue;
+        }
+        let groupable = composed_of(trace, regions, stated_by, &profile.grouped);
+        let answer = menu(runs, groupable, lattice, ceiling, profile);
+        for &r in stated_by {
+            for node in regions[r].nodes.clone() {
+                rows.extend(answer.iter().map(|(buckets, fallback)| FallbackRow {
+                    node,
+                    buckets: buckets.clone(),
+                    fallback: *fallback,
+                }));
+            }
+        }
+    }
+    rows.sort_by_key(|row| (row.node, row.buckets.start));
+    FallbackTable { rows }
+}
+
+fn constraint_matrix(regions: &[Region], count: usize) -> BTreeMap<Vec<Leaf>, Vec<usize>> {
+    let mut matrix: BTreeMap<Vec<Leaf>, Vec<usize>> = BTreeMap::new();
+    for (r, region) in regions.iter().enumerate() {
+        if !constrains(region, count) {
+            continue;
+        }
+        let mask: Vec<Leaf> = region.mask.iter().map(|c| c as Leaf).collect();
+        matrix.entry(mask).or_default().push(r);
+    }
+    matrix
+}
+
 pub(crate) fn seriate(
     trace: &Trace,
     regions: &[Region],
@@ -27,14 +107,7 @@ pub(crate) fn seriate(
         return (ClassOrder::Identity, FallbackTable::default());
     }
 
-    let mut matrix: BTreeMap<Vec<Leaf>, Vec<usize>> = BTreeMap::new();
-    for (r, region) in regions.iter().enumerate() {
-        if !constrains(region, count) {
-            continue;
-        }
-        let mask: Vec<Leaf> = region.mask.iter().map(|c| c as Leaf).collect();
-        matrix.entry(mask).or_default().push(r);
-    }
+    let matrix = constraint_matrix(regions, count);
 
     let groupable: BTreeMap<&Vec<Leaf>, bool> = matrix
         .iter()
@@ -226,6 +299,76 @@ mod tests {
         assert!(
             matches!(refused, Err(crate::Error::TooManyClasses { classes: 512 })),
             "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_frozen_order_is_device_independent_with_stage_local_fallbacks() {
+        // Three 2-class masks forming a K3 triangle ({1,3}, {2,3}, {1,2}) over
+        // 4 classes cannot all be contiguous in any 1D order, forcing one mask
+        // to withdraw into a stage-local fallback.
+        let mut b = Build::new();
+        let x = b.input(8);
+        let xor = Guard::or(
+            Guard::and(fact(0), !fact(1)),
+            Guard::and(!fact(0), fact(1)),
+        );
+        let a = b.op(x, 8, fact(0));
+        let c = b.op(x, 8, fact(1));
+        let d = b.op(x, 8, xor);
+        b.out(a);
+        b.out(c);
+        b.out(d);
+
+        let classes = poem_ir::resolve_classes(&b.trace).expect("classes");
+        let regions = crate::region::coalesce(&b.trace, &classes).expect("regions");
+        let frozen = freeze_order(&b.trace, &regions, &classes);
+
+        let budgets = crate::Budgets::of(Budget::new(4, 16));
+        let grouped_profile = DeviceProfile {
+            sms: 132,
+            grouped: vec!["elemwise.rmsnorm".to_string()],
+            ..DeviceProfile::default()
+        };
+        let plain_profile = DeviceProfile {
+            sms: 40,
+            grouped: Vec::new(),
+            ..DeviceProfile::default()
+        };
+
+        let m1 = crate::compile_axes_with_order(
+            &b.trace,
+            &budgets,
+            &grouped_profile,
+            Some(&frozen),
+        )
+        .expect("grouped stage compiles");
+        let m2 = crate::compile_axes_with_order(
+            &b.trace,
+            &budgets,
+            &plain_profile,
+            Some(&frozen),
+        )
+        .expect("plain stage compiles");
+
+        assert_eq!(m1.order, frozen, "stage 1 keeps canonical ClassOrder");
+        assert_eq!(m2.order, frozen, "stage 2 keeps canonical ClassOrder");
+        assert_eq!(m1.order, m2.order, "heterogeneous stages agree on ClassOrder");
+        assert!(
+            m1.fallback
+                .rows
+                .iter()
+                .any(|row| row.fallback == Fallback::Grouped),
+            "grouped device gets stage-local Grouped fallback: {:?}",
+            m1.fallback.rows
+        );
+        assert!(
+            m2.fallback
+                .rows
+                .iter()
+                .all(|row| row.fallback != Fallback::Grouped),
+            "plain device gets non-Grouped fallback: {:?}",
+            m2.fallback.rows
         );
     }
 }

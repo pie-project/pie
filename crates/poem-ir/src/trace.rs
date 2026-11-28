@@ -288,6 +288,10 @@ pub struct Trace {
     /// Indexed by [`crate::RuntimeInput::Guest`] id.
     #[serde(default)]
     pub inputs: Vec<GuestInput>,
+    /// Contiguous laminar tree of backend kernel claims over `nodes`
+    /// (Poem 3.0 Axiom 1; empty when unannotated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<crate::cover::Cover>,
 }
 
 impl Trace {

@@ -1,0 +1,252 @@
+//! Flat, digest-verified `.piepack` binary ABI (Poem 3.0 Axiom 4.3).
+//!
+//! A `.piepack` is produced AOT from backend kernel declarations (`.star` or
+//! synthesized kernel families) and loaded in ~100 LoC on Linux GPU shards and
+//! `wasm32` with zero Starlark runtime. Homogeneous ranks in `comm_tp`/`comm_ep`
+//! compare [`PackDigest`] to verify identical active bindings without coupling
+//! heterogeneous `comm_pp` stages.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cover::{BindingId, ExecCapability, LayoutReq};
+
+/// Binary header magic for `.piepack` v1 files.
+pub const MAGIC: &[u8; 8] = b"PIEPACK\x01";
+
+/// Current `.piepack` schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// 32-byte BLAKE3 content digest of a [`Piepack`] payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PackDigest(pub [u8; 32]);
+
+impl PackDigest {
+    /// Hex-encoded digest string (64 lowercase hex characters).
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl fmt::Display for PackDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// One kernel binding entry inside a [`Piepack`], addressed by [`BindingId`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackBinding {
+    pub id: BindingId,
+    /// Stable kernel family / symbol identifier (e.g., `"fused.moe_mega"` or a
+    /// synthesized kernel symbol name).
+    pub symbol: String,
+    /// Capability inferred from kernel ABI (`CaptureSafe` vs `EagerOnly`).
+    pub mode: ExecCapability,
+    /// Expected launch latency in microseconds (used by `lowering::region_us`).
+    pub cost_us: f32,
+    /// Orthogonal physical memory / weight layout requirements per boundary input.
+    pub layout_reqs: Vec<(u8, LayoutReq)>,
+    /// Ordered primitive op names matched by this binding's convex pattern.
+    pub op_signature: Vec<String>,
+    /// Whether this binding forbids in-place input/output aliasing (e.g.
+    /// `ResidualAddRmsnormMatmul`, `Fused::Region`).
+    pub forbids_aliasing: bool,
+}
+
+/// A compiled target-specific `.piepack` binding table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Piepack {
+    pub schema_version: u32,
+    /// Target identifier (e.g., `"cuda-sm89"`, `"rocm-gfx942"`, `"metal-m4"`).
+    pub target: String,
+    /// Dense table indexed by `BindingId::0`.
+    pub bindings: Vec<PackBinding>,
+}
+
+/// Errors decoding or verifying a `.piepack` byte buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackError {
+    TooShort,
+    BadMagic,
+    UnsupportedVersion(u32),
+    DigestMismatch {
+        expected: PackDigest,
+        actual: PackDigest,
+    },
+    Decode(String),
+    NonDenseBindingIds,
+}
+
+impl fmt::Display for PackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PackError::TooShort => f.write_str("piepack buffer is truncated"),
+            PackError::BadMagic => f.write_str("piepack magic header mismatch"),
+            PackError::UnsupportedVersion(v) => write!(f, "unsupported piepack schema version {v}"),
+            PackError::DigestMismatch { expected, actual } => write!(
+                f,
+                "piepack digest mismatch: header {expected}, payload {actual}"
+            ),
+            PackError::Decode(why) => write!(f, "piepack postcard decode failed: {why}"),
+            PackError::NonDenseBindingIds => {
+                f.write_str("piepack binding ids must be densely indexed 0..bindings.len()")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PackError {}
+
+impl Piepack {
+    /// Creates an empty `.piepack` targeting `target`.
+    #[must_use]
+    pub fn new(target: impl Into<String>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            target: target.into(),
+            bindings: Vec::new(),
+        }
+    }
+
+    /// Appends a binding and returns its assigned dense [`BindingId`].
+    pub fn push_binding(
+        &mut self,
+        symbol: impl Into<String>,
+        mode: ExecCapability,
+        cost_us: f32,
+        layout_reqs: Vec<(u8, LayoutReq)>,
+        op_signature: Vec<String>,
+        forbids_aliasing: bool,
+    ) -> BindingId {
+        let id = BindingId(self.bindings.len() as u32);
+        self.bindings.push(PackBinding {
+            id,
+            symbol: symbol.into(),
+            mode,
+            cost_us,
+            layout_reqs,
+            op_signature,
+            forbids_aliasing,
+        });
+        id
+    }
+
+    /// Looks up a binding by [`BindingId`].
+    #[must_use]
+    pub fn get(&self, id: BindingId) -> Option<&PackBinding> {
+        self.bindings.get(id.0 as usize)
+    }
+
+    /// Looks up a binding by symbol name.
+    #[must_use]
+    pub fn by_symbol(&self, symbol: &str) -> Option<&PackBinding> {
+        self.bindings.iter().find(|b| b.symbol == symbol)
+    }
+
+    /// Encodes `self` into the flat `.piepack` wire format:
+    /// `[MAGIC: 8B][DIGEST: 32B][POSTCARD_PAYLOAD: ...]`.
+    pub fn encode(&self) -> Result<(Vec<u8>, PackDigest), PackError> {
+        for (i, b) in self.bindings.iter().enumerate() {
+            if b.id.0 as usize != i {
+                return Err(PackError::NonDenseBindingIds);
+            }
+        }
+        let payload = postcard::to_allocvec(self).map_err(|e| PackError::Decode(e.to_string()))?;
+        let digest = PackDigest(*blake3::hash(&payload).as_bytes());
+        let mut out = Vec::with_capacity(MAGIC.len() + 32 + payload.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&digest.0);
+        out.extend_from_slice(&payload);
+        Ok((out, digest))
+    }
+
+    /// Computes the deterministic [`PackDigest`] of `self`.
+    pub fn digest(&self) -> Result<PackDigest, PackError> {
+        self.encode().map(|(_, d)| d)
+    }
+
+    /// Decodes and integrity-verifies a `.piepack` buffer (zero Starlark).
+    pub fn decode(bytes: &[u8]) -> Result<(Self, PackDigest), PackError> {
+        let header_len = MAGIC.len() + 32;
+        if bytes.len() < header_len {
+            return Err(PackError::TooShort);
+        }
+        if &bytes[..MAGIC.len()] != MAGIC {
+            return Err(PackError::BadMagic);
+        }
+        let mut expected_bytes = [0u8; 32];
+        expected_bytes.copy_from_slice(&bytes[MAGIC.len()..header_len]);
+        let expected = PackDigest(expected_bytes);
+        let payload = &bytes[header_len..];
+        let actual = PackDigest(*blake3::hash(payload).as_bytes());
+        if expected != actual {
+            return Err(PackError::DigestMismatch { expected, actual });
+        }
+        let pack: Piepack =
+            postcard::from_bytes(payload).map_err(|e| PackError::Decode(e.to_string()))?;
+        if pack.schema_version != SCHEMA_VERSION {
+            return Err(PackError::UnsupportedVersion(pack.schema_version));
+        }
+        for (i, b) in pack.bindings.iter().enumerate() {
+            if b.id.0 as usize != i {
+                return Err(PackError::NonDenseBindingIds);
+            }
+        }
+        Ok((pack, actual))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piepack_roundtrip_digest_and_corruption_rejection() {
+        let mut pack = Piepack::new("cuda-sm89");
+        let b0 = pack.push_binding(
+            "fused.residual_add_rmsnorm",
+            ExecCapability::CaptureSafe,
+            1.4,
+            vec![],
+            vec!["elemwise.residual_add".into(), "elemwise.rmsnorm".into()],
+            false,
+        );
+        let b1 = pack.push_binding(
+            "fused.moe_mega",
+            ExecCapability::CaptureSafe,
+            12.0,
+            vec![(1, LayoutReq::DeviceResident)],
+            vec![
+                "linear.moe_select".into(),
+                "linear.glu".into(),
+                "linear.moe_select".into(),
+                "linear.moe_combine".into(),
+            ],
+            true,
+        );
+        assert_eq!(b0, BindingId(0));
+        assert_eq!(b1, BindingId(1));
+
+        let (mut bytes, digest) = pack.encode().expect("encodes");
+        let (decoded, decoded_digest) = Piepack::decode(&bytes).expect("decodes");
+        assert_eq!(decoded, pack);
+        assert_eq!(decoded_digest, digest);
+        assert_eq!(decoded.get(b1).unwrap().symbol, "fused.moe_mega");
+
+        // Flip a payload byte -> digest mismatch rejected cleanly.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        assert!(matches!(
+            Piepack::decode(&bytes),
+            Err(PackError::DigestMismatch { .. })
+        ));
+    }
+}

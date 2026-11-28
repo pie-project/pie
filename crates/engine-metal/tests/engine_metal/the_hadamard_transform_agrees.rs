@@ -356,6 +356,7 @@ fn hadamard_check_faults(d: u64, block: u32) -> bool {
         }],
         outputs: Vec::new(),
         drafter: None,
+        covers: Vec::new(),
     };
 
     match poem_ir::check(&trace) {
@@ -411,6 +412,7 @@ fn hadamard_sign_dtype_faults(act: Dtype, sign: Dtype) -> bool {
         }],
         outputs: Vec::new(),
         drafter: None,
+        covers: Vec::new(),
     };
 
     match poem_ir::check(&trace) {

@@ -119,13 +119,13 @@ fn operands(op: &Operation, sink: &mut BTreeSet<ValueId>) {
 }
 
 /// Who reads each value, and the outputs and merges that hold one.
-struct Uses {
-    readers: Vec<Vec<u32>>,
-    held: Vec<bool>,
+pub(super) struct Uses {
+    pub(super) readers: Vec<Vec<u32>>,
+    pub(super) held: Vec<bool>,
 }
 
 impl Uses {
-    fn of(trace: &Trace) -> Uses {
+    pub(super) fn of(trace: &Trace) -> Uses {
         let mut readers = vec![Vec::new(); trace.values.len()];
         let mut held = vec![false; trace.values.len()];
         let mut ins = Vec::new();
@@ -156,7 +156,7 @@ impl Uses {
 pub(super) struct Binding {
     pub(super) values: Vec<Option<ValueId>>,
     pub(super) attrs: Vec<Option<Tree>>,
-    nodes: Vec<Option<usize>>,
+    pub(super) nodes: Vec<Option<usize>>,
 }
 
 /// Every match of `rule` replaced by its fused op, scanning the trace in order
@@ -190,7 +190,7 @@ pub(super) fn apply(mut trace: Trace, rule: &Rule) -> Trace {
     trace
 }
 
-fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
+pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
     let p = &shape.template.trace;
     let start = Binding {
         values: vec![None; p.values.len()],
@@ -339,8 +339,12 @@ fn escapes_nothing(uses: &Uses, shape: &Shape, b: &Binding) -> bool {
 /// The fused op lands where the last matched op was, so every op between the
 /// first and the last must not depend on, or be depended on by, the ones that
 /// move past it.
-fn keeps_order(trace: &Trace, b: &Binding) -> bool {
+pub(super) fn keeps_order(trace: &Trace, b: &Binding) -> bool {
     let matched: BTreeSet<usize> = b.nodes.iter().flatten().copied().collect();
+    keeps_order_nodes(trace, &matched)
+}
+
+pub(super) fn keeps_order_nodes(trace: &Trace, matched: &BTreeSet<usize>) -> bool {
     let (Some(&first), Some(&last)) = (matched.first(), matched.last()) else {
         return false;
     };
@@ -348,7 +352,7 @@ fn keeps_order(trace: &Trace, b: &Binding) -> bool {
     let mut written = BTreeSet::new();
     let mut caches = BTreeSet::new();
     let mut ids = Vec::new();
-    for &m in &matched {
+    for &m in matched {
         ids.clear();
         trace.nodes[m].op.inputs(&mut ids);
         for v in &ids {

@@ -1778,6 +1778,7 @@ mod tests {
             drafter: None,
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
+            covers: Vec::new(),
         };
         let w = 8u64;
         trace.params.push(Param {

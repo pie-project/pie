@@ -20,14 +20,36 @@ pub fn plan(
     budgets: &Budgets,
     profile: &DeviceProfile,
 ) -> Result<CompiledModel, Error> {
+    plan_with_order(trace, analysis, budgets, profile, None)
+}
+
+/// [`plan`] with an optional frozen Layer 1 [`crate::ClassOrder`]. When
+/// `frozen_order` is `Some`, token-axis row ordering stays locked to the
+/// canonical global order while the [`crate::FallbackTable`] is computed
+/// locally for `profile`.
+pub fn plan_with_order(
+    trace: &Trace,
+    analysis: Analysis,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    frozen_order: Option<&crate::ClassOrder>,
+) -> Result<CompiledModel, Error> {
     let budget = &budgets.tokens;
     let Analysis {
         classes, expert, ..
     } = analysis;
-    // Scheduled by dependencies (`compiler.dag_streams`): each op's lane is
-    // found over one-op regions, then regions break only where lanes change.
+    // Scheduled by dependencies (`compiler.dag_streams`): each op (or top-level
+    // Cover atom) gets its lane over fine regions, then regions break only
+    // where lanes change — never splitting a Cover::span.
     let lanes = if profile.dag_streams {
-        let every: std::collections::BTreeSet<u32> = (0..trace.nodes.len() as u32).collect();
+        let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+        let every: std::collections::BTreeSet<u32> = (0..trace.nodes.len() as u32)
+            .filter(|&j| {
+                j == 0
+                    || cover_of[j as usize].is_none()
+                    || cover_of[j as usize] != cover_of[(j - 1) as usize]
+            })
+            .collect();
         let mut fine = region::coalesce_breaking(trace, &classes, &every)?;
         region::hoist(trace, &mut fine)?;
         let (_, fine_units_of) = unit::partition(&fine)?;
@@ -56,14 +78,29 @@ pub fn plan(
     let concurrency =
         Concurrency::with_pairs(&regions, trace.nodes.len(), streams.pairs.iter().copied());
 
-    let (order, fallback) = layout::seriate(
-        trace,
-        &regions_on(&regions, &units_of, &units, RowAxis::Tokens),
-        &classes,
-        &budget.buckets,
-        budget.max_tokens,
-        profile,
-    );
+    let token_regions = regions_on(&regions, &units_of, &units, RowAxis::Tokens);
+    let (order, fallback) = match frozen_order {
+        Some(frozen) => (
+            frozen.clone(),
+            layout::fallback_for_order(
+                trace,
+                &token_regions,
+                &classes,
+                frozen,
+                &budget.buckets,
+                budget.max_tokens,
+                profile,
+            ),
+        ),
+        None => layout::seriate(
+            trace,
+            &token_regions,
+            &classes,
+            &budget.buckets,
+            budget.max_tokens,
+            profile,
+        ),
+    };
     let patches = axis_plan(
         RowAxis::Patches,
         trace,

@@ -4,18 +4,59 @@ use crate::budget::{Budget, DeviceProfile};
 use crate::compiled::{Lowering, Region};
 
 pub(crate) fn region_us(trace: &Trace, region: &Region, profile: &DeviceProfile) -> f32 {
-    region
-        .nodes
-        .clone()
-        .filter_map(|node| trace.nodes.get(node as usize))
-        .map(|node| profile.family_us.of(&node.op))
-        .sum()
+    if trace.covers.is_empty() {
+        return region
+            .nodes
+            .clone()
+            .filter_map(|node| trace.nodes.get(node as usize))
+            .map(|node| profile.family_us.of(&node.op))
+            .sum();
+    }
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let mut total = 0.0f32;
+    let mut j = region.nodes.start;
+    while j < region.nodes.end {
+        if let Some(cid) = owner.get(j as usize).copied().flatten() {
+            let cover = &trace.covers[cid.0 as usize];
+            if let Some(first) = cover.candidates.first() {
+                total += first.cost_us;
+            } else {
+                total += (cover.span.start..cover.span.end)
+                    .filter_map(|k| trace.nodes.get(k as usize))
+                    .map(|node| profile.family_us.of(&node.op))
+                    .sum::<f32>();
+            }
+            j = cover.span.end.max(j + 1);
+        } else {
+            if let Some(node) = trace.nodes.get(j as usize) {
+                total += profile.family_us.of(&node.op);
+            }
+            j += 1;
+        }
+    }
+    total
 }
 
-fn nodes(region: &Region) -> f32 {
+fn nodes(trace: &Trace, region: &Region) -> f32 {
+    if trace.covers.is_empty() {
+        #[allow(clippy::cast_precision_loss)]
+        return region.nodes.len() as f32;
+    }
+    // Each root Cover counts as 1 launch rather than cover.span.len() launches.
+    let owner = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let mut launches = 0u32;
+    let mut j = region.nodes.start;
+    while j < region.nodes.end {
+        launches += 1;
+        if let Some(cid) = owner.get(j as usize).copied().flatten() {
+            j = trace.covers[cid.0 as usize].span.end.max(j + 1);
+        } else {
+            j += 1;
+        }
+    }
     #[allow(clippy::cast_precision_loss)]
     {
-        region.nodes.len() as f32
+        launches as f32
     }
 }
 
@@ -61,7 +102,7 @@ pub(crate) fn lower(
         if !fat(trace, region, profile) {
             continue;
         }
-        if !profits(nodes(region), 1, profile) {
+        if !profits(nodes(trace, region), 1, profile) {
             continue;
         }
         region.lowering = Lowering::If;
@@ -144,10 +185,10 @@ fn switch_groups(
         if !pairwise_disjoint(regions, &members) {
             continue;
         }
-        let launches: f32 = members.iter().map(|&at| nodes(&regions[at])).sum();
+        let launches: f32 = members.iter().map(|&at| nodes(trace, &regions[at])).sum();
         let widest = members
             .iter()
-            .map(|&at| nodes(&regions[at]))
+            .map(|&at| nodes(trace, &regions[at]))
             .fold(0.0f32, f32::max);
         #[allow(clippy::cast_possible_truncation)]
         if !profits(launches - widest, members.len() as u8, profile) {
@@ -210,6 +251,7 @@ mod tests {
             drafter: None,
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
+            covers: Vec::new(),
         };
         let mut add_val = |def: Def, rows: Dim, width: u64, dtype: Dtype| -> ValueId {
             let id = ValueId(trace.values.len() as u32);
