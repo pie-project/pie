@@ -510,7 +510,7 @@ impl Body<'_, '_> {
         }
         // (a stream unit's mixer output lands at its column roots)
         let after_mixer = !matches!(self.phases.last(), Some(Phase::Mixer { .. }));
-        if tiles && !(after_mixer && self.r.stream) {
+        if (tiles || (!after_mixer && axis == Some(Axis::Col))) && !(after_mixer && self.r.stream) {
             if after_mixer {
                 return Err(format!("{} reads the tiles after their mixer", op.op));
             }
@@ -671,12 +671,19 @@ impl Body<'_, '_> {
                     e.name(),
                     "elemwise.act"
                         | "elemwise.add_bias"
-                        | "elemwise.gate_sigmoid_mul"
+                        | "elemwise.binary"
+                        | "elemwise.cast"
+                        | "elemwise.fill"
+                        | "elemwise.iota"
+                        | "elemwise.peer"
+                        | "elemwise.reduce"
                         | "elemwise.residual_add"
                         | "elemwise.rmsnorm"
                         | "elemwise.rmsnorm_gated"
                         | "elemwise.rmsnorm_gated_by"
                         | "elemwise.rope"
+                        | "elemwise.select"
+                        | "elemwise.unary"
                 ) =>
             {
                 self.elementwise(op, &acts, &outs)

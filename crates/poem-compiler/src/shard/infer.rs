@@ -532,7 +532,7 @@ impl<'r, 't> Walk<'r, 't> {
             poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { into, .. }) => *into,
             _ => None,
         };
-        if !matches!(rule, Rule::Linear { .. }) {
+        if !matches!(rule, Rule::Linear { .. } | Rule::Fill) {
             for v in &ins {
                 if Some(*v) != into {
                     self.reduce(*v);
@@ -540,6 +540,7 @@ impl<'r, 't> Walk<'r, 't> {
             }
         }
         let held = match rule {
+            Rule::Fill => vec![Held::Whole; outs.len()],
             Rule::Groups => {
                 // Group indices read no value; they follow whatever the
                 // grouped product groups.
@@ -782,7 +783,9 @@ impl<'r, 't> Walk<'r, 't> {
         // nonlinearity. A share beside a whole value, or a cache held
         // otherwise, is put back itself.
         let summed = sums(&helds);
-        let unlike = helds.iter().any(|h| !matches!(h, Held::Split(_)));
+        let unlike = followed.iter().zip(&helds).any(|((_, v), h)| {
+            !matches!(h, Held::Split(_)) && !(*h == Held::Whole && self.width(*v) == Some(1))
+        });
         let refused = split && unlike || reads_cache && !heads.cache.allows(cut, split);
         let held = if !summed.is_empty() && !AFFINE.contains(&op.name()) {
             self.reject(&summed)

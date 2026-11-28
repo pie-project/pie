@@ -47,6 +47,9 @@ pub(super) enum Rule {
     /// rank reduces its local slice and emits `Dist::Partial` (which downstream
     /// whole consumers reduce with `Collective::AllReduce`).
     ReduceSum,
+    /// A replicated constant scalar (`Fill { width: 1, .. }`): depends only on
+    /// `like`'s row count (never forces `like` to be gathered or reduced).
+    Fill,
 }
 
 /// An op whose `follow` inputs are split by head or channel, every output
@@ -125,7 +128,7 @@ fn heads(name: &str) -> Option<Heads> {
     Some(match name {
         "elemwise.act" | "elemwise.rope_axes" | "gather.rows" | "gather.pack_rows"
         | "gather.unpack_rows" | "linear.relu2" => Heads::of(&["x"], &[]),
-        "elemwise.gate_sigmoid_mul" | "elemwise.rmsnorm_gated" => Heads::of(&["x", "gate"], &[]),
+        "elemwise.rmsnorm_gated" => Heads::of(&["x", "gate"], &[]),
         "elemwise.rmsnorm_gated_by" => Heads::of(&["x", "gate"], &["heads"]),
         // q, and k where the rotation turns one.
         "elemwise.rope" => Heads::of(&["q", "k"], &[]),
@@ -142,7 +145,6 @@ fn heads(name: &str) -> Option<Heads> {
         "attn.sink" => Heads::of(&["o", "lse"], &[]),
         // A window over a cache every head reads, each head with its sink.
         "attn.window_sink" => Heads::of(&["q"], &[]).cache(Cache::SplitOrWhole),
-        "attn.merge_lse" => Heads::of(&["o1", "lse1", "o2", "lse2"], &["heads"]),
         "attn.pool_lse" => Heads::of(&["q"], &["heads"]),
         // k and v, or the one plane a shared pool reads as both.
         "attn.kv_append" => Heads::of(&["k", "v"], &[])
@@ -265,6 +267,9 @@ pub(super) fn rule(op: &Operation) -> Rule {
     }
     if let Operation::Elemwise(Elemwise::Cast { .. }) = op {
         return Rule::Linear { follow: &["x"] };
+    }
+    if let Operation::Elemwise(Elemwise::Fill { width: 1, .. }) = op {
+        return Rule::Fill;
     }
     if let Operation::Elemwise(Elemwise::Reduce {
         op: reduce_op,
@@ -530,6 +535,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 vec![Dist::Whole; outs.len()]
             }
         }
+        Rule::Fill => vec![Dist::Whole; outs.len()],
         Rule::ReduceSum => {
             at.whole_except(pass, &["x"])?;
             let x = at.one("x").expect("a reduce reads x");
