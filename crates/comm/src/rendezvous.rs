@@ -1,9 +1,8 @@
 //! Stage-scoped distributed EP rendezvous state machine and client trait (Rev 7 §3.4).
 //!
-//! Replaces the single-process `Mutex`/`Condvar` `Rendezvous` in
-//! `engine-cuda/src/lockstep.rs` with a transport-agnostic, stage-scoped
-//! state machine that composes with PP and TP and prevents straggler deadlocks
-//! via bounded grace-window demotion (`busy[r] = arrived[r].is_some()`).
+//! Provides a transport-agnostic, stage-scoped rendezvous state machine that
+//! composes with PP and TP and prevents straggler deadlocks via bounded
+//! grace-window demotion (`busy[r] = arrived[r].is_some()`).
 
 use poem_ir::CommId;
 use serde::{Deserialize, Serialize};

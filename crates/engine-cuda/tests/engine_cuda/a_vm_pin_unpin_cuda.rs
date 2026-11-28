@@ -171,8 +171,8 @@ fn run_vm_suite(
         Shard::local(adapter)
     };
 
-    let evicted_log: Arc<Mutex<Vec<(PageKind, Vec<u32>)>>> = Arc::new(Mutex::new(Vec::new()));
-    let cap_log: Arc<Mutex<Vec<(u32, u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+    let evicted_log = Arc::new(Mutex::new(Vec::<(PageKind, Vec<u32>)>::new()));
+    let cap_log = Arc::new(Mutex::new(Vec::<(u32, u32, u32)>::new()));
     let ev_clone = Arc::clone(&evicted_log);
     let cap_clone = Arc::clone(&cap_log);
     shard.set_event_sink(Arc::new(move |ev| match ev {
@@ -241,7 +241,7 @@ fn run_vm_suite(
 
     let mut held = 6u32;
     let mut next_tok = direct_tokens_seq[0];
-    for step_idx in 1..=4 {
+    for (step_idx, expected) in direct_logits_seq.iter().enumerate().take(5).skip(1) {
         let l = step_logits(
             &mut shard,
             kv_shape,
@@ -251,7 +251,7 @@ fn run_vm_suite(
             held,
             lane_a_pages.clone(),
         );
-        for (i, (&a, &b)) in l.iter().zip(&direct_logits_seq[step_idx]).enumerate() {
+        for (i, (&a, &b)) in l.iter().zip(expected).enumerate() {
             assert_eq!(
                 a.to_bits(),
                 b.to_bits(),
@@ -368,7 +368,7 @@ fn run_vm_suite(
     assert!(achieved >= 64, "achieved rung {achieved} < 64");
 
     // Continue decoding 4 more steps and verify 100% bitwise match against direct Cuda!
-    for step_idx in 6..=9 {
+    for (step_idx, expected) in direct_logits_seq.iter().enumerate().take(10).skip(6) {
         let l = step_logits(
             &mut shard,
             kv_shape,
@@ -378,7 +378,7 @@ fn run_vm_suite(
             held,
             lane_a_pages.clone(),
         );
-        for (i, (&a, &b)) in l.iter().zip(&direct_logits_seq[step_idx]).enumerate() {
+        for (i, (&a, &b)) in l.iter().zip(expected).enumerate() {
             assert_eq!(
                 a.to_bits(),
                 b.to_bits(),

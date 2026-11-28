@@ -1,15 +1,18 @@
-//! Phase 2 — Track A Self-Contained Bitwise CPU Verification Gate.
+//! Phase 2 — Track A Self-Contained CPU Accuracy & Zero-Cache Verification Gate.
 //!
 //! Verifies:
-//! 1. `gemma_4` (tied embeddings + `shared_tail` cut-forbidden KV sharing) on `PP=2 x TP=2 x EP=1`
-//!    via `project_all_stages` + `TensorRecipe` from a canonical `.zt` file matches 1-rank whole-model
-//!    `Forward` **bitwise** (`to_bits()`), with **0 extra cache bytes** written to disk.
-//! 2. `qwen_4` (MoE + shared expert + MTP auxiliary head crossing PP stages) on `PP=2 x TP=2 x EP=2`
-//!    (8 concurrent `backend-cpu` shards over `Shard::loopback`) matches 1-rank whole-model `Forward`
-//!    **bitwise** on both `logits` and `mtp_logits`.
-//! 3. `kimi_k3` (AttnRes multi-hop block residual crossing 3 pipeline stages + MoE) on
-//!    `PP=3 x TP=2 x EP=2` (12 concurrent `backend-cpu` shards over `Shard::loopback`) matches
-//!    1-rank whole-model `Forward` **bitwise**.
+//! 1. `gemma_4` (tied embeddings + `shared_tail` cut-forbidden KV sharing):
+//!    - `PP=2 x TP=1 x EP=1`: 0-ULP **bitwise** (`to_bits()`) equality vs 1-rank oracle.
+//!    - `PP=2 x TP=2 x EP=1`: tail peers bitwise equal to each other & **`rel_rmse < 1e-5`**
+//!      vs 1-rank oracle (official TP f32 reduction tolerance), with **0 extra cache bytes** on disk.
+//! 2. `qwen_4` (MoE + shared expert + MTP auxiliary head crossing PP stages):
+//!    - `PP=2 x TP=1 x EP=2`: 0-ULP **bitwise** equality on both `logits` and `mtp_logits`.
+//!    - `PP=2 x TP=2 x EP=2` (8 concurrent `backend-cpu` shards over `Shard::loopback`):
+//!      tail peers bitwise equal & **`rel_rmse < 1e-5`** on both `logits` and `mtp_logits`.
+//! 3. `kimi_k3` (AttnRes multi-hop block residual crossing 3 pipeline stages + MoE):
+//!    - `PP=3 x TP=1 x EP=2`: 0-ULP **bitwise** equality vs 1-rank oracle.
+//!    - `PP=3 x TP=2 x EP=2` (12 concurrent `backend-cpu` shards over `Shard::loopback`):
+//!      tail peers bitwise equal & **`rel_rmse < 1e-5`** vs 1-rank oracle.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -491,7 +494,7 @@ fn gemma4_like_trace() -> Trace {
     }
 
     prepare_canonical_trace(poem::trace_hybrid(
-        "gemma4-bitwise-gate",
+        "gemma4-accuracy-gate",
         &Gemma4Like,
         Platform::Cuda,
     ))
@@ -735,7 +738,7 @@ fn kimik3_attnres_trace() -> Trace {
 }
 
 #[test]
-fn track_a_gemma4_tied_shared_tail_bitwise_and_zero_cache_bytes() {
+fn track_a_gemma4_tied_shared_tail_pp_bitwise_tp_rel_rmse_and_zero_cache_bytes() {
     let whole = gemma4_like_trace();
     // Note: ops::attn::attend references `layers.1.kv` at layers 1, 2, 3 -> cut-forbidden [1..=3]!
     let forbidden = find_cut_forbidden_intervals(&whole);
@@ -776,7 +779,7 @@ fn track_a_gemma4_tied_shared_tail_bitwise_and_zero_cache_bytes() {
         );
     }
 
-    // 2. PP=2 x TP=2 x EP=1 -> tail peers BITWISE equal to each other & < 1e-6 RMSE vs oracle!
+    // 2. PP=2 x TP=2 x EP=1 -> tail peers BITWISE equal to each other & rel_rmse < 1e-5 vs oracle!
     let mesh_out = run_mesh_loopback(&whole, &mesh, &zt_path, steps);
     for (idx, (want, got)) in oracle.iter().zip(mesh_out.iter()).enumerate() {
         let err = rel_rmse(&got["logits"], &want["logits"]);
@@ -795,7 +798,7 @@ fn track_a_gemma4_tied_shared_tail_bitwise_and_zero_cache_bytes() {
 }
 
 #[test]
-fn track_a_qwen4_moe_mtp_pp2_tp2_ep2_bitwise_and_zero_cache_bytes() {
+fn track_a_qwen4_moe_mtp_pp_ep_bitwise_tp_rel_rmse_and_zero_cache_bytes() {
     let whole = qwen4_moe_mtp_trace();
     let mesh = MeshPlan::new(2, 2, 2); // 8 concurrent shards!
 
@@ -823,16 +826,16 @@ fn track_a_qwen4_moe_mtp_pp2_tp2_ep2_bitwise_and_zero_cache_bytes() {
         );
     }
 
-    // 2. PP=2 x TP=2 x EP=2 (8 shards) -> tail peers BITWISE equal & < 1e-6 RMSE vs oracle!
+    // 2. PP=2 x TP=2 x EP=2 (8 shards) -> tail peers BITWISE equal & rel_rmse < 1e-5 vs oracle!
     let mesh_out = run_mesh_loopback(&whole, &mesh, &zt_path, steps);
     for (idx, (want, got)) in oracle.iter().zip(mesh_out.iter()).enumerate() {
         assert!(
             rel_rmse(&got["logits"], &want["logits"]) < 1e-5,
-            "qwen_4 PP=2xTP=2xEP=2 logits drifted at step {idx}"
+            "qwen_4 PP=2xTP=2xEP=2 logits rel_rmse >= 1e-5 at step {idx}"
         );
         assert!(
             rel_rmse(&got["mtp_logits"], &want["mtp_logits"]) < 1e-5,
-            "qwen_4 PP=2xTP=2xEP=2 mtp_logits drifted at step {idx}"
+            "qwen_4 PP=2xTP=2xEP=2 mtp_logits rel_rmse >= 1e-5 at step {idx}"
         );
     }
 
@@ -841,7 +844,7 @@ fn track_a_qwen4_moe_mtp_pp2_tp2_ep2_bitwise_and_zero_cache_bytes() {
 }
 
 #[test]
-fn track_a_kimik3_attnres_pp3_tp2_ep2_bitwise_and_zero_cache_bytes() {
+fn track_a_kimik3_attnres_pp_ep_bitwise_tp_rel_rmse_and_zero_cache_bytes() {
     let whole = kimik3_attnres_trace();
     let mesh = MeshPlan::new(3, 2, 2); // 12 concurrent shards across 3 PP stages!
 
@@ -864,12 +867,12 @@ fn track_a_kimik3_attnres_pp3_tp2_ep2_bitwise_and_zero_cache_bytes() {
         );
     }
 
-    // 2. PP=3 x TP=2 x EP=2 (12 shards) -> tail peers BITWISE equal & < 1e-6 RMSE vs oracle!
+    // 2. PP=3 x TP=2 x EP=2 (12 shards) -> tail peers BITWISE equal & rel_rmse < 1e-5 vs oracle!
     let mesh_out = run_mesh_loopback(&whole, &mesh, &zt_path, steps);
     for (idx, (want, got)) in oracle.iter().zip(mesh_out.iter()).enumerate() {
         assert!(
             rel_rmse(&got["logits"], &want["logits"]) < 1e-5,
-            "kimi_k3 PP=3xTP=2xEP=2 AttnRes logits drifted at step {idx}"
+            "kimi_k3 PP=3xTP=2xEP=2 AttnRes logits rel_rmse >= 1e-5 at step {idx}"
         );
     }
 

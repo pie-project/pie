@@ -823,12 +823,6 @@ pub struct EngineConfig {
     /// Pipeline stages the model is partitioned across (`P >= 1`).
     #[serde(default = "default_pp_size")]
     pub pipeline_parallel_size: u32,
-    /// Ranks a MoE model's routed experts spread across, each rank one
-    /// device running its own requests (attention data-parallel, experts
-    /// expert-parallel). Must equal the device list; tensor parallelism
-    /// beside it is not served yet.
-    #[serde(default = "default_ep_size")]
-    pub expert_parallel_size: u32,
     /// Slots each expert-parallel rank holds past its share of a MoE layer's
     /// experts, which the busiest experts' replicas fill.
     #[serde(default)]
@@ -1129,9 +1123,6 @@ fn default_pp_size() -> u32 {
 }
 fn default_measure() -> bool {
     true
-}
-fn default_ep_size() -> u32 {
-    1
 }
 /// Accept either a single string or a list of strings.
 fn deserialize_string_or_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>

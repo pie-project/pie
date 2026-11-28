@@ -60,7 +60,6 @@ pub(crate) fn load_model_engines(
             e.tensor_parallel_size as usize
         };
         let pp_degree = e.pipeline_parallel_size.max(1) as usize;
-        let ep_degree = e.expert_parallel_size as usize;
         #[cfg(feature = "net")]
         let is_cpu = flavor == Flavor::Cpu;
         #[cfg(not(feature = "net"))]
@@ -68,35 +67,19 @@ pub(crate) fn load_model_engines(
         let topology = if is_cpu {
             vec![vec![0]]
         } else {
-            crate::backend::calculate_topology(
-                world_size,
-                if ep_degree > 1 { 1 } else { tp_degree },
-                ep_degree,
-            )
-            .with_context(|| format!("model {:?} topology", m.name))?
+            crate::backend::calculate_topology(world_size, tp_degree)
+                .with_context(|| format!("model {:?} topology", m.name))?
         };
-        #[allow(unreachable_patterns)]
-        if ep_degree > 1 {
-            match flavor {
-                #[cfg(feature = "engine-cuda")]
-                Flavor::Cuda => {}
-                _ => anyhow::bail!(
-                    "model {:?}: expert_parallel_size = {ep_degree} is only served on cuda",
-                    m.name,
-                ),
-            }
-        }
 
         #[allow(unreachable_patterns)]
         if tp_degree > 1 {
             match flavor {
-                #[cfg(feature = "engine-cuda")]
-                Flavor::Cuda => {}
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
                 _ => anyhow::bail!(
-                    "model {:?}: tensor_parallel_size={tp_degree} is only \
-                     supported for cuda or cpu",
+                    "model {:?}: tensor_parallel_size={tp_degree} uses the distributed \
+                     ShardGroup path (multi-GPU CUDA ShardGroup hardware pending; legacy \
+                     in-process Group removed)",
                     m.name,
                 ),
             }
@@ -130,40 +113,7 @@ pub(crate) fn load_model_engines(
             .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
         let snapshot_dir = resolved_model.path().to_path_buf();
         let mut group_engines: Vec<GroupEngine> = Vec::with_capacity(topology.len());
-        #[cfg(feature = "engine-cuda")]
-        if ep_degree > 1 {
-            let mut residency = user_cfg.engine.memory.residency();
-            residency.kv_seats = user_cfg
-                .runtime
-                .max_concurrent_processes
-                .and_then(|n| u32::try_from(n).ok());
-            residency.kv_export = user_cfg.offload.transfer == crate::config::OffloadTransfer::Nixl;
-            let devices: Vec<usize> = topology.iter().flatten().copied().collect();
-            let rank_opts = cuda_rank_options(user_cfg, 0, &devices, &embedded_base_opts)?;
-            let overrides = runtime::engine::load::Overrides {
-                expert_replicas: Some(e.expert_replicas),
-                ..m.overrides()?
-            };
-            group_engines = crate::backend::create_engine_lockstep(
-                &rank_opts,
-                &snapshot_dir,
-                home,
-                u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
-                residency,
-                e.max_context,
-                &overrides,
-            )
-            .with_context(|| {
-                format!(
-                    "opening model {:?} on {ep_degree} expert-parallel ranks",
-                    m.name
-                )
-            })?;
-        }
         for (group_idx, group) in topology.iter().enumerate() {
-            if ep_degree > 1 {
-                break;
-            }
             // The default swap tiers hold every seat the runtime admits.
             let mut residency = user_cfg.engine.memory.residency();
             residency.kv_seats = user_cfg
@@ -433,30 +383,6 @@ fn create_engine_group(
     opened: Option<runtime::engine::EngineBox>,
 ) -> Result<GroupEngine> {
     let m = &cfg.model;
-    #[cfg(feature = "engine-cuda")]
-    {
-        if flavor == Flavor::Cuda && tp_degree > 1 {
-            let rank_opts = cuda_rank_options(cfg, group_idx, group, base_opts)?;
-            return crate::backend::create_engine_backend_group(
-                &rank_opts,
-                snapshot_dir,
-                home,
-                group_idx,
-                frames_in_flight,
-                residency.clone(),
-                cfg.engine.max_context,
-                &m.overrides()?,
-            )
-            .with_context(|| {
-                format!(
-                    "creating cuda TP engine group for model {:?} group {group_idx}",
-                    m.name,
-                )
-            });
-        }
-    }
-
-    #[cfg(not(feature = "engine-cuda"))]
     let _ = (flavor, tp_degree);
 
     let first_engine_idx = group.first().copied().ok_or_else(|| {
@@ -511,32 +437,6 @@ fn apply_embedded_verbose(options: &mut EngineOptions, verbose: bool) {
 
     #[cfg(not(feature = "engine-cuda"))]
     let _ = (options, verbose);
-}
-
-#[cfg(feature = "engine-cuda")]
-fn cuda_rank_options(
-    cfg: &config::Config,
-    group_idx: usize,
-    group: &[usize],
-    base_opts: &EngineOptions,
-) -> Result<Vec<EngineOptions>> {
-    let mut rank_opts = Vec::with_capacity(group.len());
-    for &rank_engine_idx in group {
-        let rank_engine = group_engine(&cfg.engine, group_idx, rank_engine_idx)?;
-        #[allow(
-            unreachable_patterns,
-            reason = "`EngineOptions` has one variant in a CUDA-only build"
-        )]
-        match base_opts {
-            EngineOptions::Cuda(opts) => {
-                let mut o = opts.clone();
-                o.device = rank_engine;
-                rank_opts.push(EngineOptions::Cuda(o));
-            }
-            _ => unreachable!("flavor checked before building cuda rank options"),
-        }
-    }
-    Ok(rank_opts)
 }
 
 fn group_engine(e: &config::EngineConfig, group_idx: usize, engine_idx: usize) -> Result<String> {

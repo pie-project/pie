@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use checkpoint::contract::ModelContract;
 use engine::Engine;
-use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
 use poem_ir::{ParamSource, Trace};
@@ -182,11 +181,7 @@ pub fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String>
         .map_err(|why| why.to_string())
 }
 
-pub fn request(trace: &Trace, checkpoint: &Path) -> LoadRequest {
-    request_under(trace, checkpoint, allowance())
-}
-
-/// [`request`] under `device`.
+/// [`LoadRequest`] under `device`.
 fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) -> LoadRequest {
     LoadRequest {
         trace: trace.clone(),
@@ -279,30 +274,4 @@ pub fn checkpoint(whole: &Trace, tag: &str) -> (Scratch, std::path::PathBuf) {
     let path = dir.join("micro.zt");
     write_checkpoint(&path, whole);
     (Scratch(dir), path)
-}
-
-pub fn step(slot: u32, word: u64, tokens: &[u32]) -> Step {
-    Step {
-        lanes: vec![Lane {
-            slot,
-            word,
-            tokens: tokens.to_vec(),
-            readout: Readout::Last,
-            ..Lane::default()
-        }],
-        attachments: Vec::new(),
-        media: Vec::new(),
-        voxels: Vec::new(),
-        shape: None,
-    }
-}
-
-/// One step's last-row logits, submitted and settled.
-pub fn answer(engine: &mut dyn Engine, step: &Step) -> Vec<f32> {
-    let mut ticket = engine
-        .submit(&FrameSubmission::of(step.clone()))
-        .expect("the frame fires");
-    engine.settle_frame(&mut ticket).expect("the frame settles");
-    let readout = &ticket.steps[0].readouts[0];
-    readout.values.clone()
 }

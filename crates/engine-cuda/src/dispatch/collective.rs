@@ -35,7 +35,7 @@ impl Run<'_> {
                 "the ranks' score rows lie in each capturing lane's reader, not in the arena, \
                  and this backend has no sum through the row tables yet",
             )),
-            Collective::AllReduce { buf, buf_out: _, .. } => {
+            Collective::AllReduce { buf, .. } => {
                 collective::all_reduce(self.ctx(), &mut self.tensor(*buf))
             }
             Collective::AllGather { x, y, .. } => {

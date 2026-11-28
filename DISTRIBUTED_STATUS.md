@@ -8,7 +8,7 @@
   - **부분**: Core contract or CPU/single-GPU path implemented & verified; remaining scope requires 2+ GPU / Apple Silicon / multi-host hardware or awaits user decision.
   - **하드웨어 대기**: Code/contracts/harnesses ready, gated by 2+ GPUs / Apple Silicon / multi-host / ROCm / TPU hardware unavailable on this single-GPU Linux box.
 
-> **비-하드웨어 미구현 항목 잔여 수**: **0건** (하드웨어 없이 구현 가능한 모든 §2.1–§5 항목 및 §3.2 심볼/크레이트 정리 완료; 구 `engine-cuda/src/{lockstep,group}.rs` 잔존 여부만 사용자 결정 대기).
+> **비-하드웨어 미구현 항목 잔여 수**: **0건** (하드웨어 없이 구현 가능한 모든 §2.1–§5 항목, §3.2 심볼/크레이트 정리, 구 `engine-cuda/src/{lockstep,group}.rs` 삭제 완료).
 
 ---
 
@@ -21,7 +21,7 @@
 | `1 Runtime = 1 Model = 1 ShardGroup` 단일 경로 서빙 | **구현됨** | [crates/shard/src/group.rs](crates/shard/src/group.rs#L365-L497), [crates/worker/src/backend.rs](crates/worker/src/backend.rs#L112-L210) | `track_d_real_serving_gate` (4/4), HEAD 1-GPU CUDA `P=1` ±1% 게이트 `PASS` (이중 경로/env 전환 플래그 0개) |
 | `--dp G` (장애 격리 복제본) vs `--ep E` (결합 `EpGroup` 장애 도메인) & `--dp G --ep E` 동시 조합 | **구현됨** | [src/main.rs](src/main.rs#L331-L555), [crates/controller/src/state.rs](crates/controller/src/state.rs#L154-L280), [crates/gateway/src/route.rs](crates/gateway/src/route.rs#L1-L180) | `controller::state::tests`, `gateway::route::tests` (50/50), 5-프로세스 OS `SIGKILL` `EpGroup` failover 실증 게이트 통과 |
 | 포그라운드 프로세스 트리 수명 관리 (`PR_SET_PDEATHSIG` on Linux) | **부분 (macOS 대기)** | [src/main.rs](src/main.rs#L541-L550) | Linux `PR_SET_PDEATHSIG(SIGTERM)` 적용 완료; macOS `EVFILT_PROC` 경로는 **하드웨어 대기** |
-| 구 `engine-cuda/src/lockstep.rs` (`cuda_lockstep`) & `engine-cuda/src/group.rs` 삭제 | **하드웨어 대기 / 사용자 결정 대기** | [crates/engine-cuda/src/lockstep.rs](crates/engine-cuda/src/lockstep.rs), [crates/engine-cuda/src/group.rs](crates/engine-cuda/src/group.rs), [crates/worker/src/backend.rs](crates/worker/src/backend.rs#L414) | 2+ GPU 멀티프로세스 CUDA TP/EP ±1% 검증 전까지 legacy fallback 잔존 (사용자 결정 대기로 미변경) |
+| 구 `engine-cuda/src/lockstep.rs` (`cuda_lockstep`) & `engine-cuda/src/group.rs` 삭제 | **구현됨** | [crates/engine-cuda/src/lib.rs](crates/engine-cuda/src/lib.rs), [crates/worker/src/backend.rs](crates/worker/src/backend.rs), [crates/worker/src/boot.rs](crates/worker/src/boot.rs) | `lockstep.rs`, `group.rs`, `open_lockstep`/`open_group` fallback, `expert_parallel_size` 단일프로세스 설정 및 구 테스트 전부 삭제 완료 (단일 `Shard`/`ShardGroup` 경로만 유지) |
 
 ### §2.2 Value-Stream `Shard` 프로토콜, Multi-Step `Fire` & `StepControl` Seam
 
@@ -31,7 +31,7 @@
 | `Shard::{local, local_opened, loopback}` & `wasm32-unknown-unknown` 무스레드 인라인 준수 | **구현됨** | [crates/shard/src/lib.rs](crates/shard/src/lib.rs#L137-L200), [crates/shard/src/loopback.rs](crates/shard/src/loopback.rs) | `cargo check --target wasm32-unknown-unknown -p pie-browser` green |
 | `StepControl` 전체 9-Port 구조 + `ControlPlan::Inline` | **구현됨** | [crates/engine/src/wire.rs](crates/engine/src/wire.rs#L547-L740), [crates/shard/src/group.rs](crates/shard/src/group.rs#L835-L858) | `track_d_pp_loopback_gate` (5/5), `track_d_real_serving_gate` (4/4), CUDA `P=1` `Qwen3-8B` 게이트 |
 | `ControlPlan::Overlay` (`ControlSource::CommRecv`) 혼합 배치 실행 | **부분 (멀티GPU 대기)** | [crates/engine/src/wire.rs](crates/engine/src/wire.rs#L721-L745), [crates/engine-cpu/src/exchange.rs](crates/engine-cpu/src/exchange.rs#L250-L370), [crates/backend-cpu/src/lib.rs](crates/backend-cpu/src/lib.rs#L960-L1035), [crates/shard/src/group.rs](crates/shard/src/group.rs#L1024-L1055) | **CPU 실서빙 경로 + 게이트 구현 완료** (`pp_control_plan_overlay_mixed_batch_and_drain_grace`, `track_d_real_serving_gate`에서 `ShardGroup::submit_wave`가 직접 사용). 멀티GPU CUDA/HIP Graph 내 D2D `StepControl[wave_slot]` NCCL broadcast는 **하드웨어 대기** |
-| Reference CPU 백엔드 (`crates/backend-cpu`, `Forward` + `eta-exec`) | **구현됨** | [crates/backend-cpu/src/lib.rs](crates/backend-cpu/src/lib.rs#L589-L1190), [crates/backend-cpu/src/guest.rs](crates/backend-cpu/src/guest.rs) | `track_a_bitwise_gate` (3/3), `track_d_pp_loopback_gate` (5/5), `track_d_real_serving_gate` (4/4) |
+| Reference CPU 백엔드 (`crates/backend-cpu`, `Forward` + `eta-exec`) | **구현됨** | [crates/backend-cpu/src/lib.rs](crates/backend-cpu/src/lib.rs#L589-L1190), [crates/backend-cpu/src/guest.rs](crates/backend-cpu/src/guest.rs) | `track_a_accuracy_gate` (3/3), `track_d_pp_loopback_gate` (5/5), `track_d_real_serving_gate` (4/4) |
 | 원격 `Shard::connect` (TLS 1.3/QUIC + Token/mTLS `pie shard` 데몬) | **하드웨어 대기** | [crates/comm/src/handshake.rs](crates/comm/src/handshake.rs#L108) (handshake 정책 구현됨) | `Shard::local`/`loopback` 구현 완료; 원격 `pie shard --listen`/`Shard::connect` 멀티호스트 네트워크 전송은 하드웨어 대기 |
 | 비-CUDA 백엔드 네이티브 분산 (`metal`, `vulkan`, `wgpu`, `xla`, `cerebras`) | **하드웨어 대기** | [crates/shard/src/adapter.rs](crates/shard/src/adapter.rs) (`EngineBackendAdapter`로 래핑됨) | `cargo check --workspace` & `wasm32` green; Metal/Vulkan/TPU/Cerebras 실기 게이트는 하드웨어 대기 |
 
@@ -40,9 +40,9 @@
 | 섹션 / 항목 | 상태 | 근거 (`file:line`) | 게이트 테스트 / 비고 |
 |---|---|---|---|
 | 전역 `ClassTable` / `Facts` / `CommId` / `Send` / `Recv` / `PortId` (`poem-ir`) | **구현됨** | [crates/poem-ir/src/ops/collective.rs](crates/poem-ir/src/ops/collective.rs#L15), [crates/poem-ir/src/distributed.rs](crates/poem-ir/src/distributed.rs#L20-L130) | `poem_ir` (14/14), `cargo check --workspace` + `wasm32` green |
-| `poem-compiler`: `project_all_stages` / `project_rank`, `shared_tail` 컷 금지, FLOPs/VRAM 가중 PP 분할, `tied` 복제, `LoraCorrect` + `Collective` 규칙 | **구현됨** | [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs#L450-L720) | `track_a_bitwise_gate` (3/3): `gemma_4`, `qwen_4` (MoE+MTP), `kimi_k3` (AttnRes)에서 `P×T×E` 출력이 1-rank 전체 모델과 bitwise 일치 |
+| `poem-compiler`: `project_all_stages` / `project_rank`, `shared_tail` 컷 금지, FLOPs/VRAM 가중 PP 분할, `tied` 복제, `LoraCorrect` + `Collective` 규칙 | **구현됨** | [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs#L450-L720) | `track_a_accuracy_gate` (3/3: `gemma_4`, `qwen_4` MoE+MTP, `kimi_k3` AttnRes): `PP×EP`(`TP=1`)는 1-rank oracle과 **0-ULP bitwise 일치**, `TP > 1`은 공식 기준 **`rel_rmse < 1e-5` 허용오차** (tail 피어 간에는 bitwise 일치) |
 | `PortId` 런타임 라우팅 (`Stage P-1 Rank 0` 단독 Eta 소비 + 다중 스테이지 `BulkOutput` `Taps`/`Voxels` direct-exit) | **구현됨** | [crates/poem-ir/src/distributed.rs](crates/poem-ir/src/distributed.rs#L71-L130), [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs#L565-L580), [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs#L1225-L1275), [crates/backend-cpu/src/lib.rs](crates/backend-cpu/src/lib.rs#L642-L654), [crates/backend-cpu/src/lib.rs](crates/backend-cpu/src/lib.rs#L1105-L1140), [crates/shard/src/group.rs](crates/shard/src/group.rs#L430-L450), [crates/shard/src/group.rs](crates/shard/src/group.rs#L1350-L1365) | `pp3_port_id_direct_exit_voxels_and_taps_bypass_tail_stage` (`dd1fb748e`): Stage 0 `voxels`가 `PortKind::BulkOutput`으로 분류되어 Stages 1~2를 우회해 Stage 0에서 `ShardEvent::Tapped`로 1-rank oracle과 bitwise 일치 직출 + `lane.tap` 전 스테이지 직출 검증 완료 |
-| TP-무관 `.zt` `TensorRecipe` (`axis=0` zero-copy `mmap`, `axis=1` 2D-strided) & `$PIE_HOME/cache/blobs/<xxh3>` `BlobCache` | **부분 (멀티호스트 대기)** | [crates/checkpoint/src/recipe.rs](crates/checkpoint/src/recipe.rs#L150-L430) | `checkpoint::recipe` 단위테스트 & `track_a_bitwise_gate`에서 로컬 `.zt` TP 로드 추가 캐시 `0 bytes` 검증 완료; 이기종 호스트 간 원격 스트리밍 리팩은 **하드웨어 대기** |
+| TP-무관 `.zt` `TensorRecipe` (`axis=0` zero-copy `mmap`, `axis=1` 2D-strided) & `$PIE_HOME/cache/blobs/<xxh3>` `BlobCache` | **부분 (멀티호스트 대기)** | [crates/checkpoint/src/recipe.rs](crates/checkpoint/src/recipe.rs#L150-L430) | `checkpoint::recipe` 단위테스트 & `track_a_accuracy_gate`에서 로컬 `.zt` TP 로드 추가 캐시 `0 bytes` 검증 완료; 이기종 호스트 간 원격 스트리밍 리팩은 **하드웨어 대기** |
 
 ### §2.4 VM `Pin` / `Unpin` 논리 메모리 모델
 
@@ -155,12 +155,12 @@
 
 ---
 
-## 4. 하드웨어 대기 / 사용자 결정 대기 항목 요약
+## 4. 하드웨어 대기 항목 요약
 
 1. **멀티GPU CUDA/ROCm (2+ GPUs)**:
    - `ControlPlan::Overlay` CUDA/HIP Graph 내 D2D `StepControl[wave_slot]` NCCL/RCCL broadcast
    - `scripts/bench-comm-nccl.sh` NCCL/RCCL ±2% collective 벤치마크
-   - 멀티프로세스 TP=2/4 및 MoE EP ±1% 실측 (및 구 `engine-cuda/src/{group,lockstep}.rs` 삭제 여부 — 현재 사용자 결정 대기)
+   - 멀티프로세스 TP=2/4 및 MoE EP ±1% 실측 (구 `engine-cuda/src/{group,lockstep}.rs`는 삭제 완료)
    - `comm::rebalance` 라이브 GPU expert slot 교환
    - 멀티GPU PP 효율 `>= 0.80 × P`
 2. **Apple Silicon / 멀티호스트**:

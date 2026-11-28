@@ -76,15 +76,10 @@ pub struct Cuda {
     /// This rank's place in its expert-parallel group (`size` 1 outside
     /// one): which experts' planes its banks load.
     expert: World,
-    /// Run between a load's staging and its arming: an expert-parallel
-    /// group wires its ranks there, since arming fires their collectives.
-    before_arming: Option<BeforeArming>,
     /// A weight reload failed partway: the weights are part old, part new,
     /// and nothing fires until a reload lands whole.
     torn: bool,
 }
-
-pub(crate) type BeforeArming = Box<dyn FnMut(&mut Shell) -> std::result::Result<(), String> + Send>;
 
 impl Cuda {
     #[must_use]
@@ -107,19 +102,8 @@ impl Cuda {
             adapters: BTreeMap::new(),
             replay: None,
             expert: World::default(),
-            before_arming: None,
             torn: false,
         }
-    }
-
-    pub(crate) fn before_arming(&mut self, hook: BeforeArming) {
-        self.before_arming = Some(hook);
-    }
-
-    /// Places this engine at `rank` of an expert-parallel group of `size`,
-    /// before it loads.
-    pub(crate) fn set_expert_rank(&mut self, rank: u32, size: u32) {
-        self.expert = World { rank, size };
     }
 
     #[must_use]
@@ -221,73 +205,6 @@ impl Cuda {
                 self.boot.world.size,
             )
         }
-    }
-
-    /// A frame an expert-parallel rank brings to its group: validated, its
-    /// id minted, and the token bucket each of its steps needs. A step the
-    /// replay would split fires twice, which the group's other ranks would
-    /// not match: refused.
-    pub(crate) fn lockstep_frame(
-        &mut self,
-        frame: &FrameSubmission,
-    ) -> EngineResult<(FrameId, Vec<u32>)> {
-        frame.validate_for(
-            self.caps
-                .as_ref()
-                .map_or(engine::Serves::NONE, engine::Serves::of),
-        )?;
-        // The runtime's stamp of each step's stated shape, cross-checked
-        // against this load's stated set in debug builds.
-        if let Some(caps) = self.caps.as_ref() {
-            frame.debug_check_shapes(&caps.steps);
-        }
-        self.validate_captures(frame)?;
-        if let Some((replay, shell)) = self.replay.zip(self.shell.as_ref())
-            && frame.steps.iter().any(|step| {
-                replay
-                    .split(step, |word| {
-                        shell.trace().facts.plain(word) && !shell.wide(word)
-                    })
-                    .is_some()
-            })
-        {
-            return Err(Error::Unsupported {
-                verb: "an encoder replay split under expert parallelism",
-                engine: "cuda",
-            });
-        }
-        let shell = self.loaded_mut()?;
-        let buckets = frame
-            .steps
-            .iter()
-            .map(|step| shell.bucket_for(step.rows()))
-            .collect::<Option<Vec<u32>>>()
-            .ok_or_else(|| Error::Invalid("a step wider than the widest bucket".into()))?;
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
-        self.pending = None;
-        Ok((id, buckets))
-    }
-
-    /// Fires `step` at its group's `bucket`.
-    pub(crate) fn fire_step_at(
-        &mut self,
-        step: &Step,
-        at: engine::StepDone,
-        bucket: u32,
-    ) -> EngineResult<(FireTicket, PendingStep)> {
-        self.loaded_mut()?.at_bucket(bucket);
-        self.fire_step(step, at, true)
-    }
-
-    /// Fires a step with no lanes at the group's `bucket`.
-    pub(crate) fn fire_idle(&mut self, bucket: u32) -> EngineResult<()> {
-        self.loaded_mut()?.fire_idle(bucket).map_err(fault)
-    }
-
-    /// The steps of frame `id` its group fired, to settle as a frame.
-    pub(crate) fn adopt(&mut self, id: FrameId, settled: Vec<PendingStep>) {
-        self.pending = Some((id, settled));
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
@@ -779,9 +696,6 @@ impl Engine for Cuda {
             steps: steps.clone(),
         })
         .map_err(fault)?;
-        if let Some(hook) = self.before_arming.as_mut() {
-            hook(&mut staged.shell).map_err(Error::Load)?;
-        }
         // Another worker reads the kv pages in place: the pool's chunks lie
         // in one run from its base.
         if residency.kv_export {

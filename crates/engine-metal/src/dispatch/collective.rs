@@ -13,7 +13,7 @@ impl DispatchCollective for Run<'_> {
 impl Run<'_> {
     fn collective(&mut self, op: &Collective) -> Result<(), kernels_metal::Error> {
         match op {
-            Collective::AllReduce { buf, buf_out: _, .. } => {
+            Collective::AllReduce { buf, .. } => {
                 collective::all_reduce(self.ctx(), self.tensor(*buf)?)
             }
             Collective::AllGather { x, y, .. } => {

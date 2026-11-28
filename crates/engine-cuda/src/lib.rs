@@ -21,12 +21,10 @@ pub mod ep;
 mod error;
 pub mod experts;
 pub mod exports;
-pub mod group;
 #[cfg(not(feature = "rocm"))]
 pub mod grouped_decode;
 pub mod inputs;
 pub(crate) mod landing_ring;
-pub mod lockstep;
 pub mod mask;
 pub mod narrow;
 pub mod program;
@@ -200,7 +198,6 @@ pub fn lane_shifted(op: &poem_ir::Operation) -> bool {
 pub use api::{ContractFor, Cuda, DeviceBoot, World};
 pub use boot::{open, ordinal_of};
 pub use error::{Fault, Result};
-pub use group::{Group, open_group};
 pub use kernels_cuda::{EntryInfo, Reads};
 pub use mask::{LaneMask, Staged as StagedMask};
 pub use program::{Fired, Plane as ProgramPlane, Session as ProgramSession};
