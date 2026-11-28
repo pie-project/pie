@@ -44,6 +44,12 @@ pub struct ImportArgs {
     pub consume_source: bool,
     #[arg(long)]
     pub keep_source: bool,
+    /// The commit to import, by its full sha; the hub must resolve it to itself.
+    #[arg(long, value_name = "COMMIT")]
+    pub revision: Option<String>,
+    /// Exit when standard input closes, so an import never outlives the program that started it.
+    #[arg(long)]
+    pub parent_stdin: bool,
 }
 
 struct Consumed<'a> {
@@ -74,7 +80,20 @@ fn consuming_marker(source: &Path) -> PathBuf {
     }
 }
 
-pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
+pub fn run(
+    mut args: ImportArgs,
+    global: &crate::args::GlobalArgs,
+    json: bool,
+) -> Result<crate::ui::Answer> {
+    if args.parent_stdin {
+        // Stopping here leaves what a kill leaves: the next import resumes
+        // the download, and discards a source a conversion was consuming.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            eprintln!("import: standard input closed; stopping");
+            std::process::exit(1);
+        });
+    }
     let wanted = args.source.to_ascii_lowercase().replace("--", "/");
     let for_target: Vec<&poem::star::Published> = runtime::catalog::catalog()
         .published()
@@ -123,7 +142,7 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
         runtime::engine::load::deployment(name)
             .map_err(|why| anyhow!("--deployment {name}: {why:#}"))?;
     }
-    let mut source = resolve_source(&args.source)?;
+    let mut source = resolve_source(&args.source, args.revision.as_deref(), json)?;
     if consuming_marker(&source.path).is_file() {
         bail!(
             "{}: a consuming import of this source died partway (`{CONSUMING_MARKER}` is \
@@ -148,7 +167,7 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
     };
     let mut overlay = match &args.aux {
         Some(spec) => {
-            let head = resolve_source(spec)?;
+            let head = resolve_source(spec, None, json)?;
             source.origin = format!("{} +aux {}", source.origin, head.origin);
             Some(stage_overlay(&head, &out_file)?)
         }
@@ -162,7 +181,7 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
             .iter()
             .all(|file| file.format == CheckpointFormat::Zt)
     }) {
-        return overlay_onto_artifact(&args, &source, metadata, overlay);
+        return overlay_onto_artifact(&args, &source, metadata, overlay, global, json);
     }
 
     let clobbered: Vec<&str> = metadata
@@ -193,7 +212,7 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
             source.name
         )));
     }
-    let platform = engine_or_refuse()?;
+    let platform = engine_or_refuse(global)?;
     if out_file.exists() && !args.force {
         if let Some(reason) = staleness(
             &out_file,
@@ -337,7 +356,7 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
     }
 
     let started = std::time::Instant::now();
-    let mut bar = ProgressLine::new();
+    let mut bar = ProgressLine::new(json);
 
     let plan = if split.decode.tensors.is_empty() {
         None
@@ -427,7 +446,10 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
             ))
         )));
     }
-
+    if let Some(marker) = consume.then(|| consuming_marker(&source.path)) {
+        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
+            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
+    }
     let mut spool = match &plan {
         Some(plan) if !ordered => {
             let mut spool = Spool::create(&out_file)?;
@@ -477,9 +499,6 @@ pub fn run(mut args: ImportArgs, global: &crate::args::GlobalArgs) -> Result<cra
                 "the source files"
             }
         );
-        let marker = consuming_marker(&source.path);
-        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
-            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
     }
     let head = overlay.as_mut().and_then(|overlay| overlay.fetched.take());
     let consumed = consume.then(|| Consumed {
@@ -545,6 +564,8 @@ fn overlay_onto_artifact(
     source: &Source,
     mut metadata: Metadata,
     overlay: &Overlay,
+    global: &crate::args::GlobalArgs,
+    json: bool,
 ) -> Result<crate::ui::Answer> {
     if args.out.is_some() {
         bail!(
@@ -556,7 +577,7 @@ fn overlay_onto_artifact(
     if args.delete_source || args.consume_source {
         bail!("an overlay onto an artifact keeps the artifact; nothing is deleted or consumed");
     }
-    let platform = engine_or_refuse()?;
+    let platform = engine_or_refuse(global)?;
     let base_file = source.path.clone();
     let before = checkpoint::file::serve::stamp_of(&base_file)
         .map_err(|err| anyhow!("cannot read {}: {err}", base_file.display()))?
@@ -680,7 +701,7 @@ fn overlay_onto_artifact(
     }
 
     let started = std::time::Instant::now();
-    let mut bar = ProgressLine::new();
+    let mut bar = ProgressLine::new(json);
     let base = source.base();
     let mut spool = match &plan {
         Some(plan) if !ordered => {
@@ -1245,19 +1266,26 @@ impl TensorSink for Spool {
 pub(crate) struct ProgressLine {
     bar: crate::ui::Bar,
     current: String,
+    /// Under the global `--json`, progress is JSON lines on stdout instead of the bar.
+    json: Option<crate::ui::JsonProgress>,
 }
 
 impl ProgressLine {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(json: bool) -> Self {
         Self {
             bar: crate::ui::Bar::new(),
             current: String::new(),
+            json: json.then(|| crate::ui::JsonProgress::new("convert")),
         }
     }
 
     pub(crate) fn render(&mut self, progress: &Progress<'_>) {
         if let Some(name) = progress.finalized {
             self.current = name.to_string();
+        }
+        if let Some(json) = &self.json {
+            json.emit(progress.read_bytes, progress.total_read_bytes);
+            return;
         }
         self.bar.draw(
             progress.read_bytes,
@@ -1315,9 +1343,12 @@ impl Source {
     }
 }
 
-pub(crate) fn resolve_source(source: &str) -> Result<Source> {
+pub(crate) fn resolve_source(source: &str, revision: Option<&str>, json: bool) -> Result<Source> {
     let path = Path::new(source);
     if path.exists() {
+        if revision.is_some() {
+            bail!("--revision pins a commit on the hub, and {source} is a path on this machine");
+        }
         let name = if path.is_file() {
             store_archive_name(path).unwrap_or_else(|| {
                 path.file_stem()
@@ -1343,7 +1374,7 @@ pub(crate) fn resolve_source(source: &str) -> Result<Source> {
         });
     }
 
-    let (snapshot, fetched) = resolve_snapshot(source)?;
+    let (snapshot, fetched) = resolve_snapshot(source, revision, json)?;
     Ok(Source {
         path: snapshot,
         name: store_name(source),
@@ -1352,14 +1383,43 @@ pub(crate) fn resolve_source(source: &str) -> Result<Source> {
     })
 }
 
-fn resolve_snapshot(repo_id: &str) -> Result<(PathBuf, bool)> {
+fn resolve_snapshot(repo_id: &str, revision: Option<&str>, json: bool) -> Result<(PathBuf, bool)> {
+    if let Some(revision) = revision
+        && (revision.len() != 40
+            || !revision
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        bail!(
+            "--revision {revision}: name the commit by its full sha, 40 lowercase hex \
+             digits; a branch or a tag can move"
+        );
+    }
     let repo_dir = crate::local::hf::resolve_cache_dir()
         .join(format!("models--{}", repo_id.replace('/', "--")));
     discard_consumed(&repo_dir)?;
     let snapshots = repo_dir.join("snapshots");
+    if let Some(revision) = revision {
+        let path = snapshots.join(revision);
+        let fetched = !has_weights(&path);
+        if fetched {
+            crate::ops::model::fetch_snapshot(
+                repo_id,
+                Some(revision),
+                &crate::local::hf::runtime_snapshot_allow_patterns(),
+                json,
+            )?;
+        }
+        return Ok((path, fetched));
+    }
     let mut fetched = !snapshots.exists();
     if fetched {
-        crate::ops::model::fetch_snapshot(repo_id)?;
+        crate::ops::model::fetch_snapshot(
+            repo_id,
+            None,
+            &crate::local::hf::runtime_snapshot_allow_patterns(),
+            json,
+        )?;
     }
     let entries = std::fs::read_dir(&snapshots)
         .map_err(|_| anyhow!("{repo_id} is neither a path nor a model any registry has"))?;
@@ -1372,7 +1432,12 @@ fn resolve_snapshot(repo_id: &str) -> Result<(PathBuf, bool)> {
     };
     // A snapshot an earlier download left without its weights fetches the rest.
     if !fetched && !has_weights(&path) {
-        crate::ops::model::fetch_snapshot(repo_id)?;
+        crate::ops::model::fetch_snapshot(
+            repo_id,
+            None,
+            &crate::local::hf::runtime_snapshot_allow_patterns(),
+            json,
+        )?;
         fetched = true;
     }
     Ok((path, fetched))
@@ -1392,8 +1457,11 @@ fn discard_consumed(repo_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Every weight file the snapshot names is there: an index whose download
+/// stopped before its shards landed is not a snapshot with weights.
 fn has_weights(snapshot: &Path) -> bool {
-    checkpoint::file::read::discover_safetensors_files(snapshot).is_ok()
+    checkpoint::file::read::discover_safetensors_files(snapshot)
+        .is_ok_and(|files| files.iter().all(|file| file.is_file()))
         || checkpoint::file::read::discover_zt_file(snapshot).is_some()
 }
 
@@ -1526,15 +1594,78 @@ fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyh
     )
 }
 
-fn engine_or_refuse() -> Result<Platform> {
-    runtime::engine::load::this_box().ok_or_else(|| {
-        anyhow!(
+/// The backend an artifact is written for: the engine the config names
+/// (`engine.type`), which is the one that boots it, else this build's own.
+fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
+    let (path, origin) = crate::args::config_path(global);
+    let doc = match std::fs::read_to_string(&path) {
+        Ok(doc) => Some(doc),
+        Err(why)
+            if why.kind() == std::io::ErrorKind::NotFound
+                && origin == crate::args::Origin::Default =>
+        {
+            None
+        }
+        Err(why) => {
+            return Err(anyhow!(
+                "cannot read the config ({}) {}: {why}",
+                origin.describe(),
+                path.display()
+            ));
+        }
+    };
+    let platform = configured_platform(doc.as_deref())
+        .with_context(|| format!("the config at {}", path.display()))?;
+    let Some(platform) = platform.or_else(runtime::engine::load::this_box) else {
+        bail!(
             "this pie binary carries no engine, so it cannot say which setup to convert \
              for — and an artifact IS a setup: the backend is stamped in it and printed \
              in its name, and a boot refuses when it disagrees. Rebuild with --features \
              set to cuda or metal."
-        )
-    })
+        );
+    };
+    if !compiled_in(platform) {
+        bail!(
+            "the config at {} names the {} engine and this pie binary carries none; \
+             rebuild with --features {}",
+            path.display(),
+            platform.backend(),
+            platform.backend()
+        );
+    }
+    Ok(platform)
+}
+
+/// The platform the config document `doc` names in `engine.type`; `None`
+/// where there is no document or it names no engine.
+fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
+    use worker::config::EngineKind;
+    let Some(doc) = doc else {
+        return Ok(None);
+    };
+    let file: toml::Value = toml::from_str(doc).context("the config is not TOML")?;
+    let Some(kind) = worker::config::schema::lookup(&file, "engine.type") else {
+        return Ok(None);
+    };
+    let kind: EngineKind = kind
+        .clone()
+        .try_into()
+        .map_err(|why| anyhow!("`engine.type` names no engine: {why}"))?;
+    Ok(Some(match kind {
+        EngineKind::Cuda => Platform::Cuda,
+        EngineKind::Metal => Platform::Metal,
+        EngineKind::Vulkan => Platform::Vulkan,
+        EngineKind::Wgpu => Platform::Wgpu,
+        EngineKind::Xla => Platform::Xla,
+        EngineKind::Cerebras => Platform::Cerebras,
+    }))
+}
+
+/// Whether this build carries `platform`'s engine.
+fn compiled_in(platform: Platform) -> bool {
+    worker::backend::flavor::compiled_embedded()
+        .iter()
+        .any(|&(name, built)| built && name == platform.backend())
 }
 
 fn decodes_a_packed_plane(expr: &Expr, checkpoint: &Metadata, contract: &ModelContract) -> bool {
@@ -2200,6 +2331,31 @@ impl TensorSink for Handoff<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An artifact is for the engine the config boots, not this build's
+    /// first: a wgpu deployment in a build with Vulkan too imports for wgpu.
+    #[test]
+    fn the_config_engine_names_the_artifact_backend() {
+        for (kind, want) in [
+            ("vulkan", Platform::Vulkan),
+            ("wgpu", Platform::Wgpu),
+            ("cuda", Platform::Cuda),
+            ("metal", Platform::Metal),
+        ] {
+            let doc = format!("[engine]\ntype = \"{kind}\"\ndevice = [\"{kind}:0\"]\n");
+            assert_eq!(
+                configured_platform(Some(&doc)).unwrap(),
+                Some(want),
+                "{kind}"
+            );
+        }
+        assert_eq!(configured_platform(None).unwrap(), None);
+        assert_eq!(
+            configured_platform(Some("[server]\nlisten = \"127.0.0.1:1\"\n")).unwrap(),
+            None
+        );
+        assert!(configured_platform(Some("[engine]\ntype = \"abacus\"\n")).is_err());
+    }
 
     #[test]
     fn import_every_case() {

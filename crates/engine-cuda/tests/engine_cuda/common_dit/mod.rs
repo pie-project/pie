@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
 use checkpoint::serving::Stamp;
-use engine::Engine;
 use engine::channel::ChannelRegistration;
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
 use engine::program::{InstanceBinding, ProgramRegistration};
 use engine::{ChannelId, InstanceId, ProgramId};
+use engine::{Channels, Engine, Programs};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
@@ -425,6 +425,7 @@ pub struct Rig {
     /// The plan's guest inputs by name, in id order.
     pub inputs: Vec<String>,
     next_channel: u64,
+    guest: crate::guest::Guest,
     _dir: tempfile::TempDir,
 }
 
@@ -453,10 +454,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = weights.write(dir.path());
         let mut boot = engine_cuda::DeviceBoot::default();
-        boot.knobs.chip = Some(engine_cuda::chip::pinned(
-            engine_cuda::Graphs::On,
-            Some(recording),
-        ));
+        boot.knobs.pin = Some((engine_cuda::Graphs::On, Some(recording)));
         let mut engine = engine_cuda::open(boot, contract_for).expect("the engine opens");
         let facts = plan.facts.clone();
         let inputs = plan.inputs.iter().map(|input| input.name.clone()).collect();
@@ -478,12 +476,17 @@ impl Rig {
                     max_voxels: None,
                     max_clips: None,
                 },
-                residency: Residency::default(),
+                residency: Residency {
+                    device_kv_budget: Some(crate::POOL),
+                    ..Residency::default()
+                },
                 ordinal: 0,
                 frames_in_flight: 1,
+                steps: Default::default(),
             })
             .expect("the miniature loads");
         Rig {
+            guest: crate::guest::Guest::on(&mut engine, &loaded.caps.chunks),
             engine,
             loaded,
             facts,
@@ -538,15 +541,16 @@ impl Rig {
             ..Default::default()
         };
         self.engine
-            .register_program(&registration)
+            .register(&registration)
             .expect("the program registers")
     }
 
     fn channel(&mut self, shape: Vec<u32>, host_role: HostRole) -> ChannelId {
         let id = ChannelId(self.next_channel);
         self.next_channel += 1;
-        self.engine
-            .register_channel(&ChannelRegistration {
+        self.guest.register(
+            &mut self.engine,
+            ChannelRegistration {
                 id,
                 shape,
                 dtype: ChanDType::Concrete(EtaDtype::F32),
@@ -555,8 +559,9 @@ impl Rig {
                 extern_dir: None,
                 capacity: 2,
                 extern_name: Vec::new(),
-            })
-            .expect("the channel registers");
+                slots: Vec::new(),
+            },
+        );
         id
     }
 
@@ -570,9 +575,9 @@ impl Rig {
         let timestep = self.channel(vec![1, 1], HostRole::Writer);
         let positions = self.channel(vec![rows, 2], HostRole::Writer);
         let out = self.channel(vec![rows, width], HostRole::Reader);
-        let bound = self
-            .engine
-            .bind_instance(&InstanceBinding {
+        let bound = self.guest.bind(
+            &mut self.engine,
+            InstanceBinding {
                 program,
                 channels: vec![latent, timestep, positions, out],
                 seeds: Vec::new(),
@@ -585,8 +590,14 @@ impl Rig {
                     query_len: rows,
                     ..engine::program::BindExtents::default()
                 },
-            })
-            .expect("the instance binds");
+                instance_slots: Vec::new(),
+                ring_slots: Vec::new(),
+                adapter_slots: Vec::new(),
+                scratch: engine::ScratchPlace::None,
+                pair: engine::ScratchPlace::None,
+                pair_generation: 0,
+            },
+        );
         LaneHandles {
             instance: bound.id,
             latent,
@@ -600,7 +611,7 @@ impl Rig {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let accepted = self
             .engine
-            .publish_channel(instance, dense, &bytes)
+            .publish(instance, dense, &bytes)
             .expect("the cell publishes");
         assert!(accepted, "the ring had room");
     }
@@ -608,7 +619,7 @@ impl Rig {
     pub fn take(&mut self, instance: InstanceId, dense: u32) -> Vec<f32> {
         let bytes = self
             .engine
-            .take_channel(instance, dense)
+            .take(instance, dense)
             .expect("the channel reads")
             .expect("the channel holds a cell");
         bytes
@@ -653,6 +664,7 @@ pub fn attach(lane: u32, handles: &LaneHandles) -> Attachment {
         lanes: 1,
         instance: handles.instance,
         adapter_only: false,
+        scratch: ::engine::ScratchPlace::None,
     }
 }
 
@@ -662,6 +674,7 @@ pub fn frame(lanes: Vec<Lane>, attachments: Vec<Attachment>) -> FrameSubmission 
         attachments,
         media: Vec::new(),
         voxels: Vec::new(),
+        shape: None,
     })
 }
 

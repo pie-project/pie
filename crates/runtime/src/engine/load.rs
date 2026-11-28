@@ -26,6 +26,28 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))
 }
 
+/// What the deployment `name` needs of this Mac's GPU to hold one sequence
+/// of `context` tokens, where the operator states no budget: the rule a boot
+/// admits by, run before any weight is read. Beside it, this Mac's physical
+/// memory.
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub fn need(name: &str, context: u32) -> Result<(engine_metal::store::accounting::Need, u64)> {
+    let trace = trace(name, Platform::Metal)?;
+    let device = engine_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
+    let caches = device
+        .hold_resident(std::iter::empty(), true)
+        .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
+    let need = engine_metal::store::accounting::Need::of(
+        &trace,
+        context,
+        device.working_set(),
+        device.allocated(),
+        caches,
+    )
+    .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
+    Ok((need, engine_metal::Context::physical_memory()))
+}
+
 fn no_such_deployment(name: &str) -> String {
     format!(
         "{name:?} names no deployment of a model this build ships; it lists:\n  {}",
@@ -270,10 +292,30 @@ pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
     }
     let source = open_source(checkpoint)?;
     let metadata = checkpoint_metadata(checkpoint)?;
-    let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
+    first_fit(&metadata, platform, catalog().fits(&source, platform)).map_err(|misses| {
+        anyhow!(
+            "{checkpoint:?} matches no deployment this build ships:\n  {}",
+            misses.join("\n  ")
+        )
+    })
+}
 
+/// The first of `fits` (each deployment, in catalog order, and how it reads
+/// the checkpoint `metadata` describes) that lands on this platform; else
+/// why each does not.
+fn first_fit(
+    metadata: &Metadata,
+    platform: Platform,
+    fits: impl Iterator<
+        Item = (
+            Deployment,
+            std::result::Result<ModelContract, poem::import::Error>,
+        ),
+    >,
+) -> std::result::Result<String, Vec<String>> {
+    let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
     let mut misses: Vec<String> = Vec::new();
-    for (deployment, read) in catalog().fits(&source, platform) {
+    for (deployment, read) in fits {
         // Metal multiplies activations as they are: a deployment that quantizes them is CUDA's.
         if platform == Platform::Metal && deployment.deploy.weights.iter().any(|w| w.act.is_some())
         {
@@ -290,15 +332,12 @@ pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
                 continue;
             }
         };
-        match checkpoint::plan::compile(&metadata, &contract, target.clone()) {
+        match checkpoint::plan::compile(metadata, &contract, target.clone()) {
             Ok(_) => return Ok(deployment.name.clone()),
             Err(why) => misses.push(format!("{}: {why}", deployment.name)),
         }
     }
-    Err(anyhow!(
-        "{checkpoint:?} matches no deployment this build ships:\n  {}",
-        misses.join("\n  ")
-    ))
+    Err(misses)
 }
 
 #[must_use]
@@ -387,48 +426,31 @@ pub fn conversion_contract(
     platform: Platform,
 ) -> Option<(String, ModelContract)> {
     let target = convert_target();
-    let trace = std::env::var_os("PIE_IMPORT_TRACE").is_some_and(|v| v != "0");
-    let pinned = std::env::var("PIE_IMPORT_DEPLOYMENT").ok();
     for deployment in catalog().candidates_of(source, platform) {
-        let read = deployment.contract(source, platform);
-        if pinned
-            .as_deref()
-            .is_some_and(|name| name != deployment.name)
-        {
-            continue;
-        }
-        let contract = match read {
+        let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
             Err(why) => {
-                if trace {
-                    eprintln!(
-                        "identify: {} does not read this source: {why}",
-                        deployment.name
-                    );
-                }
+                tracing::debug!(
+                    deployment = %deployment.name,
+                    "identify: does not read this source: {why}"
+                );
                 continue;
             }
         };
-        if pinned.is_none()
-            && let Some(plane) = poem_compiler::catalog::requantizes(&contract)
-        {
-            if trace {
-                eprintln!(
-                    "identify: {} reads it only by re-quantizing `{plane}`; not by identification",
-                    deployment.name
-                );
-            }
+        if let Some(plane) = poem_compiler::catalog::requantizes(&contract) {
+            tracing::debug!(
+                deployment = %deployment.name,
+                "identify: reads it only by re-quantizing `{plane}`; not by identification"
+            );
             continue;
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
             Ok(_) => return Some((deployment.name, contract)),
             Err(why) => {
-                if trace {
-                    eprintln!(
-                        "identify: {} reads it but does not compile: {why}",
-                        deployment.name
-                    );
-                }
+                tracing::debug!(
+                    deployment = %deployment.name,
+                    "identify: reads it but does not compile: {why}"
+                );
             }
         }
     }
@@ -469,55 +491,18 @@ pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     }
 }
 
+/// The contract `trace`'s params land from `checkpoint` by, as this build's
+/// catalog reads it (`Catalog::contract_for`).
 pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
-    let said = |error: &dyn std::fmt::Display| format!("{error:#}");
-    let source = open_source(checkpoint).map_err(|e| said(&e))?;
-    if stamp_of(checkpoint).map_err(|e| said(&e))?.is_some() {
-        let package = carried(checkpoint).map_err(|e| said(&e))?;
-        let (_, deploy) = package.manifest().parse(&trace.name).ok_or_else(|| {
-            format!(
-                "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
-                trace.name,
-                package.name()
-            )
-        })?;
-        let tp = deploy.tp;
-        return poem::import::own_contract(&source, &trace.params, tp, trace.platform).map_err(
-            |error| {
-                format!(
-                    "{checkpoint:?} does not hold every plane of {:?}: {error}",
-                    trace.name
-                )
-            },
-        );
+    // an artifact whose package the catalog lacks: refused here, naming the
+    // models directory the catalog reads
+    if matches!(stamp_of(checkpoint), Ok(Some(_))) {
+        carried(checkpoint).map_err(|error| format!("{error:#}"))?;
     }
-    let deployment = catalog().parse(&trace.name).ok_or_else(|| {
-        format!(
-            "{:?} names no deployment of a model this build ships, so a checkpoint's tensors \
-             cannot be mapped onto its params",
-            trace.name
-        )
-    })?;
-    let ranks = deployment.deploy.tp.max(deployment.deploy.ep);
-    if ranks > 1 {
-        return Err(format!(
-            "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted checkpoint: \
-             the ranks band their shares out of a stamped artifact, so convert it first (`pie \
-             model import`) and serve the artifact",
-            trace.name
-        ));
-    }
-    deployment
-        .contract(&source, trace.platform)
-        .map_err(|error| {
-            format!(
-                "the import contract for {:?} does not fit {checkpoint:?}: {error}",
-                trace.name
-            )
-        })
+    catalog().contract_for(trace, checkpoint)
 }
 
 /// The load of the deployment `checkpoint` states, under the config's
@@ -576,6 +561,9 @@ pub fn request(
         residency,
         ordinal,
         frames_in_flight,
+        // The step builder's rules: the engine computes the set of step
+        // compositions it will be sent from them before its arm walk.
+        steps: ::engine::StepRules::runtime(),
     })
 }
 

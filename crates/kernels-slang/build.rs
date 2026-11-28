@@ -10,7 +10,14 @@
 //! `name` at the baseline and `name.tier` above it; a target not asked for
 //! is an empty table.
 //!
-//! A WGSL unit that binds the pool is also built with `PIE_ONE_SEGMENT` as `<key>.seg1`.
+//! A unit binding the state pool's segments (`PIE_POOL_SEGMENTS`, or
+//! `pie_seg0` declared itself) is built once more for WGSL with
+//! `PIE_POOL_SEG_COUNT=1`, keyed `<key>.s1`: the form an adapter binding a
+//! stage too few storage buffers for four segments beside a kernel's own
+//! takes (`kernels/prim/pool.slang`). It is in the WGSL table only, never
+//! in the census; SPIR-V is built as before. `wgsl.rs` also states
+//! `POOL_OWN_MAX`: the most storage buffers any four-segment pool form
+//! declares for itself beside its four segments.
 //!
 //! The tree's rules, checked here: `prim/` holds the headers and no
 //! instantiation; every other unit instantiates at least one entry, and
@@ -36,19 +43,21 @@ struct Variant {
     only: Option<String>,
     /// The tier it is built at; `None` is the baseline.
     tier: Option<String>,
-    /// The `PIE_ONE_SEGMENT` build of a WGSL instantiation that binds the pool.
+    /// The one-segment form of a pool unit (WGSL only, keyed `<key>.s1`).
     one_segment: bool,
+    /// Whether the unit binds the pool's segments.
+    pool: bool,
 }
 
 impl Variant {
-    /// The table key: the name, the tier above the baseline, and `.seg1` for one segment.
+    /// The table key: the name, and the tier above the baseline.
     fn key(&self) -> String {
         let key = match &self.tier {
             Some(t) => format!("{}.{t}", self.name),
             None => self.name.clone(),
         };
         if self.one_segment {
-            format!("{key}.seg1")
+            format!("{key}.s1")
         } else {
             key
         }
@@ -86,35 +95,16 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=PIE_SLANGC");
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir();
     let kernels = root.join("kernels");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let mut variants = collect(&kernels);
+    let variants = collect(&kernels);
     assert!(
         !variants.is_empty(),
         "no `// pie:instantiate` line under {}",
         kernels.display()
     );
     emit_census(&out, &variants);
-    let one_segment: Vec<Variant> = variants
-        .values()
-        .filter(|v| v.builds_for(Target::Wgsl) && binds_pool(&kernels, &v.file))
-        .filter(|v| !v.defines.iter().any(|(k, _)| k == "PIE_ONE_SEGMENT"))
-        .map(|v| Variant {
-            name: v.name.clone(),
-            file: v.file.clone(),
-            defines: v
-                .defines
-                .iter()
-                .cloned()
-                .chain([("PIE_ONE_SEGMENT".to_string(), "1".to_string())])
-                .collect(),
-            only: Some(Target::Wgsl.slang().to_string()),
-            tier: v.tier.clone(),
-            one_segment: true,
-        })
-        .collect();
-    variants.extend(one_segment.into_iter().map(|v| (v.key(), v)));
 
     let slangc =
         std::env::var_os("PIE_SLANGC").map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
@@ -122,29 +112,13 @@ fn main() {
         (Target::Spirv, "CARGO_FEATURE_SPIRV", "spirv.rs", "&[u8]"),
         (Target::Wgsl, "CARGO_FEATURE_WGSL", "wgsl.rs", "&str"),
     ] {
-        let mut widest = 0;
         let rows = if std::env::var_os(feature).is_some() {
             let dir = out.join(target.ext());
             std::fs::create_dir_all(&dir).expect("OUT_DIR is writable");
             compile_all(&slangc, &kernels, &dir, &variants, target);
-            let module = |key: &str| {
-                std::fs::read_to_string(dir.join(format!("{key}.{}", target.ext())))
-                    .unwrap_or_default()
-            };
             variants
                 .iter()
                 .filter(|(_, v)| v.builds_for(target))
-                .filter(|(key, v)| {
-                    if !v.one_segment {
-                        return true;
-                    }
-                    let four = module(key.trim_end_matches(".seg1"));
-                    if four == module(key) {
-                        return false;
-                    }
-                    widest = widest.max(four.matches("var<storage").count());
-                    true
-                })
                 .map(|(key, v)| {
                     (
                         key.clone(),
@@ -156,28 +130,38 @@ fn main() {
         } else {
             Vec::new()
         };
-        let trailer = match target {
-            Target::Spirv => String::new(),
-            Target::Wgsl => format!("pub const WGSL_POOL_STORAGE_BUFFERS: u32 = {widest};\n"),
-        };
-        emit_table(&out, table, ty, target, &rows, &trailer);
+        emit_table(&out, table, ty, target, &rows);
+        if let Target::Wgsl = target {
+            let own_max = rows
+                .iter()
+                .filter(|(key, _, _)| variants.get(key).is_some_and(|v| v.pool && !v.one_segment))
+                .map(|(_, _, path)| {
+                    let text = std::fs::read_to_string(path).expect("slangc wrote it");
+                    text.matches("var<storage").count().saturating_sub(4)
+                })
+                .max()
+                .unwrap_or(0);
+            let mut table = std::fs::OpenOptions::new()
+                .append(true)
+                .open(out.join("wgsl.rs"))
+                .expect("emit_table wrote it");
+            std::io::Write::write_all(
+                &mut table,
+                format!(
+                    "/// The most storage buffers a four-segment pool form declares beside its four segments.\n\
+                     pub const POOL_OWN_MAX: u32 = {own_max};\n"
+                )
+                .as_bytes(),
+            )
+            .expect("OUT_DIR is writable");
+        }
     }
 }
 
-/// Whether `file` or a header it includes declares the pool's segments.
-fn binds_pool(kernels: &Path, file: &Path) -> bool {
-    let text = std::fs::read_to_string(kernels.join(file))
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
-    text.lines().any(|line| {
-        line.trim()
-            .strip_prefix("#include \"")
-            .and_then(|rest| rest.strip_suffix('"'))
-            .is_some_and(|header| {
-                header == "prim/pool.slang" || binds_pool(kernels, Path::new(header))
-            })
-    })
-}
-
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a build script runs on the host, not in the tab"
+)]
 fn compile_all(
     slangc: &Path,
     kernels: &Path,
@@ -241,6 +225,9 @@ fn compile(
     for (key, value) in &variant.defines {
         cmd.arg(format!("-D{key}={value}"));
     }
+    if variant.one_segment {
+        cmd.arg("-DPIE_POOL_SEG_COUNT=1");
+    }
     if let Some(tier) = &variant.tier {
         let define = TIERS
             .iter()
@@ -273,7 +260,7 @@ fn emit_census(out: &Path, variants: &BTreeMap<String, Variant>) {
         "// Generated by build.rs: every instantiation by key, its name, its tier and its unit.\n\
          pub static CENSUS: &[(&str, &str, &str, &str)] = &[\n",
     );
-    for (key, v) in variants {
+    for (key, v) in variants.iter().filter(|(_, v)| !v.one_segment) {
         let file = v.file.to_string_lossy().replace('\\', "/");
         let tier = v.tier.as_deref().unwrap_or("baseline");
         text.push_str(&format!(
@@ -291,7 +278,6 @@ fn emit_table(
     ty: &str,
     target: Target,
     rows: &[(String, String, PathBuf)],
-    trailer: &str,
 ) {
     let include = match target {
         Target::Spirv => "include_bytes!",
@@ -308,7 +294,6 @@ fn emit_table(
         text.push_str(&format!("    ({name:?}, {file:?}, {include}({path:?})),\n"));
     }
     text.push_str("];\n");
-    text.push_str(trailer);
     std::fs::write(out.join(table), text).expect("OUT_DIR is writable");
 }
 
@@ -317,6 +302,23 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
     let mut files = Vec::new();
     walk(kernels, &mut files);
     files.sort();
+    // The headers that bind the pool's segments for the units including
+    // them (`prim/experts.slang`); `prim/pool.slang` only defines the macro.
+    let pool_headers: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            let rel = path
+                .strip_prefix(kernels)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(path).ok()?;
+            (rel.starts_with("prim/")
+                && rel != "prim/pool.slang"
+                && text.contains("PIE_POOL_SEGMENTS("))
+            .then_some(rel)
+        })
+        .collect();
     for path in files {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
@@ -326,6 +328,11 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
             .to_path_buf();
         let unit = rel.with_extension("").to_string_lossy().replace('\\', "/");
         let header = unit.starts_with("prim/");
+        let pool = text.contains("PIE_POOL_SEGMENTS(")
+            || text.contains("> pie_seg0;")
+            || pool_headers
+                .iter()
+                .any(|header| text.contains(&format!("#include \"{header}\"")));
         let stem = unit.replace('/', "_");
         let mut entries = 0;
         for (lineno, line) in text.lines().enumerate() {
@@ -381,6 +388,18 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
                     "{at}: `{key}` is a tier's define; say `PIE_TIER=` instead"
                 );
             }
+            if pool && only.as_deref() != Some("spirv") {
+                let form = Variant {
+                    name: name.clone(),
+                    file: rel.clone(),
+                    defines: defines.clone(),
+                    only: Some("wgsl".to_string()),
+                    tier: tier.clone(),
+                    one_segment: true,
+                    pool,
+                };
+                out.insert(form.key(), form);
+            }
             let variant = Variant {
                 name,
                 file: rel.clone(),
@@ -388,6 +407,7 @@ fn collect(kernels: &Path) -> BTreeMap<String, Variant> {
                 only,
                 tier,
                 one_segment: false,
+                pool,
             };
             if let Some(prior) = out.insert(variant.key(), variant) {
                 panic!(
@@ -417,4 +437,13 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
             files.push(path);
         }
     }
+}
+
+/// This crate's directory, read when the build script runs: a path baked in
+/// when the script was compiled would name another checkout's crate where
+/// worktrees share a target directory.
+fn manifest_dir() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("cargo sets CARGO_MANIFEST_DIR for a build script")
+        .into()
 }

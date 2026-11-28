@@ -12,7 +12,7 @@ fn main() {
     std::fs::create_dir_all(&out).expect("create the output directory");
     let mut index = String::from("[\n");
     for (i, (key, file, wgsl)) in kernels_slang::WGSL.iter().enumerate() {
-        let base = key.strip_suffix(".seg1").unwrap_or(key);
+        let base = key.strip_suffix(".s1").unwrap_or(key);
         let tier = kernels_slang::CENSUS
             .iter()
             .find(|(k, ..)| *k == base)

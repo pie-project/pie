@@ -135,6 +135,11 @@ pub struct RegisteredChannel {
     pub reader_wait_id: u64,
     pub writer_wait_id: u64,
     pub ring: Arc<HostRing>,
+    /// The engine registered the channel itself: an instance bound to it
+    /// reads the engine's ring. `false` where the engine answered
+    /// `Unsupported` and the runtime keeps the channel alone; a ring of it
+    /// is then the instance's own.
+    pub engine_registered: bool,
 }
 
 impl RegisteredChannel {
@@ -170,6 +175,7 @@ impl RegisteredChannel {
             reader_wait_id,
             writer_wait_id,
             ring,
+            engine_registered: true,
         }
     }
 
@@ -217,6 +223,15 @@ impl ChannelJoin {
     #[must_use]
     pub fn contains(&self, id: ChannelId) -> bool {
         self.channels.contains_key(&id)
+    }
+
+    /// Whether the engine registered channel `id` itself, so a ring of it
+    /// is the channel's and not an instance's own.
+    #[must_use]
+    pub fn engine_registered(&self, id: ChannelId) -> bool {
+        self.channels
+            .get(&id)
+            .is_some_and(|joined| joined.registered.engine_registered)
     }
 
     #[must_use]
@@ -295,7 +310,11 @@ impl ChannelJoin {
                 let offset = ((head % cap1) * cell_bytes as u64) as usize;
                 cell.resize(cell_bytes, 0);
                 cells.load(offset, &mut cell);
-                if !engine.publish_channel(instance, dense as u32, &cell)? {
+                let kind = engine.kind();
+                let Some(channels) = engine.channels() else {
+                    return Err(engine::Error::unsupported(kind, "publish_channel"));
+                };
+                if !channels.publish(instance, dense as u32, &cell)? {
                     break;
                 }
                 head += 1;
@@ -350,7 +369,11 @@ impl ChannelJoin {
             let mut tail = load_word(words, binding.tail_word_index);
             let mut moved = false;
             while tail.saturating_sub(head) < u64::from(binding.capacity) {
-                let Some(bytes) = engine.take_channel(instance, dense as u32)? else {
+                let kind = engine.kind();
+                let Some(channels) = engine.channels() else {
+                    return Err(engine::Error::unsupported(kind, "take_channel"));
+                };
+                let Some(bytes) = channels.take(instance, dense as u32)? else {
                     break;
                 };
                 if bytes.len() != cell_bytes {

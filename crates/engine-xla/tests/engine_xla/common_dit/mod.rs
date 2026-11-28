@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use checkpoint::contract::ModelContract;
-use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step, StepVoxels};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
 use engine::program::{InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
+use engine::{Channels, Engine, Programs};
 use engine_xla::{DeviceBoot, Xla};
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
@@ -153,7 +153,7 @@ impl ForwardHybrid for DoubleBlock {
             &indptr,
             HEAD_DIM,
             SM_SCALE,
-            RaggedMask::GroupBlockDiagonal,
+            RaggedMask::Stated,
         );
         let o = ops::gather::unpack_rows(&o, &perm);
         let (o_txt, o_img) = (
@@ -609,6 +609,7 @@ impl Rig {
                 residency,
                 ordinal: 0,
                 frames_in_flight: 1,
+                steps: Default::default(),
             })
             .expect("the miniature loads");
         Rig {
@@ -658,7 +659,7 @@ impl Rig {
         let bound = bind(container, lanes, self.caps()).expect("the program binds");
         let launch = eta_compiler::codegen::launch::build(&bound, &compile_bound(&bound));
         self.engine
-            .register_program(&ProgramRegistration {
+            .register(&ProgramRegistration {
                 launch,
                 ..Default::default()
             })
@@ -677,8 +678,9 @@ impl Rig {
     ) -> ChannelId {
         let id = ChannelId(self.next_channel);
         self.next_channel += 1;
-        self.engine
-            .register_channel(&ChannelRegistration {
+        Channels::open(
+            &mut self.engine,
+            &ChannelRegistration {
                 id,
                 shape,
                 dtype: ChanDType::Concrete(dtype),
@@ -687,19 +689,26 @@ impl Rig {
                 extern_dir: None,
                 capacity: 2,
                 extern_name: Vec::new(),
-            })
-            .expect("the channel registers");
+                slots: Vec::new(),
+            },
+        )
+        .expect("the channel registers");
         id
     }
 
     pub fn bind(&mut self, program: ProgramId, channels: Vec<ChannelId>, rows: u32) -> InstanceId {
         self.engine
-            .bind_instance(&InstanceBinding {
+            .bind(&InstanceBinding {
                 program,
                 channels,
                 seeds: Vec::new(),
                 geometry: GeometryClass::Host,
                 device_resolved: Default::default(),
+                instance_slots: Vec::new(),
+                ring_slots: Vec::new(),
+                adapter_slots: Vec::new(),
+                scratch: engine::ScratchPlace::None,
+                pair: engine::ScratchPlace::None,
                 extents: engine::program::BindExtents {
                     row_count: rows,
                     token_count: rows,
@@ -707,6 +716,7 @@ impl Rig {
                     query_len: rows,
                     ..engine::program::BindExtents::default()
                 },
+                pair_generation: 0,
             })
             .expect("the instance binds")
             .id
@@ -745,7 +755,7 @@ impl Rig {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let accepted = self
             .engine
-            .publish_channel(instance, dense, &bytes)
+            .publish(instance, dense, &bytes)
             .expect("the cell publishes");
         assert!(accepted, "the ring had room");
     }
@@ -753,7 +763,7 @@ impl Rig {
     pub fn take(&mut self, instance: InstanceId, dense: u32) -> Vec<f32> {
         let bytes = self
             .engine
-            .take_channel(instance, dense)
+            .take(instance, dense)
             .expect("the channel reads")
             .expect("the channel holds a cell");
         bytes
@@ -778,6 +788,7 @@ impl Rig {
                 attachments,
                 media: Vec::new(),
                 voxels,
+                shape: None,
             }))
             .expect("the frame fires");
         self.engine
@@ -856,11 +867,18 @@ pub fn lanes_read(
 }
 
 pub fn attach(lane: u32, instance: InstanceId) -> Attachment {
+    attach_over(lane, 1, instance)
+}
+
+/// `instance` attached over the fire's lanes `lane..lane + lanes`: the
+/// rows it may read are theirs.
+pub fn attach_over(lane: u32, lanes: u32, instance: InstanceId) -> Attachment {
     Attachment {
         lane,
-        lanes: 1,
+        lanes,
         instance,
         adapter_only: false,
+        scratch: ::engine::ScratchPlace::None,
     }
 }
 

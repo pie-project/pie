@@ -23,7 +23,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::api::{ContractFor, Cuda, DeviceBoot, PendingStep};
-use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::DeviceFacts;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
@@ -33,6 +32,7 @@ use engine::load::{LoadRequest, Loaded};
 use engine::placement::Limits;
 use engine::program::{BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
 use engine::transfer::{KvCopy, KvHandle};
+use engine::{Channels, Completion, Engine, Peers, Pool, Programs, Taps, Tiers};
 
 /// What a rank brings to a step: its frame and the token bucket it asks.
 pub struct Arrival<F> {
@@ -346,7 +346,7 @@ fn serve(
             Ok(Some(done)) => Some(Ok(done)),
             Ok(None) => None,
             Err(error) => {
-                eprintln!("engine-cuda: expert-parallel rank {rank} refused: {error}");
+                tracing::warn!("expert-parallel rank {rank} refused: {error}");
                 Some(Err(error))
             }
         };
@@ -379,6 +379,28 @@ impl Group {
     /// the others; the last to come maps every rank's EP buffers into the
     /// others. Each rank then lays its layers' placements on its own device.
     fn meet(&self, rank: usize, shell: &mut crate::serve::Shell) -> Result<(), String> {
+        // The spare a rebalance copies an expert through is laid at load, on
+        // the leader's device where the copies run: the widest expert's
+        // planes of any layer.
+        if rank == 0
+            && let Some(rebalancer) = &self.rebalancer
+            && let Some((ep, _)) = shell.rebalance_view()
+        {
+            let widest = ep
+                .layers()
+                .filter_map(|(layer, ..)| {
+                    ep.planes(layer)
+                        .ok()
+                        .map(|planes| planes.iter().map(|plane| plane.slot_bytes).sum::<u64>())
+                })
+                .max()
+                .unwrap_or(0);
+            rebalancer
+                .lock()
+                .expect("lockstep rebalance lock poisoned")
+                .lay_spare(widest)
+                .map_err(|fault| fault.to_string())?;
+        }
         let shape = shell
             .ep_shape()
             .ok_or("the loaded trace dispatches nothing: it is not an expert-parallel rank's")?;
@@ -682,19 +704,27 @@ impl Rank {
 }
 
 impl Engine for Rank {
+    /// A lockstep rank keys no host cover, and `measure = false` is refused for one by name (worker config).
+    fn committed_covers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Not tracked for a lockstep rank: its ranks measure at every boot (`measure =
+    /// false` is refused for one), said so by name.
+    fn measured_at_load(&self) -> Vec<String> {
+        vec!["cuda (a lockstep rank): what it measured is not tracked".to_string()]
+    }
+
+    fn skips_measuring(&self) -> bool {
+        false
+    }
+
     fn kind(&self) -> &'static str {
         "cuda"
     }
 
     fn device_facts(&self) -> Option<&DeviceFacts> {
         self.facts.as_ref()
-    }
-
-    fn export_kv_handle(&self) -> Option<KvHandle> {
-        self.group.ranks[self.rank]
-            .try_lock()
-            .ok()?
-            .export_kv_handle()
     }
 
     fn bind_thread(&mut self) -> EngineResult<()> {
@@ -716,48 +746,8 @@ impl Engine for Rank {
         loaded
     }
 
-    fn register_program(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {
-        self.with(|cuda| cuda.register_program(registration))
-    }
-
-    fn register_channel(
-        &mut self,
-        registration: &ChannelRegistration,
-    ) -> EngineResult<RegisteredChannel> {
-        self.with(|cuda| cuda.register_channel(registration))
-    }
-
-    fn bind_instance(&mut self, binding: &InstanceBinding) -> EngineResult<BoundInstance> {
-        self.with(|cuda| cuda.bind_instance(binding))
-    }
-
-    fn close_instance(&mut self, id: InstanceId) -> EngineResult<()> {
-        self.with(|cuda| cuda.close_instance(id))
-    }
-
-    fn close_channel(&mut self, id: ChannelId) -> EngineResult<()> {
-        self.with(|cuda| cuda.close_channel(id))
-    }
-
-    fn publish_channel(
-        &mut self,
-        instance: InstanceId,
-        channel: u32,
-        cell: &[u8],
-    ) -> EngineResult<bool> {
-        self.with(|cuda| cuda.publish_channel(instance, channel, cell))
-    }
-
-    fn take_channel(
-        &mut self,
-        instance: InstanceId,
-        channel: u32,
-    ) -> EngineResult<Option<Vec<u8>>> {
-        self.with(|cuda| cuda.take_channel(instance, channel))
-    }
-
-    fn register_adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {
-        self.with(|cuda| cuda.register_adapter(registration))
+    fn readout_facts(&self) -> EngineResult<engine::ReadoutFacts> {
+        Ok(crate::api::readout_facts())
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
@@ -770,7 +760,15 @@ impl Engine for Rank {
                 frame: id,
                 step: index as u32,
             };
-            let (ticket, pending) = self.step(step, at, bucket)?;
+            // A formed step's lanes are the group's, not this rank's: a
+            // lane it refuses refuses the frame (`engine::Error::Lanes`
+            // names a lane of the step submitted).
+            let (ticket, pending) = self.step(step, at, bucket).map_err(|error| match error {
+                Error::Lanes(_) => Error::Invalid(format!(
+                    "{error}, of an expert-parallel group's formed step"
+                )),
+                other => other,
+            })?;
             tickets.push(ticket);
             settled.push(pending);
         }
@@ -778,10 +776,52 @@ impl Engine for Rank {
             cuda.adopt(id, settled);
             Ok(())
         })?;
-        Ok(FrameTicket { id, steps: tickets })
+        Ok(FrameTicket::of(id, tickets, None))
     }
 
-    fn settles_asynchronously(&self) -> bool {
+    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
+        self.with(|cuda| cuda.settle_frame(ticket))
+    }
+
+    fn completion(&mut self) -> Option<&mut dyn Completion> {
+        Some(self)
+    }
+
+    fn programs(&mut self) -> Option<&mut dyn Programs> {
+        Some(self)
+    }
+
+    fn programs_ref(&self) -> Option<&dyn Programs> {
+        Some(self)
+    }
+
+    fn channels(&mut self) -> Option<&mut dyn Channels> {
+        Some(self)
+    }
+
+    fn channels_ref(&self) -> Option<&dyn Channels> {
+        Some(self)
+    }
+
+    fn pool(&mut self) -> Option<&mut dyn Pool> {
+        Some(self)
+    }
+
+    fn tiers(&mut self) -> Option<&mut dyn Tiers> {
+        Some(self)
+    }
+
+    fn peers(&mut self) -> Option<&mut dyn Peers> {
+        Some(self)
+    }
+
+    fn taps(&mut self) -> Option<&mut dyn Taps> {
+        Some(self)
+    }
+}
+
+impl Completion for Rank {
+    fn asynchronous(&self) -> bool {
         true
     }
 
@@ -791,68 +831,198 @@ impl Engine for Rank {
         }
     }
 
-    fn tap_groups(&self) -> Option<engine::TapGroups> {
-        self.group.ranks[self.rank].try_lock().ok()?.tap_groups()
-    }
-
-    fn on_tapped(&mut self, sink: engine::TapSink) {
-        if let Ok(mut cuda) = self.cuda() {
-            cuda.on_tapped(sink);
-        }
-    }
-
-    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
-        self.with(|cuda| cuda.settle_frame(ticket))
-    }
-
     fn publish_landed(&mut self) -> EngineResult<()> {
-        self.with(Engine::publish_landed)
+        self.with(Completion::publish_landed)
     }
 
     fn expect_fire(&mut self, _submission: &Step) {
         self.group.steps.announce(self.rank);
     }
+}
 
+impl Programs for Rank {
+    fn register(&mut self, registration: &ProgramRegistration) -> EngineResult<ProgramId> {
+        self.with(|cuda| cuda.register(registration))
+    }
+
+    fn prepare(
+        &mut self,
+        registration: &ProgramRegistration,
+    ) -> EngineResult<engine::ProgramCompile> {
+        self.with(|cuda| cuda.prepare(registration))
+    }
+
+    fn finish(&mut self, prepared: engine::Prepared) -> EngineResult<ProgramId> {
+        self.with(|cuda| cuda.finish(prepared))
+    }
+
+    fn close_program(&mut self, program: ProgramId) -> EngineResult<()> {
+        self.with(|cuda| cuda.close_program(program))
+    }
+
+    fn facts(&self, program: ProgramId) -> EngineResult<engine::program::ProgramFacts> {
+        match self.group.ranks[self.rank].try_lock().ok() {
+            Some(rank) => rank.facts(program),
+            None => Err(Error::Program(
+                "a rank is busy: its program's facts are asked between frames".to_string(),
+            )),
+        }
+    }
+
+    fn guest_state(
+        &self,
+        program: ProgramId,
+        extents: &engine::program::BindExtents,
+        class: engine::ports::GeometryClass,
+    ) -> EngineResult<engine::GuestState> {
+        match self.group.ranks[self.rank].try_lock().ok() {
+            Some(rank) => rank.guest_state(program, extents, class),
+            None => Err(Error::Program(
+                "a rank is busy: a program's guest state is asked between frames".to_string(),
+            )),
+        }
+    }
+
+    fn rebind(&mut self, rebind: engine::program::Rebind) -> EngineResult<()> {
+        self.with(|cuda| cuda.rebind(rebind))
+    }
+
+    fn bind(&mut self, binding: &InstanceBinding) -> EngineResult<BoundInstance> {
+        self.with(|cuda| cuda.bind(binding))
+    }
+
+    fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
+        self.with(|cuda| Programs::close(&mut *cuda, id))
+    }
+
+    fn adapter(&mut self, registration: &AdapterRegistration) -> EngineResult<()> {
+        self.with(|cuda| cuda.adapter(registration))
+    }
+}
+
+impl Channels for Rank {
+    /// As the CUDA engine it steps.
+    fn holds(&self, registration: &ChannelRegistration) -> bool {
+        let _ = registration;
+        true
+    }
+
+    fn ring_facts(
+        &self,
+        registration: &ChannelRegistration,
+    ) -> EngineResult<Option<engine::program::RingFacts>> {
+        match self.group.ranks[self.rank].try_lock().ok() {
+            Some(rank) => rank.ring_facts(registration),
+            None => Err(Error::Program(
+                "a rank is busy: a ring's facts are asked between frames".to_string(),
+            )),
+        }
+    }
+
+    fn open(&mut self, registration: &ChannelRegistration) -> EngineResult<RegisteredChannel> {
+        self.with(|cuda| Channels::open(&mut *cuda, registration))
+    }
+
+    fn close(&mut self, id: ChannelId) -> EngineResult<()> {
+        self.with(|cuda| Channels::close(&mut *cuda, id))
+    }
+
+    fn publish(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> EngineResult<bool> {
+        self.with(|cuda| cuda.publish(instance, channel, cell))
+    }
+
+    fn take(&mut self, instance: InstanceId, channel: u32) -> EngineResult<Option<Vec<u8>>> {
+        self.with(|cuda| cuda.take(instance, channel))
+    }
+}
+
+impl Pool for Rank {
+    fn commit(&mut self, segments: u32) -> EngineResult<()> {
+        self.with(|cuda| cuda.commit(segments))
+    }
+
+    fn release(&mut self, segments: u32) -> EngineResult<()> {
+        self.with(|cuda| cuda.release(segments))
+    }
+
+    /// Every rank moves the same chunks and rebases its guests' rings.
+    fn evacuate(&mut self, evacuation: &engine::chunk::Evacuation) -> EngineResult<()> {
+        self.with(|cuda| cuda.evacuate(evacuation))
+    }
+
+    fn chunk_table(&self) -> EngineResult<engine::chunk::ChunkTable> {
+        match self.group.ranks[self.rank].try_lock().ok() {
+            Some(rank) => rank.chunk_table(),
+            None => Err(Error::Program(
+                "a rank is busy: its chunk table is read between frames".to_string(),
+            )),
+        }
+    }
+}
+
+impl Tiers for Rank {
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {
         self.with(|cuda| cuda.copy_kv(copy))
     }
 
-    fn copy_slots(&mut self, copy: &engine::chunk::SlotCopy) -> EngineResult<()> {
-        self.with(|cuda| cuda.copy_slots(copy))
+    fn copy(&mut self, copy: &engine::chunk::SlotCopy) -> EngineResult<()> {
+        self.with(|cuda| cuda.copy(copy))
     }
 
-    fn host_kv_layout(&self) -> Option<state::PageLayout> {
-        self.group.ranks[self.rank]
-            .try_lock()
-            .ok()?
-            .host_kv_layout()
+    fn settle(&mut self) -> EngineResult<()> {
+        self.with(|cuda| cuda.settle())
     }
 
-    fn read_host_kv(&mut self, slots: &[u32]) -> EngineResult<Vec<u8>> {
-        self.with(|cuda| cuda.read_host_kv(slots))
+    fn copy_landing(&mut self, copy: &engine::chunk::SlotCopy, token: u64) -> EngineResult<bool> {
+        self.with(|cuda| cuda.copy_landing(copy, token))
     }
 
-    fn write_host_kv(&mut self, slots: &[u32], bytes: &[u8]) -> EngineResult<()> {
-        self.with(|cuda| cuda.write_host_kv(slots, bytes))
+    fn on_landed(&mut self, sink: engine::LandingSink) {
+        if let Ok(mut cuda) = self.cuda() {
+            cuda.on_landed(sink);
+        }
     }
 
-    fn read_tier_slots(
-        &mut self,
-        slots: &[(engine::chunk::ShapeId, Vec<u32>)],
-    ) -> EngineResult<Vec<u8>> {
-        self.with(|cuda| cuda.read_tier_slots(slots))
+    fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
+        self.with(|cuda| Tiers::read(&mut *cuda, slots))
     }
 
-    fn write_tier_slots(
+    fn write(
         &mut self,
         slots: &[(engine::chunk::ShapeId, Vec<u32>)],
         bytes: &[u8],
     ) -> EngineResult<()> {
-        self.with(|cuda| cuda.write_tier_slots(slots, bytes))
+        self.with(|cuda| Tiers::write(&mut *cuda, slots, bytes))
+    }
+}
+
+impl Peers for Rank {
+    fn export(&self) -> Option<KvHandle> {
+        self.group.ranks[self.rank].try_lock().ok()?.export()
     }
 
-    fn disconnect(&self, message: &str) {
-        self.group.poison(message);
+    fn layout(&self) -> Option<state::PageLayout> {
+        self.group.ranks[self.rank].try_lock().ok()?.layout()
+    }
+
+    fn read(&mut self, slots: &[u32]) -> EngineResult<Vec<u8>> {
+        self.with(|cuda| Peers::read(&mut *cuda, slots))
+    }
+
+    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> EngineResult<()> {
+        self.with(|cuda| Peers::write(&mut *cuda, slots, bytes))
+    }
+}
+
+impl Taps for Rank {
+    fn groups(&self) -> Option<engine::TapGroups> {
+        self.group.ranks[self.rank].try_lock().ok()?.groups()
+    }
+
+    fn subscribe(&mut self, sink: engine::TapSink) {
+        if let Ok(mut cuda) = self.cuda() {
+            cuda.subscribe(sink);
+        }
     }
 }
 

@@ -2,9 +2,9 @@
 
 //! `conv::cells`, `gather::group_rows` and `gather::group_first` against a host reference.
 
-use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step, StepVoxels};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+use engine::{Channels, Engine, Programs};
 use poem::fact;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, ops};
 use poem_ir::InputAxis;
@@ -159,7 +159,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
     let path = weights.write(dir.path());
     let mut engine = engine_cuda::open(engine_cuda::DeviceBoot::default(), contract_for)
         .expect("the engine opens");
-    engine
+    let loaded = engine
         .load(LoadRequest {
             trace,
             checkpoint: Checkpoint::Path(path),
@@ -177,11 +177,16 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
                 max_voxels: Some(128),
                 max_clips: Some(4),
             },
-            residency: Residency::default(),
+            residency: Residency {
+                device_kv_budget: Some(crate::POOL),
+                ..Residency::default()
+            },
             ordinal: 0,
             frames_in_flight: 1,
+            steps: Default::default(),
         })
         .expect("the cell plan loads");
+    let mut guest = crate::guest::Guest::on(&mut engine, &loaded.caps.chunks);
 
     let clips = [[2u32, 4, 6], [1, 2, 4]];
     let text_rows = [3u32, 5];
@@ -240,7 +245,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
         let backend =
             Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let program = engine
-            .register_program(&ProgramRegistration {
+            .register(&ProgramRegistration {
                 program_hash: 0xce11 ^ u64::from(rows),
                 emitted_kernels: emit_program(backend, &stages, &bound),
                 emitter_version: backend.emitter_version(),
@@ -252,8 +257,9 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
             })
             .expect("the program registers");
         let channel = engine::ChannelId(at as u64 + 1);
-        engine
-            .register_channel(&engine::channel::ChannelRegistration {
+        Channels::open(
+            &mut engine,
+            &engine::channel::ChannelRegistration {
                 id: channel,
                 shape: vec![rows, WIDTH],
                 dtype: ChanDType::Concrete(EtaDtype::F32),
@@ -262,30 +268,41 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
                 extern_dir: None,
                 capacity: 2,
                 extern_name: Vec::new(),
-            })
-            .expect("the channel registers");
-        let instance = engine
-            .bind_instance(&InstanceBinding {
-                program,
-                channels: vec![channel],
-                seeds: Vec::new(),
-                geometry: GeometryClass::Host,
-                device_resolved: Default::default(),
-                extents: engine::program::BindExtents {
-                    row_count: rows,
-                    token_count: rows,
-                    sampled_rows: rows,
-                    query_len: rows,
-                    ..engine::program::BindExtents::default()
+                slots: Vec::new(),
+            },
+        )
+        .expect("the channel registers");
+        let instance = guest
+            .bind(
+                &mut engine,
+                InstanceBinding {
+                    program,
+                    channels: vec![channel],
+                    seeds: Vec::new(),
+                    geometry: GeometryClass::Host,
+                    device_resolved: Default::default(),
+                    extents: engine::program::BindExtents {
+                        row_count: rows,
+                        token_count: rows,
+                        sampled_rows: rows,
+                        query_len: rows,
+                        ..engine::program::BindExtents::default()
+                    },
+                    instance_slots: Vec::new(),
+                    ring_slots: Vec::new(),
+                    adapter_slots: Vec::new(),
+                    scratch: engine::ScratchPlace::None,
+                    pair: engine::ScratchPlace::None,
+                    pair_generation: 0,
                 },
-            })
-            .expect("the instance binds")
+            )
             .id;
         attachments.push(Attachment {
             lane: at as u32,
             lanes: 1,
             instance,
             adapter_only: false,
+            scratch: ::engine::ScratchPlace::None,
         });
         readers.push(instance);
     }
@@ -295,6 +312,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
             attachments,
             media: Vec::new(),
             voxels,
+            shape: None,
         }))
         .expect("the frame fires");
     engine.settle_frame(&mut ticket).expect("the frame settles");
@@ -302,7 +320,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
         .iter()
         .map(|&instance| {
             engine
-                .take_channel(instance, 0)
+                .take(instance, 0)
                 .expect("the channel reads")
                 .expect("the channel holds a cell")
                 .as_chunks::<4>()
