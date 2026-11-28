@@ -974,7 +974,7 @@ mod tests {
     fn an_op_without_a_phase_is_refused_by_name() {
         let e = program("dsv4-flash-mini-bf16-kv-bf16").unwrap_err();
         assert!(
-            e.contains("elemwise.hc_expand has no spatial lowering"),
+            e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"
         );
     }

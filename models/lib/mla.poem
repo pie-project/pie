@@ -37,7 +37,7 @@ def boundaries(positions, row_valid, ratio, split = True):
     With `split` the decode and prefill arms find theirs apart."""
     if not split:
         return ops.attn.pool_boundary(positions, row_valid, ratio, decode = False)
-    one = fact.single_token()
-    dpos, dreq, drope = ops.attn.pool_boundary(positions.on(one), row_valid, ratio, decode = True)
-    ppos, preq, prope = ops.attn.pool_boundary(positions.on(~one), row_valid, ratio, decode = False)
-    return merge([dpos, ppos]), merge([dreq, preq]), merge([drope, prope])
+    return mix_lanes(
+        positions,
+        lambda chunked, p: ops.attn.pool_boundary(p, row_valid, ratio, decode = not chunked),
+    )

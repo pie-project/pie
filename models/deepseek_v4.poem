@@ -1638,12 +1638,12 @@ def premix(streams, prev, m):
 def engram(streams, ids, inputs, m, e):
     hy = m.hyper
     state = inputs.state(e.ids_state)
-    one = fact.single_token()
-    ids_d, ids_p = ids.on(one), ids.on(~one)
-    grams = merge([
-        ops.gather.ngram_ids(ids_d, state, e.pad, e.mults, e.primes, e.offsets, e.heads_per_ngram, m.token_map),
-        ops.gather.ngram_ids_chunked(ids_p, state, e.pad, e.mults, e.primes, e.offsets, e.heads_per_ngram, m.token_map),
-    ])
+    grams = mix_lanes(
+        ids,
+        lambda chunked, i: (ops.gather.ngram_ids_chunked if chunked else ops.gather.ngram_ids)(
+            i, state, e.pad, e.mults, e.primes, e.offsets, e.heads_per_ngram, m.token_map
+        ),
+    )
     rows = 0
     for p in e.primes:
         rows += p

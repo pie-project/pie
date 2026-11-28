@@ -784,12 +784,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*x),
             ),
 
-            Elemwise::HcExpand { x, streams, y } => kernels_slang::elemwise::hc::expand(
-                self.ctx,
-                self.tensor(*x),
-                *streams,
-                self.tensor(*y),
-            ),
             Elemwise::HcRmsnormF32 { streams, eps, y } => kernels_slang::elemwise::hc::rmsnorm_f32(
                 self.ctx,
                 self.tensor(*streams),

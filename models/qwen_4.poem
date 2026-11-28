@@ -782,12 +782,12 @@ def ple(y, ids, inputs, m, p):
     ids_state = inputs.state(p.ids_state)
     conv_state = inputs.state(p.conv_state)
 
-    one = fact.single_token()
-    ids_d, ids_p = ids.on(one), ids.on(~one)
-    grams = merge([
-        ops.gather.ngram_ids(ids_d, ids_state, p.eos, p.mults, p.primes, p.offsets, p.heads_per_ngram, None),
-        ops.gather.ngram_ids_chunked(ids_p, ids_state, p.eos, p.mults, p.primes, p.offsets, p.heads_per_ngram, None),
-    ])
+    grams = mix_lanes(
+        ids,
+        lambda chunked, i: (ops.gather.ngram_ids_chunked if chunked else ops.gather.ngram_ids)(
+            i, ids_state, p.eos, p.mults, p.primes, p.offsets, p.heads_per_ngram, None
+        ),
+    )
     e = ops.gather.embed_concat(grams, p.table, p.padded_vocab)
 
     key = ops.elemwise.rmsnorm_grouped_plus_one(ops.linear.matmul(e, p.key_proj), p.norm_key, m.hidden, p.eps)

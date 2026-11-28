@@ -139,7 +139,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     assert_eq!(
         ops(&fused, &pack),
         [
-            "elemwise.hc_expand",
+            "gather.concat_cols",
             "fused.hc_pre",
             "elemwise.act",
             "elemwise.hc_fold"

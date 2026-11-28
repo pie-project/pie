@@ -376,6 +376,17 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             Gather::ConcatCols { xs, y } => crate::lower::lower(self.ctx(), |l| {
+                if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
+                    let x_v = l.read(self.tensor(xs[0]))?;
+                    let o_y = self.tensor(*y);
+                    let v = kernels_xla::elemwise::hc::expand(
+                        l.f(),
+                        x_v,
+                        xs.len() as u32,
+                        o_y.landing(),
+                    )?;
+                    return l.land(o_y, v);
+                }
                 let mut vals = Vec::with_capacity(xs.len());
                 for x in xs {
                     vals.push(l.read(self.tensor(*x))?);

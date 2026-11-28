@@ -340,6 +340,17 @@ impl Run<'_> {
                 &mut self.tensor(*y),
             ),
             Gather::ConcatCols { xs, y } => {
+                if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
+                    let x0 = self.tensor(xs[0]);
+                    if x0.dtype == poem_ir::Dtype::Bf16 {
+                        return kernels_cuda::elemwise::hc::expand(
+                            self.ctx(),
+                            x0,
+                            xs.len() as u32,
+                            &mut self.tensor(*y),
+                        );
+                    }
+                }
                 let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
                 kernels_cuda::gather::concat_cols(self.ctx(), &xs, &mut self.tensor(*y))
             }

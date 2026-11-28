@@ -266,9 +266,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*up),
                 self.tensor(*y),
             ),
-            Linear::GeluTanh { x, y } => {
-                kernels_slang::linear::glu::gelu_tanh(self.ctx, self.tensor(*x), self.tensor(*y))
-            }
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             Linear::RelBias { .. }

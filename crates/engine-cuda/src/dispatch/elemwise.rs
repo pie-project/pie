@@ -850,11 +850,15 @@ impl Run<'_> {
                 scale: None,
                 act: poem_ir::ActFn::Gelu { tanh, .. },
                 ..
-            } if *tanh => elemwise::pointwise::gelu_tanh(
-                self.ctx(),
-                self.tensor(*x),
-                &mut self.tensor(*x_out),
-            ),
+            } if *tanh => {
+                let fan = self.plane_fan(*x_out);
+                kernels_cuda::linear::glu::gelu_tanh(
+                    self.ctx(),
+                    self.tensor(*x),
+                    fan,
+                    &mut self.tensor(*x_out),
+                )
+            }
             #[cfg(not(feature = "rocm"))]
             Elemwise::Act {
                 x,
@@ -958,9 +962,6 @@ impl Run<'_> {
                 *streams,
                 &mut self.tensor(*y),
             ),
-            Elemwise::HcExpand { x, streams, y } => {
-                elemwise::hc::expand(self.ctx(), self.tensor(*x), *streams, &mut self.tensor(*y))
-            }
             Elemwise::HcRmsnormF32 { streams, eps, y } => elemwise::hc::rmsnorm_f32(
                 self.ctx(),
                 self.tensor(*streams),

@@ -310,13 +310,6 @@ pub enum Elemwise {
         #[output(alias = x)]
         x_out: ValueId,
     },
-    HcExpand {
-        #[input]
-        x: ValueId,
-        streams: u32,
-        #[output]
-        y: ValueId,
-    },
     HcRmsnormF32 {
         #[input]
         streams: ValueId,

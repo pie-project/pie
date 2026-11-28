@@ -454,17 +454,8 @@ pub fn gate_sigmoid_mul_heads(x: &Value, gate: &Value, head_dim: u32, scale: f32
 }
 
 pub fn hc_expand(x: &Value, streams: u32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(tensor(x.rows(), x.width() * u64::from(streams), x.dtype()));
-    r.push(
-        Elemwise::HcExpand {
-            x: x.id(),
-            streams,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    let xs = vec![x; streams as usize];
+    crate::ops::gather::concat_cols(&xs)
 }
 
 pub fn hc_rmsnorm_f32(streams: &Value, eps: f32) -> Value {

@@ -316,12 +316,6 @@ impl Run<'_> {
                 let v = glu_landed(l.f(), v, o_y, from);
                 l.land(o_y, v)
             }),
-            Linear::GeluTanh { x, y } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::gelu_tanh(l.f(), x_v, o_y.landing())?;
-                l.land(o_y, v)
-            }),
             Linear::RelBias {
                 x,
                 w,

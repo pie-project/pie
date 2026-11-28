@@ -175,16 +175,7 @@ pub fn glu(
 }
 
 pub fn gelu_tanh(x: &Value) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Linear::GeluTanh {
-            x: x.id(),
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    crate::ops::elemwise::gelu(x, true)
 }
 
 pub fn relu2(x: &Value) -> Value {

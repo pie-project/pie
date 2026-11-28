@@ -187,9 +187,8 @@ impl Pass {
                             .all(|v| made.contains(v) || *v == weights || self.param(*v).is_some());
                     let between = matches!(
                         node.op,
-                        Operation::Linear(
-                            Linear::Glu { .. } | Linear::Relu2 { .. } | Linear::GeluTanh { .. }
-                        ) | Operation::Elemwise(_)
+                        Operation::Linear(Linear::Glu { .. } | Linear::Relu2 { .. })
+                            | Operation::Elemwise(_)
                     );
                     if !(rowwise && between) {
                         continue;

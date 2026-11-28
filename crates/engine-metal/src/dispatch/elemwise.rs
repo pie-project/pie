@@ -938,9 +938,6 @@ impl Run<'_> {
                 }
             }
 
-            Elemwise::HcExpand { x, streams, y } => {
-                elemwise::hc::expand(self.ctx(), self.tensor(*x)?, *streams, self.tensor(*y)?)
-            }
             Elemwise::HcRmsnormF32 { streams, eps, y } => elemwise::hc::rmsnorm_f32(
                 self.ctx(),
                 self.tensor(*streams)?,

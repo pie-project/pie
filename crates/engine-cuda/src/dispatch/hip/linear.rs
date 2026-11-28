@@ -363,7 +363,7 @@ impl Run<'_> {
             Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
                 self.linear_matmul(op)
             }
-            Linear::Glu { .. } | Linear::GeluTanh { .. } | Linear::Relu2 { .. } => {
+            Linear::Glu { .. } | Linear::Relu2 { .. } => {
                 self.linear_activation(op)
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
@@ -698,10 +698,6 @@ impl Run<'_> {
                     fan,
                     &mut self.tensor(*y),
                 )
-            }
-            Linear::GeluTanh { x, y } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::gelu_tanh(self.ctx(), self.tensor(*x), fan, &mut self.tensor(*y))
             }
             Linear::Relu2 { x, y } => {
                 let fan = self.plane_fan(*y);

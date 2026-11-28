@@ -371,16 +371,28 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] body: Star<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Star<'v>> {
-        let inputs: Vec<Value> = if let Some(h) = values.downcast_ref::<ValueHandle>() {
-            vec![held(*h)]
+        let inputs: Vec<Option<Value>> = if let Some(h) = values.downcast_ref::<ValueHandle>() {
+            vec![Some(held(*h))]
         } else if let Some(list) = starlark::values::list::ListRef::from_value(values) {
             list.iter()
-                .map(|item| <Value as crate::star::bind::Arg>::arg(Some(item)))
+                .map(|item| {
+                    if item.is_none() {
+                        Ok(None)
+                    } else {
+                        <Value as crate::star::bind::Arg>::arg(Some(item)).map(Some)
+                    }
+                })
                 .collect::<anyhow::Result<_>>()?
         } else if let Some(tuple) = starlark::values::tuple::TupleRef::from_value(values) {
             tuple
                 .iter()
-                .map(|item| <Value as crate::star::bind::Arg>::arg(Some(item)))
+                .map(|item| {
+                    if item.is_none() {
+                        Ok(None)
+                    } else {
+                        <Value as crate::star::bind::Arg>::arg(Some(item)).map(Some)
+                    }
+                })
                 .collect::<anyhow::Result<_>>()?
         } else {
             anyhow::bail!(
@@ -388,10 +400,10 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
                 values.get_type()
             );
         };
-        if inputs.is_empty() {
-            anyhow::bail!("`mix_lanes` takes at least one value");
-        }
-        let rec = inputs[0].rec().clone();
+        let Some(first) = inputs.iter().find_map(|v| v.as_ref()) else {
+            anyhow::bail!("`mix_lanes` takes at least one non-None value");
+        };
+        let rec = first.rec().clone();
         let mut chain = FirstMatch::default();
         let step_guard = chain.case(rec.guard_of(&fact::single_token()));
         let chunked_guard = chain.rest();
@@ -400,6 +412,7 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
         for (chunked, guard) in [(false, step_guard), (true, chunked_guard)] {
             let domain = inputs
                 .iter()
+                .flatten()
                 .fold(guard.clone(), |acc, v| poem_ir::Guard::and(acc, v.cond()));
             if domain.implies(&!poem_ir::Guard::Always) {
                 continue;
@@ -408,8 +421,13 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
             let mut call_args: Vec<Star<'v>> = Vec::with_capacity(inputs.len() + 1);
             call_args.push(Star::new_bool(chunked));
             for v in &inputs {
-                let refined = v.refined(poem_ir::Guard::and(v.cond(), guard.clone()));
-                call_args.push(heap.alloc(hold(refined)));
+                match v {
+                    Some(v) => {
+                        let refined = v.refined(poem_ir::Guard::and(v.cond(), guard.clone()));
+                        call_args.push(heap.alloc(hold(refined)));
+                    }
+                    None => call_args.push(Star::new_none()),
+                }
             }
             let out = eval
                 .eval_function(body, &call_args, &[])

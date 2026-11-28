@@ -1175,12 +1175,6 @@ impl Run<'_> {
                 l.land(o_x, v)
             }),
 
-            Elemwise::HcExpand { x, streams, y } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::expand(l.f(), x_v, *streams, o_y.landing())?;
-                l.land(o_y, v)
-            }),
             Elemwise::HcRmsnormF32 { streams, eps, y } => crate::lower::lower(self.ctx(), |l| {
                 let streams_v = l.read(self.tensor(*streams))?;
                 let o_y = self.tensor(*y);

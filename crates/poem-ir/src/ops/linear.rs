@@ -116,12 +116,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    GeluTanh {
-        #[input]
-        x: ValueId,
-        #[output]
-        y: ValueId,
-    },
     /// `relu(x)^2` (Nemotron-H's ungated experts).
     Relu2 {
         #[input]

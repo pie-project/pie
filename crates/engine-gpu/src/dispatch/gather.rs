@@ -357,6 +357,17 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*y),
             ),
             Gather::ConcatCols { xs, y } => {
+                if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
+                    let x0 = self.tensor(xs[0]);
+                    if x0.dtype == poem_ir::Dtype::Bf16 {
+                        return kernels_slang::elemwise::hc::expand(
+                            self.ctx,
+                            x0,
+                            xs.len() as u32,
+                            self.tensor(*y),
+                        );
+                    }
+                }
                 let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
                 kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
             }

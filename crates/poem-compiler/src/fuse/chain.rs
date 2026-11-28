@@ -1307,10 +1307,6 @@ impl Builder {
                 let out = self.push(Op::Binary(Binary::Mul, gated, up));
                 self.set(y, out);
             }
-            Linear::GeluTanh { x, y } => {
-                let out = self.gelu_tanh(self.get(x)?);
-                self.set(y, out);
-            }
             Linear::Relu2 { x, y } => {
                 let zero = self.konst(0.0);
                 let r = self.push(Op::Binary(Binary::Max, self.get(x)?, zero));
@@ -1374,13 +1370,18 @@ impl Builder {
             }
             Elemwise::Binary { x, y, op, z } => {
                 let (x, y) = (self.get(*x)?, self.get(*y)?);
-                let id = self.push(match op {
-                    BinaryOp::Add => Op::Binary(Binary::Add, x, y),
-                    BinaryOp::Mul => Op::Binary(Binary::Mul, x, y),
-                    BinaryOp::Div => Op::Binary(Binary::Div, x, y),
-                    // floored, as Python's `%`: the region has no floor
-                    BinaryOp::Mod => return None,
-                });
+                let id = match op {
+                    BinaryOp::Add => self.push(Op::Binary(Binary::Add, x, y)),
+                    BinaryOp::Mul => self.push(Op::Binary(Binary::Mul, x, y)),
+                    BinaryOp::Div => self.push(Op::Binary(Binary::Div, x, y)),
+                    // Floored modulo (Python's `%`): `x - floor(x / y) * y`.
+                    BinaryOp::Mod => {
+                        let q = self.push(Op::Binary(Binary::Div, x, y));
+                        let fl = self.push(Op::Unary(Unary::Floor, q));
+                        let prod = self.push(Op::Binary(Binary::Mul, fl, y));
+                        self.push(Op::Binary(Binary::Sub, x, prod))
+                    }
+                };
                 self.set(*z, id);
             }
             Elemwise::Rmsnorm {

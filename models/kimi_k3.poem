@@ -572,12 +572,18 @@ def attend(x, q_nope, q_pe, pages, plan, a, selection = None):
     if plan.decode == None:
         o = arm(False, q_nope, plan.prefill, q_pe, selection, pages, a)
     else:
-        one = fact.single_token()
-        on = lambda rows, holds: rows.on(holds) if rows != None else None
-        o = merge([
-            arm(True, q_nope.on(one), plan.decode, q_pe.on(one), on(selection, one), pages, a),
-            arm(False, q_nope.on(~one), plan.prefill, q_pe.on(~one), on(selection, ~one), pages, a),
-        ])
+        o = mix_lanes(
+            [q_nope, q_pe, selection],
+            lambda chunked, qn, qp, sel: arm(
+                not chunked,
+                qn,
+                plan.prefill if chunked else plan.decode,
+                qp,
+                sel,
+                pages,
+                a,
+            ),
+        )
 
     if a.gate != None:
         o = ops.elemwise.gate_sigmoid_mul(o, ops.linear.matmul(x, a.gate))

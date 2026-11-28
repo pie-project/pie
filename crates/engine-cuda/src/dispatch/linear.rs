@@ -569,10 +569,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::GeluTanh { x, y } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::gelu_tanh(self.ctx(), self.tensor(*x), fan, &mut self.tensor(*y))
-            }
             Linear::Relu2 { x, y } => {
                 let fan = self.plane_fan(*y);
                 linear::glu::relu2(self.ctx(), self.tensor(*x), fan, &mut self.tensor(*y))
