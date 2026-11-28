@@ -1,5 +1,5 @@
 //! A pool worker: it loads no model and computes nothing. It keeps the
-//! sealed pages workers send it (`engine_cpu::Pool`), serves them back by key
+//! sealed pages workers send it (`pool::Pool`), serves them back by key
 //! on the bulk link, and tells the gateway's directory what it holds, the
 //! runs it was asked to take among it, so a worker that lacks a run finds it
 //! here as it would at any worker, and a cluster policy sees its groups.
@@ -22,7 +22,7 @@ const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct NoTurns {
-    pool: engine_cpu::Pool,
+    pool: pool::Pool,
 }
 
 /// The gateway dispatches no turn to a pool: no controller lists it. It
@@ -82,11 +82,11 @@ pub enum PoolStore {
 }
 
 impl PoolStore {
-    fn open(self, capacity: usize, agent: &str) -> Result<engine_cpu::Pool> {
-        let store: Arc<dyn engine_cpu::Store> = match self {
-            PoolStore::Memory => return Ok(engine_cpu::Pool::new_pinned(capacity)),
+    fn open(self, capacity: usize, agent: &str) -> Result<pool::Pool> {
+        let store: Arc<dyn pool::Store> = match self {
+            PoolStore::Memory => return Ok(pool::Pool::new_pinned(capacity)),
             PoolStore::Dir(dir) => Arc::new(
-                engine_cpu::Dir::open(dir.clone())
+                pool::Dir::open(dir.clone())
                     .with_context(|| format!("open the pool's directory {}", dir.display()))?,
             ),
             PoolStore::Objects {
@@ -95,7 +95,7 @@ impl PoolStore {
                 prefix,
             } => objects(agent, &plugin, &params, prefix)?,
         };
-        Ok(engine_cpu::Pool::with_store_pinned(capacity, store))
+        Ok(pool::Pool::with_store_pinned(capacity, store))
     }
 }
 
@@ -105,10 +105,10 @@ fn objects(
     plugin: &str,
     params: &[(String, String)],
     prefix: String,
-) -> Result<Arc<dyn engine_cpu::Store>> {
+) -> Result<Arc<dyn pool::Store>> {
     let objects = transport::Objects::open(agent, plugin, params)
         .with_context(|| format!("open the object store through NIXL's `{plugin}`"))?;
-    let store = engine_cpu::store::Objects::open(objects, prefix)
+    let store = pool::store::Objects::open(objects, prefix)
         .map_err(|e| anyhow::anyhow!("open the pool's objects: {e}"))?;
     Ok(Arc::new(store))
 }
@@ -119,7 +119,7 @@ fn objects(
     _: &str,
     _: &[(String, String)],
     _: String,
-) -> Result<Arc<dyn engine_cpu::Store>> {
+) -> Result<Arc<dyn pool::Store>> {
     anyhow::bail!("this build keeps no object store: build with the `nixl` feature")
 }
 
@@ -155,7 +155,7 @@ const REDIAL_AFTER: Duration = Duration::from_secs(1);
 /// One link to the gateway: registers, then reports what the pool holds,
 /// its pages and its runs (the whole of it first), each tick until the link
 /// goes.
-async fn link(pool: &engine_cpu::Pool, listen: &str, gateway: &str, id: WorkerId) -> Result<()> {
+async fn link(pool: &pool::Pool, listen: &str, gateway: &str, id: WorkerId) -> Result<()> {
     let addr = gateway.strip_prefix("tcp://").unwrap_or(gateway);
     let mut conn = tcp::connect(addr, dispatch_codec);
     conn.config_mut()

@@ -58,6 +58,7 @@ TIERS = {
     "runtime": 4,
     # Tier 5: role hosts & CLI binary
     "node": 5,
+    "pool": 5,
     "worker": 5,
     "pie": 5,
 }

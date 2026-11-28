@@ -1817,13 +1817,9 @@ name = "engine-cpu"
 version = "0.6.0"
 dependencies = [
  "engine",
- "libc",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
- "tokio",
- "tracing",
- "transport",
 ]
 
 [[package]]
@@ -4574,6 +4570,16 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "pool"
+version = "0.6.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "tracing",
+ "transport",
 ]
 
 [[package]]
@@ -8330,6 +8336,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "pool",
  "reqwest",
  "rmp-serde",
  "runtime",

@@ -1,5 +1,5 @@
 //! Phase 3c Gate: Live TCP `Shard -> Pool -> Shard` asymmetric KV & hybrid-state
-//! resharding using pinned-DRAM `engine_cpu::Pool`, `transport::tcp`, and
+//! resharding using pinned-DRAM `pool::Pool`, `transport::tcp`, and
 //! `state::reshard::plan`.
 
 use std::sync::Arc;
@@ -121,7 +121,7 @@ fn make_gqa_mla_hybrid_shard(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
     // Boot a live pinned-DRAM Pool serving over TCP on an ephemeral loopback port.
-    let pool = engine_cpu::Pool::new_pinned(64 << 20);
+    let pool = pool::Pool::new_pinned(64 << 20);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
