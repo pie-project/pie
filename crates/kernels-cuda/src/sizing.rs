@@ -16,12 +16,28 @@ thread_local! {
     static LAUNCHES: Cell<u64> = const { Cell::new(0) };
     static KERNELS: RefCell<(HashSet<usize>, Vec<&'static crate::jit::Kernel>)> =
         RefCell::new((HashSet::new(), Vec::new()));
+    static CALLS: RefCell<(HashSet<(&'static str, usize, Vec<usize>)>, Vec<RecordedCall>)> =
+        RefCell::new((HashSet::new(), Vec::new()));
 }
 
-/// Records a kernel touched during a size-only walk so the caller can compile
-/// every unique kernel in one parallel chunked [`crate::jit::load_batch`]
-/// before arming.
-pub(crate) fn record_kernel(kernel: &'static crate::jit::Kernel) {
+/// A deferred `(op, kernel, arg_widths)` launch site recorded during a
+/// size-only walk so [`validate_footprint`] can batch-compile every kernel in
+/// parallel and then verify every call's parameter ABI before arming.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedCall {
+    pub op: &'static str,
+    pub kernel: &'static crate::jit::Kernel,
+    pub arg_widths: Vec<usize>,
+}
+
+/// Records a kernel and its argument widths touched during a size-only walk so
+/// the caller can compile every unique kernel in one parallel chunked
+/// [`crate::jit::load_batch`] and verify ABI arity/widths before arming.
+pub(crate) fn record_call(
+    op: &'static str,
+    kernel: &'static crate::jit::Kernel,
+    arg_widths: Vec<usize>,
+) {
     let ptr = std::ptr::from_ref(kernel) as usize;
     KERNELS.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -29,6 +45,48 @@ pub(crate) fn record_kernel(kernel: &'static crate::jit::Kernel) {
             guard.1.push(kernel);
         }
     });
+    CALLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0.insert((op, ptr, arg_widths.clone())) {
+            guard.1.push(RecordedCall {
+                op,
+                kernel,
+                arg_widths,
+            });
+        }
+    });
+}
+
+/// Batch-compiles every unique kernel recorded in `fp` via parallel chunked
+/// [`crate::jit::load_batch`] and validates every recorded call's resolution
+/// and parameter ABI widths, surfacing the exact `op` and kernel on failure.
+pub fn validate_footprint(fp: &Footprint) -> Result<(), crate::Error> {
+    if fp.kernels.is_empty() && fp.calls.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
+    {
+        let batch_res = crate::jit::load_batch(&fp.kernels);
+        for call in &fp.calls {
+            let resolved = call
+                .kernel
+                .resolve()
+                .map_err(|why| crate::jit::ctx::unfireable_pub(call.op, call.kernel, &why))?;
+            if let Some(why) = crate::jit::ctx::mismatch_widths(&resolved.params, &call.arg_widths)
+            {
+                return Err(crate::Error::Backend {
+                    op: call.op,
+                    detail: format!("`{}`: {why}", call.kernel.name),
+                });
+            }
+        }
+        batch_res
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = fp;
+        Ok(())
+    }
 }
 
 /// A launch a walk passed over (a kernel, a library's product): counted,
@@ -58,6 +116,8 @@ pub struct Footprint {
     pub keys: Vec<Sized>,
     /// Every unique device kernel touched during the walk, in first-seen order.
     pub kernels: Vec<&'static crate::jit::Kernel>,
+    /// Unique `(op, kernel, arg_widths)` launch signatures recorded for ABI validation.
+    pub calls: Vec<RecordedCall>,
 }
 
 impl Footprint {
@@ -76,6 +136,7 @@ impl Footprint {
             slabs,
             keys,
             kernels: Vec::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -105,16 +166,26 @@ pub fn begin() {
         guard.0.clear();
         guard.1.clear();
     });
+    CALLS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        guard.1.clear();
+    });
     ACTIVE.with(|active| active.set(true));
 }
 
 /// Ends this thread's walk: what it would have allocated, and every unique
-/// kernel it touched.
+/// kernel and launch signature it touched.
 #[must_use]
 pub fn end() -> Footprint {
     ACTIVE.with(|active| active.set(false));
     let mut fp = crate::jit::device::sizing_take();
     fp.kernels = KERNELS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        std::mem::take(&mut guard.1)
+    });
+    fp.calls = CALLS.with(|cell| {
         let mut guard = cell.borrow_mut();
         guard.0.clear();
         std::mem::take(&mut guard.1)

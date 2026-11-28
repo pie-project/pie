@@ -2,7 +2,7 @@ pub mod abi;
 
 #[cfg(feature = "cuda")]
 pub mod cache;
-mod ctx;
+pub(crate) mod ctx;
 mod kernel;
 #[cfg(feature = "cuda")]
 mod launch;

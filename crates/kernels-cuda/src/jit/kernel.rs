@@ -96,6 +96,14 @@ impl Kernel {
             false
         }
     }
+
+    /// Returns the already-cached resolution on the current device without
+    /// triggering a compilation (`None` if not yet compiled/loaded).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn try_resolved(&self) -> Option<&Result<Resolved, Fault>> {
+        let ordinal = cache::current_device().ok()?;
+        self.loaded.get(ordinal)?.get()
+    }
 }
 
 /// Compiles (or reads from disk cache) and loads a batch of kernels on the

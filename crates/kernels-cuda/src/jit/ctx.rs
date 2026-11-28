@@ -638,11 +638,23 @@ impl Ctx {
         launch: Launch,
         args: &[ArgValue],
     ) -> Result<(), Error> {
-        // During a size-only walk (`crate::sizing`), record every touched
-        // kernel without triggering serial per-kernel NVRTC compiles so the
-        // loader can compile the full set in one parallel chunked `load_batch`.
+        // During a size-only walk (`crate::sizing`):
+        // - If `kernel` is already resolved on this device, verify its ABI
+        //   immediately at zero compile cost.
+        // - Otherwise, record `(op, kernel, arg_widths)` so `validate_footprint`
+        //   compiles the full set in one parallel chunked `load_batch` and
+        //   checks every recorded call's resolution and ABI arity/widths before
+        //   arming starts.
         if crate::sizing::active() {
-            crate::sizing::record_kernel(kernel);
+            if let Some(cached) = kernel.try_resolved() {
+                let resolved = cached.as_ref().map_err(|why| unfireable(op, kernel, why))?;
+                if let Some(why) = mismatch(&resolved.params, args) {
+                    return Err(refuse(op, format!("`{}`: {why}", kernel.name)));
+                }
+            } else {
+                let widths: Vec<usize> = args.iter().map(|a| a.width()).collect();
+                crate::sizing::record_call(op, kernel, widths);
+            }
             crate::sizing::counted();
             return Ok(());
         }
@@ -738,9 +750,35 @@ static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static FIRES: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Width-only ABI check used by [`crate::sizing::validate_footprint`] after
+/// parallel batch compilation.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn mismatch_widths(params: &[usize], widths: &[usize]) -> Option<String> {
+    if params.len() != widths.len() {
+        return Some(format!(
+            "the kernel takes {} parameters and the fire passes {}",
+            params.len(),
+            widths.len()
+        ));
+    }
+    for (at, (&size, &width)) in params.iter().zip(widths).enumerate() {
+        if width != size {
+            return Some(format!(
+                "parameter {at} is {size} bytes and the fire passes {width}"
+            ));
+        }
+    }
+    None
+}
+
 /// A device instantiation that will not fire (it does not compile, its
 /// module does not load, or its launch is refused): a fault naming the op,
 /// the unit and the instantiation, never a fallback that serves in its place.
+#[cfg(feature = "cuda")]
+pub(crate) fn unfireable_pub(op: &'static str, kernel: &Kernel, why: &crate::jit::Fault) -> Error {
+    unfireable(op, kernel, why)
+}
+
 #[cfg(feature = "cuda")]
 fn unfireable(op: &'static str, kernel: &Kernel, why: &crate::jit::Fault) -> Error {
     Error::Backend {
@@ -820,6 +858,69 @@ mod tests {
         assert!(
             mismatch(&[4, 8, 8], &args).is_some_and(|why| why.contains("parameter 2")),
             "an i32 into an 8-byte parameter is refused"
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn size_walk_fire_surfaces_abi_and_resolve_errors() {
+        // 1. Unresolvable symbol recorded during size-walk is caught by
+        //    `validate_footprint` with exact `op` and kernel name context.
+        let broken = crate::jit::kernel(
+            "elemwise/pointwise.cu",
+            "definitely_does_not_exist_symbol_xyz",
+        );
+        assert!(broken.root.is_some(), "carried unit must exist");
+        let ctx = bare();
+        let launch = Launch::per_row(1, 32);
+        crate::sizing::begin();
+        let _ = ctx.fire(
+            "test.broken_sym",
+            Fire {
+                kernel: broken,
+                launch,
+            },
+            &[],
+        );
+        let fp = crate::sizing::end();
+        let err = crate::sizing::validate_footprint(&fp)
+            .expect_err("validate_footprint must reject unresolvable kernel");
+        assert!(
+            err.to_string().contains("test.broken_sym")
+                && err.to_string().contains("definitely_does_not_exist_symbol_xyz"),
+            "expected op + kernel name in error, got: {err}"
+        );
+
+        // 2. Valid kernel with wrong argument arity during size-walk is caught
+        //    by `validate_footprint` AND immediately on subsequent size-walks
+        //    once cached!
+        let silu = crate::jit::kernel(
+            "elemwise/pointwise.cu",
+            "::pie::elemwise::residual_add_vec8",
+        );
+        assert!(silu.root.is_some());
+        crate::sizing::begin();
+        let first = ctx.fire("test.bad_arity", Fire { kernel: silu, launch }, &[]);
+        let fp2 = crate::sizing::end();
+        let abi_err = match first {
+            Err(e) => e,
+            Ok(()) => crate::sizing::validate_footprint(&fp2)
+                .expect_err("validate_footprint must catch ABI arity mismatch"),
+        };
+        assert!(
+            abi_err.to_string().contains("test.bad_arity")
+                && abi_err.to_string().contains("parameters"),
+            "expected ABI arity error, got: {abi_err}"
+        );
+
+        // Now that `silu` is resolved on-device, even a direct `ctx.fire` in
+        // sizing mode catches the ABI mismatch immediately.
+        crate::sizing::begin();
+        let immediate = ctx.fire("test.bad_arity_cached", Fire { kernel: silu, launch }, &[]);
+        let _ = crate::sizing::end();
+        assert!(
+            immediate.is_err(),
+            "cached kernel must reject ABI mismatch immediately during size-walk"
         );
     }
 }

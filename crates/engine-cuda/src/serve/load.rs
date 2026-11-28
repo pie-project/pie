@@ -1705,17 +1705,19 @@ impl Shell {
             None
         };
         // Pre-compile every lazy kernel discovered during `size_arming` in one
-        // parallel chunked NVRTC batch before `arm_bodies` starts.
+        // parallel chunked NVRTC batch and validate every recorded call's ABI
+        // arity/widths before `arm_bodies` starts.
         #[cfg(not(feature = "rocm"))]
         if let Some(ref fp) = walked
-            && !fp.kernels.is_empty()
+            && (!fp.kernels.is_empty() || !fp.calls.is_empty())
         {
             let t_pre = std::time::Instant::now();
-            kernels_cuda::jit::load_batch(&fp.kernels)?;
+            kernels_cuda::sizing::validate_footprint(fp)?;
             tracing::info!(
                 kernels = fp.kernels.len(),
+                calls = fp.calls.len(),
                 ms = t_pre.elapsed().as_secs_f64() * 1e3,
-                "pre-warmed size-walk lazy kernels via chunked batch JIT"
+                "pre-warmed and ABI-verified size-walk lazy kernels via chunked batch JIT"
             );
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
