@@ -53,6 +53,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // SAFETY: the boot's communicator is held by the engine for the life of
     // the shell it loads.
     let mut device = Context::bind(boot.ordinal, unsafe { boot.comm.as_ref() })?;
+    if boot.world.size > 1 && boot.comm.is_null() {
+        device.set_rank(boot.world.rank);
+    }
     // What the card may hold while this load runs, resolved here before the
     // load takes anything: every later reading of its room is under it.
     let ceiling = crate::store::load_ceiling(boot.allowance, true)?;

@@ -827,6 +827,10 @@ pub struct EngineConfig {
     /// Each entry is either `"local"` or `"host:port"` pointing to a remote `pie shard --listen`.
     #[serde(default)]
     pub pp_shards: Vec<String>,
+    /// Optional explicit per-rank TP shard endpoints (`--tp-shards local,127.0.0.1:9100`).
+    /// Enables multi-process TP over `comm` UDS+SHM (including single-GPU multi-process verification).
+    #[serde(default)]
+    pub tp_shards: Vec<String>,
     /// Bearer token file authenticating remote `Shard::connect` and cross-process `comm` links.
     #[serde(default)]
     pub auth_token_file: Option<PathBuf>,

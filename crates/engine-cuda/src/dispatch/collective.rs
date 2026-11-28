@@ -36,13 +36,15 @@ impl Run<'_> {
                  and this backend has no sum through the row tables yet",
             )),
             Collective::AllReduce { buf, comm, .. } => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => return Ok(()),
                     crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
-                        if crate::sizing::active() {
-                            return Ok(());
-                        }
-                        let t = self.tensor(*buf);
+                        let live_rows = self.window().span().rows;
+                        let mut t = self.tensor(*buf);
+                        t.rows = t.rows.min(live_rows);
                         let nbytes = tensor_bytes(t)?;
                         let mut raw = vec![0u8; nbytes];
                         crate::device::alloc::copy_d2h_on(self.ctx().stream(), t.ptr, &mut raw)
@@ -62,21 +64,44 @@ impl Run<'_> {
                 collective::all_reduce(self.ctx(), &mut self.tensor(*buf))
             }
             Collective::AllGather { x, y, comm } => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => return Ok(()),
                     crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
-                        if crate::sizing::active() {
-                            return Ok(());
-                        }
                         let src = self.tensor(*x);
                         let dst = self.tensor(*y);
-                        let mut send = vec![0u8; tensor_bytes(src)?];
-                        let mut recv = vec![0u8; tensor_bytes(dst)?];
+                        let src_bytes = tensor_bytes(src)?;
+                        let dst_bytes = tensor_bytes(dst)?;
+                        let mut send = vec![0u8; src_bytes];
+                        let mut gathered = vec![0u8; dst_bytes];
                         crate::device::alloc::copy_d2h_on(self.ctx().stream(), src.ptr, &mut send)
                             .map_err(|e| backend("collective.all_gather", e))?;
-                        hc.all_gather_bytes(*comm, &send, &mut recv)
+                        hc.all_gather_bytes(*comm, &send, &mut gathered)
                             .map_err(|e| backend("collective.all_gather", e))?;
-                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), dst.ptr, &recv)
+                        let payload = if src.rows > 1
+                            && dst.rows == src.rows
+                            && src.width > 0
+                            && dst.width.is_multiple_of(src.width)
+                        {
+                            let world = (dst.width / src.width) as usize;
+                            let rows = src.rows as usize;
+                            let row_bytes = src_bytes / rows;
+                            let mut out = vec![0u8; dst_bytes];
+                            for r in 0..rows {
+                                for w in 0..world {
+                                    let s = (w * rows + r) * row_bytes;
+                                    let d = (r * world + w) * row_bytes;
+                                    out[d..d + row_bytes]
+                                        .copy_from_slice(&gathered[s..s + row_bytes]);
+                                }
+                            }
+                            out
+                        } else {
+                            gathered
+                        };
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), dst.ptr, &payload)
                             .map_err(|e| backend("collective.all_gather", e))?;
                         return Ok(());
                     }
@@ -85,12 +110,12 @@ impl Run<'_> {
                 collective::all_gather(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
             Collective::ReduceScatter { x, y, comm } => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => return Ok(()),
                     crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
-                        if crate::sizing::active() {
-                            return Ok(());
-                        }
                         let src = self.tensor(*x);
                         let dst = self.tensor(*y);
                         let mut send_raw = vec![0u8; tensor_bytes(src)?];

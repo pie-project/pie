@@ -358,6 +358,12 @@ impl Context {
         }
     }
 
+    /// Records the TP rank on the primary context (and any future side streams)
+    /// when collectives run over a host-bridged `comm::HostBridge` without NCCL.
+    pub fn set_rank(&mut self, rank: u32) {
+        self.ctx.set_rank(Some(rank));
+    }
+
     pub fn open_conditional(&mut self) -> Result<()> {
         #[cfg(feature = "device")]
         {

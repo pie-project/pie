@@ -304,7 +304,7 @@ struct GroupEvents {
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
     tap_sink: Option<TapSink>,
-    step_offset: u32,
+    split_steps: std::collections::VecDeque<(FrameId, u32)>,
 }
 
 /// Live multi-shard coordinator owning all `PP x TP` [`Shard`] endpoints of one
@@ -352,7 +352,7 @@ impl ShardGroup {
             completion_sink: None,
             capacity_sink: None,
             tap_sink: None,
-            step_offset: 0,
+            split_steps: std::collections::VecDeque::new(),
         }));
         let mut facts = BTreeMap::new();
         if let Some(f) = shard.facts().cloned() {
@@ -396,7 +396,7 @@ impl ShardGroup {
             completion_sink: None,
             capacity_sink: None,
             tap_sink: None,
-            step_offset: 0,
+            split_steps: std::collections::VecDeque::new(),
         }));
         #[cfg(not(target_arch = "wasm32"))]
         let comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>> =
@@ -492,9 +492,18 @@ impl ShardGroup {
                                 (None, None, None, None)
                             }
                             ShardEvent::StepSettled { done, outcome, .. } if owns_eta => {
-                                let adjusted = engine::StepDone {
-                                    frame: done.frame,
-                                    step: done.step.saturating_add(guard.step_offset),
+                                let adjusted = if guard
+                                    .split_steps
+                                    .front()
+                                    .is_some_and(|(fid, _)| *fid == done.frame)
+                                {
+                                    let (_, step) = guard.split_steps.pop_front().unwrap();
+                                    engine::StepDone {
+                                        frame: done.frame,
+                                        step,
+                                    }
+                                } else {
+                                    *done
                                 };
                                 (
                                     None,
@@ -934,6 +943,7 @@ impl ShardGroup {
             && packet.steps.iter().any(|sp| !sp.step.attachments.is_empty())
         {
             let frame_id = packet.frame_id;
+            let eta_async = self.eta_facts().is_some_and(|f| f.asynchronous);
             let mut merged_tail = FrameAck {
                 frame_id,
                 steps: Vec::with_capacity(packet.steps.len()),
@@ -941,16 +951,35 @@ impl ShardGroup {
             };
             let mut merged_shards: BTreeMap<u32, FrameAck> = BTreeMap::new();
             for (step_idx, sp) in packet.steps.into_iter().enumerate() {
-                self.events.lock().unwrap().step_offset =
-                    u32::try_from(step_idx).unwrap_or(u32::MAX);
+                let step_u32 = u32::try_from(step_idx).unwrap_or(u32::MAX);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .split_steps
+                    .push_back((frame_id, step_u32));
                 let single = FramePacket {
                     frame_id,
                     wave_slot,
                     steps: vec![sp],
                 };
-                let step_res = self.fire_wave_single(cohort, single);
-                self.events.lock().unwrap().step_offset = 0;
-                let res = step_res?;
+                let res = match self.fire_wave_single(cohort, single) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let mut guard = self.events.lock().unwrap();
+                        if guard.split_steps.back() == Some(&(frame_id, step_u32)) {
+                            guard.split_steps.pop_back();
+                        }
+                        return Err(err);
+                    }
+                };
+                // On asynchronous Eta owners (e.g. CUDA), settle this split step
+                // before resolving the next step's Prologue so Epilogue token writes
+                // land in `embed_tokens` and `pending_tickets` stays 1:1 per frame_id.
+                if eta_async {
+                    let _ = self
+                        .eta_shard()
+                        .apply(vec![ShardMutation::SettleFrame(frame_id)])?;
+                }
                 merged_tail.steps.extend(res.tail_ack.steps);
                 merged_tail.refused.extend(res.tail_ack.refused);
                 for (sid, ack) in res.shard_acks {

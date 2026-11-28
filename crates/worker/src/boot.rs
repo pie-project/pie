@@ -54,7 +54,9 @@ pub(crate) fn load_model_engines(
         }
 
         let world_size = e.device.len();
-        let tp_degree = if e.tensor_parallel_size == 0 {
+        let tp_degree = if !e.tp_shards.is_empty() {
+            e.tp_shards.len()
+        } else if e.tensor_parallel_size == 0 {
             world_size
         } else {
             e.tensor_parallel_size as usize
@@ -68,7 +70,7 @@ pub(crate) fn load_model_engines(
         let is_cpu = flavor == Flavor::Cpu;
         #[cfg(not(feature = "net"))]
         let is_cpu = false;
-        let topology = if is_cpu {
+        let topology = if is_cpu || !e.tp_shards.is_empty() {
             vec![vec![0]]
         } else {
             crate::backend::calculate_topology(world_size, tp_degree)
@@ -80,10 +82,12 @@ pub(crate) fn load_model_engines(
             match flavor {
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
+                #[cfg(feature = "net")]
+                _ if !e.tp_shards.is_empty() => {}
                 _ => anyhow::bail!(
                     "model {:?}: tensor_parallel_size={tp_degree} uses the distributed \
-                     ShardGroup path (multi-GPU CUDA ShardGroup hardware pending; legacy \
-                     in-process Group removed)",
+                     ShardGroup path (pass `--tp-shards` for multi-process UDS+SHM TP or \
+                     `--engine cpu`)",
                     m.name,
                 ),
             }
@@ -155,6 +159,23 @@ pub(crate) fn load_model_engines(
                     home,
                     group_idx,
                     &e.pp_shards,
+                    e.auth_token_file.as_deref(),
+                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
+                    residency,
+                    e.max_context,
+                    e.measure,
+                    &m.overrides()?,
+                )?);
+                continue;
+            }
+            #[cfg(feature = "net")]
+            if tp_degree > 1 && !e.tp_shards.is_empty() {
+                group_engines.push(crate::backend::create_gpu_tp_shard_group(
+                    &embedded_base_opts,
+                    &snapshot_dir,
+                    home,
+                    group_idx,
+                    &e.tp_shards,
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,

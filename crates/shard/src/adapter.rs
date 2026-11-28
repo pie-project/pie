@@ -886,6 +886,9 @@ impl Backend for EngineBackendAdapter {
         if packet.steps.is_empty() {
             return Err(Error::Invalid("FramePacket carries no steps".into()));
         }
+        if self.multi_shard {
+            self.inner.bind_thread()?;
+        }
         let client_frame_id = packet.frame_id;
         let step_count = u32::try_from(packet.steps.len()).unwrap_or(u32::MAX);
         let mut steps = Vec::with_capacity(packet.steps.len());

@@ -131,6 +131,10 @@ struct ServeArgs {
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     pp_shards: Vec<String>,
 
+    /// Explicit comma-separated TP rank endpoints (`local,127.0.0.1:9100`) using `comm` UDS+SHM.
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    tp_shards: Vec<String>,
+
     /// Shared-secret bearer token file for remote `Shard::connect` (`--pp-shards`).
     #[arg(long, value_name = "PATH")]
     auth_token_file: Option<std::path::PathBuf>,
@@ -457,6 +461,11 @@ fn apply_serve_overrides(
         worker.engine.pp_shards = args.pp_shards.clone();
         worker.engine.pipeline_parallel_size =
             u32::try_from(args.pp_shards.len()).context("pp_shards fits u32")?;
+    }
+    if !args.tp_shards.is_empty() {
+        worker.engine.tp_shards = args.tp_shards.clone();
+        worker.engine.tensor_parallel_size =
+            u32::try_from(args.tp_shards.len()).context("tp_shards fits u32")?;
     }
     if let Some(path) = &args.auth_token_file {
         worker.engine.auth_token_file = Some(path.clone());
