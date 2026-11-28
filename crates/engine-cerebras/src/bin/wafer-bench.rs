@@ -154,7 +154,8 @@ fn ring(
         return Err(format!("--seats {seats} of {n} golden tokens"));
     }
     let made = n - (seats - 1);
-    // (a seat makes what its window holds; one done runs its own tokens again from 0)
+    // (a seat makes what its window holds; one done runs its own tokens again from 0; one of no
+    // window, (0, 0), idles as Pie's free seats do: token 0 at position 0, nothing forced)
     let room: Vec<usize> = (0..seats)
         .map(|j| if ring > 1 { m.room(j) } else { m.positions })
         .collect();
@@ -178,7 +179,7 @@ fn ring(
         let mut first_launch = true;
         loop {
             for (i, &j) in g.iter().enumerate() {
-                done[i] |= at[i] + 1 >= known[j] + made_j[j];
+                done[i] |= at[i] + 1 >= known[j] + made_j[j] || room[j] == 0;
             }
             let left: Vec<usize> = (g.iter().zip(&at).zip(&done))
                 .map(|((&j, &a), &d)| {
@@ -204,10 +205,13 @@ fn ring(
                     at[i] = 0;
                 }
             }
-            let first: Vec<u32> = g.iter().zip(&at).map(|(&j, &a)| seq[j][a]).collect();
+            let first: Vec<u32> = (g.iter().zip(&at))
+                .map(|(&j, &a)| if room[j] == 0 { 0 } else { seq[j][a] })
+                .collect();
             let force: Vec<Vec<u32>> = (g.iter().zip(&at))
-                .map(|(&j, &a)| {
-                    seq[j][(a + 1).min(seq[j].len())..seq[j].len().min(a + 1 + l)].to_vec()
+                .map(|(&j, &a)| match room[j] {
+                    0 => Vec::new(),
+                    _ => seq[j][(a + 1).min(seq[j].len())..seq[j].len().min(a + 1 + l)].to_vec(),
                 })
                 .collect();
             let (t0, c0) = (std::time::Instant::now(), m.host_ns[2]);
@@ -221,11 +225,13 @@ fn ring(
             launches += 1;
             for (i, &j) in g.iter().enumerate() {
                 for k in 0..l {
-                    if at[i] + k + 1 >= seq[j].len() {
+                    if room[j] > 0 && at[i] + k + 1 >= seq[j].len() {
                         seq[j].push(r[k * g.len() + i]);
                     }
                 }
-                at[i] += l;
+                if room[j] > 0 {
+                    at[i] += l;
+                }
             }
         }
     }
