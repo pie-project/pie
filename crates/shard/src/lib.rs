@@ -5,6 +5,7 @@
 pub mod adapter;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+pub mod vm_pool;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,8 +31,9 @@ use engine::wire::{
     WaveSlot,
 };
 use engine::{
-    Channels, Completion, CompletionSink, Engine, LandingSink, Peers, Pool, Prepared,
-    ProgramCompile, Programs, TapGroups, TapSink, Taps, Tiers, WeightCache,
+    CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
+    LandingSink, Peers, Pool, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, Tiers,
+    VmMemory, WeightCache,
 };
 
 pub use adapter::EngineBackendAdapter;
@@ -49,6 +51,8 @@ struct EventBridge {
     completion: Option<CompletionSink>,
     taps: Option<TapSink>,
     landed: Option<LandingSink>,
+    evicted: Option<EvictionSink>,
+    capacity: Option<CapacitySink>,
     custom: Option<EventSink>,
     /// Outbound host-reader channel cells piggybacked on `StepSettled` events.
     outbound_cells: HashMap<(InstanceId, u32), VecDeque<Vec<u8>>>,
@@ -289,7 +293,7 @@ impl Shard {
 }
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
-    let (completion, taps, landed, custom) = {
+    let (completion, taps, landed, evicted, capacity, custom) = {
         let mut guard = bridge.lock().unwrap();
         if let ShardEvent::StepSettled {
             outbound_cells,
@@ -312,6 +316,8 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
             guard.completion.clone(),
             guard.taps.clone(),
             guard.landed.clone(),
+            guard.evicted.clone(),
+            guard.capacity.clone(),
             guard.custom.clone(),
         )
     };
@@ -334,9 +340,29 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                 cb(token, landing);
             }
         }
-        ShardEvent::EvictedDroppable { .. }
-        | ShardEvent::CapacityChanged { .. }
-        | ShardEvent::Fault(_) => {}
+        ShardEvent::EvictedDroppable { kind, pages } => {
+            if let Some(cb) = evicted {
+                cb(kind, pages);
+            }
+        }
+        ShardEvent::CapacityChanged {
+            target_capacity_pages,
+            pinned_pages,
+            max_fire_tokens,
+            pressure,
+            host_room,
+        } => {
+            if let Some(cb) = capacity {
+                cb(CapacityUpdate {
+                    target_capacity_pages,
+                    pinned_pages,
+                    max_fire_tokens,
+                    pressure,
+                    host_room,
+                });
+            }
+        }
+        ShardEvent::Fault(_) => {}
     }
 }
 
@@ -527,6 +553,13 @@ impl Engine for Shard {
             .as_ref()
             .is_some_and(|f| f.supports_taps)
             .then_some(self as &mut dyn Taps)
+    }
+
+    fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
+        self.facts
+            .as_ref()
+            .is_some_and(|f| f.supports_vm_memory)
+            .then_some(self as &mut dyn VmMemory)
     }
 }
 
@@ -1002,6 +1035,128 @@ impl Taps for Shard {
     }
 }
 
+impl VmMemory for Shard {
+    fn alloc_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::AllocPages {
+            kind,
+            pages: pages.to_vec(),
+        })?;
+        Ok(())
+    }
+
+    fn unpin_pages(
+        &mut self,
+        kind: engine::wire::PageKind,
+        pages: &[u32],
+        mode: engine::wire::UnpinMode,
+    ) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::UnpinPages {
+            kind,
+            pages: pages.to_vec(),
+            mode,
+        })?;
+        Ok(())
+    }
+
+    fn pin_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::PinPages {
+            kind,
+            pages: pages.to_vec(),
+        })?;
+        Ok(())
+    }
+
+    fn free_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::FreePages {
+            kind,
+            pages: pages.to_vec(),
+        })?;
+        Ok(())
+    }
+
+    fn alloc_record(&mut self, id: u32) -> Result<()> {
+        let _ = self.apply_single(ShardMutation::AllocRecord(id))?;
+        Ok(())
+    }
+
+    fn fork_record(&mut self, src: u32, dst: u32) -> Result<()> {
+        let _ = self.apply_single(ShardMutation::ForkRecord { src, dst })?;
+        Ok(())
+    }
+
+    fn unpin_records(&mut self, records: &[u32], mode: engine::wire::UnpinMode) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::UnpinRecords {
+            records: records.to_vec(),
+            mode,
+        })?;
+        Ok(())
+    }
+
+    fn pin_records(&mut self, records: &[u32]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::PinRecords(records.to_vec()))?;
+        Ok(())
+    }
+
+    fn free_records(&mut self, records: &[u32]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply_single(ShardMutation::FreeRecords(records.to_vec()))?;
+        Ok(())
+    }
+
+    fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> {
+        match self.apply_single(ShardMutation::EnsureFireTokens(min_tokens))? {
+            ApplyResult::U32(achieved) => Ok(achieved),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for EnsureFireTokens: {other:?}"
+            ))),
+        }
+    }
+
+    fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
+        let _ = self.apply_single(ShardMutation::UpdateBudget {
+            device_bytes,
+            yield_ratio,
+        })?;
+        Ok(())
+    }
+
+    fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let _ = self.apply(mutations)?;
+        Ok(())
+    }
+
+    fn on_evicted(&mut self, sink: EvictionSink) {
+        self.bridge.lock().unwrap().evicted = Some(sink);
+    }
+
+    fn on_capacity(&mut self, sink: CapacitySink) {
+        self.bridge.lock().unwrap().capacity = Some(sink);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,6 +1298,7 @@ mod tests {
                 supports_weights: false,
                 supports_peers: false,
                 supports_taps: false,
+                supports_vm_memory: false,
             })
         }
 

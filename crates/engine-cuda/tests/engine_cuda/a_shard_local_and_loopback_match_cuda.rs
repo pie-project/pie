@@ -102,12 +102,6 @@ fn run_engine(
         .expect("cuda model loads");
 
     let chunks = &loaded.caps.chunks;
-    if chunks.segments.max > 0
-        && let Some(pool) = engine.pool()
-    {
-        pool.commit(chunks.segments.committed.max(1))
-            .expect("commit initial pool segment");
-    }
     let kv_shape = chunks
         .shapes
         .iter()
@@ -117,6 +111,15 @@ fn run_engine(
     let first_slot = kv_shape.slots_per_chunk;
     let pages: Vec<u32> = (first_slot..first_slot + 8).collect();
     let kv_shape = kv_shape.id;
+    if let Some(vm) = engine.vm_memory() {
+        vm.alloc_pages(engine::wire::PageKind::Kv, &pages)
+            .expect("alloc logical kv pages");
+    } else if chunks.segments.max > 0
+        && let Some(pool) = engine.pool()
+    {
+        pool.commit(chunks.segments.committed.max(1))
+            .expect("commit initial pool segment");
+    }
 
     // Prefill 16 tokens
     let prompt_tokens: Vec<u32> = (0..16).map(|i| (i * 3 + 1) % VOCAB).collect();

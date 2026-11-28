@@ -51,9 +51,10 @@ pub use chunk::{
     WeightAtom, WeightKind, WeightResidency, WeightShape, WeightUses, WindowedLayer,
 };
 pub use engine::{
-    BehindNeed, BehindSeat, BehindServing, Channels, Completion, CompletionSink, Engine, HostRoom,
-    KvWrites, Landing, LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs,
-    StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
+    BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
+    CompletionSink, Engine, EvictionSink, HostRoom, KvWrites, Landing, LandingSink, LaneFault,
+    Peers, Pool, Prepared, ProgramCompile, Programs, StepDone, StepOutcome, TapGroups, TapSink,
+    Tapped, Taps, Tiers, VmMemory, WeightCache,
 };
 pub use error::{Error, Result};
 pub use fire::{

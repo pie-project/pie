@@ -327,6 +327,7 @@ impl Backend for CpuBackend {
             supports_weights: false,
             supports_peers: false,
             supports_taps: false,
+            supports_vm_memory: true,
         })
     }
 

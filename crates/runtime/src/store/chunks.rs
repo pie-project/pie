@@ -54,6 +54,8 @@ pub struct ShapePool<I> {
     ids_end: u32,
     /// Ids let go, each batch waiting on the fire at its epoch.
     pending: Vec<(u64, Vec<I>)>,
+    /// Optional Phase 0b logical VM `Pin`/`Unpin` tracker.
+    vm: Option<(Arc<crate::store::vm::VmTracker>, crate::store::vm::VmKind)>,
     id: PhantomData<I>,
 }
 
@@ -116,6 +118,7 @@ impl<I: PoolId> ShapePool<I> {
             capacity,
             ids_end: base + capacity,
             pending: Vec::new(),
+            vm: None,
             id: PhantomData,
         }
     }
@@ -154,6 +157,7 @@ impl<I: PoolId> ShapePool<I> {
             capacity,
             ids_end: base + ids_end,
             pending: Vec::new(),
+            vm: None,
             id: PhantomData,
         }
     }
@@ -179,6 +183,7 @@ impl<I: PoolId> ShapePool<I> {
             capacity,
             ids_end: base + capacity,
             pending: Vec::new(),
+            vm: None,
             id: PhantomData,
         }
     }
@@ -214,6 +219,21 @@ impl<I: PoolId> ShapePool<I> {
         }
     }
 
+    /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to this pool.
+    pub fn attach_vm(
+        &mut self,
+        tracker: Arc<crate::store::vm::VmTracker>,
+        kind: crate::store::vm::VmKind,
+    ) {
+        self.vm = Some((tracker, kind));
+    }
+
+    /// Returns the attached logical VM tracker, if any.
+    #[must_use]
+    pub fn vm_tracker(&self) -> Option<&Arc<crate::store::vm::VmTracker>> {
+        self.vm.as_ref().map(|(t, _)| t)
+    }
+
     /// `n` ids from the partly filled chunks outside logical chunks
     /// `outside`, opening none ([`super::shared::SharedPool::take_refs_outside`]);
     /// `None` for a pool of no shared shape, or short of them.
@@ -227,6 +247,9 @@ impl<I: PoolId> ShapePool<I> {
             .lock()
             .unwrap()
             .take_refs_outside(shape, n as u64, outside)?;
+        if let Some((tracker, kind)) = &self.vm {
+            tracker.note_alloc(*kind, &refs);
+        }
         Some(
             refs.into_iter()
                 .map(|r| I::from_index(self.base + r))
@@ -288,34 +311,24 @@ impl<I: PoolId> ShapePool<I> {
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
-        match &mut self.slots {
-            Backing::Own(pool) => {
-                let taken = pool.acquire(STORE, 0, n as u64).ok()?;
-                Some(
-                    taken
-                        .into_iter()
-                        .map(|slot| I::from_index(self.base + slot.chunk))
-                        .collect(),
-                )
-            }
-            Backing::Shape(shared, shape) => {
-                let refs = shared.lock().unwrap().take_refs(*shape, n as u64)?;
-                Some(
-                    refs.into_iter()
-                        .map(|r| I::from_index(self.base + r))
-                        .collect(),
-                )
-            }
-            Backing::Records(shared) => {
-                let records = shared.lock().unwrap().take_records(n)?;
-                Some(
-                    records
-                        .into_iter()
-                        .map(|record| I::from_index(self.base + record))
-                        .collect(),
-                )
-            }
+        let refs: Vec<u32> = match &mut self.slots {
+            Backing::Own(pool) => pool
+                .acquire(STORE, 0, n as u64)
+                .ok()?
+                .into_iter()
+                .map(|slot| slot.chunk)
+                .collect(),
+            Backing::Shape(shared, shape) => shared.lock().unwrap().take_refs(*shape, n as u64)?,
+            Backing::Records(shared) => shared.lock().unwrap().take_records(n)?,
+        };
+        if let Some((tracker, kind)) = &self.vm {
+            tracker.note_alloc(*kind, &refs);
         }
+        Some(
+            refs.into_iter()
+                .map(|r| I::from_index(self.base + r))
+                .collect(),
+        )
     }
 
     /// `ids` go back once the fire at `epoch` retires.
@@ -375,6 +388,10 @@ impl<I: PoolId> ShapePool<I> {
             ids = ?ids.iter().map(|id| id.index()).collect::<Vec<_>>(),
             "pool ids given back"
         );
+        if let Some((tracker, kind)) = &self.vm {
+            let refs: Vec<u32> = ids.iter().map(|id| id.index() - self.base).collect();
+            tracker.note_free(*kind, &refs);
+        }
         match &mut self.slots {
             Backing::Own(pool) => {
                 let slots: Vec<Slot> = ids

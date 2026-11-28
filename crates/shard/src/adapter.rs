@@ -127,6 +127,8 @@ pub struct EngineBackendAdapter {
     pending_tickets: VecDeque<(FrameId, FrameTicket)>,
     /// Last `StepControl` staged per `WaveSlot` (`0..W`).
     wave_controls: BTreeMap<u32, StepControl>,
+    /// Autonomous Phase 0b physical pool controller (`VmPool`).
+    vm_pool: crate::vm_pool::VmPool,
     asynchronous: bool,
     page_size: u32,
 }
@@ -147,6 +149,7 @@ impl EngineBackendAdapter {
             mirrors: Arc::new(Mutex::new(MirrorRegistry::default())),
             pending_tickets: VecDeque::new(),
             wave_controls: BTreeMap::new(),
+            vm_pool: crate::vm_pool::VmPool::new(),
             asynchronous: false,
             page_size: 16,
         }
@@ -264,6 +267,9 @@ impl EngineBackendAdapter {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::ProgramFacts(id) => {
+                if self.vm_pool.is_initialized() {
+                    return Ok(ApplyResult::ProgramFacts(engine::ProgramFacts::default()));
+                }
                 let programs = self
                     .inner
                     .programs_ref()
@@ -291,6 +297,9 @@ impl EngineBackendAdapter {
                 extents,
                 geometry,
             } => {
+                if self.vm_pool.is_initialized() {
+                    return Ok(ApplyResult::GuestState(engine::GuestState::default()));
+                }
                 let programs = self
                     .inner
                     .programs_ref()
@@ -314,12 +323,26 @@ impl EngineBackendAdapter {
                 programs.rebind(rebind)?;
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::BindInstance(binding) => {
+            ShardMutation::BindInstance(mut binding) => {
+                let mut vm_events = Vec::new();
+                let guard =
+                    self.vm_pool
+                        .prepare_instance(self.inner.as_mut(), &mut binding, &mut vm_events)?;
+                for ev in vm_events {
+                    self.emit(ev);
+                }
                 let programs = self
                     .inner
                     .programs()
                     .ok_or_else(|| Error::unsupported(kind, "bind_instance"))?;
-                let bound = programs.bind(&binding)?;
+                let bound = match programs.bind(&binding) {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        self.vm_pool.release_instance_guard(guard);
+                        return Err(err);
+                    }
+                };
+                self.vm_pool.track_instance(bound.id, guard);
                 if !binding.channels.is_empty() {
                     self.mirrors
                         .lock()
@@ -335,7 +358,9 @@ impl EngineBackendAdapter {
                     .inner
                     .programs()
                     .ok_or_else(|| Error::unsupported(kind, "close_instance"))?;
-                Ok(ApplyResult::U64(programs.close(id)?))
+                let freed = programs.close(id)?;
+                self.vm_pool.release_instance(id);
+                Ok(ApplyResult::U64(freed))
             }
             ShardMutation::BeamList { instance, beam } => {
                 let programs = self
@@ -360,18 +385,35 @@ impl EngineBackendAdapter {
                 Ok(ApplyResult::Bool(holds))
             }
             ShardMutation::RingFacts(reg) => {
+                if self.vm_pool.is_initialized() {
+                    return Ok(ApplyResult::RingFacts(None));
+                }
                 let channels = self
                     .inner
                     .channels_ref()
                     .ok_or_else(|| Error::unsupported(kind, "ring_facts"))?;
                 Ok(ApplyResult::RingFacts(channels.ring_facts(&reg)?))
             }
-            ShardMutation::OpenChannel(reg) => {
+            ShardMutation::OpenChannel(mut reg) => {
+                let mut vm_events = Vec::new();
+                let owned_slots =
+                    self.vm_pool
+                        .prepare_channel(self.inner.as_mut(), &mut reg, &mut vm_events)?;
+                for ev in vm_events {
+                    self.emit(ev);
+                }
                 let channels = self
                     .inner
                     .channels()
                     .ok_or_else(|| Error::unsupported(kind, "register_channel"))?;
-                let registered = channels.open(&reg)?;
+                let registered = match channels.open(&reg) {
+                    Ok(registered) => registered,
+                    Err(err) => {
+                        self.vm_pool.release_untracked_channel_slots(owned_slots);
+                        return Err(err);
+                    }
+                };
+                self.vm_pool.track_channel(registered.id, owned_slots);
                 self.mirrors
                     .lock()
                     .unwrap()
@@ -386,6 +428,7 @@ impl EngineBackendAdapter {
                     .channels()
                     .ok_or_else(|| Error::unsupported(kind, "close_channel"))?;
                 channels.close(id)?;
+                self.vm_pool.release_channel(id);
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::PublishChannel {
@@ -573,17 +616,127 @@ impl EngineBackendAdapter {
                     Ok(ApplyResult::SettledFrame(Vec::new()))
                 }
             }
-            ShardMutation::AllocPages { .. }
-            | ShardMutation::UnpinPages { .. }
-            | ShardMutation::PinPages { .. }
-            | ShardMutation::FreePages { .. }
-            | ShardMutation::AllocRecord(_)
-            | ShardMutation::ForkRecord { .. }
-            | ShardMutation::UnpinRecords { .. }
-            | ShardMutation::PinRecords(_)
-            | ShardMutation::FreeRecords(_)
-            | ShardMutation::UpdateBudget { .. } => Ok(ApplyResult::Unit),
-            ShardMutation::EnsureFireTokens(tokens) => Ok(ApplyResult::U32(tokens)),
+            ShardMutation::AllocPages { kind, pages } => {
+                let mut vm_events = Vec::new();
+                let res = self
+                    .vm_pool
+                    .alloc_pages(self.inner.as_mut(), kind, &pages, &mut vm_events);
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::UnpinPages { kind, pages, mode } => {
+                let mut vm_events = Vec::new();
+                let res = self.vm_pool.unpin_pages(
+                    self.inner.as_mut(),
+                    kind,
+                    &pages,
+                    mode,
+                    &mut vm_events,
+                );
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::PinPages { kind, pages } => {
+                let mut vm_events = Vec::new();
+                let res = self
+                    .vm_pool
+                    .pin_pages(self.inner.as_mut(), kind, &pages, &mut vm_events);
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::FreePages { kind, pages } => {
+                self.vm_pool.free_pages(kind, &pages)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::AllocRecord(id) => {
+                let mut vm_events = Vec::new();
+                let res = self
+                    .vm_pool
+                    .alloc_record(self.inner.as_mut(), id, &mut vm_events);
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::ForkRecord { src, dst } => {
+                let mut vm_events = Vec::new();
+                let res =
+                    self.vm_pool
+                        .fork_record(self.inner.as_mut(), src, dst, &mut vm_events);
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::UnpinRecords { records, mode } => {
+                let mut vm_events = Vec::new();
+                let res = self.vm_pool.unpin_records(
+                    self.inner.as_mut(),
+                    &records,
+                    mode,
+                    &mut vm_events,
+                );
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::PinRecords(records) => {
+                let mut vm_events = Vec::new();
+                let res =
+                    self.vm_pool
+                        .pin_records(self.inner.as_mut(), &records, &mut vm_events);
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::FreeRecords(records) => {
+                self.vm_pool.free_records(&records)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::EnsureFireTokens(tokens) => {
+                let mut vm_events = Vec::new();
+                let achieved = self.vm_pool.ensure_fire_tokens(
+                    self.inner.as_mut(),
+                    tokens,
+                    &mut vm_events,
+                );
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                Ok(ApplyResult::U32(achieved?))
+            }
+            ShardMutation::UpdateBudget {
+                device_bytes,
+                yield_ratio,
+            } => {
+                let mut vm_events = Vec::new();
+                let res = self.vm_pool.update_budget(
+                    self.inner.as_mut(),
+                    device_bytes,
+                    yield_ratio,
+                    &mut vm_events,
+                );
+                for ev in vm_events {
+                    self.emit(ev);
+                }
+                res?;
+                Ok(ApplyResult::Unit)
+            }
         }
     }
 }
@@ -602,10 +755,20 @@ impl Backend for EngineBackendAdapter {
         }
         self.install_sinks();
         let page_size = plan.request.budgets.page_size.max(1);
-        let loaded = self.inner.load(plan.request)?;
+        let mut loaded = self.inner.load(plan.request)?;
         self.page_size = page_size;
         let readout_facts = self.inner.readout_facts()?;
         let device_facts = self.inner.device_facts().cloned();
+        let device_domain = device_facts
+            .as_ref()
+            .map_or(engine::transfer::MemoryDomain::HostPinned, |f| f.domain);
+        let initial_table = self.inner.pool().and_then(|pool| pool.chunk_table().ok());
+        if !loaded.caps.chunks.shapes.is_empty() {
+            self.vm_pool
+                .init(&loaded.caps.chunks, device_domain, initial_table);
+            loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
+        }
+        let vm_active = self.vm_pool.is_initialized();
         let fire_ceiling = self.inner.fire_ceiling();
         let tap_groups = self.inner.taps().and_then(|taps| taps.groups());
         let cover_fingerprint = self.inner.cover_fingerprint();
@@ -622,15 +785,20 @@ impl Backend for EngineBackendAdapter {
             .completion()
             .is_some_and(|completion| completion.asynchronous());
         self.asynchronous = asynchronous;
-        let disk_kv_tier = self.inner.disk_kv_tier();
+        let disk_kv_tier = if vm_active {
+            false
+        } else {
+            self.inner.disk_kv_tier()
+        };
 
         let supports_programs = self.inner.programs_ref().is_some();
         let supports_channels = self.inner.channels_ref().is_some();
-        let supports_pool = self.inner.pool().is_some();
-        let supports_tiers = self.inner.tiers().is_some();
-        let supports_weights = self.inner.weights().is_some();
+        let supports_pool = !vm_active && self.inner.pool().is_some();
+        let supports_tiers = !vm_active && self.inner.tiers().is_some();
+        let supports_weights = !vm_active && self.inner.weights().is_some();
         let supports_peers = self.inner.peers().is_some();
         let supports_taps = self.inner.taps().is_some();
+        let supports_vm_memory = vm_active;
 
         Ok(ShardFacts {
             kind: self.inner.kind().to_string(),
@@ -653,6 +821,7 @@ impl Backend for EngineBackendAdapter {
             supports_weights,
             supports_peers,
             supports_taps,
+            supports_vm_memory,
         })
     }
 
@@ -671,7 +840,7 @@ impl Backend for EngineBackendAdapter {
         let client_frame_id = packet.frame_id;
         let step_count = u32::try_from(packet.steps.len()).unwrap_or(u32::MAX);
         let mut steps = Vec::with_capacity(packet.steps.len());
-        for step_pkt in packet.steps {
+        for mut step_pkt in packet.steps {
             let ctrl = step_pkt.control.base();
             if ctrl.lanes() != step_pkt.step.lanes.len() {
                 return Err(Error::Invalid(format!(
@@ -679,6 +848,9 @@ impl Backend for EngineBackendAdapter {
                     ctrl.lanes(),
                     step_pkt.step.lanes.len()
                 )));
+            }
+            if self.vm_pool.is_active() {
+                self.vm_pool.translate_step(&mut step_pkt.step)?;
             }
             let kind = self.inner.kind();
             for (instance, channel, cell) in step_pkt.inbound_cells {

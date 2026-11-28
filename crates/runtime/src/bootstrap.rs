@@ -906,9 +906,30 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     for d in &engine_configs {
         measured.extend(d.engine_backend.measured_at_load());
     }
+    let mut vm_trackers: Vec<Option<std::sync::Arc<crate::store::vm::VmTracker>>> = Vec::new();
     let engines: Vec<usize> = engine_configs
         .into_iter()
-        .map(|d| {
+        .map(|mut d| {
+            let vm_tracker = if let Some(vm) = d.engine_backend.vm_memory() {
+                let initial_max_tokens = d
+                    .chunks
+                    .act_chunks
+                    .last()
+                    .map_or(u32::MAX, |&(tokens, _)| tokens);
+                let tracker =
+                    std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
+                let t_ev = std::sync::Arc::clone(&tracker);
+                vm.on_evicted(std::sync::Arc::new(move |kind, pages| {
+                    t_ev.on_evicted(kind, pages);
+                }));
+                let t_cap = std::sync::Arc::clone(&tracker);
+                vm.on_capacity(std::sync::Arc::new(move |update| {
+                    t_cap.on_capacity(update);
+                }));
+                Some(tracker)
+            } else {
+                None
+            };
             let engine = engine::register_engine_backend(
                 engine::EngineSpec {
                     device_domain: ::engine::MemoryDomain::HostPinned,
@@ -921,6 +942,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 d.engine_backend,
                 d.chunks.eager_rungs,
             );
+            if let Some(tracker) = &vm_tracker {
+                crate::store::vm::register_tracker(engine, std::sync::Arc::clone(tracker));
+            }
+            vm_trackers.push(vm_tracker);
             // What the driver holds outside the engine's span is a load
             // fact: the policy's ledger takes it once.
             crate::policy::pressure::set_outside(engine, d.chunks.outside_bytes);
@@ -931,6 +956,14 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let _ = engine_count;
     let arena_model_idx =
         crate::store::registry::register_model_with_chunks(kv_page_size as u32, &arena_stores);
+    for (d, tracker) in vm_trackers.into_iter().enumerate() {
+        if let Some(tracker) = tracker {
+            let stores = crate::store::registry::get(arena_model_idx, d);
+            crate::store::registry::with_kv_lock(&stores.kv, "attach-vm", |kv| {
+                kv.attach_vm_tracker(tracker);
+            });
+        }
+    }
     // The worker policy reads tier bytes off the stores' slot pools.
     crate::policy::pressure::install_meter(Some(std::sync::Arc::new(
         crate::store::chunks::SlotMeter,

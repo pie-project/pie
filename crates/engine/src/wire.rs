@@ -132,6 +132,10 @@ pub struct ShardFacts {
     pub supports_weights: bool,
     pub supports_peers: bool,
     pub supports_taps: bool,
+    /// True when the shard autonomously owns physical chunks, segments, rungs,
+    /// guest roles, and tiers behind the logical VM `Pin`/`Unpin` contract.
+    #[serde(default)]
+    pub supports_vm_memory: bool,
 }
 
 /// Encodes `Vec<u32>` as a single little-endian byte buffer on binary formats

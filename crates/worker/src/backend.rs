@@ -17,52 +17,6 @@ fn ensure_nvenc_registered() {
     runtime::inferlet::register_h264_encoder(media::nvenc::encode_h264);
 }
 
-/// Optional transport wrapper placing an opened single-device engine behind
-/// `crates/shard` (`Shard::local` or serialized `Shard::loopback`) for Phase 0a
-/// validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShardTransport {
-    Direct,
-    Local,
-    #[cfg(not(target_arch = "wasm32"))]
-    Loopback,
-}
-
-/// Resolves the active [`ShardTransport`] from `PIE_SHARD_MODE` (`direct`,
-/// `local`, or `loopback`). Defaults to `Direct`.
-pub fn shard_transport_from_env() -> Result<ShardTransport> {
-    match std::env::var("PIE_SHARD_MODE") {
-        Err(std::env::VarError::NotPresent) => Ok(ShardTransport::Direct),
-        Err(err) => Err(anyhow!("PIE_SHARD_MODE is not valid UTF-8: {err}")),
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "" | "direct" => Ok(ShardTransport::Direct),
-            "local" => Ok(ShardTransport::Local),
-            #[cfg(not(target_arch = "wasm32"))]
-            "loopback" => Ok(ShardTransport::Loopback),
-            other => Err(anyhow!(
-                "unknown PIE_SHARD_MODE={other:?} (expected direct, local, or loopback)"
-            )),
-        },
-    }
-}
-
-/// Wraps an opened [`engine::Engine`] inside `crates/shard` according to `mode`.
-pub fn wrap_shard(
-    engine: runtime::engine::EngineBox,
-    mode: ShardTransport,
-) -> runtime::engine::EngineBox {
-    match mode {
-        ShardTransport::Direct => engine,
-        ShardTransport::Local => Box::new(shard::Shard::local(Box::new(
-            shard::EngineBackendAdapter::from_box(engine),
-        ))),
-        #[cfg(not(target_arch = "wasm32"))]
-        ShardTransport::Loopback => Box::new(shard::Shard::loopback(Box::new(
-            shard::EngineBackendAdapter::from_box(engine),
-        ))),
-    }
-}
-
 use crate::backend::flavor::Flavor;
 use crate::config;
 #[cfg(feature = "cerebras")]
@@ -777,11 +731,9 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    let shard_mode = shard_transport_from_env()?;
-    if shard_mode != ShardTransport::Direct {
-        tracing::info!(mode = ?shard_mode, "wrapping single-device engine behind crates/shard");
-        backend = wrap_shard(backend, shard_mode);
-    }
+    backend = Box::new(shard::Shard::local(Box::new(
+        shard::EngineBackendAdapter::from_box(backend),
+    )));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
         snapshot_dir,

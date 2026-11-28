@@ -83,6 +83,7 @@ mod a_tower_region_reads_the_patch_window;
 mod a_two_axis_plan_arms_its_token_bodies;
 mod a_two_class_plan_reads_each_lane_back_from_its_own_seam;
 mod a_verify_lands_what_the_point_rule_reads;
+mod a_vm_pin_unpin_cuda;
 mod a_wide_class_attends_every_key_without_a_mask;
 mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;

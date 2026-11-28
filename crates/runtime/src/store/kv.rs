@@ -3009,6 +3009,14 @@ impl KvStore {
         Ok(self.table.privately_writable(ws, index)?)
     }
 
+    /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to the device KV page pool.
+    pub fn attach_vm_tracker(&mut self, tracker: Arc<crate::store::vm::VmTracker>) {
+        self.pool.attach_vm(
+            tracker,
+            crate::store::vm::VmKind::Page(::engine::wire::PageKind::Kv),
+        );
+    }
+
     pub fn release_working_set(&mut self, ws: WorkingSetId, epoch: u64) {
         // Its fires through `epoch` may still read what its path holds,
         // whatever stays cached of it.
@@ -3029,6 +3037,16 @@ impl KvStore {
         self.recycle_backings(freed, epoch);
         // What no fire in flight reads is free now, not at a next fire.
         self.retire_idle();
+        if let Some(tracker) = self.pool.vm_tracker().cloned() {
+            let idle = self.table.unused_cache_device_page_ids();
+            if !idle.is_empty() {
+                tracker.note_unpin(
+                    ::engine::wire::PageKind::Kv,
+                    &idle,
+                    ::engine::wire::UnpinMode::Droppable,
+                );
+            }
+        }
         self.flat.remove(&ws);
         self.scopes.remove(&ws);
         self.note_cached();

@@ -1822,6 +1822,12 @@ impl Lane {
             // A refusal of lanes names lanes of the first step that did not
             // fire: the frame fired the steps before it (`Engine::submit`).
             let submit_start = crate::rt::Instant::now();
+            if let Err(error) =
+                crate::store::vm::flush_before_fire(engine_idx, engine.as_mut(), &submitted)
+            {
+                let_go(&reads);
+                return Err(format!("vm memory flush: {error}"));
+            }
             SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
             let submit_result = engine.submit(&submitted);
             // A served step's time, for the grace behind work waits: the
