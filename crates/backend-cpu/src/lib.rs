@@ -230,6 +230,9 @@ pub struct CpuBackend {
     mesh: Option<MeshComm>,
     trace: Option<Trace>,
     owns_eta: bool,
+    pp_stage: u32,
+    /// Stage-local direct-exit bulk output ports (`PortKind::BulkOutput`, Rev 7 §2.3).
+    bulk_output_ports: BTreeMap<String, poem_ir::PortId>,
     guest: GuestPlane,
     page_size: u32,
     max_context: u32,
@@ -263,6 +266,8 @@ impl CpuBackend {
             mesh: None,
             trace: None,
             owns_eta: true,
+            pp_stage: 0,
+            bulk_output_ports: BTreeMap::new(),
             guest: GuestPlane::default(),
             page_size: 16,
             max_context: 4096,
@@ -527,6 +532,25 @@ fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Optio
     })
 }
 
+fn output_to_le_bytes(out: &engine_cpu::forward::Output) -> Vec<u8> {
+    match &out.values {
+        Values::F32(v) => {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            bytes
+        }
+        Values::I32(v) => {
+            let mut bytes = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            bytes
+        }
+    }
+}
+
 fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
     let width = out.width;
     let last_start = out.rows.saturating_sub(1).saturating_mul(width);
@@ -636,6 +660,17 @@ impl Backend for CpuBackend {
 
         self.trace = Some(plan.request.trace);
         self.owns_eta = owns_eta;
+        self.pp_stage = plan.coord.pp_stage;
+        self.bulk_output_ports.clear();
+        if let Some(ga) = &plan.global_analysis {
+            for port in &ga.ports {
+                if port.kind == poem_ir::PortKind::BulkOutput
+                    && port.producer_stage == Some(plan.coord.pp_stage)
+                {
+                    self.bulk_output_ports.insert(port.name.clone(), port.id);
+                }
+            }
+        }
         self.page_size = page_size;
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
@@ -734,7 +769,7 @@ impl Backend for CpuBackend {
                 page_size: Some(page_size),
                 context_binds: false,
             }),
-            tap_groups: None,
+            tap_groups: Some(vec![vec![(0, u64::from(page_size) * 4)]]),
             cover_fingerprint: None,
             committed_covers: Vec::new(),
             skips_measuring: true,
@@ -747,7 +782,7 @@ impl Backend for CpuBackend {
             supports_tiers: false,
             supports_weights: false,
             supports_peers: false,
-            supports_taps: false,
+            supports_taps: true,
             supports_vm_memory: true,
             shard_layout,
         })
@@ -1072,10 +1107,33 @@ impl Backend for CpuBackend {
                 let outs = fwd
                     .step(tokens, start_pos, lane.word)
                     .map_err(Error::Device)?;
+                let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
-                    if let Some(ro) = select_readout(out, &lane.readout) {
+                    if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
+                        direct_taps.push(engine::Tapped {
+                            tag: packet.frame_id.0,
+                            group: port_id.0,
+                            bytes: Ok(output_to_le_bytes(out)),
+                        });
+                    } else if let Some(ro) = select_readout(out, &lane.readout) {
                         step_readouts.push(ro);
                     }
+                }
+                if let Some(tap) = &lane.tap {
+                    let mut raw = Vec::new();
+                    raw.extend_from_slice(&self.pp_stage.to_le_bytes());
+                    raw.extend_from_slice(&lane.slot.to_le_bytes());
+                    for &tok in tokens {
+                        raw.extend_from_slice(&tok.to_le_bytes());
+                    }
+                    direct_taps.push(engine::Tapped {
+                        tag: tap.tag,
+                        group: self.pp_stage,
+                        bytes: Ok(raw),
+                    });
+                }
+                for tapped in direct_taps {
+                    self.emit(ShardEvent::Tapped(tapped));
                 }
                 lane_outputs.push(outs);
             }

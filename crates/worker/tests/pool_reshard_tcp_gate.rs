@@ -268,3 +268,192 @@ async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn hybrid_pd_recurrent_and_windowed_boundary_snapshot_attaches_over_peer_link() {
+    use fabric::gateway::dispatch_codec;
+    use fabric::peer::{Delivery, Hello, PEER_MAX_FRAME_BYTES, Pages, Peer, PeerClient, Prefill};
+    use futures::StreamExt;
+    use ids::WorkerId;
+    use state::{
+        BlockScaleFormat, ElementEncoding, HeadDistribution, HybridBoundaryLayout,
+        HybridBoundarySnapshot, LayerKind, LayerLayout, NumericsClass, PageAxisOrder, Planes,
+        ShardLayout, StateFormat,
+    };
+    use tarpc::serde_transport::tcp;
+    use tarpc::server::{BaseChannel, Channel};
+
+    // 1. Executor seals a hybrid boundary snapshot (Mamba/GDN recurrent state + sliding-window ring)
+    //    into `runtime::offload::prefill`'s live boundary registry keyed by the boundary page hash.
+    let boundary_key = [0xA5u8; 32];
+    let want_snapshot = HybridBoundarySnapshot {
+        recurrent: vec![
+            (2, (0u8..64).map(|b| b.wrapping_mul(3)).collect()),
+            (5, (0u8..48).map(|b| b.wrapping_add(0x40)).collect()),
+        ],
+        windowed: vec![(1, (0u8..96).map(|b| b ^ 0x5A).collect())],
+    };
+    runtime::offload::prefill::record_hybrid_boundary(boundary_key, want_snapshot.clone());
+
+    // 2. Stand up a real `fabric::peer::Peer` TCP server (matching `worker::link::peer::PeerServer`)
+    //    that attaches the recorded hybrid boundary snapshot to `Pages::hybrid` on `prefill()`.
+    #[derive(Clone)]
+    struct HybridPeerServer {
+        boundary_key: [u8; 32],
+    }
+
+    impl Peer for HybridPeerServer {
+        async fn hello(self, _: tarpc::context::Context, _: Hello) -> Result<Hello, String> {
+            Ok(Hello {
+                worker: WorkerId(10),
+                class: None,
+                format: None,
+                identity: None,
+                kv: None,
+                shard_layouts: Vec::new(),
+            })
+        }
+
+        async fn prefill(self, _: tarpc::context::Context, _req: Prefill) -> Result<Pages, String> {
+            let hybrid = runtime::offload::prefill::take_hybrid_boundary(&self.boundary_key);
+            Ok(Pages {
+                start: 0,
+                count: 4,
+                class: NumericsClass {
+                    engine: "cpu".into(),
+                    weights: "hybrid-qwen-gdn".into(),
+                    kv: String::new(),
+                },
+                format: StateFormat {
+                    layers: 6,
+                    planes: Planes::KeyValue,
+                    kv_heads: 4,
+                    head_dim: 16,
+                    page_tokens: 16,
+                    dtype: "bf16".into(),
+                    dtype_bits: 16,
+                    head_major: false,
+                    rank: 0,
+                    ranks: 1,
+                },
+                bulk: "127.0.0.1:0".into(),
+                held: None,
+                hybrid,
+            })
+        }
+
+        async fn release(self, _: tarpc::context::Context, _lease: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let mut incoming = tcp::listen("127.0.0.1:0", dispatch_codec)
+        .await
+        .expect("bind peer TCP listener");
+    incoming.config_mut().max_frame_length(PEER_MAX_FRAME_BYTES);
+    let peer_addr = incoming.local_addr();
+    let srv = tokio::spawn(async move {
+        let server = HybridPeerServer { boundary_key };
+        while let Some(Ok(transport)) = incoming.next().await {
+            let channel = BaseChannel::with_defaults(transport);
+            tokio::spawn(channel.execute(server.clone().serve()).for_each(|r| async {
+                tokio::spawn(r);
+            }));
+        }
+    });
+
+    // 3. Asker dials the live TCP Peer RPC, receives `Pages { hybrid: Some(...) }`, and lands
+    //    the attached recurrent + windowed boundary snapshot into its local decode registry.
+    let mut conn = tcp::connect(peer_addr, dispatch_codec);
+    conn.config_mut().max_frame_length(PEER_MAX_FRAME_BYTES);
+    let transport = conn.await.expect("connect peer TCP");
+    let client = PeerClient::new(tarpc::client::Config::default(), transport).spawn();
+    let reply = client
+        .prefill(
+            tarpc::context::current(),
+            Prefill {
+                domain: [1u8; 32],
+                tokens: vec![1, 2, 3, 4],
+                from_page: 0,
+                home: None,
+                delivery: Delivery::Fetched,
+            },
+        )
+        .await
+        .expect("peer rpc transport")
+        .expect("peer prefill ok");
+
+    let landed_hybrid = reply
+        .hybrid
+        .expect("Peer::prefill must attach HybridBoundarySnapshot over TCP");
+    assert_eq!(landed_hybrid, want_snapshot);
+    assert_eq!(landed_hybrid.total_bytes(), 64 + 48 + 96);
+
+    // Asker records the landed snapshot and the resuming decode working set restores it verbatim.
+    let asker_boundary_key = [0x5Au8; 32];
+    runtime::offload::prefill::record_hybrid_boundary(asker_boundary_key, landed_hybrid);
+    let restored = runtime::offload::prefill::take_hybrid_boundary(&asker_boundary_key)
+        .expect("resuming decode working set must retrieve attached hybrid boundary");
+    assert_eq!(restored, want_snapshot);
+    assert!(
+        runtime::offload::prefill::lookup_hybrid_boundary(&asker_boundary_key).is_none(),
+        "take_hybrid_boundary consumes the snapshot cleanly"
+    );
+
+    // 4. Verify `state::reshard::plan` pairs the hybrid layout's Recurrent + WindowedKv + FullKv layers.
+    let make_hybrid = |shard_id: u32| ShardLayout {
+        shard_id,
+        pp_stage: 0,
+        tp_rank: 0,
+        tp_size: 1,
+        page_tokens: 16,
+        layers: vec![
+            LayerLayout {
+                layer: 0,
+                kind: LayerKind::FullKv,
+                planes: 2,
+                heads: HeadDistribution::HeadSharded {
+                    total_heads: 4,
+                    head_start: 0,
+                    head_count: 4,
+                },
+                head_dim: 16,
+                axis_order: PageAxisOrder::Nhd,
+                encoding: ElementEncoding::BlockScaled(BlockScaleFormat::Fp8 { width: 128 }),
+            },
+            LayerLayout {
+                layer: 1,
+                kind: LayerKind::WindowedKv { window: 128 },
+                planes: 2,
+                heads: HeadDistribution::HeadSharded {
+                    total_heads: 4,
+                    head_start: 0,
+                    head_count: 4,
+                },
+                head_dim: 16,
+                axis_order: PageAxisOrder::Nhd,
+                encoding: ElementEncoding::Dense { dtype_bits: 16 },
+            },
+            LayerLayout {
+                layer: 2,
+                kind: LayerKind::Recurrent { state_bytes: 64 },
+                planes: 0,
+                heads: HeadDistribution::Replicated,
+                head_dim: 0,
+                axis_order: PageAxisOrder::Nhd,
+                encoding: ElementEncoding::Dense { dtype_bits: 16 },
+            },
+        ],
+        hybrid_boundary: Some(HybridBoundaryLayout {
+            recurrent_state_bytes: 112,
+            recurrent_layers: vec![2, 5],
+            windowed_layers: vec![(1, 128)],
+        }),
+    };
+    let plan = state::reshard::plan(&[make_hybrid(0)], &[make_hybrid(1)]).expect("hybrid plan");
+    assert_eq!(plan.hybrid_ops.len(), 1);
+    assert_eq!(plan.hybrid_ops[0].layer, 2);
+    assert_eq!(plan.hybrid_ops[0].state_bytes, 64);
+
+    srv.abort();
+}

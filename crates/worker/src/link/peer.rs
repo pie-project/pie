@@ -234,7 +234,7 @@ impl Peer for PeerServer {
                 lease: held.lease,
                 pages: held.pages,
             }),
-            hybrid: None,
+            hybrid: pages.hybrid,
         })
     }
 
@@ -387,6 +387,7 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
                     lease: held.lease,
                     pages: held.pages,
                 }),
+                hybrid: pages.hybrid,
             })
         })
     }

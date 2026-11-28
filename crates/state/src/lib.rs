@@ -24,5 +24,6 @@ pub use key::{Hash256, cache_domain, chain_slots, page_hash};
 pub use reshard::{HybridTransferOp, ReshardError, ReshardPlan, TransferOp};
 pub use shard_layout::{
     BlockScaleFormat, CompositeNumericsClass, ElementEncoding, HeadDistribution,
-    HybridBoundaryLayout, LayerKind, LayerLayout, PageAxisOrder, ShardLayout,
+    HybridBoundaryLayout, HybridBoundarySnapshot, LayerKind, LayerLayout, PageAxisOrder,
+    ShardLayout,
 };

@@ -22,7 +22,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    Peers, Pool, Programs, Taps, Tiers, VmMemory, WeightCache,
+    Peers, Pool, Programs, TapGroups, TapSink, Tapped, Taps, Tiers, VmMemory, WeightCache,
 };
 
 use crate::Shard;
@@ -299,9 +299,11 @@ struct GroupEvents {
     capacity: ShardGroupCapacity,
     evictions: Vec<(u32, PageKind, Vec<u32>)>,
     faults: Vec<ShardFaultRecord>,
+    tapped: Vec<(u32, u32, Tapped)>,
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
+    tap_sink: Option<TapSink>,
     step_offset: u32,
 }
 
@@ -340,9 +342,11 @@ impl ShardGroup {
             capacity: ShardGroupCapacity::new(spec.clone()),
             evictions: Vec::new(),
             faults: Vec::new(),
+            tapped: Vec::new(),
             eviction_sink: None,
             completion_sink: None,
             capacity_sink: None,
+            tap_sink: None,
             step_offset: 0,
         }));
         let mut facts = BTreeMap::new();
@@ -380,9 +384,11 @@ impl ShardGroup {
             capacity: ShardGroupCapacity::new(spec.clone()),
             evictions: Vec::new(),
             faults: Vec::new(),
+            tapped: Vec::new(),
             eviction_sink: None,
             completion_sink: None,
             capacity_sink: None,
+            tap_sink: None,
             step_offset: 0,
         }));
 
@@ -398,7 +404,7 @@ impl ShardGroup {
                 let tp_rank = member.coord.tp_rank;
                 let owns_eta = member.owns_eta;
                 shard.set_event_sink(Arc::new(move |ev| {
-                    let (evict_cb, comp_cb, cap_cb) = {
+                    let (evict_cb, comp_cb, cap_cb, tap_cb) = {
                         let mut guard = ev_ref.lock().unwrap();
                         match &ev {
                             ShardEvent::CapacityChanged {
@@ -425,7 +431,12 @@ impl ShardGroup {
                                     pressure: guard.capacity.max_pressure(),
                                     host_room: *host_room,
                                 };
-                                (None, None, guard.capacity_sink.clone().map(|cb| (cb, agg)))
+                                (
+                                    None,
+                                    None,
+                                    guard.capacity_sink.clone().map(|cb| (cb, agg)),
+                                    None,
+                                )
                             }
                             ShardEvent::EvictedDroppable { kind, pages } => {
                                 guard.evictions.push((shard_id, *kind, pages.clone()));
@@ -436,6 +447,21 @@ impl ShardGroup {
                                         .map(|cb| (cb, *kind, pages.clone())),
                                     None,
                                     None,
+                                    None,
+                                )
+                            }
+                            ShardEvent::Tapped(tapped) => {
+                                guard
+                                    .tapped
+                                    .push((shard_id, pp_stage, tapped.clone()));
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    guard
+                                        .tap_sink
+                                        .clone()
+                                        .map(|cb| (cb, tapped.clone())),
                                 )
                             }
                             ShardEvent::Fault(reason) => {
@@ -445,7 +471,7 @@ impl ShardGroup {
                                     tp_rank,
                                     reason: reason.clone(),
                                 });
-                                (None, None, None)
+                                (None, None, None, None)
                             }
                             ShardEvent::StepSettled { done, outcome, .. } if owns_eta => {
                                 let adjusted = engine::StepDone {
@@ -459,9 +485,10 @@ impl ShardGroup {
                                         .clone()
                                         .map(|cb| (cb, adjusted, outcome.clone())),
                                     None,
+                                    None,
                                 )
                             }
-                            _ => (None, None, None),
+                            _ => (None, None, None, None),
                         }
                     };
                     if let Some((cb, kind, pages)) = evict_cb {
@@ -472,6 +499,9 @@ impl ShardGroup {
                     }
                     if let Some((cb, agg)) = cap_cb {
                         cb(agg);
+                    }
+                    if let Some((cb, tapped)) = tap_cb {
+                        cb(tapped);
                     }
                 }));
             }
@@ -586,6 +616,18 @@ impl ShardGroup {
     /// Drains all isolated mid-pipeline fault records.
     pub fn drain_faults(&self) -> Vec<ShardFaultRecord> {
         std::mem::take(&mut self.events.lock().unwrap().faults)
+    }
+
+    /// Registers a direct-exit tap/bulk-output listener receiving [`Tapped`]
+    /// payloads straight from ANY producing pipeline stage (`0..P-1`, Rev 7 §2.3).
+    pub fn on_tap(&self, sink: TapSink) {
+        self.events.lock().unwrap().tap_sink = Some(sink);
+    }
+
+    /// Drains all direct-exit `(shard_id, pp_stage, Tapped)` bulk outputs emitted
+    /// across all pipeline stages without routing through Stage `P-1`.
+    pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> {
+        std::mem::take(&mut self.events.lock().unwrap().tapped)
     }
 
     /// Graceful fatal-fault drain across the replica (Rev 7 §3.4 `DRAIN_GRACE = 5s`).
@@ -1119,7 +1161,14 @@ impl Engine for ShardGroup {
     }
 
     fn taps(&mut self) -> Option<&mut dyn Taps> {
-        self.eta_shard_mut().taps()
+        if self.spec.is_solo() {
+            self.eta_shard_mut().taps()
+        } else {
+            self.facts
+                .values()
+                .any(|f| f.tap_groups.is_some())
+                .then_some(self as &mut dyn Taps)
+        }
     }
 
     fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
@@ -1296,6 +1345,22 @@ impl VmMemory for ShardGroup {
 
     fn on_capacity(&mut self, sink: CapacitySink) {
         self.on_capacity_change(sink);
+    }
+}
+
+impl Taps for ShardGroup {
+    fn groups(&self) -> Option<TapGroups> {
+        let mut combined = Vec::new();
+        for facts in self.facts.values() {
+            if let Some(groups) = &facts.tap_groups {
+                combined.extend(groups.iter().cloned());
+            }
+        }
+        (!combined.is_empty()).then_some(combined)
+    }
+
+    fn subscribe(&mut self, sink: TapSink) {
+        self.on_tap(sink);
     }
 }
 

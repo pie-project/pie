@@ -566,7 +566,17 @@ pub fn project_all_stages(
                 port.producer_stage = Some(tail_stage);
                 port.consumer_stages = vec![tail_stage];
             }
-            PortKind::DeviceFeed | PortKind::BulkOutput => {}
+            PortKind::BulkOutput => {
+                let prod = lowered
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == port.name)
+                    .and_then(|o| val_stage[o.value.0 as usize])
+                    .unwrap_or(0);
+                port.producer_stage = Some(prod);
+                port.consumer_stages.clear();
+            }
+            PortKind::DeviceFeed => {}
         }
     }
 
@@ -791,8 +801,12 @@ fn compute_cut_edges(
         }
     }
 
-    // Every model output rides to Stage P-1 (sole Eta owner).
+    // Eta-consumed outputs ride to Stage P-1 (sole Eta owner); external-only
+    // BulkOutputs (`Taps`, non-Eta `Voxels`) direct-exit from their producing stage.
     for output in &trace.outputs {
+        if poem_ir::distributed::is_bulk_output(output) {
+            continue;
+        }
         for v in output.values() {
             record_use(v, tail_stage);
         }
@@ -1208,13 +1222,39 @@ fn extract_stage_trace(
         }
     }
 
-    // 5. Emit model outputs on Stage P-1 (sole Eta owner).
+    // 5. Emit Eta outputs on Stage P-1 (sole Eta owner) and direct-exit
+    //    BulkOutputs (`Taps`, non-Eta `Voxels`) on their producing stage.
     let mut new_outputs = Vec::new();
-    if is_tail {
-        for out in &whole.outputs {
-            let value = import_value(
+    for out in &whole.outputs {
+        let is_bulk = poem_ir::distributed::is_bulk_output(out);
+        let emit_here = if is_bulk {
+            val_stage[out.value.0 as usize] == Some(stage)
+        } else {
+            is_tail
+        };
+        if !emit_here {
+            continue;
+        }
+        let value = import_value(
+            whole,
+            out.value,
+            val_stage,
+            stage,
+            &mut new_params,
+            &mut param_map,
+            &mut new_caches,
+            &mut cache_map,
+            &mut new_inputs,
+            &mut guest_input_map,
+            &mut new_values,
+            &mut val_map,
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+        );
+        let grid = out.grid.map(|g| {
+            import_value(
                 whole,
-                out.value,
+                g,
                 val_stage,
                 stage,
                 &mut new_params,
@@ -1227,33 +1267,15 @@ fn extract_stage_trace(
                 &mut val_map,
                 &mut Vec::new(),
                 &mut BTreeSet::new(),
-            );
-            let grid = out.grid.map(|g| {
-                import_value(
-                    whole,
-                    g,
-                    val_stage,
-                    stage,
-                    &mut new_params,
-                    &mut param_map,
-                    &mut new_caches,
-                    &mut cache_map,
-                    &mut new_inputs,
-                    &mut guest_input_map,
-                    &mut new_values,
-                    &mut val_map,
-                    &mut Vec::new(),
-                    &mut BTreeSet::new(),
-                )
-            });
-            new_outputs.push(Output {
-                name: out.name.clone(),
-                value,
-                layer: out.layer,
-                grid,
-                planes: out.planes.clone(),
-            });
-        }
+            )
+        });
+        new_outputs.push(Output {
+            name: out.name.clone(),
+            value,
+            layer: out.layer,
+            grid,
+            planes: out.planes.clone(),
+        });
     }
 
     Ok(Trace {

@@ -159,6 +159,34 @@ pub enum ElementEncoding {
     BlockScaled(BlockScaleFormat),
 }
 
+/// Hybrid P/D boundary snapshot (Mamba/GDN recurrent state + sliding-window rings)
+/// attached alongside KV pages at a prefill boundary (Rev 7 §4.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridBoundarySnapshot {
+    /// Serialized recurrent layer state bytes (`layer_idx`, raw state slab).
+    #[serde(default)]
+    pub recurrent: Vec<(u32, Vec<u8>)>,
+    /// Serialized sliding-window ring snapshots (`layer_idx`, raw window ring).
+    #[serde(default)]
+    pub windowed: Vec<(u32, Vec<u8>)>,
+}
+
+impl HybridBoundarySnapshot {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.recurrent.is_empty() && self.windowed.is_empty()
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.recurrent
+            .iter()
+            .chain(&self.windowed)
+            .map(|(_, bytes)| bytes.len())
+            .sum()
+    }
+}
+
 /// Storage layout of one model layer owned by a shard.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LayerLayout {

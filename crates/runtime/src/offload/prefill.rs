@@ -92,6 +92,45 @@ pub struct RemotePages {
     /// The pages held on the executor's device for the asker to read in
     /// place, when it asked to and they were there to hold.
     pub held: Option<Held>,
+    /// Optional hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
+    /// at the final sealed prefill page (`start + count * page_tokens`, Rev 7 §4.1).
+    pub hybrid: Option<state::HybridBoundarySnapshot>,
+}
+
+/// Process-local registry mapping a sealed boundary page key (`Hash256`) to its
+/// hybrid recurrent/windowed boundary snapshot for P/D offload attachment.
+fn hybrid_boundaries()
+-> &'static std::sync::Mutex<std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Records a hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
+/// keyed by the sealed boundary page key so a prefill executor attaches it to
+/// [`RemotePages::hybrid`] and a decode asker lands it for continuation.
+pub fn record_hybrid_boundary(boundary_key: Hash256, snapshot: state::HybridBoundarySnapshot) {
+    if snapshot.is_empty() {
+        return;
+    }
+    hybrid_boundaries()
+        .lock()
+        .unwrap()
+        .insert(boundary_key, snapshot);
+}
+
+/// Clones the recorded hybrid boundary snapshot for `boundary_key`, if any.
+#[must_use]
+pub fn lookup_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
+    hybrid_boundaries().lock().unwrap().get(boundary_key).cloned()
+}
+
+/// Removes and returns the attached hybrid boundary snapshot for `boundary_key`
+/// once a resuming decode working set restores its recurrent/windowed state.
+#[must_use]
+pub fn take_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
+    hybrid_boundaries().lock().unwrap().remove(boundary_key)
 }
 
 /// An executor's pages held for one read: their device page ids, in run
@@ -414,6 +453,8 @@ async fn take(
         bail!("the peer prefilled {} pages of {want}", pages.count);
     }
     let have = pass.at(pass.have);
+    let boundary_key = pass.keys.last().copied();
+    let hybrid = pages.hybrid;
     if let Some(held) = pages.held {
         let lease = held.lease;
         if held.pages.len() != want {
@@ -430,6 +471,9 @@ async fn take(
             tracing::warn!(target: "pie::offload", %error, lease, "a peer's lease was not released");
         }
         read?;
+        if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
+            record_hybrid_boundary(key, snap);
+        }
         tracing::debug!(
             target: "pie::offload",
             rpc_ms = t_rpc.as_millis() as u64,
@@ -455,6 +499,9 @@ async fn take(
         bytes,
     )
     .await?;
+    if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
+        record_hybrid_boundary(key, snap);
+    }
     tracing::debug!(
         target: "pie::offload",
         rpc_ms = t_rpc.as_millis() as u64,
@@ -757,6 +804,7 @@ pub async fn serve(
             count: 0,
             addr: String::new(),
             held: None,
+            hybrid: None,
         });
     }
     let t0 = crate::rt::wall::Instant::now();
@@ -804,6 +852,7 @@ pub async fn serve(
         count: (pages - from) as usize,
         addr: String::new(),
         held: None,
+        hybrid: None,
     };
     let whole = tokens[..(pages * page) as usize].to_vec();
     // Streamed, the asker fetches the run as it is computed: its fires'
@@ -875,6 +924,7 @@ pub async fn serve(
         held: (delivery == Delivery::InPlace)
             .then(|| hold(&stores, &keys, from as usize))
             .flatten(),
+        hybrid: keys.last().and_then(lookup_hybrid_boundary),
         ..answer
     })
 }

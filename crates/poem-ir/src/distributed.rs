@@ -68,6 +68,19 @@ pub struct GlobalAnalysis {
     pub ports: Vec<PortRoute>,
 }
 
+/// Returns `true` when `output` is an external-only bulk output (`Taps`,
+/// non-Eta `Voxels`) that exits directly from its producing stage rather than
+/// piggybacking to Stage `P-1` Rank 0 (Rev 7 §2.3).
+#[must_use]
+pub fn is_bulk_output(output: &crate::trace::Output) -> bool {
+    output.grid.is_some()
+        || output.name == "voxels"
+        || output.name.starts_with("voxels.")
+        || output.name == "taps"
+        || output.name.starts_with("tap.")
+        || output.name.starts_with("taps.")
+}
+
 impl GlobalAnalysis {
     /// Computes the canonical whole-model [`GlobalAnalysis`] from an unprojected
     /// [`Trace`] before stage/rank projection (`project_rank`).
@@ -98,12 +111,17 @@ impl GlobalAnalysis {
             }) {
                 continue;
             }
+            let bulk = is_bulk_output(output);
             ports.push(PortRoute {
                 id: PortId(next_port),
                 name: output.name.clone(),
-                kind: PortKind::EtaOutput,
+                kind: if bulk {
+                    PortKind::BulkOutput
+                } else {
+                    PortKind::EtaOutput
+                },
                 producer_stage: Some(0),
-                consumer_stages: vec![0],
+                consumer_stages: if bulk { Vec::new() } else { vec![0] },
                 comm: None,
             });
             next_port += 1;

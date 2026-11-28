@@ -526,3 +526,155 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].shard_id, 0);
 }
+
+#[test]
+fn pp3_port_id_direct_exit_voxels_and_taps_bypass_tail_stage() {
+    use engine::Taps;
+    use poem_ir::PortKind;
+    use std::sync::Mutex;
+
+    struct ThreeStageWithVoxels;
+    impl ForwardHybrid for ThreeStageWithVoxels {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let (hidden, inter, vocab) = (16u64, 16u64, 32u64);
+            let embed = Weight::sym("embed_tokens", [vocab, hidden], Dtype::F32);
+            let mut h = ops::gather::embed(&inputs.tokens(), &embed, vocab as u32);
+            for layer in 0..3u32 {
+                let ln = Weight::sym(format!("layers.{layer}.norm"), [hidden], Dtype::F32);
+                let x = ops::elemwise::rmsnorm(&h, &ln, 1e-6);
+                let w1 = w_cut(format!("layers.{layer}.up"), &[inter, hidden], 0);
+                let w2 = w_cut(format!("layers.{layer}.down"), &[hidden, inter], 1);
+                let mid = ops::linear::matmul(&x, &w1);
+                let delta = ops::linear::matmul(&mid, &w2);
+                h = ops::elemwise::add(&h, &delta);
+                if layer == 0 {
+                    // External-only BulkOutput produced on Stage 0: must direct-exit
+                    // from Stage 0 without riding downstream PP stages!
+                    poem::output("voxels", &h, None);
+                }
+            }
+            let head = Weight::sym("lm_head", [vocab, hidden], Dtype::F32);
+            let logits = ops::linear::lm_head(&h, &head);
+            poem::output("logits", &logits, None);
+        }
+    }
+
+    let mut whole = poem::trace_hybrid("track-d-3stage-voxels", &ThreeStageWithVoxels, Platform::Cuda);
+    for decl in &mut whole.values {
+        if let poem_ir::Ty::Tensor { dtype, .. } = &mut decl.ty
+            && *dtype == Dtype::Bf16
+        {
+            *dtype = Dtype::F32;
+        }
+    }
+
+    // 1. Verify compiler classifies `voxels` as PortKind::BulkOutput owned by Stage 0,
+    //    emitted ONLY on Stage 0 and NOT carried across Stages 1..2.
+    let projections = project_all_stages(&whole, &MeshPlan::new(3, 1, 1)).expect("project pp=3");
+    let voxels_port = projections[0]
+        .global
+        .ports
+        .iter()
+        .find(|p| p.name == "voxels")
+        .expect("GlobalAnalysis assigns permanent PortId to voxels");
+    assert_eq!(voxels_port.kind, PortKind::BulkOutput);
+    assert_eq!(voxels_port.producer_stage, Some(0));
+    assert!(voxels_port.consumer_stages.is_empty());
+    assert!(
+        projections[0].trace.outputs.iter().any(|o| o.name == "voxels"),
+        "Stage 0 must directly emit BulkOutput `voxels`"
+    );
+    assert!(
+        !projections[1].trace.outputs.iter().any(|o| o.name == "voxels"),
+        "Stage 1 must not re-emit Stage 0 BulkOutput"
+    );
+    assert!(
+        !projections[2].trace.outputs.iter().any(|o| o.name == "voxels"),
+        "Stage 2 must not receive or re-emit Stage 0 BulkOutput"
+    );
+
+    // 2. 1-rank oracle computes reference `voxels` bytes and `logits` bits.
+    let seed = 77u64;
+    let weights = deterministic_weights(seed);
+    let mut oracle = Forward::new(whole.clone(), None, &|n, c| weights(n, c)).expect("oracle");
+    let oracle_outs = oracle.step(&[2, 5, 11], 0, 0).expect("oracle step");
+    let oracle_voxels = oracle_outs
+        .iter()
+        .find(|o| o.name == "voxels")
+        .expect("oracle voxels");
+    let want_voxels_bytes: Vec<u8> = match &oracle_voxels.values {
+        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        _ => unreachable!(),
+    };
+    let oracle_logits = oracle_outs
+        .iter()
+        .find(|o| o.name == "logits")
+        .expect("oracle logits");
+    let want_logits_bits: Vec<u32> = match &oracle_logits.values {
+        Values::F32(v) => v[2 * 32..3 * 32].iter().map(|x| x.to_bits()).collect(),
+        _ => unreachable!(),
+    };
+
+    // 3. Fire PP=3 x TP=1 ShardGroup with Taps subscribed AND explicit `lane.tap = Some(777)`.
+    let mut group = build_group(&whole, 3, 1, seed, None);
+    assert!(group.groups().is_some(), "ShardGroup::Taps::groups must be Some");
+    let seen_taps = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen_taps);
+    group.subscribe(Arc::new(move |tapped| {
+        seen_cb.lock().unwrap().push(tapped);
+    }));
+
+    let mut pkt = make_frame(9, 0, &[2, 5, 11], 0);
+    pkt.steps[0].step.lanes[0].tap = Some(engine::fire::Tap {
+        tag: 777,
+        pages: vec![0],
+        slots: vec![0],
+    });
+    let wave = group.fire_wave(CohortId(0), pkt).expect("pp3 wave with voxels+taps");
+
+    // Stage 2 (P-1) logits match 1-rank oracle bitwise.
+    let got_logits_bits: Vec<u32> = wave.tail_ack.steps[0].readouts[0]
+        .values
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    assert_eq!(got_logits_bits, want_logits_bits);
+
+    // Stage 0 direct-exit `voxels` arrived via ShardEvent::Tapped with matching PortId and exact bytes!
+    let drained = group.drain_taps();
+    let voxel_tap = drained
+        .iter()
+        .find(|(sid, stage, t)| {
+            *sid == 0 && *stage == 0 && t.tag == 9 && t.group == voxels_port.id.0
+        })
+        .expect("Stage 0 must direct-exit `voxels` via ShardEvent::Tapped");
+    assert_eq!(
+        voxel_tap.2.bytes.as_ref().expect("ok voxel bytes"),
+        &want_voxels_bytes,
+        "Stage 0 direct-exit `voxels` bytes must match 1-rank oracle bitwise"
+    );
+
+    // Explicit `lane.tap = Some(777)` arrived directly from ALL 3 stages (0, 1, 2) via Taps::subscribe!
+    let tap_stages: std::collections::BTreeSet<u32> = drained
+        .iter()
+        .filter(|(_, _, t)| t.tag == 777)
+        .map(|(_, stage, _)| *stage)
+        .collect();
+    assert_eq!(
+        tap_stages,
+        [0u32, 1, 2].into_iter().collect(),
+        "explicit lane.tap must direct-exit from every producing stage"
+    );
+    assert!(
+        seen_taps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.tag == 9 && t.group == voxels_port.id.0),
+        "ShardGroup::Taps::subscribe callback must receive Stage 0 direct-exit payload"
+    );
+}
