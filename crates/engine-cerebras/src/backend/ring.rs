@@ -514,6 +514,22 @@ impl Ring {
                 launch.pos[j] = run.pos;
                 launch.force[j].clone_from(&run.force);
                 let known = &mut self.lanes.entry(run.slot).or_default().known;
+                let again = wants.iter().find(|w| w.0 == run.slot).map_or(0, |w| {
+                    known
+                        .tokens
+                        .iter()
+                        .zip(w.1)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                });
+                if run.pos == 0 && again > 0 {
+                    tracing::info!(
+                        slot = run.slot,
+                        seat = j,
+                        again,
+                        "ring: a lane's seat starts again from 0, its rows forced"
+                    );
+                }
                 known.truncate(run.pos);
             }
             // (a seat running no lane's rows has no window)
