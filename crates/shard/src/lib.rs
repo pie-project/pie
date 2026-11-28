@@ -6,12 +6,16 @@ pub mod adapter;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine::adapter::AdapterRegistration;
 use engine::caps::DeviceFacts;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use engine::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency, WeightUses};
+use engine::chunk::{
+    ChunkTable, Evacuation, PoisonQueue, ShapeId, SlotCopy, WeightResidency, WeightUses,
+};
 use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use engine::load::{FireCeiling, LoadRequest, Loaded, Reload, Reloaded};
@@ -38,23 +42,74 @@ enum Transport {
     Loopback(loopback::LoopbackClient),
 }
 
-/// Callback dispatchers wired to a [`Shard`]'s server-push [`ShardEvent`] stream.
+/// Callback dispatchers and piggybacked channel buffers wired to a [`Shard`]'s
+/// server-push [`ShardEvent`] stream.
 #[derive(Default)]
 struct EventBridge {
     completion: Option<CompletionSink>,
     taps: Option<TapSink>,
     landed: Option<LandingSink>,
     custom: Option<EventSink>,
+    /// Outbound host-reader channel cells piggybacked on `StepSettled` events.
+    outbound_cells: HashMap<(InstanceId, u32), VecDeque<Vec<u8>>>,
+    /// True once a settled step reported that all host-reader channels were
+    /// drained via `HostMirror` into `outbound_cells`.
+    outbound_drained: AtomicBool,
+}
+
+/// Cache key for immutable channel queries (`holds`, `ring_facts`).
+#[derive(Clone, PartialEq, Eq)]
+struct ChannelCacheKey {
+    shape: Vec<u32>,
+    dtype: eta_ir::container::ChanDType,
+    host_role: eta_ir::container::HostRole,
+    extern_dir: Option<eta_ir::container::ExternDir>,
+    capacity: u32,
+}
+
+impl ChannelCacheKey {
+    fn from_registration(reg: &ChannelRegistration) -> Self {
+        Self {
+            shape: reg.shape.clone(),
+            dtype: reg.dtype,
+            host_role: reg.host_role,
+            extern_dir: reg.extern_dir,
+            capacity: reg.capacity,
+        }
+    }
+
+    fn matches(&self, reg: &ChannelRegistration) -> bool {
+        self.capacity == reg.capacity
+            && self.dtype == reg.dtype
+            && self.host_role == reg.host_role
+            && self.extern_dir == reg.extern_dir
+            && self.shape == reg.shape
+    }
+}
+
+/// Immutable per-program and per-channel metadata cached locally on [`Shard`]
+/// so request binds avoid repeated synchronous round-trip queries on the TTFT hot path.
+#[derive(Default)]
+struct QueryCache {
+    program_facts: HashMap<ProgramId, ProgramFacts>,
+    fire_facts: HashMap<(ProgramId, BindExtents), FireFacts>,
+    guest_state: HashMap<(ProgramId, BindExtents, eta_ir::registry::GeometryClass), GuestState>,
+    channel_holds: Vec<(ChannelCacheKey, bool)>,
+    ring_facts: Vec<(ChannelCacheKey, Option<RingFacts>)>,
 }
 
 /// An independently scheduled execution domain speaking the 4-channel
 /// value-stream protocol (`Open`, `Apply`, `Fire`, `<- ShardEvent`).
 pub struct Shard {
-    transport: Transport,
+    transport: Mutex<Transport>,
     kind_static: &'static str,
+    committed_covers: &'static [&'static str],
     facts: Option<ShardFacts>,
     next_frame_id: u64,
     bridge: Arc<Mutex<EventBridge>>,
+    cache: Mutex<QueryCache>,
+    piggyback_channels: bool,
+    pending_inbound: Mutex<Vec<(InstanceId, u32, Vec<u8>)>>,
 }
 
 fn intern_kind(kind: &str) -> &'static str {
@@ -75,54 +130,70 @@ impl Shard {
     /// Creates an in-process zero-copy `Shard` over `backend`.
     pub fn local(mut backend: Box<dyn Backend>) -> Self {
         let kind_static = intern_kind(backend.kind());
+        let committed_covers = backend.committed_covers_static();
         let bridge = Arc::new(Mutex::new(EventBridge::default()));
         let bridge_cb = Arc::clone(&bridge);
         backend.set_event_sink(Arc::new(move |ev| dispatch_event(&bridge_cb, ev)));
         Self {
-            transport: Transport::Local(backend),
+            transport: Mutex::new(Transport::Local(backend)),
             kind_static,
+            committed_covers,
             facts: None,
             next_frame_id: 1,
             bridge,
+            cache: Mutex::new(QueryCache::default()),
+            piggyback_channels: false,
+            pending_inbound: Mutex::new(Vec::new()),
         }
     }
 
     /// Creates a zero-thread inline `Shard` that is already opened (`wasm32`-clean).
     pub fn local_opened(mut backend: Box<dyn Backend>, facts: ShardFacts) -> Self {
         let kind_static = intern_kind(&facts.kind);
+        let committed_covers = backend.committed_covers_static();
         let bridge = Arc::new(Mutex::new(EventBridge::default()));
         let bridge_cb = Arc::clone(&bridge);
         backend.set_event_sink(Arc::new(move |ev| dispatch_event(&bridge_cb, ev)));
         Self {
-            transport: Transport::Local(backend),
+            transport: Mutex::new(Transport::Local(backend)),
             kind_static,
+            committed_covers,
             facts: Some(facts),
             next_frame_id: 1,
             bridge,
+            cache: Mutex::new(QueryCache::default()),
+            piggyback_channels: false,
+            pending_inbound: Mutex::new(Vec::new()),
         }
     }
 
     /// Creates a loopback `Shard` running `backend` on a dedicated worker thread
-    /// with full `rmp-serde` binary serialization on every RPC and event.
+    /// with recycled-buffer compact binary wire framing, async FIFO `Fire`
+    /// pipelining, and piggybacked `inbound_cells`/`outbound_cells`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn loopback(backend: Box<dyn Backend>) -> Self {
         let kind_static = intern_kind(backend.kind());
         let mut client = loopback::LoopbackClient::spawn(backend);
+        let committed_covers = client.committed_covers_static();
         let bridge = Arc::new(Mutex::new(EventBridge::default()));
         let bridge_cb = Arc::clone(&bridge);
         client.set_event_sink(Arc::new(move |ev| dispatch_event(&bridge_cb, ev)));
         Self {
-            transport: Transport::Loopback(client),
+            transport: Mutex::new(Transport::Loopback(client)),
             kind_static,
+            committed_covers,
             facts: None,
             next_frame_id: 1,
             bridge,
+            cache: Mutex::new(QueryCache::default()),
+            piggyback_channels: true,
+            pending_inbound: Mutex::new(Vec::new()),
         }
     }
 
     /// Opens the shard with `plan`, caching immutable post-load [`ShardFacts`].
     pub fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
-        let facts = match &mut self.transport {
+        let facts = match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.open(plan)?,
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.open(plan)?,
@@ -132,19 +203,51 @@ impl Shard {
         Ok(facts)
     }
 
-    /// Applies a batch of declarative [`ShardMutation`]s in order.
-    pub fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-        match &mut self.transport {
-            Transport::Local(b) => b.apply(mutations),
+    /// Applies a batch of declarative [`ShardMutation`]s in order, flushing any
+    /// buffered piggybacked inbound channel cells ahead of the batch to preserve FIFO order.
+    pub fn apply(&self, mut mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let pending = std::mem::take(&mut *self.pending_inbound.lock().unwrap());
+        let flushed = pending.len();
+        if flushed > 0 {
+            let mut combined = Vec::with_capacity(flushed + mutations.len());
+            for (instance, channel, cell) in pending {
+                combined.push(ShardMutation::PublishChannel {
+                    instance,
+                    channel,
+                    cell,
+                });
+            }
+            combined.append(&mut mutations);
+            mutations = combined;
+        }
+        let mut ack = match &mut *self.transport.lock().unwrap() {
+            Transport::Local(b) => b.apply(mutations)?,
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(c) => c.apply(mutations),
+            Transport::Loopback(c) => c.apply(mutations)?,
+        };
+        if flushed > 0 && ack.results.len() >= flushed {
+            ack.results.drain(0..flushed);
+        }
+        Ok(ack)
+    }
+
+    /// Fires a [`FramePacket`] synchronously (returning `FrameAck` after backend submit).
+    pub fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        match &mut *self.transport.lock().unwrap() {
+            Transport::Local(b) => b.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(c) => c.fire(packet),
         }
     }
 
-    /// Fires a [`FramePacket`] on the shard (sole execution trigger).
-    pub fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
-        match &mut self.transport {
+    /// Fires a [`FramePacket`] using pipelined async FIFO when on an asynchronous loopback shard.
+    pub fn fire_pipelined(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_async = self.facts.as_ref().is_some_and(|f| f.asynchronous);
+        match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(c) if is_async => c.fire_async(packet),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.fire(packet),
         }
@@ -152,7 +255,7 @@ impl Shard {
 
     /// Drains any buffered [`ShardEvent`]s not yet pushed to a sink.
     pub fn drain_events(&mut self) -> Vec<ShardEvent> {
-        match &mut self.transport {
+        match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.drain_events(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.drain_events(),
@@ -170,7 +273,7 @@ impl Shard {
         self.facts.as_ref()
     }
 
-    fn apply_single(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
+    fn apply_single(&self, mutation: ShardMutation) -> Result<ApplyResult> {
         let mut ack = self.apply(vec![mutation])?;
         ack.results
             .pop()
@@ -187,7 +290,24 @@ impl Shard {
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
     let (completion, taps, landed, custom) = {
-        let guard = bridge.lock().unwrap();
+        let mut guard = bridge.lock().unwrap();
+        if let ShardEvent::StepSettled {
+            outbound_cells,
+            outbound_drained,
+            ..
+        } = &event
+        {
+            guard
+                .outbound_drained
+                .store(*outbound_drained, Ordering::Release);
+            for (instance, channel, cell) in outbound_cells {
+                guard
+                    .outbound_cells
+                    .entry((*instance, *channel))
+                    .or_default()
+                    .push_back(cell.clone());
+            }
+        }
         (
             guard.completion.clone(),
             guard.taps.clone(),
@@ -244,7 +364,7 @@ impl Engine for Shard {
     }
 
     fn committed_covers(&self) -> &'static [&'static str] {
-        &[]
+        self.committed_covers
     }
 
     fn skips_measuring(&self) -> bool {
@@ -259,7 +379,7 @@ impl Engine for Shard {
     }
 
     fn host_room(&self) -> Option<engine::HostRoom> {
-        match &self.transport {
+        match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.host_room(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(_) => None,
@@ -267,7 +387,7 @@ impl Engine for Shard {
     }
 
     fn live(&self) -> engine::live::Live {
-        match &self.transport {
+        match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.live(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.live(),
@@ -275,7 +395,7 @@ impl Engine for Shard {
     }
 
     fn bind_thread(&mut self) -> Result<()> {
-        match &mut self.transport {
+        match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.bind_thread(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(_) => Ok(()),
@@ -304,13 +424,19 @@ impl Engine for Shard {
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.page_size();
+        let mut pending_inbound = std::mem::take(&mut *self.pending_inbound.lock().unwrap());
         let steps = frame
             .steps
             .iter()
-            .map(|step| StepPacket {
-                step: step.clone(),
+            .enumerate()
+            .map(|(idx, step)| StepPacket {
                 control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
-                inbound_cells: Vec::new(),
+                step: step.clone(),
+                inbound_cells: if idx == 0 {
+                    std::mem::take(&mut pending_inbound)
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         let packet = FramePacket {
@@ -318,7 +444,7 @@ impl Engine for Shard {
             wave_slot: WaveSlot(0),
             steps,
         };
-        let ack = self.fire(packet)?;
+        let ack = self.fire_pipelined(packet)?;
         Ok(FrameTicket {
             id: ack.frame_id,
             steps: ack.steps,
@@ -444,40 +570,106 @@ impl Programs for Shard {
     }
 
     fn finish(&mut self, prepared: Prepared) -> Result<ProgramId> {
-        let reg = prepared.0.downcast::<ProgramRegistration>().map_err(|_| {
-            Error::Program("Shard::finish received foreign Prepared payload".into())
-        })?;
+        let reg = prepared
+            .0
+            .downcast::<ProgramRegistration>()
+            .map_err(|_| Error::Program("Shard::finish received foreign Prepared payload".into()))?;
         self.register(&reg)
     }
 
     fn close_program(&mut self, program: ProgramId) -> Result<()> {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.program_facts.remove(&program);
+            cache.fire_facts.retain(|(p, _), _| *p != program);
+            cache.guest_state.retain(|(p, _, _), _| *p != program);
+        }
         let _ = self.apply_single(ShardMutation::CloseProgram(program))?;
         Ok(())
     }
 
-    fn facts(&self, _program: ProgramId) -> Result<ProgramFacts> {
-        Ok(ProgramFacts::default())
+    fn facts(&self, program: ProgramId) -> Result<ProgramFacts> {
+        if let Some(cached) = self.cache.lock().unwrap().program_facts.get(&program) {
+            return Ok(cached.clone());
+        }
+        match self.apply_single(ShardMutation::ProgramFacts(program))? {
+            ApplyResult::ProgramFacts(facts) => {
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .program_facts
+                    .insert(program, facts.clone());
+                Ok(facts)
+            }
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for ProgramFacts: {other:?}"
+            ))),
+        }
     }
 
-    fn adapter_key(&self, _binding: &InstanceBinding) -> Result<Option<u128>> {
-        Ok(None)
+    fn adapter_key(&self, binding: &InstanceBinding) -> Result<Option<u128>> {
+        if self.facts.as_ref().is_some_and(|f| !f.loaded.caps.has_lora) {
+            return Ok(None);
+        }
+        match self.apply_single(ShardMutation::AdapterKey(binding.clone()))? {
+            ApplyResult::OptU128(key) => Ok(key),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for AdapterKey: {other:?}"
+            ))),
+        }
     }
 
-    fn fire_facts(&self, _program: ProgramId, _extents: &BindExtents) -> Result<FireFacts> {
-        Ok(FireFacts::default())
+    fn fire_facts(&self, program: ProgramId, extents: &BindExtents) -> Result<FireFacts> {
+        let key = (program, *extents);
+        if let Some(&cached) = self.cache.lock().unwrap().fire_facts.get(&key) {
+            return Ok(cached);
+        }
+        match self.apply_single(ShardMutation::FireFacts {
+            program,
+            extents: *extents,
+        })? {
+            ApplyResult::FireFacts(facts) => {
+                self.cache.lock().unwrap().fire_facts.insert(key, facts);
+                Ok(facts)
+            }
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for FireFacts: {other:?}"
+            ))),
+        }
     }
 
     fn guest_state(
         &self,
-        _program: ProgramId,
-        _extents: &BindExtents,
-        _geometry: eta_ir::registry::GeometryClass,
+        program: ProgramId,
+        extents: &BindExtents,
+        geometry: eta_ir::registry::GeometryClass,
     ) -> Result<GuestState> {
-        Ok(GuestState::default())
+        let key = (program, *extents, geometry);
+        if let Some(&cached) = self.cache.lock().unwrap().guest_state.get(&key) {
+            return Ok(cached);
+        }
+        match self.apply_single(ShardMutation::GuestState {
+            program,
+            extents: *extents,
+            geometry,
+        })? {
+            ApplyResult::GuestState(state) => {
+                self.cache.lock().unwrap().guest_state.insert(key, state);
+                Ok(state)
+            }
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for GuestState: {other:?}"
+            ))),
+        }
     }
 
-    fn standing_after(&self, _binding: &InstanceBinding) -> Result<u64> {
-        Ok(0)
+    fn standing_after(&self, binding: &InstanceBinding) -> Result<u64> {
+        match self.apply_single(ShardMutation::StandingAfter(binding.clone()))? {
+            ApplyResult::U64(bytes) => Ok(bytes),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for StandingAfter: {other:?}"
+            ))),
+        }
     }
 
     fn rebind(&mut self, rebind: Rebind) -> Result<()> {
@@ -495,6 +687,15 @@ impl Programs for Shard {
     }
 
     fn close(&mut self, id: InstanceId) -> Result<u64> {
+        self.pending_inbound
+            .lock()
+            .unwrap()
+            .retain(|(inst, _, _)| *inst != id);
+        self.bridge
+            .lock()
+            .unwrap()
+            .outbound_cells
+            .retain(|(inst, _), _| *inst != id);
         match self.apply_single(ShardMutation::CloseInstance(id))? {
             ApplyResult::U64(freed) => Ok(freed),
             other => Err(Error::Invalid(format!(
@@ -519,12 +720,53 @@ impl Programs for Shard {
 }
 
 impl Channels for Shard {
-    fn holds(&self, _registration: &ChannelRegistration) -> bool {
-        self.facts.as_ref().is_some_and(|f| f.supports_channels)
+    fn holds(&self, registration: &ChannelRegistration) -> bool {
+        if let Some((_, cached)) = self
+            .cache
+            .lock()
+            .unwrap()
+            .channel_holds
+            .iter()
+            .find(|(k, _)| k.matches(registration))
+        {
+            return *cached;
+        }
+        let holds = matches!(
+            self.apply_single(ShardMutation::ChannelHolds(registration.clone())),
+            Ok(ApplyResult::Bool(true))
+        );
+        self.cache
+            .lock()
+            .unwrap()
+            .channel_holds
+            .push((ChannelCacheKey::from_registration(registration), holds));
+        holds
     }
 
-    fn ring_facts(&self, _registration: &ChannelRegistration) -> Result<Option<RingFacts>> {
-        Ok(None)
+    fn ring_facts(&self, registration: &ChannelRegistration) -> Result<Option<RingFacts>> {
+        if let Some((_, cached)) = self
+            .cache
+            .lock()
+            .unwrap()
+            .ring_facts
+            .iter()
+            .find(|(k, _)| k.matches(registration))
+        {
+            return Ok(*cached);
+        }
+        match self.apply_single(ShardMutation::RingFacts(registration.clone()))? {
+            ApplyResult::RingFacts(facts) => {
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .ring_facts
+                    .push((ChannelCacheKey::from_registration(registration), facts));
+                Ok(facts)
+            }
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for RingFacts: {other:?}"
+            ))),
+        }
     }
 
     fn open(&mut self, registration: &ChannelRegistration) -> Result<RegisteredChannel> {
@@ -542,6 +784,13 @@ impl Channels for Shard {
     }
 
     fn publish(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> Result<bool> {
+        if self.piggyback_channels && self.facts.as_ref().is_some_and(|f| f.asynchronous) {
+            self.pending_inbound
+                .lock()
+                .unwrap()
+                .push((instance, channel, cell.to_vec()));
+            return Ok(true);
+        }
         match self.apply_single(ShardMutation::PublishChannel {
             instance,
             channel,
@@ -555,6 +804,17 @@ impl Channels for Shard {
     }
 
     fn take(&mut self, instance: InstanceId, channel: u32) -> Result<Option<Vec<u8>>> {
+        {
+            let mut bridge = self.bridge.lock().unwrap();
+            if let Some(queue) = bridge.outbound_cells.get_mut(&(instance, channel))
+                && let Some(bytes) = queue.pop_front()
+            {
+                return Ok(Some(bytes));
+            }
+            if self.piggyback_channels && bridge.outbound_drained.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+        }
         match self.apply_single(ShardMutation::TakeChannel { instance, channel })? {
             ApplyResult::OptBytes(bytes) => Ok(bytes),
             other => Err(Error::Invalid(format!(
@@ -596,7 +856,20 @@ impl Pool for Shard {
     }
 
     fn chunk_table(&self) -> Result<ChunkTable> {
-        Ok(ChunkTable::default())
+        match self.apply_single(ShardMutation::ChunkTable)? {
+            ApplyResult::ChunkTable(table) => Ok(table),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for ChunkTable: {other:?}"
+            ))),
+        }
+    }
+
+    fn poison_queue(&mut self, queue: PoisonQueue) {
+        match &mut *self.transport.lock().unwrap() {
+            Transport::Local(b) => b.set_poison_queue(queue),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Loopback(_) => {}
+        }
     }
 }
 
@@ -686,7 +959,7 @@ impl Tiers for Shard {
 
 impl Peers for Shard {
     fn export(&self) -> Option<KvHandle> {
-        match &self.transport {
+        match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.export_kv_handle(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(_) => None,
@@ -694,7 +967,7 @@ impl Peers for Shard {
     }
 
     fn layout(&self) -> Option<state::PageLayout> {
-        match &self.transport {
+        match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.peer_layout(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(_) => None,
@@ -932,6 +1205,7 @@ mod tests {
                         },
                         outcome: StepOutcome::committed(),
                         outbound_cells: Vec::new(),
+                        outbound_drained: false,
                     });
                 }
             }
@@ -966,7 +1240,6 @@ mod tests {
         let seen_cb = Arc::clone(&seen);
         shard.set_event_sink(Arc::new(move |ev| seen_cb.lock().unwrap().push(ev)));
 
-        // Bad handshake is rejected cleanly.
         let bad = ShardLoadPlan {
             handshake: ShardHandshake {
                 protocol_version: 99,
@@ -977,7 +1250,6 @@ mod tests {
         };
         assert!(shard.open(bad).is_err());
 
-        // Valid open succeeds.
         let facts = shard
             .open(ShardLoadPlan {
                 handshake: ShardHandshake::default(),
@@ -987,7 +1259,6 @@ mod tests {
             .expect("open shard");
         assert_eq!(facts.kind, "cpu");
 
-        // Logical Pin/Unpin + EnsureFireTokens batch.
         let ack = shard
             .apply(vec![
                 ShardMutation::AllocPages {
@@ -1004,7 +1275,6 @@ mod tests {
             .expect("apply mutations");
         assert!(matches!(ack.results.last(), Some(ApplyResult::U32(4096))));
 
-        // Mixed ControlPlan::Overlay round-trips cleanly.
         let step = sample_step(42);
         let ctrl = StepControl::from_step(&step, 16);
         let fired = shard
@@ -1025,7 +1295,6 @@ mod tests {
         assert_eq!(fired.frame_id, FrameId(7));
         assert_eq!(fired.steps[0].readouts[0].values, vec![42.0; 4]);
 
-        // Per-lane refusal survives wire serialization intact.
         let bad_step = sample_step(9999);
         let bad_ctrl = StepControl::from_step(&bad_step, 16);
         let err = shard
@@ -1041,22 +1310,16 @@ mod tests {
             .expect_err("lane refusal");
         assert!(matches!(err, Error::Lanes(ref l) if l.len() == 1 && l[0].lane == 0));
 
-        // Events were delivered (poll briefly only on loopback thread delivery).
         let _ = shard.drain_events();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-        }
         let events = seen.lock().unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages } if pages == &[2])));
         assert!(events.iter().any(
-            |e| matches!(e, ShardEvent::StepSettled { done, .. } if done.frame == FrameId(7))
+            |e| matches!(e, ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages } if pages == &[2])
         ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ShardEvent::StepSettled { done, .. } if done.frame == FrameId(7)))
+        );
     }
 
     #[test]

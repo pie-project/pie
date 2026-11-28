@@ -1,16 +1,117 @@
 //! Adapts any legacy [`engine::Engine`] implementation behind the shard-internal
 //! [`engine::wire::Backend`] trait for Phase 0a vertical-spike validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use engine::channel::{ChannelId, HostMirror, MirrorMemory};
 use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket};
+use engine::program::InstanceId;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts,
     ShardLoadPlan, ShardMutation, StepControl, WIRE_PROTOCOL_VERSION,
 };
 use engine::{Engine, StepDone, StepOutcome};
+use eta_ir::container::HostRole;
+
+const HEAD_WORD: usize = 0;
+const TAIL_WORD: usize = 1;
+
+fn load_mirror_cell(memory: &dyn MirrorMemory, offset: usize, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let bytes = memory.cells();
+    let words = memory.cell_words();
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let at = offset + idx;
+        *dst = match bytes.get(at) {
+            Some(b) => b.load(Ordering::Relaxed),
+            None => words[at / 8].load(Ordering::Relaxed).to_ne_bytes()[at % 8],
+        };
+    }
+    out
+}
+
+/// Tracks open host-reader `HostMirror` rings so `EngineBackendAdapter` can
+/// atomically drain completed channel cells into `ShardEvent::StepSettled`
+/// on wire/loopback transports without touching the backend lock.
+#[derive(Default)]
+struct MirrorRegistry {
+    enabled: bool,
+    channels: HashMap<ChannelId, (HostRole, Option<HostMirror>)>,
+    instances: HashMap<InstanceId, Vec<ChannelId>>,
+}
+
+impl MirrorRegistry {
+    fn drain_outbound(&self) -> (Vec<(InstanceId, u32, Vec<u8>)>, bool) {
+        if !self.enabled {
+            return (Vec::new(), false);
+        }
+        let mut cells = Vec::new();
+        let mut all_mirrored = true;
+        for (&instance, ch_ids) in &self.instances {
+            for (dense, ch_id) in ch_ids.iter().enumerate() {
+                let Some((role, mirror)) = self.channels.get(ch_id) else {
+                    continue;
+                };
+                if *role != HostRole::Reader {
+                    continue;
+                }
+                let Some(mirror) = mirror else {
+                    all_mirrored = false;
+                    continue;
+                };
+                let words = mirror.memory.words();
+                if words.len() < 2 {
+                    all_mirrored = false;
+                    continue;
+                }
+                let cap1 = u64::from(mirror.capacity).saturating_add(1);
+                let cell_bytes = mirror.cell_bytes as usize;
+                let mut head = words[HEAD_WORD].load(Ordering::Acquire);
+                let tail = words[TAIL_WORD].load(Ordering::Acquire);
+                while head < tail {
+                    let offset = ((head % cap1) * cell_bytes as u64) as usize;
+                    let cell = load_mirror_cell(&*mirror.memory, offset, cell_bytes);
+                    head += 1;
+                    words[HEAD_WORD].store(head, Ordering::Release);
+                    cells.push((instance, dense as u32, cell));
+                }
+            }
+        }
+        (cells, all_mirrored)
+    }
+}
+
+/// Shared mapping between client-assigned `FrameId`s (for async FIFO pipelined
+/// `Fire`) and the underlying engine's own `FrameId`s.
+#[derive(Default)]
+struct FrameIdMap {
+    /// Queued `(client_frame_id, step_count)` pushed strictly BEFORE `inner.submit`.
+    pending_submit: VecDeque<(FrameId, u32)>,
+    /// Active `engine_frame_id -> (client_frame_id, step_count)`.
+    engine_to_client: BTreeMap<FrameId, (FrameId, u32)>,
+}
+
+impl FrameIdMap {
+    fn resolve(&mut self, engine_frame: FrameId, step: u32) -> FrameId {
+        if let Some(&(client_frame, steps)) = self.engine_to_client.get(&engine_frame) {
+            if step.saturating_add(1) >= steps {
+                self.engine_to_client.remove(&engine_frame);
+            }
+            return client_frame;
+        }
+        if let Some((client_frame, steps)) = self.pending_submit.pop_front() {
+            if step.saturating_add(1) < steps {
+                self.engine_to_client
+                    .insert(engine_frame, (client_frame, steps));
+            }
+            return client_frame;
+        }
+        engine_frame
+    }
+}
 
 /// Wraps an [`engine::Engine`] inside [`Backend`], capturing `StepControl` per
 /// `WaveSlot`, validating wire handshakes, and forwarding `ShardEvent` pushes.
@@ -18,15 +119,19 @@ pub struct EngineBackendAdapter {
     inner: Box<dyn Engine>,
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
-    pending_tickets: BTreeMap<FrameId, FrameTicket>,
-    /// Last `StepControl` staged per `WaveSlot` (`0..W`), verifying that every
-    /// `Fire(FramePacket)` carries a valid control buffer for its steps.
+    frame_map: Arc<Mutex<FrameIdMap>>,
+    mirrors: Arc<Mutex<MirrorRegistry>>,
+    /// Bounded ring of recent async `FrameTicket`s keyed by client `FrameId`
+    /// so explicit `SettleFrame` calls in sync test harnesses retrieve readouts
+    /// while long-running async `pie serve` never leaks tickets.
+    pending_tickets: VecDeque<(FrameId, FrameTicket)>,
+    /// Last `StepControl` staged per `WaveSlot` (`0..W`).
     wave_controls: BTreeMap<u32, StepControl>,
-    /// Tracks whether the wrapped engine settles steps asynchronously.
     asynchronous: bool,
-    /// Last logical page size from `Open`.
     page_size: u32,
 }
+
+const MAX_PENDING_TICKETS: usize = 64;
 
 impl EngineBackendAdapter {
     pub fn new<E: Engine + 'static>(inner: E) -> Self {
@@ -38,7 +143,9 @@ impl EngineBackendAdapter {
             inner,
             sink: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(Vec::new())),
-            pending_tickets: BTreeMap::new(),
+            frame_map: Arc::new(Mutex::new(FrameIdMap::default())),
+            mirrors: Arc::new(Mutex::new(MirrorRegistry::default())),
+            pending_tickets: VecDeque::new(),
             wave_controls: BTreeMap::new(),
             asynchronous: false,
             page_size: 16,
@@ -74,14 +181,20 @@ impl EngineBackendAdapter {
     fn install_sinks(&mut self) {
         let sink = Arc::clone(&self.sink);
         let events = Arc::clone(&self.events);
+        let frame_map = Arc::clone(&self.frame_map);
+        let mirrors = Arc::clone(&self.mirrors);
         if let Some(completion) = self.inner.completion() {
             let sink = Arc::clone(&sink);
             let events = Arc::clone(&events);
-            completion.on_complete(Arc::new(move |done: StepDone, outcome: StepOutcome| {
+            completion.on_complete(Arc::new(move |mut done: StepDone, outcome: StepOutcome| {
+                let client_frame = frame_map.lock().unwrap().resolve(done.frame, done.step);
+                done.frame = client_frame;
+                let (outbound_cells, outbound_drained) = mirrors.lock().unwrap().drain_outbound();
                 let ev = ShardEvent::StepSettled {
                     done,
                     outcome,
-                    outbound_cells: Vec::new(),
+                    outbound_cells,
+                    outbound_drained,
                 };
                 if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
                     cb(ev);
@@ -114,6 +227,14 @@ impl EngineBackendAdapter {
                 }
             }));
         }
+    }
+
+    fn take_pending_ticket(&mut self, frame_id: FrameId) -> Option<FrameTicket> {
+        let pos = self
+            .pending_tickets
+            .iter()
+            .position(|(id, _)| *id == frame_id)?;
+        self.pending_tickets.remove(pos).map(|(_, t)| t)
     }
 
     fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
@@ -198,9 +319,18 @@ impl EngineBackendAdapter {
                     .inner
                     .programs()
                     .ok_or_else(|| Error::unsupported(kind, "bind_instance"))?;
-                Ok(ApplyResult::BoundInstance(programs.bind(&binding)?))
+                let bound = programs.bind(&binding)?;
+                if !binding.channels.is_empty() {
+                    self.mirrors
+                        .lock()
+                        .unwrap()
+                        .instances
+                        .insert(bound.id, binding.channels);
+                }
+                Ok(ApplyResult::BoundInstance(bound))
             }
             ShardMutation::CloseInstance(id) => {
+                self.mirrors.lock().unwrap().instances.remove(&id);
                 let programs = self
                     .inner
                     .programs()
@@ -241,9 +371,16 @@ impl EngineBackendAdapter {
                     .inner
                     .channels()
                     .ok_or_else(|| Error::unsupported(kind, "register_channel"))?;
-                Ok(ApplyResult::RegisteredChannel(channels.open(&reg)?))
+                let registered = channels.open(&reg)?;
+                self.mirrors
+                    .lock()
+                    .unwrap()
+                    .channels
+                    .insert(registered.id, (reg.host_role, registered.mirror.clone()));
+                Ok(ApplyResult::RegisteredChannel(registered))
             }
             ShardMutation::CloseChannel(id) => {
+                self.mirrors.lock().unwrap().channels.remove(&id);
                 let channels = self
                     .inner
                     .channels()
@@ -429,14 +566,13 @@ impl EngineBackendAdapter {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::SettleFrame(frame_id) => {
-                if let Some(mut ticket) = self.pending_tickets.remove(&frame_id) {
+                if let Some(mut ticket) = self.take_pending_ticket(frame_id) {
                     self.inner.settle_frame(&mut ticket)?;
                     Ok(ApplyResult::SettledFrame(ticket.steps))
                 } else {
                     Ok(ApplyResult::SettledFrame(Vec::new()))
                 }
             }
-            // Phase 0b logical VM Pin/Unpin verbs: acknowledged cleanly when in Phase 0a adapter mode.
             ShardMutation::AllocPages { .. }
             | ShardMutation::UnpinPages { .. }
             | ShardMutation::PinPages { .. }
@@ -532,8 +668,8 @@ impl Backend for EngineBackendAdapter {
         if packet.steps.is_empty() {
             return Err(Error::Invalid("FramePacket carries no steps".into()));
         }
-        // Deliver any inbound channel cells ahead of the step, validate StepControl
-        // alignment, and record per-WaveSlot StepControl.
+        let client_frame_id = packet.frame_id;
+        let step_count = u32::try_from(packet.steps.len()).unwrap_or(u32::MAX);
         let mut steps = Vec::with_capacity(packet.steps.len());
         for step_pkt in packet.steps {
             let ctrl = step_pkt.control.base();
@@ -552,30 +688,54 @@ impl Backend for EngineBackendAdapter {
                     .ok_or_else(|| Error::unsupported(kind, "publish_channel"))?;
                 let _ = channels.publish(instance, channel, &cell)?;
             }
-            self.wave_controls.insert(packet.wave_slot.0, ctrl.clone());
+            self.wave_controls
+                .insert(packet.wave_slot.0, step_pkt.control.into_base());
             steps.push(step_pkt.step);
         }
 
+        if self.asynchronous {
+            self.frame_map
+                .lock()
+                .unwrap()
+                .pending_submit
+                .push_back((client_frame_id, step_count));
+        }
+
         let submission = FrameSubmission { steps };
-        let ticket = self.inner.submit(&submission)?;
+        let ticket = match self.inner.submit(&submission) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                if self.asynchronous {
+                    self.frame_map.lock().unwrap().pending_submit.pop_back();
+                }
+                return Err(err);
+            }
+        };
+
         let ack = FrameAck {
-            frame_id: ticket.id,
+            frame_id: client_frame_id,
             steps: ticket.steps.clone(),
             refused: ticket.refused.clone(),
         };
         if self.asynchronous {
-            self.pending_tickets.insert(ticket.id, ticket);
+            if self.pending_tickets.len() >= MAX_PENDING_TICKETS {
+                self.pending_tickets.pop_front();
+            }
+            self.pending_tickets.push_back((client_frame_id, ticket));
         } else {
             let mut ticket = ticket;
             self.inner.settle_frame(&mut ticket)?;
             for step_idx in 0..ack.steps.len() {
+                let (outbound_cells, outbound_drained) =
+                    self.mirrors.lock().unwrap().drain_outbound();
                 self.emit(ShardEvent::StepSettled {
                     done: StepDone {
-                        frame: ack.frame_id,
+                        frame: client_frame_id,
                         step: u32::try_from(step_idx).unwrap_or(u32::MAX),
                     },
                     outcome: StepOutcome::committed(),
-                    outbound_cells: Vec::new(),
+                    outbound_cells,
+                    outbound_drained,
                 });
             }
         }
@@ -603,11 +763,24 @@ impl Backend for EngineBackendAdapter {
     }
 
     fn export_kv_handle(&self) -> Option<engine::KvHandle> {
-        self.inner.device_facts();
         None
     }
 
     fn peer_layout(&self) -> Option<state::PageLayout> {
         None
+    }
+
+    fn committed_covers_static(&self) -> &'static [&'static str] {
+        self.inner.committed_covers()
+    }
+
+    fn set_poison_queue(&mut self, queue: engine::chunk::PoisonQueue) {
+        if let Some(pool) = self.inner.pool() {
+            pool.poison_queue(queue);
+        }
+    }
+
+    fn set_piggyback_channels(&mut self, enabled: bool) {
+        self.mirrors.lock().unwrap().enabled = enabled;
     }
 }

@@ -516,6 +516,7 @@ impl Backend for CpuBackend {
                 },
                 outcome: StepOutcome::committed(),
                 outbound_cells: Vec::new(),
+                outbound_drained: false,
             });
         }
 

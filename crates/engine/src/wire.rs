@@ -134,6 +134,56 @@ pub struct ShardFacts {
     pub supports_taps: bool,
 }
 
+/// Encodes `Vec<u32>` as a single little-endian byte buffer on binary formats
+/// (1 header + bulk copy instead of per-element MessagePack tags).
+mod u32_vec_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[u32], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u32>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u32>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("packed little-endian u32 byte slice or u32 sequence")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                let (chunks, rem) = v.as_chunks::<4>();
+                if !rem.is_empty() {
+                    return Err(E::custom("u32 byte slice length not divisible by 4"));
+                }
+                let mut out = Vec::with_capacity(chunks.len());
+                for &chunk in chunks {
+                    out.push(u32::from_le_bytes(chunk));
+                }
+                Ok(out)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(v) = seq.next_element::<u32>()? {
+                    out.push(v);
+                }
+                Ok(out)
+            }
+        }
+        if deserializer.is_human_readable() {
+            Vec::<u32>::deserialize(deserializer)
+        } else {
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+}
+
 /// Contiguous control buffer consumed by model Forward kernels (§2.2).
 ///
 /// Covers all 9 `eta_ir::registry::Port` roles plus execution metadata so
@@ -141,28 +191,40 @@ pub struct ShardFacts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepControl {
     /// Packed token IDs across all lanes of this step.
+    #[serde(default, with = "u32_vec_bytes")]
     pub tokens: Vec<u32>,
     /// Row indptr per lane (`len == lanes + 1`).
+    #[serde(default, with = "u32_vec_bytes")]
     pub qo_indptr: Vec<u32>,
     /// Position IDs aligned with `tokens`.
+    #[serde(default, with = "u32_vec_bytes")]
     pub positions: Vec<u32>,
     /// Per-lane KV length (including this step's rows).
+    #[serde(default, with = "u32_vec_bytes")]
     pub kv_len: Vec<u32>,
     /// Per-row KV write target page index.
+    #[serde(default, with = "u32_vec_bytes")]
     pub write_page: Vec<u32>,
     /// Per-row KV write offset within page.
+    #[serde(default, with = "u32_vec_bytes")]
     pub write_offset: Vec<u32>,
     /// Per-lane fold counts (when Eta Prologue/Epilogue sets `Fold`).
+    #[serde(default, with = "u32_vec_bytes")]
     pub fold_counts: Vec<u32>,
     /// Packed row indices to read out into logits/readout buffers.
+    #[serde(default, with = "u32_vec_bytes")]
     pub readout_indices: Vec<u32>,
-    /// Per-lane optional attention mask.
+    /// Per-lane optional attention mask (empty when no lane sets a mask).
+    #[serde(default)]
     pub mask_bits: Vec<Option<Masking>>,
     /// Per-lane beam parent indices (empty when beam search is inactive).
+    #[serde(default, with = "u32_vec_bytes")]
     pub beam_parents: Vec<u32>,
     /// Per-lane recurrent-state commit words (`Run::lay_gate`).
+    #[serde(default, with = "u32_vec_bytes")]
     pub rs_commit_bits: Vec<u32>,
-    /// Per-lane adapter slot IDs (`u32::MAX` = no adapter).
+    /// Per-lane adapter slot IDs (`u32::MAX` = no adapter; empty when none active).
+    #[serde(default, with = "u32_vec_bytes")]
     pub adapter_slots: Vec<u32>,
 }
 
@@ -183,11 +245,28 @@ impl StepControl {
         let mut kv_len = Vec::with_capacity(lane_count);
         let mut write_page = Vec::with_capacity(total_rows);
         let mut write_offset = Vec::with_capacity(total_rows);
-        let mut fold_counts = Vec::with_capacity(lane_count);
+        let mut fold_counts = Vec::new();
         let mut readout_indices = Vec::new();
-        let mut mask_bits = Vec::with_capacity(lane_count);
+        let has_any_mask = step.lanes.iter().any(|l| l.mask.is_some());
+        let has_any_adapter = step.lanes.iter().any(|l| l.adapter.is_some());
+        let has_any_fold = step
+            .lanes
+            .iter()
+            .any(|l| matches!(l.rs, crate::fire::RsVerb::Fold));
+        let mut mask_bits = if has_any_mask {
+            Vec::with_capacity(lane_count)
+        } else {
+            Vec::new()
+        };
         let mut rs_commit_bits = Vec::with_capacity(lane_count);
-        let mut adapter_slots = Vec::with_capacity(lane_count);
+        let mut adapter_slots = if has_any_adapter {
+            Vec::with_capacity(lane_count)
+        } else {
+            Vec::new()
+        };
+        if has_any_fold {
+            fold_counts.reserve(lane_count);
+        }
 
         qo_indptr.push(0);
         let mut row_cursor: u32 = 0;
@@ -219,11 +298,13 @@ impl StepControl {
                 write_offset.push(offset);
             }
 
-            let fold = match lane.rs {
-                crate::fire::RsVerb::Fold => rows,
-                _ => 0,
-            };
-            fold_counts.push(fold);
+            if has_any_fold {
+                let fold = match lane.rs {
+                    crate::fire::RsVerb::Fold => rows,
+                    _ => 0,
+                };
+                fold_counts.push(fold);
+            }
 
             match &lane.readout {
                 Readout::Last if rows > 0 => {
@@ -237,9 +318,13 @@ impl StepControl {
                 Readout::Last | Readout::None => {}
             }
 
-            mask_bits.push(lane.mask.clone());
+            if has_any_mask {
+                mask_bits.push(lane.mask.clone());
+            }
             rs_commit_bits.push(1);
-            adapter_slots.push(lane.adapter.unwrap_or(Self::NO_ADAPTER));
+            if has_any_adapter {
+                adapter_slots.push(lane.adapter.unwrap_or(Self::NO_ADAPTER));
+            }
 
             row_cursor = row_cursor.saturating_add(rows);
             qo_indptr.push(row_cursor);
@@ -298,6 +383,14 @@ impl ControlPlan {
         }
     }
 
+    #[must_use]
+    pub fn into_base(self) -> StepControl {
+        match self {
+            ControlPlan::Inline(ctrl) => ctrl,
+            ControlPlan::Overlay { host_base, .. } => host_base,
+        }
+    }
+
     /// Returns whether lane `lane` receives its token/commit overlay from `comm_id`.
     #[must_use]
     pub fn is_device_lane(&self, lane: usize) -> bool {
@@ -318,7 +411,7 @@ pub struct StepPacket {
     pub step: Step,
     pub control: ControlPlan,
     /// Inbound channel cells delivered synchronously ahead of this step.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub inbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
 }
 
@@ -338,7 +431,7 @@ pub struct FramePacket {
 pub struct FrameAck {
     pub frame_id: FrameId,
     pub steps: Vec<FireTicket>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub refused: Vec<LaneFault>,
 }
 
@@ -495,8 +588,12 @@ pub enum ShardEvent {
     StepSettled {
         done: StepDone,
         outcome: StepOutcome,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default)]
         outbound_cells: Vec<(InstanceId, u32, Vec<u8>)>,
+        /// True when the shard drained all ready host-reader channels into
+        /// `outbound_cells` on settlement, eliminating fallback `TakeChannel` RPCs.
+        #[serde(default)]
+        outbound_drained: bool,
     },
     Tapped(Tapped),
     CopyLanded {
@@ -733,6 +830,22 @@ pub trait Backend: Send {
 
     fn peer_layout(&self) -> Option<state::PageLayout> {
         None
+    }
+
+    /// Static committed host covers (matches [`crate::Engine::committed_covers`]).
+    fn committed_covers_static(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn set_poison_queue(&mut self, queue: crate::chunk::PoisonQueue) {
+        let _ = queue;
+    }
+
+    /// Enables or disables piggybacking host-reader channel cells onto
+    /// `ShardEvent::StepSettled::outbound_cells` (enabled on wire/loopback transports
+    /// where `HostMirror` pointers do not cross the transport boundary).
+    fn set_piggyback_channels(&mut self, enabled: bool) {
+        let _ = enabled;
     }
 }
 

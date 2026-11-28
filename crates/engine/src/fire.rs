@@ -1358,7 +1358,7 @@ impl StepMedia {
 pub struct StepVoxels {
     pub lane: u32,
     pub clips: Vec<[u32; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub payload: Vec<f32>,
 }
 
@@ -1405,14 +1405,14 @@ impl StepVoxels {
 pub struct Step {
     pub lanes: Vec<Lane>,
     pub attachments: Vec<Attachment>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub media: Vec<StepMedia>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub voxels: Vec<StepVoxels>,
     /// The stated shape the step is of (CONTRACT-BC 24), set by the runtime
     /// as it forms the step: always one of the load's stated set. `None`
     /// only on a fire built by hand (a test, a load stating no set).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub shape: Option<crate::shapes::FireShape>,
 }
 
@@ -1592,7 +1592,7 @@ pub struct FrameTicket {
     /// The lanes step `steps.len()` of the submission refused for their
     /// own sake ([`Error::Lanes`]), where one did: the frame fired the
     /// steps before it alone, and it and every step after it never ran.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub refused: Vec<crate::LaneFault>,
 }
 
@@ -1621,7 +1621,7 @@ pub struct LaneReadout {
     pub rows: u32,
     pub width: u32,
     pub values: Vec<f32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub clips: Vec<[u32; 3]>,
 }
 

@@ -28,6 +28,24 @@ pub enum ShardTransport {
     Loopback,
 }
 
+/// Resolves the active [`ShardTransport`] from `PIE_SHARD_MODE` (`direct`,
+/// `local`, or `loopback`). Defaults to `Direct`.
+pub fn shard_transport_from_env() -> Result<ShardTransport> {
+    match std::env::var("PIE_SHARD_MODE") {
+        Err(std::env::VarError::NotPresent) => Ok(ShardTransport::Direct),
+        Err(err) => Err(anyhow!("PIE_SHARD_MODE is not valid UTF-8: {err}")),
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "" | "direct" => Ok(ShardTransport::Direct),
+            "local" => Ok(ShardTransport::Local),
+            #[cfg(not(target_arch = "wasm32"))]
+            "loopback" => Ok(ShardTransport::Loopback),
+            other => Err(anyhow!(
+                "unknown PIE_SHARD_MODE={other:?} (expected direct, local, or loopback)"
+            )),
+        },
+    }
+}
+
 /// Wraps an opened [`engine::Engine`] inside `crates/shard` according to `mode`.
 pub fn wrap_shard(
     engine: runtime::engine::EngineBox,
@@ -759,6 +777,11 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
+    let shard_mode = shard_transport_from_env()?;
+    if shard_mode != ShardTransport::Direct {
+        tracing::info!(mode = ?shard_mode, "wrapping single-device engine behind crates/shard");
+        backend = wrap_shard(backend, shard_mode);
+    }
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
         snapshot_dir,
