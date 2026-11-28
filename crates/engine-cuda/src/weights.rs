@@ -235,12 +235,38 @@ fn restore_from_checkpoint(
                  device store"
             )));
         };
+        // Resolve the serving `.zt` plane through `TensorRecipe` (Axiom 2.2):
+        // when the on-disk layout matches `(Whole, Natural|U4g64Tiled)`,
+        // `TensorRecipe::plan` + `materialize` yields a single zero-copy mmap
+        // slice (`extra_bytes == 0`).
+        let desc = checkpoint::recipe::SourceTensorDesc {
+            name: trace.params[param].name.clone(),
+            shape: [1, len],
+            elem_bits: 8,
+            stored_layout: checkpoint::recipe::Layout::Natural,
+            file_offset: 0,
+            byte_len: len,
+            source_digest: 0,
+        };
+        let recipe_plan = checkpoint::recipe::TensorRecipe::plan(
+            &desc,
+            checkpoint::recipe::Split::Whole,
+            checkpoint::recipe::Layout::Natural,
+        )
+        .map_err(|why| Rotten::Bytes(why.to_string()))?;
+        let materialized = checkpoint::recipe::TensorRecipe::materialize(&recipe_plan, src, None)
+            .map_err(|why| Rotten::Bytes(why.to_string()))?;
+        debug_assert!(materialized.is_zero_copy() && materialized.extra_bytes() == 0);
+        let slice_ptr = match materialized {
+            checkpoint::recipe::Materialized::ZeroCopy { ref slices, .. } => slices[0].as_ptr(),
+            checkpoint::recipe::Materialized::Transformed { .. } => src.as_ptr(),
+        };
         store
             .at(place.offset.saturating_add(len))
             .map_err(|why| Rotten::Machine(format!("an image does not fit the store: {why}")))?;
         transfers.push(crate::staged_h2d::Transfer {
             dst: base + place.offset,
-            src: src.as_ptr(),
+            src: slice_ptr,
             len,
         });
         device_params.push(id);
@@ -677,15 +703,22 @@ impl Weights {
                     whole_bytes_per_s: known.read_whole_gbps * 1e9,
                 }
             });
+            let mut blob_stats = checkpoint::executor::BlobStats::default();
             Execution::new(&streaming, snapshot)
                 .streaming()
                 .read_rates(&mut reads)
+                .blob_stats(&mut blob_stats)
                 .sink(&mut sink)
                 .run()?;
             if let Some(ring) = &sink.ring {
                 ring.drain()?;
             }
             tracing::info!(
+                zero_copy_slices = blob_stats.zero_copy_slices,
+                blob_cache_hits = blob_stats.cache_hits,
+                blob_cache_misses = blob_stats.cache_misses,
+                cached_bytes_read = blob_stats.cached_bytes_read,
+                cached_bytes_written = blob_stats.cached_bytes_written,
                 "the weights landed in {} ms",
                 landing_started.elapsed().as_millis()
             );

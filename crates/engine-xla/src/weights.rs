@@ -304,11 +304,21 @@ impl Weights {
             folded: &folded,
             streamed,
             kept: std::collections::BTreeSet::new(),
+            blobs: checkpoint::blobs::BlobStore::default_home().ok(),
+            blob_stats: checkpoint::executor::BlobStats::default(),
         };
+        let mut exec_blob_stats = checkpoint::executor::BlobStats::default();
         Execution::new(&streaming, snapshot)
             .streaming()
+            .blob_stats(&mut exec_blob_stats)
             .sink(&mut sink)
             .run()?;
+        tracing::info!(
+            zero_copy_slices = exec_blob_stats.zero_copy_slices,
+            blob_cache_hits = exec_blob_stats.cache_hits + sink.blob_stats.cache_hits,
+            blob_cache_misses = exec_blob_stats.cache_misses + sink.blob_stats.cache_misses,
+            "xla weights landed"
+        );
         if let Some(&at) = sink.held.keys().next() {
             return Err(Fault::Param {
                 name: trace.params[at].name.clone(),
@@ -865,18 +875,6 @@ fn gather_only(
     out
 }
 
-/// A row-major `[rows, cols]` array of 2-byte elements as `[cols, rows]`,
-/// delegating to [`checkpoint::recipe::transpose_elems`].
-fn transpose_2byte(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    checkpoint::recipe::transpose_elems(bytes, rows, cols, 2)
-}
-
-/// `transpose_2byte` for elements `e` bytes wide (block-FP8 codes: one),
-/// delegating to [`checkpoint::recipe::transpose_elems`].
-fn transpose_elems(bytes: &[u8], rows: usize, cols: usize, e: usize) -> Vec<u8> {
-    checkpoint::recipe::transpose_elems(bytes, rows, cols, e)
-}
-
 struct Landing<'a> {
     device: &'a Device,
     trace: &'a Trace,
@@ -907,9 +905,64 @@ struct Landing<'a> {
     /// holds them (`crate::store::streamed`).
     streamed: Option<&'a mut crate::store::streamed::Streamed>,
     kept: std::collections::BTreeSet<usize>,
+    /// On-disk `$PIE_HOME/cache/blobs/<xxh3>` LRU blob cache for ColMajor /
+    /// untile transforms (`checkpoint::recipe::TensorRecipe`).
+    blobs: Option<checkpoint::blobs::BlobStore>,
+    blob_stats: checkpoint::executor::BlobStats,
 }
 
 impl Landing<'_> {
+    fn materialize_recipe(
+        &mut self,
+        at: usize,
+        shape: [u64; 2],
+        elem_bits: u32,
+        stored: checkpoint::recipe::Layout,
+        req: checkpoint::recipe::Layout,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        let digest = checkpoint::blobs::BlobKey::of(bytes).0;
+        let desc = checkpoint::recipe::SourceTensorDesc {
+            name: self.trace.params[at].name.clone(),
+            shape,
+            elem_bits,
+            stored_layout: stored,
+            file_offset: 0,
+            byte_len: bytes.len() as u64,
+            source_digest: digest,
+        };
+        let plan = checkpoint::recipe::TensorRecipe::plan(
+            &desc,
+            checkpoint::recipe::Split::Whole,
+            req,
+        )
+        .map_err(|why| Fault::Recipe(why.to_string()))?;
+        let mat = checkpoint::recipe::TensorRecipe::materialize(
+            &plan,
+            bytes,
+            self.blobs.as_ref(),
+        )
+        .map_err(|why| Fault::Recipe(why.to_string()))?;
+        match mat {
+            checkpoint::recipe::Materialized::ZeroCopy { .. } => {
+                self.blob_stats.zero_copy_slices += 1;
+                Ok(mat.as_contiguous().into_owned())
+            }
+            checkpoint::recipe::Materialized::Transformed {
+                bytes: out,
+                cache_hit,
+                ..
+            } => {
+                if cache_hit {
+                    self.blob_stats.cache_hits += 1;
+                } else {
+                    self.blob_stats.cache_misses += 1;
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn upload(&mut self, at: usize, dtype: Dtype, width: u64, bytes: &[u8]) -> Result<()> {
         let (rows, _) = (self.shape_of)(at);
         self.buffers[at] = Some(self.device.upload(
@@ -928,12 +981,17 @@ impl Landing<'_> {
         let mut dtype = self.trace.params[at].dtype;
         let (rows, width) = (self.shape_of)(at);
         // Orthogonal layout resolution (Axiom 2.2): if a CUDA-tiled U4g64
-        // plane arrives on XLA, untile it on arrival via `checkpoint::recipe`
-        // rather than hard-refusing the checkpoint format.
+        // plane arrives on XLA, untile it via `TensorRecipe` + `BlobStore`.
         let untiled;
         let bytes = if dtype == Dtype::U4g64tiled {
-            untiled = checkpoint::recipe::untile_u4g64(bytes, rows as usize, width as usize)
-                .map_err(|why| Fault::Recipe(why.to_string()))?;
+            untiled = self.materialize_recipe(
+                at,
+                [rows, width],
+                4,
+                checkpoint::recipe::Layout::U4g64Tiled,
+                checkpoint::recipe::Layout::Natural,
+                bytes,
+            )?;
             dtype = Dtype::U4g64;
             untiled.as_slice()
         } else {
@@ -946,7 +1004,14 @@ impl Landing<'_> {
             return self.upload(at, Dtype::U32, width * 2, bytes);
         }
         if self.tied_gemm.contains(&at) {
-            let t = transpose_2byte(bytes, rows as usize, width as usize);
+            let t = self.materialize_recipe(
+                at,
+                [rows, width],
+                16,
+                checkpoint::recipe::Layout::Natural,
+                checkpoint::recipe::Layout::ColMajor,
+                bytes,
+            )?;
             self.gemm_buffers.insert(
                 at as u32,
                 self.device.upload(
@@ -980,8 +1045,15 @@ impl Landing<'_> {
             return Ok(());
         }
         if self.transposed.contains(&at) {
-            let e = if dtype == Dtype::E4m3 { 1 } else { 2 };
-            let t = transpose_elems(bytes, rows as usize, width as usize, e);
+            let elem_bits = if dtype == Dtype::E4m3 { 8 } else { 16 };
+            let t = self.materialize_recipe(
+                at,
+                [rows, width],
+                elem_bits,
+                checkpoint::recipe::Layout::Natural,
+                checkpoint::recipe::Layout::ColMajor,
+                bytes,
+            )?;
             self.buffers[at] = Some(self.device.upload(
                 dtype,
                 u32::try_from(width).unwrap_or(u32::MAX),

@@ -359,3 +359,93 @@ fn a_tiled_projection_answers_what_the_row_major_one_answers() {
         "worst gap {worst} over a spread of {spread}"
     );
 }
+
+/// M7b Live Load Path Gate: executing a `U4g64` -> `U4g64tiled` repack plan
+/// through `checkpoint::executor::Execution` populates `$PIE_HOME/cache/blobs`
+/// on boot 1 (`cache_misses > 0, cache_hits == 0`) and hits the blob cache on
+/// boot 2 (`cache_hits > 0, cache_misses == 0`) with bitwise-identical planes.
+#[cfg(feature = "cuda")]
+#[test]
+fn tiled_repack_load_populates_and_hits_blob_cache_on_second_boot() {
+    let dir = scratch("blob-cache-boot");
+    let container = dir.join("micro_rowmajor.zt");
+    write_checkpoint(&container, Arm::RowMajor);
+
+    let meta = checkpoint::file::zt::parse(&container).expect("parse zt metadata");
+    let src = ztensor::Source::open(&container).expect("open zt");
+    let micro = Micro::new(Arm::Tiled);
+    let mut b = poem::import::Builder::new(&src, 1, poem::Platform::Cuda);
+    b.read_own(&micro.embed).expect("read embed");
+    b.read_own(&micro.proj).expect("read proj");
+    let mut contract = b.build();
+    drop(src);
+    // Express the on-arrival `U4g64 -> U4g64tiled` repack (codes + factors),
+    // identical to what `poem::import` emits when loading an untiled 4-bit
+    // checkpoint onto CUDA.
+    for t in &mut contract.tensors {
+        if t.name == "proj" {
+            let to = checkpoint::contract::TensorType::new(
+                vec![HIDDEN as i64, HIDDEN as i64],
+                t.encoding.clone(),
+            );
+            t.expr = t
+                .expr
+                .clone()
+                .repack(checkpoint::types::RepackLayout::TiledAffineU4Weight, to);
+        } else if t.name == "proj.scales" || t.name == "proj.biases" {
+            let to = checkpoint::contract::TensorType::new(
+                vec![HIDDEN as i64, (HIDDEN / 64) as i64],
+                t.encoding.clone(),
+            );
+            t.expr = t
+                .expr
+                .clone()
+                .repack(checkpoint::types::RepackLayout::TiledAffineFactor, to);
+        }
+    }
+    let mut target =
+        checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
+    target.tile_map_mask |= checkpoint::plan::TILE_MAP_REPACK;
+    let plan = checkpoint::plan::compile_streaming(&meta, &contract, target)
+        .expect("compile tiled repack streaming plan");
+
+    let blob_dir = dir.join("blobs");
+    let store1 =
+        checkpoint::blobs::BlobStore::open(&blob_dir, 64 * 1024 * 1024).expect("open blob store");
+    let mut stats1 = checkpoint::executor::BlobStats::default();
+    let host1 = checkpoint::executor::Execution::new(&plan, &dir)
+        .streaming()
+        .blob_store(store1)
+        .blob_stats(&mut stats1)
+        .run()
+        .expect("boot 1 run");
+    assert!(
+        stats1.cache_misses > 0 && stats1.cache_hits == 0,
+        "boot 1 must populate blob cache: {stats1:?}"
+    );
+    assert!(
+        stats1.zero_copy_slices > 0,
+        "boot 1 must track zero-copy direct slices: {stats1:?}"
+    );
+
+    let store2 =
+        checkpoint::blobs::BlobStore::open(&blob_dir, 64 * 1024 * 1024).expect("reopen blob store");
+    let mut stats2 = checkpoint::executor::BlobStats::default();
+    let host2 = checkpoint::executor::Execution::new(&plan, &dir)
+        .streaming()
+        .blob_store(store2)
+        .blob_stats(&mut stats2)
+        .run()
+        .expect("boot 2 run");
+    assert_eq!(
+        stats2.cache_hits, stats1.cache_misses,
+        "boot 2 must hit every cached repack blob: boot1={stats1:?} boot2={stats2:?}"
+    );
+    assert_eq!(stats2.cache_misses, 0, "boot 2 must have 0 cache misses");
+    assert_eq!(
+        host1.tensors, host2.tensors,
+        "boot 2 cached weights must be bitwise-identical to boot 1"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

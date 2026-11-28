@@ -59,6 +59,7 @@ const POISON: u8 = 0xAB;
 /// Whether this build lays [`POISON`].
 const POISONS: bool = cfg!(debug_assertions);
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     plan: &LoadPlan,
     snapshot_dir: &Path,
@@ -67,6 +68,8 @@ pub(super) fn run(
     progress: &mut dyn FnMut(Progress<'_>),
     consume: Option<&SourceLedger>,
     reads: Option<&mut super::ReadRates>,
+    blobs: Option<&crate::blobs::BlobStore>,
+    blob_stats: Option<&mut super::BlobStats>,
 ) -> Result<(), Error> {
     if plan.target.tile_map_mask & !CONVERT_TILE_MAP_MASK != 0 {
         return Err(invalid(
@@ -128,11 +131,16 @@ pub(super) fn run(
         arena_runs_kernels,
         consume,
         split: Split::of(reads.as_deref().copied().unwrap_or_default()),
+        blobs,
+        blob_stats: super::BlobStats::default(),
     };
     executor.execute()?;
     executor.arena.finish()?;
     if let Some(reads) = reads {
         *reads = executor.split.rates();
+    }
+    if let Some(stats) = blob_stats {
+        *stats = executor.blob_stats;
     }
     Ok(())
 }
@@ -282,6 +290,8 @@ struct Walk<'a, 'p> {
     arena_runs_kernels: bool,
     consume: Option<&'p SourceLedger>,
     split: Split,
+    blobs: Option<&'p crate::blobs::BlobStore>,
+    blob_stats: super::BlobStats,
 }
 
 /// AWQ's nibble order: the `j`th nibble of a word, from the low end, holds
@@ -841,6 +851,7 @@ impl Walk<'_, '_> {
                 StorageInstr::Allocate { buffer, .. } => self.allocate(buffer)?,
                 StorageInstr::Fill { buffer, .. } => self.fill(buffer)?,
                 StorageInstr::ExtentWrite { source, dest, .. } => {
+                    self.blob_stats.zero_copy_slices += 1;
                     if !self.read_extent_into(&source, &dest)? {
                         let bytes = self.read_extent(&source)?;
                         self.write_extent(&dest, &bytes, &source.stride)?;
@@ -851,6 +862,7 @@ impl Walk<'_, '_> {
                     dest_offset,
                     ..
                 } => {
+                    self.blob_stats.zero_copy_slices += 1;
                     if self.stream {
                         return Err(invalid(
                             "streaming execution has no persistent arena for this \
@@ -1379,131 +1391,152 @@ impl Walk<'_, '_> {
         Some((u32::try_from(rows).ok()?, u32::try_from(cols).ok()?))
     }
 
-    fn repack_bytes(&self, bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
+    fn repack_bytes(&mut self, bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
         let spec = transform
             .repack
             .ok_or_else(|| invalid("a Repack instruction carries no layout"))?;
         let (rows, cols) = (spec.source_rows as usize, spec.source_cols as usize);
         let (target_rows, target_cols) = (spec.target_rows as usize, spec.target_cols as usize);
-        match spec.layout {
-            RepackLayout::TiledAffineU4Weight => {
-                if target_cols != cols {
-                    return Err(invalid(format!(
-                        "TiledAffineU4Weight Repack pads columns ({cols} -> {target_cols}), \
-                         and the fragment map has no column padding"
-                    )));
-                }
-                let row_bytes = cols / 2;
-                if bytes.len() < rows * row_bytes {
-                    return Err(invalid(format!(
-                        "TiledAffineU4Weight Repack reads {rows} rows of {row_bytes} bytes \
-                         from a {}-byte operand",
-                        bytes.len()
-                    )));
-                }
-                let band = TILED_BAND as usize;
-                if target_rows == rows.div_ceil(band) * band
-                    && cols.is_multiple_of(TILED_STEP as usize)
-                {
-                    return crate::recipe::pack_u4g64_tiled(bytes, rows, cols);
-                }
-                let quad = (TILED_STEP / TILED_BAND) as usize;
-                let bands = target_rows / band;
-                let k_tiles = cols / band;
-                let quads = k_tiles / quad;
-                let mut out = vec![0u8; target_rows * row_bytes];
-                let mut at = 0usize;
-                for b in 0..bands {
-                    for kq in 0..quads {
-                        for lane in 0..32usize {
-                            for word in 0..quad {
-                                let kt = kq * quad + word;
-                                let col_of = lane / 4;
-                                let k_base = kt * band + 2 * (lane % 4);
-                                let mut res = 0u32;
-                                for s in 0..4usize {
-                                    let col = b * band + col_of + usize::from(s >= 2) * 8;
-                                    let k_off = usize::from(s % 2 == 1) * 8;
-                                    for h in 0..2usize {
-                                        if col >= rows {
-                                            continue;
+
+        let compute = || -> Result<Vec<u8>, Error> {
+            match spec.layout {
+                RepackLayout::TiledAffineU4Weight => {
+                    if target_cols != cols {
+                        return Err(invalid(format!(
+                            "TiledAffineU4Weight Repack pads columns ({cols} -> {target_cols}), \
+                             and the fragment map has no column padding"
+                        )));
+                    }
+                    let row_bytes = cols / 2;
+                    if bytes.len() < rows * row_bytes {
+                        return Err(invalid(format!(
+                            "TiledAffineU4Weight Repack reads {rows} rows of {row_bytes} bytes \
+                             from a {}-byte operand",
+                            bytes.len()
+                        )));
+                    }
+                    let band = TILED_BAND as usize;
+                    if target_rows == rows.div_ceil(band) * band
+                        && cols.is_multiple_of(TILED_STEP as usize)
+                    {
+                        return crate::recipe::pack_u4g64_tiled(bytes, rows, cols);
+                    }
+                    let quad = (TILED_STEP / TILED_BAND) as usize;
+                    let bands = target_rows / band;
+                    let k_tiles = cols / band;
+                    let quads = k_tiles / quad;
+                    let mut out = vec![0u8; target_rows * row_bytes];
+                    let mut at = 0usize;
+                    for b in 0..bands {
+                        for kq in 0..quads {
+                            for lane in 0..32usize {
+                                for word in 0..quad {
+                                    let kt = kq * quad + word;
+                                    let col_of = lane / 4;
+                                    let k_base = kt * band + 2 * (lane % 4);
+                                    let mut res = 0u32;
+                                    for s in 0..4usize {
+                                        let col = b * band + col_of + usize::from(s >= 2) * 8;
+                                        let k_off = usize::from(s % 2 == 1) * 8;
+                                        for h in 0..2usize {
+                                            if col >= rows {
+                                                continue;
+                                            }
+                                            let kk = k_base + k_off + h;
+                                            let byte = bytes[col * row_bytes + kk / 2];
+                                            let code = if kk.is_multiple_of(2) {
+                                                u32::from(byte & 0xF)
+                                            } else {
+                                                u32::from(byte >> 4)
+                                            };
+                                            res |= code << (4 * (s + 4 * h));
                                         }
-                                        let kk = k_base + k_off + h;
-                                        let byte = bytes[col * row_bytes + kk / 2];
-                                        let code = if kk.is_multiple_of(2) {
-                                            u32::from(byte & 0xF)
-                                        } else {
-                                            u32::from(byte >> 4)
-                                        };
-                                        res |= code << (4 * (s + 4 * h));
                                     }
+                                    out[at * 4..at * 4 + 4].copy_from_slice(&res.to_le_bytes());
+                                    at += 1;
                                 }
-                                out[at * 4..at * 4 + 4].copy_from_slice(&res.to_le_bytes());
-                                at += 1;
                             }
                         }
                     }
+                    Ok(out)
                 }
-                Ok(out)
-            }
-            RepackLayout::TiledAffineFactor => {
-                if target_cols != cols {
-                    return Err(invalid(format!(
-                        "TiledAffineFactor Repack pads groups ({cols} -> {target_cols}), \
-                         and a band's padding is rows and not groups"
-                    )));
-                }
-                const FACTOR: usize = 2;
-                if bytes.len() < rows * cols * FACTOR {
-                    return Err(invalid(format!(
-                        "TiledAffineFactor Repack reads {rows} rows of {cols} two-byte \
-                         factors from a {}-byte operand",
-                        bytes.len()
-                    )));
-                }
-                let band = TILED_BAND as usize;
-                let mut out = vec![0u8; target_rows * cols * FACTOR];
-                for (at, slot) in out.as_chunks_mut::<FACTOR>().0.iter_mut().enumerate() {
-                    let j = at % band;
-                    let rest = at / band;
-                    let g = rest % cols;
-                    let row = rest / cols * band + j;
-                    if row < rows {
-                        let from = (row * cols + g) * FACTOR;
-                        slot.copy_from_slice(&bytes[from..from + FACTOR]);
+                RepackLayout::TiledAffineFactor => {
+                    if target_cols != cols {
+                        return Err(invalid(format!(
+                            "TiledAffineFactor Repack pads groups ({cols} -> {target_cols}), \
+                             and a band's padding is rows and not groups"
+                        )));
                     }
-                }
-                Ok(out)
-            }
-            RepackLayout::AwqU4Codes
-            | RepackLayout::AwqU4Zeros
-            | RepackLayout::GptqU4Codes
-            | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
-            RepackLayout::Transposed => {
-                let count = rows * cols;
-                if count == 0 || !bytes.len().is_multiple_of(count) {
-                    return Err(invalid(format!(
-                        "Transposed Repack reads {rows} x {cols} elements from a {}-byte \
-                         operand",
-                        bytes.len()
-                    )));
-                }
-                let width = bytes.len() / count;
-                let mut out = vec![0u8; bytes.len()];
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let from = (r * cols + c) * width;
-                        let to = (c * rows + r) * width;
-                        out[to..to + width].copy_from_slice(&bytes[from..from + width]);
+                    const FACTOR: usize = 2;
+                    if bytes.len() < rows * cols * FACTOR {
+                        return Err(invalid(format!(
+                            "TiledAffineFactor Repack reads {rows} rows of {cols} two-byte \
+                             factors from a {}-byte operand",
+                            bytes.len()
+                        )));
                     }
+                    let band = TILED_BAND as usize;
+                    let mut out = vec![0u8; target_rows * cols * FACTOR];
+                    for (at, slot) in out.as_chunks_mut::<FACTOR>().0.iter_mut().enumerate() {
+                        let j = at % band;
+                        let rest = at / band;
+                        let g = rest % cols;
+                        let row = rest / cols * band + j;
+                        if row < rows {
+                            let from = (row * cols + g) * FACTOR;
+                            slot.copy_from_slice(&bytes[from..from + FACTOR]);
+                        }
+                    }
+                    Ok(out)
                 }
-                Ok(out)
+                RepackLayout::AwqU4Codes
+                | RepackLayout::AwqU4Zeros
+                | RepackLayout::GptqU4Codes
+                | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
+                RepackLayout::Transposed => {
+                    let count = rows * cols;
+                    if count == 0 || !bytes.len().is_multiple_of(count) {
+                        return Err(invalid(format!(
+                            "Transposed Repack reads {rows} x {cols} elements from a {}-byte \
+                             operand",
+                            bytes.len()
+                        )));
+                    }
+                    let width = bytes.len() / count;
+                    Ok(crate::recipe::transpose_elems(bytes, rows, cols, width))
+                }
+                other => Err(invalid(format!(
+                    "host storage executor does not implement the {other:?} Repack layout; it \
+                     is the mxfp4 MoE device path's, and no plan in this tree lowers one here"
+                ))),
             }
-            other => Err(invalid(format!(
-                "host storage executor does not implement the {other:?} Repack layout; it \
-                 is the mxfp4 MoE device path's, and no plan in this tree lowers one here"
-            ))),
+        };
+
+        let Some(store) = self.blobs else {
+            return compute();
+        };
+        let input_hash = xxhash_rust::xxh3::xxh3_128(bytes);
+        let mut key_buf = Vec::with_capacity(64);
+        key_buf.extend_from_slice(b"pie.walk.repack.v1\0");
+        key_buf.extend_from_slice(format!("{:?}", spec.layout).as_bytes());
+        key_buf.push(0);
+        key_buf.extend_from_slice(&spec.source_rows.to_le_bytes());
+        key_buf.extend_from_slice(&spec.source_cols.to_le_bytes());
+        key_buf.extend_from_slice(&spec.target_rows.to_le_bytes());
+        key_buf.extend_from_slice(&spec.target_cols.to_le_bytes());
+        key_buf.extend_from_slice(&input_hash.to_le_bytes());
+        let key = crate::blobs::BlobKey::of(&key_buf);
+        let (out, hit) = store.get_or_build(key, compute)?;
+        if hit {
+            self.blob_stats.cache_hits += 1;
+            self.blob_stats.cached_bytes_read =
+                self.blob_stats.cached_bytes_read.saturating_add(out.len() as u64);
+        } else {
+            self.blob_stats.cache_misses += 1;
+            self.blob_stats.cached_bytes_written =
+                self.blob_stats.cached_bytes_written.saturating_add(out.len() as u64);
         }
+        Ok(out)
     }
 
     fn bias_bytes(
