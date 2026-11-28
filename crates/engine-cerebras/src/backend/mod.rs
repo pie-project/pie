@@ -63,6 +63,8 @@ pub struct CerebrasEngine {
     pending: Option<(FrameId, Vec<Vec<LaneReadout>>)>,
     /// Steps posted and not yet run (an asynchronous engine).
     posted: std::collections::VecDeque<posted::Posted>,
+    /// The posted step whose ring launch is out, to finish once it lands.
+    parked: Option<posted::Parked>,
     /// A stream reading's program (a diffusion transformer's denoise), when the load is one.
     stream: Option<stream::Streams>,
     /// A unit program's pages, as its lanes' kv refs name them.
@@ -99,6 +101,7 @@ impl CerebrasEngine {
             sink: None,
             pending: None,
             posted: std::collections::VecDeque::new(),
+            parked: None,
             stream: None,
             wafer_pages: None,
             ring: None,
@@ -379,6 +382,7 @@ impl Engine for CerebrasEngine {
         let (seats, cap) = w.ring;
         let ring_pool = w.pool;
         self.model = Some(w);
+        self.wake_on_posted();
         if seats > 1 {
             let ring = ring::Ring::new(
                 seats,
@@ -791,6 +795,7 @@ impl Channels for CerebrasEngine {
 impl Completion for CerebrasEngine {
     fn on_complete(&mut self, sink: engine::CompletionSink) {
         self.sink = Some(sink);
+        self.wake_on_posted();
     }
 
     fn publish_landed(&mut self) -> EngineResult<()> {

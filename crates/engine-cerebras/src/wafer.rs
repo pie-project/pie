@@ -180,11 +180,16 @@ impl Model {
 }
 
 /// A [`Model`] on its own thread.
+/// What a posted answer landing tells.
+type Wake = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>>;
+
 pub struct Wafer {
     jobs: Option<mpsc::Sender<Job>>,
     answers: mpsc::Receiver<Answer>,
     /// Posted token loops' answers, in order.
     posted: mpsc::Receiver<Answer>,
+    /// Told each posted answer as it lands ([`Wafer::on_posted`]).
+    wake: Wake,
     thread: Option<std::thread::JoinHandle<()>>,
     /// The KV positions the sequence may hold.
     pub positions: usize,
@@ -268,6 +273,8 @@ impl Wafer {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (ans_tx, ans_rx) = mpsc::channel::<Answer>();
         let (post_tx, post_rx) = mpsc::channel::<Answer>();
+        let wake: Wake = Wake::default();
+        let woken = std::sync::Arc::clone(&wake);
         let (ready_tx, ready_rx) = mpsc::channel::<
             R<(
                 (usize, usize, usize),
@@ -355,6 +362,11 @@ impl Wafer {
                     if to.send(answer).is_err() {
                         break;
                     }
+                    if std::ptr::eq(to, &post_tx)
+                        && let Some(wake) = woken.lock().unwrap().clone()
+                    {
+                        wake();
+                    }
                 }
             })
             .map_err(|e| format!("spawning the wafer thread: {e}"))?;
@@ -365,6 +377,7 @@ impl Wafer {
             jobs: Some(job_tx),
             answers: ans_rx,
             posted: post_rx,
+            wake,
             thread: Some(thread),
             positions,
             vocab,
@@ -424,6 +437,11 @@ impl Wafer {
 
     /// Posts a launch of the ring's seats: every pass's argmax, and the logits it reads, come from
     /// [`Wafer::take_answer`].
+    /// `wake` told each posted answer as it lands.
+    pub fn on_posted(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap() = Some(wake);
+    }
+
     pub fn post_ring(&mut self, launch: Launch) -> R<()> {
         self.send(Job::Ring(launch))
     }

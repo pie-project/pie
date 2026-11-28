@@ -162,6 +162,30 @@ pub(super) enum Forward {
     Logits(Vec<Vec<f32>>),
 }
 
+/// A step's fire: done, or its ring's launch out.
+pub(super) enum Fired {
+    Done((Vec<LaneReadout>, StepOutcome)),
+    Out(Box<Rest>),
+}
+
+/// What a fire whose ring launch is out holds for the rest of it ([`CerebrasEngine::fire_on`]).
+pub(super) struct Rest {
+    fire_t0: std::time::Instant,
+    outcome: StepOutcome,
+    pages: Vec<Vec<u32>>,
+    tokens: Vec<Vec<u32>>,
+    logits: Vec<Vec<Vec<f32>>>,
+    read_rows: Vec<Vec<u32>>,
+    known: Vec<Option<u32>>,
+    paged: Vec<(usize, u32, bool)>,
+    wants: Vec<ring::Want>,
+    seated: Vec<(usize, Vec<u32>)>,
+    got: Vec<ring::Got>,
+    ahead: bool,
+    name: String,
+    width: u32,
+}
+
 impl CerebrasEngine {
     /// Runs `tokens` at positions `start..` for the lane (`slot`, its `pages`), the cache first
     /// brought to the lane's history; the logits of `rows`, each the vocabulary wide. `greedy`: the
@@ -423,10 +447,26 @@ impl CerebrasEngine {
         &mut self,
         step: &engine::fire::Step,
     ) -> EngineResult<(Vec<LaneReadout>, StepOutcome)> {
+        let mut fired = self.fire_begin(step, true)?;
+        loop {
+            match fired {
+                Fired::Done(done) => return Ok(done),
+                Fired::Out(rest) => fired = self.fire_on(step, rest, true)?,
+            }
+        }
+    }
+
+    /// A step's fire up to its ring's launch: on to its end where the launch need not be waited
+    /// for (`wait`) or lands meanwhile, else the rest of it ([`Self::fire_on`]).
+    pub(super) fn fire_begin(
+        &mut self,
+        step: &engine::fire::Step,
+        wait: bool,
+    ) -> EngineResult<Fired> {
         if self.stream.is_some() {
             return self
                 .fire_stream(step)
-                .map(|read| (read, StepOutcome::committed()));
+                .map(|read| Fired::Done((read, StepOutcome::committed())));
         }
         let fire_t0 = std::time::Instant::now();
         self.next_fire = self.next_fire.wrapping_add(1);
@@ -584,9 +624,9 @@ impl CerebrasEngine {
             logits.push(out);
             read_rows.push(rows);
         }
-        if !wants.is_empty() {
+        let (got, ahead) = if !wants.is_empty() {
             let lookahead = self.lookahead();
-            let (Some(ring), Some(model)) = (self.ring.as_mut(), self.model.as_mut()) else {
+            let Some(ring) = self.ring.as_mut() else {
                 return Err(Error::Load("the wafer program has no ring".into()));
             };
             // (no launch run on past the rows while a seat is free for an instance just bound:
@@ -594,16 +634,74 @@ impl CerebrasEngine {
             self.coming
                 .retain(|&i, t| !ring.holds(i) && t.elapsed() < COMING);
             let ahead = lookahead > 0 && !(ring.free() && !self.coming.is_empty());
-            let got = ring.rows(model, &wants, ahead).map_err(launch::device)?;
-            for ((at, history), got) in seated.into_iter().zip(got) {
-                known[at] = got.argmax.filter(|_| !read_rows[at].is_empty());
-                logits[at] = match known[at] {
-                    Some(_) => vec![Vec::new()],
-                    None => got.logits,
-                };
-                self.kv
-                    .write(lanes[at].slot, &pages[at], history, &tokens[at])?;
+            (ring.begin(&wants).map_err(launch::device)?, ahead)
+        } else {
+            (Vec::new(), false)
+        };
+        let rest = Box::new(Rest {
+            fire_t0,
+            outcome,
+            pages,
+            tokens,
+            logits,
+            read_rows,
+            known,
+            paged,
+            wants,
+            seated,
+            got,
+            ahead,
+            name,
+            width,
+        });
+        self.fire_on(step, rest, wait)
+    }
+
+    /// The rest of a step's fire: its ring's launch out (`wait`: waited for) and on to its end,
+    /// else it again.
+    pub(super) fn fire_on(
+        &mut self,
+        step: &engine::fire::Step,
+        mut rest: Box<Rest>,
+        wait: bool,
+    ) -> EngineResult<Fired> {
+        if !rest.wants.is_empty() {
+            let (Some(ring), Some(model)) = (self.ring.as_mut(), self.model.as_mut()) else {
+                return Err(Error::Load("the wafer program has no ring".into()));
+            };
+            let Rest {
+                wants, got, ahead, ..
+            } = &mut *rest;
+            if !ring.run(model, wants, got, wait).map_err(launch::device)? {
+                return Ok(Fired::Out(rest));
             }
+            ring.end(model, wants, *ahead).map_err(launch::device)?;
+        }
+        let Rest {
+            fire_t0,
+            mut outcome,
+            pages,
+            tokens,
+            mut logits,
+            read_rows,
+            mut known,
+            paged,
+            wants: _,
+            seated,
+            got,
+            ahead: _,
+            name,
+            width,
+        } = *rest;
+        let lanes = &step.lanes;
+        for ((at, history), got) in seated.into_iter().zip(got) {
+            known[at] = got.argmax.filter(|_| !read_rows[at].is_empty());
+            logits[at] = match known[at] {
+                Some(_) => vec![Vec::new()],
+                None => got.logits,
+            };
+            self.kv
+                .write(lanes[at].slot, &pages[at], history, &tokens[at])?;
         }
         if !paged.is_empty() {
             // A lane's kv refs are the pool's: the wafer's pages they name. Its
@@ -724,7 +822,7 @@ impl CerebrasEngine {
                 }
             })
             .collect();
-        Ok((readouts, outcome))
+        Ok(Fired::Done((readouts, outcome)))
     }
 
     /// The tokens, positions and masks `attachment`'s instance states for

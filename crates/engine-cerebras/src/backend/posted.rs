@@ -10,6 +10,14 @@ use engine::fire::{FrameId, Step};
 use engine::{StepDone, StepOutcome};
 
 use super::CerebrasEngine;
+use super::fire::{Fired, Rest};
+
+/// A posted step whose ring launch is out: the rest of its fire.
+pub(super) struct Parked {
+    at: StepDone,
+    step: Step,
+    rest: Box<Rest>,
+}
 
 /// A step posted and not yet run.
 pub(super) struct Posted {
@@ -31,11 +39,34 @@ impl CerebrasEngine {
         self.asynchronous() && self.sink.is_some()
     }
 
-    /// Runs the posted steps in order, reporting each landed.
+    /// Runs the posted steps in order, reporting each landed: a step whose ring launch is out
+    /// waits, and the steps after it, till the launch lands ([`CerebrasEngine::wake_on_posted`]).
     pub(super) fn pump(&mut self) {
-        while let Some(Posted { at, step }) = self.posted.pop_front() {
-            let outcome = match self.fire_step(&step) {
-                Ok((_, outcome)) => outcome,
+        self.settle(false);
+    }
+
+    /// Runs every posted step: a request other than a fire sees every fire before it run.
+    pub(super) fn drain(&mut self) {
+        self.settle(true);
+    }
+
+    fn settle(&mut self, wait: bool) {
+        loop {
+            let (at, step, fired) = if let Some(Parked { at, step, rest }) = self.parked.take() {
+                let fired = self.fire_on(&step, rest, wait);
+                (at, step, fired)
+            } else if let Some(Posted { at, step }) = self.posted.pop_front() {
+                let fired = self.fire_begin(&step, wait);
+                (at, step, fired)
+            } else {
+                return;
+            };
+            let outcome = match fired {
+                Ok(Fired::Out(rest)) => {
+                    self.parked = Some(Parked { at, step, rest });
+                    return;
+                }
+                Ok(Fired::Done((_, outcome))) => outcome,
                 Err(error) => {
                     tracing::error!(frame = at.frame.0, step = at.step, %error, "spatial: a posted step was lost");
                     StepOutcome::lost(
@@ -50,9 +81,15 @@ impl CerebrasEngine {
         }
     }
 
-    /// Runs every posted step: a request other than a fire sees every fire before it run.
-    pub(super) fn drain(&mut self) {
-        self.pump();
+    /// The wafer's posted answers wake the lane to settle what waits on them: a step lands
+    /// when its launch does, not at the lane's next request.
+    pub(super) fn wake_on_posted(&self) {
+        if let (true, Some(sink), Some(model)) = (self.settling(), &self.sink, &self.model) {
+            let sink = std::sync::Arc::clone(sink);
+            model.on_posted(std::sync::Arc::new(move || {
+                sink(StepDone::WAKE, StepOutcome::default());
+            }));
+        }
     }
 }
 

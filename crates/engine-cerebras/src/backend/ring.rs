@@ -162,6 +162,8 @@ pub(super) struct Ring {
     lanes: HashMap<u32, Lane>,
     fires: u64,
     out: Option<Vec<Option<Run>>>,
+    /// The want whose logits the launch out reads (an index into the rows' wants).
+    reading: Option<usize>,
 }
 
 impl Ring {
@@ -192,6 +194,7 @@ impl Ring {
             lanes: HashMap::new(),
             fires: 0,
             out: None,
+            reading: None,
         }
     }
 
@@ -601,6 +604,7 @@ impl Ring {
     /// The launch out failed: what the seats hold is not known.
     fn lost(&mut self) {
         self.out = None;
+        self.reading = None;
         self.lanes.clear();
         self.seats.fill(Seat::default());
         if let Some(p) = self.pool.as_mut() {
@@ -645,12 +649,21 @@ impl Ring {
 
     /// Runs a fire's `wants` on `dev`, the seats running on after it where `ahead`; each one's
     /// answer.
+    #[cfg(test)]
     pub(super) fn rows(
         &mut self,
         dev: &mut dyn Dev,
         wants: &[Want],
         ahead: bool,
     ) -> Result<Vec<Got>, String> {
+        let mut got = self.begin(wants)?;
+        self.run(dev, wants, &mut got, true)?;
+        self.end(dev, wants, ahead)?;
+        Ok(got)
+    }
+
+    /// A fire's `wants` taken on: each one's answer, none yet.
+    pub(super) fn begin(&mut self, wants: &[Want]) -> Result<Vec<Got>, String> {
         self.fires += 1;
         for w in wants {
             if w.fed.len() > self.positions {
@@ -666,9 +679,29 @@ impl Ring {
             lane.asked = w.fed.len();
             lane.instance = w.instance.or(lane.instance);
         }
-        let mut got: Vec<Got> = wants.iter().map(|_| Got::default()).collect();
-        self.take(dev, false)?;
+        Ok(wants.iter().map(|_| Got::default()).collect())
+    }
+
+    /// Runs `wants` on, their answers into `got`: whether every one is answered, else (`wait`
+    /// false) a launch of theirs is out, to run on once it lands.
+    pub(super) fn run(
+        &mut self,
+        dev: &mut dyn Dev,
+        wants: &[Want],
+        got: &mut [Got],
+        wait: bool,
+    ) -> Result<bool, String> {
+        if self.reading.is_none() {
+            self.take(dev, false)?;
+        }
         loop {
+            // (a launch of these rows out: its answer first)
+            if self.out.is_some() && self.reading.is_some() {
+                if !self.landed(dev, got, wait)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             // each lane's rows still to run, up to the next whose logits are read
             let mut open: Vec<usize> = Vec::new();
             let mut rows: Vec<(u32, &[u32], bool)> = Vec::new();
@@ -685,10 +718,12 @@ impl Ring {
                 }
             }
             if rows.is_empty() {
-                break;
+                return Ok(true);
             }
             if self.out.is_some() {
-                self.take(dev, true)?;
+                if !self.landed(dev, got, wait)? {
+                    return Ok(false);
+                }
                 continue;
             }
             rows.truncate(self.seats.len());
@@ -701,18 +736,39 @@ impl Ring {
                 .filter_map(|(r, &i)| Some((self.seat_of(r.0)?, i)))
                 .min();
             dev.post(launch)?;
-            let logits = self.take(dev, true)?;
-            if let (Some((_, i)), Some(logits)) = (reader, logits) {
-                got[i].logits.push(logits);
-            }
+            self.reading = Some(reader.map_or(usize::MAX, |(_, i)| i));
         }
-        // the wafer runs on while the rows are answered (a lane that samples must not run on)
+    }
+
+    /// Whether the launch out landed (waiting for it where `wait`), its logits into the want
+    /// that reads them.
+    fn landed(&mut self, dev: &mut dyn Dev, got: &mut [Got], wait: bool) -> Result<bool, String> {
+        let logits = self.take(dev, wait)?;
+        if self.out.is_some() {
+            return Ok(false);
+        }
+        if let (Some(i), Some(logits)) = (self.reading.take(), logits)
+            && let Some(g) = got.get_mut(i)
+        {
+            g.logits.push(logits);
+        }
+        Ok(true)
+    }
+
+    /// A fire's rows answered: the wafer runs on while they are (a lane that samples must not
+    /// run on).
+    pub(super) fn end(
+        &mut self,
+        dev: &mut dyn Dev,
+        wants: &[Want],
+        ahead: bool,
+    ) -> Result<(), String> {
         let samples = wants.iter().any(|w| !w.logits.is_empty());
         if ahead && !samples && self.out.is_none() && self.runs_low(wants) {
             let launch = self.launch(&[])?;
             dev.post(launch)?;
         }
-        Ok(got)
+        Ok(())
     }
 
     /// The launch out landed (waiting for it, or only if it has): its logits where it read them.

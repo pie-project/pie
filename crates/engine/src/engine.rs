@@ -28,6 +28,16 @@ pub struct StepDone {
     pub step: u32,
 }
 
+impl StepDone {
+    /// No step: told the sink, it only turns the lane to publish what landed
+    /// ([`Completion::publish_landed`]), an engine whose device answers with no thread of its
+    /// own waking it so.
+    pub const WAKE: StepDone = StepDone {
+        frame: FrameId(u64::MAX),
+        step: u32::MAX,
+    };
+}
+
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.
