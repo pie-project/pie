@@ -145,6 +145,7 @@ fn ring(
     n: usize,
     seats: usize,
     laps: usize,
+    probes: Option<&[Probe]>,
 ) -> Result<bool, String> {
     let ring = m.seats();
     if ring > 1 && ring != seats {
@@ -172,6 +173,7 @@ fn ring(
         .map(|j| made.min(room[j].saturating_sub(known[j])))
         .collect();
     let (mut ms, mut compute_ms, mut timed, mut launches) = (0.0, 0.0, 0usize, 0usize);
+    let (mut reads, mut last) = (Vec::new(), 0);
     for g in &groups {
         let mut at = vec![0usize; g.len()];
         let mut done = vec![false; g.len()];
@@ -216,6 +218,10 @@ fn ring(
                 .collect();
             let (t0, c0) = (std::time::Instant::now(), m.host_ns[2]);
             let r = m.ring_launch(&first, &at, &force, l * g.len())?;
+            if let Some(p) = probes {
+                reads.push(probed(m, p)?);
+                last = l * g.len() - 1;
+            }
             if !first_launch {
                 ms += t0.elapsed().as_secs_f64() * 1e3;
                 compute_ms += (m.host_ns[2] - c0) as f64 / 1e6;
@@ -234,6 +240,9 @@ fn ring(
                 }
             }
         }
+    }
+    if let Some(p) = probes.filter(|_| !reads.is_empty()) {
+        println!("TIMES {}", times(p, &reads, last, last + 1)?);
     }
     let mut ok = true;
     for (j, s) in seq.iter().enumerate() {
@@ -289,19 +298,35 @@ fn stamped(
         start += feed.len() + new.len() - 1;
         made += new.len();
         feed = vec![*new.last().ok_or("a launch made no token")?];
-        let mut r = Vec::new();
-        for p in probes {
-            let at = Rect {
-                x: p.at.x as i32,
-                y: p.at.y as i32,
-                w: 1,
-                h: 1,
-            };
-            r.push(m.dev.get("tdbg", at, p.words as usize)?);
-        }
-        reads.push(r);
+        reads.push(probed(m, probes)?);
         last_extra = extra;
     }
+    times(probes, &reads, last_extra, steps)
+}
+
+/// Every probe's `tdbg` at PE `p.at`, as read after a launch.
+fn probed(m: &mut ArtifactModel, probes: &[Probe]) -> Result<Vec<Vec<u32>>, String> {
+    let mut r = Vec::new();
+    for p in probes {
+        let at = Rect {
+            x: p.at.x as i32,
+            y: p.at.y as i32,
+            w: 1,
+            h: 1,
+        };
+        r.push(m.dev.get("tdbg", at, p.words as usize)?);
+    }
+    Ok(r)
+}
+
+/// The probes' reads after each launch: the cycles of the launches after the first, averaged
+/// (a launch's last pass's, where its passes write over each other's).
+fn times(
+    probes: &[Probe],
+    reads: &[Vec<Vec<u32>>],
+    last_extra: usize,
+    steps: usize,
+) -> Result<Value, String> {
     let decode = if reads.len() > 1 {
         &reads[1..]
     } else {
@@ -968,7 +993,8 @@ fn run() -> Result<bool, String> {
     }
     if get.contains_key("seats") {
         let (seats, laps) = (num("seats", 1)?, num("laps", 0)?);
-        return ring(&mut m, &prompt, &want, n, seats, laps);
+        let probes = stamps::read(&Path::new(&program).join("artifact"))?;
+        return ring(&mut m, &prompt, &want, n, seats, laps, probes.as_deref());
     }
     let mut ok = true;
     for rep in 0..2 {
