@@ -49,17 +49,22 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "causal_conv1d",
-        params: &["x", "weight", "state", "conv_width", "bias"],
+        params: &["x", "weight", "state", "conv_width", "bias", "chunked"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
             let bias: Option<Weight> = a.next()?;
+            let chunked: Option<bool> = a.next()?;
             result(
                 heap,
                 dsl("ssm.causal_conv1d", || {
-                    ops::ssm::causal_conv1d(&x, &weight, bias.as_ref(), state, conv_width)
+                    if chunked.unwrap_or(false) {
+                        ops::ssm::causal_conv1d_chunked(&x, &weight, bias.as_ref(), state, conv_width)
+                    } else {
+                        ops::ssm::causal_conv1d(&x, &weight, bias.as_ref(), state, conv_width)
+                    }
                 })?,
             )
         },
@@ -67,17 +72,26 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "causal_conv1d_dilated",
-        params: &["x", "weight", "state", "conv_width", "dilation"],
+        params: &["x", "weight", "state", "conv_width", "dilation", "chunked"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
             let dilation: u32 = a.next()?;
+            let chunked: Option<bool> = a.next()?;
             result(
                 heap,
                 dsl("ssm.causal_conv1d_dilated", || {
-                    ops::ssm::causal_conv1d_dilated(&x, &weight, None, state, conv_width, dilation)
+                    if chunked.unwrap_or(false) {
+                        ops::ssm::causal_conv1d_chunked_dilated(
+                            &x, &weight, None, state, conv_width, dilation,
+                        )
+                    } else {
+                        ops::ssm::causal_conv1d_dilated(
+                            &x, &weight, None, state, conv_width, dilation,
+                        )
+                    }
                 })?,
             )
         },

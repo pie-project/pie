@@ -55,6 +55,10 @@ pub enum Unary {
     Rsqrt,
     /// `tanh(x)`, as `tanhf` computes it.
     Tanh,
+    /// `erf(x)`, as `erff` computes it.
+    Erf,
+    /// `floor(x)`, as `floorf` computes it.
+    Floor,
     Neg,
     Abs,
     Sign,

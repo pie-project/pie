@@ -247,7 +247,7 @@ impl Regions {
             }
             let held: &mut Variants = kernels.entry((body, width)).or_default();
             if !held.iter().any(|(stored, _)| *stored == forms) {
-                let kernel = kernels_cuda::synth::synth(region, &forms, outs.len())?;
+                let kernel = kernels_cuda::synth::synth_typed(region, &forms, &results)?;
                 #[cfg(not(feature = "rocm"))]
                 kernel.push_kernels(&mut batch_kernels);
                 #[cfg(feature = "rocm")]

@@ -660,7 +660,7 @@ fn lowers(op: &Operation) -> bool {
                 ..
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
             Elemwise::Layernorm { .. } => true,
-            Elemwise::Act { act, .. } => !matches!(act, ActFn::Gelu { tanh: false }),
+            Elemwise::Act { .. } => true,
             Elemwise::Softcap { .. } => true,
             Elemwise::GateSigmoidMul { heads, .. } => heads.is_none(),
             Elemwise::Clamp { bounds, .. } => matches!(bounds, Bounds::Fixed { .. }),
@@ -1885,7 +1885,16 @@ impl Builder {
                     }
                     ActFn::Tanh => self.tanh(t),
                     ActFn::Gelu { tanh: true } => self.gelu_tanh(t),
-                    ActFn::Gelu { tanh: false } => return None,
+                    ActFn::Gelu { tanh: false } => {
+                        let inv_sqrt2 = self.konst(core::f32::consts::FRAC_1_SQRT_2);
+                        let half = self.konst(0.5);
+                        let one = self.konst(1.0);
+                        let scaled = self.push(Op::Binary(Binary::Mul, t, inv_sqrt2));
+                        let e = self.push(Op::Unary(Unary::Erf, scaled));
+                        let plus = self.push(Op::Binary(Binary::Add, one, e));
+                        let ht = self.push(Op::Binary(Binary::Mul, half, t));
+                        self.push(Op::Binary(Binary::Mul, ht, plus))
+                    }
                     ActFn::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
                 };
                 self.set(*x_out, out);

@@ -12,12 +12,7 @@ use poem_ir::Trace;
 
 use crate::error::{Fault, Result};
 
-/// Why a rung is no rung of this load: its plan does not compile at it.
-pub const NO_PLAN: &str = "its plan does not compile at this budget";
-
-/// Why a rung is no rung of this load: its span leaves no room for one
-/// sequence beside it.
-pub const NO_ROOM: &str = "no room is left beside it for one sequence";
+pub use poem_exec::top::{NO_PLAN, NO_ROOM, no_plan, widest};
 
 /// The counts of `trace` over the planes this engine keeps: its token
 /// tables and routed banks streamed apart from the dense weights.
@@ -45,14 +40,6 @@ pub struct Candidate {
     pub tokens: u32,
     pub plan: std::result::Result<(u64, u32), &'static str>,
     pub beside: u64,
-}
-
-/// Why a rung's plan does not compile, as a refusal names it: [`NO_PLAN`]
-/// and the compile's own error. Held for the life of the process (a load's
-/// handful of rungs at most).
-#[must_use]
-pub fn no_plan(why: &str) -> &'static str {
-    Box::leak(format!("{NO_PLAN}: {why}").into_boxed_str())
 }
 
 /// The rungs `candidates` offer as the ruling weighs them over `live`
@@ -104,35 +91,12 @@ pub struct Weighed {
     pub fire_top: u32,
 }
 
-/// The widest feasible rung of `rungs`: the top a load that keeps every
-/// rung lays (`Knobs::every_rung`), so each can be timed.
-#[must_use]
-pub fn widest(rungs: &[RungFacts]) -> Option<u32> {
-    rungs
-        .iter()
-        .filter(|r| r.infeasible.is_none())
-        .map(|r| r.tokens)
-        .max()
-}
-
 /// The narrowest feasible rung of `rungs` a decode fire of `lanes` takes (a
 /// row a lane), else the widest feasible: the fire top of a load that skips
 /// measuring on a card whose profile states no rates to weigh them by.
 /// Refused, with the widest rung's reason, where none is feasible.
 pub fn narrowest(rungs: &[RungFacts], lanes: u32) -> Result<u32> {
-    let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
-    feasible()
-        .map(|r| r.tokens)
-        .filter(|&tokens| tokens >= lanes)
-        .min()
-        .or_else(|| widest(rungs))
-        .ok_or_else(|| {
-            let why = rungs.last().and_then(|r| r.infeasible);
-            Fault::Card(format!(
-                "no rung of this load is feasible: {}",
-                why.unwrap_or("it offers none")
-            ))
-        })
+    poem_exec::top::narrowest(rungs, lanes).map_err(Fault::Card)
 }
 
 /// The fire top a device's profile states (`engine.fire_rows`, from a
@@ -141,19 +105,7 @@ pub fn narrowest(rungs: &[RungFacts], lanes: u32) -> Result<u32> {
 /// any top (`serve::load::room`). Refused, with the widest rung's reason,
 /// where none is feasible.
 pub fn stated(rungs: &[RungFacts], stated: u32) -> Result<u32> {
-    rungs
-        .iter()
-        .filter(|r| r.infeasible.is_none() && r.tokens <= stated)
-        .map(|r| r.tokens)
-        .max()
-        .ok_or_else(|| {
-            let why = rungs.last().and_then(|r| r.infeasible);
-            Fault::Card(format!(
-                "no rung at or under the stated fire top of {stated} rows \
-                 (`engine.fire_rows`) is feasible: {}",
-                why.unwrap_or("the load offers none")
-            ))
-        })
+    poem_exec::top::stated(rungs, stated).map_err(Fault::Card)
 }
 
 /// The rows of the tile each dense bf16 product of `m x n x k` computes

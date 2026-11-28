@@ -163,3 +163,69 @@ def read_out(m, x):
     .trace("toy", &deploy(), "toy-bf16", Platform::Cuda)
     .unwrap_or_else(|e| panic!("two files load one helper: {e:#}"));
 }
+
+#[test]
+fn mix_lanes_refines_both_arms_and_elides_dead_ones() {
+    // Unconditional input: both step (`chunked = False`) and chunked
+    // (`chunked = True`) arms trace and merge once at exit.
+    let both = r#"
+def forward(m, inputs):
+    x = ops.gather.embed(inputs.tokens(), m.embed, 16)
+    y = mix_lanes(x, lambda chunked, v: ops.elemwise.gelu(v, True) if chunked else ops.elemwise.silu(v))
+    return ops.linear.lm_head(y, m.head)
+"#;
+    let trace = package(MODEL, both)
+        .unwrap()
+        .trace("toy", &deploy(), "toy-bf16", Platform::Cuda)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let acts: Vec<_> = trace
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            poem_ir::Operation::Elemwise(poem_ir::Elemwise::Act { act, .. }) => Some(act),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        acts.contains(&poem_ir::ActFn::Silu),
+        "step arm missing: {acts:?}"
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, poem_ir::ActFn::Gelu { .. })),
+        "chunked arm missing: {acts:?}"
+    );
+
+    // Input already guarded by `fact.single_token()`: the chunked arm is
+    // unreachable and must be elided without emitting a dead node or merge.
+    let step_only = r#"
+def forward(m, inputs):
+    x = ops.gather.embed(inputs.tokens(), m.embed, 16)
+    one = fact.single_token()
+    a = mix_lanes(x.on(one), lambda chunked, v: ops.elemwise.gelu(v, True) if chunked else ops.elemwise.silu(v))
+    b = x.on(~one)
+    return ops.linear.lm_head(merge([a, b]), m.head)
+"#;
+    let trace = package(MODEL, step_only)
+        .unwrap()
+        .trace("toy", &deploy(), "toy-bf16", Platform::Cuda)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let acts: Vec<_> = trace
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            poem_ir::Operation::Elemwise(poem_ir::Elemwise::Act { act, .. }) => Some(act),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        acts.contains(&poem_ir::ActFn::Silu),
+        "step arm missing: {acts:?}"
+    );
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, poem_ir::ActFn::Gelu { .. })),
+        "unreachable chunked arm should be elided: {acts:?}"
+    );
+}

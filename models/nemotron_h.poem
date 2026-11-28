@@ -451,13 +451,11 @@ def mamba(x, inputs, m, k):
     z, rest = ops.gather.split_rows(ops.linear.matmul(x, k.in_proj), m.inner)
     xbc, dt = ops.gather.split_rows(rest, m.conv_dim)
 
-    def scan(xbc, chunked):
-        rows = (lambda v: v.on(~fact.single_token())) if chunked else (lambda v: v.on(fact.single_token()))
-        conv = ops.ssm.causal_conv1d_chunked if chunked else ops.ssm.causal_conv1d
+    def scan(chunked, xbc, dt, z):
         return ops.ssm.mamba2(
-            conv(xbc, k.conv, k.conv_state, m.conv_kernel, k.conv_bias),
-            rows(dt),
-            rows(z),
+            ops.ssm.causal_conv1d(xbc, k.conv, k.conv_state, m.conv_kernel, k.conv_bias, chunked = chunked),
+            dt,
+            z,
             k.a_log,
             k.dt_bias,
             k.d,
@@ -470,7 +468,7 @@ def mamba(x, inputs, m, k):
             chunked,
         )
 
-    o = branch(xbc, [(fact.single_token(), lambda xbc: scan(xbc, False))], otherwise = lambda xbc: scan(xbc, True))
+    o = mix_lanes([xbc, dt, z], scan)
     return ops.linear.matmul(o, k.out_proj)
 
 def attention(x, inputs, m, a):

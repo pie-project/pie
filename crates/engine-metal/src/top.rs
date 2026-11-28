@@ -100,26 +100,7 @@ pub fn choose(
         .map_err(|refused| Fault::Residency(refused.to_string()))
 }
 
-/// `budget` with fires of at most `top` tokens: its buckets below `top`,
-/// then `top`, and as many lanes at most.
-#[must_use]
-pub fn bounded(budget: &poem_compiler::Budget, top: u32) -> poem_compiler::Budget {
-    let mut buckets: Vec<u32> = budget
-        .buckets
-        .iter()
-        .copied()
-        .filter(|&b| b < top)
-        .collect();
-    if !budget.buckets.is_empty() {
-        buckets.push(top);
-    }
-    poem_compiler::Budget {
-        max_lanes: budget.max_lanes.min(top),
-        max_tokens: top,
-        buckets,
-        ..budget.clone()
-    }
-}
+pub use poem_exec::top::bounded;
 
 #[cfg(test)]
 mod tests {

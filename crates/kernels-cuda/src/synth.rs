@@ -147,6 +147,33 @@ pub enum Out {
     Rows(Dtype),
 }
 
+impl Out {
+    const fn dtype(self) -> Dtype {
+        match self {
+            Out::Rows(d) => d,
+        }
+    }
+
+    fn stored(self) -> Option<Stored> {
+        match self.dtype() {
+            Dtype::Bf16 => Some(Stored::Bf16),
+            Dtype::F32 => Some(Stored::F32),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a scheduled body is purely pointwise (single pass, no reductions,
+/// no row-wide sharing, no column tables) and therefore eligible for the
+/// Universal Loop Floor at arbitrary widths (`width > MAX_WIDTH` or
+/// `width % 8 != 0`).
+fn is_pointwise(body: &Body) -> bool {
+    body.passes == 1
+        && !body.shares
+        && body.table == 0
+        && !body.source.contains("reduce_")
+}
+
 /// Why the skeleton does not take a region: the condition it breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(String);
@@ -186,6 +213,12 @@ pub fn supports(region: &Region, ins: &[In], outs: &[Out]) -> Result<(), Refusal
             ins.len()
         )));
     }
+    if outs.len() > MAX_PARAMS {
+        return Err(refusal(format!(
+            "a region of {} results, past the {MAX_PARAMS} one kernel writes",
+            outs.len()
+        )));
+    }
     for (k, form) in ins.iter().enumerate() {
         if form.stored().is_none() {
             return Err(refusal(format!(
@@ -202,19 +235,25 @@ pub fn supports(region: &Region, ins: &[In], outs: &[Out]) -> Result<(), Refusal
             )));
         }
     }
-    for (k, Out::Rows(dtype)) in outs.iter().enumerate() {
-        if *dtype != Dtype::Bf16 {
+    for (k, out) in outs.iter().enumerate() {
+        if out.stored().is_none() {
             return Err(refusal(format!(
-                "result {k} is stored {dtype:?}, and the skeleton's results are bf16"
+                "result {k} is stored {:?}, and the skeleton's results are bf16 or f32",
+                out.dtype()
             )));
         }
     }
     if let Err(why) = region.types() {
         return Err(refusal(format!("the region is not one row: {why}")));
     }
-    skeleton::per(OP, region.width).map_err(|why| refusal(why.to_string()))?;
-    heads(region)?;
-    Body::of(region).map(|_| ())
+    let body = Body::of(region)?;
+    if let Err(why) = skeleton::per(OP, region.width) {
+        if is_pointwise(&body) && region.width > 0 {
+            return Ok(());
+        }
+        return Err(refusal(why.to_string()));
+    }
+    heads(region)
 }
 
 /// Whether each head `region` reduces over is a power-of-two run of the
@@ -242,7 +281,8 @@ fn heads(region: &Region) -> Result<(), Refusal> {
 /// `outs` results, rows `width` wide, packed in blocks and (where a row is
 /// narrower than a block, or a later pass reads a parameter of its own)
 /// spread a row a block, each fire taking the one its rows want
-/// ([`Schedule::of`]).
+/// ([`Schedule::of`]). Pointwise regions past [`MAX_WIDTH`] or not whole
+/// vectors of 8 run through the Universal Loop Floor (`universal = true`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Synthesized {
     kernel: &'static Kernel,
@@ -254,31 +294,72 @@ pub struct Synthesized {
     ones: u32,
     /// How the skeleton reads each parameter.
     stored: [Stored; MAX_PARAMS],
+    /// How the skeleton writes each result.
+    out_stored: [Stored; MAX_PARAMS],
     /// The shared memory its body takes beside the skeleton.
     shared: Shared,
+    /// Whether this kernel fires the Universal Loop Floor (`universal_row_skeleton`).
+    universal: bool,
+    /// Whether inputs are read through `__ldg` (forbids in-place input/output aliasing).
+    read_only: bool,
 }
 
-/// The most parameters one generated kernel reads.
+/// The most parameters (or results) one generated kernel reads/writes.
 const MAX_PARAMS: usize = 32;
 
 /// The kernel for `region` (one [`supports`] takes) over parameters stored
-/// as `ins` and `outs` results: its body printed ([`Body::of`]), then
+/// as `ins` and `outs` bf16 results: its body printed ([`Body::of`]), then
 /// [`synth_body`]. Nothing compiles here; [`Synthesized::load`] does.
 pub fn synth(region: &Region, ins: &[In], outs: usize) -> Result<Synthesized, Error> {
+    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
+    synth_typed(region, ins, &out_forms)
+}
+
+/// The kernel for `region` over parameters stored as `ins` and results stored
+/// as `outs` (`Dtype::Bf16` or `Dtype::F32`).
+pub fn synth_typed(region: &Region, ins: &[In], outs: &[Out]) -> Result<Synthesized, Error> {
+    synth_typed_aliased(region, ins, outs, false)
+}
+
+/// [`synth_typed`] with explicit control over in-place input/output aliasing
+/// (`allow_alias = true` disables `__ldg` read-only caching so a result may
+/// safely overwrite a row-mapped input in place).
+pub fn synth_typed_aliased(
+    region: &Region,
+    ins: &[In],
+    outs: &[Out],
+    allow_alias: bool,
+) -> Result<Synthesized, Error> {
     let body = Body::of(region).map_err(|why| refuse(OP, why.to_string()))?;
-    synth_body(&body, ins, outs, region.width)
+    synth_body_typed(&body, ins, outs, region.width, allow_alias)
 }
 
 /// The kernel for `body` (a body in the row skeleton's hook form) over
-/// parameters stored as `ins` and `outs` results, rows `width` wide: the
+/// parameters stored as `ins` and `outs` bf16 results, rows `width` wide: the
 /// same one for every call with the same body and shape. Nothing compiles
 /// here; [`Synthesized::load`] does.
 pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Synthesized, Error> {
-    if ins.is_empty() || outs == 0 {
+    let out_forms = vec![Out::Rows(Dtype::Bf16); outs];
+    synth_body_typed(body, ins, &out_forms, width, false)
+}
+
+/// [`synth_body`] with typed output planes (`Bf16`/`F32`) and optional in-place
+/// aliasing.
+pub fn synth_body_typed(
+    body: &Body,
+    ins: &[In],
+    outs: &[Out],
+    width: u32,
+    allow_alias: bool,
+) -> Result<Synthesized, Error> {
+    if ins.is_empty() || outs.is_empty() {
         return Err(refuse(OP, "a region of no parameter or no result"));
     }
-    if ins.len() > MAX_PARAMS {
-        return Err(refuse(OP, "a region of more than 32 parameters"));
+    if ins.len() > MAX_PARAMS || outs.len() > MAX_PARAMS {
+        return Err(refuse(
+            OP,
+            "a region of more than 32 parameters or results",
+        ));
     }
     let ones = (0u32..)
         .zip(ins)
@@ -296,8 +377,51 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
             )
         })?;
     }
-    let per = skeleton::per(OP, width)?;
+    let mut out_stored = [Stored::Bf16; MAX_PARAMS];
+    for (k, form) in outs.iter().enumerate() {
+        out_stored[k] = form.stored().ok_or_else(|| {
+            refuse(
+                OP,
+                format!(
+                    "result {k} is stored {:?}, which the skeleton does not write",
+                    form.dtype()
+                ),
+            )
+        })?;
+    }
+    let read_only = !allow_alias;
     let root = unit(body)?;
+    let per = match skeleton::per(OP, width) {
+        Ok(per) => per,
+        Err(why) => {
+            if is_pointwise(body) && width > 0 {
+                let kernel = crate::jit::generated(
+                    root,
+                    &skeleton::universal_entrypoint(
+                        BODY,
+                        &stored[..ins.len()],
+                        &out_stored[..outs.len()],
+                        ones,
+                        read_only,
+                    ),
+                );
+                return Ok(Synthesized {
+                    kernel,
+                    spread: None,
+                    ins: ins.len(),
+                    outs: outs.len(),
+                    width,
+                    ones,
+                    stored,
+                    out_stored,
+                    shared: Shared::default(),
+                    universal: true,
+                    read_only,
+                });
+            }
+            return Err(why);
+        }
+    };
     // Packed rows run the packed body where there is one.
     let packed_root = body
         .packed
@@ -308,9 +432,10 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
     // A row whose planes overflow the registers (a blend's candidates)
     // streams its row parameters through its passes; packed rows otherwise
     // issue a later pass's parameters late, and spread ones load every
-    // parameter up front.
+    // parameter up front. When in-place aliasing is enabled, keep row inputs
+    // resident up front so no flush overwrites an unread late/streamed input.
     let streamed = |per| {
-        if fits(&stored[..ins.len()], ones, outs, per) {
+        if allow_alias || fits(&stored[..ins.len()], ones, &out_stored[..outs.len()], per) {
             0
         } else {
             (0u32..)
@@ -320,7 +445,11 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
         }
     };
     let stream = streamed(per);
-    let late = body.late & !ones & !stream;
+    let late = if allow_alias {
+        0
+    } else {
+        body.late & !ones & !stream
+    };
     let laid = |schedule| {
         let per = (width / skeleton::VEC_WIDTH).div_ceil(skeleton::laned(width, schedule));
         let stream = streamed(per);
@@ -335,7 +464,7 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
                 width,
                 per,
                 &stored[..ins.len()],
-                outs,
+                &out_stored[..outs.len()],
                 (
                     ones,
                     if schedule == Schedule::Packed {
@@ -345,7 +474,7 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
                     },
                     stream,
                 ),
-                true,
+                read_only,
                 schedule,
             ),
         )
@@ -359,14 +488,17 @@ pub fn synth_body(body: &Body, ins: &[In], outs: usize, width: u32) -> Result<Sy
         kernel: laid(Schedule::Packed),
         spread,
         ins: ins.len(),
-        outs,
+        outs: outs.len(),
         width,
         ones,
         stored,
+        out_stored,
         shared: Shared {
             table: body.table,
             shares: body.shares,
         },
+        universal: false,
+        read_only,
     })
 }
 
@@ -378,14 +510,17 @@ const RESIDENT: u32 = 5 * skeleton::MAX_PER;
 /// Whether the planes of a kernel (its row parameters as stored, an f32 row
 /// two planes' worth, and its results), `per` vectors of 8 a thread each,
 /// stay in a thread's registers.
-fn fits(stored: &[Stored], ones: u32, outs: usize, per: u32) -> bool {
-    let planes: u32 = (0u32..)
+fn fits(stored: &[Stored], ones: u32, out_stored: &[Stored], per: u32) -> bool {
+    let in_planes: u32 = (0u32..)
         .zip(stored)
         .filter(|(k, _)| (ones >> k) & 1 == 0)
         .map(|(_, form)| if *form == Stored::F32 { 2 } else { 1 })
-        .sum::<u32>()
-        + u32::try_from(outs).unwrap_or(u32::MAX);
-    planes.saturating_mul(per) <= RESIDENT
+        .sum();
+    let out_planes: u32 = out_stored
+        .iter()
+        .map(|form| if *form == Stored::F32 { 2 } else { 1 })
+        .sum();
+    (in_planes + out_planes).saturating_mul(per) <= RESIDENT
 }
 
 /// The generated unit of `body`: one a body hash, for the life of the
@@ -502,11 +637,12 @@ impl Synthesized {
                 ),
             ));
         }
-        // The skeleton reads its parameters through the read-only path, so no
-        // result may land over one.
-        if outs
-            .iter()
-            .any(|out| ins.iter().any(|input| input.base() == out.base()))
+        // The skeleton reads its parameters through the read-only path unless
+        // built with `allow_alias = true`, so no result may land over one then.
+        if self.read_only
+            && outs
+                .iter()
+                .any(|out| ins.iter().any(|input| input.base() == out.base()))
         {
             return Err(refuse(
                 OP,
@@ -524,13 +660,25 @@ impl Synthesized {
                 ),
             ));
         }
+        if self.universal {
+            return skeleton::fire_universal(
+                ctx,
+                OP,
+                kernel,
+                ArgValue::of(&NO_FIELDS),
+                ins,
+                outs,
+                (rows, parts),
+                self.width,
+            );
+        }
         skeleton::fire(
             ctx,
             OP,
             kernel,
             ArgValue::of(&NO_FIELDS),
             (ins, &self.stored[..self.ins]),
-            outs,
+            (outs, &self.out_stored[..self.outs]),
             (rows, parts),
             self.width,
             self.ones,

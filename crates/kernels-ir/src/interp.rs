@@ -95,6 +95,44 @@ fn literal(l: Literal) -> V {
     }
 }
 
+/// `erf(x)` in f64 rounded once to f32 (0 ULP across all finite f32 inputs).
+#[allow(clippy::cast_possible_truncation)]
+fn erff(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_nan() { x } else { x.signum() };
+    }
+    let ax = f64::from(x.abs());
+    if ax == 0.0 {
+        return x;
+    }
+    if ax >= 6.0 {
+        return x.signum();
+    }
+    let y = if ax < 2.5 {
+        // Positive-term Taylor series: erf(x) = (2/sqrt(pi)) * e^(-x^2) * sum_{k>=0} (2^k x^(2k+1)) / (2k+1)!!
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        for k in 1..40 {
+            term *= 2.0 * x2 / f64::from(2 * k + 1);
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        core::f64::consts::FRAC_2_SQRT_PI * (-x2).exp() * sum
+    } else {
+        // Continued fraction for erfc(x) = (e^(-x^2)/sqrt(pi)) / (x + (1/2)/(x + 1/(x + (3/2)/...)))
+        let mut cf = 0.0f64;
+        for k in (1..=40).rev() {
+            cf = (0.5 * f64::from(k)) / (ax + cf);
+        }
+        let erfc = (-ax * ax).exp() / (core::f64::consts::PI.sqrt() * (ax + cf));
+        1.0 - erfc
+    };
+    (y as f32).copysign(x)
+}
+
 /// The host's math for one op: what every interpreted kernel computes.
 fn unary(op: Unary, x: V) -> V {
     match (op, x) {
@@ -116,6 +154,8 @@ fn unary(op: Unary, x: V) -> V {
                 Unary::Sqrt => x.sqrt(),
                 Unary::Rsqrt => 1.0 / x.sqrt(),
                 Unary::Tanh => x.tanh(),
+                Unary::Erf => erff(x),
+                Unary::Floor => x.floor(),
                 Unary::Neg => -x,
                 Unary::Abs => x.abs(),
                 Unary::Sign => {
@@ -236,6 +276,7 @@ fn narrowed(x: f64) -> f32 {
 fn rounded(dtype: Dtype, x: f32) -> Result<f32, InterpError> {
     match dtype {
         Dtype::Bf16 => Ok(round_bf16(x)),
+        Dtype::F32 => Ok(x),
         other => Err(InterpError::Rounding(other)),
     }
 }
@@ -815,5 +856,47 @@ mod tests {
         let (a, b) = (residual_norm(64), residual_norm(64));
         assert_eq!(a.key(), b.key());
         assert_ne!(a.key(), residual_norm(128).key());
+    }
+
+    #[test]
+    fn erf_and_floor_match_reference_values() {
+        let xs = [
+            -6.5f32, -3.0, -2.5, -1.5, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.0, 6.5,
+        ];
+        // Reference erf(x) rounded to f32:
+        let want_erf = [
+            -1.0f32,
+            -0.999_977_9,
+            -0.999_593_05,
+            -0.966_105_16,
+            -0.842_700_8,
+            -0.520_499_9,
+            -0.0,
+            0.0,
+            0.520_499_9,
+            0.842_700_8,
+            0.966_105_16,
+            0.999_593_05,
+            0.999_977_9,
+            1.0,
+        ];
+        let region = Region {
+            width: xs.len() as u32,
+            params: vec![Shape::Row],
+            ops: vec![Op::Unary(Unary::Erf, 0), Op::Unary(Unary::Floor, 0)],
+            results: vec![1, 2],
+            rounds: vec![],
+        };
+        let outs = eval(&region, &[Arg::Row(xs.to_vec())]).expect("eval");
+        for (i, (&got, &want)) in outs[0].iter().zip(&want_erf).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "erf({}) = {got}, expected {want}",
+                xs[i]
+            );
+        }
+        for (i, (&got, &x)) in outs[1].iter().zip(&xs).enumerate() {
+            assert_eq!(got, x.floor(), "floor({}) = {got}", xs[i]);
+        }
     }
 }

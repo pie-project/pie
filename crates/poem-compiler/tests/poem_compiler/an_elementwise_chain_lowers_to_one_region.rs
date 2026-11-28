@@ -246,7 +246,14 @@ fn an_op_no_region_lowers_ends_the_chain() {
     let t = trace(|p| {
         let a = elemwise::silu(&p.rows("x", WIDTH));
         let b = elemwise::mul(&a, &p.rows("g", WIDTH));
-        let c = elemwise::gelu(&b, false);
+        let c = elemwise::rmsnorm_gated(
+            &b,
+            &p.rows("gate", WIDTH),
+            Some(&p.weight("gw", [WIDTH])),
+            WIDTH as u32,
+            1e-6,
+            poem_ir::GateActivation::Silu,
+        );
         let d = elemwise::tanh(&c);
         let _ = elemwise::add(&d, &p.rows("z", WIDTH));
     });
@@ -255,8 +262,27 @@ fn an_op_no_region_lowers_ends_the_chain() {
     assert_eq!(
         spans,
         [vec![0, 1], vec![3, 4]],
-        "erf's gelu has no region form"
+        "rmsnorm_gated has no region form"
     );
+}
+
+#[test]
+fn erf_gelu_lowers_into_one_region() {
+    let t = trace(|p| {
+        let a = elemwise::silu(&p.rows("x", WIDTH));
+        let b = elemwise::mul(&a, &p.rows("g", WIDTH));
+        let c = elemwise::gelu(&b, false);
+        let d = elemwise::tanh(&c);
+        let _ = elemwise::add(&d, &p.rows("z", WIDTH));
+    });
+    let formed = chains(&t, SERVES);
+    let chain = the_one(&formed);
+    assert_eq!(
+        chain.nodes,
+        vec![0, 1, 2, 3, 4],
+        "erf gelu lowers through Unary::Erf into one chain"
+    );
+    assert!(schedule(&chain.region).is_ok());
 }
 
 fn qwen3() -> Trace {

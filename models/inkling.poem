@@ -334,8 +334,4 @@ def mlp(x, f):
 
 def conv(v, weight, state, inputs, m):
     slab = inputs.state(state)
-    one = fact.single_token()
-    return merge([
-        ops.ssm.short_conv(v.on(one), weight, slab, m.conv_width),
-        ops.ssm.short_conv_chunked(v.on(~one), weight, slab, m.conv_width),
-    ])
+    return mix_lanes(v, lambda chunked, v: (ops.ssm.short_conv_chunked if chunked else ops.ssm.short_conv)(v, weight, slab, m.conv_width))

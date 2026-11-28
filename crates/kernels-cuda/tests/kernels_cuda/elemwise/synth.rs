@@ -432,3 +432,172 @@ fn a_kernel_never_loaded_is_refused_at_its_fire() {
         .expect_err("a fire does not load a module");
     assert!(refused.to_string().contains("not loaded"), "{refused}");
 }
+
+#[test]
+fn universal_loop_floor_runs_wide_softcap_scalar_tail_f32_erf_floor_and_in_place_alias() {
+    use dtype::Dtype::F32;
+
+    let mut gpu = Gpu::open();
+    let ctx = gpu.ctx();
+
+    // 1. 262,144-wide Softcap (width > MAX_WIDTH = 8192), plus CUDA Graph replay with win.
+    {
+        let (rows, width) = (4usize, 262_144usize);
+        let region = Region {
+            width: w(width),
+            params: vec![Shape::Row],
+            ops: vec![
+                Op::Const(Literal::F32(30.0)),
+                Op::Binary(Binary::Div, 0, 1),
+                Op::Unary(Unary::Tanh, 2),
+                Op::Binary(Binary::Mul, 1, 3),
+            ],
+            results: vec![4],
+            rounds: vec![(4, Bf16)],
+        };
+        let ins_form = [In::Rows(Bf16)];
+        let outs_form = [Out::Rows(Bf16)];
+        synth::supports(&region, &ins_form, &outs_form).expect("262k softcap supported");
+        let kernel = synth::synth_typed(&region, &ins_form, &outs_form).expect("synthesized");
+        kernel.load().expect("compiled and loaded");
+
+        let mut lcg = Lcg::seeded(0x262144);
+        let (x_bits, x_f32) = lcg.row(rows * width);
+        let x_dev = gpu.up(&x_bits);
+        let y_dev = gpu.zeros(rows * width * 2);
+        let y_graph = gpu.zeros(rows * width * 2);
+        let px = Plane::rows(&ten(x_dev, rows, width, Bf16));
+        let py = Plane::rows(&ten(y_dev, rows, width, Bf16));
+        let pyg = Plane::rows(&ten(y_graph, rows, width, Bf16));
+        kernel.fire(&ctx, &[px], &[py], rows as u32).expect("fire");
+
+        // CUDA Graph replay of live=2, offset=1
+        let win = gpu.up(&[2u32, 1u32]);
+        ctx.arm_stage(win);
+        let exec = captured(&ctx, || {
+            kernel.fire(&ctx, &[px], &[pyg], rows as u32).expect("captured");
+        });
+        ctx.disarm_stage();
+        replay(&ctx, exec);
+        gpu.sync();
+        forget(exec);
+
+        let got = gpu.down::<u16>(y_dev, rows * width);
+        let got_g = gpu.down::<u16>(y_graph, rows * width);
+        // Spot-check row 1 & 2 against interpreter and exact match with graph replay.
+        for r in 1..3 {
+            let row_slice = &x_f32[r * width..(r + 1) * width];
+            let want = kernels_ir::interp::eval(&region, &[Arg::Row(row_slice.to_vec())])
+                .expect("eval")
+                .remove(0);
+            for c in [0, 1, 7, 8191, 8192, 131_071, 262_143] {
+                let g = from_bf16(got[r * width + c]);
+                let gg = from_bf16(got_g[r * width + c]);
+                assert_eq!(
+                    got[r * width + c],
+                    got_g[r * width + c],
+                    "graph replay mismatch at ({r}, {c}): {g} vs {gg}"
+                );
+                assert!(
+                    (g - want[c]).abs() <= 0.05,
+                    "softcap mismatch at ({r}, {c}): got {g}, want {}",
+                    want[c]
+                );
+            }
+        }
+        // Padding rows 0 and 3 untouched in graph output.
+        assert!(got_g[..width].iter().all(|&v| v == 0));
+        assert!(got_g[3 * width..].iter().all(|&v| v == 0));
+    }
+
+    // 2. Unaligned scalar tail (width = 3) with F32 input -> F32 output, Unary::Erf + Unary::Floor.
+    {
+        let (rows, width) = (5usize, 3usize);
+        let region = Region {
+            width: w(width),
+            params: vec![Shape::Row],
+            ops: vec![
+                Op::Unary(Unary::Erf, 0),
+                Op::Unary(Unary::Floor, 0),
+                Op::Binary(Binary::Add, 1, 2),
+            ],
+            results: vec![3],
+            rounds: vec![],
+        };
+        let ins_form = [In::Rows(F32)];
+        let outs_form = [Out::Rows(F32)];
+        synth::supports(&region, &ins_form, &outs_form).expect("width=3 f32 erf+floor supported");
+        let kernel = synth::synth_typed(&region, &ins_form, &outs_form).expect("synthesized");
+        kernel.load().expect("compiled and loaded");
+
+        let x_host: Vec<f32> = (0..rows * width)
+            .map(|i| (i as f32) * 0.43 - 3.1)
+            .collect();
+        let x_dev = gpu.up(&x_host);
+        let y_dev = gpu.zeros(rows * width * 4);
+        let px = Plane::rows(&ten(x_dev, rows, width, F32));
+        let py = Plane::rows(&ten(y_dev, rows, width, F32));
+        kernel.fire(&ctx, &[px], &[py], rows as u32).expect("fire");
+        gpu.sync();
+
+        let got = gpu.down::<f32>(y_dev, rows * width);
+        for r in 0..rows {
+            let want = kernels_ir::interp::eval(
+                &region,
+                &[Arg::Row(x_host[r * width..(r + 1) * width].to_vec())],
+            )
+            .expect("eval")
+            .remove(0);
+            for c in 0..width {
+                let g = got[r * width + c];
+                assert!(
+                    (g - want[c]).abs() <= 1e-5,
+                    "erf+floor mismatch at ({r}, {c}): got {g}, want {}",
+                    want[c]
+                );
+            }
+        }
+    }
+
+    // 3. RowSkeleton with Out::Rows(F32) (width = 64) + in-place aliasing on both RowSkeleton and LoopSkeleton.
+    {
+        for width in [64usize, 12usize] {
+            let rows = 4usize;
+            let region = Region {
+                width: w(width),
+                params: vec![Shape::Row, Shape::Row],
+                ops: vec![Op::Binary(Binary::Add, 0, 1)],
+                results: vec![2],
+                rounds: vec![],
+            };
+            let ins_form = [In::Rows(F32), In::Rows(F32)];
+            let outs_form = [Out::Rows(F32)];
+            synth::supports(&region, &ins_form, &outs_form).expect("f32 add supported");
+            let kernel = synth::synth_typed_aliased(&region, &ins_form, &outs_form, true)
+                .expect("synthesized aliased");
+            kernel.load().expect("compiled and loaded");
+
+            let a_host: Vec<f32> = (0..rows * width).map(|i| i as f32 * 0.25).collect();
+            let b_host: Vec<f32> = (0..rows * width).map(|i| -(i as f32) * 0.1 + 1.5).collect();
+            let a_dev = gpu.up(&a_host);
+            let b_dev = gpu.up(&b_host);
+            let pa = Plane::rows(&ten(a_dev, rows, width, F32));
+            let pb = Plane::rows(&ten(b_dev, rows, width, F32));
+            // In-place: output aliases input 0 (`a_dev`).
+            kernel
+                .fire(&ctx, &[pa, pb], &[pa], rows as u32)
+                .expect("in-place fire");
+            gpu.sync();
+
+            let got = gpu.down::<f32>(a_dev, rows * width);
+            for i in 0..rows * width {
+                let want = a_host[i] + b_host[i];
+                assert!(
+                    (got[i] - want).abs() <= 1e-5,
+                    "in-place f32 add (width={width}) mismatch at {i}: got {}, want {want}",
+                    got[i]
+                );
+            }
+        }
+    }
+}

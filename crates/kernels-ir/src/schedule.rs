@@ -590,7 +590,8 @@ fn dear_values<'r>(
                         | Unary::Cos
                         | Unary::Sqrt
                         | Unary::Rsqrt
-                        | Unary::Tanh,
+                        | Unary::Tanh
+                        | Unary::Erf,
                     _
                 )
         );

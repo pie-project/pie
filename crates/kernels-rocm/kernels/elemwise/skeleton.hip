@@ -99,7 +99,8 @@ __device__ __forceinline__ void wave_sync() {
 // kernels-cuda's read-only path; AMD reads every plane through the one
 // vector cache, so it changes nothing here.
 template <int BLOCK, int LANES, int VECS, int IN, int OUT, unsigned ONES, unsigned long long DT,
-          bool READ_ONLY, unsigned LATE = 0u, class ORDER = InOrder, unsigned STREAM = 0u>
+          bool READ_ONLY, unsigned LATE = 0u, class ORDER = InOrder, unsigned STREAM = 0u,
+          unsigned long long OUT_DT = 0ull>
 struct RowSkeleton {
     static_assert((LANES & (LANES - 1)) == 0 && LANES <= BLOCK && (LANES <= kWave || LANES % kWave == 0),
                   "a row is a power-of-two run of a block's threads");
@@ -138,9 +139,11 @@ struct RowSkeleton {
     // An f32 plane's vector of 8 is two words; its last four elements here.
     uint4 hi[IN][VECS];
     uint4 out[OUT][VECS];
+    uint4 out_hi[OUT][VECS];
     float ones[IN];
 
     __host__ __device__ static constexpr int dtype(int k) { return static_cast<int>((DT >> (2 * k)) & 3ull); }
+    __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
 
     // Where the skeleton's row, part `part` of the planes' row `of`, starts in
     // `plane`: a row its own (`whole`), or one element.
@@ -275,6 +278,11 @@ struct RowSkeleton {
     // `v` as result `k` holds it: rounded to the plane's bf16, which is
     // what a later read of the result sees, read back from the stored bits.
     __device__ __forceinline__ float st(int k, int e, float v) {
+        if (out_dtype(k) == kF32) {
+            uint4& word = e % 8 < 4 ? out[k][e / 8] : out_hi[k][e / 8];
+            reinterpret_cast<float*>(&word)[e % 4] = v;
+            return v;
+        }
         const bf16 stored = from_f32<bf16>(v);
         reinterpret_cast<bf16*>(&out[k][e / 8])[e % 8] = stored;
         return __uint_as_float(static_cast<u32>(__builtin_bit_cast(u16, stored)) << 16);
@@ -424,7 +432,15 @@ struct RowSkeleton {
             // the column the window lands the vector at: a head's of every
             // stride
             const long long landed = slot < vectors ? store_at(store[K], at[p] * 8ll, store[K].to) : -1;
-            if (landed >= 0) store8(dst[K], dst_row[K] + landed, out[K][p], store[K]);
+            if (landed >= 0) {
+                if constexpr (out_dtype(K) == kF32) {
+                    float* base = static_cast<float*>(dst[K]) + dst_row[K] + landed;
+                    *reinterpret_cast<uint4*>(base) = out[K][p];
+                    *reinterpret_cast<uint4*>(base + 4) = out_hi[K][p];
+                } else {
+                    store8(dst[K], dst_row[K] + landed, out[K][p], store[K]);
+                }
+            }
         }
     }
 };
@@ -436,7 +452,7 @@ struct RowSkeleton {
 // memory, and one that shares its row BLOCK * VECS * 8 floats more.
 template <class Body, int BLOCK, int LANES, int VECS, int IN, int OUT, unsigned ONES = 0u,
           unsigned long long DT = 0ull, bool READ_ONLY = false, unsigned LATE = 0u,
-          unsigned STREAM = 0u>
+          unsigned STREAM = 0u, unsigned long long OUT_DT = 0ull>
 __global__ void __launch_bounds__(BLOCK) row_skeleton(
     const Planes<IN, OUT> planes,
     const Body body,
@@ -462,9 +478,144 @@ __global__ void __launch_bounds__(BLOCK) row_skeleton(
     __shared__ float buf[(VECS > kBatch ? VECS : kBatch) * (BLOCK / kWave) + 1];
     extern __shared__ float shared[];
     RowSkeleton<BLOCK, LANES, VECS, IN, OUT, ONES, DT, READ_ONLY, LATE,
-                typename OrderOf<Body>::type, STREAM>
+                typename OrderOf<Body>::type, STREAM, OUT_DT>
         f(planes, of, part, row < live_rows, buf, shared);
     body(f);
+}
+
+// Universal Loop Floor skeleton for pointwise regions of arbitrary width
+// (width > MAX_WIDTH or width % 8 != 0 scalar tails), supporting bf16/f32
+// inputs and outputs and safe in-place aliasing.
+template <int BLOCK, int IN, int OUT, unsigned ONES, unsigned long long DT, bool READ_ONLY,
+          unsigned long long OUT_DT = 0ull>
+struct LoopSkeleton {
+    static constexpr int PER = 1;
+    static constexpr int THREADS = BLOCK;
+    static constexpr int N = 1;
+
+    int width;
+    int col_idx;
+    Store store[OUT];
+    void* dst[OUT];
+    long long dst_row[OUT];
+    bool lands[OUT];
+    float in_val[IN];
+    float out_val[OUT];
+    bf16 out_bf16[OUT];
+
+    __host__ __device__ static constexpr int dtype(int k) { return static_cast<int>((DT >> (2 * k)) & 3ull); }
+    __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
+
+    __device__ __forceinline__ static long long start_of(const Plane& plane, int of, int part, int width,
+                                                         bool whole) {
+        if (plane.row_stride == 0) return 0;
+        long long src = of;
+        if (plane.ids != nullptr) {
+            const int id = plane.ids[of];
+            src = id >= 0 && id < plane.bound ? id : 0;
+        }
+        return src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0);
+    }
+
+    __device__ __forceinline__ LoopSkeleton(const Planes<IN, OUT>& planes, int of, int part, int col)
+        : width(planes.width), col_idx(col) {
+#pragma unroll
+        for (int k = 0; k < OUT; ++k) {
+            store[k] = planes.store[k];
+            if (store[k].to == 0) store[k].to = planes.width;
+            lands[k] = true;
+            dst[k] = const_cast<void*>(planes.out[k].base);
+            dst_row[k] = start_of(planes.out[k], of, part, width, true);
+            if (store[k].page != nullptr) {
+                const long long cell = store_row(store[k], of, planes.out[k].row_stride);
+                lands[k] = cell >= 0;
+                dst_row[k] = (lands[k] ? cell : 0) + static_cast<long long>(part) * width;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < IN; ++k) {
+            const Plane& plane = planes.in[k];
+            const bool is_one = ((ONES >> k) & 1u) != 0u;
+            const long long base_idx = start_of(plane, of, part, width, !is_one);
+            const long long elem_idx = is_one
+                ? base_idx
+                : base_idx + (plane.period > 0 ? (col % (plane.period * 8)) : col);
+            if (dtype(k) == kI32) {
+                in_val[k] = static_cast<float>(static_cast<const int*>(plane.base)[elem_idx]);
+            } else if (dtype(k) == kF32) {
+                in_val[k] = static_cast<const float*>(plane.base)[elem_idx];
+            } else {
+                in_val[k] = to_f32(static_cast<const bf16*>(plane.base)[elem_idx]);
+            }
+        }
+    }
+
+    template <unsigned M>
+    __device__ __forceinline__ void fetch(int) {}
+
+    template <int K>
+    __device__ __forceinline__ void load() {}
+
+    __device__ __forceinline__ bool valid(int) const { return true; }
+    __device__ __forceinline__ unsigned col(int) const { return static_cast<unsigned>(col_idx); }
+    __device__ __forceinline__ float one(int k) const { return in_val[k]; }
+    __device__ __forceinline__ float ld(int k, int) const { return in_val[k]; }
+
+    __device__ __forceinline__ float st(int k, int, float v) {
+        if (out_dtype(k) == kF32) {
+            out_val[k] = v;
+            return v;
+        }
+        const bf16 b = from_f32<bf16>(v);
+        out_bf16[k] = b;
+        return to_f32(b);
+    }
+
+    __device__ __forceinline__ float round_bf16(float v) const { return to_f32(from_f32<bf16>(v)); }
+    __device__ __forceinline__ float sin(float v) const { return ::sinf(v); }
+    __device__ __forceinline__ float cos(float v) const { return ::cosf(v); }
+
+    template <int K>
+    __device__ __forceinline__ void flush() {
+        if (!lands[K]) return;
+        const long long landed = store_at(store[K], col_idx, store[K].to);
+        if (landed >= 0) {
+            if constexpr (out_dtype(K) == kF32) {
+                static_cast<float*>(dst[K])[dst_row[K] + landed] = out_val[K];
+            } else {
+                store1(dst[K], dst_row[K] + landed, out_bf16[K], store[K]);
+            }
+        }
+    }
+};
+
+template <class Body, int BLOCK, int IN, int OUT, unsigned ONES = 0u,
+          unsigned long long DT = 0ull, bool READ_ONLY = false,
+          unsigned long long OUT_DT = 0ull>
+__global__ void __launch_bounds__(BLOCK) universal_row_skeleton(
+    const Planes<IN, OUT> planes,
+    const Body body,
+    const u32* __restrict__ win)
+{
+    const long long live_rows =
+        win != nullptr ? min(planes.rows, static_cast<int>(win[0]) * planes.parts) : planes.rows;
+    const long long width = planes.width;
+    const long long total = live_rows * width;
+    const long long stride = static_cast<long long>(gridDim.x) * BLOCK;
+    for (long long idx = static_cast<long long>(blockIdx.x) * BLOCK + threadIdx.x;
+         idx < total; idx += stride) {
+        const int row = static_cast<int>(idx / width);
+        const int col = static_cast<int>(idx - static_cast<long long>(row) * width);
+        int of = row;
+        int part = 0;
+        if (planes.parts > 1) {
+            of = row / planes.parts;
+            part = row - of * planes.parts;
+        }
+        if (win != nullptr) of += static_cast<int>(win[1]);
+        LoopSkeleton<BLOCK, IN, OUT, ONES, DT, READ_ONLY, OUT_DT> f(planes, of, part, col);
+        body(f);
+    }
 }
 
 }  // namespace pie::elemwise

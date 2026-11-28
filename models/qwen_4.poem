@@ -796,11 +796,12 @@ def ple(y, ids, inputs, m, p):
     gated = ops.elemwise.ple_gate(key, query, value, m.streams)
 
     normed = ops.elemwise.rmsnorm_grouped_plus_one(gated, p.norm_conv, m.hidden, p.eps)
-    normed_d, normed_p = normed.on(one), normed.on(~one)
-    conv = merge([
-        ops.ssm.causal_conv1d_dilated(normed_d, p.conv, conv_state, p.conv_kernel, p.dilation),
-        ops.ssm.causal_conv1d_chunked_dilated(normed_p, p.conv, conv_state, p.conv_kernel, p.dilation),
-    ])
+    conv = mix_lanes(
+        normed,
+        lambda chunked, x: ops.ssm.causal_conv1d_dilated(
+            x, p.conv, conv_state, p.conv_kernel, p.dilation, chunked = chunked
+        ),
+    )
     return ops.elemwise.residual_add(conv, gated)
 
 def rotate(q, k, positions, m, a):
@@ -852,20 +853,12 @@ def gdn_mixer(x, inputs, g):
     z = ops.linear.matmul(x, g.in_z)
     # The gates read each v head's beta and alpha side by side.
     ba = ops.gather.concat_cols([ops.linear.matmul(x, g.in_b), ops.linear.matmul(x, g.in_a)])
-    one = fact.single_token()
-    qkv_d, qkv_p = qkv.on(one), qkv.on(~one)
-    z_d, z_p = z.on(one), z.on(~one)
-    ba_d, ba_p = ba.on(one), ba.on(~one)
+    def run_gdn(chunked, qkv, z, ba):
+        qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel, chunked = chunked)
+        gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+        gdn = ops.ssm.gated_delta_chunked if chunked else ops.ssm.gated_delta
+        return gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
 
-    qkv = ops.ssm.causal_conv1d(qkv_d, g.conv, conv_state, g.conv_kernel)
-    gates = ops.ssm.gdn_gates(ba_d, g.dt_bias, g.a_log)
-    core_d = ops.ssm.gated_delta(qkv, z_d, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-
-    qkv = ops.ssm.causal_conv1d_chunked(qkv_p, g.conv, conv_state, g.conv_kernel)
-    gates = ops.ssm.gdn_gates(ba_p, g.dt_bias, g.a_log)
-    core_p = ops.ssm.gated_delta_chunked(qkv, z_p, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-
-    o = merge([core_d, core_p])
-    z = merge([z_d, z_p])
+    o = mix_lanes([qkv, z, ba], run_gdn)
     o = ops.elemwise.rmsnorm_gated(o, z, g.norm, g.v_dim, g.norm_eps, "sigmoid")
     return ops.linear.matmul(o, g.out_proj)

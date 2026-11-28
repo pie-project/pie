@@ -1239,21 +1239,14 @@ def gdn_mixer(x, inputs, g):
     # The gates read each v head's beta and alpha side by side.
     ba = ops.gather.concat_cols([ops.linear.matmul(x, g.in_b), ops.linear.matmul(x, g.in_a)])
 
-    def step(qkv):
-        qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
-        gates = ops.ssm.gdn_gates(ba.on(fact.single_token()), g.dt_bias, g.a_log)
-        z1 = z.on(fact.single_token())
-        core = ops.ssm.gated_delta(qkv, z1, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-        return ops.elemwise.rmsnorm_gated(core, z1, g.norm, g.v_dim, g.norm_eps, "silu")
-
-    def chunked(qkv):
-        qkv = ops.ssm.causal_conv1d_chunked(qkv, g.conv, conv_state, g.conv_kernel)
-        gates = ops.ssm.gdn_gates(ba.on(~fact.single_token()), g.dt_bias, g.a_log)
-        zc = z.on(~fact.single_token())
-        core = ops.ssm.gated_delta_chunked(qkv, zc, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
+    def run_gdn(chunked, qkv, z, ba):
+        qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel, chunked = chunked)
+        gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+        gdn = ops.ssm.gated_delta_chunked if chunked else ops.ssm.gated_delta
+        core = gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
         # The gated norm inside the arm: a backend may land the walk's
         # output narrower for it.
-        return ops.elemwise.rmsnorm_gated(core, zc, g.norm, g.v_dim, g.norm_eps, "silu")
+        return ops.elemwise.rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
 
-    o = branch(qkv, [(fact.single_token(), step)], otherwise = chunked)
+    o = mix_lanes([qkv, z, ba], run_gdn)
     return ops.linear.matmul(o, g.out_proj)

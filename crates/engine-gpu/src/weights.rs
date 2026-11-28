@@ -42,17 +42,7 @@ struct Bank {
     elem: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BankSeat {
-    pub name: String,
-    pub adapters: u32,
-    pub slot: u64,
-
-    pub rows: u64,
-
-    pub cols: u64,
-    pub elem: u64,
-}
+pub use poem_exec::adapter::BankSeat;
 
 fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
     trace

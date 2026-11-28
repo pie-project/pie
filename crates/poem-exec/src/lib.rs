@@ -10,11 +10,14 @@
 
 mod error;
 
+pub mod adapter;
 pub mod dispatch;
 pub mod feeds;
 pub mod fire;
 pub mod law;
+pub mod settle;
 pub mod store;
+pub mod top;
 
 pub use dispatch::{
     Dispatch, DispatchAttn, DispatchCollective, DispatchConv, DispatchElemwise, DispatchFused,

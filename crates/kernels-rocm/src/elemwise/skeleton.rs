@@ -362,7 +362,7 @@ pub(crate) fn entrypoint(
     width: u32,
     per: u32,
     stored: &[Stored],
-    outs: usize,
+    out_stored: &[Stored],
     (ones, late, stream): (u32, u32, u32),
     read_only: bool,
     schedule: Schedule,
@@ -370,11 +370,47 @@ pub(crate) fn entrypoint(
     let dt = (0u32..)
         .zip(stored)
         .fold(0u64, |dt, (k, form)| dt | (*form as u64) << (2 * k));
+    let out_dt = (0u32..)
+        .zip(out_stored)
+        .fold(0u64, |dt, (k, form)| dt | (*form as u64) << (2 * k));
+    if out_dt == 0 {
+        format!(
+            "::pie::elemwise::row_skeleton<{body}, {}, {}, {per}, {}, {}, {ones}u, {dt}ull, {read_only}, {late}u, {stream}u>",
+            block(width, schedule),
+            laned(width, schedule),
+            stored.len(),
+            out_stored.len(),
+        )
+    } else {
+        format!(
+            "::pie::elemwise::row_skeleton<{body}, {}, {}, {per}, {}, {}, {ones}u, {dt}ull, {read_only}, {late}u, {stream}u, {out_dt}ull>",
+            block(width, schedule),
+            laned(width, schedule),
+            stored.len(),
+            out_stored.len(),
+        )
+    }
+}
+
+/// The Universal Loop Floor kernel around `body` for arbitrary-width or
+/// unaligned pointwise regions.
+pub(crate) fn universal_entrypoint(
+    body: &str,
+    stored: &[Stored],
+    out_stored: &[Stored],
+    ones: u32,
+    read_only: bool,
+) -> String {
+    let dt = (0u32..)
+        .zip(stored)
+        .fold(0u64, |dt, (k, form)| dt | (*form as u64) << (2 * k));
+    let out_dt = (0u32..)
+        .zip(out_stored)
+        .fold(0u64, |dt, (k, form)| dt | (*form as u64) << (2 * k));
     format!(
-        "::pie::elemwise::row_skeleton<{body}, {}, {}, {per}, {}, {outs}, {ones}u, {dt}ull, {read_only}, {late}u, {stream}u>",
-        block(width, schedule),
-        laned(width, schedule),
-        stored.len()
+        "::pie::elemwise::universal_row_skeleton<{body}, {BLOCK}, {}, {}, {ones}u, {dt}ull, {read_only}, {out_dt}ull>",
+        stored.len(),
+        out_stored.len(),
     )
 }
 
@@ -389,9 +425,9 @@ pub(crate) struct Shared {
 /// Fires `kernel`, a row skeleton of [`entrypoint`] under `schedule` (`fields`
 /// its body's members by value), over `rows` rows of planes, each row cut into
 /// `parts` of the skeleton's `width` wide: `ins[k]` is the body's parameter
-/// `k` (stored as `stored[k]`) and `outs[k]` its result `k`, a parameter
-/// `ones` sets (by bit) one element (a row's, every part of it reading it),
-/// read as is.
+/// `k` (stored as `stored[k]`) and `outs[k]` its result `k` (stored as
+/// `out_stored[k]`), a parameter `ones` sets (by bit) one element (a row's,
+/// every part of it reading it), read as is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fire(
     ctx: &Ctx,
@@ -399,7 +435,7 @@ pub(crate) fn fire(
     kernel: &'static Kernel,
     fields: ArgValue,
     (ins, stored): (&[Plane], &[Stored]),
-    outs: &[Plane],
+    (outs, out_stored): (&[Plane], &[Stored]),
     (rows, parts): (u32, u32),
     width: u32,
     ones: u32,
@@ -417,7 +453,11 @@ pub(crate) fn fire(
         .zip(ins.iter().zip(stored))
         .filter(|(k, _)| (ones >> k) & 1 == 0)
         .map(|(_, (p, form))| (p, *form == Stored::F32))
-        .chain(outs.iter().map(|p| (p, false)));
+        .chain(
+            outs.iter()
+                .zip(out_stored)
+                .map(|(p, form)| (p, *form == Stored::F32)),
+        );
     if !rowed.all(|(p, wide)| aligned16(p.base) && p.row_stride % if wide { 4 } else { 8 } == 0) {
         return Err(refuse(op, "a plane is not 16-byte aligned at every row"));
     }
@@ -452,6 +492,52 @@ pub(crate) fn fire(
     ctx.fire(
         op,
         Fire::at(kernel).apply(Launch::per_row(blocks, threads).smem(floats * 4)),
+        &[ArgValue::of_slice(&planes), fields, ctx.stage()],
+    )
+}
+
+/// Fires `kernel`, a Universal Loop Floor skeleton ([`universal_entrypoint`]),
+/// over `rows` rows of `width` elements (arbitrary width, no 16-byte
+/// alignment requirement).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fire_universal(
+    ctx: &Ctx,
+    op: &'static str,
+    kernel: &'static Kernel,
+    fields: ArgValue,
+    ins: &[Plane],
+    outs: &[Plane],
+    (rows, parts): (u32, u32),
+    width: u32,
+) -> Result<(), Error> {
+    let rows = nonzero(op, "rows", rows)?;
+    let parts = nonzero(op, "a row's parts", parts)?;
+    let width = nonzero(op, "the row's width", width)?;
+    let skeleton_rows = rows
+        .checked_mul(parts)
+        .ok_or_else(|| refuse(op, format!("{rows} rows of {parts} parts overflow a grid")))?;
+    let planes: Vec<u64> = ins
+        .iter()
+        .chain(outs)
+        .flat_map(|p| {
+            [
+                p.base,
+                p.row_stride.cast_unsigned(),
+                p.ids,
+                u64::from(p.period) | u64::from(p.bound) << 32,
+            ]
+        })
+        .chain([
+            u64::from(width) | u64::from(skeleton_rows) << 32,
+            u64::from(parts),
+        ])
+        .chain(outs.iter().flat_map(|p| p.store.words()))
+        .collect();
+    let total = u64::from(skeleton_rows) * u64::from(width);
+    let blocks = total.div_ceil(u64::from(BLOCK)).clamp(1, 65_535) as u32;
+    ctx.fire(
+        op,
+        Fire::at(kernel).apply(Launch::per_row(blocks, BLOCK)),
         &[ArgValue::of_slice(&planes), fields, ctx.stage()],
     )
 }
@@ -492,7 +578,7 @@ pub fn residual_add_rmsnorm(
                 y.width,
                 per,
                 &[Stored::Bf16; 3],
-                2,
+                &[Stored::Bf16; 2],
                 (0, 0, 0),
                 false,
                 Schedule::Packed,
@@ -503,7 +589,7 @@ pub fn residual_add_rmsnorm(
             &[Plane::rows(&x), Plane::rows(y), Plane::shared(&weight)],
             &[Stored::Bf16; 3],
         ),
-        &[Plane::rows(out), Plane::rows(y)],
+        (&[Plane::rows(out), Plane::rows(y)], &[Stored::Bf16; 2]),
         (y.rows, 1),
         y.width,
         0,
