@@ -85,6 +85,11 @@ pub enum Error {
         unit: u32,
         nodes: core::ops::Range<u32>,
     },
+    #[error(
+        "cover {cover} spans node {node} whose execution phase or guard class mask differs from \
+         the cover's opening node"
+    )]
+    HeterogeneousCover { cover: u32, node: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

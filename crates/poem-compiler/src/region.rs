@@ -33,14 +33,26 @@ pub(crate) fn coalesce_breaking(
         );
         let mask = classes.node_mask[j as usize].clone();
 
-        // A top-level Cover::span is indivisible: never break mid-cover.
-        let same_cover = j > 0 && cover_of[j as usize].is_some() && cover_of[j as usize] == cover_of[(j - 1) as usize];
+        // A top-level Cover::span is indivisible: never break mid-cover, and
+        // refuse any cover whose nodes disagree on execution phase or class mask.
+        let same_cover = j > 0
+            && cover_of[j as usize].is_some()
+            && cover_of[j as usize] == cover_of[(j - 1) as usize];
+        if same_cover
+            && let Some(open) = regions.last()
+            && (open.phase != phase || open.mask != mask)
+        {
+            return Err(Error::HeterogeneousCover {
+                cover: cover_of[j as usize].expect("same_cover").0,
+                node: j,
+            });
+        }
         let joins = same_cover
             || ((axis.is_none() || open_axis.is_none() || open_axis == axis)
                 && !(j > 0 && break_after.contains(&(j - 1)))
                 && !breaks.contains(&j));
         match regions.last_mut() {
-            Some(open) if (same_cover || (open.phase == phase && open.mask == mask)) && joins => {
+            Some(open) if open.phase == phase && open.mask == mask && joins => {
                 open.nodes.end = j + 1;
                 open.collective |= collective;
                 open.ep_collective |= ep_collective;
@@ -247,5 +259,50 @@ mod tests {
         let mut regions = regions_of(&b);
         let refusal = hoist(&b.trace, &mut regions).expect_err("the arms are activations too");
         assert!(matches!(refusal, Error::HoistBlocked { node: 2, .. }));
+    }
+
+    #[test]
+    fn cover_with_mismatched_guard_or_phase_is_not_silently_merged() {
+        let mut b = Build::new();
+        let x = b.input(4);
+        let y0 = b.op(x, 4, Guard::Always);
+        let y1 = b.op(y0, 4, fact(0));
+        let alt = b.op(y0, 4, !fact(0));
+        let m = b.merge(&[(y1, fact(0)), (alt, !fact(0))], 4);
+        b.out(m);
+        b.trace.covers.push(poem_ir::Cover {
+            span: 0..2,
+            children: Vec::new(),
+            ins: vec![x],
+            outs: vec![y1],
+            candidates: Vec::new(),
+        });
+        let classes = resolve_classes(&b.trace).expect("classes resolve");
+        assert_ne!(
+            classes.node_mask[0], classes.node_mask[1],
+            "fixture must produce distinct class masks for Always vs fact(0)"
+        );
+        let err = coalesce(&b.trace, &classes)
+            .expect_err("heterogeneous-guard cover must be rejected rather than merged");
+        assert_eq!(err, Error::HeterogeneousCover { cover: 0, node: 1 });
+
+        // Also verify mismatched execution phase (Capture + Prepare) inside one cover is rejected.
+        let mut b2 = Build::new();
+        let x2 = b2.input(4);
+        let c0 = b2.op(x2, 4, Guard::Always);
+        let p1 = b2.prepare_over(c0, Guard::Always);
+        let o2 = b2.decode(c0, p1, Guard::Always);
+        b2.out(o2);
+        b2.trace.covers.push(poem_ir::Cover {
+            span: 0..2,
+            children: Vec::new(),
+            ins: vec![x2],
+            outs: vec![c0, p1],
+            candidates: Vec::new(),
+        });
+        let classes2 = resolve_classes(&b2.trace).expect("classes2 resolve");
+        let err2 = coalesce(&b2.trace, &classes2)
+            .expect_err("heterogeneous-phase cover must be rejected rather than merged");
+        assert_eq!(err2, Error::HeterogeneousCover { cover: 0, node: 1 });
     }
 }
