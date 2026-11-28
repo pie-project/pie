@@ -437,12 +437,18 @@ impl Shell {
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
-                if self.rung != rung {
-                    self.set_rung(self.rung, rung)?;
-                }
+                let (drafts, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
                 let rows = rows.min(context.saturating_sub(held)).max(1);
                 let reads = reads.min(rows).min(readouts).max(1);
+                // A draft head takes a token and its trunk logits at each
+                // position. The speculative pass reads every row.
+                if drafts && reads != rows {
+                    continue;
+                }
+                if self.rung != rung {
+                    self.set_rung(self.rung, rung)?;
+                }
                 let tokens = vec![0u32; rows as usize];
                 let tail: Vec<u32> = (rows - reads..rows).collect();
                 let lane = [Seated {
