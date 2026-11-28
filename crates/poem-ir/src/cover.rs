@@ -157,6 +157,14 @@ pub enum CoverError {
     MultipleParents {
         child: CoverId,
     },
+    DuplicateSpan {
+        a: CoverId,
+        b: CoverId,
+    },
+    UnlinkedNestedCover {
+        outer: CoverId,
+        inner: CoverId,
+    },
 }
 
 impl fmt::Display for CoverError {
@@ -185,6 +193,14 @@ impl fmt::Display for CoverError {
             CoverError::MultipleParents { child } => {
                 write!(f, "cover {} has more than one parent", child.0)
             }
+            CoverError::DuplicateSpan { a, b } => {
+                write!(f, "covers {} and {} share an identical span", a.0, b.0)
+            }
+            CoverError::UnlinkedNestedCover { outer, inner } => write!(
+                f,
+                "cover {} lies strictly inside cover {} without a parent-child link",
+                inner.0, outer.0
+            ),
         }
     }
 }
@@ -204,7 +220,7 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
             });
         }
     }
-    let mut has_parent = vec![false; covers.len()];
+    let mut parent_of: Vec<Option<usize>> = vec![None; covers.len()];
     for (i, parent) in covers.iter().enumerate() {
         let pid = CoverId(i as u32);
         for &cid in &parent.children {
@@ -214,10 +230,10 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
                     child: cid,
                 });
             };
-            if has_parent[cid.0 as usize] {
+            if parent_of[cid.0 as usize].is_some() {
                 return Err(CoverError::MultipleParents { child: cid });
             }
-            has_parent[cid.0 as usize] = true;
+            parent_of[cid.0 as usize] = Some(i);
             let strictly_inside = child.span.start >= parent.span.start
                 && child.span.end <= parent.span.end
                 && child.span != parent.span;
@@ -229,10 +245,26 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
             }
         }
     }
+    let is_descendant = |inner: usize, outer: usize| -> bool {
+        let mut cur = parent_of[inner];
+        while let Some(p) = cur {
+            if p == outer {
+                return true;
+            }
+            cur = parent_of[p];
+        }
+        false
+    };
     for i in 0..covers.len() {
         for j in (i + 1)..covers.len() {
             let a = &covers[i].span;
             let b = &covers[j].span;
+            if a == b {
+                return Err(CoverError::DuplicateSpan {
+                    a: CoverId(i as u32),
+                    b: CoverId(j as u32),
+                });
+            }
             let disjoint = a.end <= b.start || b.end <= a.start;
             let a_in_b = a.start >= b.start && a.end <= b.end;
             let b_in_a = b.start >= a.start && b.end <= a.end;
@@ -240,6 +272,18 @@ pub fn verify_laminar(covers: &[Cover], node_count: usize) -> Result<(), CoverEr
                 return Err(CoverError::NonLaminarOverlap {
                     a: CoverId(i as u32),
                     b: CoverId(j as u32),
+                });
+            }
+            if a_in_b && !is_descendant(i, j) {
+                return Err(CoverError::UnlinkedNestedCover {
+                    outer: CoverId(j as u32),
+                    inner: CoverId(i as u32),
+                });
+            }
+            if b_in_a && !is_descendant(j, i) {
+                return Err(CoverError::UnlinkedNestedCover {
+                    outer: CoverId(i as u32),
+                    inner: CoverId(j as u32),
                 });
             }
         }
@@ -722,5 +766,51 @@ mod tests {
             },
         ];
         assert!(elided_values(&trace, &classes)[2]);
+    }
+
+    #[test]
+    fn unlinked_nested_covers_are_rejected_by_verify_laminar() {
+        let covers = vec![
+            Cover {
+                span: 0..4,
+                children: vec![], // Missing CoverId(1) link!
+                ins: vec![],
+                outs: vec![],
+                candidates: vec![],
+            },
+            Cover {
+                span: 1..3,
+                children: vec![],
+                ins: vec![],
+                outs: vec![],
+                candidates: vec![],
+            },
+        ];
+        assert!(
+            verify_laminar(&covers, 4).is_err(),
+            "verify_laminar must reject nested covers that are not linked in parent.children"
+        );
+
+        // Identical spans are also overlapping roots and must be rejected.
+        let dup_covers = vec![
+            Cover {
+                span: 0..2,
+                children: vec![],
+                ins: vec![],
+                outs: vec![],
+                candidates: vec![],
+            },
+            Cover {
+                span: 0..2,
+                children: vec![],
+                ins: vec![],
+                outs: vec![],
+                candidates: vec![],
+            },
+        ];
+        assert!(
+            verify_laminar(&dup_covers, 4).is_err(),
+            "verify_laminar must reject duplicate overlapping cover spans"
+        );
     }
 }
