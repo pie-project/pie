@@ -1655,11 +1655,10 @@ impl<B: Serve> Shell<B> {
         let mut boot = boot;
         let (device, mut tuning) = B::open(boot.device, boot.residency.device, boot.handed.take())?;
         let tier = B::tier(&device);
+        let rules = poem_compiler::fuse::flags::on(tuning.profile(), B::FUSIONS);
+        let pack = poem_compiler::fuse::cover::compile_pack("gpu", rules.iter().copied());
         let mut boot = Boot {
-            trace: poem_compiler::fuse::fuse(
-                boot.trace,
-                poem_compiler::fuse::flags::on(tuning.profile(), B::FUSIONS),
-            ),
+            trace: poem_compiler::fuse::cover::annotate_rules(boot.trace, rules, &pack),
             ..boot
         };
         B::admit(&device, &mut tuning, tier, &boot.trace)?;

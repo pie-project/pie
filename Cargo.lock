@@ -3153,6 +3153,7 @@ version = "0.6.0"
 dependencies = [
  "block2",
  "cc",
+ "kernels-ir",
  "objc2",
  "objc2-metal",
  "pie-dtype",
@@ -3179,6 +3180,7 @@ name = "kernels-slang"
 version = "0.6.0"
 dependencies = [
  "ash",
+ "kernels-ir",
  "pie-dtype",
 ]
 
@@ -3186,6 +3188,7 @@ dependencies = [
 name = "kernels-xla"
 version = "0.6.0"
 dependencies = [
+ "kernels-ir",
  "pie-dtype",
  "pie-profile",
 ]

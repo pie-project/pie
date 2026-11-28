@@ -703,11 +703,10 @@ impl Shell {
         let tuning = kernels_xla::tuning::Tuning::on(&chip, tpu.vmem_bytes());
         let engine = crate::chip::Engine::of(&chip);
         let pad = engine.pad;
+        let rules = poem_compiler::fuse::flags::on(&chip, &crate::FUSIONS);
+        let pack = poem_compiler::fuse::cover::compile_pack("xla", rules.iter().copied());
         let mut boot = Boot {
-            trace: poem_compiler::fuse::fuse(
-                boot.trace,
-                poem_compiler::fuse::flags::on(&chip, &crate::FUSIONS),
-            ),
+            trace: poem_compiler::fuse::cover::annotate_rules(boot.trace, rules, &pack),
             ..boot
         };
         // The row ladder every fire is padded up to (powers of two to

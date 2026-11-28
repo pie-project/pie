@@ -22,6 +22,122 @@ impl DispatchFused for Run<'_> {
         };
         self.settled(ran).map_err(crate::error::kernel)
     }
+
+    fn cover(
+        &mut self,
+        trace: &poem_ir::Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        use poem_ir::{Elemwise, GluAct, Linear, NormAxis, NormWeight, Operation};
+        let nodes = &trace.nodes[cover.span.start as usize..cover.span.end as usize];
+        // ResidualAddRmsnorm: [ResidualAdd, Rmsnorm]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::ResidualAdd {
+                        x,
+                        gate: None,
+                        y,
+                        y_out,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: nx,
+                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: out,
+                    }),
+                ..
+            },
+        ] = nodes
+            && nx == y_out
+        {
+            let plus_one = matches!(
+                nodes[1].op,
+                Operation::Elemwise(Elemwise::Rmsnorm {
+                    weight: NormWeight::PlusOne(_),
+                    ..
+                })
+            );
+            let op = Fused::ResidualAddRmsnorm {
+                x: *x,
+                y: *y,
+                y_out: *y_out,
+                weight: *w,
+                plus_one,
+                eps: *eps,
+                out: *out,
+            };
+            self.settled(self.fused_elemwise(&op))
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MatmulSwigluMatmul: [Matmul(gate_up), Glu(Swiglu), Matmul(down)]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Linear(Linear::Matmul {
+                        act,
+                        w: gate_up,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: packed,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Linear(Linear::Glu {
+                        packed: Some(p),
+                        gate: None,
+                        up: None,
+                        weights: None,
+                        intermediate,
+                        act: GluAct::Swiglu,
+                        limit: None,
+                        y: h,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Linear(Linear::Matmul {
+                        act: down_act,
+                        w: down,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y,
+                    }),
+                ..
+            },
+        ] = nodes
+            && p == packed
+            && down_act == h
+        {
+            let op = Fused::MatmulSwigluMatmul {
+                act: *act,
+                gate_up: *gate_up,
+                down: *down,
+                intermediate: *intermediate,
+                packed: *packed,
+                h: *h,
+                y: *y,
+            };
+            self.settled(self.fused_linear(&op))
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 impl poem_exec::DispatchConv for Run<'_> {

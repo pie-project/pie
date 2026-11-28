@@ -971,16 +971,54 @@ impl<'c> Run<'c> {
                 .get((fold_at + n) as usize)
                 .filter(|node| node.guard == fold.guard)
         };
-        let Operation::Fused(Fused::MatmulSwigluMatmul {
-            act,
-            gate_up,
-            down,
-            intermediate,
-            y,
-            ..
-        }) = &at(1)?.op
-        else {
-            return None;
+        // Non-destructive Cover trace keeps primitive [Matmul, Glu, Matmul];
+        // also accept legacy single-node Fused::MatmulSwigluMatmul during transition.
+        let (act, gate_up, down, intermediate, y, next) = match &at(1)?.op {
+            Operation::Fused(Fused::MatmulSwigluMatmul {
+                act,
+                gate_up,
+                down,
+                intermediate,
+                y,
+                ..
+            }) => (*act, *gate_up, *down, *intermediate, *y, 2u32),
+            Operation::Linear(Linear::Matmul {
+                act,
+                w: gate_up,
+                y: packed,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+            }) => {
+                let Operation::Linear(Linear::Glu {
+                    packed: Some(p),
+                    intermediate,
+                    act: poem_ir::GluAct::Swiglu,
+                    y: h,
+                    ..
+                }) = &at(2)?.op
+                else {
+                    return None;
+                };
+                let Operation::Linear(Linear::Matmul {
+                    act: da,
+                    w: down,
+                    y,
+                    input_scales: None,
+                    scales: None,
+                    quant: None,
+                    logits: false,
+                }) = &at(3)?.op
+                else {
+                    return None;
+                };
+                if p != packed || da != h || !self.walks_in_turn(fold_at, fold_at + 5) {
+                    return None;
+                }
+                (*act, *gate_up, *down, *intermediate, *y, 4u32)
+            }
+            _ => return None,
         };
         let Operation::Linear(Linear::Matmul {
             act: gate_act,
@@ -990,7 +1028,7 @@ impl<'c> Run<'c> {
             scales: None,
             quant: None,
             logits: false,
-        }) = &at(2)?.op
+        }) = &at(next)?.op
         else {
             return None;
         };
@@ -999,28 +1037,28 @@ impl<'c> Run<'c> {
             shared,
             gate: gated,
             y: out,
-        }) = &at(3)?.op
+        }) = &at(next + 1)?.op
         else {
             return None;
         };
-        let add = fold_at + 3;
-        if *act != x
+        let add = fold_at + next + 1;
+        if act != x
             || *gate_act != x
-            || *intermediate != inter
+            || intermediate != inter
             || *routed != folded
-            || shared != y
+            || *shared != y
             || gated != gate
-            || [folded, *y, *gate]
+            || [folded, y, *gate]
                 .iter()
                 .any(|v| self.readers_of(*v) != [add])
         {
             return None;
         }
         let bank = |w: ValueId| self.banked(w).ok().flatten();
-        let (gate_up, down, gate_bank) = (bank(*gate_up)?, bank(*down)?, bank(*gate_w)?);
+        let (gate_up, down, gate_bank) = (bank(gate_up)?, bank(down)?, bank(*gate_w)?);
         let width = self.tensor(x).ok()?.width;
         let rows = self.tensor(*out).ok()?;
-        (self.tensor(*y).ok()?.width == columns
+        (self.tensor(y).ok()?.width == columns
             && rows.width == columns
             && rows.rows == self.tensor(x).ok()?.rows
             && moe::register_bank(gate_up, width, 2 * inter)
@@ -1029,7 +1067,7 @@ impl<'c> Run<'c> {
         .then_some(SharedTile {
             gate_up,
             down,
-            y: *y,
+            y,
             gate: *gate,
             gate_bank,
             out: *out,

@@ -78,6 +78,104 @@ impl DispatchFused for Run<'_> {
             None => Ok(()),
         }
     }
+
+    fn cover(
+        &mut self,
+        trace: &poem_ir::Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        use poem_ir::Operation;
+        let nodes = &trace.nodes[cover.span.start as usize..cover.span.end as usize];
+        // MatmulGlu: [Linear::Matmul, Linear::Glu]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Linear(Linear::Matmul {
+                        act,
+                        w,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: packed,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Linear(Linear::Glu {
+                        packed: Some(glu_in),
+                        gate: None,
+                        up: None,
+                        weights: None,
+                        intermediate,
+                        act: glu,
+                        limit: None,
+                        y,
+                    }),
+                ..
+            },
+        ] = nodes
+            && glu_in == packed
+        {
+            self.ctx().scope("fused.matmul_glu");
+            return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
+        }
+        // MoeExperts: [MoeSelect, Glu, MoeSelect, MoeCombine] (+ optional MoeSigmoidGateAdd)
+        if let Some((select, glu, down, sum, gate_add)) = match nodes {
+            [
+                poem_ir::Node {
+                    op: Operation::Linear(select @ Linear::MoeSelect { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(glu @ Linear::Glu { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(down @ Linear::MoeSelect { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
+                    ..
+                },
+            ] => Some((select, glu, down, sum, None)),
+            [
+                poem_ir::Node {
+                    op: Operation::Linear(select @ Linear::MoeSelect { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(glu @ Linear::Glu { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(down @ Linear::MoeSelect { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Linear(gate_add @ Linear::MoeSigmoidGateAdd { .. }),
+                    ..
+                },
+            ] => Some((select, glu, down, sum, Some(gate_add))),
+            _ => None,
+        } {
+            self.ctx().scope("fused.moe_experts");
+            if self.moe_experts(select, glu, down, sum)? {
+                if let Some(gate_add) = gate_add {
+                    DispatchLinear::dispatch(self, gate_add)?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Run<'_> {

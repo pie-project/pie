@@ -62,7 +62,7 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
             Vec::new()
         };
         let cost_us = crate::FamilyCosts::default().custom;
-        pack.push_binding(
+        let id = pack.push_binding(
             rule.kernel,
             ExecCapability::CaptureSafe,
             cost_us,
@@ -70,6 +70,15 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
             op_sig,
             forbids_aliasing,
         );
+        if matches!(
+            rule.kernel,
+            "fused.qkv_fused_qknorm_rope_vnorm_write"
+                | "fused.norm_rope_last_append"
+                | "fused.hc_norm_project"
+                | "fused.pool_compress"
+        ) {
+            pack.mark_unconditional(id);
+        }
     }
     pack
 }
@@ -346,7 +355,11 @@ pub fn annotate_rules<'r>(
                         poem_ir::Operation::Fused(fused).aliases(&mut aliases);
                     }
                     let realization = Realization {
-                        guard: RealizeGuard::Unconditional,
+                        guard: if pack_binding.unconditional {
+                            RealizeGuard::Unconditional
+                        } else {
+                            RealizeGuard::Dynamic { batch_dep: true }
+                        },
                         mode: pack_binding.mode,
                         binding: Binding::Pack(pack_binding.id),
                         aliases,
@@ -391,7 +404,12 @@ pub fn annotate_chains(
             layout_reqs: Vec::new(),
             cost_us: crate::FamilyCosts::default().elemwise,
         };
-        if let Some((next_trace, _)) = cluster_and_attach(trace.clone(), &matched, realization) {
+        if let Some((mut next_trace, cid)) =
+            cluster_and_attach(trace.clone(), &matched, realization)
+        {
+            // Preserve the exact region parameter / result ordering on Cover.
+            next_trace.covers[cid.0 as usize].ins = ch.ins.iter().map(|i| i.value).collect();
+            next_trace.covers[cid.0 as usize].outs = ch.outs.iter().map(|o| o.value).collect();
             trace = next_trace;
             regions.entry(key).or_insert(ch.region);
         }
@@ -477,14 +495,22 @@ mod tests {
             Ok(())
         );
 
-        // 2. Compiled Arena elides intermediate `h` (0 bytes!) under the unconditional Cover.
+        // 2. Compiled Arena keeps `h` allocated for runtime-dynamic pack rules
+        //    (so fallback to primitive ops works safely), while an unconditional
+        //    SynthRegion Cover elides intermediate `h` to 0 Arena bytes!
+        let (chain_trace, regions) = annotate_chains(
+            trace_hybrid("cover_norm_chain", &ResidualNormModel, Platform::Cuda),
+            &|_region, _ins, _outs| true,
+        );
+        assert_eq!(regions.len(), 1);
+        assert_eq!(chain_trace.covers.len(), 1);
         let compiled = crate::compile(
-            &trace,
+            &chain_trace,
             &crate::Budget::new(4, 16),
             &crate::DeviceProfile::default(),
         )
         .expect("compiles cleanly");
-        let h_val = match trace.nodes[1].op {
+        let h_val = match chain_trace.nodes[1].op {
             poem_ir::Operation::Elemwise(poem_ir::Elemwise::ResidualAdd { y_out, .. }) => y_out,
             _ => unreachable!(),
         };

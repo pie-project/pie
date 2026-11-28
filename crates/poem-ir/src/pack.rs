@@ -59,6 +59,9 @@ pub struct PackBinding {
     /// Whether this binding forbids in-place input/output aliasing (e.g.
     /// `ResidualAddRmsnormMatmul`, `Fused::Region`).
     pub forbids_aliasing: bool,
+    /// Whether this binding is guaranteed to execute unconditionally at runtime
+    /// (allowing Arena elision of strictly internal intermediates).
+    pub unconditional: bool,
 }
 
 /// A compiled target-specific `.piepack` binding table.
@@ -135,8 +138,16 @@ impl Piepack {
             layout_reqs,
             op_signature,
             forbids_aliasing,
+            unconditional: false,
         });
         id
+    }
+
+    /// Marks `id` as unconditional (never declines at runtime).
+    pub fn mark_unconditional(&mut self, id: BindingId) {
+        if let Some(b) = self.bindings.get_mut(id.0 as usize) {
+            b.unconditional = true;
+        }
     }
 
     /// Looks up a binding by [`BindingId`].
