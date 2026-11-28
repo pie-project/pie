@@ -350,7 +350,8 @@ impl Search<'_> {
 }
 
 /// What a ring is chosen for: each sequence's positions at least, and `stream` positions a
-/// sequence for as many seats at once (the pool holding each a window of them, whole rows).
+/// sequence for as many seats at once (the pool holding each a window of them, whole rows; none
+/// asked, a launch's positions: a pool too small for every seat's stream restarts lanes).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Want {
     pub positions: Option<u32>,
@@ -382,10 +383,10 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
             };
             let pool = ne * rows;
             let least = (q.contract.cap / m).max(1).div_ceil(rows) * rows;
-            let serves = want.positions.is_none_or(|n| q.contract.positions >= n)
-                && want.stream.is_none_or(|l| {
-                    l <= q.contract.positions && m * l.div_ceil(rows).max(least / rows) <= ne
-                });
+            let serves = want.positions.is_none_or(|n| q.contract.positions >= n) && {
+                let l = want.stream.unwrap_or(q.contract.cap);
+                l <= q.contract.positions && m * l.div_ceil(rows).max(least / rows) <= ne
+            };
             let room = memory::room(&q, anchor);
             if serves
                 && room >= f64::from(STACK_ROOM)
