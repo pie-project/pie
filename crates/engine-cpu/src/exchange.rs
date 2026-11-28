@@ -27,6 +27,9 @@ pub enum Post {
     /// A tensor-parallel collective's rows: a term of a sum, or a share of
     /// each row's last axis.
     Floats { rows: usize, v: Vec<f32> },
+    /// Full-precision f64 partial sums for `Collective::AllReduce` so TP-sharded
+    /// reductions match single-rank accumulation without cancellation drift.
+    Floats64 { rows: usize, v: Vec<f64> },
     /// A combine's expert outputs, a row per landed route, with the
     /// landing's origins and local slots.
     Outputs {

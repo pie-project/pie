@@ -395,6 +395,8 @@ impl Forward {
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
             context: self.context,
+            pre_allreduce: &self.pre_allreduce,
+            f64_partials: std::collections::HashMap::new(),
             rows: Some(&rows),
         };
         let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());

@@ -491,3 +491,83 @@ fn cohort_scheduler_wave_slot_mapping_matches_shard_group_spec() {
     assert_eq!(spec.wave_slot_for(engine::wire::CohortId(1)), WaveSlot(1));
     assert_eq!(spec.wave_slot_for(engine::wire::CohortId(2)), WaveSlot(0));
 }
+
+#[test]
+fn sixty_four_token_concurrent_multi_prompt_pp_tp_matches_single_rank() {
+    let trace = four_layer_trace();
+    let mut oracle = build_group(&trace, 1, 1, 4242, None);
+    let mut pp2 = build_group(&trace, 2, 1, 4242, None);
+    let mut pp2_tp2 = build_group(&trace, 2, 2, 4242, None);
+
+    let prompts: [&[u32]; 3] = [
+        &[1, 4, 7, 10, 13],
+        &[2, 5, 8, 11, 14, 17],
+        &[3, 6, 9, 12],
+    ];
+    let decode_steps = 64usize;
+
+    let argmax = |xs: &[f32]| -> u32 {
+        xs.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i as u32)
+    };
+
+    let run_interleaved = |group: &mut ShardGroup| -> Vec<Vec<u32>> {
+        let mut sched = CohortScheduler::new(group.pp_stages(), 1, 8, 128);
+        let lanes: Vec<ProcessId> = (0..prompts.len())
+            .map(|i| ProcessId::from_u128(500 + i as u128))
+            .collect();
+        for &l in &lanes {
+            sched.admit_lane(l);
+        }
+
+        let mut generated: Vec<Vec<u32>> = vec![Vec::with_capacity(decode_steps); prompts.len()];
+        let mut pos: Vec<u32> = prompts.iter().map(|p| p.len() as u32).collect();
+
+        // Prefill all 3 prompts interleaved across cohorts.
+        for (slot, (&prompt, &lane)) in prompts.iter().zip(&lanes).enumerate() {
+            let (_, wave) = sched
+                .start_step(lane, StepKind::PrefillChunk)
+                .expect("prefill wave slot");
+            let sub = make_submission(slot as u32, prompt, 0, &[]);
+            let ack = group.submit_wave(wave.0, &sub).expect("prefill submit");
+            let tok = argmax(&ack.steps[0].readouts[0].values);
+            generated[slot].push(tok);
+            sched.on_wave_settled(wave, &[(lane, StepKind::PrefillChunk)]);
+        }
+
+        // Autoregressively decode 63 more tokens per prompt (total 64 tokens each) interleaved.
+        for _step in 1..decode_steps {
+            for (slot, &lane) in lanes.iter().enumerate() {
+                let (_, wave) = sched
+                    .start_step(lane, StepKind::Decode)
+                    .expect("decode wave slot");
+                let prev = *generated[slot].last().unwrap();
+                let sub = make_submission(slot as u32, &[prev], pos[slot], &[]);
+                let ack = group.submit_wave(wave.0, &sub).expect("decode submit");
+                let tok = argmax(&ack.steps[0].readouts[0].values);
+                generated[slot].push(tok);
+                pos[slot] += 1;
+                sched.on_wave_settled(wave, &[(lane, StepKind::Decode)]);
+            }
+        }
+        generated
+    };
+
+    let oracle_tokens = run_interleaved(&mut oracle);
+    let pp2_tokens = run_interleaved(&mut pp2);
+    let pp2_tp2_tokens = run_interleaved(&mut pp2_tp2);
+
+    for i in 0..prompts.len() {
+        assert_eq!(oracle_tokens[i].len(), decode_steps);
+        assert_eq!(
+            pp2_tokens[i], oracle_tokens[i],
+            "PP=2xTP=1 64-token stream mismatch on concurrent prompt {i}"
+        );
+        assert_eq!(
+            pp2_tp2_tokens[i], oracle_tokens[i],
+            "PP=2xTP=2 64-token stream mismatch on concurrent prompt {i}"
+        );
+    }
+}

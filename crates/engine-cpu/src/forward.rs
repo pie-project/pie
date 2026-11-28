@@ -160,6 +160,9 @@ pub struct Forward {
     /// ([`Forward::at_context`]): what a score capture's row is a mass a
     /// key, or a page, of.
     context: Option<(u32, u32)>,
+    /// Values consumed directly by `Collective::AllReduce`: keep full f32
+    /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
+    pre_allreduce: Vec<bool>,
 }
 
 fn bf16(x: f32) -> f32 {
@@ -197,8 +200,15 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum::<f64>()
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    dot_f64(a, b) as f32
 }
 
 /// A value's elements a row: its shape past the first axis.
@@ -351,6 +361,45 @@ impl Forward {
                 v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
             });
         }
+        let mut pre_allreduce = vec![false; trace.values.len()];
+        for node in &trace.nodes {
+            if let Operation::Collective(Collective::AllReduce { buf, .. }) = node.op
+                && let Some(slot) = pre_allreduce.get_mut(buf.0 as usize)
+            {
+                *slot = true;
+            }
+        }
+        // Propagate backwards across passthrough nodes (`LoraCorrect`, `Merge`)
+        // so the matmul feeding an AllReduce keeps full f32 partial sums until
+        // after the reduction.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node in &trace.nodes {
+                if let Operation::Linear(Linear::LoraCorrect { y, y_out, .. }) = node.op
+                    && pre_allreduce.get(y_out.0 as usize).copied().unwrap_or(false)
+                    && let Some(slot) = pre_allreduce.get_mut(y.0 as usize)
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+            for (id, decl) in trace.values.iter().enumerate() {
+                if pre_allreduce[id]
+                    && let Def::Merge(arms) = &decl.def
+                {
+                    for &(arm, _) in arms {
+                        if let Some(slot) = pre_allreduce.get_mut(arm.0 as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
         Ok(Forward {
             trace,
@@ -360,6 +409,7 @@ impl Forward {
             lanes,
             placed,
             context: None,
+            pre_allreduce,
         })
     }
 
@@ -376,6 +426,7 @@ impl Forward {
     /// ([`Forward::stream_values`]). A node that reads a weight errs.
     #[must_use]
     pub fn host(trace: Trace) -> Forward {
+        let pre_allreduce = vec![false; trace.values.len()];
         let weights = vec![None; trace.values.len()];
         let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
         Forward {
@@ -386,6 +437,7 @@ impl Forward {
             lanes,
             placed: std::collections::BTreeMap::new(),
             context: None,
+            pre_allreduce,
         }
     }
 
@@ -453,6 +505,8 @@ impl Forward {
             mesh: self.mesh.as_ref(),
             placed: &self.placed,
             context: self.context,
+            pre_allreduce: &self.pre_allreduce,
+            f64_partials: std::collections::HashMap::new(),
             rows: None,
         };
         let mut aliases = Vec::new();
@@ -465,6 +519,11 @@ impl Forward {
                 for &(out, into) in &aliases {
                     let kept = run.held(into).ok().cloned();
                     run.vals[out.0 as usize] = kept;
+                    if let Ok(resolved) = run.resolve(into)
+                        && let Some(p) = run.f64_partials.get(&resolved).cloned()
+                    {
+                        run.f64_partials.insert(out, p);
+                    }
                 }
                 continue;
             }
@@ -536,14 +595,6 @@ pub enum Values {
     I32(Vec<i32>),
 }
 
-/// The width of the rows every rank posted, `rows` of them.
-fn held_width(all: &[Arc<Post>], rows: usize) -> Result<usize, String> {
-    match all.first().map(|p| &**p) {
-        Some(Post::Floats { v, .. }) => Ok(v.len().checked_div(rows).unwrap_or(0)),
-        _ => Err("no rank posted rows".into()),
-    }
-}
-
 struct Run<'a> {
     trace: &'a Trace,
     vals: Vec<Option<Held>>,
@@ -554,6 +605,8 @@ struct Run<'a> {
     mesh: Option<&'a MeshComm>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
     context: Option<(u32, u32)>,
+    pre_allreduce: &'a [bool],
+    f64_partials: std::collections::HashMap<ValueId, Vec<f64>>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
 }
@@ -619,10 +672,11 @@ impl Run<'_> {
                 v.len()
             ));
         }
+        let keep_f32 = self.pre_allreduce.get(id.0 as usize).copied().unwrap_or(false);
         let v = match ty {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
-            } => v.into_iter().map(bf16).collect(),
+            } if !keep_f32 => v.into_iter().map(bf16).collect(),
             _ => v,
         };
         self.vals[id.0 as usize] = Some(Held::Floats {
@@ -1179,18 +1233,37 @@ impl Run<'_> {
                 if a.width != w.width {
                     return Err(format!("a product of {} by {}", a.width, w.width));
                 }
-                let mut out = Vec::with_capacity(a.rows * w.rows);
-                for t in 0..a.rows {
-                    out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
-                }
+                let keep_f64 = self.pre_allreduce.get(y.0 as usize).copied().unwrap_or(false);
                 let rows = a.rows;
-                self.put(y, rows, out)
+                if keep_f64 {
+                    let mut out64 = Vec::with_capacity(rows * w.rows);
+                    let mut out32 = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        for o in 0..w.rows {
+                            let s = dot_f64(a.row(t), w.row(o));
+                            out64.push(s);
+                            out32.push(s as f32);
+                        }
+                    }
+                    self.f64_partials.insert(y, out64);
+                    self.put(y, rows, out32)
+                } else {
+                    let mut out = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
+                    }
+                    self.put(y, rows, out)
+                }
             }
             Linear::LoraCorrect {
                 routes, y, y_out, ..
             } => {
                 if self.ints(routes)?.v.iter().any(|&r| r >= 0) {
                     return Err("an adapter's correction, which this forward does not run".into());
+                }
+                let resolved = self.resolve(y)?;
+                if let Some(p) = self.f64_partials.get(&resolved).cloned() {
+                    self.f64_partials.insert(y_out, p);
                 }
                 let ys = self.floats(y)?;
                 let (rows, v) = (ys.rows, ys.v.to_vec());
@@ -1472,22 +1545,33 @@ impl Run<'_> {
             // same bits.
             Collective::AllReduce { buf, buf_out, comm } => {
                 let (rank, exchange) = self.collective_endpoint(comm)?;
+                let resolved = self.resolve(buf)?;
                 let held = self.floats(buf)?;
-                let (rows, mine) = (held.rows, held.v.to_vec());
-                let all = exchange.all(rank, Post::Floats { rows, v: mine });
-                let mut sum = vec![0.0f32; rows * held_width(&all, rows)?];
+                let rows = held.rows;
+                let mine64 = self
+                    .f64_partials
+                    .get(&resolved)
+                    .cloned()
+                    .unwrap_or_else(|| held.v.iter().map(|&x| f64::from(x)).collect());
+                let all = exchange.all(rank, Post::Floats64 { rows, v: mine64 });
+                let len = match &*all[0] {
+                    Post::Floats64 { v, .. } => v.len(),
+                    _ => return Err("a peer posted no f64 rows to AllReduce".into()),
+                };
+                let mut sum = vec![0.0f64; len];
                 for post in &all {
-                    let Post::Floats { v, .. } = &**post else {
+                    let Post::Floats64 { v, .. } = &**post else {
                         return Err("a peer posted no rows to a sum".into());
                     };
                     if v.len() != sum.len() {
                         return Err("the ranks' terms differ in size".into());
                     }
-                    for (s, v) in sum.iter_mut().zip(v) {
+                    for (s, &v) in sum.iter_mut().zip(v) {
                         *s += v;
                     }
                 }
-                self.put(buf_out, rows, sum)
+                let reduced: Vec<f32> = sum.into_iter().map(|s| s as f32).collect();
+                self.put(buf_out, rows, reduced)
             }
             // Each row the ranks' shares of it side by side, in rank order.
             Collective::AllGather { x, y, comm } => {
@@ -1544,7 +1628,7 @@ impl Run<'_> {
                 let tokens = (all.iter())
                     .map(|p| match &**p {
                         Post::Tokens { rows, .. } => *rows,
-                        Post::Outputs { .. } | Post::Floats { .. } => 0,
+                        Post::Outputs { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
                     })
                     .max()
                     .unwrap_or(0);
@@ -1631,7 +1715,7 @@ impl Run<'_> {
                 let all = exchange.all(rank, post);
                 let cap = match &*all[rank] {
                     Post::Outputs { origin, .. } => origin.len(),
-                    Post::Tokens { .. } | Post::Floats { .. } => 0,
+                    Post::Tokens { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
                 };
                 let tokens = cap / all.len();
                 // This rank's tokens, `tokens` the most any rank brought:
