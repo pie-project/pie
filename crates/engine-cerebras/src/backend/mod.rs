@@ -69,12 +69,15 @@ pub struct CerebrasEngine {
     wafer_pages: Option<pool::WaferPages>,
     /// The program's ring of seats, when it holds more than one sequence.
     ring: Option<ring::Ring>,
+    /// Instances bound and not yet on the ring, as of their binding ([`fire::COMING`]).
+    coming: std::collections::HashMap<InstanceId, std::time::Instant>,
 }
 
 impl CerebrasEngine {
     #[must_use]
     pub fn new(cfg: Config, contract_for: ContractFor) -> CerebrasEngine {
         CerebrasEngine {
+            coming: std::collections::HashMap::new(),
             programs: crate::guest::Plane::default(),
             debug: cfg.debug(),
             cfg,
@@ -736,7 +739,9 @@ impl Programs for CerebrasEngine {
                 caps.geometry, binding.geometry
             )));
         }
-        self.programs.bind(binding).map_err(refusal)
+        let bound = self.programs.bind(binding).map_err(refusal)?;
+        self.coming.insert(bound.id, std::time::Instant::now());
+        Ok(bound)
     }
 
     fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
@@ -744,6 +749,7 @@ impl Programs for CerebrasEngine {
         if let Some(ring) = &mut self.ring {
             ring.close(id);
         }
+        self.coming.remove(&id);
         self.programs.close_instance(id).map_err(refusal)?;
         Ok(0)
     }

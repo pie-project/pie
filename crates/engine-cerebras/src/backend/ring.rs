@@ -373,6 +373,16 @@ impl Ring {
         self.lanes.get(&slot).map_or(&[], |l| &l.known.tokens)
     }
 
+    /// Whether a lane of `instance` is on the ring.
+    pub(super) fn holds(&self, instance: InstanceId) -> bool {
+        self.lanes.values().any(|l| l.instance == Some(instance))
+    }
+
+    /// Whether a seat holds no lane.
+    pub(super) fn free(&self) -> bool {
+        self.seats.iter().any(|s| s.lane.is_none())
+    }
+
     fn seat_of(&self, slot: u32) -> Option<usize> {
         self.seats.iter().position(|s| s.lane == Some(slot))
     }

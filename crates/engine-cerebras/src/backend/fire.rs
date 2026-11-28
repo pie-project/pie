@@ -23,6 +23,9 @@ pub(super) const FIRST_LOOP: usize = 8;
 /// program names no loop of its own.
 const DEFAULT_LOOKAHEAD: usize = 32;
 
+/// How long an instance bound is waited for to join the ring (its first fire's rows).
+pub(super) const COMING: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The lookahead when the config states none: the program's posted loop (`LOOP`), else
 /// [`DEFAULT_LOOKAHEAD`].
 pub(super) fn default_lookahead(posted_loop: usize) -> usize {
@@ -582,10 +585,15 @@ impl CerebrasEngine {
             read_rows.push(rows);
         }
         if !wants.is_empty() {
-            let ahead = self.lookahead() > 0;
+            let lookahead = self.lookahead();
             let (Some(ring), Some(model)) = (self.ring.as_mut(), self.model.as_mut()) else {
                 return Err(Error::Load("the wafer program has no ring".into()));
             };
+            // (no launch run on past the rows while a seat is free for an instance just bound:
+            // its first fire would wait out the launch)
+            self.coming
+                .retain(|&i, t| !ring.holds(i) && t.elapsed() < COMING);
+            let ahead = lookahead > 0 && !(ring.free() && !self.coming.is_empty());
             let got = ring.rows(model, &wants, ahead).map_err(launch::device)?;
             for ((at, history), got) in seated.into_iter().zip(got) {
                 known[at] = got.argmax.filter(|_| !read_rows[at].is_empty());
