@@ -18,6 +18,7 @@ pub mod mosaic;
 pub mod pack;
 pub mod sampling;
 pub mod ssm;
+pub mod synth;
 pub mod tensor;
 pub mod tuning;
 

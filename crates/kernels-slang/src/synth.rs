@@ -1,0 +1,503 @@
+//! Universal Loop Floor emitter for Slang (Vulkan SPIR-V + WebGPU WGSL):
+//! translates any [`kernels_ir::Region`] into a portable Slang compute shader
+//! (`[shader("compute")] [numthreads(TG, 1, 1)]`) respecting WebGPU/Vulkan
+//! storage rules:
+//! - `Bf16` buffers are stored packed two-per-u32 (`prim/bf16.slang`),
+//!   with even/odd writes serialized cleanly via pair-stride loops on `Bf16`
+//!   outputs (eliminating word-level data races on WGSL/SPIR-V);
+//! - `F32` buffers use `StructuredBuffer<float>` / `RWStructuredBuffer<float>`;
+//! - Workgroup reductions use `groupshared float wg_red[TG]` (no subgroup
+//!   non-uniformity pitfalls under WebGPU);
+//! - Supports arbitrary `width` (including odd scalar tails and 262k-wide
+//!   softcap), `Unary::Erf` (A&S 7.1.26), `Unary::Floor`, `Reduce`,
+//!   `ReduceHeads`, `Column`, `Peer`, and uniform `(rows, row_offset)`.
+
+use std::fmt::Write as _;
+
+use dtype::Dtype;
+use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, Unary, ValueId};
+
+use crate::encode::refuse;
+use crate::error::Error;
+
+const OP: &str = "elemwise.synth";
+const TG_SIZE: u32 = 256;
+
+/// How a synthesized Slang kernel reads one parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum In {
+    Rows(Dtype),
+    Shared(Dtype),
+    One(Dtype),
+}
+
+/// How a synthesized Slang kernel writes one result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Out {
+    Rows(Dtype),
+}
+
+/// Generated Slang compute shader source + dispatch metadata for a [`Region`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlangKernel {
+    pub entry: String,
+    pub source: String,
+    pub workgroup_size: u32,
+    pub width: u32,
+}
+
+fn slang_buf_ty(dt: Dtype) -> Result<&'static str, Error> {
+    match dt {
+        Dtype::Bf16 => Ok("uint"),
+        Dtype::F32 => Ok("float"),
+        other => Err(Error::DtypeUnsupported { op: OP, dtype: other }),
+    }
+}
+
+fn slang_elem(e: Elem) -> &'static str {
+    match e {
+        Elem::F32 => "float",
+        Elem::Bool => "bool",
+        Elem::U32 => "uint",
+    }
+}
+
+fn format_f32(v: f32) -> String {
+    format!("asfloat({:#010x}u)", v.to_bits())
+}
+
+/// Emits a portable Slang compute shader implementing `region`.
+pub fn emit_slang(region: &Region, ins: &[In], outs: &[Out]) -> Result<SlangKernel, Error> {
+    let types = region
+        .types()
+        .map_err(|e| refuse(OP, format!("invalid region: {e}")))?;
+    if ins.len() != region.params.len() {
+        return Err(refuse(
+            OP,
+            format!("expected {} inputs, got {}", region.params.len(), ins.len()),
+        ));
+    }
+    if outs.len() != region.results.len() {
+        return Err(refuse(
+            OP,
+            format!("expected {} outputs, got {}", region.results.len(), outs.len()),
+        ));
+    }
+    let has_peer = region.ops.iter().any(|op| matches!(op, Op::Peer(..)));
+    if has_peer && region.width > 4096 {
+        return Err(refuse(
+            OP,
+            format!("Peer gather exceeds WebGPU groupshared limit (width={})", region.width),
+        ));
+    }
+    let has_bf16_out = outs.iter().any(|o| matches!(o, Out::Rows(Dtype::Bf16)));
+    if has_bf16_out && !region.width.is_multiple_of(2) {
+        return Err(refuse(
+            OP,
+            format!("packed bf16 output requires even row width, got {}", region.width),
+        ));
+    }
+    let needs_row_buf = region
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..)));
+
+    let entry = format!("pie_synth_{:016x}", region.key());
+    let mut s = String::with_capacity(2048);
+    s.push_str("#include \"prim/bf16.slang\"\n#include \"prim/params.slang\"\n\n");
+    s.push_str(
+        "float pie_erf(float x) {\n\
+         \x20   float t = 1.0 / (1.0 + 0.3275911 * abs(x));\n\
+         \x20   float y = 1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t\n\
+         \x20                     - 0.284496736) * t + 0.254829592) * t * exp(-x * x);\n\
+         \x20   return x < 0.0 ? -y : y;\n\
+         }\n\n",
+    );
+
+    // Resource bindings
+    let mut binding = 0usize;
+    for (k, &form) in ins.iter().enumerate() {
+        let dt = match form {
+            In::Rows(d) | In::Shared(d) | In::One(d) => d,
+        };
+        let ty = slang_buf_ty(dt)?;
+        let _ = writeln!(s, "[[vk::binding({binding})]] StructuredBuffer<{ty}> in{k};");
+        binding += 1;
+    }
+    for (k, &Out::Rows(dt)) in outs.iter().enumerate() {
+        let ty = slang_buf_ty(dt)?;
+        let _ = writeln!(s, "[[vk::binding({binding})]] RWStructuredBuffer<{ty}> out{k};");
+        binding += 1;
+    }
+    s.push_str(
+        "struct SynthParams {\n\
+         \x20   uint rows;\n\
+         \x20   uint row_offset;\n\
+         };\n",
+    );
+    let _ = writeln!(s, "PIE_PARAMS_FIRED({binding}, SynthParams, params);\n");
+
+    if needs_row_buf {
+        let _ = writeln!(s, "groupshared float wg_red[{TG_SIZE}u];");
+    }
+    if has_peer {
+        let _ = writeln!(s, "groupshared float peer_row[{}u];", region.width);
+    }
+    let n_params = region.params.len() as u32;
+    let mut head_vars: Vec<(ValueId, u32)> = Vec::new();
+    for (at, op) in region.ops.iter().enumerate() {
+        let vid = n_params + at as u32;
+        if let Op::ReduceHeads(_, _, h) = *op {
+            let heads = region.width / h;
+            let _ = writeln!(s, "groupshared float head_{vid}[{heads}u];");
+            head_vars.push((vid, h));
+        }
+    }
+
+    s.push_str("\n[shader(\"compute\")]\n");
+    let _ = writeln!(s, "[numthreads({TG_SIZE}u, 1, 1)]");
+    let _ = writeln!(
+        s,
+        "void {entry}(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {{"
+    );
+    let _ = writeln!(s, "    const uint WIDTH = {}u;", region.width);
+    let _ = writeln!(s, "    const uint TG = {TG_SIZE}u;");
+    s.push_str(
+        "    uint tid = gtid.x;\n\
+         \x20   uint row_idx = gid.x;\n\
+         \x20   if (row_idx >= PIE_FIRE(rows)) return;\n\
+         \x20   uint row_base = (params.row_offset + row_idx) * WIDTH;\n",
+    );
+
+    let mut scalar_vars: Vec<ValueId> = Vec::new();
+    let mut row_ops: Vec<(ValueId, &Op)> = Vec::new();
+
+    if needs_row_buf {
+        for (at, op) in region.ops.iter().enumerate() {
+            let vid = n_params + at as u32;
+            match *op {
+                Op::Reduce(red, input) => {
+                    let (init, combine) = match red {
+                        Reduce::Sum => ("0.0", "acc + val"),
+                        Reduce::Max => ("-3.402823466e+38", "max(acc, val)"),
+                        Reduce::Min => ("3.402823466e+38", "min(acc, val)"),
+                    };
+                    let _ = writeln!(s, "    float acc_{vid} = {init};");
+                    s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
+                    emit_param_loads(&mut s, ins, "        ");
+                    for &(pv, pop) in &row_ops {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                            emit_op_slang(&mut s, region, &types, pv, pop, "        ");
+                        }
+                    }
+                    let _ = writeln!(s, "        float val = v{input};");
+                    let _ = writeln!(
+                        s,
+                        "        acc_{vid} = {};",
+                        combine.replace("acc", &format!("acc_{vid}"))
+                    );
+                    s.push_str("    }\n");
+                    let _ = writeln!(s, "    wg_red[tid] = acc_{vid};");
+                    s.push_str("    GroupMemoryBarrierWithGroupSync();\n");
+                    s.push_str("    for (uint stride = TG >> 1; stride > 0u; stride >>= 1) {\n");
+                    s.push_str("        if (tid < stride) {\n");
+                    let _ = writeln!(
+                        s,
+                        "            float acc = wg_red[tid]; float val = wg_red[tid + stride]; wg_red[tid] = {combine};"
+                    );
+                    s.push_str("        }\n");
+                    s.push_str("        GroupMemoryBarrierWithGroupSync();\n");
+                    s.push_str("    }\n");
+                    let _ = writeln!(s, "    float v{vid} = wg_red[0];");
+                    s.push_str("    GroupMemoryBarrierWithGroupSync();\n");
+                    scalar_vars.push(vid);
+                }
+                Op::ReduceHeads(red, input, head_size) => {
+                    let heads = region.width / head_size;
+                    let (init, combine) = match red {
+                        Reduce::Sum => ("0.0", "acc + val"),
+                        Reduce::Max => ("-3.402823466e+38", "max(acc, val)"),
+                        Reduce::Min => ("3.402823466e+38", "min(acc, val)"),
+                    };
+                    let _ = writeln!(s, "    for (uint h = tid; h < {heads}u; h += TG) {{");
+                    let _ = writeln!(s, "        float acc = {init};");
+                    let _ = writeln!(s, "        for (uint j = 0u; j < {head_size}u; ++j) {{");
+                    let _ = writeln!(s, "            uint col = h * {head_size}u + j;");
+                    emit_param_loads(&mut s, ins, "            ");
+                    for &(pv, pop) in &row_ops {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                            emit_op_slang(&mut s, region, &types, pv, pop, "            ");
+                        }
+                    }
+                    let _ = writeln!(s, "            float val = v{input};");
+                    let _ = writeln!(s, "            acc = {combine};");
+                    s.push_str("        }\n");
+                    let _ = writeln!(s, "        head_{vid}[h] = acc;");
+                    s.push_str("    }\n");
+                    s.push_str("    GroupMemoryBarrierWithGroupSync();\n");
+                }
+                Op::Peer(src, _) => {
+                    s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
+                    emit_param_loads(&mut s, ins, "        ");
+                    for &(pv, pop) in &row_ops {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                            emit_op_slang(&mut s, region, &types, pv, pop, "        ");
+                        }
+                    }
+                    let _ = writeln!(s, "        peer_row[col] = v{src};");
+                    s.push_str("    }\n");
+                    s.push_str("    GroupMemoryBarrierWithGroupSync();\n");
+                    row_ops.push((vid, op));
+                }
+                _ => {
+                    if types[vid as usize].0 == Shape::Scalar
+                        && op.args().iter().all(|a| {
+                            scalar_vars.contains(a)
+                                || matches!(region.params.get(*a as usize), Some(Shape::Scalar))
+                        })
+                    {
+                        emit_op_slang(&mut s, region, &types, vid, op, "    ");
+                        scalar_vars.push(vid);
+                    } else {
+                        row_ops.push((vid, op));
+                    }
+                }
+            }
+        }
+    } else {
+        for (at, op) in region.ops.iter().enumerate() {
+            row_ops.push((n_params + at as u32, op));
+        }
+    }
+
+    // Final write-out loop: if any output is packed Bf16, iterate pairs `(2*p, 2*p+1)`
+    // so each thread owns a disjoint 32-bit word (zero data races in WGSL/SPIR-V).
+    if has_bf16_out {
+        s.push_str("    for (uint pair = tid; pair < (WIDTH >> 1); pair += TG) {\n");
+        for (k, &Out::Rows(_)) in outs.iter().enumerate() {
+            let _ = writeln!(s, "        float res_{k}_lo = 0.0; float res_{k}_hi = 0.0;");
+        }
+        s.push_str("        for (uint lane = 0u; lane < 2u; ++lane) {\n");
+        s.push_str("            uint col = (pair << 1) + lane;\n");
+        emit_param_loads(&mut s, ins, "            ");
+        for &(hv, head_size) in &head_vars {
+            let _ = writeln!(s, "            float v{hv} = head_{hv}[col / {head_size}u];");
+        }
+        for &(pv, pop) in &row_ops {
+            if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                emit_op_slang(&mut s, region, &types, pv, pop, "            ");
+            }
+        }
+        for (k, &res_id) in region.results.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "            if (lane == 0u) res_{k}_lo = v{res_id}; else res_{k}_hi = v{res_id};"
+            );
+        }
+        s.push_str("        }\n");
+        for (k, &Out::Rows(dt)) in outs.iter().enumerate() {
+            match dt {
+                Dtype::Bf16 => {
+                    let _ = writeln!(
+                        s,
+                        "        out{k}[(row_base >> 1) + pair] = pack_bf16(res_{k}_lo, res_{k}_hi);"
+                    );
+                }
+                Dtype::F32 => {
+                    let _ = writeln!(
+                        s,
+                        "        out{k}[row_base + (pair << 1)] = res_{k}_lo;\n\
+                         \x20       out{k}[row_base + (pair << 1) + 1u] = res_{k}_hi;"
+                    );
+                }
+                _ => unreachable!("validated by slang_buf_ty"),
+            }
+        }
+        s.push_str("    }\n");
+    } else {
+        s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
+        emit_param_loads(&mut s, ins, "        ");
+        for &(hv, head_size) in &head_vars {
+            let _ = writeln!(s, "        float v{hv} = head_{hv}[col / {head_size}u];");
+        }
+        for &(pv, pop) in &row_ops {
+            if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                emit_op_slang(&mut s, region, &types, pv, pop, "        ");
+            }
+        }
+        for (k, &res_id) in region.results.iter().enumerate() {
+            let _ = writeln!(s, "        out{k}[row_base + col] = v{res_id};");
+        }
+        s.push_str("    }\n");
+    }
+    s.push_str("}\n");
+
+    Ok(SlangKernel {
+        entry,
+        source: s,
+        workgroup_size: TG_SIZE,
+        width: region.width,
+    })
+}
+
+fn emit_param_loads(s: &mut String, ins: &[In], indent: &str) {
+    for (k, &form) in ins.iter().enumerate() {
+        let load = match form {
+            In::Rows(Dtype::Bf16) => format!("bf16_at(in{k}, row_base + col)"),
+            In::Rows(Dtype::F32) => format!("in{k}[row_base + col]"),
+            In::Shared(Dtype::Bf16) => format!("bf16_at(in{k}, col)"),
+            In::Shared(Dtype::F32) => format!("in{k}[col]"),
+            In::One(Dtype::Bf16) => format!("bf16_at(in{k}, params.row_offset + row_idx)"),
+            In::One(Dtype::F32) => format!("in{k}[params.row_offset + row_idx]"),
+            _ => unreachable!("validated"),
+        };
+        let _ = writeln!(s, "{indent}float v{k} = {load};");
+    }
+}
+
+fn emit_op_slang(
+    s: &mut String,
+    region: &Region,
+    types: &[(Shape, Elem)],
+    vid: ValueId,
+    op: &Op,
+    indent: &str,
+) {
+    let elem = types[vid as usize].1;
+    let ty = slang_elem(elem);
+    let expr = match *op {
+        Op::Const(Literal::F32(x)) => format_f32(x),
+        Op::Const(Literal::Bool(b)) => if b { "true" } else { "false" }.to_string(),
+        Op::Const(Literal::U32(u)) => format!("{u}u"),
+        Op::Column => "col".to_string(),
+        Op::Broadcast(a) => format!("v{a}"),
+        Op::Unary(u, a) => match u {
+            Unary::Exp => format!("exp(v{a})"),
+            Unary::Log => format!("log(v{a})"),
+            Unary::Recip => format!("(1.0 / v{a})"),
+            Unary::Sin => format!("sin(v{a})"),
+            Unary::Cos => format!("cos(v{a})"),
+            Unary::Sqrt => format!("sqrt(v{a})"),
+            Unary::Rsqrt => format!("rsqrt(v{a})"),
+            Unary::Tanh => format!("tanh(v{a})"),
+            Unary::Erf => format!("pie_erf(v{a})"),
+            Unary::Floor => format!("floor(v{a})"),
+            Unary::Neg => format!("(-v{a})"),
+            Unary::Abs => format!("abs(v{a})"),
+            Unary::Sign => format!("((v{a} > 0.0) ? 1.0 : ((v{a} < 0.0) ? -1.0 : 0.0))"),
+            Unary::Not => format!("(!v{a})"),
+        },
+        Op::Binary(b, a, c) => match b {
+            Binary::Add => format!("(v{a} + v{c})"),
+            Binary::Sub => format!("(v{a} - v{c})"),
+            Binary::Mul => format!("(v{a} * v{c})"),
+            Binary::Div => format!("(v{a} / v{c})"),
+            Binary::Max => format!("max(v{a}, v{c})"),
+            Binary::Min => format!("min(v{a}, v{c})"),
+            Binary::Rem => {
+                if elem == Elem::F32 {
+                    format!("fmod(v{a}, v{c})")
+                } else {
+                    format!("(v{a} % v{c})")
+                }
+            }
+            Binary::Pow => format!("pow(v{a}, v{c})"),
+            Binary::Gt => format!("(v{a} > v{c})"),
+            Binary::Ge => format!("(v{a} >= v{c})"),
+            Binary::Eq => format!("(v{a} == v{c})"),
+            Binary::Ne => format!("(v{a} != v{c})"),
+            Binary::Lt => format!("(v{a} < v{c})"),
+            Binary::Le => format!("(v{a} <= v{c})"),
+            Binary::And => format!("(v{a} && v{c})"),
+            Binary::Or => format!("(v{a} || v{c})"),
+        },
+        Op::Select(cond, a, b) => format!("(v{cond} ? v{a} : v{b})"),
+        Op::Fma(a, b, c) => format!("(v{a} * v{b} + v{c})"),
+        Op::Cast(a, to) => match to {
+            Elem::F32 => format!("float(v{a})"),
+            Elem::U32 => format!("uint(v{a})"),
+            Elem::Bool => format!("(v{a} != 0)"),
+        },
+        Op::Peer(_, at) => format!("peer_row[v{at}]"),
+        Op::Reduce(..) | Op::ReduceHeads(..) => unreachable!("handled in multi-pass emitter"),
+    };
+    let expr = if !region.results.contains(&vid) && region.rounding(vid) == Some(Dtype::Bf16) {
+        format!("bf16_to_f32(f32_to_bf16({expr}))")
+    } else {
+        expr
+    };
+    let _ = writeln!(s, "{indent}{ty} v{vid} = {expr};");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_slang_for_f32_tail_erf_floor_262k_softcap_and_residual_norm() {
+        // 1. Odd width=3 F32 Erf + Floor
+        let erf_floor = Region {
+            width: 3,
+            params: vec![Shape::Row],
+            ops: vec![
+                Op::Unary(Unary::Erf, 0),
+                Op::Unary(Unary::Floor, 0),
+                Op::Binary(Binary::Add, 1, 2),
+            ],
+            results: vec![3],
+            rounds: vec![],
+        };
+        let k1 = emit_slang(&erf_floor, &[In::Rows(Dtype::F32)], &[Out::Rows(Dtype::F32)])
+            .expect("emits width=3 f32");
+        assert!(k1.source.contains("pie_erf(v0)"));
+        assert!(k1.source.contains("floor(v0)"));
+        assert!(k1.source.contains("RWStructuredBuffer<float> out0"));
+
+        // 2. 262,144-wide Softcap Bf16 (packed pairs)
+        let softcap = Region {
+            width: 262_144,
+            params: vec![Shape::Row],
+            ops: vec![
+                Op::Const(Literal::F32(30.0)),
+                Op::Binary(Binary::Div, 0, 1),
+                Op::Unary(Unary::Tanh, 2),
+                Op::Binary(Binary::Mul, 1, 3),
+            ],
+            results: vec![4],
+            rounds: vec![(4, Dtype::Bf16)],
+        };
+        let k2 = emit_slang(&softcap, &[In::Rows(Dtype::Bf16)], &[Out::Rows(Dtype::Bf16)])
+            .expect("emits 262k bf16 softcap");
+        assert!(k2.source.contains("WIDTH = 262144u"));
+        assert!(k2.source.contains("pack_bf16"));
+
+        // 3. Residual + RMSNorm (workgroup groupshared reduction)
+        let res_norm = Region {
+            width: 4096,
+            params: vec![Shape::Row; 3],
+            ops: vec![
+                Op::Binary(Binary::Add, 1, 0),
+                Op::Binary(Binary::Mul, 3, 3),
+                Op::Reduce(Reduce::Sum, 4),
+                Op::Const(Literal::F32(4096.0)),
+                Op::Binary(Binary::Div, 5, 6),
+                Op::Const(Literal::F32(1e-6)),
+                Op::Binary(Binary::Add, 7, 8),
+                Op::Unary(Unary::Rsqrt, 9),
+                Op::Binary(Binary::Mul, 3, 10),
+                Op::Binary(Binary::Mul, 11, 2),
+            ],
+            results: vec![3, 12],
+            rounds: vec![(3, Dtype::Bf16), (12, Dtype::Bf16)],
+        };
+        let k3 = emit_slang(
+            &res_norm,
+            &[In::Rows(Dtype::Bf16), In::Rows(Dtype::Bf16), In::Shared(Dtype::Bf16)],
+            &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
+        )
+        .expect("emits residual norm");
+        assert!(k3.source.contains("groupshared float wg_red"));
+        assert!(k3.source.contains("GroupMemoryBarrierWithGroupSync"));
+        assert!(k3.source.contains("rsqrt(v9)"));
+    }
+}

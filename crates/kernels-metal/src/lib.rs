@@ -17,6 +17,7 @@ pub mod ssm;
 pub(crate) mod probe;
 
 pub mod sources;
+pub mod synth;
 pub mod tensor;
 pub mod tuning;
 
