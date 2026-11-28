@@ -446,7 +446,13 @@ fn read_disk(key: &str) -> Option<(Vec<u8>, String)> {
 }
 
 fn read_batch_cubin(batch_hash: u64) -> Option<Vec<u8>> {
-    decode_batch_cubin(&std::fs::read(batch_cubin_path(batch_hash)?).ok()?)
+    let path = batch_cubin_path(batch_hash)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let decoded = decode_batch_cubin(&bytes);
+    if decoded.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    decoded
 }
 
 fn write_atomic(path: &PathBuf, bytes: &[u8]) {
@@ -555,9 +561,6 @@ fn write_batch_cubin(batch_hash: u64, cubin: &[u8]) {
     let Some(path) = batch_cubin_path(batch_hash) else {
         return;
     };
-    if path.exists() {
-        return;
-    }
     write_atomic(&path, &encode_batch_cubin(cubin));
 }
 
@@ -733,5 +736,32 @@ mod tests {
             torn[at] ^= 0x01;
             assert_eq!(decode_batch_cubin(&torn), None, "corrupt blob at {at}");
         }
+    }
+
+    #[test]
+    fn corrupt_batch_cubin_is_repaired_on_rewrite() {
+        let dir = std::env::temp_dir().join(format!("pie-batch-cache-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::disk::install(Some(&dir));
+        let hash = 0x9988_7766_5544_3322u64 ^ u64::from(std::process::id());
+        let path = super::batch_cubin_path(hash).expect("disk cache dir must be installed");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, b"corrupt_garbage_payload_not_valid_cubin").expect("write corrupt");
+        assert_eq!(
+            super::read_batch_cubin(hash),
+            None,
+            "corrupt batch cubin must be rejected on read"
+        );
+        let payload = b"\x7fELF repaired batch cubin";
+        super::write_batch_cubin(hash, payload);
+        let got = super::read_batch_cubin(hash);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            got.as_deref(),
+            Some(payload.as_slice()),
+            "write_batch_cubin must repair/overwrite a corrupt batch cubin on disk"
+        );
     }
 }
