@@ -508,7 +508,23 @@ mod tests {
     }
 
     fn member_id_routes_every_kind() {
-        assert_eq!(MemberId::from(WorkerId(1)), MemberId::Worker(WorkerId(1)));
+        assert_eq!(MemberId::from(WorkerId(1)), MemberId::Runtime(WorkerId(1)));
+        assert_eq!(
+            MemberId::Runtime(WorkerId(1)).plex_worker_id().as_deref(),
+            Some("rt:1")
+        );
+        assert_eq!(
+            MemberId::Pool(PoolId(4)).plex_worker_id().as_deref(),
+            Some("pool:4")
+        );
+        assert_eq!(
+            MemberId::from_plex_worker_id("rt:1"),
+            Some(MemberId::Runtime(WorkerId(1)))
+        );
+        assert_eq!(
+            MemberId::from_plex_worker_id("pool:4"),
+            Some(MemberId::Pool(PoolId(4)))
+        );
         assert_eq!(
             MemberId::from(GatewayId(2)),
             MemberId::Gateway(GatewayId(2))

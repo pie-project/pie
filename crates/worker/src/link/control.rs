@@ -168,7 +168,7 @@ pub fn spawn_control_tasks<C: ControlLink>(
         };
         loop {
             ticker.tick().await;
-            match heartbeat_ctrl.heartbeat(MemberId::Worker(worker_id)).await {
+            match heartbeat_ctrl.heartbeat(MemberId::Runtime(worker_id)).await {
                 Ok(Ack::Ok) => {}
                 // The controller does not know this worker (it restarted, or
                 // timed it out): register again as the same worker. Only if

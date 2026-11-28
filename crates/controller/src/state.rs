@@ -125,7 +125,7 @@ impl Cluster {
 
     pub fn touch(&mut self, node: MemberId, now: Instant) -> bool {
         match node {
-            MemberId::Worker(id) => match self.workers.get_mut(&id) {
+            MemberId::Runtime(id) => match self.workers.get_mut(&id) {
                 Some(w) => {
                     w.last_hb = now;
                     if w.health == Health::Unreachable {
@@ -333,7 +333,7 @@ mod health {
         );
         assert_eq!(cluster.workers[&id].health, Health::Unreachable);
         assert!(!cluster.grade(t0 + Duration::from_secs(6), lag), "once");
-        cluster.touch(MemberId::Worker(id), t0 + Duration::from_secs(6));
+        cluster.touch(MemberId::Runtime(id), t0 + Duration::from_secs(6));
         assert_eq!(cluster.workers[&id].health, Health::Healthy);
     }
 
@@ -362,9 +362,9 @@ mod health {
 
         // Rank 1 lags while rank 0 and both DP replicas keep heartbeating.
         let t1 = t0 + Duration::from_secs(5);
-        cluster.touch(MemberId::Worker(ep0), t1);
-        cluster.touch(MemberId::Worker(dp0), t1);
-        cluster.touch(MemberId::Worker(dp1), t1);
+        cluster.touch(MemberId::Runtime(ep0), t1);
+        cluster.touch(MemberId::Runtime(dp0), t1);
+        cluster.touch(MemberId::Runtime(dp1), t1);
         assert!(cluster.grade(t1, lag));
         assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
         assert_eq!(cluster.workers[&ep1].health, Health::Unreachable);
@@ -373,9 +373,9 @@ mod health {
 
         // Rank 1 times out -> entire EpGroup(7) is atomically evicted.
         let t2 = t0 + Duration::from_secs(9);
-        cluster.touch(MemberId::Worker(ep0), t2);
-        cluster.touch(MemberId::Worker(dp0), t2);
-        cluster.touch(MemberId::Worker(dp1), t2);
+        cluster.touch(MemberId::Runtime(ep0), t2);
+        cluster.touch(MemberId::Runtime(dp0), t2);
+        cluster.touch(MemberId::Runtime(dp1), t2);
         let (removed_w, _) = cluster.evict_expired(t2, timeout);
         assert_eq!(removed_w, 2);
         assert!(!cluster.workers.contains_key(&ep0));

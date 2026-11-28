@@ -38,15 +38,39 @@ impl std::fmt::Display for PoolId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MemberId {
-    Worker(WorkerId),
+    Runtime(WorkerId),
     Gateway(GatewayId),
     Node(NodeId),
     Pool(PoolId),
 }
 
+impl MemberId {
+    /// Typed prefixed PLEX `worker-id` wire encoding (`"rt:<id>"`, `"pool:<id>"`).
+    #[must_use]
+    pub fn plex_worker_id(self) -> Option<String> {
+        match self {
+            MemberId::Runtime(id) => Some(format!("rt:{}", id.0)),
+            MemberId::Pool(id) => Some(format!("pool:{}", id.0)),
+            MemberId::Gateway(_) | MemberId::Node(_) => None,
+        }
+    }
+
+    /// Parses a typed prefixed PLEX `worker-id` (`"rt:<id>"` or `"pool:<id>"`).
+    #[must_use]
+    pub fn from_plex_worker_id(tag: &str) -> Option<Self> {
+        if let Some(rest) = tag.strip_prefix("rt:") {
+            rest.parse::<u64>().ok().map(|n| MemberId::Runtime(WorkerId(n)))
+        } else if let Some(rest) = tag.strip_prefix("pool:") {
+            rest.parse::<u64>().ok().map(|n| MemberId::Pool(PoolId(n)))
+        } else {
+            None
+        }
+    }
+}
+
 impl From<WorkerId> for MemberId {
     fn from(id: WorkerId) -> Self {
-        MemberId::Worker(id)
+        MemberId::Runtime(id)
     }
 }
 
@@ -71,7 +95,7 @@ impl From<PoolId> for MemberId {
 impl std::fmt::Display for MemberId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MemberId::Worker(id) => write!(f, "{id}"),
+            MemberId::Runtime(id) => write!(f, "rt#{}", id.0),
             MemberId::Gateway(id) => write!(f, "{id}"),
             MemberId::Node(id) => write!(f, "{id}"),
             MemberId::Pool(id) => write!(f, "{id}"),

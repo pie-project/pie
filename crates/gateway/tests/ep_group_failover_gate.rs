@@ -161,7 +161,7 @@ async fn run_child_worker_process() {
             tick.tick().await;
             let _ = hb_control
                 .call("heartbeat", |c, ctx| async move {
-                    c.heartbeat(ctx, MemberId::Worker(worker_id)).await
+                    c.heartbeat(ctx, MemberId::Runtime(worker_id)).await
                 })
                 .await;
             let _ = hb_control
