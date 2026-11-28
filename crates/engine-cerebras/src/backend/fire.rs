@@ -593,6 +593,7 @@ impl CerebrasEngine {
                             } else {
                                 rows.iter().map(|&r| (start + r) as usize).collect()
                             },
+                            left: lane.rows_left.map(|r| r as usize),
                         });
                         seated.push((at, history));
                         Vec::new()

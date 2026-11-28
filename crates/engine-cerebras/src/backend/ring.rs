@@ -17,6 +17,9 @@ pub(super) struct Want {
     pub(super) instance: Option<InstanceId>,
     pub(super) fed: Vec<u32>,
     pub(super) logits: Vec<usize>,
+    /// The most rows the lane runs past `fed` ([`engine::fire::Lane::rows_left`]; none: not
+    /// known).
+    pub(super) left: Option<usize>,
 }
 
 /// What a lane's want was answered with.
@@ -35,6 +38,8 @@ struct Lane {
     fired: u64,
     /// The rows it last asked.
     asked: usize,
+    /// The positions past which it runs no row, as it last said (none: not known).
+    end: Option<usize>,
 }
 
 /// One seat's passes of the launch out: its lane, the position and token they start from, and
@@ -362,6 +367,25 @@ impl Ring {
         }
     }
 
+    /// The laps past which no seat's lane runs a row, from where the next launch starts each
+    /// (`wants` its rows); none where a seat's lane states no last row.
+    fn last_laps(&self, wants: &[(u32, &[u32], bool)]) -> Option<usize> {
+        self.seats
+            .iter()
+            .filter_map(|s| s.lane.map(|slot| (slot, s.holds)))
+            .map(|(slot, holds)| {
+                let from = match wants.iter().find(|w| w.0 == slot) {
+                    Some(w) => self.from(slot, w.1),
+                    None if holds => self.lane(slot).len(),
+                    // (a seat that doesn't hold its lane runs it on no further)
+                    None => return Some(0),
+                };
+                let end = self.lanes.get(&slot)?.end?;
+                Some(end.saturating_sub(from))
+            })
+            .try_fold(0, |most, left| left.map(|l| most.max(l)))
+    }
+
     /// Seats the lanes `slots`: each unseated one takes the seat whose lane fired longest ago.
     fn seat(&mut self, slots: &[u32]) {
         for &slot in slots {
@@ -398,9 +422,14 @@ impl Ring {
             if let (Some(slot), true) = (s.lane, s.holds)
                 && !slots.contains(&slot)
             {
+                // (no further than past the rows it asked, nor past its last row)
                 let on = self.lane(slot).len() + laps;
                 let asked = self.lanes.get(&slot).map_or(0, |l| l.asked);
-                if on <= self.positions && on <= asked + self.ahead + laps {
+                let end = self.lanes.get(&slot).and_then(|l| l.end);
+                if on <= self.positions
+                    && on <= asked + self.ahead + laps
+                    && end.is_none_or(|e| self.lane(slot).len() < e)
+                {
                     needs.push((slot, on, false));
                 }
             }
@@ -440,6 +469,10 @@ impl Ring {
         if passes == 0 {
             let mut laps = self.next.max(need.unwrap_or(0)).min(self.ahead);
             laps = laps.min(room.unwrap_or(laps));
+            // (no further than the seats' lanes' last rows, where each states its own)
+            if let Some(most) = self.last_laps(wants) {
+                laps = laps.min(most.max(need.unwrap_or(0)));
+            }
             for (j, s) in self.seats.iter().enumerate() {
                 if let (Some(slot), true) = (s.lane, s.holds)
                     && !slots.contains(&slot)
@@ -622,6 +655,7 @@ impl Ring {
             let lane = self.lanes.entry(w.slot).or_default();
             lane.fired = self.fires;
             lane.asked = w.fed.len();
+            lane.end = w.left.map(|left| w.fed.len() + left);
             lane.instance = w.instance.or(lane.instance);
         }
         Ok(wants.iter().map(|_| Got::default()).collect())
@@ -871,11 +905,13 @@ mod tests {
             instance: Some(InstanceId(u64::from(slot))),
             fed: fed.to_vec(),
             logits: logits.to_vec(),
+            left: None,
         }
     }
 
     /// Every lane's rows are its own tokens' whatever the others do: they join and leave at any
-    /// time, fire at their own pace, sample, share slots in turn, and are more than the seats.
+    /// time, fire at their own pace, sample, share slots in turn, are more than the seats, and
+    /// state rows left or not, right or wrong.
     #[test]
     fn a_lanes_rows_are_its_own_tokens_whoever_rides_beside_it() {
         for m in [1usize, 2, 5, 7] {
@@ -927,7 +963,7 @@ mod tests {
                     let mut firing: Vec<u32> = lanes.keys().copied().collect();
                     firing.sort_unstable();
                     firing.retain(|s| rng(lanes[s].2) == 0);
-                    let wants: Vec<Want> = firing
+                    let mut wants: Vec<Want> = firing
                         .iter()
                         .map(|s| {
                             let (fed, samples, _) = &lanes[s];
@@ -940,6 +976,10 @@ mod tests {
                             want(*s, fed, if *samples { all } else { &[] })
                         })
                         .collect();
+                    // (a lane's rows left, right or not, run its rows as its own)
+                    for w in &mut wants {
+                        w.left = [None, Some(0), Some(rng(40) as usize)][rng(3) as usize];
+                    }
                     let got = ring.rows(&mut dev, &wants, true).unwrap();
                     for (w, g) in wants.iter().zip(got) {
                         let best = next(&w.fed);
