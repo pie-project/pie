@@ -503,32 +503,75 @@ fn gates(
     sinkhorn: u32,
     comb: bool,
 ) -> (Value, Value, Value) {
-    let r = normed.rec();
-    let count = u64::from(stream_count);
-    let x = r.fresh(tensor(
-        streams.rows(),
-        streams.width() / count,
-        streams.dtype(),
-    ));
-    let post_mix = r.fresh(tensor(streams.rows(), count, Dtype::F32));
-    let comb_mix = r.fresh(tensor(streams.rows(), count * count, Dtype::F32));
-    r.push(
-        Elemwise::HcGates {
-            normed: normed.id(),
-            streams: streams.id(),
-            scale: r.weight(scale),
-            base: r.weight(base),
-            stream_count,
-            gate_eps,
-            alpha,
-            sinkhorn,
-            comb,
-            x: x.id(),
-            post_mix: post_mix.id(),
-            comb_mix: comb_mix.id(),
-        },
-        &[normed, streams],
-    );
+    let m = stream_count;
+    let h = u32::try_from(streams.width() / u64::from(m)).expect("hidden width fits u32");
+    let zero_s = fill(normed, 0.0);
+    let scale_row = add(&zero_s, &weight_val(normed, scale));
+    let zero_b = fill(normed, 0.0);
+    let base_row = add(&zero_b, &weight_val(normed, base));
+    let idx0 = fill(normed, 0.0);
+    let s0 = peer(&scale_row, &idx0);
+    let idx1 = fill(normed, 1.0);
+    let s1 = peer(&scale_row, &idx1);
+    let pre_idx = iota(normed, m);
+    let m_f = fill(normed, m as f32);
+    let post_idx = add(&pre_idx, &m_f);
+    let pre_m = peer(normed, &pre_idx);
+    let pre_scaled = mul(&pre_m, &s0);
+    let pre_b = peer(&base_row, &pre_idx);
+    let pre_logits = add(&pre_scaled, &pre_b);
+    let pre_sig = sigmoid(&pre_logits);
+    let eps_v = fill(normed, gate_eps);
+    let pre = add(&pre_sig, &eps_v);
+    let post_m = peer(normed, &post_idx);
+    let post_scaled_m = mul(&post_m, &s1);
+    let post_b = peer(&base_row, &post_idx);
+    let post_logits = add(&post_scaled_m, &post_b);
+    let post_sig = sigmoid(&post_logits);
+    let alpha_v = fill(normed, alpha);
+    let post_scaled = mul(&post_sig, &alpha_v);
+    let mm_idx = iota(normed, m * m);
+    let col_j = mod_(&mm_idx, &m_f);
+    let (post_mix, comb_mix) = if !comb {
+        let post_mix = add(&post_scaled, &eps_v);
+        let row_i = floor(&div(&mm_idx, &m_f));
+        let comb_mix = eq(&row_i, &col_j);
+        (post_mix, comb_mix)
+    } else {
+        let idx2 = fill(normed, 2.0);
+        let s2 = peer(&scale_row, &idx2);
+        let two_m = fill(normed, (2 * m) as f32);
+        let comb_idx = add(&mm_idx, &two_m);
+        let comb_m = peer(normed, &comb_idx);
+        let comb_scaled = mul(&comb_m, &s2);
+        let comb_b = peer(&base_row, &comb_idx);
+        let comb_logits = add(&comb_scaled, &comb_b);
+        let rmax = reduce_max_head(&comb_logits, m);
+        let ce = exp(&sub(&comb_logits, &rmax));
+        let rsum = reduce_sum_head(&ce, m);
+        let mut c = add(&div(&ce, &rsum), &eps_v);
+        let col_norm = |cur: &Value| {
+            let cs = reduce_sum_stride(cur, m);
+            let cs_eps = add(&cs, &eps_v);
+            let cs_rep = peer(&cs_eps, &col_j);
+            div(cur, &cs_rep)
+        };
+        let row_norm = |cur: &Value| {
+            let rs = reduce_sum_head(cur, m);
+            let rs_eps = add(&rs, &eps_v);
+            div(cur, &rs_eps)
+        };
+        c = col_norm(&c);
+        for _ in 1..sinkhorn.max(1) {
+            c = row_norm(&c);
+            c = col_norm(&c);
+        }
+        (post_scaled, c)
+    };
+    let sf = cast(streams, Dtype::F32);
+    let weighted = mul(&sf, &pre);
+    let summed = reduce_sum(&weighted, poem_ir::ReduceAxis::Stride(h));
+    let x = cast(&summed, streams.dtype());
     (x, post_mix, comb_mix)
 }
 

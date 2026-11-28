@@ -20,6 +20,7 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.snake"
             | "fused.ple_gate"
             | "fused.hc_rmsnorm_f32"
+            | "fused.hc_gates"
             | "fused.hc_collapse"
             | "fused.hc_fold"
             | "fused.merge_lse"
@@ -1064,6 +1065,40 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // HcGates (comb=false: 35 nodes, comb=true: 42 + 7*sinkhorn nodes)
+        if let Some((
+            normed,
+            streams,
+            scale,
+            base,
+            stream_count,
+            gate_eps,
+            alpha,
+            sinkhorn,
+            comb,
+            x,
+            post_mix,
+            comb_mix,
+        )) = decode_hc_gates_metal(nodes)
+        {
+            let r = kernels_metal::elemwise::hc::gates(
+                self.ctx(),
+                self.tensor(normed).map_err(crate::error::kernel)?,
+                self.tensor(streams).map_err(crate::error::kernel)?,
+                self.tensor(scale).map_err(crate::error::kernel)?,
+                self.tensor(base).map_err(crate::error::kernel)?,
+                stream_count,
+                gate_eps,
+                alpha,
+                sinkhorn,
+                comb,
+                self.tensor(x).map_err(crate::error::kernel)?,
+                self.tensor(post_mix).map_err(crate::error::kernel)?,
+                self.tensor(comb_mix).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // ResidualAddRmsnorm: [ResidualAdd, Rmsnorm]
         if let [
             poem_ir::Node {
@@ -1423,6 +1458,116 @@ impl Run<'_> {
             ),
         }
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_hc_gates_metal(
+    nodes: &[poem_ir::Node],
+) -> Option<(
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    u32,
+    f32,
+    f32,
+    u32,
+    bool,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+)> {
+    use poem_ir::{BinaryOp, Elemwise, Operation};
+    let n = nodes.len();
+    if n < 35 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Fill { like: normed, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: scale, .. }) = &nodes[1].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: base, .. }) = &nodes[3].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Iota {
+        width: stream_count,
+        ..
+    }) = &nodes[8].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill {
+        value: gate_eps, ..
+    }) = &nodes[16].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill { value: alpha, .. }) = &nodes[23].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { z: post_scaled, .. }) = &nodes[24].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[n - 4].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y: x, .. }) = &nodes[n - 1].op else {
+        return None;
+    };
+    if n == 35
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Add,
+            z: post_mix,
+            ..
+        }) = &nodes[27].op
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Eq,
+            z: comb_mix,
+            ..
+        }) = &nodes[30].op
+    {
+        return Some((
+            *normed,
+            *streams,
+            *scale,
+            *base,
+            *stream_count,
+            *gate_eps,
+            *alpha,
+            0,
+            false,
+            *x,
+            *post_mix,
+            *comb_mix,
+        ));
+    }
+    if n >= 49
+        && (n - 42).is_multiple_of(7)
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Div,
+            z: comb_mix,
+            ..
+        }) = &nodes[n - 5].op
+    {
+        let sinkhorn = u32::try_from((n - 42) / 7).ok()?;
+        return Some((
+            *normed,
+            *streams,
+            *scale,
+            *base,
+            *stream_count,
+            *gate_eps,
+            *alpha,
+            sinkhorn,
+            true,
+            *x,
+            *post_scaled,
+            *comb_mix,
+        ));
+    }
+    None
 }
 
 fn decode_modulate_metal(

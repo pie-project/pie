@@ -802,34 +802,6 @@ impl Run<'_> {
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
 
-            Elemwise::HcGates {
-                normed,
-                streams,
-                scale,
-                base,
-                stream_count,
-                gate_eps,
-                alpha,
-                sinkhorn,
-                comb,
-                x,
-                post_mix,
-                comb_mix,
-            } => elemwise::hc::gates(
-                self.ctx(),
-                self.tensor(*normed)?,
-                self.tensor(*streams)?,
-                self.tensor(*scale)?,
-                self.tensor(*base)?,
-                *stream_count,
-                *gate_eps,
-                *alpha,
-                *sinkhorn,
-                *comb,
-                self.tensor(*x)?,
-                self.tensor(*post_mix)?,
-                self.tensor(*comb_mix)?,
-            ),
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })

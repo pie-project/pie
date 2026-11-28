@@ -74,6 +74,7 @@ flags! {
     MlaPrefillExpanded = "fuse.mla_prefill_expanded" => "fused.mla_prefill_expanded",
     HcPrenormProject = "fuse.hc_prenorm_project" => "fused.hc_prenorm_project",
     HcGatesNorm = "fuse.hc_gates_norm" => "fused.hc_gates_norm",
+    HcGates = "fuse.hc_gates" => "fused.hc_gates",
     HcRmsnormF32 = "fuse.hc_rmsnorm_f32" => "fused.hc_rmsnorm_f32",
     HcCollapse = "fuse.hc_collapse" => "fused.hc_collapse",
     GateSigmoidMul = "fuse.gate_sigmoid_mul" => "fused.gate_sigmoid_mul",

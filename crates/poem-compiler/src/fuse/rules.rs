@@ -101,6 +101,7 @@ pub fn all() -> Vec<Rule> {
         mla_prefill_expanded(),
         hc_prenorm_project(),
         hc_gates_norm(),
+        hc_gates(),
         hc_rmsnorm_f32(),
         hc_collapse(),
         hc_fold(),
@@ -130,6 +131,7 @@ pub fn hc_fold_pre() -> Rule {
     let pattern = template(|p| {
         p.free("value");
         p.free("width");
+        p.free("axis");
         let streams = elemwise::hc_fold(
             &p.rows("x", W),
             &p.rows("residual", 4 * W),
@@ -139,7 +141,6 @@ pub fn hc_fold_pre() -> Rule {
         p.export("folded", &streams);
         let normed = elemwise::hc_rmsnorm_f32(&streams, p.f32("mix_eps"));
         p.name("normed", &normed);
-        p.free("stream_count");
         let mixes = elemwise::hc_project(&normed, &p.weight("plane", [24, 4 * W]), 4);
         p.name("mixes", &mixes);
         let (x, post, comb) = elemwise::hc_gates(
@@ -148,9 +149,9 @@ pub fn hc_fold_pre() -> Rule {
             &p.weight("scale", [3]),
             &p.weight("base", [24]),
             4,
-            p.f32("gate_eps"),
-            p.f32("alpha"),
-            p.u32("sinkhorn"),
+            1e-6,
+            2.0,
+            20,
         );
         p.name("pre", &x);
         p.export("post", &post);
@@ -168,10 +169,11 @@ pub fn hc_fold_pre() -> Rule {
 pub fn hc_pre() -> Rule {
     let pattern = template(|p| {
         p.free("value");
+        p.free("width");
+        p.free("axis");
         let streams = p.rows("streams", 4 * W);
         let normed = elemwise::hc_rmsnorm_f32(&streams, p.f32("mix_eps"));
         p.name("normed", &normed);
-        p.free("stream_count");
         let mixes = elemwise::hc_project(&normed, &p.weight("plane", [24, 4 * W]), 4);
         p.name("mixes", &mixes);
         let (x, post, comb) = elemwise::hc_gates(
@@ -180,9 +182,9 @@ pub fn hc_pre() -> Rule {
             &p.weight("scale", [3]),
             &p.weight("base", [24]),
             4,
-            p.f32("gate_eps"),
-            p.f32("alpha"),
-            p.u32("sinkhorn"),
+            1e-6,
+            2.0,
+            20,
         );
         p.name("x", &x);
         p.export("post", &post);
@@ -198,6 +200,9 @@ pub fn hc_pre() -> Rule {
 #[must_use]
 pub fn hc_gates_norm() -> Rule {
     let pattern = template(|p| {
+        p.free("value");
+        p.free("width");
+        p.free("axis");
         let mixes = p.value(
             "mixes",
             Ty::Tensor {
@@ -206,16 +211,15 @@ pub fn hc_gates_norm() -> Rule {
             },
         );
         let streams = p.rows("streams", 4 * W);
-        p.free("stream_count");
         let (x, post, comb) = elemwise::hc_gates(
             &mixes,
             &streams,
             &p.weight("scale", [3]),
             &p.weight("base", [24]),
             4,
-            p.f32("gate_eps"),
-            p.f32("alpha"),
-            p.u32("sinkhorn"),
+            1e-6,
+            2.0,
+            20,
         );
         p.name("x", &x);
         p.export("post", &post);
@@ -224,6 +228,63 @@ pub fn hc_gates_norm() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.hc_gates_norm", [pattern])
+}
+
+/// Standalone hyper-connection gates (combined Sinkhorn or independent).
+#[must_use]
+pub fn hc_gates() -> Rule {
+    let combined = template(|p| {
+        p.free("value");
+        p.free("width");
+        p.free("axis");
+        let mixes = p.value(
+            "mixes",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(24)],
+                dtype: Dtype::F32,
+            },
+        );
+        let streams = p.rows("streams", 4 * W);
+        let (x, post, comb) = elemwise::hc_gates(
+            &mixes,
+            &streams,
+            &p.weight("scale", [3]),
+            &p.weight("base", [24]),
+            4,
+            1e-6,
+            2.0,
+            20,
+        );
+        p.export("x", &x);
+        p.export("post", &post);
+        p.export("comb", &comb);
+    });
+    let independent = template(|p| {
+        p.free("value");
+        p.free("width");
+        p.free("axis");
+        let mixes = p.value(
+            "mixes",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(8)],
+                dtype: Dtype::F32,
+            },
+        );
+        let streams = p.rows("streams", 4 * W);
+        let (x, post, comb) = elemwise::hc_gates_independent(
+            &mixes,
+            &streams,
+            &p.weight("scale", [2]),
+            &p.weight("base", [8]),
+            4,
+            1e-6,
+            2.0,
+        );
+        p.export("x", &x);
+        p.export("post", &post);
+        p.export("comb", &comb);
+    });
+    Rule::new("fused.hc_gates", [combined, independent])
 }
 
 /// AttnRes's blend whose row only an RMS norm reads (Kimi-K3's sublayer

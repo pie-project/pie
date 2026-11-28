@@ -1328,48 +1328,6 @@ impl Run<'_> {
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
 
-            // The independent form (no combine) is landed on CUDA alone.
-            Elemwise::HcGates {
-                normed,
-                streams,
-                scale,
-                base,
-                stream_count,
-                gate_eps,
-                alpha,
-                sinkhorn,
-                comb,
-                x,
-                post_mix,
-                comb_mix,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let normed_v = l.read(self.tensor(*normed))?;
-                let scale_v = l.read(self.tensor(*scale))?;
-                let base_v = l.read(self.tensor(*base))?;
-                let streams_v = l.read(self.tensor(*streams))?;
-                let o_x = self.tensor(*x);
-                let o_post_mix = self.tensor(*post_mix);
-                let o_comb_mix = self.tensor(*comb_mix);
-                let (v0, v1, v2) = elemwise::hc::gates_with(
-                    l.f(),
-                    normed_v,
-                    streams_v,
-                    scale_v,
-                    base_v,
-                    *stream_count,
-                    *gate_eps,
-                    *alpha,
-                    *sinkhorn,
-                    *comb,
-                    o_x.landing(),
-                    o_post_mix.landing(),
-                    o_comb_mix.landing(),
-                )?;
-                l.land(o_post_mix, v0)?;
-                l.land(o_comb_mix, v1)?;
-                l.land(o_x, v2)?;
-                Ok(())
-            }),
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })

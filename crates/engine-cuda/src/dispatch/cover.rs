@@ -511,16 +511,12 @@ impl Run<'_> {
                 }
             }
             "fused.hc_gates_norm" => {
-                if let [
-                    Node {
-                        op: Operation::Elemwise(gates @ Elemwise::HcGates { .. }),
-                        ..
-                    },
-                    Node {
+                if nodes.len() >= 36
+                    && let Some(gates) = decode_hc_gates(&nodes[0..nodes.len() - 1])
+                    && let Node {
                         op: Operation::Elemwise(norm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    },
-                ] = nodes
+                    } = &nodes[nodes.len() - 1]
                 {
                     self.hc_gates_norm(gates, norm)
                         .map_err(crate::error::kernel)?;
@@ -545,23 +541,20 @@ impl Run<'_> {
                 }
             }
             "fused.hc_pre" => {
-                if nodes.len() == 12
+                if nodes.len() >= 46
                     && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
                     && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
                     && normed == norm.y
-                    && let Node {
-                        op: Operation::Elemwise(gates @ Elemwise::HcGates { stream_count, .. }),
-                        ..
-                    } = &nodes[10]
+                    && let Some(gates) = decode_hc_gates(&nodes[10..nodes.len() - 1])
                     && let Node {
                         op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    } = &nodes[11]
+                    } = &nodes[nodes.len() - 1]
                 {
                     let project = HcProjectSpec {
                         normed,
                         weight,
-                        stream_count: *stream_count,
+                        stream_count: gates.stream_count,
                         mixes,
                     };
                     self.hc_pre(norm, project, gates, rmsnorm)
@@ -570,30 +563,37 @@ impl Run<'_> {
                 }
             }
             "fused.hc_fold_pre" => {
-                if nodes.len() >= 31
-                    && let fold_len = nodes.len() - 12
-                    && let Some(fold) = decode_hc_fold(&nodes[0..fold_len])
-                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[fold_len..fold_len + 9])
-                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[fold_len + 9])
-                    && normed == norm.y
-                    && let Node {
-                        op: Operation::Elemwise(gates @ Elemwise::HcGates { stream_count, .. }),
-                        ..
-                    } = &nodes[fold_len + 10]
+                if nodes.len() >= 65
                     && let Node {
                         op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    } = &nodes[fold_len + 11]
+                    } = &nodes[nodes.len() - 1]
                 {
-                    let project = HcProjectSpec {
-                        normed,
-                        weight,
-                        stream_count: *stream_count,
-                        mixes,
-                    };
-                    self.hc_fold_pre(fold, norm, project, gates, rmsnorm)
-                        .map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    for m in 1..=8usize {
+                        let fold_len = 11 + 8 * m;
+                        if nodes.len() <= fold_len + 45 {
+                            continue;
+                        }
+                        if let Some(fold) = decode_hc_fold(&nodes[0..fold_len])
+                            && let Some(norm) =
+                                decode_hc_rmsnorm_f32(&nodes[fold_len..fold_len + 9])
+                            && let Some((normed, weight, mixes)) =
+                                decode_hc_matmul(&nodes[fold_len + 9])
+                            && normed == norm.y
+                            && let Some(gates) =
+                                decode_hc_gates(&nodes[fold_len + 10..nodes.len() - 1])
+                        {
+                            let project = HcProjectSpec {
+                                normed,
+                                weight,
+                                stream_count: gates.stream_count,
+                                mixes,
+                            };
+                            self.hc_fold_pre(fold, norm, project, gates, rmsnorm)
+                                .map_err(crate::error::kernel)?;
+                            return Ok(true);
+                        }
+                    }
                 }
             }
             "fused.norm_rope_last_append" => {
@@ -2151,6 +2151,27 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.hc_gates" => {
+                if let Some(g) = decode_hc_gates(nodes) {
+                    kernels_cuda::elemwise::hc::gates(
+                        self.ctx(),
+                        self.tensor(g.normed),
+                        self.tensor(g.streams),
+                        self.tensor(g.scale),
+                        self.tensor(g.base),
+                        g.stream_count,
+                        g.gate_eps,
+                        g.alpha,
+                        g.sinkhorn,
+                        g.comb,
+                        &mut self.tensor(g.x),
+                        &mut self.tensor(g.post_mix),
+                        &mut self.tensor(g.comb_mix),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.hc_fold" => {
                 if let Some(fold) = decode_hc_fold(nodes) {
                     kernels_cuda::elemwise::hc::fold(
@@ -2440,6 +2461,115 @@ impl Run<'_> {
         .map_err(crate::error::kernel)?;
         Ok(true)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HcGatesSpec {
+    pub(super) normed: ValueId,
+    pub(super) streams: ValueId,
+    pub(super) scale: ValueId,
+    pub(super) base: ValueId,
+    pub(super) stream_count: u32,
+    pub(super) gate_eps: f32,
+    pub(super) alpha: f32,
+    pub(super) sinkhorn: u32,
+    pub(super) comb: bool,
+    pub(super) x: ValueId,
+    pub(super) post_mix: ValueId,
+    pub(super) comb_mix: ValueId,
+}
+
+fn decode_hc_gates(nodes: &[Node]) -> Option<HcGatesSpec> {
+    let n = nodes.len();
+    if n < 35 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Fill { like: normed, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: scale, .. }) = &nodes[1].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: base, .. }) = &nodes[3].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Iota {
+        width: stream_count,
+        ..
+    }) = &nodes[8].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill {
+        value: gate_eps, ..
+    }) = &nodes[16].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill { value: alpha, .. }) = &nodes[23].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { z: post_scaled, .. }) = &nodes[24].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[n - 4].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y: x, .. }) = &nodes[n - 1].op else {
+        return None;
+    };
+    if n == 35
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: poem_ir::BinaryOp::Add,
+            z: post_mix,
+            ..
+        }) = &nodes[27].op
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: poem_ir::BinaryOp::Eq,
+            z: comb_mix,
+            ..
+        }) = &nodes[30].op
+    {
+        return Some(HcGatesSpec {
+            normed: *normed,
+            streams: *streams,
+            scale: *scale,
+            base: *base,
+            stream_count: *stream_count,
+            gate_eps: *gate_eps,
+            alpha: *alpha,
+            sinkhorn: 0,
+            comb: false,
+            x: *x,
+            post_mix: *post_mix,
+            comb_mix: *comb_mix,
+        });
+    }
+    if n >= 49
+        && (n - 42).is_multiple_of(7)
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: poem_ir::BinaryOp::Div,
+            z: comb_mix,
+            ..
+        }) = &nodes[n - 5].op
+    {
+        let sinkhorn = u32::try_from((n - 42) / 7).ok()?;
+        return Some(HcGatesSpec {
+            normed: *normed,
+            streams: *streams,
+            scale: *scale,
+            base: *base,
+            stream_count: *stream_count,
+            gate_eps: *gate_eps,
+            alpha: *alpha,
+            sinkhorn,
+            comb: true,
+            x: *x,
+            post_mix: *post_scaled,
+            comb_mix: *comb_mix,
+        });
+    }
+    None
 }
 
 #[derive(Clone, Copy)]

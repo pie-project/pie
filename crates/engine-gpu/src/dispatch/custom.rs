@@ -885,6 +885,48 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             r.map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // HcGates (comb=true: 42 + 7*sinkhorn nodes; comb=false runs on loop floor)
+        if nodes.len() >= 49
+            && (nodes.len() - 42).is_multiple_of(7)
+            && let Operation::Elemwise(Elemwise::Fill { like: normed, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Binary { y: scale, .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Binary { y: base, .. }) = &nodes[3].op
+            && let Operation::Elemwise(Elemwise::Iota {
+                width: stream_count,
+                ..
+            }) = &nodes[8].op
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: gate_eps, ..
+            }) = &nodes[16].op
+            && let Operation::Elemwise(Elemwise::Fill { value: alpha, .. }) = &nodes[23].op
+            && let Operation::Elemwise(Elemwise::Binary { z: post_mix, .. }) = &nodes[24].op
+            && let Operation::Elemwise(Elemwise::Binary {
+                op: poem_ir::BinaryOp::Div,
+                z: comb_mix,
+                ..
+            }) = &nodes[nodes.len() - 5].op
+            && let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) =
+                &nodes[nodes.len() - 4].op
+            && let Operation::Elemwise(Elemwise::Cast { y: x, .. }) = &nodes[nodes.len() - 1].op
+            && let Ok(sinkhorn) = u32::try_from((nodes.len() - 42) / 7)
+        {
+            kernels_slang::elemwise::hc::gates(
+                self.ctx,
+                self.tensor(*normed),
+                self.tensor(*streams),
+                self.tensor(*scale),
+                self.tensor(*base),
+                *stream_count,
+                *gate_eps,
+                *alpha,
+                sinkhorn,
+                self.tensor(*x),
+                self.tensor(*post_mix),
+                self.tensor(*comb_mix),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

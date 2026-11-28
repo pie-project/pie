@@ -883,6 +883,54 @@ impl DispatchFused for Run<'_> {
             self.ctx().scope("fused.matmul_glu");
             return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
         }
+        // HcGates (comb=false: 35 nodes, comb=true: 42 + 7*sinkhorn nodes)
+        if let Some((
+            normed,
+            streams,
+            scale,
+            base,
+            stream_count,
+            gate_eps,
+            alpha,
+            sinkhorn,
+            comb,
+            x,
+            post_mix,
+            comb_mix,
+        )) = decode_hc_gates_xla(nodes)
+        {
+            self.ctx().scope("fused.hc_gates");
+            crate::lower::lower(self.ctx(), |l| {
+                let normed_v = l.read(self.tensor(normed))?;
+                let scale_v = l.read(self.tensor(scale))?;
+                let base_v = l.read(self.tensor(base))?;
+                let streams_v = l.read(self.tensor(streams))?;
+                let o_x = self.tensor(x);
+                let o_post_mix = self.tensor(post_mix);
+                let o_comb_mix = self.tensor(comb_mix);
+                let (v0, v1, v2) = kernels_xla::elemwise::hc::gates_with(
+                    l.f(),
+                    normed_v,
+                    streams_v,
+                    scale_v,
+                    base_v,
+                    stream_count,
+                    gate_eps,
+                    alpha,
+                    sinkhorn,
+                    comb,
+                    o_x.landing(),
+                    o_post_mix.landing(),
+                    o_comb_mix.landing(),
+                )?;
+                l.land(o_post_mix, v0)?;
+                l.land(o_comb_mix, v1)?;
+                l.land(o_x, v2)?;
+                Ok(())
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // Modulate (ScaleShift/Scale/TanhGate × optional Gather::Rows)
         if let Some((form, x, m, lanes, y)) = decode_modulate_xla(nodes) {
             self.ctx().scope("fused.modulate");
@@ -1066,6 +1114,116 @@ impl DispatchFused for Run<'_> {
         }
         Ok(false)
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_hc_gates_xla(
+    nodes: &[poem_ir::Node],
+) -> Option<(
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    u32,
+    f32,
+    f32,
+    u32,
+    bool,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+)> {
+    use poem_ir::{BinaryOp, Elemwise, Operation};
+    let n = nodes.len();
+    if n < 35 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Fill { like: normed, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: scale, .. }) = &nodes[1].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { y: base, .. }) = &nodes[3].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Iota {
+        width: stream_count,
+        ..
+    }) = &nodes[8].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill {
+        value: gate_eps, ..
+    }) = &nodes[16].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill { value: alpha, .. }) = &nodes[23].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary { z: post_scaled, .. }) = &nodes[24].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[n - 4].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y: x, .. }) = &nodes[n - 1].op else {
+        return None;
+    };
+    if n == 35
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Add,
+            z: post_mix,
+            ..
+        }) = &nodes[27].op
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Eq,
+            z: comb_mix,
+            ..
+        }) = &nodes[30].op
+    {
+        return Some((
+            *normed,
+            *streams,
+            *scale,
+            *base,
+            *stream_count,
+            *gate_eps,
+            *alpha,
+            0,
+            false,
+            *x,
+            *post_mix,
+            *comb_mix,
+        ));
+    }
+    if n >= 49
+        && (n - 42).is_multiple_of(7)
+        && let Operation::Elemwise(Elemwise::Binary {
+            op: BinaryOp::Div,
+            z: comb_mix,
+            ..
+        }) = &nodes[n - 5].op
+    {
+        let sinkhorn = u32::try_from((n - 42) / 7).ok()?;
+        return Some((
+            *normed,
+            *streams,
+            *scale,
+            *base,
+            *stream_count,
+            *gate_eps,
+            *alpha,
+            sinkhorn,
+            true,
+            *x,
+            *post_scaled,
+            *comb_mix,
+        ));
+    }
+    None
 }
 
 fn decode_modulate_xla(

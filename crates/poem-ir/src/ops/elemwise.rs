@@ -256,27 +256,6 @@ pub enum Elemwise {
         #[output(alias = k)]
         k_out: Option<ValueId>,
     },
-    HcGates {
-        #[input(F32)]
-        normed: ValueId,
-        #[input]
-        streams: ValueId,
-        #[input]
-        scale: ValueId,
-        #[input]
-        base: ValueId,
-        stream_count: u32,
-        gate_eps: f32,
-        alpha: f32,
-        sinkhorn: u32,
-        comb: bool,
-        #[output]
-        x: ValueId,
-        #[output(F32)]
-        post_mix: ValueId,
-        #[output(F32)]
-        comb_mix: ValueId,
-    },
     Sinusoid {
         #[input(F32)]
         t: ValueId,

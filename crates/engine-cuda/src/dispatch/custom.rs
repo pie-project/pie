@@ -1,6 +1,7 @@
 use poem_exec::{DispatchFused, KernelError};
 use poem_ir::{Attn, Elemwise, NormAxis, NormWeight, ValueId, Yarn};
 
+use super::cover::HcGatesSpec;
 use crate::run::Run;
 
 /// The cover symbols this backend's dispatch turns away.
@@ -129,29 +130,17 @@ impl Run<'_> {
         fold: HcFoldSpec,
         norm: HcNormSpec,
         project: HcProjectSpec,
-        gates: &Elemwise,
+        gates: HcGatesSpec,
         rmsnorm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
-        if let (
-            Elemwise::HcGates {
-                scale,
-                base,
-                gate_eps,
-                alpha,
-                sinkhorn,
-                comb: true,
-                post_mix,
-                comb_mix,
-                ..
-            },
-            Elemwise::Rmsnorm {
+        if gates.comb
+            && let Elemwise::Rmsnorm {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
                 axis: NormAxis::Row,
                 ..
-            },
-        ) = (gates, rmsnorm)
+            } = rmsnorm
             && let tuning = self.ctx().tuning()
             && (tuning.hc_mega_from()..=tuning.hc_mega_until()).contains(&self.tensor(*y).rows)
         {
@@ -166,11 +155,11 @@ impl Run<'_> {
                 hc_fn: self.tensor(project.weight),
                 stream_count: project.stream_count,
                 gate: kernels_cuda::elemwise::hc::Gate {
-                    scale: self.tensor(*scale),
-                    base: self.tensor(*base),
-                    gate_eps: *gate_eps,
-                    alpha: *alpha,
-                    sinkhorn: *sinkhorn,
+                    scale: self.tensor(gates.scale),
+                    base: self.tensor(gates.base),
+                    gate_eps: gates.gate_eps,
+                    alpha: gates.alpha,
+                    sinkhorn: gates.sinkhorn,
                 },
                 weight: self.tensor(*weight),
                 norm_eps: *eps,
@@ -180,8 +169,8 @@ impl Run<'_> {
                 seam,
                 &mut self.tensor(fold.y),
                 held,
-                &mut self.tensor(*post_mix),
-                &mut self.tensor(*comb_mix),
+                &mut self.tensor(gates.post_mix),
+                &mut self.tensor(gates.comb_mix),
                 &mut self.tensor(*y),
             )? {
                 return Ok(());
@@ -209,7 +198,7 @@ impl Run<'_> {
         &mut self,
         norm: HcNormSpec,
         project: HcProjectSpec,
-        gates: &Elemwise,
+        gates: HcGatesSpec,
         rmsnorm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
         self.pre_mix(norm, project, gates, rmsnorm)
@@ -220,7 +209,7 @@ impl Run<'_> {
         &mut self,
         norm: HcNormSpec,
         project: HcProjectSpec,
-        gates: &poem_ir::Elemwise,
+        gates: HcGatesSpec,
         rmsnorm: &poem_ir::Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
         // A prefill's rows: the one-pass projection, then the gates and the
@@ -237,7 +226,7 @@ impl Run<'_> {
                 &mut self.tensor(project.mixes),
             )?
         {
-            self.elemwise(gates)?;
+            self.hc_gates_op(gates)?;
             // The normed row lands its e4m3 1x128 operand beside it for the
             // GEMMs that read it next, where the profile says
             // (`kernel.elemwise.norm_emit`).
@@ -268,26 +257,14 @@ impl Run<'_> {
             return self.elemwise(rmsnorm);
         }
         if self.ctx().tuning().hc_tile()
-            && let (
-                poem_ir::Elemwise::HcGates {
-                    scale,
-                    base,
-                    gate_eps,
-                    alpha,
-                    sinkhorn,
-                    comb: true,
-                    post_mix,
-                    comb_mix,
-                    ..
-                },
-                poem_ir::Elemwise::Rmsnorm {
-                    weight: NormWeight::Scale(weight),
-                    eps,
-                    y,
-                    axis: NormAxis::Row,
-                    ..
-                },
-            ) = (gates, rmsnorm)
+            && gates.comb
+            && let poem_ir::Elemwise::Rmsnorm {
+                weight: NormWeight::Scale(weight),
+                eps,
+                y,
+                axis: NormAxis::Row,
+                ..
+            } = rmsnorm
             && let emits = kernels_cuda::elemwise::hc::pre_emits(
                 &self.tensor(norm.streams),
                 &self.tensor(project.weight),
@@ -305,17 +282,17 @@ impl Run<'_> {
                 project.stream_count,
                 &mut self.tensor(project.mixes),
                 kernels_cuda::elemwise::hc::Gate {
-                    scale: self.tensor(*scale),
-                    base: self.tensor(*base),
-                    gate_eps: *gate_eps,
-                    alpha: *alpha,
-                    sinkhorn: *sinkhorn,
+                    scale: self.tensor(gates.scale),
+                    base: self.tensor(gates.base),
+                    gate_eps: gates.gate_eps,
+                    alpha: gates.alpha,
+                    sinkhorn: gates.sinkhorn,
                 },
                 self.tensor(*weight),
                 *eps,
                 held,
-                &mut self.tensor(*post_mix),
-                &mut self.tensor(*comb_mix),
+                &mut self.tensor(gates.post_mix),
+                &mut self.tensor(gates.comb_mix),
                 &mut self.tensor(*y),
             )?
         {
@@ -334,7 +311,7 @@ impl Run<'_> {
             project.stream_count,
             &mut self.tensor(project.mixes),
         )?;
-        self.elemwise(gates)?;
+        self.hc_gates_op(gates)?;
         self.elemwise(rmsnorm)
     }
 
@@ -385,62 +362,64 @@ impl Run<'_> {
         self.elemwise(norm)
     }
 
+    pub(super) fn hc_gates_op(&mut self, g: HcGatesSpec) -> Result<(), kernels_cuda::Error> {
+        kernels_cuda::elemwise::hc::gates(
+            self.ctx(),
+            self.tensor(g.normed),
+            self.tensor(g.streams),
+            self.tensor(g.scale),
+            self.tensor(g.base),
+            g.stream_count,
+            g.gate_eps,
+            g.alpha,
+            g.sinkhorn,
+            g.comb,
+            &mut self.tensor(g.x),
+            &mut self.tensor(g.post_mix),
+            &mut self.tensor(g.comb_mix),
+        )
+    }
+
     pub(super) fn hc_gates_norm(
         &mut self,
-        gates: &Elemwise,
+        gates: HcGatesSpec,
         norm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
-        let (
-            Elemwise::HcGates {
-                normed,
-                streams,
-                scale,
-                base,
-                stream_count,
-                gate_eps,
-                alpha,
-                sinkhorn,
-                comb: true,
-                post_mix,
-                comb_mix,
-                ..
-            },
-            Elemwise::Rmsnorm {
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-                ..
-            },
-        ) = (gates, norm)
+        let Elemwise::Rmsnorm {
+            weight: NormWeight::Scale(weight),
+            eps,
+            y,
+            axis: NormAxis::Row,
+            ..
+        } = norm
         else {
-            self.elemwise(gates)?;
+            self.hc_gates_op(gates)?;
             return self.elemwise(norm);
         };
-        if self.ctx().tuning().hc_tile() {
+        if gates.comb && self.ctx().tuning().hc_tile() {
             let landed = kernels_cuda::elemwise::hc::gates_norm(
                 self.ctx(),
-                self.tensor(*normed),
-                self.tensor(*streams),
-                *stream_count,
+                self.tensor(gates.normed),
+                self.tensor(gates.streams),
+                gates.stream_count,
                 kernels_cuda::elemwise::hc::Gate {
-                    scale: self.tensor(*scale),
-                    base: self.tensor(*base),
-                    gate_eps: *gate_eps,
-                    alpha: *alpha,
-                    sinkhorn: *sinkhorn,
+                    scale: self.tensor(gates.scale),
+                    base: self.tensor(gates.base),
+                    gate_eps: gates.gate_eps,
+                    alpha: gates.alpha,
+                    sinkhorn: gates.sinkhorn,
                 },
                 self.tensor(*weight),
                 *eps,
-                &mut self.tensor(*post_mix),
-                &mut self.tensor(*comb_mix),
+                &mut self.tensor(gates.post_mix),
+                &mut self.tensor(gates.comb_mix),
                 &mut self.tensor(*y),
             )?;
             if landed {
                 return Ok(());
             }
         }
-        self.elemwise(gates)?;
+        self.hc_gates_op(gates)?;
         self.elemwise(norm)
     }
 
