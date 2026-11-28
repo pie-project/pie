@@ -293,6 +293,9 @@ pub struct EtaCaps {
     pub draft_mask_token: u32,
     pub draft_proposals_from: u32,
     pub has_attn_page_mask: bool,
+    /// Some engine's lanes take a shared page's room each: no cached page is
+    /// mapped into a set ([`::engine::Capabilities::pages_per_lane`]).
+    pub pages_per_lane: bool,
     pub has_lora: bool,
     pub adapter_attachments: bool,
     /// [`::engine::Capabilities::rs_snapshots`], the least of the engines'.

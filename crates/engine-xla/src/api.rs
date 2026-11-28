@@ -665,6 +665,7 @@ impl Engine for Xla {
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
             has_attn_page_mask: false,
             draft_block: drafter.map_or(0, |d| d.rows),
             draft_mask_token: drafter.map_or(0, |d| d.mask_token),

@@ -1016,15 +1016,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
             u64::from(keyed),
             page_size,
         );
-        let attach = if !shares || !cuttable || !keyable || !plain_rows(&full) || ends_no_page {
-            Attach::No
-        } else if rs_ws_ids.is_empty() {
-            Attach::Kv
-        } else if let Some(rs) = state {
-            Attach::Checkpoint(rs)
-        } else {
-            Attach::No
-        };
+        let attach = super::promote::attach_of(
+            shares && cuttable && keyable && plain_rows(&full) && !ends_no_page,
+            crate::model::model().eta_caps().pages_per_lane,
+            rs_ws_ids.is_empty(),
+            state,
+        );
         // What this pass claims to compute for others to wait on, held until
         // its last piece settles.
         let mut coalesced: Option<crate::pipeline::coalesce::ClaimGuard> = None;

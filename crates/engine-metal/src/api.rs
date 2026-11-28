@@ -831,6 +831,7 @@ impl Engine for Metal {
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),

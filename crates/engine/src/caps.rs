@@ -109,6 +109,14 @@ pub struct Capabilities {
     #[serde(default)]
     pub has_attn_page_mask: bool,
 
+    /// A page two lanes hold takes the engine's room once a lane: each
+    /// lane's rows live in room of its own on the device (a ring's seat
+    /// windows), however the runtime's pages share them. The runtime then
+    /// maps no cached page into a set: its rows are computed again into
+    /// pages of its own, so the pages it counts are the room it takes.
+    #[serde(default)]
+    pub pages_per_lane: bool,
+
     #[serde(default)]
     pub draft_block: u32,
     #[serde(default)]
