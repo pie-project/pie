@@ -475,7 +475,10 @@ impl Engine for CerebrasEngine {
                 // One a sequence the program holds, the lanes past them waiting in the runtime
                 // (lanes taking turns on one sequence's cache would replay its history each turn).
                 max_lanes: budgets.max_lanes.max(1).min(seats),
-                max_tokens: budgets.max_tokens,
+                // (a ring's step runs each lane's rows on its own seat: a seat's tokens each)
+                max_tokens: self.ring.as_ref().map_or(budgets.max_tokens, |r| {
+                    budgets.max_tokens.saturating_mul(r.seats())
+                }),
                 max_page_refs: wafer_pages.map_or(
                     ring_pages.map_or(paging.pages_per_slot, |_| model_context / page_size.max(1)),
                     |(_, pages, _)| pages,
