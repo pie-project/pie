@@ -1,5 +1,5 @@
 use poem_ir::{
-    Attn, Collective, Conv, Elemwise, Fused, Gather, Linear, Node, Operation, Sampling, Ssm,
+    Attn, Collective, Conv, Elemwise, Gather, Linear, Node, Operation, Sampling, Ssm,
 };
 
 use crate::error::KernelError;
@@ -33,8 +33,6 @@ pub trait DispatchSsm {
 }
 
 pub trait DispatchFused {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError>;
-
     /// Attempt to execute a laminar [`poem_ir::Cover`]'s same-span realizations.
     ///
     /// Return `Ok(true)` if one of `cover.candidates` handled `cover.span`, or
@@ -83,7 +81,6 @@ pub trait Dispatch:
             Operation::Collective(op) => DispatchCollective::dispatch(self, op),
             Operation::Sampling(op) => DispatchSampling::dispatch(self, op),
             Operation::Ssm(op) => DispatchSsm::dispatch(self, op),
-            Operation::Fused(op) => DispatchFused::dispatch(self, op),
             Operation::Conv(op) => DispatchConv::dispatch(self, op),
         };
         if outcome.is_ok() {

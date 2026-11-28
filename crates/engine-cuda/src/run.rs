@@ -813,6 +813,7 @@ impl<'c> Run<'c> {
 
     /// `f` with `rows` landing as their read-back ([`Run::lands_read_back`]).
     #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
     pub(crate) fn reading_back<R>(&mut self, rows: ValueId, f: impl FnOnce(&mut Self) -> R) -> R {
         let was = self.read_back.replace(Some(rows));
         let r = f(self);

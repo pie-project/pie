@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
 use crate::check::V;
-use crate::ops::{Attn, Conv, Fused, Gather, Ssm};
+use crate::ops::{Attn, Conv, Gather, Ssm};
 use crate::{Def, Guard, Operands, Operation, Trace, ValueId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,19 +474,6 @@ fn writes_cache(op: &Operation) -> bool {
                 selection: Some(_), ..
             } => false,
         },
-        Operation::Fused(op) => matches!(
-            op,
-            Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | Fused::NormRopeLastAppend { .. }
-                | Fused::PoolCompress { .. }
-                | Fused::NormRopePair { .. }
-                | Fused::QGateNormRopeAppend {
-                    intermediates: crate::ops::fused::Intermediates::Unwritten,
-                    ..
-                }
-                | Fused::Anchored { cache: Some(_), .. }
-                | Fused::Epilogue { cache: Some(_), .. }
-        ),
         Operation::Conv(op) => match op {
             Conv::Conv3d { cache, .. } => cache.is_some(),
             Conv::CacheStore { .. } => true,

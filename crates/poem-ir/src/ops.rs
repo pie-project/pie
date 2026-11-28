@@ -7,7 +7,6 @@ pub mod attn;
 pub mod collective;
 pub mod conv;
 pub mod elemwise;
-pub mod fused;
 pub mod gather;
 pub mod linear;
 pub mod sampling;
@@ -20,7 +19,6 @@ pub use elemwise::{
     ActFn, BinaryOp, Bounds, Elemwise, GateActivation, GateHeads, ModulateForm, MropeForm,
     NormAxis, NormNext, NormWeight, ResidualGate, RopeForm, RopeFreqs, Turn, Yarn,
 };
-pub use fused::{Fused, NormKind, RegionRead};
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};
 pub use sampling::Sampling;
@@ -35,7 +33,6 @@ pub enum Operation {
     Collective(Collective),
     Sampling(Sampling),
     Ssm(Ssm),
-    Fused(Fused),
     Conv(Conv),
 }
 
@@ -50,7 +47,6 @@ impl Operation {
             Collective::NAMES,
             Sampling::NAMES,
             Ssm::NAMES,
-            Fused::NAMES,
             Conv::NAMES,
         ]
         .into_iter()
@@ -73,7 +69,6 @@ impl Operation {
             Self::Collective(op) => op,
             Self::Sampling(op) => op,
             Self::Ssm(op) => op,
-            Self::Fused(op) => op,
             Self::Conv(op) => op,
         }
     }
@@ -132,11 +127,6 @@ impl From<Ssm> for Operation {
         Self::Ssm(op)
     }
 }
-impl From<Fused> for Operation {
-    fn from(op: Fused) -> Self {
-        Self::Fused(op)
-    }
-}
 impl From<Conv> for Operation {
     fn from(op: Conv) -> Self {
         Self::Conv(op)
@@ -159,7 +149,6 @@ mod tests {
             ("collective", Collective::NAMES),
             ("sampling", Sampling::NAMES),
             ("ssm", Ssm::NAMES),
-            ("fused", Fused::NAMES),
             ("conv", Conv::NAMES),
         ];
         let mut seen = std::collections::BTreeSet::new();

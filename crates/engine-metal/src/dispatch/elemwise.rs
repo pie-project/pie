@@ -1,6 +1,6 @@
 use kernels_metal::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, Fused, ModulateForm, MropeForm, Operands, RopeForm};
+use poem_ir::{Elemwise, ModulateForm, MropeForm, Operands, RopeForm, ValueId};
 use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate};
 
 use crate::run::Run;
@@ -12,44 +12,39 @@ impl DispatchElemwise for Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn fused_elemwise(&mut self, op: &Fused) -> Result<(), kernels_metal::Error> {
-        match op {
-            Fused::ResidualAddRmsnorm {
-                x,
-                y,
-                y_out: _,
-                weight,
+    pub(super) fn residual_add_rmsnorm(
+        &mut self,
+        x: ValueId,
+        y: ValueId,
+        weight: ValueId,
+        plus_one: bool,
+        eps: f32,
+        out: ValueId,
+    ) -> Result<(), kernels_metal::Error> {
+        // The normed rows' projections on the register tile read
+        // their input table as this norm lays it.
+        if let Some((table, counters)) = self.producer_table(out)? {
+            return elemwise::norm::residual_add_rmsnorm_table(
+                self.ctx(),
+                self.tensor(x)?,
+                self.tensor(y)?,
+                self.tensor(weight)?,
                 plus_one,
                 eps,
-                out,
-            } => {
-                // The normed rows' projections on the register tile read
-                // their input table as this norm lays it.
-                if let Some((table, counters)) = self.producer_table(*out)? {
-                    return elemwise::norm::residual_add_rmsnorm_table(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*y)?,
-                        self.tensor(*weight)?,
-                        *plus_one,
-                        *eps,
-                        self.tensor(*out)?,
-                        table,
-                        counters,
-                    );
-                }
-                elemwise::norm::residual_add_rmsnorm(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*y)?,
-                    self.tensor(*weight)?,
-                    *plus_one,
-                    *eps,
-                    self.tensor(*out)?,
-                )
-            }
-            _ => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+                self.tensor(out)?,
+                table,
+                counters,
+            );
         }
+        elemwise::norm::residual_add_rmsnorm(
+            self.ctx(),
+            self.tensor(x)?,
+            self.tensor(y)?,
+            self.tensor(weight)?,
+            plus_one,
+            eps,
+            self.tensor(out)?,
+        )
     }
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_metal::Error> {

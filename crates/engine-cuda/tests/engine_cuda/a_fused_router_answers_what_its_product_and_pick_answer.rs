@@ -11,7 +11,7 @@ use checkpoint::contract::ModelContract;
 use engine_cuda::{Knobs, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Fused, Linear, Operation, ParamSource, Trace};
+use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
 
 const CEILING: u32 = 256;
 /// Routed rows of bf16 planes: Qwen3-MoE's softmax, GLM-4.5-Air's biased
@@ -147,10 +147,17 @@ fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
     let trace = row.trace(Platform::Cuda);
-    let formed = poem_compiler::fuse::fuse(trace.clone(), engine_cuda::FUSIONS.iter())
-        .nodes
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
+    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
+    let formed =
+        poem_compiler::fuse::cover::annotate_rules(trace.clone(), engine_cuda::FUSIONS.iter(), &pack)
+        .covers
         .iter()
-        .filter(|node| matches!(node.op, Operation::Fused(Fused::MatmulMoeRoute { .. })))
+        .filter(|c| {
+            c.candidates
+                .iter()
+                .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
+        })
         .count();
     assert!(formed > 0, "{name}: no router folds");
 

@@ -1,14 +1,10 @@
 use poem_exec::{DispatchFused, KernelError};
-use poem_ir::{Fused, Operands};
+use poem_ir::Operands;
 
 use crate::backend::Backend;
 use crate::run::Run;
 
-impl<B: Backend> DispatchFused for Run<'_, B> {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        Err(KernelError::Unsupported { op: op.name() })
-    }
-}
+impl<B: Backend> DispatchFused for Run<'_, B> {}
 
 impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {
     fn dispatch(&mut self, op: &poem_ir::Conv) -> Result<(), KernelError> {

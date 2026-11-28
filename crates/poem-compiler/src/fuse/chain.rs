@@ -41,9 +41,8 @@ use std::collections::BTreeMap;
 use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Bounds, Def, Dim, Dtype, Elemwise, Fused, Gather, GluAct, Linear,
-    ModulateForm, Node, NormAxis, NormWeight, Operands, Operation, RegionRead, ResidualGate,
-    RopeForm, Trace, Turn, Ty, ValueId,
+    ActFn, BinaryOp, Bounds, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, ModulateForm,
+    NormAxis, NormWeight, Operands, Operation, ResidualGate, RopeForm, Trace, Turn, Ty, ValueId,
 };
 
 /// The most ops one chain holds.
@@ -98,119 +97,6 @@ pub struct Out {
 /// storage). A chain it does not serve is never folded, so an engine never
 /// meets a region it cannot launch.
 pub type Serves<'a> = &'a dyn Fn(&Region, &[In], &[Out]) -> bool;
-
-/// `trace` with each chain the row core schedules and `serves` takes
-/// replaced by one `fused.region` op, and the regions its ops name, by key
-/// ([`Region::key`]). Two chains of one region (a layer's and the next's)
-/// share one entry.
-#[must_use]
-pub fn fold(trace: Trace, serves: Serves<'_>) -> (Trace, BTreeMap<u64, Region>) {
-    let mut regions = BTreeMap::new();
-    let mut folded: Vec<(Vec<u32>, Fused)> = Vec::new();
-    for chain in chains(&trace, serves) {
-        let width = chain.region.width;
-        let reads: Vec<RegionRead> = chain
-            .ins
-            .iter()
-            .map(|input| RegionRead {
-                by: input.by.and_then(|by| {
-                    chain
-                        .ins
-                        .iter()
-                        .position(|held| held.value == by && held.each)
-                        .and_then(|k| u32::try_from(k).ok())
-                }),
-                from: input.from,
-            })
-            .collect();
-        let plain = reads.iter().all(|read| *read == RegionRead::default());
-        folded.push((
-            chain.nodes.clone(),
-            Fused::Region {
-                ins: chain.ins.iter().map(|input| input.value).collect(),
-                reads: if plain { Vec::new() } else { reads },
-                width,
-                key: chain.region.key(),
-                outs: chain.outs.iter().map(|out| out.value).collect(),
-            },
-        ));
-        regions.entry(chain.region.key()).or_insert(chain.region);
-    }
-    if folded.is_empty() {
-        return (trace, regions);
-    }
-    (super::search::compact(replace(trace, folded)), regions)
-}
-
-/// `trace` with each run's ops replaced by its op, landed where the run's
-/// last op was, under the run's guard and in the layer of its last op that
-/// has one (a fuse rule's match lands so too); the runs are apart.
-pub(super) fn replace(mut trace: Trace, runs: Vec<(Vec<u32>, Fused)>) -> Trace {
-    // Each node's run, and the run each run's last node lands.
-    let mut run_of: Vec<Option<usize>> = vec![None; trace.nodes.len()];
-    for (r, (nodes, _)) in runs.iter().enumerate() {
-        for &n in nodes {
-            run_of[n as usize] = Some(r);
-        }
-    }
-    let lasts: Vec<u32> = runs
-        .iter()
-        .map(|(nodes, _)| *nodes.last().expect("a run holds ops"))
-        .collect();
-    let layers: Vec<Option<u32>> = runs
-        .iter()
-        .map(|(nodes, _)| {
-            nodes
-                .iter()
-                .rev()
-                .find_map(|&n| trace.nodes[n as usize].layer)
-        })
-        .collect();
-    // Where each node lands: a run's ops all where its last lands.
-    let mut at_of: Vec<u32> = vec![0; trace.nodes.len()];
-    let mut landed_at = vec![0u32; runs.len()];
-    let mut next = 0u32;
-    for (n, run) in run_of.iter().enumerate() {
-        match run {
-            Some(r) if lasts[*r] as usize != n => {}
-            Some(r) => {
-                landed_at[*r] = next;
-                next += 1;
-            }
-            None => {
-                at_of[n] = next;
-                next += 1;
-            }
-        }
-    }
-    for (n, run) in run_of.iter().enumerate() {
-        if let Some(r) = run {
-            at_of[n] = landed_at[*r];
-        }
-    }
-    let mut ops: Vec<Option<Fused>> = runs.into_iter().map(|(_, op)| Some(op)).collect();
-    let mut nodes = Vec::with_capacity(next as usize);
-    for (n, node) in std::mem::take(&mut trace.nodes).into_iter().enumerate() {
-        match run_of[n] {
-            None => nodes.push(node),
-            Some(r) if lasts[r] as usize == n => nodes.push(Node {
-                op: Operation::Fused(ops[r].take().expect("a run lands once")),
-                guard: node.guard,
-                layer: layers[r],
-            }),
-            Some(_) => {}
-        }
-    }
-    for decl in &mut trace.values {
-        if let Def::Op(i) = &mut decl.def
-            && let Some(&to) = at_of.get(*i as usize)
-        {
-            *i = to;
-        }
-    }
-    trace.nodes = nodes;
-    trace
-}
 
 /// How far past a chain's first op its run is looked for.
 pub(super) const REACH: u32 = 64;
@@ -668,7 +554,6 @@ fn lowers(op: &Operation) -> bool {
             Elemwise::ResBlend { .. } => true,
             _ => false,
         },
-        Operation::Fused(Fused::ResidualAddRmsnorm { .. }) => true,
         // an embedding's rows, read by token id (a dense table, no weights
         // or scales on its rows), and one layer's row of a stacked plane
         Operation::Gather(Gather::Embed {
@@ -1345,22 +1230,6 @@ impl Builder {
                 Some(())
             }
             Operation::Linear(linear) => self.linear(linear),
-            Operation::Fused(Fused::ResidualAddRmsnorm {
-                x,
-                y,
-                y_out,
-                weight,
-                plus_one,
-                eps,
-                out,
-            }) => {
-                let h = self.push(Op::Binary(Binary::Add, self.get(*y)?, self.get(*x)?));
-                self.set(*y_out, h);
-                let n = self.rms_normed(h, *eps);
-                let o = self.scaled(n, self.get(*weight)?, *plus_one);
-                self.set(*out, o);
-                Some(())
-            }
             _ => None,
         }
     }

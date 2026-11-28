@@ -11,8 +11,7 @@ use poem_exec::fire::{
     EventId, Filter, FireDescriptor, Lane, Serve, Sink, compose, fallback, walk,
 };
 use poem_ir::{
-    Attn, Collective, Conv, Elemwise, Fused, Gather, Linear, Operands, Operation, Sampling, Ssm,
-    Trace,
+    Attn, Collective, Conv, Elemwise, Gather, Linear, Operands, Operation, Sampling, Ssm, Trace,
 };
 
 const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
@@ -82,7 +81,6 @@ fn payload(op: &Operation) -> usize {
         Operation::Collective(op) => address(op),
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
-        Operation::Fused(op) => address(op),
         Operation::Conv(op) => address(op),
     }
 }
@@ -124,11 +122,7 @@ impl DispatchCollective for MockDispatch {
         self.note(op)
     }
 }
-impl DispatchFused for MockDispatch {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        self.note(op)
-    }
-}
+impl DispatchFused for MockDispatch {}
 
 impl DispatchConv for MockDispatch {
     fn dispatch(&mut self, op: &Conv) -> Result<(), KernelError> {

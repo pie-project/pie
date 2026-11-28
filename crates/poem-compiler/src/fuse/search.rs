@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use poem::pattern::{Attr, Template};
-use poem_ir::{Def, Node, Operands, Operation, Trace, ValueId};
+use poem_ir::{Def, Operands, Operation, Trace, ValueId};
 
 use super::{Match, Rule};
 use crate::tree::{self, Tree};
@@ -159,39 +159,11 @@ pub(super) struct Binding {
     pub(super) nodes: Vec<Option<usize>>,
 }
 
-/// Every match of `rule` replaced by its fused op, scanning the trace in order
-/// and taking the first alternative that matches at each op.
-pub(super) fn apply(mut trace: Trace, rule: &Rule) -> Trace {
-    let mut uses = Uses::of(&trace);
-    let mut at = 0;
-    while at < trace.nodes.len() {
-        let found = rule
-            .shapes
-            .iter()
-            .find_map(|shape| matched(&trace, &uses, rule, shape, at).map(|b| (shape, b)));
-        match found {
-            Some((shape, binding)) => {
-                let fused = (rule.replace)(&Match {
-                    trace: &trace,
-                    shape,
-                    binding: &binding,
-                });
-                debug_assert_eq!(
-                    fused.name(),
-                    rule.kernel,
-                    "a rule forms the kernel it is listed under"
-                );
-                trace = rewrite(trace, &binding, fused);
-                uses = Uses::of(&trace);
-            }
-            None => at += 1,
-        }
-    }
-    trace
-}
-
 pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
     let p = &shape.template.trace;
+    if trace.nodes[at].op.name() != p.nodes[0].op.name() {
+        return None;
+    }
     let start = Binding {
         values: vec![None; p.values.len()],
         attrs: vec![None; shape.template.attrs.len()],
@@ -376,101 +348,4 @@ pub(super) fn keeps_order_nodes(trace: &Trace, matched: &BTreeSet<usize>) -> boo
             .all(|v| !written.contains(v) && !caches.contains(v))
             && aliases.iter().all(|(_, into)| !read.contains(into))
     })
-}
-
-fn rewrite(mut trace: Trace, b: &Binding, fused: poem_ir::Fused) -> Trace {
-    let matched: BTreeSet<usize> = b.nodes.iter().flatten().copied().collect();
-    let last = *matched.last().expect("a match holds at least one op");
-    let guard = trace.nodes[last].guard.clone();
-    let layer = matched.iter().rev().find_map(|&m| trace.nodes[m].layer);
-    let mut landed = Vec::with_capacity(trace.nodes.len());
-    let mut nodes = Vec::with_capacity(trace.nodes.len());
-    let mut at = None;
-    for (i, node) in std::mem::take(&mut trace.nodes).into_iter().enumerate() {
-        if i == last {
-            at = Some(nodes.len() as u32);
-            nodes.push(Node {
-                op: Operation::Fused(fused.clone()),
-                guard: guard.clone(),
-                layer,
-            });
-        } else if !matched.contains(&i) {
-            landed.push(Some(nodes.len() as u32));
-            nodes.push(node);
-            continue;
-        }
-        landed.push(None);
-    }
-    let at = at.expect("the last matched op is in the trace");
-    for decl in &mut trace.values {
-        if let Def::Op(i) = &mut decl.def
-            && *i != UNCLAIMED
-        {
-            *i = landed[*i as usize].unwrap_or(at);
-        }
-    }
-    trace.nodes = nodes;
-    trace
-}
-
-/// Drops the values a fused op computes inside itself and no longer writes,
-/// renumbering the rest.
-pub(super) fn compact(mut trace: Trace) -> Trace {
-    let mut outs = Vec::new();
-    let written: Vec<BTreeSet<ValueId>> = trace
-        .nodes
-        .iter()
-        .map(|node| {
-            outs.clear();
-            node.op.outputs(&mut outs);
-            outs.iter().copied().collect()
-        })
-        .collect();
-    let keep: Vec<bool> = trace
-        .values
-        .iter()
-        .enumerate()
-        .map(|(v, decl)| match decl.def {
-            Def::Op(i) => written
-                .get(i as usize)
-                .is_none_or(|outs| outs.contains(&ValueId(v as u32))),
-            _ => true,
-        })
-        .collect();
-    if keep.iter().all(|k| *k) {
-        return trace;
-    }
-    let mut renumbered = Vec::with_capacity(keep.len());
-    let mut next = 0u32;
-    for k in &keep {
-        renumbered.push(k.then(|| {
-            next += 1;
-            ValueId(next - 1)
-        }));
-    }
-    let f = |v: ValueId| {
-        renumbered[v.0 as usize].unwrap_or_else(|| panic!("value {} is gone but still read", v.0))
-    };
-    trace.values = std::mem::take(&mut trace.values)
-        .into_iter()
-        .zip(&keep)
-        .filter(|(_, k)| **k)
-        .map(|(mut decl, _)| {
-            if let Def::Merge(arms) = &mut decl.def {
-                for (arm, _) in arms {
-                    *arm = f(*arm);
-                }
-            }
-            decl
-        })
-        .collect();
-    for node in &mut trace.nodes {
-        node.op = tree::remap(&node.op, &f);
-    }
-    for output in &mut trace.outputs {
-        for v in output.values_mut() {
-            *v = f(*v);
-        }
-    }
-    trace
 }

@@ -510,10 +510,6 @@ impl Run<'_> {
         match &self.nodes().get(node as usize)?.op {
             poem_ir::Operation::Ssm(Ssm::GdnGates {
                 ba, dt_bias, a_log, ..
-            })
-            // The fused decode step's gate prep, run as its primitives.
-            | poem_ir::Operation::Fused(poem_ir::Fused::GdnStep {
-                ba, dt_bias, a_log, ..
             }) => Some((*ba, *dt_bias, *a_log)),
             _ => None,
         }
@@ -593,7 +589,7 @@ impl Run<'_> {
     /// fire's steps reads it, by stream order alone. Each layer's state once,
     /// whichever of its decode ops names it.
     pub(crate) fn fold_groups_ahead(&self) -> Result<(), kernels_cuda::Error> {
-        use poem_ir::{Fused, Operation};
+        use poem_ir::Operation;
         let mut folded: Vec<ValueId> = Vec::new();
         let mut first = |state: ValueId| {
             let new = !folded.contains(&state);
@@ -639,34 +635,6 @@ impl Run<'_> {
                         (*k_heads, *v_heads, *k_dim, *v_dim),
                         *y,
                     )?;
-                }
-                Operation::Fused(Fused::GdnStep {
-                    qkv,
-                    conv_state,
-                    conv_width,
-                    dilation,
-                    ba,
-                    dt_bias,
-                    a_log,
-                    state,
-                    k_heads,
-                    v_heads,
-                    k_dim,
-                    v_dim,
-                    y,
-                    ..
-                }) => {
-                    if first(*conv_state) {
-                        self.conv1d_group_fold(*qkv, *conv_state, *conv_width, *dilation)?;
-                    }
-                    if first(*state) {
-                        self.gated_delta_group_fold(
-                            (*ba, *dt_bias, *a_log),
-                            *state,
-                            (*k_heads, *v_heads, *k_dim, *v_dim),
-                            *y,
-                        )?;
-                    }
                 }
                 Operation::Ssm(Ssm::Kda {
                     mixed,
@@ -1316,7 +1284,7 @@ impl Run<'_> {
 /// fold.
 pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<kernels_cuda::ssm::FoldKernel> {
     use kernels_cuda::ssm::FoldKernel;
-    use poem_ir::{Fused, Operation};
+    use poem_ir::Operation;
     let mut folds = Vec::new();
     let mut add = |fold: FoldKernel| {
         if !folds.contains(&fold) {
@@ -1327,10 +1295,6 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<kernels_cuda::ssm::Fold
         match &node.op {
             Operation::Ssm(Ssm::CausalConv1d { .. }) => add(FoldKernel::Conv1d),
             Operation::Ssm(Ssm::GatedDelta { .. }) => add(FoldKernel::GatedDelta),
-            Operation::Fused(Fused::GdnStep { .. }) => {
-                add(FoldKernel::Conv1d);
-                add(FoldKernel::GatedDelta);
-            }
             Operation::Ssm(Ssm::Kda { head_dim, .. }) => add(FoldKernel::Kda {
                 head_dim: *head_dim,
             }),

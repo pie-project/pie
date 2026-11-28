@@ -30,7 +30,7 @@ use checkpoint::contract::ModelContract;
 use engine_cuda::{Knobs, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Fused, Linear, Operation, ParamSource, Trace};
+use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
 
 const CEILING: u32 = 256;
 /// Routed rows of bf16 planes: Qwen3-MoE's softmax router, GLM-4.5-Air's
@@ -305,16 +305,21 @@ fn check(name: &str, mega_takes: bool, device: &str) {
         }
     };
     let trace = row.trace(Platform::Cuda);
-    let fused = poem_compiler::fuse::fuse(trace.clone(), engine_cuda::FUSIONS.iter());
-    let formed = |which: fn(&Fused) -> bool| {
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
+    let fused =
+        poem_compiler::fuse::cover::annotate_rules(trace.clone(), engine_cuda::FUSIONS.iter(), &pack);
+    let formed = |sym: &str| {
+        let Some(b) = pack.by_symbol(sym) else {
+            return 0u64;
+        };
         fused
-            .nodes
+            .covers
             .iter()
-            .filter(|node| matches!(&node.op, Operation::Fused(op) if which(op)))
+            .filter(|c| c.candidates.iter().any(|cand| cand.binding == Binding::Pack(b.id)))
             .count() as u64
     };
-    let routers = formed(|op| matches!(op, Fused::MatmulMoeRoute { .. }));
-    let megas = formed(|op| matches!(op, Fused::MoeMega { .. }));
+    let routers = formed("fused.matmul_moe_route");
+    let megas = formed("fused.moe_mega");
     assert!(
         routers > 0 && megas > 0,
         "{name}: {routers} routers and {megas} mega-MoEs fold"

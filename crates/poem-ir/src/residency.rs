@@ -18,7 +18,7 @@
 //! of the rest stays resident with the rest.
 
 use crate::Operands;
-use crate::ops::{Fused, Gather, Linear, Operation};
+use crate::ops::{Gather, Linear, Operation};
 use crate::trace::{ParamPlacement, Trace};
 use crate::value::{BIASES, Def, Dim, GLOBAL_SCALES, INPUT_SCALES, SCALES, Ty, ValueId};
 
@@ -285,18 +285,6 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
     };
     match op {
         Operation::Linear(op) => linear(sink, op),
-        Operation::Fused(
-            Fused::MoeSelectGlu { select, .. }
-            | Fused::MoeExperts { select, .. }
-            | Fused::MoeMega { select, .. },
-        ) => {
-            linear(sink, select);
-            if let Operation::Fused(Fused::MoeExperts { down, .. } | Fused::MoeMega { down, .. }) =
-                op
-            {
-                linear(sink, down);
-            }
-        }
         Operation::Gather(Gather::Embed {
             ids,
             weights: None,

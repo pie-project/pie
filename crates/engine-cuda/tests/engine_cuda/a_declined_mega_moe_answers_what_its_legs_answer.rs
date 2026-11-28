@@ -10,7 +10,7 @@ use checkpoint::contract::ModelContract;
 use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Fused, Operation, ParamSource, Trace};
+use poem_ir::{Binding, ParamSource, Trace};
 
 /// Rows whose routed MLPs the mega-MoE forms: GLM's bf16 banks under the
 /// weighted sum.
@@ -128,13 +128,19 @@ fn a_declined_mega_moe_answers_what_its_legs_answer() {
         let row = poem_compiler::catalog::deployment(name)
             .unwrap_or_else(|| panic!("`{name}` is listed"));
         let trace = row.trace(Platform::Cuda);
-        let fused = poem_compiler::fuse::fuse(trace.clone(), engine_cuda::FUSIONS.iter());
+        let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
+        let fused = poem_compiler::fuse::cover::annotate_rules(
+            trace.clone(),
+            engine_cuda::FUSIONS.iter(),
+            &pack,
+        );
+        let mega_id = pack.by_symbol("fused.moe_mega").map(|b| b.id);
         assert!(
-            fused
-                .nodes
+            fused.covers.iter().any(|c| c
+                .candidates
                 .iter()
-                .any(|node| matches!(node.op, Operation::Fused(Fused::MoeMega { .. }))),
-            "{name}: the mega-MoE forms"
+                .any(|cand| mega_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+            "{name}: the mega-MoE cover forms"
         );
         let dir = std::env::temp_dir().join(format!(
             "pie-mega-{}-{}",

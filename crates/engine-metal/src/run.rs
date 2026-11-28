@@ -445,7 +445,7 @@ impl<'c> Run<'c> {
     /// producer of `value` then lays the tile's input table with that many
     /// zeroed, and the projections read it. A fused MLP's gate-up is one.
     pub(crate) fn register_readers(&self, value: ValueId) -> Option<u32> {
-        use poem_ir::{Fused, Linear, Operation};
+        use poem_ir::{Linear, Operation};
         self.readers_of(value)
             .iter()
             .filter_map(|&at| match &self.nodes.get(at as usize)?.op {
@@ -468,14 +468,6 @@ impl<'c> Run<'c> {
                     },
                 ) if *act == value => {
                     self.register_counters(value, *w, self.tensor(*y).ok()?.width)
-                }
-                Operation::Fused(Fused::MatmulSwigluMatmul {
-                    act,
-                    gate_up,
-                    packed,
-                    ..
-                }) if *act == value => {
-                    self.register_counters(value, *gate_up, self.tensor(*packed).ok()?.width)
                 }
                 _ => None,
             })
@@ -962,7 +954,7 @@ impl<'c> Run<'c> {
         columns: u32,
     ) -> Option<SharedTile> {
         use kernels_metal::linear::moe;
-        use poem_ir::{Fused, Linear, Operation};
+        use poem_ir::{Linear, Operation};
         if !self.walks_in_turn(fold_at, fold_at + 3) {
             return None;
         }
@@ -971,17 +963,7 @@ impl<'c> Run<'c> {
                 .get((fold_at + n) as usize)
                 .filter(|node| node.guard == fold.guard)
         };
-        // Non-destructive Cover trace keeps primitive [Matmul, Glu, Matmul];
-        // also accept legacy single-node Fused::MatmulSwigluMatmul during transition.
         let (act, gate_up, down, intermediate, y, next) = match &at(1)?.op {
-            Operation::Fused(Fused::MatmulSwigluMatmul {
-                act,
-                gate_up,
-                down,
-                intermediate,
-                y,
-                ..
-            }) => (*act, *gate_up, *down, *intermediate, *y, 2u32),
             Operation::Linear(Linear::Matmul {
                 act,
                 w: gate_up,

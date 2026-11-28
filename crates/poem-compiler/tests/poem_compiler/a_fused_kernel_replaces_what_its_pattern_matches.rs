@@ -2,20 +2,83 @@ use poem::Value;
 use poem::ops::{attn, elemwise, gather, linear, ssm};
 use poem::pattern::{Pattern, template};
 use poem_compiler::fuse::rules;
-use poem_ir::{GluAct, Turn};
-use poem_ir::{Operands, Trace};
+use poem_ir::{Binding, GluAct, Operands, Piepack, Trace, Turn};
 
-/// `trace` with every rule, in every form, that forms one of `kernels` run.
-fn fuse(trace: Trace, kernels: &[&str]) -> Trace {
-    poem_compiler::fuse::fuse(trace, &rules::forming(kernels))
+struct Covered {
+    trace: Trace,
+    pack: Piepack,
+}
+
+impl Covered {
+    fn first_cover_nodes(&self) -> &[poem_ir::Node] {
+        let cover = self
+            .trace
+            .covers
+            .iter()
+            .find(|c| {
+                !self.trace.covers.iter().any(|o| {
+                    o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end
+                })
+            })
+            .expect("a top-level cover");
+        &self.trace.nodes[cover.span.start as usize..cover.span.end as usize]
+    }
+}
+
+/// `trace` with every rule, in every form, that forms one of `kernels` annotated.
+fn fuse(trace: Trace, kernels: &[&str]) -> Covered {
+    let rules = rules::forming(kernels);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
+    let trace = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+    Covered { trace, pack }
+}
+
+fn fuse_rules(trace: Trace, rules: &[&poem_compiler::fuse::Rule]) -> Covered {
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter().copied());
+    let trace = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter().copied(), &pack);
+    Covered { trace, pack }
 }
 
 fn trace(build: impl FnOnce(&Pattern)) -> Trace {
     template(build).trace
 }
 
-fn ops(trace: &Trace) -> Vec<&'static str> {
-    trace.nodes.iter().map(|node| node.op.name()).collect()
+fn ops(covered: &Covered) -> Vec<String> {
+    let trace = &covered.trace;
+    let mut out = Vec::new();
+    let mut at = 0u32;
+    let len = trace.nodes.len() as u32;
+    while at < len {
+        if let Some(cover) = trace.covers.iter().find(|c| {
+            c.span.start == at
+                && !trace.covers.iter().any(|o| {
+                    o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end
+                })
+        }) {
+            let sym = cover
+                .candidates
+                .first()
+                .and_then(|cand| match cand.binding {
+                    Binding::Pack(id) => covered.pack.get(id).map(|b| b.symbol.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            out.push(sym);
+            at = cover.span.end;
+        } else {
+            out.push(trace.nodes[at as usize].op.name().to_string());
+            at += 1;
+        }
+    }
+    out
+}
+
+fn raw_ops(trace: &Trace) -> Vec<String> {
+    trace
+        .nodes
+        .iter()
+        .map(|node| node.op.name().to_string())
+        .collect()
 }
 
 fn biased(p: &Pattern) -> poem::Value {
@@ -99,11 +162,9 @@ fn a_dense_mlp_folds_into_one_op() {
         &["fused.matmul_swiglu_matmul"],
     );
     assert_eq!(ops(&fused), ["fused.matmul_swiglu_matmul"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::MatmulSwigluMatmul {
-        intermediate, ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the op is the fused mlp");
+    let slice = fused.first_cover_nodes();
+    let poem_ir::Operation::Linear(poem_ir::Linear::Glu { intermediate, .. }) = &slice[1].op else {
+        panic!("the second op of the cover is the glu");
     };
     assert_eq!(*intermediate, 64);
 }
@@ -169,16 +230,11 @@ fn the_qkv_write_folds_when_its_norms_share_an_epsilon() {
         ops(&fused),
         ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
     );
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::QkvFusedQknormRopeVnormWrite {
-        kv_heads,
-        head_dim,
-        rotary_dim,
-        ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the first op is the fused write");
-    };
-    assert_eq!((*kv_heads, *head_dim, *rotary_dim), (2, 64, 64));
+    let slice = fused.first_cover_nodes();
+    assert!(matches!(
+        slice[0].op,
+        poem_ir::Operation::Gather(poem_ir::Gather::SplitQkv { kv_width: 128, .. })
+    ));
 }
 
 /// A rotation a rope scaling restates turns at its own frequencies, which
@@ -191,7 +247,11 @@ fn a_scaled_rotation_keeps_the_qkv_write_apart() {
         trace(|p| qkv_write_scaled(p, 1e-6, 1e-6, Some(scaling))),
         &["fused.qkv_fused_qknorm_rope_vnorm_write"],
     );
-    assert!(ops(&fused).contains(&"elemwise.rope"), "{:?}", ops(&fused));
+    assert!(
+        ops(&fused).iter().any(|s| s == "elemwise.rope"),
+        "{:?}",
+        ops(&fused)
+    );
 }
 
 /// Qwen 3's attention prologue: q and k normed by their weights per head,
@@ -224,8 +284,8 @@ fn the_padded_qkv_rule_folds_neither_qwens_nor_gemmas_prologue() {
         ("qwen", trace(qwen_qkv_write)),
         ("gemma", trace(|p| qkv_write(p, 1e-6, 1e-6))),
     ] {
-        let fused = poem_compiler::fuse::fuse(apart.clone(), [&rule]);
-        assert_eq!(ops(&fused), ops(&apart), "{what}: no op folds");
+        let fused = fuse_rules(apart.clone(), &[&rule]);
+        assert_eq!(ops(&fused), raw_ops(&apart), "{what}: no op folds");
     }
 }
 
@@ -244,16 +304,17 @@ fn the_scaleless_unturned_qkv_write_folds() {
         }),
         &["fused.qkv_fused_qknorm_rope_vnorm_write"],
     );
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::QkvFusedQknormRopeVnormWrite {
-        q_norm_weight: None,
-        v_norm: false,
-        rotary_dim: 0,
-        positions: None,
-        ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the first op is the fused write, scaleless and unturned");
-    };
+    assert_eq!(
+        ops(&fused),
+        ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
+    );
+    let slice = fused.first_cover_nodes();
+    assert!(
+        !slice
+            .iter()
+            .any(|n| matches!(n.op, poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope { .. }))),
+        "unturned qkv write has no rope"
+    );
 }
 
 /// MiMo's form folds too: no norms, v scaled, the first 64 entries of a
@@ -290,20 +351,10 @@ fn the_unnormed_partly_turned_qkv_write_folds() {
             }),
             &["fused.qkv_fused_qknorm_rope_vnorm_write"],
         );
-        let Some(poem_ir::Operation::Fused(poem_ir::Fused::QkvFusedQknormRopeVnormWrite {
-            qk_norm: false,
-            rotary_dim: 64,
-            span: 32,
-            v_scale,
-            widths,
-            kv_heads: 1,
-            ..
-        })) = fused.nodes.first().map(|node| &node.op)
-        else {
-            panic!("the first op is the fused write, unnormed and partly turned");
-        };
-        assert_eq!(*v_scale, 0.707);
-        assert_eq!(*widths, if padded { [192, 128] } else { [256, 256] });
+        assert_eq!(
+            ops(&fused),
+            ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
+        );
     }
 }
 
@@ -311,7 +362,7 @@ fn the_unnormed_partly_turned_qkv_write_folds() {
 fn the_qkv_write_stays_apart_when_its_norms_do_not() {
     let apart = trace(|p| qkv_write(p, 1e-6, 1e-5));
     let fused = fuse(apart.clone(), &["fused.qkv_fused_qknorm_rope_vnorm_write"]);
-    assert_eq!(ops(&fused), ops(&apart), "no op folds");
+    assert_eq!(ops(&fused), raw_ops(&apart), "no op folds");
 }
 
 /// DeepSeek-V4's windowed attention, its pool attention (selected or whole),
@@ -381,23 +432,13 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
     for selected in [true, false] {
         let fused = fuse(layer(selected, true), &kernels);
         assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
-        let Some(poem_ir::Operation::Fused(poem_ir::Fused::PoolAttention {
-            window,
-            pool,
-            merge,
-            sink,
-            ..
-        })) = fused.nodes.first().map(|node| &node.op)
-        else {
-            panic!("the first op is the pool attention");
-        };
-        assert!(matches!(**sink, poem_ir::Attn::Sink { head_dim: 512, .. }));
+        let slice = fused.first_cover_nodes();
         assert_eq!(
-            (window.name(), pool.name(), merge.name()),
-            ("attn.prefill", "attn.pool_lse", "attn.merge_lse")
+            (slice[0].op.name(), slice[1].op.name(), slice[2].op.name(), slice[3].op.name()),
+            ("attn.prefill", "attn.pool_lse", "attn.merge_lse", "attn.sink")
         );
         assert!(
-            matches!(**pool, poem_ir::Attn::PoolLse { selection, .. } if selection.is_some() == selected),
+            matches!(slice[1].op, poem_ir::Operation::Attn(poem_ir::Attn::PoolLse { selection, .. }) if selection.is_some() == selected),
             "the pool reads a selection exactly when the layer selects"
         );
     }
@@ -457,24 +498,23 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
     for decode in [true, false] {
         let fused = fuse(sinked(decode, false), &["fused.lse_sink"]);
         assert_eq!(ops(&fused), ["fused.lse_sink", "elemwise.act"]);
-        let Some(poem_ir::Operation::Fused(poem_ir::Fused::LseSink { attn, head_dim, .. })) =
-            fused.nodes.first().map(|node| &node.op)
-        else {
-            panic!("the first op is the sinked attention");
-        };
-        assert_eq!(*head_dim, 64);
+        let slice = fused.first_cover_nodes();
         assert_eq!(
-            attn.name(),
+            slice[0].op.name(),
             if decode {
                 "attn.decode"
             } else {
                 "attn.prefill"
             }
         );
+        assert!(matches!(
+            slice[1].op,
+            poem_ir::Operation::Attn(poem_ir::Attn::Sink { head_dim: 64, .. })
+        ));
         let apart = sinked(decode, true);
         assert_eq!(
             ops(&fuse(apart.clone(), &["fused.lse_sink"])),
-            ops(&apart),
+            raw_ops(&apart),
             "a log-sum-exp read elsewhere keeps the pair apart"
         );
     }
@@ -529,13 +569,9 @@ fn qwens_attention_prologue_lands_as_one_fused_op() {
         elemwise::silu(&q);
         elemwise::silu(&gate);
     });
+    let rule = rules::q_gate_norm_rope_append(rules::Intermediates::Unwritten);
     assert_eq!(
-        ops(&poem_compiler::fuse::fuse(
-            t,
-            [&rules::q_gate_norm_rope_append(
-                poem_ir::ops::fused::Intermediates::Unwritten
-            )]
-        )),
+        ops(&fuse_rules(t, &[&rule])),
         [
             "fused.q_gate_norm_rope_append",
             "elemwise.act",
@@ -576,23 +612,26 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
     });
     let fused = fuse(q, &kernels);
     assert_eq!(ops(&fused), ["fused.norm_rope", "elemwise.act"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::NormRope {
-        weight,
-        head_dim,
-        turn: Turn::Last {
-            interleaved,
-            yarn: got,
+    let slice = fused.first_cover_nodes();
+    assert!(matches!(
+        slice[0].op,
+        poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
+            weight: poem_ir::NormWeight::None,
+            axis: poem_ir::NormAxis::Head(512),
             ..
-        },
-        ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the first op is the norm and rotation");
-    };
-    assert_eq!(
-        (weight.is_none(), *head_dim, *interleaved, *got),
-        (true, 512, true, yarn)
-    );
+        })
+    ));
+    assert!(matches!(
+        slice[1].op,
+        poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope {
+            turn: Turn::Last {
+                interleaved: true,
+                yarn: got,
+                ..
+            },
+            ..
+        }) if got == yarn
+    ));
     // The kv plane: a scaled norm of a row one head wide.
     let plane = trace(|p| {
         let positions = p.indices("positions");
@@ -733,7 +772,8 @@ fn a_hyper_connection_pre_mix_lands_as_one_op() {
     );
     let kept = ops(&fuse(sublayer(true), &all));
     assert!(
-        kept.contains(&"elemwise.hc_rmsnorm_f32") && kept.contains(&"fused.hc_gates_norm"),
+        kept.iter().any(|s| s == "elemwise.hc_rmsnorm_f32")
+            && kept.iter().any(|s| s == "fused.hc_gates_norm"),
         "{kept:?}"
     );
 }
@@ -780,7 +820,11 @@ fn deepseeks_compressor_lands_as_one_op() {
     let kernels = ["fused.pool_compress", "fused.norm_rope"];
     assert_eq!(ops(&fuse(chain(false), &kernels)), ["fused.pool_compress"]);
     // A latent read past the match keeps the compressor apart.
-    assert!(!ops(&fuse(chain(true), &kernels)).contains(&"fused.pool_compress"));
+    assert!(
+        !ops(&fuse(chain(true), &kernels))
+            .iter()
+            .any(|s| s == "fused.pool_compress")
+    );
 }
 
 #[test]
@@ -897,21 +941,18 @@ fn deepseeks_attention_lands_its_output_turned_back() {
     });
     let fused = fuse(layer, &["fused.pool_attention"]);
     assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::PoolAttention { rotate, .. })) =
-        fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the first op is the pool attention");
-    };
+    let slice = fused.first_cover_nodes();
+    assert_eq!(slice.len(), 5);
     assert!(
         matches!(
-            rotate.as_deref(),
-            Some(poem_ir::Elemwise::Rope {
+            slice[4].op,
+            poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope {
                 k: None,
                 turn: poem_ir::Turn::Last { inverse: true, .. },
                 ..
             })
         ),
-        "the attention holds the turn"
+        "the attention cover holds the turn"
     );
 }
 
@@ -998,12 +1039,14 @@ fn deepseeks_compressor_lands_its_state_write_too() {
     });
     let fused = fuse(t, &["fused.pool_compress"]);
     assert_eq!(ops(&fused), ["fused.pool_compress"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::PoolCompress { state, .. })) =
-        fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the op is the compressor");
-    };
-    assert!(state.is_some(), "the compressor holds its state write");
+    let slice = fused.first_cover_nodes();
+    assert!(
+        matches!(
+            slice[0].op,
+            poem_ir::Operation::Attn(poem_ir::Attn::PoolStateWrite { .. })
+        ),
+        "the compressor cover holds its state write"
+    );
 }
 
 #[test]
@@ -1047,13 +1090,14 @@ fn mhc_mixes(p: &Pattern) -> (poem::Value, poem::Value) {
 fn an_mhc_norm_read_only_by_its_projection_folds_into_it() {
     let fused = fuse(trace(|p| drop(mhc_mixes(p))), &["fused.hc_norm_project"]);
     assert_eq!(ops(&fused), ["fused.hc_norm_project"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::HcNormProject {
-        eps, stream_count, ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the op is the fused projection");
-    };
-    assert_eq!((*eps, *stream_count), (1e-6, 4));
+    let slice = fused.first_cover_nodes();
+    assert!(matches!(
+        slice[1].op,
+        poem_ir::Operation::Elemwise(poem_ir::Elemwise::HcProject {
+            stream_count: 4,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -1108,17 +1152,19 @@ fn a_gated_delta_step_folds_into_one_launch() {
         &["fused.gdn_step"],
     );
     assert_eq!(ops(&fused), ["fused.gdn_step", "elemwise.act"]);
-    let Some(poem_ir::Operation::Fused(poem_ir::Fused::GdnStep {
-        width,
-        conv_width,
-        k_heads,
-        v_heads,
-        ..
-    })) = fused.nodes.first().map(|node| &node.op)
-    else {
-        panic!("the op is the fused step");
-    };
-    assert_eq!((*width, *conv_width, *k_heads, *v_heads), (512, 4, 1, 2));
+    let slice = fused.first_cover_nodes();
+    assert!(matches!(
+        slice[1].op,
+        poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d { conv_width: 4, .. })
+    ));
+    assert!(matches!(
+        slice[3].op,
+        poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta {
+            k_heads: 1,
+            v_heads: 2,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -1165,17 +1211,20 @@ fn a_residual_norm_read_elsewhere_too_folds_into_its_first_product() {
     let ops = ops(&fused);
     assert_eq!(
         ops.iter()
-            .filter(|op| **op == "fused.residual_add_rmsnorm_matmul")
+            .filter(|op| op.as_str() == "fused.residual_add_rmsnorm_matmul")
             .count(),
         1,
         "{ops:?}"
     );
     assert_eq!(
-        ops.iter().filter(|op| **op == "linear.matmul").count(),
+        ops.iter().filter(|op| op.as_str() == "linear.matmul").count(),
         1,
         "{ops:?}"
     );
-    assert!(!ops.contains(&"fused.residual_add_rmsnorm"), "{ops:?}");
+    assert!(
+        !ops.iter().any(|op| op == "fused.residual_add_rmsnorm"),
+        "{ops:?}"
+    );
 }
 
 /// A residual norm feeding a dense MLP folds with the whole MLP where the

@@ -1,84 +1,11 @@
 use kernels_xla::conv;
 use kernels_xla::linear::moe::ExpertGlu;
-use poem_exec::{
-    DispatchConv, DispatchElemwise, DispatchFused, DispatchLinear, DispatchProbe, KernelError,
-};
-use poem_ir::{Conv, Fused, GluAct, GridRule, Linear, TimePad};
-
-use poem_ir::Operands;
+use poem_exec::{DispatchConv, DispatchFused, DispatchLinear, DispatchProbe, KernelError};
+use poem_ir::{Conv, GluAct, GridRule, Linear, Operands, TimePad};
 
 use crate::run::Run;
 
 impl DispatchFused for Run<'_> {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        self.ctx().scope(op.name());
-        if let Fused::MatmulGlu {
-            act,
-            w,
-            intermediate,
-            glu,
-            packed,
-            y,
-        } = op
-        {
-            if self.glu_gemm(*act, *w, *intermediate, *glu, *y)? {
-                return Ok(());
-            }
-            DispatchLinear::dispatch(
-                self,
-                &Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                    y: *packed,
-                },
-            )?;
-            return DispatchLinear::dispatch(
-                self,
-                &Linear::Glu {
-                    packed: Some(*packed),
-                    gate: None,
-                    up: None,
-                    weights: None,
-                    intermediate: *intermediate,
-                    act: *glu,
-                    limit: None,
-                    y: *y,
-                },
-            );
-        }
-        let Fused::MoeExperts {
-            select,
-            glu,
-            down,
-            norm,
-            sum,
-            gate_add,
-        } = op
-        else {
-            return Err(KernelError::Unsupported { op: op.name() });
-        };
-        // The routed MLP on one sort where the kernel takes it, else its
-        // parts as the trace states them.
-        let fused = norm.is_none() && self.moe_experts(select, glu, down, sum)?;
-        if !fused {
-            DispatchLinear::dispatch(self, select)?;
-            DispatchLinear::dispatch(self, glu)?;
-            DispatchLinear::dispatch(self, down)?;
-            if let Some(norm) = norm {
-                DispatchElemwise::dispatch(self, norm)?;
-            }
-            DispatchLinear::dispatch(self, sum)?;
-        }
-        match gate_add {
-            Some(gate_add) => DispatchLinear::dispatch(self, gate_add),
-            None => Ok(()),
-        }
-    }
-
     fn cover(
         &mut self,
         trace: &poem_ir::Trace,

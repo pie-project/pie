@@ -10,8 +10,9 @@ use kernels_ir::skeleton::round_bf16;
 use kernels_ir::{Anchored, Input, Layout};
 use poem::ops::{attn, elemwise, linear};
 use poem::pattern::{Pattern, template};
-use poem_compiler::fuse::anchor::{Anchor, anchors, fold};
-use poem_ir::{Dtype, Fused, GluAct, Operation, Trace};
+use poem_compiler::fuse::anchor::{Anchor, anchors};
+use poem_compiler::fuse::cover::annotate_anchors;
+use poem_ir::{Binding, Dtype, GluAct, Trace};
 
 const K: u64 = 32;
 const N: u64 = 16;
@@ -168,16 +169,19 @@ fn a_fold_lands_one_op_where_the_backend_serves_it() {
         let _ = elemwise::add_bias(&p.weight("bias", [N]), &y);
     };
     let t = trace(build);
-    let (folded, held) = fold(t.clone(), &all);
-    assert_eq!(folded.nodes.len(), 1);
-    let Operation::Fused(Fused::Anchored { ins, key, outs, .. }) = &folded.nodes[0].op else {
-        panic!("{:?}", folded.nodes[0].op);
+    let (folded, held) = annotate_anchors(t.clone(), &all);
+    assert_eq!(folded.nodes.len(), t.nodes.len(), "primitives kept intact");
+    assert_eq!(folded.covers.len(), 1);
+    let cover = &folded.covers[0];
+    let Binding::SynthAnchored(key) = cover.candidates[0].binding else {
+        panic!("{:?}", cover.candidates);
     };
-    assert_eq!((ins.len(), outs.len()), (1, 1));
-    assert!(held.contains_key(key));
-    // One the backend does not serve keeps its ops.
-    let (kept, none) = fold(t.clone(), &|_, _, _| false);
+    assert_eq!((cover.ins.len(), cover.outs.len()), (3, 1));
+    assert!(held.contains_key(&key));
+    // One the backend does not serve leaves no cover.
+    let (kept, none) = annotate_anchors(t.clone(), &|_, _, _| false);
     assert!(none.is_empty());
+    assert!(kept.covers.is_empty());
     assert_eq!(kept.nodes.len(), t.nodes.len());
 }
 
@@ -356,13 +360,20 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
             }),
         ]
     );
-    // The fold: one op, the cache its input, nothing past it but q.
-    let (folded, _) = fold(t, &all);
-    assert_eq!(folded.nodes.len(), 1, "{:#?}", folded.nodes);
+    // The annotation: one SynthAnchored cover with cache metadata, primitives kept intact.
+    let (folded, _) = annotate_anchors(t, &all);
+    assert_eq!(folded.covers.len(), 1, "{:#?}", folded.covers);
     assert!(matches!(
-        folded.nodes[0].op,
-        Operation::Fused(Fused::Anchored { cache: Some(_), .. })
+        folded.covers[0].candidates[0].binding,
+        Binding::SynthAnchored(_)
     ));
+    assert!(
+        folded.covers[0].candidates[0]
+            .synth
+            .as_ref()
+            .and_then(|s| s.cache)
+            .is_some()
+    );
 }
 
 /// Qwen 3.5's gated attention prologue: the packed q|gate piece cut a head

@@ -197,8 +197,7 @@ fn heads(trace: &Trace) -> Vec<usize> {
         .filter_map(|node| match &node.op {
             Operation::Linear(poem_ir::Linear::Matmul {
                 w, logits: true, ..
-            })
-            | Operation::Fused(poem_ir::Fused::MatmulSoftcap { w, .. }) => param(*w),
+            }) => param(*w),
             _ => None,
         })
         .collect();
@@ -343,18 +342,6 @@ fn elementwise_bytes(trace: &Trace) -> Vec<u64> {
                 | poem_ir::Gather::SplitQGate { .. }
                 | poem_ir::Gather::SplitQkvPadded { .. },
             ) => 1,
-            Operation::Fused(
-                poem_ir::Fused::ResidualAddRmsnorm { .. }
-                | poem_ir::Fused::RmsnormResidualAdd { .. }
-                | poem_ir::Fused::NormRope { .. }
-                | poem_ir::Fused::NormRopePair { .. }
-                | poem_ir::Fused::ResBlendRmsnorm { .. },
-            ) => 1,
-            Operation::Fused(
-                poem_ir::Fused::NormRopeLastAppend { .. }
-                | poem_ir::Fused::QGateNormRopeAppend { .. }
-                | poem_ir::Fused::QkvFusedQknormRopeVnormWrite { .. },
-            ) => 2,
             Operation::Attn(
                 poem_ir::Attn::KvAppend { .. }
                 | poem_ir::Attn::MlaKvAppend { .. }

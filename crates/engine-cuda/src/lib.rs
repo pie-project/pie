@@ -88,9 +88,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
 #[cfg(feature = "rocm")]
 pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
     std::sync::LazyLock::new(|| {
-        use poem_compiler::fuse::rules::{self, Rotated};
+        use poem_compiler::fuse::rules::{self, Intermediates, Rotated};
         use poem_ir::GluAct;
-        use poem_ir::ops::fused::Intermediates;
         vec![
             rules::qkv_fused_qknorm_rope_vnorm_write(),
             rules::rmsnorm_residual_add(),
@@ -123,7 +122,7 @@ pub fn retired() -> Vec<poem_compiler::fuse::Rule> {
         rules::matmul_bias(),
         rules::qkv_fused_qknorm_rope_vnorm_write(),
         rules::norm_rope_last_append(),
-        rules::q_gate_norm_rope_append(poem_ir::ops::fused::Intermediates::Unwritten),
+        rules::q_gate_norm_rope_append(rules::Intermediates::Unwritten),
     ]
 }
 
@@ -248,10 +247,10 @@ mod tests {
     #[cfg(not(feature = "rocm"))]
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
-        use poem_ir::{Def, Dim, Dtype, Fused, Trace, Ty, ValueId};
+        use poem_ir::{Def, Dim, Dtype, Linear, Operation, Trace, Ty, ValueId};
         let mut wrong = Vec::new();
         let mut census = std::collections::BTreeMap::<&str, (usize, usize, usize)>::new();
-        let bf16 = |t: &Trace, v: &ValueId| {
+        let bf16 = |t: &Trace, v: ValueId| {
             let decl = &t.values[v.0 as usize];
             match decl.def {
                 Def::Weight(p) => t.params[p as usize].dtype == Dtype::Bf16,
@@ -264,60 +263,67 @@ mod tests {
                 ),
             }
         };
-        let narrow = |t: &Trace, v: &ValueId| {
+        let narrow = |t: &Trace, v: ValueId| {
             matches!(&t.values[v.0 as usize].ty,
                 Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(n)) if n % 8 != 0))
         };
-        // A row is traced, fused and folded once, each retired rule then
-        // read against both: tracing the catalog once a rule is the cost of
-        // the whole sweep.
         let retired = super::retired();
+        let live_pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let fused = poem_compiler::fuse::fuse(trace, super::FUSIONS.iter());
-            let (anchored, _) = crate::synth::fold_anchors(fused.clone());
+            let covered =
+                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &live_pack);
+            let (anchored, _) = crate::synth::annotate_anchors(covered.clone());
             let (folded, _) =
-                poem_compiler::fuse::chain::fold(anchored, &crate::synth::serves_region);
+                poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
             for rule in &retired {
                 let kernel = rule.kernel();
-                // The sites the rule forms in `t` that it fused (its product
-                // bf16 against a bf16 weight), and of those the ones too
-                // narrow for a row skeleton.
-                let sites = |t: &Trace| {
+                let r_pack = poem_compiler::fuse::cover::compile_pack("cuda", [rule]);
+                let Some(rb) = r_pack.by_symbol(kernel) else {
+                    continue;
+                };
+                // Count uncovered sites matched by `rule` (excluding sites already covered by
+                // live covers or synthesized regions/anchors).
+                let count_uncovered = |t: &Trace| {
+                    let probe = poem_compiler::fuse::cover::annotate_rules(t.clone(), [rule], &r_pack);
                     let mut held = (0usize, 0usize);
-                    for n in &t.nodes {
-                        let Operation::Fused(op) = &n.op else {
-                            continue;
-                        };
-                        if poem_ir::Operands::name(op) != kernel {
+                    for c in &probe.covers {
+                        if !c
+                            .candidates
+                            .iter()
+                            .any(|cand| cand.binding == poem_ir::Binding::Pack(rb.id))
+                        {
                             continue;
                         }
-                        let (fused, thin) = match op {
-                            Fused::MatmulBias { act, w, y, .. }
-                            | Fused::MatmulSoftcap { act, w, y, .. } => {
-                                (bf16(t, act) && bf16(t, w), narrow(t, y))
-                            }
-                            Fused::MatmulGlu { act, w, y, .. } => {
-                                (bf16(t, act) && bf16(t, w), narrow(t, y))
+                        // Check if any existing synth/live cover already covers this span.
+                        let already_synth = t.covers.iter().any(|existing| {
+                            existing.span.start <= c.span.start && c.span.end <= existing.span.end
+                        });
+                        if already_synth {
+                            continue;
+                        }
+                        let (fused_ok, thin) = match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
+                            Some(Operation::Linear(Linear::Matmul { act, w, y, .. }))
+                                if matches!(
+                                    kernel,
+                                    "fused.matmul_bias" | "fused.matmul_softcap" | "fused.matmul_glu"
+                                ) =>
+                            {
+                                (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
                             }
                             _ => (true, false),
                         };
-                        if fused {
+                        if fused_ok {
                             held.0 += 1;
                             held.1 += usize::from(thin);
                         }
                     }
                     held
                 };
-                let formed = |t: &Trace| {
-                    let before = sites(t);
-                    let after = sites(&poem_compiler::fuse::fuse(t.clone(), [rule]));
-                    (after.0 - before.0, after.1 - before.1)
-                };
-                let (here, _) = formed(&fused);
-                let (left, thin) = formed(&folded);
+                let (here, _) = count_uncovered(&covered);
+                let (left, thin) = count_uncovered(&folded);
                 let held = census.entry(kernel).or_default();
                 held.0 += here;
                 held.1 += usize::from(here > 0);
@@ -339,70 +345,70 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Every fused op this backend's rules form on a catalog deployment is
-    /// one its dispatch fires: a rule it holds and a form its dispatch turns
-    /// away cannot both stand.
+    /// Every cover symbol this backend's rules form on a catalog deployment is
+    /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let platform = poem_ir::Platform::Cuda;
+        #[cfg(not(feature = "rocm"))]
+        let target = "cuda";
+        #[cfg(feature = "rocm")]
+        let target = "rocm";
+        let pack = poem_compiler::fuse::cover::compile_pack(target, super::FUSIONS.iter());
         let whole = poem_compiler::catalog::deployments()
             .filter_map(|row| Some((row.name.clone(), row.try_trace(platform).ok()?)));
         let split = poem_compiler::catalog::traced_splits(platform).map(|(row, t)| (row.name, t));
         for (name, trace) in whole.chain(split) {
             #[cfg(feature = "rocm")]
             let trace = crate::split_arm::split_into_arms(trace);
-            let fused = poem_compiler::fuse::fuse(trace, super::FUSIONS.iter());
-            for node in &fused.nodes {
-                if let Operation::Fused(op) = &node.op
-                    && crate::dispatch::refuses(op)
-                {
-                    refused.insert(format!("{name}: {}", poem_ir::Operands::name(op)));
+            let covered =
+                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            for cover in &covered.covers {
+                for cand in &cover.candidates {
+                    if let poem_ir::Binding::Pack(id) = cand.binding
+                        && let Some(binding) = pack.get(id)
+                        && crate::dispatch::refuses_symbol(&binding.symbol)
+                    {
+                        refused.insert(format!("{name}: {}", binding.symbol));
+                    }
                 }
             }
         }
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
     }
 
-    /// No `fused.region` or `fused.anchored` of a catalog deployment, fused
-    /// by this backend's rules, folded and planned, lands an output over one
-    /// of its inputs: a generated kernel reads its parameters read-only on
-    /// that. The arena
-    /// holds a value over every node that reads or writes it, both ends
-    /// included, so an input the region reads last and an output it writes
-    /// first are live together at its node; and a region aliases no output
-    /// into an input.
+    /// No `SynthRegion` / `SynthAnchored` / `SynthEpilogue` cover of a catalog
+    /// deployment, annotated and planned, lands an output over one of its inputs.
     #[cfg(not(feature = "rocm"))]
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
-        use poem_ir::Fused;
         let (mut wrong, mut held, mut planned, mut unplanned) =
             (Vec::new(), 0usize, 0usize, Vec::new());
         let profile = poem_compiler::DeviceProfile::default();
+        let pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let fused = poem_compiler::fuse::fuse(trace, super::FUSIONS.iter());
-            let (anchored, _) = crate::synth::fold_anchors(fused);
+            let covered =
+                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let (anchored, _) = crate::synth::annotate_anchors(covered);
             let (folded, _) =
-                poem_compiler::fuse::chain::fold(anchored, &crate::synth::serves_region);
+                poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
             let regions: Vec<(Vec<poem_ir::ValueId>, Vec<poem_ir::ValueId>)> = folded
-                .nodes
+                .covers
                 .iter()
-                .filter_map(|node| match &node.op {
-                    Operation::Fused(Fused::Region { ins, outs, .. }) => {
-                        Some((ins.clone(), outs.clone()))
-                    }
-                    Operation::Fused(Fused::Anchored { act, ins, outs, .. }) => Some((
-                        [*act].into_iter().chain(ins.iter().copied()).collect(),
-                        outs.clone(),
-                    )),
-                    Operation::Fused(Fused::Epilogue { y, ins, outs, .. }) => Some((
-                        [*y].into_iter().chain(ins.iter().copied()).collect(),
-                        outs.clone(),
-                    )),
-                    _ => None,
+                .filter_map(|cover| {
+                    let is_synth = cover.candidates.iter().any(|c| {
+                        matches!(
+                            c.binding,
+                            poem_ir::Binding::SynthRegion(_)
+                                | poem_ir::Binding::SynthAnchored(_)
+                                | poem_ir::Binding::SynthEpilogue(_)
+                        )
+                    });
+                    is_synth.then(|| (cover.ins.clone(), cover.outs.clone()))
                 })
                 .collect();
             if regions.is_empty() {

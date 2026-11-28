@@ -7,7 +7,7 @@ use kernels_cuda::linear::affine::OffsetKind;
 use kernels_cuda::linear::gemv_fp8;
 use kernels_cuda::linear::moe::GroupSeat;
 use poem_exec::{DispatchLinear, KernelError};
-use poem_ir::{ActQuant, Dtype, Fused, Linear, Operands, ValueId};
+use poem_ir::{ActQuant, Dtype, Linear, Operands, ValueId};
 
 use crate::run::Run;
 
@@ -18,329 +18,95 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn fused_linear(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        match op {
-            Fused::MoeSelectGlu { select, glu } => {
-                #[cfg(feature = "cuda")]
-                if self.select_glu(select, glu)? {
-                    return Ok(());
-                }
-                self.linear(select)?;
-                self.linear(glu)
-            }
-            Fused::MoeExperts {
-                select,
-                glu,
-                down,
-                norm,
-                sum,
-                gate_add,
-            } => {
-                #[cfg(feature = "cuda")]
-                if self.moe_experts(select, glu, down, norm.as_deref(), sum, gate_add.as_deref())? {
-                    return Ok(());
-                }
-                // Apart: the gate-up select and its GLU as their own fusion, keeping route
-                // order for the down select; the GLU lands its rows e4m3-read-back where the
-                // down select reads them so.
-                #[cfg(feature = "cuda")]
-                {
-                    let pair = Fused::MoeSelectGlu {
-                        select: select.clone(),
-                        glu: glu.clone(),
-                    };
-                    let shares = matches!(
-                        (routes_of(select), routes_of(down)),
-                        (Some(a), Some(b)) if a == b
-                    );
-                    let read_back = match (&**glu, &**down) {
-                        (
-                            Linear::Glu {
-                                y: rows,
-                                packed: Some(_),
-                                gate: None,
-                                weights: Some(_),
-                                limit: Some(_),
-                                act: poem_ir::GluAct::Swiglu,
-                                ..
-                            },
-                            Linear::MoeSelect {
-                                x,
-                                quant: Some(ActQuant::E4m3 { gran: 128 }),
-                                bias: None,
-                                quantized: true,
-                                ..
-                            },
-                        ) if x == rows => Some(*rows),
-                        _ => None,
-                    };
-                    let apart = |me: &mut Self| -> Result<(), kernels_cuda::Error> {
-                        if shares {
-                            linear::moe::keeping_order(|| me.fused_linear(&pair))?;
-                        } else {
-                            me.fused_linear(&pair)?;
-                        }
-                        me.linear(down)
-                    };
-                    match read_back {
-                        Some(rows) => self.reading_back(rows, apart)?,
-                        None => apart(self)?,
-                    }
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    self.fused_linear(&Fused::MoeSelectGlu {
-                        select: select.clone(),
-                        glu: glu.clone(),
-                    })?;
-                    self.linear(down)?;
-                }
-                if let Some(norm) = norm {
-                    self.elemwise(norm)?;
-                }
-                self.linear(sum)?;
-                match gate_add {
-                    Some(gate_add) => self.linear(gate_add),
-                    None => Ok(()),
-                }
-            }
-            Fused::MoeMega {
-                select,
-                glu,
-                down,
-                sum,
-                gate_add,
-            } => {
-                #[cfg(feature = "cuda")]
-                if self.moe_mega(select, glu, down, sum)? {
-                    return match gate_add {
-                        Some(gate_add) => self.linear(gate_add),
-                        None => Ok(()),
-                    };
-                }
-                // Declined: dense banks under the weights first run their four
-                // legs apart, as no other fusion forms them; any other form is the
-                // grouped experts' (`MoeExperts`, its gate-add the one the chain
-                // carried), whose own fallback runs it apart.
-                if matches!(**select, Linear::MoeSelect { quant: None, .. })
-                    && matches!(
-                        **glu,
-                        Linear::Glu {
-                            weights: Some(_),
-                            ..
-                        }
-                    )
-                {
-                    for leg in [select, glu, down, sum] {
-                        self.linear(leg)?;
-                    }
-                    return match gate_add {
-                        Some(gate_add) => self.linear(gate_add),
-                        None => Ok(()),
-                    };
-                }
-                self.fused_linear(&Fused::MoeExperts {
-                    select: select.clone(),
-                    glu: glu.clone(),
-                    down: down.clone(),
-                    norm: None,
-                    sum: sum.clone(),
-                    gate_add: gate_add.clone(),
-                })
-            }
-            // Not in `FUSIONS`, so never formed here; whole, it is its three
-            // primitives.
-            Fused::MatmulSwigluMatmul {
-                act,
-                gate_up,
-                down,
-                intermediate,
-                packed,
-                h,
-                y,
-            } => {
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *gate_up,
-                    y: *packed,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                self.linear(&Linear::Glu {
-                    packed: Some(*packed),
-                    intermediate: *intermediate,
-                    y: *h,
-                    gate: None,
-                    weights: None,
-                    limit: None,
-                    act: poem_ir::GluAct::Swiglu,
-                    up: None,
-                })?;
-                self.linear(&Linear::Matmul {
-                    act: *h,
-                    w: *down,
-                    y: *y,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })
-            }
-            Fused::MatmulMoeRoute {
-                act,
-                w,
-                bias,
-                scale,
-                hint,
-                experts,
-                top_k,
-                score,
-                logits,
-                routes,
-                weights,
-            } => {
-                // One launch lands the routes and weights from the product's
-                // sums, the logits never written; where it declines (not a
-                // tcgen05 chip, a router past what it stages), the two run
-                // apart over the logits.
-                if self.tensor(*act).dtype == Dtype::Bf16 && self.dense_weight(*w) {
-                    let gate = match *score {
-                        poem_ir::RouteScore::Softmax => Some(linear::moe::GateScore::Softmax {
-                            gain: scale.map(|s| self.tensor(s)),
-                        }),
-                        poem_ir::RouteScore::Sigmoid {
-                            renormalize,
-                            scaling,
-                        } => Some(linear::moe::GateScore::Sigmoid {
-                            bias: bias.map(|b| self.tensor(b)),
-                            renormalize,
-                            scaling,
-                        }),
-                        poem_ir::RouteScore::SqrtSoftplus {
-                            renormalize,
-                            scaling,
-                        } => bias.map(|b| linear::moe::GateScore::SqrtSoftplus {
-                            bias: self.tensor(b),
-                            renormalize,
-                            scaling,
-                        }),
-                        _ => None,
-                    };
-                    if let Some(score) = gate
-                        && linear::moe::gate(
-                            self.ctx(),
-                            self.tensor(*act),
-                            self.tensor(*w),
-                            linear::moe::Gate {
-                                experts: *experts,
-                                top_k: *top_k,
-                                logits: self.tensor(*logits).dtype,
-                                score,
-                            },
-                            &mut self.tensor(*routes),
-                            &mut self.tensor(*weights),
-                        )?
-                    {
-                        return Ok(());
-                    }
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    y: *logits,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                self.linear(&Linear::MoeRoute {
-                    ids: None,
-                    table: None,
-                    logits: *logits,
-                    bias: *bias,
-                    scale: *scale,
-                    hint: *hint,
-                    experts: *experts,
-                    top_k: *top_k,
-                    score: *score,
-                    routes: *routes,
-                    weights: *weights,
-                })
-            }
-            Fused::MatmulSplitRows {
-                act,
-                w,
-                width,
-                y,
-                left,
-                right,
-            } => {
-                // Each half from its own slice of the weight rows, so the
-                // packed rows are never written and cut; a short fire, or a
-                // chip that keeps the old forms, runs the pair.
-                let a = self.tensor(*act);
-                if self.ctx().tuning().rows_vec()
-                    && a.dtype == Dtype::Bf16
-                    && a.rows >= self.ctx().tuning().gemm_split_rows_from()
-                    && self.dense_weight(*w)
-                {
-                    let weight = self.tensor(*w);
-                    let (l, r) = (self.tensor(*left), self.tensor(*right));
-                    if weight.dtype == Dtype::Bf16 && weight.rows == l.width + r.width {
-                        let cut = u64::from(*width) * u64::from(weight.width) * 2;
-                        let top = Tensor::new(weight.ptr, *width, weight.width, weight.dtype);
-                        let bottom = Tensor::new(
-                            weight.ptr + cut,
-                            weight.rows - *width,
-                            weight.width,
-                            weight.dtype,
-                        );
-                        linear::gemm::matmul(self.ctx(), a, top, &mut self.tensor(*left))?;
-                        return linear::gemm::matmul(
-                            self.ctx(),
-                            a,
-                            bottom,
-                            &mut self.tensor(*right),
-                        );
-                    }
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    y: *y,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                kernels_cuda::gather::split_rows(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_matmul_moe_route(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        bias: Option<ValueId>,
+        scale: Option<ValueId>,
+        experts: u32,
+        top_k: u32,
+        score: poem_ir::RouteScore,
+        logits: ValueId,
+        routes: ValueId,
+        weights: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        if self.tensor(act).dtype == Dtype::Bf16 && self.dense_weight(w) {
+            let gate = match score {
+                poem_ir::RouteScore::Softmax => Some(linear::moe::GateScore::Softmax {
+                    gain: scale.map(|s| self.tensor(s)),
+                }),
+                poem_ir::RouteScore::Sigmoid {
+                    renormalize,
+                    scaling,
+                } => Some(linear::moe::GateScore::Sigmoid {
+                    bias: bias.map(|b| self.tensor(b)),
+                    renormalize,
+                    scaling,
+                }),
+                poem_ir::RouteScore::SqrtSoftplus {
+                    renormalize,
+                    scaling,
+                } => bias.map(|b| linear::moe::GateScore::SqrtSoftplus {
+                    bias: self.tensor(b),
+                    renormalize,
+                    scaling,
+                }),
+                _ => None,
+            };
+            if let Some(score) = gate
+                && linear::moe::gate(
                     self.ctx(),
-                    self.tensor(*y),
-                    *width,
-                    &mut self.tensor(*left),
-                    &mut self.tensor(*right),
-                )
+                    self.tensor(act),
+                    self.tensor(w),
+                    linear::moe::Gate {
+                        experts,
+                        top_k,
+                        logits: self.tensor(logits).dtype,
+                        score,
+                    },
+                    &mut self.tensor(routes),
+                    &mut self.tensor(weights),
+                )?
+            {
+                return Ok(true);
             }
-            Fused::Anchored {
-                act,
-                w,
-                ins,
-                key,
-                outs,
-                cache,
-                ..
-            } => self.anchored(*act, *w, ins, *key, outs, *cache),
-            Fused::Epilogue {
-                y,
-                ins,
-                key,
-                outs,
-                cache,
-            } => self.epilogue(*y, ins, *key, outs, *cache),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
+        Ok(false)
+    }
+
+    pub(super) fn try_matmul_split_rows(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        width: u32,
+        left: ValueId,
+        right: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        let a = self.tensor(act);
+        if self.ctx().tuning().rows_vec()
+            && a.dtype == Dtype::Bf16
+            && a.rows >= self.ctx().tuning().gemm_split_rows_from()
+            && self.dense_weight(w)
+        {
+            let weight = self.tensor(w);
+            let (l, r) = (self.tensor(left), self.tensor(right));
+            if weight.dtype == Dtype::Bf16 && weight.rows == l.width + r.width {
+                let cut = u64::from(width) * u64::from(weight.width) * 2;
+                let top = Tensor::new(weight.ptr, width, weight.width, weight.dtype);
+                let bottom = Tensor::new(
+                    weight.ptr + cut,
+                    weight.rows - width,
+                    weight.width,
+                    weight.dtype,
+                );
+                linear::gemm::matmul(self.ctx(), a, top, &mut self.tensor(left))?;
+                linear::gemm::matmul(self.ctx(), a, bottom, &mut self.tensor(right))?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A `fused.anchored`: the contraction of `act` and the dense bank `w`

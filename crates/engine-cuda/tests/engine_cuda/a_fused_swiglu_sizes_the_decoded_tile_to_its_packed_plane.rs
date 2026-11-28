@@ -8,7 +8,7 @@ use engine_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
 use poem_ir::GluAct;
-use poem_ir::{Fused, Operation, Trace};
+use poem_ir::{Binding, Trace};
 
 const VOCAB: u32 = 1000;
 // The packed gate-up plane decodes to 16 MiB of bf16 and the down plane to
@@ -233,18 +233,16 @@ fn a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane() {
     }
     let fixture = fixture();
 
-    let fused = poem_compiler::fuse::fuse(
-        fixture.trace.clone(),
-        [&poem_compiler::fuse::rules::matmul_glu(&[
-            poem_ir::GluAct::Swiglu,
-        ])],
-    );
+    let rule = poem_compiler::fuse::rules::matmul_glu(&[poem_ir::GluAct::Swiglu]);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", [&rule]);
+    let glu_id = pack.by_symbol("fused.matmul_glu").map(|b| b.id);
+    let fused = poem_compiler::fuse::cover::annotate_rules(fixture.trace.clone(), [&rule], &pack);
     assert!(
-        fused
-            .nodes
+        fused.covers.iter().any(|c| c
+            .candidates
             .iter()
-            .any(|node| matches!(node.op, Operation::Fused(Fused::MatmulGlu { .. }))),
-        "the gate-up matmul and the swiglu over it fold into one node"
+            .any(|cand| glu_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+        "the gate-up matmul and the swiglu over it form one cover"
     );
 
     let (folded, tiles) = fire(&fixture, Knobs::default()).expect("the folded pair serves");

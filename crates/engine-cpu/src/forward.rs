@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Collective, Def, Dim, Dtype, Elemwise, Fused, Gather, GluAct, Guard, Linear, NormAxis,
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GluAct, Guard, Linear, NormAxis,
     NormWeight, Operands, Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm,
     Trace, Turn, Ty, ValueId,
 };
@@ -418,7 +418,37 @@ impl Forward {
             rows: None,
         };
         let mut aliases = Vec::new();
-        for (at, node) in self.trace.nodes.iter().enumerate() {
+        let mut at = 0usize;
+        while at < self.trace.nodes.len() {
+            // Check for a top-level SynthRegion Cover starting at `at`.
+            if let Some(cover) = self.trace.covers.iter().find(|c| {
+                c.span.start as usize == at
+                    && !self
+                        .trace
+                        .covers
+                        .iter()
+                        .any(|outer| {
+                            outer.span != c.span
+                                && outer.span.start <= c.span.start
+                                && c.span.end <= outer.span.end
+                        })
+            }) && let Some(cand) = cover
+                .candidates
+                .iter()
+                .find(|c| matches!(c.binding, Binding::SynthRegion(_)))
+                && let Binding::SynthRegion(key) = cand.binding
+                && self.trace.nodes[at].guard.holds(word)
+            {
+                let (reads, width) = cand
+                    .synth
+                    .as_ref()
+                    .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
+                run.fused_region(&cover.ins, reads, width, key, &cover.outs)
+                    .map_err(|why| format!("cover {}..{}: {why}", cover.span.start, cover.span.end))?;
+                at = cover.span.end as usize;
+                continue;
+            }
+            let node = &self.trace.nodes[at];
             if !node.guard.holds(word) {
                 // An op the word skips leaves what it writes in place as
                 // it found it.
@@ -428,10 +458,12 @@ impl Forward {
                     let kept = run.held(into).ok().cloned();
                     run.vals[out.0 as usize] = kept;
                 }
+                at += 1;
                 continue;
             }
             run.op(&node.op)
                 .map_err(|why| format!("node {at}: {why}"))?;
+            at += 1;
         }
         let mut outs: Vec<Output> = Vec::new();
         for output in &self.trace.outputs {
@@ -608,13 +640,6 @@ impl Run<'_> {
             Operation::Collective(op) => self.collective(op),
             Operation::Conv(op) => self.conv(op),
             Operation::Ssm(op) => self.ssm(op),
-            Operation::Fused(Fused::Region {
-                ins,
-                reads,
-                width,
-                key,
-                outs,
-            }) => self.fused_region(ins, reads, *width, *key, outs),
             other => Err(format!("`{}` has no host forward", Operands::name(other))),
         }
     }
@@ -1857,13 +1882,13 @@ mod tests {
         let want = unfused.step(&[0, 2, 3], 0, 0).expect("unfused step");
 
         let (folded_trace, regions) =
-            poem_compiler::fuse::chain::fold(trace, &|_region, _ins, _outs| true);
+            poem_compiler::fuse::cover::annotate_chains(trace, &|_region, _ins, _outs| true);
         assert!(
-            folded_trace
-                .nodes
+            folded_trace.covers.iter().any(|c| c
+                .candidates
                 .iter()
-                .any(|n| matches!(n.op, Operation::Fused(Fused::Region { .. }))),
-            "expected chain::fold to produce a Fused::Region"
+                .any(|cand| matches!(cand.binding, Binding::SynthRegion(_)))),
+            "expected annotate_chains to produce a Binding::SynthRegion cover"
         );
         let mut folded = Forward::new(folded_trace, None, &weights)
             .expect("folded forward")

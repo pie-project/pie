@@ -50,8 +50,8 @@ use kernels_ir::{
     Quant, Region, Shape, Window,
 };
 use poem_ir::{
-    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Fused, Gather, Linear, NormAxis, NormWeight,
-    Operands, Operation, Trace, Ty, ValueId,
+    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Gather, Linear, NormAxis, NormWeight, Operands,
+    Operation, Trace, Ty, ValueId,
 };
 
 use super::chain::{self, Builder, Escapes, Form, In, Out};
@@ -82,58 +82,6 @@ pub struct Anchor {
 /// fire may hand it, its inputs and results stored in the dtypes given (an
 /// anchored region states no storage).
 pub type Serves<'a> = &'a dyn Fn(&Anchored, &[Dtype], &[Dtype]) -> bool;
-
-/// `trace` with each anchor `serves` takes replaced by one `fused.anchored`
-/// op, and the anchored regions its ops name, by key
-/// ([`Anchored::key`]).
-#[must_use]
-pub fn fold(trace: Trace, serves: Serves<'_>) -> (Trace, BTreeMap<u64, Anchored>) {
-    let mut anchored = BTreeMap::new();
-    let mut folded: Vec<(Vec<u32>, Fused)> = Vec::new();
-    for anchor in anchors(&trace, serves) {
-        let key = anchor.anchored.key();
-        if anchor.landed {
-            // the product's own op stays; the epilogue reads what it lands
-            let y = landed_y(&trace, anchor.nodes[0]);
-            folded.push((
-                anchor.nodes[1..].to_vec(),
-                Fused::Epilogue {
-                    y,
-                    ins: anchor.ins,
-                    key,
-                    outs: anchor.outs,
-                    cache: anchor.cache,
-                },
-            ));
-            anchored.entry(key).or_insert(anchor.anchored);
-            continue;
-        }
-        folded.push((
-            anchor.nodes,
-            Fused::Anchored {
-                act: anchor.act,
-                w: anchor.w,
-                ins: anchor.ins,
-                key,
-                outs: anchor.outs,
-                cache: anchor.cache,
-            },
-        ));
-        anchored.entry(key).or_insert(anchor.anchored);
-    }
-    if folded.is_empty() {
-        return (trace, anchored);
-    }
-    (
-        super::search::compact(chain::replace(trace, folded)),
-        anchored,
-    )
-}
-
-/// The product node `at` lands apart ([`landed_of`]).
-fn landed_y(trace: &Trace, at: u32) -> ValueId {
-    landed_of(trace, at).map_or(ValueId(0), |p| p.y)
-}
 
 /// Every anchor of `trace` that `serves` takes, in trace order; the ops
 /// outside them run as they are.
@@ -286,7 +234,21 @@ fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
             logits: false,
             ..
         }) => (act, w, y),
-        Operation::Fused(Fused::MatmulSplitRows { act, w, left, .. }) => (act, w, left),
+        Operation::Gather(Gather::SplitRows { x, left, .. }) => {
+            let Def::Op(def_node) = trace.values.get(x.0 as usize)?.def else {
+                return None;
+            };
+            let Operation::Linear(Linear::Matmul {
+                act,
+                w,
+                logits: false,
+                ..
+            }) = trace.nodes.get(def_node as usize)?.op
+            else {
+                return None;
+            };
+            (act, w, left)
+        }
         _ => return None,
     };
     let rows_of = |v: ValueId| match &trace.values[v.0 as usize].ty {

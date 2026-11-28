@@ -2,7 +2,7 @@ use kernels_cuda::Tensor;
 use kernels_cuda::linear;
 use kernels_cuda::linear::affine::OffsetKind;
 use poem_exec::{DispatchLinear, KernelError};
-use poem_ir::{Dtype, Fused, Linear, Operands, ValueId};
+use poem_ir::{Dtype, Linear, Operands, ValueId};
 
 use crate::run::Run;
 
@@ -49,355 +49,134 @@ impl Run<'_> {
         }
     }
 
-    /// A residual norm whose normed rows only the product reads: in one
-    /// launch where the skinny kernel takes the product and the fold pays
-    /// (`linear::gemm::residual_add_rmsnorm_matmul` prices it), else the
-    /// norm (its sum into `y_out`, `y` left as it was) then the product.
-    pub(super) fn norm_matmul(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::ResidualAddRmsnormMatmul {
-            x,
-            y,
-            y_out,
-            weight,
-            plus_one,
-            eps,
-            out,
-            w,
-            z,
-        } = op
-        else {
-            unreachable!("only the residual norm and product dispatch here")
-        };
-        if self.dense_weight(*w)
-            && linear::gemm::residual_add_rmsnorm_matmul(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*y),
-                self.tensor(*weight),
-                *plus_one,
-                *eps,
-                self.tensor(*w),
-                &mut self.tensor(*y_out),
-                &mut self.tensor(*out),
-                &mut self.tensor(*z),
-            )?
-        {
-            return Ok(());
+    pub(super) fn try_matmul_glu(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        intermediate: u32,
+        y: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        if self.dense_weight(w) {
+            let a = self.tensor(act);
+            let weight = self.tensor(w);
+            let out = self.tensor(y);
+            let (m, k) = (a.rows as i32, a.width as i32);
+            let i = i32::try_from(intermediate).unwrap_or(0);
+            if weight.rows == 2 * intermediate
+                && linear::skinny::covers(
+                    m,
+                    i,
+                    k,
+                    linear::skinny::Epilogue::Geglu,
+                    self.ctx().tuning().gemm_skinny_rows(),
+                )
+            {
+                linear::skinny::skinny_bf16(
+                    self.ctx(),
+                    weight.ptr,
+                    a.ptr,
+                    out.ptr,
+                    m,
+                    i,
+                    k,
+                    linear::skinny::Epilogue::Geglu,
+                )?;
+                return Ok(true);
+            }
         }
-        let norm = || {
-            kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*y),
-                &mut self.tensor(*y_out),
-                self.tensor(*weight),
-                *plus_one,
-                *eps,
-                &mut self.tensor(*out),
-            )
-        };
-        if self.lane_shaped(*y_out) {
-            self.unseated(norm)?;
-        } else {
-            norm()?;
-        }
-        self.linear(&Linear::Matmul {
-            act: *out,
-            w: *w,
-            y: *z,
-            input_scales: None,
-            scales: None,
-            quant: None,
-            logits: false,
-        })
+        Ok(false)
     }
 
-    /// A residual norm feeding a dense MLP whole: the norm folded into the
-    /// gate-up product where the skinny kernel takes it and the fold pays
-    /// (`linear::gemm::residual_add_rmsnorm_matmul_swiglu` prices it), then
-    /// the down product; else the norm (its sum into `y_out`) then the MLP
-    /// as `MatmulSwigluMatmul` runs it, a held shared expert's included.
-    pub(super) fn norm_mlp(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::ResidualAddRmsnormMatmulSwigluMatmul {
-            x,
-            y,
-            y_out,
-            weight,
-            plus_one,
-            eps,
-            out,
-            gate_up,
-            down,
-            intermediate,
-            packed,
-            h,
-            z,
-        } = op
-        else {
-            unreachable!("only the residual norm and dense MLP dispatch here")
-        };
-        let mlp = Fused::MatmulSwigluMatmul {
-            act: *out,
-            gate_up: *gate_up,
-            down: *down,
-            intermediate: *intermediate,
-            packed: *packed,
-            h: *h,
-            y: *z,
-        };
-        let held = crate::run::HeldShared {
-            y: *z,
-            gate_up: *gate_up,
-            down: *down,
-        };
-        if !self.holds_shared(*out, held)
-            && self.dense_weight(*gate_up)
-            && linear::gemm::residual_add_rmsnorm_matmul_swiglu(
+    pub(super) fn try_matmul_swiglu_matmul(
+        &mut self,
+        act: ValueId,
+        gate_up: ValueId,
+        down: ValueId,
+        h: ValueId,
+        y: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        let held = crate::run::HeldShared { y, gate_up, down };
+        if self.holds_shared(act, held) {
+            self.shared_mlp = Some(held);
+            return Ok(true);
+        }
+        if self.tensor(act).dtype == Dtype::Bf16
+            && self.dense_weight(gate_up)
+            && linear::gemm::matmul_swiglu(
                 self.ctx(),
-                self.tensor(*x),
-                self.tensor(*y),
-                self.tensor(*weight),
-                *plus_one,
-                *eps,
-                self.tensor(*gate_up),
-                &mut self.tensor(*y_out),
-                &mut self.tensor(*out),
-                &mut self.tensor(*h),
+                self.tensor(act),
+                self.tensor(gate_up),
+                &mut self.tensor(h),
             )?
         {
-            return self.linear(&Linear::Matmul {
-                act: *h,
-                w: *down,
-                y: *z,
+            self.linear(&Linear::Matmul {
+                act: h,
+                w: down,
+                y,
                 input_scales: None,
                 scales: None,
                 quant: None,
                 logits: false,
-            });
+            })?;
+            return Ok(true);
         }
-        let norm = || {
-            kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*y),
-                &mut self.tensor(*y_out),
-                self.tensor(*weight),
-                *plus_one,
-                *eps,
-                &mut self.tensor(*out),
-            )
-        };
-        if self.lane_shaped(*y_out) {
-            self.unseated(norm)?;
-        } else {
-            norm()?;
-        }
-        self.fused_linear(&mlp)
+        Ok(false)
     }
 
-    pub(super) fn fused_linear(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        match op {
-            Fused::MatmulGlu {
-                act,
-                w,
-                intermediate,
-                glu: poem_ir::GluAct::GegluTanh,
-                packed,
-                y,
-            } => {
-                // The skinny leg reads the weight as one dense handle; a split-plane
-                // bank resolves only through the matmul below.
-                if self.dense_weight(*w) {
-                    let a = self.tensor(*act);
-                    let weight = self.tensor(*w);
-                    let out = self.tensor(*y);
-                    let (m, k) = (a.rows as i32, a.width as i32);
-                    let i = i32::try_from(*intermediate).unwrap_or(0);
-                    if weight.rows == 2 * *intermediate
-                        && linear::skinny::covers(
-                            m,
-                            i,
-                            k,
-                            linear::skinny::Epilogue::Geglu,
-                            self.ctx().tuning().gemm_skinny_rows(),
-                        )
-                    {
-                        return linear::skinny::skinny_bf16(
-                            self.ctx(),
-                            weight.ptr,
-                            a.ptr,
-                            out.ptr,
-                            m,
-                            i,
-                            k,
-                            linear::skinny::Epilogue::Geglu,
-                        );
-                    }
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    y: *packed,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                self.linear(&Linear::Glu {
-                    packed: Some(*packed),
-                    intermediate: *intermediate,
-                    y: *y,
-                    gate: None,
-                    weights: None,
-                    limit: None,
-                    act: poem_ir::GluAct::GegluTanh,
-                    up: None,
-                })
-            }
-            // A decode's few rows take the projection and the swiglu as one
-            // skinny fire; any other shape takes the three primitives.
-            Fused::MatmulSwigluMatmul {
-                act,
-                gate_up,
-                down,
-                intermediate,
-                packed,
-                h,
-                y,
-            } => {
-                let held = crate::run::HeldShared {
-                    y: *y,
-                    gate_up: *gate_up,
-                    down: *down,
-                };
-                if self.holds_shared(*act, held) {
-                    self.shared_mlp = Some(held);
-                    return Ok(());
-                }
-                if self.tensor(*act).dtype == Dtype::Bf16
-                    && self.dense_weight(*gate_up)
-                    && linear::gemm::matmul_swiglu(
-                        self.ctx(),
-                        self.tensor(*act),
-                        self.tensor(*gate_up),
-                        &mut self.tensor(*h),
-                    )?
-                {
-                    return self.linear(&Linear::Matmul {
-                        act: *h,
-                        w: *down,
-                        y: *y,
-                        input_scales: None,
-                        scales: None,
-                        quant: None,
-                        logits: false,
-                    });
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *gate_up,
-                    y: *packed,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                self.linear(&Linear::Glu {
-                    packed: Some(*packed),
-                    intermediate: *intermediate,
-                    y: *h,
-                    gate: None,
-                    weights: None,
-                    limit: None,
-                    act: poem_ir::GluAct::Swiglu,
-                    up: None,
-                })?;
-                self.linear(&Linear::Matmul {
-                    act: *h,
-                    w: *down,
-                    y: *y,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })
-            }
-            Fused::MatmulBias {
-                act,
-                w,
-                bias,
-                y,
-                y_out: _,
-            } => {
-                if self.tensor(*act).dtype == Dtype::Bf16 && self.dense_weight(*w) {
-                    return linear::gemm::matmul_bias(
-                        self.ctx(),
-                        self.tensor(*act),
-                        self.tensor(*w),
-                        self.tensor(*bias),
-                        &mut self.tensor(*y),
-                    );
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    y: *y,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                })?;
-                kernels_cuda::elemwise::pointwise::add_bias(
-                    self.ctx(),
-                    self.tensor(*bias),
-                    &mut self.tensor(*y),
-                )
-            }
-            Fused::MatmulSoftcap {
-                act,
-                w,
-                cap,
-                y,
-                y_out: _,
-            } => {
-                if self.dense_weight(*w) {
-                    let a = self.tensor(*act);
-                    let weight = self.tensor(*w);
-                    let out = self.tensor(*y);
-                    let (m, n, k) = (a.rows as i32, weight.rows as i32, a.width as i32);
-                    let epilogue = linear::skinny::Epilogue::Softcap(*cap);
-                    if linear::skinny::covers(
-                        m,
-                        n,
-                        k,
-                        epilogue,
-                        self.ctx().tuning().gemm_skinny_rows(),
-                    ) {
-                        return linear::skinny::skinny_bf16(
-                            self.ctx(),
-                            weight.ptr,
-                            a.ptr,
-                            out.ptr,
-                            m,
-                            n,
-                            k,
-                            epilogue,
-                        );
-                    }
-                }
-                self.linear(&Linear::Matmul {
-                    act: *act,
-                    w: *w,
-                    y: *y,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: true,
-                })?;
-                kernels_cuda::attn::merge::logit_softcap(self.ctx(), &mut self.tensor(*y), *cap)
-            }
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+    pub(super) fn try_matmul_bias(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        bias: ValueId,
+        y: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        if self.tensor(act).dtype == Dtype::Bf16 && self.dense_weight(w) {
+            linear::gemm::matmul_bias(
+                self.ctx(),
+                self.tensor(act),
+                self.tensor(w),
+                self.tensor(bias),
+                &mut self.tensor(y),
+            )?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    pub(super) fn try_matmul_softcap(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        cap: f32,
+        y: ValueId,
+    ) -> Result<bool, kernels_cuda::Error> {
+        if self.dense_weight(w) {
+            let a = self.tensor(act);
+            let weight = self.tensor(w);
+            let out = self.tensor(y);
+            let (m, n, k) = (a.rows as i32, weight.rows as i32, a.width as i32);
+            let epilogue = linear::skinny::Epilogue::Softcap(cap);
+            if linear::skinny::covers(
+                m,
+                n,
+                k,
+                epilogue,
+                self.ctx().tuning().gemm_skinny_rows(),
+            ) {
+                linear::skinny::skinny_bf16(
+                    self.ctx(),
+                    weight.ptr,
+                    a.ptr,
+                    out.ptr,
+                    m,
+                    n,
+                    k,
+                    epilogue,
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn linear(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {

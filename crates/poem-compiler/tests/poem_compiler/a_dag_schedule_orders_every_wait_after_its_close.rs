@@ -14,9 +14,12 @@ use crate::common::bake_with;
 fn a_dag_schedule_orders_every_wait_after_its_close() {
     let row = poem_compiler::catalog::deployment("dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16")
         .expect("the row is in the catalog");
-    let fused = poem_compiler::fuse::fuse(
+    let rules = poem_compiler::fuse::rules::forming(&["fused.pool_attention", "fused.lse_sink"]);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
+    let fused = poem_compiler::fuse::cover::annotate_rules(
         row.trace(poem::Platform::Cuda),
-        &poem_compiler::fuse::rules::forming(&["fused.pool_attention", "fused.lse_sink"]),
+        rules.iter(),
+        &pack,
     );
     let profile = DeviceProfile {
         dag_streams: true,

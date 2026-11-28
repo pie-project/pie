@@ -58,10 +58,8 @@ impl Exports {
 /// The attention `op` is, where it reads the fire's masks (a fused sink's
 /// attention included).
 fn mask_reader(op: &poem_ir::Operation) -> Option<&poem_ir::Attn> {
-    let attn = match op {
-        poem_ir::Operation::Attn(attn) => attn,
-        poem_ir::Operation::Fused(poem_ir::Fused::LseSink { attn, .. }) => &**attn,
-        _ => return None,
+    let poem_ir::Operation::Attn(attn) = op else {
+        return None;
     };
     matches!(
         attn,
@@ -360,10 +358,7 @@ pub(crate) fn regions_staging(trace: &Trace, compiled: &CompiledModel) -> Vec<bo
                     .nodes
                     .get(node as usize)
                     .is_some_and(|node| match &node.op {
-                        poem_ir::Operation::Fused(
-                            poem_ir::Fused::PoolAttention { window, .. }
-                            | poem_ir::Fused::LseSink { attn: window, .. },
-                        ) => quantized(window),
+                        poem_ir::Operation::Attn(window) => quantized(window),
                         _ => false,
                     })
             })

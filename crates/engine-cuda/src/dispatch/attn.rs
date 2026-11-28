@@ -784,12 +784,8 @@ impl Run<'_> {
                 // A prefill fused for the expanded arm falls back to the FA2
                 // one below `kernel.mla.expanded_from` rows, so it reads too.
                 let read = self.nodes().iter().any(|node| {
-                    let op = match &node.op {
-                        Operation::Fused(poem_ir::Fused::MlaPrefillExpanded {
-                            prefill, ..
-                        }) => &**prefill,
-                        Operation::Attn(op) => op,
-                        _ => return false,
+                    let Operation::Attn(op) = &node.op else {
+                        return false;
                     };
                     matches!(
                         op,

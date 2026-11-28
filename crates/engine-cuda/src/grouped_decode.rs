@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use kernels_cuda::attn::decode_gqa::Gate;
-use poem_ir::{Attn, Fused, Operands, Operation, StructKind, Trace, Ty, ValueId};
+use poem_ir::{Attn, Operands, Operation, StructKind, Trace, Ty, ValueId};
 
 /// `trace` with every decode plan of `from` or more query heads a KV head
 /// that only plain decodes read planned and read as a prefill.
@@ -60,7 +60,6 @@ pub fn rewrite_with(mut trace: Trace, from: u32, lse: bool, lse_window: bool, ga
     for node in &trace.nodes {
         let attention = match &node.op {
             Operation::Attn(op) => Some(op),
-            Operation::Fused(Fused::LseSink { attn, .. }) => Some(&**attn),
             _ => None,
         };
         match attention {
@@ -95,10 +94,8 @@ pub fn rewrite_with(mut trace: Trace, from: u32, lse: bool, lse_window: bool, ga
         }
     }
     for node in &mut trace.nodes {
-        let op = match &mut node.op {
-            Operation::Attn(op) => op,
-            Operation::Fused(Fused::LseSink { attn, .. }) => &mut **attn,
-            _ => continue,
+        let Operation::Attn(op) = &mut node.op else {
+            continue;
         };
         *op = match op.clone() {
             Attn::PlanDecode {
@@ -202,10 +199,8 @@ mod tests {
     fn census(trace: &Trace) -> (usize, usize, usize) {
         let mut counts = (0, 0, 0);
         for node in &trace.nodes {
-            let op = match &node.op {
-                Operation::Attn(op) => op,
-                Operation::Fused(Fused::LseSink { attn, .. }) => &**attn,
-                _ => continue,
+            let Operation::Attn(op) = &node.op else {
+                continue;
             };
             match op {
                 Attn::Decode {
@@ -244,16 +239,12 @@ mod tests {
         let row = poem_compiler::catalog::deployment("gptoss-120b-bf16-mxfp4-kv-bf16")
             .expect("gpt-oss is in the catalog");
         let plain = row.trace(poem::Platform::Cuda);
-        let fused = poem_compiler::fuse::fuse(
-            plain.clone(),
-            &poem_compiler::fuse::rules::forming(&["fused.lse_sink"]),
-        );
+        let rules = poem_compiler::fuse::rules::forming(&["fused.lse_sink"]);
+        let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
+        let fused = poem_compiler::fuse::cover::annotate_rules(plain.clone(), rules.iter(), &pack);
         assert!(
-            fused
-                .nodes
-                .iter()
-                .any(|node| matches!(node.op, Operation::Fused(Fused::LseSink { .. }))),
-            "gpt-oss's sinks fuse onto its attentions"
+            !fused.covers.is_empty(),
+            "gpt-oss's sinks form covers onto its attentions"
         );
         for trace in [plain, fused] {
             regroups(&trace);

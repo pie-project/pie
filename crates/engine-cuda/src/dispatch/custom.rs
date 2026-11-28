@@ -1,100 +1,25 @@
-use kernels_cuda::attn::qkv_append;
 use poem_exec::{DispatchFused, KernelError};
-use poem_ir::{Fused, Operands};
-use poem_ir::{NormAxis, NormWeight};
+use poem_ir::{Attn, Elemwise, NormAxis, NormWeight, ValueId, Yarn};
 
 use crate::run::Run;
 
-/// The fused ops this backend's dispatch turns away. Its rules form none of
-/// them (`every_fused_op_its_rules_form_is_one_dispatch_fires`): a residual
-/// norm ahead of a scale or a post norm, a scaled embedding's chain, a DiT
-/// block's norm and modulation and a head's norm and the turn of its first
-/// dims run as generated regions here, a product's bias, soft cap and GEGLU and an attention prologue's
-/// turn and cache write as anchored ones (`fused.anchored`), their fused ops
-/// ROCm's and Metal's where any backend forms them.
-pub(crate) fn refuses(op: &Fused) -> bool {
-    match op {
-        Fused::GdnStep { .. }
-        | Fused::MatmulBias { .. }
-        | Fused::MatmulSoftcap { .. }
-        | Fused::MatmulGlu { .. }
-        | Fused::ResidualAddRmsnormMatmul { .. }
-        | Fused::ResidualAddRmsnormMatmulSwigluMatmul { .. }
-        | Fused::RmsnormResidualAdd { .. }
-        | Fused::QGateNormRopeAppend { .. } => true,
-        // A turn of the tail stays: DeepSeek-V4's q and kv pair falls back
-        // to it.
-        Fused::NormRope { turn, .. } => !matches!(turn, poem_ir::Turn::Last { .. }),
-        _ => false,
-    }
+/// The cover symbols this backend's dispatch turns away.
+#[cfg(test)]
+pub(crate) fn refuses_symbol(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "fused.gdn_step"
+            | "fused.matmul_bias"
+            | "fused.matmul_softcap"
+            | "fused.matmul_glu"
+            | "fused.residual_add_rmsnorm_matmul"
+            | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
+            | "fused.rmsnorm_residual_add"
+            | "fused.q_gate_norm_rope_append"
+    )
 }
 
 impl DispatchFused for Run<'_> {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        match op {
-            _ if refuses(op) => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Fused::Region {
-                ins,
-                reads,
-                width,
-                key: body,
-                outs,
-            } => {
-                if outs.first().is_some_and(|out| self.lane_shaped(*out)) {
-                    self.unseated(|| self.region(ins, reads, *width, *body, outs))
-                } else {
-                    self.region(ins, reads, *width, *body, outs)
-                }
-            }
-            Fused::GdnStep { .. }
-            | Fused::MatmulBias { .. }
-            | Fused::MatmulSoftcap { .. }
-            | Fused::MatmulGlu { .. }
-            | Fused::ResidualAddRmsnormMatmul { .. }
-            | Fused::ResidualAddRmsnormMatmulSwigluMatmul { .. }
-            | Fused::RmsnormResidualAdd { .. }
-            | Fused::QGateNormRopeAppend { .. } => unreachable!("`refuses` names it"),
-            Fused::ResidualAddRmsnorm { out, .. } => {
-                if self.lane_shaped(*out) {
-                    self.unseated(|| self.residual_rmsnorm(op))
-                } else {
-                    self.residual_rmsnorm(op)
-                }
-            }
-            Fused::QkvFusedQknormRopeVnormWrite { .. } => self.qkv_write(op),
-            Fused::NormRopeLastAppend { .. } => self.norm_rope_last_append(op),
-            Fused::PoolCompress { .. } => self.pool_compress(op),
-            Fused::NormRopePair { .. } => self.norm_rope_pair(op),
-            Fused::IndexTopkRope { .. } => self.index_topk_rope(op),
-            Fused::LseSink { .. } => self.lse_sink(op),
-            Fused::PoolAttention { .. } => self.pool_attention(op),
-            Fused::MlaPrefillExpanded { .. } => self.mla_prefill_expanded(op),
-            Fused::HcPrenormProject { .. } => self.hc_prenorm_project(op),
-            Fused::HcGatesNorm { .. } => self.hc_gates_norm(op),
-            Fused::ResBlendRmsnorm { .. } => self.res_blend_rmsnorm(op),
-            Fused::HcFoldPre { .. } => self.hc_fold_pre(op),
-            Fused::HcPre { .. } => self.hc_pre(op),
-            Fused::Anchored { .. }
-            | Fused::Epilogue { .. }
-            | Fused::MatmulSwigluMatmul { .. }
-            | Fused::MatmulMoeRoute { .. }
-            | Fused::MatmulSplitRows { .. }
-            | Fused::MoeSelectGlu { .. }
-            | Fused::MoeExperts { .. }
-            | Fused::MoeMega { .. } => self.fused_linear(op),
-            Fused::NormRope { .. } | Fused::HcNormProject { .. } => {
-                let mut outputs = Vec::new();
-                op.outputs(&mut outputs);
-                if outputs.first().is_some_and(|out| self.lane_shaped(*out)) {
-                    self.unseated(|| self.fused_elemwise(op))
-                } else {
-                    self.fused_elemwise(op)
-                }
-            }
-        }
-        .map_err(crate::error::kernel)
-    }
-
     fn cover(
         &mut self,
         trace: &poem_ir::Trace,
@@ -103,6 +28,41 @@ impl DispatchFused for Run<'_> {
     ) -> Result<bool, KernelError> {
         self.dispatch_cover(trace, cover)
     }
+}
+
+/// Decoded `NormRopeLastAppend` parameters for direct cover dispatch.
+#[derive(Clone, Copy)]
+pub(super) struct NormRopeLastAppendSpec {
+    pub x: ValueId,
+    pub weight: ValueId,
+    pub head_dim: u32,
+    pub eps: f32,
+    pub positions: ValueId,
+    pub rotary_dim: u32,
+    pub theta: f32,
+    pub interleaved: bool,
+    pub inverse: bool,
+    pub yarn: Option<Yarn>,
+    pub y: ValueId,
+    pub cache: ValueId,
+    pub write_page: ValueId,
+    pub write_offset: ValueId,
+}
+
+/// Decoded `NormRope` (tail-turn) parameters for `norm_rope_pair`.
+#[derive(Clone, Copy)]
+pub(super) struct NormRopeTailSpec {
+    pub x: ValueId,
+    pub weight: Option<ValueId>,
+    pub head_dim: u32,
+    pub eps: f32,
+    pub positions: ValueId,
+    pub rotary_dim: u32,
+    pub theta: f32,
+    pub interleaved: bool,
+    pub inverse: bool,
+    pub yarn: Option<Yarn>,
+    pub y: ValueId,
 }
 
 impl Run<'_> {
@@ -126,32 +86,29 @@ impl Run<'_> {
     /// where the profile's seam rows take it (`kernel.elemwise.hc_mega_from`
     /// to `hc_mega_until`, unread rows left unwritten), else the fold and
     /// [`Run::hc_pre`]'s pre-mix.
-    pub(super) fn hc_fold_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::HcFoldPre {
-            fold,
-            norm,
-            project,
-            gates,
-            rmsnorm,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn hc_fold_pre(
+        &mut self,
+        fold: &Elemwise,
+        norm: &Elemwise,
+        project: &Elemwise,
+        gates: &Elemwise,
+        rmsnorm: &Elemwise,
+    ) -> Result<(), kernels_cuda::Error> {
         if let (
-            poem_ir::Elemwise::HcFold {
+            Elemwise::HcFold {
                 x,
                 streams,
                 post_mix: post_in,
                 comb_mix: comb_in,
                 y: folded,
             },
-            poem_ir::Elemwise::HcRmsnormF32 { eps: mix_eps, .. },
-            poem_ir::Elemwise::HcProject {
+            Elemwise::HcRmsnormF32 { eps: mix_eps, .. },
+            Elemwise::HcProject {
                 weight: plane,
                 stream_count,
                 ..
             },
-            poem_ir::Elemwise::HcGates {
+            Elemwise::HcGates {
                 scale,
                 base,
                 gate_eps,
@@ -162,14 +119,14 @@ impl Run<'_> {
                 comb_mix,
                 ..
             },
-            poem_ir::Elemwise::Rmsnorm {
+            Elemwise::Rmsnorm {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
                 axis: NormAxis::Row,
                 ..
             },
-        ) = (&**fold, &**norm, &**project, &**gates, &**rmsnorm)
+        ) = (fold, norm, project, gates, rmsnorm)
             && let tuning = self.ctx().tuning()
             && (tuning.hc_mega_from()..=tuning.hc_mega_until()).contains(&self.tensor(*y).rows)
         {
@@ -216,16 +173,13 @@ impl Run<'_> {
 
     /// A sublayer's whole pre-mix: two launches where the profile's tiled
     /// hyper-connection kernels run (unread rows left unwritten), else as traced.
-    pub(super) fn hc_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::HcPre {
-            norm,
-            project,
-            gates,
-            rmsnorm,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn hc_pre(
+        &mut self,
+        norm: &Elemwise,
+        project: &Elemwise,
+        gates: &Elemwise,
+        rmsnorm: &Elemwise,
+    ) -> Result<(), kernels_cuda::Error> {
         self.pre_mix(norm, project, gates, rmsnorm)
     }
 
@@ -359,58 +313,16 @@ impl Run<'_> {
         self.elemwise(rmsnorm)
     }
 
-    fn residual_rmsnorm(&self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::ResidualAddRmsnorm {
-            x,
-            y,
-            y_out,
-            weight,
-            plus_one,
-            eps,
-            out,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
-        if kernels_cuda::elemwise::norm::residual_rmsnorm(
-            self.ctx(),
-            self.tensor(*x),
-            &mut self.tensor(*y),
-            self.tensor(*weight),
-            *plus_one,
-            *eps,
-            &mut self.tensor(*out),
-        )? {
-            return Ok(());
-        }
-        self.elemwise(&poem_ir::Elemwise::ResidualAdd {
-            x: *x,
-            gate: None,
-            y: *y,
-            y_out: *y_out,
-        })?;
-        self.elemwise(&poem_ir::Elemwise::Rmsnorm {
-            x: *y_out,
-            weight: if *plus_one {
-                NormWeight::PlusOne(*weight)
-            } else {
-                NormWeight::Scale(*weight)
-            },
-            axis: NormAxis::Row,
-            eps: *eps,
-            y: *out,
-        })
-    }
-
     /// AttnRes's blend and the norm of its row: in one pass where the
     /// profile says (`kernel.attn_res.fused_norm`) and the row takes it,
     /// else the two.
-    pub(super) fn res_blend_rmsnorm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::ResBlendRmsnorm { blend, norm } = op else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn res_blend_rmsnorm(
+        &mut self,
+        blend: &Elemwise,
+        norm: &Elemwise,
+    ) -> Result<(), kernels_cuda::Error> {
         if let (
-            poem_ir::Elemwise::ResBlend {
+            Elemwise::ResBlend {
                 prefix,
                 blocks,
                 weight: blend_weight,
@@ -418,14 +330,14 @@ impl Run<'_> {
                 proj,
                 ..
             },
-            poem_ir::Elemwise::Rmsnorm {
+            Elemwise::Rmsnorm {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
                 axis: NormAxis::Row,
                 ..
             },
-        ) = (&**blend, &**norm)
+        ) = (blend, norm)
             && self.ctx().tuning().attn_res_fused_norm()
         {
             let blocks: Vec<kernels_cuda::tensor::Tensor> =
@@ -448,12 +360,13 @@ impl Run<'_> {
         self.elemwise(norm)
     }
 
-    pub(super) fn hc_gates_norm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::HcGatesNorm { gates, norm } = op else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn hc_gates_norm(
+        &mut self,
+        gates: &Elemwise,
+        norm: &Elemwise,
+    ) -> Result<(), kernels_cuda::Error> {
         let (
-            poem_ir::Elemwise::HcGates {
+            Elemwise::HcGates {
                 normed,
                 streams,
                 scale,
@@ -467,14 +380,14 @@ impl Run<'_> {
                 comb_mix,
                 ..
             },
-            poem_ir::Elemwise::Rmsnorm {
+            Elemwise::Rmsnorm {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
                 axis: NormAxis::Row,
                 ..
             },
-        ) = (&**gates, &**norm)
+        ) = (gates, norm)
         else {
             self.elemwise(gates)?;
             return self.elemwise(norm);
@@ -508,21 +421,24 @@ impl Run<'_> {
 
     /// A stream norm and the mix projection over it: one pass where the profile's
     /// tiled hyper-connection kernels run (normed rows unwritten), else the two.
-    pub(super) fn hc_prenorm_project(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::HcPrenormProject { norm, project } = op else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn hc_prenorm_project(
+        &mut self,
+        norm: &Elemwise,
+        project: &Elemwise,
+    ) -> Result<(), kernels_cuda::Error> {
         let (
-            poem_ir::Elemwise::HcRmsnormF32 { streams, eps, .. },
-            poem_ir::Elemwise::HcProject {
+            Elemwise::HcRmsnormF32 { streams, eps, .. },
+            Elemwise::HcProject {
                 weight,
                 stream_count,
                 mixes,
                 ..
             },
-        ) = (&**norm, &**project)
+        ) = (norm, project)
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
+            return Err(kernels_cuda::Error::Unsupported {
+                op: "fused.hc_prenorm_project",
+            });
         };
         if self.ctx().tuning().hc_tile() {
             let landed = kernels_cuda::elemwise::hc_project::prenorm_project(
@@ -543,19 +459,16 @@ impl Run<'_> {
 
     /// A latent attention's prefill, expanded (a KV head a query head, as vLLM's
     /// MLA prefill) from `kernel.mla.expanded_from` rows where it fits, else as traced.
-    pub(super) fn mla_prefill_expanded(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::MlaPrefillExpanded {
-            split,
-            absorb_q,
-            prefill,
-            absorb_out,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn mla_prefill_expanded(
+        &mut self,
+        split: Option<&Attn>,
+        absorb_q: &Attn,
+        prefill: &Attn,
+        absorb_out: &Attn,
+    ) -> Result<(), kernels_cuda::Error> {
         #[cfg(feature = "cuda")]
         if let (
-            poem_ir::Attn::MlaAbsorbQ {
+            Attn::MlaAbsorbQ {
                 q_nope,
                 kv_b,
                 heads,
@@ -564,7 +477,7 @@ impl Run<'_> {
                 v_head_dim,
                 ..
             },
-            poem_ir::Attn::MlaPrefill {
+            Attn::MlaPrefill {
                 q,
                 q_pe,
                 cache,
@@ -574,8 +487,8 @@ impl Run<'_> {
                 selection: None,
                 ..
             },
-            poem_ir::Attn::MlaAbsorbOut { o, .. },
-        ) = (&**absorb_q, &**prefill, &**absorb_out)
+            Attn::MlaAbsorbOut { o, .. },
+        ) = (absorb_q, prefill, absorb_out)
         {
             use kernels_cuda::attn::mla::{
                 self,
@@ -593,10 +506,8 @@ impl Run<'_> {
             if out.rows >= self.ctx().tuning().mla_expanded_from()
                 && mla::expand::expanded_takes(&h)
             {
-                let queries = match split.as_deref() {
-                    Some(poem_ir::Attn::MlaSplitQB { q_b, .. }) => {
-                        ExpandedQ::Packed(self.tensor(*q_b))
-                    }
+                let queries = match split {
+                    Some(Attn::MlaSplitQB { q_b, .. }) => ExpandedQ::Packed(self.tensor(*q_b)),
                     _ => ExpandedQ::Split {
                         q_nope: self.tensor(*q_nope),
                         q_pe: q_pe_t,
@@ -635,12 +546,16 @@ impl Run<'_> {
 
     /// DeepSeek-V4's attention, then the turn of its output's tail where the
     /// fused op holds one and the pass did not land it.
-    pub(super) fn pool_attention(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let turned = self.pool_attention_core(op)?;
-        if let Fused::PoolAttention {
-            rotate: Some(rotate),
-            ..
-        } = op
+    pub(super) fn pool_attention(
+        &mut self,
+        window: &Attn,
+        pool: &Attn,
+        merge: &Attn,
+        sinked: &Attn,
+        rotate: Option<&Elemwise>,
+    ) -> Result<(), kernels_cuda::Error> {
+        let turned = self.pool_attention_core(window, pool, merge, sinked, rotate)?;
+        if let Some(rotate) = rotate
             && !turned
         {
             self.elemwise(rotate)?;
@@ -651,31 +566,29 @@ impl Run<'_> {
     /// DeepSeek-V4's attention: the window, the pool, their merge and the
     /// sinks, as the trace had them. The sinked output is the merge's plane.
     /// Whether the pass also turned the output's tail (`rotate`).
-    fn pool_attention_core(&mut self, op: &Fused) -> Result<bool, kernels_cuda::Error> {
-        let Fused::PoolAttention {
-            window,
-            pool,
-            merge,
-            sink: sinked,
-            rotate,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
-        let poem_ir::Attn::Sink {
+    fn pool_attention_core(
+        &mut self,
+        window: &Attn,
+        pool: &Attn,
+        merge: &Attn,
+        sinked: &Attn,
+        rotate: Option<&Elemwise>,
+    ) -> Result<bool, kernels_cuda::Error> {
+        const OP: &str = "fused.pool_attention";
+        let Attn::Sink {
             sink,
             head_dim,
             o_out,
             ..
-        } = &**sinked
+        } = sinked
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
+            return Err(kernels_cuda::Error::Unsupported { op: OP });
         };
         // The output's tail turned back with the output where the turn is
         // DeepSeek-V4's (interleaved, inverse, at the pool's positions).
-        let turn = match (rotate.as_deref(), &**pool) {
+        let turn = match (rotate, pool) {
             (
-                Some(poem_ir::Elemwise::Rope {
+                Some(Elemwise::Rope {
                     q,
                     positions: at,
                     head_dim: d,
@@ -691,12 +604,12 @@ impl Run<'_> {
                         },
                     ..
                 }),
-                poem_ir::Attn::PoolLse {
+                Attn::PoolLse {
                     positions,
                     selection: None,
                     ..
                 }
-                | poem_ir::Attn::PoolLse {
+                | Attn::PoolLse {
                     positions,
                     selection: Some(_),
                     ..
@@ -719,8 +632,8 @@ impl Run<'_> {
         // (`kernel.sdpa.compressed_replay`): only the fused kernels read the floor.
         let floored = self.ctx().tuning().compressed_replay()
             && matches!(
-                **window,
-                poem_ir::Attn::Prefill {
+                window,
+                Attn::Prefill {
                     mask: None,
                     selection: None,
                     bias: None,
@@ -744,7 +657,7 @@ impl Run<'_> {
         // (`kernel.sdpa.compressed_prefill_from`): the four in one tcgen05 pass.
         #[cfg(feature = "cuda")]
         if let (
-            poem_ir::Attn::Prefill {
+            Attn::Prefill {
                 q,
                 cache,
                 window: span,
@@ -757,7 +670,7 @@ impl Run<'_> {
                 lse: Some(_),
                 ..
             },
-            poem_ir::Attn::PoolLse {
+            Attn::PoolLse {
                 positions,
                 request_of_token,
                 entries,
@@ -766,7 +679,7 @@ impl Run<'_> {
                 selection: None,
                 ..
             }
-            | poem_ir::Attn::PoolLse {
+            | Attn::PoolLse {
                 positions,
                 request_of_token,
                 entries,
@@ -775,7 +688,7 @@ impl Run<'_> {
                 selection: Some(_),
                 ..
             },
-        ) = (&**window, &**pool)
+        ) = (window, pool)
         {
             use kernels_cuda::attn::compressed::prefill::{self, Pooled};
             let from = self.ctx().tuning().compressed_prefill_from();
@@ -785,8 +698,8 @@ impl Run<'_> {
                 && let (Some(window_pool), Some(entries)) =
                     (self.pool_whole(*cache), self.pool_whole(*entries))
             {
-                let selection = match &**pool {
-                    poem_ir::Attn::PoolLse {
+                let selection = match pool {
+                    Attn::PoolLse {
                         selection: Some(selection),
                         top_k: Some(top_k),
                         ..
@@ -801,7 +714,7 @@ impl Run<'_> {
                 if prefill::takes(*heads, *d, *span, &window_pool, &pooled) {
                     return prefill::prefill(
                         self.ctx(),
-                        op.name(),
+                        OP,
                         self.tensor(*q),
                         self.tensor(*positions),
                         self.tensor(*request_of_token),
@@ -824,7 +737,7 @@ impl Run<'_> {
         if self.fp8_rows(window) || floored {
             return self
                 .compressed_decode(window, Some(pool), *sink, *o_out, turn)
-                .unwrap_or_else(|| Err(fp8_unread(op.name())))
+                .unwrap_or_else(|| Err(fp8_unread(OP)))
                 .map(|()| turn.is_some());
         }
         self.attention(window)?;
@@ -1084,45 +997,45 @@ impl Run<'_> {
     /// A log-sum-exp attention with its sinks: landed in the split's fold
     /// where the profile's warp fold takes them, else by the sink kernel
     /// after, as the pair ran.
-    pub(super) fn lse_sink(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::LseSink {
-            attn, sink, o_out, ..
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn lse_sink(
+        &mut self,
+        attn: &Attn,
+        sink: ValueId,
+        o_out: ValueId,
+    ) -> Result<(), kernels_cuda::Error> {
+        const OP: &str = "fused.lse_sink";
         // DeepSeek-V4's window and sinks (its layers without a pool, its
         // draft head): the one launch at a decode's rows; over fp8 rows that
         // or a refusal, never the FA2 kernels reading them as bf16.
-        if let poem_ir::Attn::Prefill {
+        if let Attn::Prefill {
             mask: None,
             selection: None,
             bias: None,
             lse: Some(_),
             ..
-        } = **attn
+        } = *attn
         {
             // A prefill's rows, where the profile says
             // (`kernel.sdpa.compressed_prefill_from`): the window in the tcgen05 pass.
             #[cfg(feature = "cuda")]
-            if let Some(landed) = self.compressed_window_prefill(op.name(), attn, *sink, *o_out) {
+            if let Some(landed) = self.compressed_window_prefill(OP, attn, sink, o_out) {
                 return landed;
             }
             if self.fp8_rows(attn) {
                 return self
-                    .compressed_decode(attn, None, *sink, *o_out, None)
-                    .unwrap_or_else(|| Err(fp8_unread(op.name())));
+                    .compressed_decode(attn, None, sink, o_out, None)
+                    .unwrap_or_else(|| Err(fp8_unread(OP)));
             }
-            let rows = self.tensor(*o_out).rows;
+            let rows = self.tensor(o_out).rows;
             if rows <= self.ctx().tuning().compressed_decode_until()
-                && let Some(landed) = self.compressed_decode(attn, None, *sink, *o_out, None)
+                && let Some(landed) = self.compressed_decode(attn, None, sink, o_out, None)
             {
                 return landed;
             }
         }
-        let sinks = self.tensor(*sink);
-        match **attn {
-            poem_ir::Attn::Decode {
+        let sinks = self.tensor(sink);
+        match *attn {
+            Attn::Decode {
                 mask,
                 q,
                 plan,
@@ -1144,12 +1057,12 @@ impl Run<'_> {
                 window,
                 head_dim,
                 sm_scale,
-                &mut self.tensor(*o_out),
+                &mut self.tensor(o_out),
                 &mut self.tensor(lse),
                 sinks,
                 self.applied_masks(mask),
             ),
-            poem_ir::Attn::Prefill {
+            Attn::Prefill {
                 q,
                 plan,
                 cache,
@@ -1176,31 +1089,30 @@ impl Run<'_> {
                 head_dim,
                 kv_heads,
                 sm_scale,
-                &mut self.tensor(*o_out),
+                &mut self.tensor(o_out),
                 &mut self.tensor(lse),
                 sinks,
                 self.applied_masks(mask),
             ),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(kernels_cuda::Error::Unsupported { op: OP }),
         }
     }
 
     /// DeepSeek-V4's compressor at its boundaries in one launch where the profile
     /// says (`kernel.elemwise.rows_vec`) and the shape fits, else unfused.
-    pub(super) fn pool_compress(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pool_compress(
+        &mut self,
+        state_op: Option<&Attn>,
+        gather: &Attn,
+        weight: ValueId,
+        eps: f32,
+        latent: ValueId,
+        rotate: &Elemwise,
+        append: &Attn,
+    ) -> Result<(), kernels_cuda::Error> {
+        const OP: &str = "fused.pool_compress";
         use kernels_cuda::elemwise::{norm_rope, rope};
-        let Fused::PoolCompress {
-            gather,
-            weight,
-            eps,
-            latent,
-            rotate,
-            append,
-            state: state_op,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
         // The state written in the same launch where every request holds
         // one row of this fire (its boundary gathers only its own row of
         // it); else written first, as the trace had it.
@@ -1212,8 +1124,8 @@ impl Run<'_> {
                     .windows(2)
                     .all(|lane| lane[1] - lane[0] <= 1)
         };
-        let state_rows = match state_op.as_deref() {
-            Some(poem_ir::Attn::PoolStateWrite {
+        let state_rows = match state_op {
+            Some(Attn::PoolStateWrite {
                 kv,
                 score,
                 write_page,
@@ -1232,7 +1144,7 @@ impl Run<'_> {
             self.attention(state)?;
         }
         let (
-            poem_ir::Attn::PoolGather {
+            Attn::PoolGather {
                 boundary_pos,
                 boundary_req,
                 pages,
@@ -1241,7 +1153,7 @@ impl Run<'_> {
                 ratio,
                 entries,
             },
-            poem_ir::Elemwise::Rope {
+            Elemwise::Rope {
                 positions,
                 theta,
                 k: None,
@@ -1255,10 +1167,10 @@ impl Run<'_> {
                     },
                 ..
             },
-            poem_ir::Attn::PoolKvAppend { pool: into, .. },
-        ) = (&**gather, &**rotate, &**append)
+            Attn::PoolKvAppend { pool: into, .. },
+        ) = (gather, rotate, append)
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
+            return Err(kernels_cuda::Error::Unsupported { op: OP });
         };
         let yarn = yarn.map(|y| rope::Yarn {
             factor: y.factor,
@@ -1281,8 +1193,8 @@ impl Run<'_> {
             slabs.state_score,
             slabs.stride,
             gather_ape,
-            self.tensor(*weight),
-            *eps,
+            self.tensor(weight),
+            eps,
             self.tensor(*positions),
             *rotary_dim,
             *theta,
@@ -1301,16 +1213,16 @@ impl Run<'_> {
         norm_rope::norm_rope_last(
             self.ctx(),
             self.tensor(*entries),
-            Some(self.tensor(*weight)),
+            Some(self.tensor(weight)),
             *head_dim,
-            *eps,
+            eps,
             self.tensor(*positions),
             *rotary_dim,
             *theta,
             *interleaved,
             *inverse,
             yarn,
-            &mut self.tensor(*latent),
+            &mut self.tensor(latent),
         )?;
         self.attention(append)
     }
@@ -1318,12 +1230,13 @@ impl Run<'_> {
     /// An index's queries turned as the ranking loads them where its scorer
     /// can (the tensor-core one, interleaved forward turns); else the turn,
     /// then the ranking, as the unfused ops fire them.
-    pub(super) fn index_topk_rope(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        let Fused::IndexTopkRope { rotate, rank } = op else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
+    pub(super) fn index_topk_rope(
+        &mut self,
+        rotate: &Elemwise,
+        rank: &Attn,
+    ) -> Result<(), kernels_cuda::Error> {
         if let (
-            poem_ir::Elemwise::Rope {
+            Elemwise::Rope {
                 q,
                 positions,
                 head_dim,
@@ -1339,7 +1252,7 @@ impl Run<'_> {
                     },
                 ..
             },
-            poem_ir::Attn::IndexTopk {
+            Attn::IndexTopk {
                 weights,
                 keys,
                 heads,
@@ -1350,7 +1263,7 @@ impl Run<'_> {
                 selection,
                 ..
             },
-        ) = (&**rotate, &**rank)
+        ) = (rotate, rank)
             && head_dim == rank_dim
         {
             let turn = kernels_cuda::attn::index::QueryTurn {
@@ -1387,61 +1300,25 @@ impl Run<'_> {
     /// DeepSeek-V4's q and kv planes normed and rotated in one launch (kv written
     /// as its fp8 row there, or after to a bf16 pool) under `kernel.elemwise.rows_vec`
     /// where the shape fits; else each as its own fused op.
-    pub(super) fn norm_rope_pair(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn norm_rope_pair(
+        &mut self,
+        q: NormRopeTailSpec,
+        kv: NormRopeLastAppendSpec,
+    ) -> Result<(), kernels_cuda::Error> {
         use kernels_cuda::elemwise::{norm_rope, rope};
-        let Fused::NormRopePair { q, kv } = op else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
-        let (
-            Fused::NormRope {
-                x: qx,
-                weight: None,
-                head_dim: q_dim,
-                eps: q_eps,
-                positions,
-                theta,
-                turn:
-                    poem_ir::Turn::Last {
-                        rotary_dim,
-                        interleaved: q_interleaved,
-                        inverse: q_inverse,
-                        yarn: q_yarn,
-                    },
-                y: qy,
-                ..
-            },
-            Fused::NormRopeLastAppend {
-                x: kx,
-                weight,
-                head_dim: kv_dim,
-                eps: kv_eps,
-                positions: kv_positions,
-                rotary_dim: kv_rotary,
-                theta: kv_theta,
-                interleaved: kv_interleaved,
-                inverse: kv_inverse,
-                yarn: kv_yarn,
-                y: ky,
-                cache,
-                write_page,
-                write_offset,
-            },
-        ) = (&**q, &**kv)
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
-        let alike = positions == kv_positions
-            && rotary_dim == kv_rotary
-            && theta.to_bits() == kv_theta.to_bits()
-            && *q_interleaved
-            && *kv_interleaved
-            && !*q_inverse
-            && !*kv_inverse
-            && q_yarn == kv_yarn;
+        let alike = q.weight.is_none()
+            && q.positions == kv.positions
+            && q.rotary_dim == kv.rotary_dim
+            && q.theta.to_bits() == kv.theta.to_bits()
+            && q.interleaved
+            && kv.interleaved
+            && !q.inverse
+            && !kv.inverse
+            && q.yarn == kv.yarn;
         if alike {
-            let pool = self.pool(*cache);
+            let pool = self.pool(kv.cache);
             let fp8 = kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
-            let yarn = q_yarn.map(|y| rope::Yarn {
+            let yarn = q.yarn.map(|y| rope::Yarn {
                 factor: y.factor,
                 beta_fast: y.beta_fast,
                 beta_slow: y.beta_slow,
@@ -1450,26 +1327,26 @@ impl Run<'_> {
             let landed = norm_rope::norm_rope_pair(
                 self.ctx(),
                 norm_rope::Side {
-                    x: self.tensor(*qx),
-                    head_dim: *q_dim,
-                    eps: *q_eps,
-                    y: &mut self.tensor(*qy),
+                    x: self.tensor(q.x),
+                    head_dim: q.head_dim,
+                    eps: q.eps,
+                    y: &mut self.tensor(q.y),
                 },
                 norm_rope::Side {
-                    x: self.tensor(*kx),
-                    head_dim: *kv_dim,
-                    eps: *kv_eps,
-                    y: &mut self.tensor(*ky),
+                    x: self.tensor(kv.x),
+                    head_dim: kv.head_dim,
+                    eps: kv.eps,
+                    y: &mut self.tensor(kv.y),
                 },
-                self.tensor(*weight),
-                self.tensor(*positions),
-                *rotary_dim,
-                *theta,
+                self.tensor(kv.weight),
+                self.tensor(q.positions),
+                q.rotary_dim,
+                q.theta,
                 yarn,
                 fp8.then_some(norm_rope::Append {
                     pool: &pool,
-                    write_page: self.tensor(*write_page),
-                    write_offset: self.tensor(*write_offset),
+                    write_page: self.tensor(kv.write_page),
+                    write_offset: self.tensor(kv.write_offset),
                 }),
             )?;
             if landed {
@@ -1480,50 +1357,52 @@ impl Run<'_> {
                     // V4.1's rows: the write quantizes them apart.
                     return kernels_cuda::attn::compressed::kv_fp8::append(
                         self.ctx(),
-                        self.ragged_lanes(*ky).data,
+                        self.ragged_lanes(kv.y).data,
                         &pool,
-                        self.tensor(*write_page),
-                        self.tensor(*write_offset),
+                        self.tensor(kv.write_page),
+                        self.tensor(kv.write_offset),
                     );
                 }
                 return kernels_cuda::attn::kv_append_shared(
                     self.ctx(),
-                    self.ragged_lanes(*ky),
+                    self.ragged_lanes(kv.y),
                     &pool,
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
+                    self.tensor(kv.write_page),
+                    self.tensor(kv.write_offset),
                 );
             }
         }
-        self.fused_elemwise(q)?;
+        norm_rope::norm_rope_last(
+            self.ctx(),
+            self.tensor(q.x),
+            q.weight.map(|w| self.tensor(w)),
+            q.head_dim,
+            q.eps,
+            self.tensor(q.positions),
+            q.rotary_dim,
+            q.theta,
+            q.interleaved,
+            q.inverse,
+            q.yarn.map(|y| rope::Yarn {
+                factor: y.factor,
+                beta_fast: y.beta_fast,
+                beta_slow: y.beta_slow,
+                original_max_position: y.original_max_position,
+            }),
+            &mut self.tensor(q.y),
+        )?;
         self.norm_rope_last_append(kv)
     }
 
     /// DeepSeek-V4's kv plane normed, rotated and written in one launch into a pool
     /// of DeepSeek's fp8 rows (under `kernel.elemwise.rows_vec`); else unfused.
-    pub(super) fn norm_rope_last_append(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn norm_rope_last_append(
+        &mut self,
+        spec: NormRopeLastAppendSpec,
+    ) -> Result<(), kernels_cuda::Error> {
         use kernels_cuda::elemwise::{norm_rope, rope};
-        let Fused::NormRopeLastAppend {
-            x,
-            weight,
-            head_dim,
-            eps,
-            positions,
-            rotary_dim,
-            theta,
-            interleaved,
-            inverse,
-            yarn,
-            y,
-            cache,
-            write_page,
-            write_offset,
-        } = op
-        else {
-            return Err(kernels_cuda::Error::Unsupported { op: op.name() });
-        };
-        let pool = self.pool(*cache);
-        let yarn = yarn.map(|y| rope::Yarn {
+        let pool = self.pool(spec.cache);
+        let yarn = spec.yarn.map(|y| rope::Yarn {
             factor: y.factor,
             beta_fast: y.beta_fast,
             beta_slow: y.beta_slow,
@@ -1532,21 +1411,21 @@ impl Run<'_> {
         let fp8 = kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
         let landed = norm_rope::norm_rope_last_append(
             self.ctx(),
-            self.tensor(*x),
-            self.tensor(*weight),
-            *head_dim,
-            *eps,
-            self.tensor(*positions),
-            *rotary_dim,
-            *theta,
-            *interleaved,
-            *inverse,
+            self.tensor(spec.x),
+            self.tensor(spec.weight),
+            spec.head_dim,
+            spec.eps,
+            self.tensor(spec.positions),
+            spec.rotary_dim,
+            spec.theta,
+            spec.interleaved,
+            spec.inverse,
             yarn,
-            &mut self.tensor(*y),
+            &mut self.tensor(spec.y),
             fp8.then_some(norm_rope::Append {
                 pool: &pool,
-                write_page: self.tensor(*write_page),
-                write_offset: self.tensor(*write_offset),
+                write_page: self.tensor(spec.write_page),
+                write_offset: self.tensor(spec.write_offset),
             }),
         )?;
         if landed {
@@ -1554,81 +1433,34 @@ impl Run<'_> {
         }
         norm_rope::norm_rope_last(
             self.ctx(),
-            self.tensor(*x),
-            Some(self.tensor(*weight)),
-            *head_dim,
-            *eps,
-            self.tensor(*positions),
-            *rotary_dim,
-            *theta,
-            *interleaved,
-            *inverse,
+            self.tensor(spec.x),
+            Some(self.tensor(spec.weight)),
+            spec.head_dim,
+            spec.eps,
+            self.tensor(spec.positions),
+            spec.rotary_dim,
+            spec.theta,
+            spec.interleaved,
+            spec.inverse,
             yarn,
-            &mut self.tensor(*y),
+            &mut self.tensor(spec.y),
         )?;
         if kernels_cuda::attn::compressed::decode::ds_rows(&pool) {
             kernels_cuda::attn::compressed::kv_fp8::append(
                 self.ctx(),
-                self.ragged_lanes(*y).data,
+                self.ragged_lanes(spec.y).data,
                 &pool,
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
+                self.tensor(spec.write_page),
+                self.tensor(spec.write_offset),
             )
         } else {
             kernels_cuda::attn::kv_append_shared(
                 self.ctx(),
-                self.ragged_lanes(*y),
+                self.ragged_lanes(spec.y),
                 &pool,
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
+                self.tensor(spec.write_page),
+                self.tensor(spec.write_offset),
             )
-        }
-    }
-
-    /// The fused qkv write.
-    fn qkv_write(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
-        match op {
-            Fused::QkvFusedQknormRopeVnormWrite {
-                packed,
-                positions,
-                q_norm_weight,
-                k_norm_weight,
-                v_norm,
-                eps,
-                cache,
-                write_page,
-                write_offset,
-                kv_heads,
-                head_dim,
-                theta,
-                rotary_dim,
-                span,
-                qk_norm,
-                v_scale,
-                widths,
-                q,
-            } => qkv_append::qkv_fused_qknorm_rope_vnorm_write(
-                self.ctx(),
-                self.tensor(*packed),
-                positions.map(|p| self.tensor(p)),
-                q_norm_weight.map(|w| self.tensor(w)),
-                k_norm_weight.map(|w| self.tensor(w)),
-                *v_norm,
-                *eps,
-                &self.pool(*cache),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-                *kv_heads,
-                *head_dim,
-                *theta,
-                *rotary_dim,
-                *span,
-                *qk_norm,
-                *v_scale,
-                *widths,
-                &mut self.tensor(*q),
-            ),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 }

@@ -206,7 +206,8 @@ fn snapshot(row: &poem_compiler::catalog::Deployment, out: &mut Out) {
                 &compile_axes(&trace, &budgets, profile),
             );
         }
-        let fused = fuse::fuse(trace, rules.iter());
+        let pack = fuse::cover::compile_pack("cuda", rules.iter());
+        let fused = fuse::cover::annotate_rules(trace, rules.iter(), &pack);
         out.debug(
             &format!("{at}/plan.fused"),
             &compile_axes(&fused, &budgets_of(&fused), &DeviceProfile::default()),

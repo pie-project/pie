@@ -651,9 +651,6 @@ fn gemm_only(
         inputs.clear();
         node.op.inputs(&mut inputs);
         let w = match &node.op {
-            // A dense GeGLU's gate-up (`crate::FUSIONS`) reads its weight as
-            // the gemm it fuses does.
-            Operation::Fused(poem_ir::Fused::MatmulGlu { w, .. }) => vec![*w],
             Operation::Linear(
                 Linear::Matmul {
                     w,
@@ -671,10 +668,6 @@ fn gemm_only(
             // A routed block-FP8 bank: its codes land `[K, E·N]` like a gemm
             // weight's (below), as the grouped-matmul kernel reads them.
             Operation::Linear(op @ Linear::MoeSelect { .. }) => fp8_bank(op).into_iter().collect(),
-            Operation::Fused(poem_ir::Fused::MoeExperts { select, down, .. }) => [select, down]
-                .into_iter()
-                .filter_map(|op| fp8_bank(op))
-                .collect(),
             _ => Vec::new(),
         };
         for &v in &inputs {
@@ -751,13 +744,6 @@ fn routed_dense(
         let bank = match &node.op {
             Operation::Linear(Linear::MoeSelect { bank, .. }) => vec![*bank],
             Operation::Linear(Linear::MatmulGrouped { w, .. }) => vec![*w],
-            Operation::Fused(poem_ir::Fused::MoeExperts { select, down, .. }) => [select, down]
-                .into_iter()
-                .filter_map(|op| match op.as_ref() {
-                    Linear::MoeSelect { bank, .. } => Some(*bank),
-                    _ => None,
-                })
-                .collect(),
             _ => Vec::new(),
         };
         for &v in &inputs {

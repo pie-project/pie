@@ -108,7 +108,6 @@ pub(crate) fn is_router(node: &poem_ir::Node) -> bool {
     matches!(
         node.op,
         Operation::Linear(Linear::MoeRoute { score, .. })
-            | Operation::Fused(poem_ir::Fused::MatmulMoeRoute { score, .. })
             if score != poem_ir::RouteScore::Predict
     )
 }

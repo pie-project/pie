@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
-use poem_ir::{Def, Dtype, Fused, Gather, Linear, Operands, Operation, ParamSource, Trace};
+use poem_ir::{Def, Dtype, Gather, Linear, Operands, Operation, ParamSource, Trace};
 
 use crate::error::{Fault, Result};
 use crate::store::layout::ROW_BYTES;
@@ -291,12 +291,6 @@ pub fn streamed_experts(trace: &Trace) -> Vec<(usize, u32, Option<u32>)> {
         node.op.inputs(&mut inputs);
         let banks: Vec<poem_ir::ValueId> = match &node.op {
             Operation::Linear(op) => plain_select(op).into_iter().collect(),
-            Operation::Fused(Fused::MoeExperts { select, down, .. }) => {
-                [plain_select(select), plain_select(down)]
-                    .into_iter()
-                    .flatten()
-                    .collect()
-            }
             _ => Vec::new(),
         };
         for &v in &inputs {

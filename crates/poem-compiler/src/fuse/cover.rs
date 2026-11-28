@@ -25,7 +25,7 @@ use poem_ir::{
 use super::anchor;
 use super::chain::{self, Serves};
 use super::search::{self, Uses};
-use super::{Match, ORDER, Rule};
+use super::{ORDER, Rule};
 
 /// Compiles a target's registered [`Rule`] set into a flat, digest-verified
 /// [`Piepack`] binding table (AOT, zero Starlark on shards).
@@ -82,43 +82,76 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
 /// Returns `None` if clustering would violate data/cache/alias dependencies or
 /// partially overlap an existing `Cover`.
 pub fn cluster_and_attach(
-    trace: Trace,
-    matched: &BTreeSet<usize>,
-    realization: Realization,
-) -> Option<(Trace, CoverId)> {
-    cluster_and_attach_mapped(trace, matched, realization).map(|(t, cid, _)| (t, cid))
-}
-
-fn cluster_and_attach_mapped(
     mut trace: Trace,
     matched: &BTreeSet<usize>,
     realization: Realization,
-) -> Option<(Trace, CoverId, Vec<u32>)> {
+) -> Option<(Trace, CoverId)> {
+    let mut uses = Uses::of(&trace);
+    let (cid, _) = cluster_and_attach_in_place(&mut trace, &mut uses, matched, realization, None)?;
+    Some((trace, cid))
+}
+
+/// In-place, zero-clone clustering + laminar cover attachment.
+///
+/// - Validates dependencies and laminar compatibility *before* mutating `trace`.
+/// - When `matched` is already contiguous (`last - first + 1 == matched.len()`),
+///   skips permutation, `Def::Op` remapping, and `Uses::of` rebuild entirely.
+/// - When `explicit_io` is `Some((ins, outs))`, uses it directly instead of
+///   recomputing boundary I/O.
+/// - Returns `(cover_id, Some(new_pos))` if nodes were permuted, or
+///   `(cover_id, None)` on the contiguous fast path.
+fn cluster_and_attach_in_place(
+    trace: &mut Trace,
+    uses: &mut Uses,
+    matched: &BTreeSet<usize>,
+    realization: Realization,
+    explicit_io: Option<(Vec<ValueId>, Vec<ValueId>)>,
+) -> Option<(CoverId, Option<Vec<u32>>)> {
     if matched.is_empty() {
-        return None;
-    }
-    if !search::keeps_order_nodes(&trace, matched) {
         return None;
     }
     let first = *matched.first()?;
     let last = *matched.last()?;
+    let already_contiguous = last - first + 1 == matched.len();
 
-    // Verify laminar compatibility with every existing Cover BEFORE permuting.
+    if !already_contiguous && !search::keeps_order_nodes(trace, matched) {
+        return None;
+    }
+
+    // Verify laminar compatibility with every existing Cover BEFORE mutating.
     for c in &trace.covers {
         let c_start = c.span.start as usize;
         let c_end = c.span.end as usize;
-        let c_inside_matched = (c_start..c_end).all(|i| matched.contains(&i));
-        let matched_inside_c = first >= c_start && last < c_end;
-        let disjoint_from_window = c_end <= first || c_start > last;
-        let disjoint_from_matched = (c_start..c_end).all(|i| !matched.contains(&i));
-        // If an existing cover is strictly outside `matched` yet sits inside
-        // `first..=last`, moving all non-matched nodes ahead of `matched` keeps
-        // its nodes contiguous in identical relative order iff none of its nodes
-        // are in `matched`!
-        if !(c_inside_matched || matched_inside_c || disjoint_from_window || disjoint_from_matched)
-        {
-            return None;
+        if already_contiguous {
+            let disjoint = c_end <= first || c_start > last;
+            let c_inside = c_start >= first && c_end <= last + 1;
+            let m_inside = first >= c_start && last < c_end;
+            if !(disjoint || c_inside || m_inside) {
+                return None;
+            }
+        } else {
+            let c_inside_matched = (c_start..c_end).all(|i| matched.contains(&i));
+            let matched_inside_c = first >= c_start && last < c_end;
+            let disjoint_from_window = c_end <= first || c_start > last;
+            let disjoint_from_matched = (c_start..c_end).all(|i| !matched.contains(&i));
+            if !(c_inside_matched
+                || matched_inside_c
+                || disjoint_from_window
+                || disjoint_from_matched)
+            {
+                return None;
+            }
         }
+    }
+
+    if already_contiguous {
+        let span = (first as u32)..((last + 1) as u32);
+        let cover_id = insert_cover(trace, uses, span, realization, explicit_io);
+        debug_assert_eq!(
+            poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
+            Ok(())
+        );
+        return Some((cover_id, None));
     }
 
     // Build permutation:
@@ -141,25 +174,25 @@ fn cluster_and_attach_mapped(
     let span_end = order.len() as u32;
     order.extend((last + 1)..n);
 
-    // Check if any existing cover became non-contiguous under this permutation
-    // (defensive guard: only happens if a cover straddled `first` or `last`).
+    // Check if any existing cover became non-contiguous under this permutation.
     let mut new_pos = vec![0u32; n];
     for (new_idx, &old_idx) in order.iter().enumerate() {
         new_pos[old_idx] = new_idx as u32;
     }
     for c in &trace.covers {
-        let mut mapped: Vec<u32> = (c.span.start..c.span.end)
-            .map(|i| new_pos[i as usize])
-            .collect();
-        mapped.sort_unstable();
-        if mapped.last().copied().unwrap_or(0) + 1 - mapped.first().copied().unwrap_or(0)
-            != mapped.len() as u32
-        {
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        for i in c.span.start..c.span.end {
+            let p = new_pos[i as usize];
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        if hi + 1 - lo != c.span.end - c.span.start {
             return None;
         }
     }
 
-    // Apply permutation to trace.nodes, trace.values (Def::Op), and trace.covers.
+    // Apply permutation in place to trace.nodes, trace.values (Def::Op), and trace.covers.
     let old_nodes = std::mem::take(&mut trace.nodes);
     let mut slots: Vec<Option<poem_ir::Node>> = old_nodes.into_iter().map(Some).collect();
     trace.nodes = order
@@ -181,19 +214,31 @@ fn cluster_and_attach_mapped(
         let len = c.span.end - c.span.start;
         c.span = start..(start + len);
     }
+    // Remap `uses.readers` in O(total reader edges) instead of rebuilding from scratch.
+    for readers in &mut uses.readers {
+        for r in readers.iter_mut() {
+            *r = new_pos[*r as usize];
+        }
+    }
 
     let span = span_start..span_end;
-    let cover_id = insert_cover(&mut trace, span, realization);
+    let cover_id = insert_cover(trace, uses, span, realization, explicit_io);
     debug_assert_eq!(
         poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
         Ok(())
     );
-    Some((trace, cover_id, new_pos))
+    Some((cover_id, Some(new_pos)))
 }
 
 /// Inserts a [`Realization`] at contiguous `span` into `trace.covers`,
 /// preserving laminar parent/child pointers.
-fn insert_cover(trace: &mut Trace, span: Range<u32>, realization: Realization) -> CoverId {
+fn insert_cover(
+    trace: &mut Trace,
+    uses: &Uses,
+    span: Range<u32>,
+    realization: Realization,
+    explicit_io: Option<(Vec<ValueId>, Vec<ValueId>)>,
+) -> CoverId {
     // 1. Exact same span already exists -> append realization candidate.
     if let Some((idx, existing)) = trace
         .covers
@@ -207,7 +252,7 @@ fn insert_cover(trace: &mut Trace, span: Range<u32>, realization: Realization) -
         return CoverId(idx as u32);
     }
 
-    let (ins, outs) = boundary_io(trace, &span);
+    let (ins, outs) = explicit_io.unwrap_or_else(|| boundary_io(trace, uses, &span));
 
     // 2. Find tightest enclosing parent (smallest span strictly containing `span`).
     let parent_idx = trace
@@ -253,8 +298,8 @@ fn insert_cover(trace: &mut Trace, span: Range<u32>, realization: Realization) -
 
 /// Computes boundary SSA inputs (read inside `span`, defined outside `span`)
 /// and boundary SSA outputs (defined inside `span`, read outside `span` or by
-/// trace outputs / `Def::Merge`).
-fn boundary_io(trace: &Trace, span: &Range<u32>) -> (Vec<ValueId>, Vec<ValueId>) {
+/// trace outputs / `Def::Merge`) in O(|span|) using `uses`.
+fn boundary_io(trace: &Trace, uses: &Uses, span: &Range<u32>) -> (Vec<ValueId>, Vec<ValueId>) {
     let mut defined_inside = BTreeSet::new();
     let mut outs_buf = Vec::new();
     for j in span.start..span.end {
@@ -276,32 +321,17 @@ fn boundary_io(trace: &Trace, span: &Range<u32>) -> (Vec<ValueId>, Vec<ValueId>)
         }
     }
 
-    let mut external_readers = BTreeSet::new();
-    for (j, node) in trace.nodes.iter().enumerate() {
-        let j = j as u32;
-        if j >= span.start && j < span.end {
-            continue;
-        }
-        ins_buf.clear();
-        node.op.inputs(&mut ins_buf);
-        external_readers.extend(ins_buf.iter().copied());
-    }
-    for output in &trace.outputs {
-        external_readers.extend(output.values());
-    }
-    for decl in &trace.values {
-        if let Def::Merge(arms) = &decl.def {
-            external_readers.extend(arms.iter().map(|(v, _)| *v));
-        }
-    }
-
     let mut outs = Vec::new();
     let mut outs_seen = BTreeSet::new();
     for j in span.start..span.end {
         outs_buf.clear();
         trace.nodes[j as usize].op.outputs(&mut outs_buf);
         for &v in &outs_buf {
-            if external_readers.contains(&v) && outs_seen.insert(v) {
+            let escapes = uses.held[v.0 as usize]
+                || uses.readers[v.0 as usize]
+                    .iter()
+                    .any(|&r| r < span.start || r >= span.end);
+            if escapes && outs_seen.insert(v) {
                 outs.push(v);
             }
         }
@@ -331,29 +361,20 @@ pub fn annotate_rules<'r>(
     let mut ordered: Vec<&Rule> = rules.into_iter().collect();
     ordered.sort_by_key(rank);
 
+    let mut uses = Uses::of(&trace);
     for rule in ordered {
         let Some(pack_binding) = pack.by_symbol(rule.kernel) else {
             continue;
         };
-        let mut uses = Uses::of(&trace);
         let mut at = 0usize;
         while at < trace.nodes.len() {
             let found = rule
                 .shapes
                 .iter()
-                .find_map(|shape| search::matched(&trace, &uses, rule, shape, at).map(|b| (shape, b)));
+                .find_map(|shape| search::matched(&trace, &uses, rule, shape, at));
             match found {
-                Some((shape, binding)) => {
+                Some(binding) => {
                     let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
-                    let fused = (rule.replace)(&Match {
-                        trace: &trace,
-                        shape,
-                        binding: &binding,
-                    });
-                    let mut aliases = Vec::new();
-                    if !pack_binding.forbids_aliasing {
-                        poem_ir::Operation::Fused(fused).aliases(&mut aliases);
-                    }
                     let already_attached = trace.covers.iter().any(|c| {
                         let c_len = (c.span.end - c.span.start) as usize;
                         c_len == matched.len()
@@ -365,6 +386,31 @@ pub fn annotate_rules<'r>(
                     if already_attached {
                         at += 1;
                         continue;
+                    }
+                    let mut aliases = Vec::new();
+                    if !pack_binding.forbids_aliasing {
+                        // Derive boundary-preserving in-place aliases directly from
+                        // the intact primitive ops in `matched` (Axiom 1).
+                        let mut internal_defs: BTreeSet<ValueId> = BTreeSet::new();
+                        let mut outs_buf = Vec::new();
+                        let mut alias_root: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+                        let mut node_aliases = Vec::new();
+                        for &m in &matched {
+                            outs_buf.clear();
+                            trace.nodes[m].op.outputs(&mut outs_buf);
+                            internal_defs.extend(outs_buf.iter().copied());
+                            node_aliases.clear();
+                            trace.nodes[m].op.aliases(&mut node_aliases);
+                            for &(out, into) in &node_aliases {
+                                let root = alias_root.get(&into).copied().unwrap_or(into);
+                                alias_root.insert(out, root);
+                            }
+                        }
+                        for (out, root) in alias_root {
+                            if !internal_defs.contains(&root) {
+                                aliases.push((out, root));
+                            }
+                        }
                     }
                     let realization = Realization {
                         guard: if pack_binding.unconditional {
@@ -379,12 +425,13 @@ pub fn annotate_rules<'r>(
                         synth: None,
                         cost_us: pack_binding.cost_us,
                     };
-                    if let Some((next_trace, _)) =
-                        cluster_and_attach(trace.clone(), &matched, realization)
-                    {
-                        trace = next_trace;
-                        uses = Uses::of(&trace);
-                    }
+                    let _ = cluster_and_attach_in_place(
+                        &mut trace,
+                        &mut uses,
+                        &matched,
+                        realization,
+                        None,
+                    );
                     at += 1;
                 }
                 None => at += 1,
@@ -405,6 +452,10 @@ pub fn annotate_anchors(
 ) -> (Trace, BTreeMap<u64, kernels_ir::Anchored>) {
     let mut anchored = BTreeMap::new();
     let formed = anchor::anchors(&trace, serves);
+    if formed.is_empty() {
+        return (trace, anchored);
+    }
+    let mut uses = Uses::of(&trace);
     let mut cur_pos: Vec<u32> = (0..trace.nodes.len() as u32).collect();
     for a in formed {
         let mapped_all: Vec<u32> = a.nodes.iter().map(|&n| cur_pos[n as usize]).collect();
@@ -457,14 +508,17 @@ pub fn annotate_anchors(
             }),
             cost_us: crate::FamilyCosts::default().linear,
         };
-        if let Some((mut next_trace, cid, new_pos)) =
-            cluster_and_attach_mapped(trace.clone(), &matched, realization)
-        {
-            next_trace.covers[cid.0 as usize].ins = ins;
-            next_trace.covers[cid.0 as usize].outs = a.outs;
-            trace = next_trace;
-            for p in &mut cur_pos {
-                *p = new_pos[*p as usize];
+        if let Some((_, maybe_pos)) = cluster_and_attach_in_place(
+            &mut trace,
+            &mut uses,
+            &matched,
+            realization,
+            Some((ins, a.outs)),
+        ) {
+            if let Some(new_pos) = maybe_pos {
+                for p in &mut cur_pos {
+                    *p = new_pos[*p as usize];
+                }
             }
             anchored.entry(key).or_insert(a.anchored);
         }
@@ -483,6 +537,10 @@ pub fn annotate_chains(
 ) -> (Trace, BTreeMap<u64, kernels_ir::Region>) {
     let mut regions = BTreeMap::new();
     let formed = chain::chains(&trace, serves);
+    if formed.is_empty() {
+        return (trace, regions);
+    }
+    let mut uses = Uses::of(&trace);
     let mut cur_pos: Vec<u32> = (0..trace.nodes.len() as u32).collect();
     for ch in formed {
         let mapped: Vec<u32> = ch.nodes.iter().map(|&n| cur_pos[n as usize]).collect();
@@ -526,15 +584,19 @@ pub fn annotate_chains(
             }),
             cost_us: crate::FamilyCosts::default().elemwise,
         };
-        if let Some((mut next_trace, cid, new_pos)) =
-            cluster_and_attach_mapped(trace.clone(), &matched, realization)
-        {
-            // Preserve the exact region parameter / result ordering on Cover.
-            next_trace.covers[cid.0 as usize].ins = ch.ins.iter().map(|i| i.value).collect();
-            next_trace.covers[cid.0 as usize].outs = ch.outs.iter().map(|o| o.value).collect();
-            trace = next_trace;
-            for p in &mut cur_pos {
-                *p = new_pos[*p as usize];
+        let ins: Vec<ValueId> = ch.ins.iter().map(|i| i.value).collect();
+        let outs: Vec<ValueId> = ch.outs.iter().map(|o| o.value).collect();
+        if let Some((_, maybe_pos)) = cluster_and_attach_in_place(
+            &mut trace,
+            &mut uses,
+            &matched,
+            realization,
+            Some((ins, outs)),
+        ) {
+            if let Some(new_pos) = maybe_pos {
+                for p in &mut cur_pos {
+                    *p = new_pos[*p as usize];
+                }
             }
             regions.entry(key).or_insert(ch.region);
         }
@@ -600,14 +662,7 @@ mod tests {
 
         trace = annotate_rules(trace, &rule_list, &pack);
 
-        // 1. Primitive mathematical ops are 100% preserved (zero Operation::Fused!).
-        assert!(
-            trace
-                .nodes
-                .iter()
-                .all(|n| !matches!(n.op, poem_ir::Operation::Fused(_))),
-            "no destructive Fused op should be emitted"
-        );
+        // 1. Primitive mathematical ops are 100% preserved.
         assert_eq!(trace.nodes.len(), 3);
         assert_eq!(trace.covers.len(), 1);
         assert_eq!(trace.covers[0].span, 1..3);

@@ -498,19 +498,6 @@ fn routed(
     let mut banks: Vec<BankPlan> = Vec::new();
     let mut groups: Vec<GroupPlan> = Vec::new();
     let mut arity: Option<u32> = None;
-    // On ROCm a fused routed MLP's selects read their banks as they would
-    // apart.
-    #[cfg(feature = "rocm")]
-    let selects = trace.nodes.iter().flat_map(|node| match &node.op {
-        Operation::Linear(op) => vec![op],
-        Operation::Fused(
-            poem_ir::Fused::MoeExperts { select, down, .. }
-            | poem_ir::Fused::MoeMega { select, down, .. },
-        ) => vec![&**select, &**down],
-        Operation::Fused(poem_ir::Fused::MoeSelectGlu { select, .. }) => vec![&**select],
-        _ => Vec::new(),
-    });
-    #[cfg(not(feature = "rocm"))]
     let selects = trace.nodes.iter().filter_map(|node| match &node.op {
         Operation::Linear(op) => Some(op),
         _ => None,

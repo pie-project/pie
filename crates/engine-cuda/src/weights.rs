@@ -1171,7 +1171,7 @@ impl Weights {
         let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
         // Only banks whose selects quantize their rows to e4m3, in 1x128 blocks
         // (the copy's) or 1x32 (MXFP8, which the copy's selects read at 1x128).
-        use poem_ir::{ActQuant, Def, Fused, Linear, Operation};
+        use poem_ir::{ActQuant, Def, Linear, Operation};
         let w128 = |op: &Linear| match op {
             Linear::MoeSelect {
                 bank,
@@ -1184,12 +1184,6 @@ impl Weights {
         for node in &trace.nodes {
             let ws: Vec<_> = match &node.op {
                 Operation::Linear(op) => w128(op).into_iter().collect(),
-                Operation::Fused(
-                    Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-                ) => [w128(select), w128(down)].into_iter().flatten().collect(),
-                Operation::Fused(Fused::MoeSelectGlu { select, .. }) => {
-                    w128(select).into_iter().collect()
-                }
                 _ => continue,
             };
             for w in ws {
@@ -1281,7 +1275,7 @@ impl Weights {
     ) -> Result<u32> {
         // SAFETY: `stream` is the load's stream, live for the load.
         let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
-        use poem_ir::{Def, Fused, Linear, Operation};
+        use poem_ir::{Def, Linear, Operation};
         // A bf16-activation select's bank, or one whose release quantizes its rows: Hopper has no
         // tcgen05 GEMM, and reads those against bf16 rows too (`select_a16`).
         let a16 = |op: &Linear| match op {
@@ -1308,16 +1302,6 @@ impl Weights {
         for node in &trace.nodes {
             let ws: Vec<_> = match &node.op {
                 Operation::Linear(op) if gate_up(op) => a16(op).into_iter().collect(),
-                Operation::Linear(_) => continue,
-                Operation::Fused(
-                    Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-                ) => [a16(select), if down_too { a16(down) } else { None }]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-                Operation::Fused(Fused::MoeSelectGlu { select, .. }) => {
-                    a16(select).into_iter().collect()
-                }
                 _ => continue,
             };
             for w in ws {
@@ -1779,7 +1763,7 @@ impl TensorSink for Landing<'_> {
 /// their scales are read only by that product, which takes them in atoms.
 #[cfg(feature = "cuda")]
 fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
-    use poem_ir::{Def, Fused, Linear, Operation};
+    use poem_ir::{Def, Linear, Operation};
     let lowp = |op: &Linear| match op {
         Linear::Matmul {
             w,
@@ -1798,15 +1782,8 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
     };
     let mut banks = BTreeMap::new();
     for node in &trace.nodes {
-        // A fused routed MLP's selects read their banks as they would apart.
         let ws: Vec<_> = match &node.op {
             Operation::Linear(op) => lowp(op).into_iter().collect(),
-            Operation::Fused(
-                Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-            ) => [lowp(select), lowp(down)].into_iter().flatten().collect(),
-            Operation::Fused(Fused::MoeSelectGlu { select, .. }) => {
-                lowp(select).into_iter().collect()
-            }
             _ => continue,
         };
         for w in ws {
@@ -1851,7 +1828,7 @@ fn share_input_scales(
     table: &[Option<WeightRow>],
     stream: *mut core::ffi::c_void,
 ) -> Result<()> {
-    use poem_ir::{ActQuant, Def, Fused, Linear, Operation};
+    use poem_ir::{ActQuant, Def, Linear, Operation};
     let scales_of = |op: &Linear| match op {
         Linear::MoeSelect {
             quant: Some(ActQuant::Nvfp4),
@@ -1866,15 +1843,6 @@ fn share_input_scales(
     for node in &trace.nodes {
         let ss: Vec<_> = match &node.op {
             Operation::Linear(op) => scales_of(op).into_iter().collect(),
-            Operation::Fused(
-                Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-            ) => [scales_of(select), scales_of(down)]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Operation::Fused(Fused::MoeSelectGlu { select, .. }) => {
-                scales_of(select).into_iter().collect()
-            }
             _ => continue,
         };
         for v in ss {

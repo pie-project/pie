@@ -9,8 +9,8 @@ use crate::error::KernelError;
 use poem_compiler::{Lowering, Region};
 use poem_ir::ops::{Attn, Collective, Elemwise};
 use poem_ir::{
-    CacheRow, Conv, Def, Dim, Dtype, Fused, Gather, Guard, Linear, Node, Operands, Operation,
-    Output, Platform, RuntimeInput, Sampling, Ssm, StructKind, Trace, Ty, ValueDecl, ValueId,
+    CacheRow, Conv, Def, Dim, Dtype, Gather, Guard, Linear, Node, Operands, Operation, Output,
+    Platform, RuntimeInput, Sampling, Ssm, StructKind, Trace, Ty, ValueDecl, ValueId,
 };
 
 use crate::fire::sink::{EventId, Sink};
@@ -256,7 +256,6 @@ fn payload(op: &Operation) -> usize {
         Operation::Collective(op) => address(op),
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
-        Operation::Fused(op) => address(op),
         Operation::Conv(op) => address(op),
     }
 }
@@ -304,10 +303,6 @@ impl DispatchSampling for MockDispatch<'_> {
 }
 
 impl DispatchFused for MockDispatch<'_> {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        self.note(op)
-    }
-
     fn cover(
         &mut self,
         _trace: &Trace,

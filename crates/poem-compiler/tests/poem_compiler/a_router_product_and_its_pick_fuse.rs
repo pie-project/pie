@@ -1,10 +1,27 @@
-use poem_ir::{Fused, Linear, Operation, Platform, RouteScore, Trace};
+use poem_ir::{Binding, Linear, Operation, Piepack, Platform, RouteScore, Trace};
 
-/// The routes a trace picks off its logits by score (softmax, sigmoid,
-/// sqrt-softplus), its hashed ones, and its fused router products.
-fn routes(trace: &Trace) -> (usize, usize, usize) {
-    let (mut scored, mut hashed, mut fused) = (0, 0, 0);
-    for node in &trace.nodes {
+/// The routes a trace picks off its logits by score (uncovered), its hashed
+/// ones, and its covered router products.
+fn routes(trace: &Trace, pack: &Piepack) -> (usize, usize, usize) {
+    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
+    let mut covered_nodes = vec![false; trace.nodes.len()];
+    let mut fused = 0usize;
+    for c in &trace.covers {
+        if c.candidates
+            .iter()
+            .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
+        {
+            fused += 1;
+            for i in c.span.start..c.span.end {
+                covered_nodes[i as usize] = true;
+            }
+        }
+    }
+    let (mut scored, mut hashed) = (0, 0);
+    for (i, node) in trace.nodes.iter().enumerate() {
+        if covered_nodes[i] {
+            continue;
+        }
         match &node.op {
             Operation::Linear(Linear::MoeRoute {
                 score: RouteScore::Hash { .. },
@@ -15,21 +32,17 @@ fn routes(trace: &Trace) -> (usize, usize, usize) {
                     RouteScore::Softmax | RouteScore::Sigmoid { .. } | RouteScore::SqrtSoftplus { .. },
                 ..
             }) => scored += 1,
-            Operation::Fused(Fused::MatmulMoeRoute { .. }) => fused += 1,
             _ => {}
         }
     }
     (scored, hashed, fused)
 }
 
-/// Every scored route of DeepSeek-V4 (its bias-routed layers), Qwen3-MoE
-/// and Kimi-K3 (896 experts, past what the fused kernel stages: it is
-/// formed all the same, and the backend runs the two) folds with the
-/// router's product into one op; a hashed route stays apart. The fused
-/// traces still check.
 #[test]
 fn a_router_product_and_its_pick_fuse() {
     let rules = poem_compiler::fuse::rules::forming(&["fused.matmul_moe_route"]);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
+    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
     let mut hashed_kept = 0;
     let mut widest = 0;
     for package in ["deepseek_v4", "qwen3_moe", "kimi_k3"] {
@@ -38,12 +51,12 @@ fn a_router_product_and_its_pick_fuse() {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {
                 continue;
             };
-            let (scored, hashed, _) = routes(&trace);
-            let fused = poem_compiler::fuse::fuse(trace, &rules);
+            let (scored, hashed, _) = routes(&trace, &pack);
+            let fused = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
             assert_eq!(
-                routes(&fused),
+                routes(&fused, &pack),
                 (0, hashed, scored),
-                "{}: every scored route folds, no hashed one",
+                "{}: every scored route forms a cover, no hashed one",
                 d.name
             );
             if let Err(faults) = poem_ir::check(&fused) {
@@ -51,11 +64,20 @@ fn a_router_product_and_its_pick_fuse() {
             }
             hashed_kept += hashed;
             widest = fused
-                .nodes
+                .covers
                 .iter()
-                .filter_map(|node| match &node.op {
-                    Operation::Fused(Fused::MatmulMoeRoute { experts, .. }) => Some(*experts),
-                    _ => None,
+                .filter(|c| {
+                    c.candidates
+                        .iter()
+                        .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
+                })
+                .filter_map(|c| {
+                    fused.nodes[c.span.start as usize..c.span.end as usize]
+                        .iter()
+                        .find_map(|n| match &n.op {
+                            Operation::Linear(Linear::MoeRoute { experts, .. }) => Some(*experts),
+                            _ => None,
+                        })
                 })
                 .fold(widest, u32::max);
             rows += usize::from(scored > 0);

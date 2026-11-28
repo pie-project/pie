@@ -5,7 +5,7 @@
 //! the step with each prompt cut to its last window.
 
 use engine::fire::{ListKind, Readout, RsReset, RsVerb, Step};
-use poem_ir::{Attn, Builtin, Fact, Fused, Operation};
+use poem_ir::{Attn, Builtin, Fact, Operation};
 
 use crate::serve::Shell;
 use crate::store::layout::LIST;
@@ -49,7 +49,6 @@ impl Replay {
         };
         let window = trace.nodes.iter().find_map(|node| match &node.op {
             Operation::Attn(attn) => floored(attn),
-            Operation::Fused(Fused::PoolAttention { window, .. }) => floored(window),
             _ => None,
         })?;
         Some(Replay {

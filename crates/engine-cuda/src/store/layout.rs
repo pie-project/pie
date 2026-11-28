@@ -438,7 +438,7 @@ pub fn fp8_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
 /// select, or its e4m3-quantized twin). Never on another backend.
 #[must_use]
 pub fn lane_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
-    use poem_ir::{ActQuant, Def, Dtype, Fused, Linear, Operands, Operation, Ty};
+    use poem_ir::{ActQuant, Def, Dtype, Linear, Operands, Operation, Ty};
     if !cfg!(feature = "rocm") {
         return false;
     }
@@ -474,10 +474,6 @@ pub fn lane_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
         reads += ins.iter().filter(|&&id| reads_it(id)).count() as u32;
         let legs: Vec<&Linear> = match &node.op {
             Operation::Linear(op) => vec![op],
-            Operation::Fused(
-                Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-            ) => vec![&**select, &**down],
-            Operation::Fused(Fused::MoeSelectGlu { select, .. }) => vec![&**select],
             _ => Vec::new(),
         };
         for leg in legs {
@@ -582,20 +578,14 @@ pub fn packed_planes(trace: &poem_ir::Trace, codes: usize) -> Vec<Option<u32>> {
 /// where none adds one, `None` where they add different ones (no one table
 /// lists them all).
 fn select_bias(trace: &poem_ir::Trace, codes: usize) -> Option<Option<u32>> {
-    use poem_ir::{Def, Fused, Linear, Operation};
+    use poem_ir::{Def, Linear, Operation};
     let weight = |v: poem_ir::ValueId| match trace.values.get(v.0 as usize).map(|d| &d.def) {
         Some(Def::Weight(w)) => Some(*w),
         _ => None,
     };
-    // Every routed select, plain or inside the fused op a load folds it
-    // into (the trace a load seats its banks by is the fused one).
-    let selects = trace.nodes.iter().flat_map(|node| match &node.op {
-        Operation::Linear(select) => vec![select],
-        Operation::Fused(Fused::MoeSelectGlu { select, .. }) => vec![&**select],
-        Operation::Fused(
-            Fused::MoeExperts { select, down, .. } | Fused::MoeMega { select, down, .. },
-        ) => vec![&**select, &**down],
-        _ => Vec::new(),
+    let selects = trace.nodes.iter().filter_map(|node| match &node.op {
+        Operation::Linear(select) => Some(select),
+        _ => None,
     });
     let mut found: Option<Option<u32>> = None;
     for select in selects {

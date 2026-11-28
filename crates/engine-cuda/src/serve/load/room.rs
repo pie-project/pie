@@ -637,23 +637,6 @@ pub(super) fn decoded_weight_planes(
                         ..
                     },
                 ) => continue,
-                #[cfg(not(feature = "rocm"))]
-                poem_ir::Operation::Fused(
-                    poem_ir::Fused::MoeSelectGlu { select, .. }
-                    | poem_ir::Fused::MoeExperts { select, .. }
-                    | poem_ir::Fused::MoeMega { select, .. },
-                ) if matches!(
-                    **select,
-                    poem_ir::Linear::MoeSelect {
-                        bias: None,
-                        quantized: true,
-                        quant: Some(_),
-                        ..
-                    }
-                ) =>
-                {
-                    continue;
-                }
                 // A routed select reads its bank's codes as they are, whatever
                 // the arm (the register-dequant and staged kernels, the
                 // grouped and per-route ones): it decodes no bf16 tile.
@@ -677,33 +660,8 @@ pub(super) fn decoded_weight_planes(
                         quant: None,
                         ..
                     },
-                )
-                | poem_ir::Operation::Fused(
-                    poem_ir::Fused::MoeSelectGlu { .. }
-                    | poem_ir::Fused::MoeExperts { .. }
-                    | poem_ir::Fused::MoeMega { .. },
                 ) => continue,
-                // A fused projection runs its matmul when no fused kernel
-                // takes it, and decodes the same plane that matmul would.
-                poem_ir::Operation::Linear(_)
-                | poem_ir::Operation::Fused(
-                    poem_ir::Fused::MatmulGlu { .. }
-                    | poem_ir::Fused::MatmulSwigluMatmul { .. }
-                    | poem_ir::Fused::MatmulBias { .. }
-                    | poem_ir::Fused::MatmulMoeRoute { .. }
-                    | poem_ir::Fused::MatmulSplitRows { .. }
-                    | poem_ir::Fused::MatmulSoftcap { .. },
-                ) => {
-                    outputs.clear();
-                    node.op.outputs(&mut outputs);
-                    outputs.iter().any(|id| token_rows(*id))
-                }
-                #[cfg(feature = "rocm")]
-                poem_ir::Operation::Fused(
-                    poem_ir::Fused::MoeSelectGlu { .. }
-                    | poem_ir::Fused::MoeExperts { .. }
-                    | poem_ir::Fused::MoeMega { .. },
-                ) => {
+                poem_ir::Operation::Linear(_) => {
                     outputs.clear();
                     node.op.outputs(&mut outputs);
                     outputs.iter().any(|id| token_rows(*id))

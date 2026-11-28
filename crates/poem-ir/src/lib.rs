@@ -19,18 +19,18 @@ pub use check::classes::{
 pub use check::{Fault, check, checked};
 pub use cover::{
     Binding, BindingId, Cover, CoverError, CoverId, ExecCapability, LayoutReq, Realization,
-    RealizeGuard, SynthSite,
+    RealizeGuard, RegionRead, SynthSite,
 };
 pub use pack::{PackBinding, PackDigest, PackError, Piepack};
 pub use fact::{Builtin, Fact, Facts, SwitchDecl};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, CommId, Conv, Elemwise, Fused,
+    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, CommId, Conv, Elemwise,
     GateActivation, GateHeads, Gather, GluAct, GridRule, IndexScore, Linear, ModulateForm,
-    MropeForm, NormAxis, NormKind, NormNext, NormWeight, Operation, PixelOrder, RaggedMask,
-    RegionRead, Relative, ResidualGate, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind,
-    TimePad, Turn, VoxelSegment, Yarn,
+    MropeForm, NormAxis, NormNext, NormWeight, Operation, PixelOrder, RaggedMask, Relative,
+    ResidualGate, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn,
+    VoxelSegment, Yarn,
 };
 pub use poem_ir_macros::Op;
 pub use request::Request;

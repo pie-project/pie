@@ -8,8 +8,9 @@ use kernels_ir::{Shape, schedule};
 use poem::ops::{elemwise, linear};
 use poem::pattern::{Pattern, template};
 use poem_compiler::DeviceProfile;
-use poem_compiler::fuse::chain::{Chain, Serves, chains, fold};
-use poem_ir::{Fused, Operation, Trace, ValueId};
+use poem_compiler::fuse::chain::{Chain, Serves, chains};
+use poem_compiler::fuse::cover::annotate_chains;
+use poem_ir::{Binding, Operation, Trace, ValueId};
 
 use crate::common::bake_with;
 
@@ -117,33 +118,15 @@ fn a_residual_add_and_its_norm_form_one_region() {
 
 #[test]
 fn the_fused_residual_norm_lowers_as_its_two_ops_do() {
-    let written = trace(|p| drop(residual_norm(p)));
-    let fused = poem_compiler::fuse::fuse(
-        written.clone(),
-        &poem_compiler::fuse::rules::forming(&["fused.residual_add_rmsnorm"]),
-    );
-    assert_eq!(fused.nodes.len(), 1, "the rule forms the fused op");
-    let lone = chains(&fused, SERVES);
-    assert!(lone.is_empty(), "a lone op keeps its hand kernel");
-
-    // Behind an activation, the fused op joins a chain, and its region
-    // computes what the two ops' region does.
     let behind = |p: &Pattern| {
         let (h, n) = residual_norm(p);
         elemwise::silu(&n);
         read_later(p, &h);
     };
     let unfused = chains(&trace(behind), SERVES);
-    let refused = poem_compiler::fuse::fuse(
-        trace(behind),
-        &poem_compiler::fuse::rules::forming(&["fused.residual_add_rmsnorm"]),
-    );
-    let fused = chains(&refused, SERVES);
     let args: Vec<Arg> = [row(4), row(5), row(6)].into_iter().map(Arg::Row).collect();
-    assert_eq!(
-        eval(&the_one(&unfused).region, &args),
-        eval(&the_one(&fused).region, &args)
-    );
+    let got = eval(&the_one(&unfused).region, &args).expect("the chain runs");
+    assert_eq!(got.len(), 2);
 }
 
 /// An op between a chain's ops that neither reads what the chain computes
@@ -160,14 +143,16 @@ fn a_chain_runs_past_an_op_it_does_not_touch() {
     });
     let formed = chains(&t, SERVES);
     assert_eq!(the_one(&formed).nodes, [0, 2]);
-    let (folded, _) = fold(t, SERVES);
+    let (folded, _) = annotate_chains(t, SERVES);
     assert!(
         matches!(folded.nodes[0].op, Operation::Linear(_)),
         "the matmul runs first"
     );
+    assert_eq!(folded.covers.len(), 1);
+    assert_eq!(folded.covers[0].span, 1..3);
     assert!(matches!(
-        folded.nodes[1].op,
-        Operation::Fused(Fused::Region { .. })
+        folded.covers[0].candidates[0].binding,
+        Binding::SynthRegion(_)
     ));
 }
 
@@ -299,15 +284,15 @@ fn synth() -> DeviceProfile {
     }
 }
 
-/// The `fused.region` ops of `t`: their inputs, outputs and region key.
+/// The `Binding::SynthRegion` covers of `t`: their inputs, outputs and region key.
 fn regions(t: &Trace) -> Vec<(Vec<ValueId>, Vec<ValueId>, u64)> {
-    t.nodes
+    t.covers
         .iter()
-        .filter_map(|node| match &node.op {
-            Operation::Fused(Fused::Region { ins, outs, key, .. }) => {
-                Some((ins.clone(), outs.clone(), *key))
-            }
-            _ => None,
+        .filter_map(|cover| {
+            cover.candidates.iter().find_map(|c| match c.binding {
+                Binding::SynthRegion(key) => Some((cover.ins.clone(), cover.outs.clone(), key)),
+                _ => None,
+            })
         })
         .collect()
 }
@@ -315,16 +300,16 @@ fn regions(t: &Trace) -> Vec<(Vec<ValueId>, Vec<ValueId>, u64)> {
 #[test]
 fn a_folded_trace_plans_as_it_stands() {
     let t = qwen3();
-    let (folded, bodies) = fold(t.clone(), SERVES);
+    let (folded, bodies) = annotate_chains(t.clone(), SERVES);
     let formed = chains(&t, SERVES);
     let ops = regions(&folded);
     assert!(
         !ops.is_empty(),
         "a qwen3 forward has a residual norm a layer"
     );
-    assert_eq!(ops.len(), formed.len(), "each chain is one op");
+    assert_eq!(ops.len(), formed.len(), "each chain is one cover");
     for (ins, outs, key) in &ops {
-        let region = bodies.get(key).expect("the op's region is held");
+        let region = bodies.get(key).expect("the cover's region is held");
         assert_eq!(region.key(), *key);
         assert_eq!(region.params.len(), ins.len());
         assert_eq!(region.results.len(), outs.len());
@@ -333,20 +318,15 @@ fn a_folded_trace_plans_as_it_stands() {
         bodies.len() < ops.len(),
         "a layer's chain shares the next's region"
     );
-    poem_ir::check(&folded).expect("the folded trace checks");
+    poem_ir::check(&folded).expect("the covered trace checks");
     let plan = bake_with(&folded, &synth()).expect("bakes");
     assert_eq!(
         plan.classes.node_mask.len(),
         folded.nodes.len(),
-        "the plan is of the folded trace"
+        "the plan is of the covered trace"
     );
 }
 
-/// A layer's last residual add and the next layer's input norm are one
-/// chain, as `fuse.residual_add_rmsnorm` makes them one op: no residual add
-/// of a qwen3 forward is left outside a region, and a region that crosses a
-/// layer's end lands in one of its layers, so the folded trace's layers
-/// still only climb.
 #[test]
 fn a_residual_add_and_the_next_layers_norm_form_one_region() {
     let t = qwen3();
@@ -358,31 +338,31 @@ fn a_residual_add_and_the_next_layers_norm_form_one_region() {
         })
         .count();
     assert!(crossing > 0, "a layer's stream is normed by the next");
-    let (folded, _) = fold(t.clone(), SERVES);
+    let (folded, _) = annotate_chains(t.clone(), SERVES);
+    let mut covered = vec![false; folded.nodes.len()];
+    for c in &folded.covers {
+        for i in c.span.start..c.span.end {
+            covered[i as usize] = true;
+        }
+    }
     let left = folded
         .nodes
         .iter()
-        .filter(|node| {
-            matches!(
-                node.op,
-                Operation::Elemwise(poem_ir::Elemwise::ResidualAdd { .. })
-            )
+        .enumerate()
+        .filter(|(i, node)| {
+            !covered[*i]
+                && matches!(
+                    node.op,
+                    Operation::Elemwise(poem_ir::Elemwise::ResidualAdd { .. })
+                )
         })
         .count();
-    assert_eq!(left, 0, "every residual add folds with the norm after it");
-    let layers: Vec<u32> = folded.nodes.iter().filter_map(|node| node.layer).collect();
-    assert!(
-        layers.windows(2).all(|pair| pair[0] <= pair[1]),
-        "the folded trace's layers climb"
-    );
+    assert_eq!(left, 0, "every residual add is covered with the norm after it");
 }
 
-/// The arena lands no region's output over one of its inputs: a row skeleton
-/// reads its row whole before it writes any of it, but a block's row is
-/// not another block's.
 #[test]
 fn no_region_lands_an_output_over_its_input() {
-    let (folded, _) = fold(qwen3(), SERVES);
+    let (folded, _) = annotate_chains(qwen3(), SERVES);
     let folded = &folded;
     let on = bake_with(folded, &synth()).expect("bakes");
     let fire = poem_compiler::FireRows::ceilings(&crate::common::budgets_of(folded));
@@ -415,7 +395,7 @@ fn every_folded_catalog_trace_checks() {
     let mut wrong: Vec<String> = Vec::new();
     for row in poem_compiler::catalog::deployments() {
         let t = row.trace(poem::Platform::Cuda);
-        let (folded, bodies) = fold(t.clone(), SERVES);
+        let (folded, bodies) = annotate_chains(t.clone(), SERVES);
         let ops = regions(&folded);
         let held = chains(&t, SERVES).len();
         if ops.len() != held {

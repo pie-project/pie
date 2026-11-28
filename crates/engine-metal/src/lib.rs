@@ -80,24 +80,26 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
 
 #[cfg(test)]
 mod tests {
-    use poem_ir::Operation;
-
-    /// Every fused op this backend's rules form on a catalog deployment is
-    /// one its dispatch fires: a rule it holds and a form its dispatch turns
-    /// away cannot both stand.
+    /// Every cover symbol this backend's rules form on a catalog deployment is
+    /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
+        let pack = poem_compiler::fuse::cover::compile_pack("metal", super::FUSIONS.iter());
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
             };
-            let fused = poem_compiler::fuse::fuse(trace, super::FUSIONS.iter());
-            for node in &fused.nodes {
-                if let Operation::Fused(op) = &node.op
-                    && crate::dispatch::refuses(op)
-                {
-                    refused.insert(format!("{}: {}", row.name, poem_ir::Operands::name(op)));
+            let covered =
+                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            for cover in &covered.covers {
+                for cand in &cover.candidates {
+                    if let poem_ir::Binding::Pack(id) = cand.binding
+                        && let Some(binding) = pack.get(id)
+                        && crate::dispatch::refuses_symbol(&binding.symbol)
+                    {
+                        refused.insert(format!("{}: {}", row.name, binding.symbol));
+                    }
                 }
             }
         }

@@ -5,11 +5,17 @@
 use poem::declare::Precision;
 use poem::ops::{attn, elemwise, gather, linear, ssm};
 use poem::pattern::{Pattern, Template, template};
-use poem_ir::ops::fused::{Intermediates, PostNorm, Scaled};
 use poem_ir::{
-    ActQuant, Dim, Dtype, Elemwise, Fused, Gather, Linear, Operation, RouteScore, StructKind, Ty,
+    ActQuant, Dim, Dtype, Linear, Operation, RouteScore, StructKind, Ty,
 };
-use poem_ir::{NormAxis, NormWeight, Turn};
+
+/// Whether a rule's pattern permits internal intermediates to be read past the match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intermediates {
+    Written,
+    Unwritten,
+}
+use poem_ir::Turn;
 
 use super::{Match, Rule};
 use poem_ir::GluAct;
@@ -129,21 +135,7 @@ pub fn hc_fold_pre() -> Rule {
         let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
         p.export("y", &y);
     });
-    Rule::new("fused.hc_fold_pre", [pattern], |m| {
-        let elementwise = |name: &str| {
-            let Operation::Elemwise(op) = m.op(name) else {
-                panic!("`{name}` comes from an elementwise op");
-            };
-            Box::new(op.clone())
-        };
-        Fused::HcFoldPre {
-            fold: elementwise("folded"),
-            norm: elementwise("normed"),
-            project: elementwise("mixes"),
-            gates: elementwise("pre"),
-            rmsnorm: elementwise("y"),
-        }
-    })
+    Rule::new("fused.hc_fold_pre", [pattern])
 }
 
 /// A sublayer's whole hyper-connection pre-mix: the stream norm read only by
@@ -174,20 +166,7 @@ pub fn hc_pre() -> Rule {
         let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
         p.export("y", &y);
     });
-    Rule::new("fused.hc_pre", [pattern], |m| {
-        let elementwise = |name: &str| {
-            let Operation::Elemwise(op) = m.op(name) else {
-                panic!("`{name}` comes from an elementwise op");
-            };
-            Box::new(op.clone())
-        };
-        Fused::HcPre {
-            norm: elementwise("normed"),
-            project: elementwise("mixes"),
-            gates: elementwise("x"),
-            rmsnorm: elementwise("y"),
-        }
-    })
+    Rule::new("fused.hc_pre", [pattern])
 }
 
 /// The combined hyper-connection gates whose pre-mixed row only an RMS norm
@@ -220,18 +199,7 @@ pub fn hc_gates_norm() -> Rule {
         let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
         p.export("y", &y);
     });
-    Rule::new("fused.hc_gates_norm", [pattern], |m| {
-        let elementwise = |name: &str| {
-            let Operation::Elemwise(op) = m.op(name) else {
-                panic!("`{name}` comes from an elementwise op");
-            };
-            Box::new(op.clone())
-        };
-        Fused::HcGatesNorm {
-            gates: elementwise("x"),
-            norm: elementwise("y"),
-        }
-    })
+    Rule::new("fused.hc_gates_norm", [pattern])
 }
 
 /// AttnRes's blend whose row only an RMS norm reads (Kimi-K3's sublayer
@@ -252,18 +220,7 @@ pub fn res_blend_rmsnorm() -> Rule {
         let y = elemwise::rmsnorm(&h, &p.weight("weight", [W]), p.f32("norm_eps"));
         p.export("y", &y);
     });
-    Rule::new("fused.res_blend_rmsnorm", [pattern], |m| {
-        let elementwise = |name: &str| {
-            let Operation::Elemwise(op) = m.op(name) else {
-                panic!("`{name}` comes from an elementwise op");
-            };
-            Box::new(op.clone())
-        };
-        Fused::ResBlendRmsnorm {
-            blend: elementwise("h"),
-            norm: elementwise("y"),
-        }
-    })
+    Rule::new("fused.res_blend_rmsnorm", [pattern])
 }
 
 /// A hyper-connection stream norm read only by the mix projection over it.
@@ -277,18 +234,7 @@ pub fn hc_prenorm_project() -> Rule {
         let mixes = elemwise::hc_project(&normed, &p.weight("weight", [24, W]), 4);
         p.export("mixes", &mixes);
     });
-    Rule::new("fused.hc_prenorm_project", [pattern], |m| {
-        let elementwise = |name: &str| {
-            let Operation::Elemwise(op) = m.op(name) else {
-                panic!("`{name}` comes from an elementwise op");
-            };
-            Box::new(op.clone())
-        };
-        Fused::HcPrenormProject {
-            norm: elementwise("normed"),
-            project: elementwise("mixes"),
-        }
-    })
+    Rule::new("fused.hc_prenorm_project", [pattern])
 }
 
 /// DeepSeek-V4's attention: windowed and compressed-pool (all entries or the
@@ -394,28 +340,7 @@ pub fn pool_attention() -> Rule {
             chain(false, true, true),
             chain(true, false, true),
             chain(false, false, true),
-        ],
-        |m| {
-            let attention = |name: &str| {
-                let Operation::Attn(attn) = m.op(name) else {
-                    panic!("`{name}` comes from an attention");
-                };
-                Box::new(attn.clone())
-            };
-            Fused::PoolAttention {
-                window: attention("o"),
-                pool: attention("po"),
-                merge: attention("mo"),
-                sink: attention("o_out"),
-                rotate: m.get("o_rot").map(|_| {
-                    let Operation::Elemwise(rotate) = m.op("o_rot") else {
-                        unreachable!("the turned rows come from a rotation")
-                    };
-                    Box::new(rotate.clone())
-                }),
-            }
-        },
-    )
+        ])
 }
 
 /// A latent attention's prefill: query absorb, scoring over every cached
@@ -462,22 +387,7 @@ pub fn mla_prefill_expanded() -> Rule {
     };
     Rule::new(
         "fused.mla_prefill_expanded",
-        [chain(true), chain(false)],
-        |m| {
-            let attention = |name: &str| {
-                let Operation::Attn(attn) = m.op(name) else {
-                    panic!("`{name}` comes from an attention");
-                };
-                Box::new(attn.clone())
-            };
-            Fused::MlaPrefillExpanded {
-                split: m.get("q_b").map(|_| attention("q_nope")),
-                absorb_q: attention("q"),
-                prefill: attention("scored"),
-                absorb_out: attention("o"),
-            }
-        },
-    )
+        [chain(true), chain(false)])
 }
 
 /// A log-sum-exp attention and the sinks over its output.
@@ -553,19 +463,7 @@ pub fn lse_sink() -> Rule {
             pair(false, false),
             pair(true, true),
             pair(false, true),
-        ],
-        |m| {
-            let Operation::Attn(attn) = m.op("o") else {
-                panic!("the sinked output comes from an attention");
-            };
-            Fused::LseSink {
-                attn: Box::new(attn.clone()),
-                sink: m.value("sink"),
-                head_dim: m.u32("d"),
-                o_out: m.value("o_out"),
-            }
-        },
-    )
+        ])
 }
 
 #[derive(Clone, Copy)]
@@ -593,22 +491,6 @@ impl Norm {
     }
 }
 
-fn plus_one(op: &Operation) -> bool {
-    match op {
-        Operation::Elemwise(Elemwise::Rmsnorm {
-            weight: NormWeight::Scale(_),
-            axis: NormAxis::Row,
-            ..
-        }) => false,
-        Operation::Elemwise(Elemwise::Rmsnorm {
-            weight: NormWeight::PlusOne(_),
-            axis: NormAxis::Row,
-            ..
-        }) => true,
-        other => panic!("{other:?} is not a row norm"),
-    }
-}
-
 /// An attention prologue on the packed qkv row: split it, norm q and k per
 /// head, rotate them, and write k and v to the cache. Gemma 4's norms carry
 /// weights and v's a scaleless norm, rotated in part on a global layer;
@@ -618,9 +500,7 @@ fn plus_one(op: &Operation) -> bool {
 pub fn qkv_fused_qknorm_rope_vnorm_write() -> Rule {
     Rule::new(
         "fused.qkv_fused_qknorm_rope_vnorm_write",
-        qkv_patterns(),
-        qkv_fused,
-    )
+        qkv_patterns())
     .when(qkv_admits)
 }
 
@@ -634,9 +514,7 @@ pub fn qkv_fused_padded() -> Rule {
     let patterns: Vec<Template> = qkv_patterns().into_iter().skip(4).take(2).collect();
     Rule::new(
         "fused.qkv_fused_qknorm_rope_vnorm_write",
-        patterns,
-        qkv_fused,
-    )
+        patterns)
     .when(qkv_admits)
     .form("padded")
 }
@@ -753,38 +631,6 @@ fn qkv_patterns() -> Vec<Template> {
     ]
 }
 
-/// The fused qkv write a match states.
-fn qkv_fused(m: &Match) -> Fused {
-    let d = m.u32("d");
-    let rotated = m.get_f32("theta").is_some();
-    let normed = m.get_f32("eps").is_some();
-    Fused::QkvFusedQknormRopeVnormWrite {
-        packed: m.value("packed"),
-        positions: m.get("positions").filter(|_| rotated),
-        q_norm_weight: m.get("q_norm"),
-        k_norm_weight: m.get("k_norm"),
-        v_norm: m.get_f32("v_eps").is_some(),
-        eps: m.get_f32("eps").unwrap_or(0.0),
-        cache: m.value("cache"),
-        write_page: m.value("write_page"),
-        write_offset: m.value("write_offset"),
-        kv_heads: m
-            .get_u32("kv_heads")
-            .unwrap_or_else(|| m.u32("kv_width") / d),
-        head_dim: d,
-        theta: m.get_f32("theta").unwrap_or(0.0),
-        rotary_dim: if rotated {
-            m.get_u32("rotary").unwrap_or(d)
-        } else {
-            0
-        },
-        span: if normed { d / 2 } else { m.u32("span") },
-        qk_norm: normed,
-        v_scale: m.get_f32("v_scale").unwrap_or(1.0),
-        widths: [m.get_u32("qk").unwrap_or(d), m.get_u32("vw").unwrap_or(d)],
-        q: m.value("q"),
-    }
-}
 
 fn qkv_admits(m: &Match) -> bool {
     let d = m.u32("d");
@@ -827,26 +673,7 @@ pub fn rmsnorm_residual_add() -> Rule {
         .into_iter()
         .flat_map(|scaled| Norm::BOTH.map(|post| chain(scaled, Some(post))))
         .chain([chain(true, None), chain(false, None)]);
-    Rule::new("fused.rmsnorm_residual_add", alternatives, |m| {
-        Fused::RmsnormResidualAdd {
-            x: m.value("x"),
-            weight: m.value("weight"),
-            eps: m.f32("eps"),
-            t: m.value("t"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-            scale: m.get("scaled").map(|out| Scaled {
-                by: m.value("s"),
-                out,
-            }),
-            post: m.get("out").map(|out| PostNorm {
-                weight: m.value("post_weight"),
-                plus_one: plus_one(m.op("out")),
-                eps: m.f32("post_eps"),
-                out,
-            }),
-        }
-    })
+    Rule::new("fused.rmsnorm_residual_add", alternatives)
     .when(|m| m.width("t").is_some_and(|width| width <= 256 * 32))
 }
 
@@ -861,17 +688,7 @@ pub fn residual_add_rmsnorm() -> Rule {
             p.export("out", &out);
         })
     };
-    Rule::new("fused.residual_add_rmsnorm", Norm::BOTH.map(pair), |m| {
-        Fused::ResidualAddRmsnorm {
-            x: m.value("x"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-            weight: m.value("weight"),
-            plus_one: plus_one(m.op("out")),
-            eps: m.f32("eps"),
-            out: m.value("out"),
-        }
-    })
+    Rule::new("fused.residual_add_rmsnorm", Norm::BOTH.map(pair))
 }
 
 /// A residual add whose sum is normed and a product of the normed rows: a
@@ -892,19 +709,7 @@ pub fn residual_add_rmsnorm_matmul() -> Rule {
     };
     Rule::new(
         "fused.residual_add_rmsnorm_matmul",
-        Norm::BOTH.map(chain),
-        |m| Fused::ResidualAddRmsnormMatmul {
-            x: m.value("x"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-            weight: m.value("weight"),
-            plus_one: plus_one(m.op("out")),
-            eps: m.f32("eps"),
-            out: m.value("out"),
-            w: m.value("w"),
-            z: m.value("z"),
-        },
-    )
+        Norm::BOTH.map(chain))
 }
 
 /// [`residual_add_rmsnorm_matmul`]'s norm feeding a dense MLP whole
@@ -935,23 +740,7 @@ pub fn residual_add_rmsnorm_matmul_swiglu_matmul() -> Rule {
     };
     Rule::new(
         "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
-        Norm::BOTH.map(chain),
-        |m| Fused::ResidualAddRmsnormMatmulSwigluMatmul {
-            x: m.value("x"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-            weight: m.value("weight"),
-            plus_one: plus_one(m.op("out")),
-            eps: m.f32("eps"),
-            out: m.value("out"),
-            gate_up: m.value("gate_up"),
-            down: m.value("down"),
-            intermediate: m.u32("intermediate"),
-            packed: m.value("packed"),
-            h: m.value("h"),
-            z: m.value("z"),
-        },
-    )
+        Norm::BOTH.map(chain))
 }
 
 /// A dense MLP whole: the packed gate-up projection, swiglu, and the down
@@ -975,17 +764,7 @@ pub fn matmul_swiglu_matmul() -> Rule {
         let y = linear::matmul(&h, &p.weight("down", [W, W]));
         p.export("y", &y);
     });
-    Rule::new("fused.matmul_swiglu_matmul", [pattern], |m| {
-        Fused::MatmulSwigluMatmul {
-            act: m.value("act"),
-            gate_up: m.value("gate_up"),
-            down: m.value("down"),
-            intermediate: m.u32("intermediate"),
-            packed: m.value("packed"),
-            h: m.value("h"),
-            y: m.value("y"),
-        }
-    })
+    Rule::new("fused.matmul_swiglu_matmul", [pattern])
 }
 
 /// A routed MLP the mega-MoE lands in one launch: a gate-up select over a
@@ -1068,24 +847,7 @@ pub fn moe_mega() -> Rule {
             }
         }));
     }
-    Rule::new("fused.moe_mega", alternatives, |m| {
-        let linear_op = |name| match m.op(name) {
-            Operation::Linear(op) => Box::new(op.clone()),
-            other => panic!("`{name}` is computed by {other:?}, not a linear op"),
-        };
-        // Under a gate the sum is `summed` and the gate-add `y`.
-        let (sum, gate_add) = match m.get("summed") {
-            Some(_) => (linear_op("summed"), Some(linear_op("y"))),
-            None => (linear_op("y"), None),
-        };
-        Fused::MoeMega {
-            select: linear_op("packed"),
-            glu: linear_op("hidden"),
-            down: linear_op("routed"),
-            sum,
-            gate_add,
-        }
-    })
+    Rule::new("fused.moe_mega", alternatives)
 }
 
 /// A routed MLP: a gate-up select and its GLU (each `moe_select_glu` form,
@@ -1274,28 +1036,7 @@ pub fn moe_experts() -> Rule {
         let y = linear::moe_sum_add(&routed, &p.rows("shared", W));
         p.export("y", &y);
     }));
-    Rule::new("fused.moe_experts", alternatives, |m| {
-        let linear_op = |name| match m.op(name) {
-            Operation::Linear(op) => Box::new(op.clone()),
-            other => panic!("`{name}` is computed by {other:?}, not a linear op"),
-        };
-        // Under a gate the sum is `summed` and the gate-add `y`.
-        let (sum, gate_add) = match m.get("summed") {
-            Some(_) => (linear_op("summed"), Some(linear_op("y"))),
-            None => (linear_op("y"), None),
-        };
-        Fused::MoeExperts {
-            select: linear_op("packed"),
-            glu: linear_op("hidden"),
-            down: linear_op("routed"),
-            norm: m.get("normed").map(|_| match m.op("normed") {
-                Operation::Elemwise(op) => Box::new(op.clone()),
-                other => panic!("the routes' norm is computed by {other:?}"),
-            }),
-            sum,
-            gate_add,
-        }
-    })
+    Rule::new("fused.moe_experts", alternatives)
 }
 
 /// A routed gate-up select (over a dense, biased or quantized bank) and its
@@ -1366,16 +1107,7 @@ pub fn moe_select_glu() -> Rule {
             }));
         }
     }
-    Rule::new("fused.moe_select_glu", alternatives, |m| {
-        let linear_op = |name| match m.op(name) {
-            Operation::Linear(op) => Box::new(op.clone()),
-            other => panic!("`{name}` is computed by {other:?}, not a linear op"),
-        };
-        Fused::MoeSelectGlu {
-            select: linear_op("packed"),
-            glu: linear_op("y"),
-        }
-    })
+    Rule::new("fused.moe_select_glu", alternatives)
 }
 
 /// The packed gate-up projection and its GLU under each of `acts`, where
@@ -1394,17 +1126,7 @@ pub fn matmul_glu(acts: &[GluAct]) -> Rule {
             })
         })
         .collect();
-    Rule::new("fused.matmul_glu", alternatives, |m| Fused::MatmulGlu {
-        act: m.value("act"),
-        w: m.value("w"),
-        intermediate: m.u32("intermediate"),
-        glu: match m.op("y") {
-            Operation::Linear(poem_ir::Linear::Glu { act, .. }) => *act,
-            other => panic!("`y` is computed by {other:?}, not a glu"),
-        },
-        packed: m.value("packed"),
-        y: m.value("y"),
-    })
+    Rule::new("fused.matmul_glu", alternatives)
 }
 
 #[must_use]
@@ -1415,15 +1137,7 @@ pub fn matmul_softcap() -> Rule {
         let y_out = attn::logit_softcap(&y, p.f32("cap"));
         p.export("y_out", &y_out);
     });
-    Rule::new("fused.matmul_softcap", [pattern], |m| {
-        Fused::MatmulSoftcap {
-            act: m.value("act"),
-            w: m.value("w"),
-            cap: m.f32("cap"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-        }
-    })
+    Rule::new("fused.matmul_softcap", [pattern])
 }
 
 #[must_use]
@@ -1434,13 +1148,7 @@ pub fn matmul_bias() -> Rule {
         let y_out = elemwise::add_bias(&p.weight("bias", [W]), &y);
         p.export("y_out", &y_out);
     });
-    Rule::new("fused.matmul_bias", [pattern], |m| Fused::MatmulBias {
-        act: m.value("act"),
-        w: m.value("w"),
-        bias: m.value("bias"),
-        y: m.value("y"),
-        y_out: m.value("y_out"),
-    })
+    Rule::new("fused.matmul_bias", [pattern])
 }
 
 /// A router's unquantized product read only by the top-k it feeds, a
@@ -1469,33 +1177,7 @@ pub fn matmul_moe_route() -> Rule {
         p.export("routes", &routes);
         p.export("weights", &weights);
     });
-    Rule::new("fused.matmul_moe_route", [pattern], |m| {
-        let Operation::Linear(Linear::MoeRoute {
-            bias,
-            scale,
-            hint,
-            experts,
-            top_k,
-            score,
-            ..
-        }) = m.op("routes")
-        else {
-            panic!("`routes` comes from a route");
-        };
-        Fused::MatmulMoeRoute {
-            act: m.value("act"),
-            w: m.value("w"),
-            bias: *bias,
-            scale: *scale,
-            hint: *hint,
-            experts: *experts,
-            top_k: *top_k,
-            score: *score,
-            logits: m.value("logits"),
-            routes: m.value("routes"),
-            weights: m.value("weights"),
-        }
-    })
+    Rule::new("fused.matmul_moe_route", [pattern])
     .when(|m| {
         matches!(
             m.op("routes"),
@@ -1525,19 +1207,7 @@ pub fn matmul_split_rows() -> Rule {
         p.export("left", &left);
         p.export("right", &right);
     });
-    Rule::new("fused.matmul_split_rows", [pattern], |m| {
-        let Operation::Gather(Gather::SplitRows { width, .. }) = m.op("left") else {
-            panic!("`left` comes from a row split");
-        };
-        Fused::MatmulSplitRows {
-            act: m.value("act"),
-            w: m.value("w"),
-            width: *width,
-            y: m.value("y"),
-            left: m.value("left"),
-            right: m.value("right"),
-        }
-    })
+    Rule::new("fused.matmul_split_rows", [pattern])
 }
 
 /// The part of each head a [`norm_rope`] turns.
@@ -1555,22 +1225,6 @@ pub enum Rotated {
 /// names, the rotated heads the norm's plane.
 #[must_use]
 pub fn norm_rope(rotated: Rotated) -> Rule {
-    fn replace(m: &Match) -> Fused {
-        let Operation::Elemwise(Elemwise::Rope { turn, .. }) = m.op("q_out") else {
-            unreachable!("the pattern's last op is the rotation")
-        };
-        Fused::NormRope {
-            x: m.value("x"),
-            weight: m.get("weight"),
-            head_dim: m.u32("head_dim"),
-            eps: m.f32("eps"),
-            positions: m.value("positions"),
-            theta: m.f32("theta"),
-            turn: *turn,
-            y: m.value("y"),
-            q_out: m.value("q_out"),
-        }
-    }
     match rotated {
         Rotated::First => {
             let pattern = template(|p| {
@@ -1597,7 +1251,7 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
                 .0;
                 p.export("q_out", &q_out);
             });
-            Rule::new("fused.norm_rope", [pattern], replace).form("first")
+            Rule::new("fused.norm_rope", [pattern]).form("first")
         }
         Rotated::Last => {
             let rope = |p: &poem::pattern::Pattern, y: &poem::Value| {
@@ -1634,7 +1288,7 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
                 let q_out = rope(p, &y);
                 p.export("q_out", &q_out);
             });
-            Rule::new("fused.norm_rope", [scale_free, scaled], replace)
+            Rule::new("fused.norm_rope", [scale_free, scaled])
                 .form("last")
                 // The norm's heads are the rotation's: a scale-free norm per
                 // head of the rotation's width, a scaled one over a row one
@@ -1689,18 +1343,7 @@ pub fn index_topk_rope() -> Rule {
             p.export("selection", &sel);
         })
     };
-    Rule::new("fused.index_topk_rope", [chain(true), chain(false)], |m| {
-        let Operation::Elemwise(rotate) = m.op("q_rot") else {
-            unreachable!("the rotated queries come from a rotation")
-        };
-        let Operation::Attn(rank) = m.op("selection") else {
-            unreachable!("the selection comes from the ranking")
-        };
-        Fused::IndexTopkRope {
-            rotate: Box::new(rotate.clone()),
-            rank: Box::new(rank.clone()),
-        }
-    })
+    Rule::new("fused.index_topk_rope", [chain(true), chain(false)])
 }
 
 /// DeepSeek-V4's q (scale-free per-head norm, tail rotated) and kv plane
@@ -1753,57 +1396,7 @@ pub fn norm_rope_pair() -> Rule {
         let (write_page, write_offset) = (p.rows("write_page", 1), p.rows("write_offset", 1));
         attn::kv_append(&k, None, cache, &write_page, &write_offset);
     });
-    Rule::new("fused.norm_rope_pair", [pattern], |m| {
-        let rope = |name: &str| match *m.op(name) {
-            Operation::Elemwise(Elemwise::Rope {
-                turn:
-                    Turn::Last {
-                        interleaved,
-                        inverse,
-                        yarn,
-                        ..
-                    },
-                ..
-            }) => (interleaved, inverse, yarn),
-            _ => unreachable!("`{name}` comes from a rotation"),
-        };
-        let (q_interleaved, q_inverse, q_yarn) = rope("q_out");
-        let (kv_interleaved, kv_inverse, kv_yarn) = rope("kv_y");
-        Fused::NormRopePair {
-            q: Box::new(Fused::NormRope {
-                x: m.value("q"),
-                weight: None,
-                head_dim: m.u32("head_dim"),
-                eps: m.f32("q_eps"),
-                positions: m.value("positions"),
-                theta: m.f32("theta"),
-                turn: Turn::Last {
-                    rotary_dim: m.u32("rotary_dim"),
-                    interleaved: q_interleaved,
-                    inverse: q_inverse,
-                    yarn: q_yarn,
-                },
-                y: m.value("q_y"),
-                q_out: m.value("q_out"),
-            }),
-            kv: Box::new(Fused::NormRopeLastAppend {
-                x: m.value("kv"),
-                weight: m.value("weight"),
-                head_dim: m.u32("head_dim"),
-                eps: m.f32("kv_eps"),
-                positions: m.value("positions"),
-                rotary_dim: m.u32("rotary_dim"),
-                theta: m.f32("theta"),
-                interleaved: kv_interleaved,
-                inverse: kv_inverse,
-                yarn: kv_yarn,
-                y: m.value("kv_y"),
-                cache: m.value("cache"),
-                write_page: m.value("write_page"),
-                write_offset: m.value("write_offset"),
-            }),
-        }
-    })
+    Rule::new("fused.norm_rope_pair", [pattern])
     // One layer's: the plane's row is one head of q's width.
     .when(|m| m.width("kv") == Some(u64::from(m.u32("head_dim"))))
 }
@@ -1874,53 +1467,7 @@ pub fn pool_compress() -> Rule {
             chain(false, true),
             chain(true, false),
             chain(false, false),
-        ],
-        |m| {
-            let Operation::Attn(gather) = m.op("gathered") else {
-                unreachable!("the entries come from the gather")
-            };
-            let Operation::Elemwise(rotate) = m.op("rotated") else {
-                unreachable!("the rotated rows come from the rotation")
-            };
-            let append = m
-                .trace
-                .nodes
-                .iter()
-                .find_map(|node| match &node.op {
-                    Operation::Attn(a @ poem_ir::Attn::PoolKvAppend { entries, .. })
-                        if *entries == m.value("rotated") =>
-                    {
-                        Some(a.clone())
-                    }
-                    _ => None,
-                })
-                .expect("the rotated rows are appended");
-            let state =
-                m.get("s_kv").map(|kv| {
-                    let op =
-                        m.trace
-                            .nodes
-                            .iter()
-                            .find_map(|node| match &node.op {
-                                Operation::Attn(
-                                    a @ poem_ir::Attn::PoolStateWrite { kv: at, .. },
-                                ) if *at == kv => Some(a.clone()),
-                                _ => None,
-                            })
-                            .expect("the state is written");
-                    Box::new(op)
-                });
-            Fused::PoolCompress {
-                gather: Box::new(gather.clone()),
-                weight: m.value("weight"),
-                eps: m.f32("eps"),
-                latent: m.value("latent"),
-                rotate: Box::new(rotate.clone()),
-                append: Box::new(append),
-                state,
-            }
-        },
-    )
+        ])
 }
 
 /// [`norm_rope_last_append`] where the cache holds DeepSeek's fp8 rows (u8
@@ -1976,37 +1523,7 @@ pub fn norm_rope_last_append() -> Rule {
         let (write_page, write_offset) = (p.rows("write_page", 1), p.rows("write_offset", 1));
         attn::kv_append(&k, None, cache, &write_page, &write_offset);
     });
-    Rule::new("fused.norm_rope_last_append", [pattern], |m| {
-        let Operation::Elemwise(Elemwise::Rope {
-            turn:
-                Turn::Last {
-                    interleaved,
-                    inverse,
-                    yarn,
-                    ..
-                },
-            ..
-        }) = *m.op("y")
-        else {
-            unreachable!("the rotation lands the written row")
-        };
-        Fused::NormRopeLastAppend {
-            x: m.value("x"),
-            weight: m.value("weight"),
-            head_dim: m.u32("head_dim"),
-            eps: m.f32("eps"),
-            positions: m.value("positions"),
-            rotary_dim: m.u32("rotary_dim"),
-            theta: m.f32("theta"),
-            interleaved,
-            inverse,
-            yarn,
-            y: m.value("y"),
-            cache: m.value("cache"),
-            write_page: m.value("write_page"),
-            write_offset: m.value("write_offset"),
-        }
-    })
+    Rule::new("fused.norm_rope_last_append", [pattern])
     .when(|m| m.width("x") == Some(u64::from(m.u32("head_dim"))))
 }
 
@@ -2019,15 +1536,7 @@ pub fn hc_norm_project() -> Rule {
         let weight = p.weight("weight", [u64::from(count), W]);
         p.export("mixes", &elemwise::hc_project(&normed, &weight, count));
     });
-    Rule::new("fused.hc_norm_project", [pattern], |m| {
-        Fused::HcNormProject {
-            streams: m.value("streams"),
-            eps: m.f32("eps"),
-            weight: m.value("weight"),
-            stream_count: m.u32("stream_count"),
-            mixes: m.value("mixes"),
-        }
-    })
+    Rule::new("fused.hc_norm_project", [pattern])
 }
 
 /// A gated-delta layer's decode step: the split of its in-projection, the
@@ -2067,27 +1576,7 @@ pub fn gdn_step() -> Rule {
         );
         p.export("y", &y);
     });
-    Rule::new("fused.gdn_step", [pattern], |m| Fused::GdnStep {
-        qkvz: m.value("qkvz"),
-        width: m.u32("width"),
-        qkv: m.value("qkv"),
-        z: m.value("z"),
-        conv_weight: m.value("conv_weight"),
-        conv_state: m.value("conv_state"),
-        conv_width: m.u32("conv_width"),
-        dilation: m.u32("dilation"),
-        conv: m.value("conv"),
-        ba: m.value("ba"),
-        dt_bias: m.value("dt_bias"),
-        a_log: m.value("a_log"),
-        gates: m.value("gates"),
-        state: m.value("state"),
-        k_heads: m.u32("k_heads"),
-        v_heads: m.u32("v_heads"),
-        k_dim: m.u32("k_dim"),
-        v_dim: m.u32("v_dim"),
-        y: m.value("y"),
-    })
+    Rule::new("fused.gdn_step", [pattern])
 }
 
 /// Qwen's gated attention prologue: the q/gate split, the two per-head
@@ -2142,41 +1631,11 @@ pub fn q_gate_norm_rope_append(intermediates: Intermediates) -> Rule {
             &write_offset,
         );
     });
-    fn replace(m: &Match, intermediates: Intermediates) -> Fused {
-        Fused::QGateNormRopeAppend {
-            qg: m.value("qg"),
-            intermediates,
-            head_dim: m.u32("d"),
-            q: m.value("q"),
-            gate: m.value("gate"),
-            q_norm: m.value("q_norm"),
-            q_eps: m.f32("q_eps"),
-            qn: m.value("qn"),
-            k: m.value("k"),
-            k_norm: m.value("k_norm"),
-            k_eps: m.f32("k_eps"),
-            kn: m.value("kn"),
-            positions: m.value("positions"),
-            rotary_dim: m.u32("rotary"),
-            theta: m.f32("theta"),
-            span: m.u32("span"),
-            q_out: m.value("q_out"),
-            k_out: m.value("k_out"),
-            v: m.value("v"),
-            cache: m.value("cache"),
-            write_page: m.value("write_page"),
-            write_offset: m.value("write_offset"),
-        }
-    }
     if written {
-        Rule::new("fused.q_gate_norm_rope_append", [pattern], |m| {
-            replace(m, Intermediates::Written)
-        })
+        Rule::new("fused.q_gate_norm_rope_append", [pattern])
         .form("written")
     } else {
-        Rule::new("fused.q_gate_norm_rope_append", [pattern], |m| {
-            replace(m, Intermediates::Unwritten)
-        })
+        Rule::new("fused.q_gate_norm_rope_append", [pattern])
         .form("unwritten")
         .when(|m| m.dtype("qg") == Some(Dtype::Bf16))
     }

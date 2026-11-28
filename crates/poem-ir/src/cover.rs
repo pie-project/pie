@@ -15,9 +15,18 @@ use serde::{Deserialize, Serialize};
 use crate::check::classes::ClassTable;
 use crate::guard::Guard;
 use crate::operands::Operands;
-use crate::ops::fused::RegionRead;
 use crate::trace::Trace;
 use crate::value::{Def, ValueId};
+
+/// How a synthesized row region (`Binding::SynthRegion`) reads one of its
+/// inputs: row `r` reads row `ids[r]` of it where `by` names the ids (an index
+/// into the cover's inputs, an i32 a row), else its own; and its columns from
+/// `from` on (one half of a packed modulation, one layer's row of a stack).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegionRead {
+    pub by: Option<u32>,
+    pub from: u32,
+}
 
 /// Index into `Trace::covers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

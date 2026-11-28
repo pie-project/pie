@@ -19,20 +19,54 @@ const HC: [&str; 4] = [
     "fused.hc_gates_norm",
 ];
 
-fn fuse(trace: Trace) -> Trace {
-    poem_compiler::fuse::fuse(trace, &rules::forming(&HC))
+fn fuse(trace: Trace) -> (Trace, poem_ir::Piepack) {
+    let rules = rules::forming(&HC);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
+    let covered = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+    (covered, pack)
 }
 
-fn ops(trace: &Trace) -> Vec<&'static str> {
-    trace.nodes.iter().map(|node| node.op.name()).collect()
+/// Top-level execution schedule of a covered trace: each top-level cover is
+/// named by its binding symbol, uncovered nodes by their primitive op name.
+fn ops(trace: &Trace, pack: &poem_ir::Piepack) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = 0u32;
+    let len = trace.nodes.len() as u32;
+    while at < len {
+        if let Some(cover) = trace.covers.iter().find(|c| {
+            c.span.start == at
+                && !trace.covers.iter().any(|o| {
+                    o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end
+                })
+        }) {
+            let sym = cover
+                .candidates
+                .first()
+                .and_then(|cand| match cand.binding {
+                    poem_ir::Binding::Pack(id) => pack.get(id).map(|b| b.symbol.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            out.push(sym);
+            at = cover.span.end;
+        } else {
+            out.push(trace.nodes[at as usize].op.name().to_string());
+            at += 1;
+        }
+    }
+    out
 }
 
-fn count(trace: &Trace, name: &str) -> usize {
+fn count_raw(trace: &Trace, name: &str) -> usize {
     trace
         .nodes
         .iter()
         .filter(|node| node.op.name() == name)
         .count()
+}
+
+fn count_sched(trace: &Trace, pack: &poem_ir::Piepack, name: &str) -> usize {
+    ops(trace, pack).iter().filter(|s| s.as_str() == name).count()
 }
 
 /// A sublayer's output folded into `streams` by the previous sublayer's
@@ -88,8 +122,9 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let (fused, pack) = fuse(mid);
     assert_eq!(
-        ops(&fuse(mid)),
+        ops(&fused, &pack),
         ["fused.hc_fold_pre", "elemwise.act", "elemwise.hc_fold"]
     );
 
@@ -100,8 +135,9 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let (fused, pack) = fuse(first);
     assert_eq!(
-        ops(&fuse(first)),
+        ops(&fused, &pack),
         [
             "elemwise.hc_expand",
             "fused.hc_pre",
@@ -123,8 +159,9 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         );
     })
     .trace;
+    let (fused, pack) = fuse(last);
     assert_eq!(
-        ops(&fuse(last)),
+        ops(&fused, &pack),
         [
             "elemwise.hc_fold",
             "fused.hc_prenorm_project",
@@ -140,8 +177,9 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         sublayer(p, &streams);
     })
     .trace;
+    let (fused, pack) = fuse(engram);
     assert_eq!(
-        ops(&fuse(engram)),
+        ops(&fused, &pack),
         [
             "elemwise.hc_fold",
             "elemwise.residual_add",
@@ -171,13 +209,14 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         elemwise::hc_fold(&y, &streams, &post, &comb);
     })
     .trace;
-    let kept = ops(&fuse(shifted));
-    assert!(!kept.contains(&"fused.hc_fold_pre"), "{kept:?}");
+    let (fused, pack) = fuse(shifted);
+    let kept = ops(&fused, &pack);
+    assert!(!kept.iter().any(|s| s == "fused.hc_fold_pre"), "{kept:?}");
     assert_eq!(count_of(&kept, "elemwise.hc_fold"), 2, "{kept:?}");
 }
 
-fn count_of(ops: &[&str], name: &str) -> usize {
-    ops.iter().filter(|op| **op == name).count()
+fn count_of(ops: &[String], name: &str) -> usize {
+    ops.iter().filter(|op| op.as_str() == name).count()
 }
 
 /// Every fold of DeepSeek-V4-Flash but the last lands with the pre-mix after
@@ -190,16 +229,16 @@ fn every_fold_of_a_deepseek_v4_trunk_but_the_last_lands_with_the_next_pre_mix() 
             .trace(poem::Platform::Cuda)
     };
     let v4 = traced("dsv4-flash-mini-bf16-kv-bf16");
-    let folds = count(&v4, "elemwise.hc_fold");
+    let folds = count_raw(&v4, "elemwise.hc_fold");
     assert!(folds > 2, "{folds} folds");
-    let fused = fuse(v4);
-    assert_eq!(count(&fused, "fused.hc_fold_pre"), folds - 1);
-    assert_eq!(count(&fused, "elemwise.hc_fold"), 1);
-    assert_eq!(count(&fused, "fused.hc_pre"), 1);
+    let (fused, pack) = fuse(v4);
+    assert_eq!(count_sched(&fused, &pack, "fused.hc_fold_pre"), folds - 1);
+    assert_eq!(count_sched(&fused, &pack, "elemwise.hc_fold"), 1);
+    assert_eq!(count_sched(&fused, &pack, "fused.hc_pre"), 1);
 
     let v41 = traced("dsv41-flash-mini-bf16-mxfp4-kv-bf16");
-    let folds = count(&v41, "elemwise.hc_fold");
-    let fused = fuse(v41);
-    assert_eq!(count(&fused, "fused.hc_fold_pre"), 0);
-    assert_eq!(count(&fused, "elemwise.hc_fold"), folds);
+    let folds = count_raw(&v41, "elemwise.hc_fold");
+    let (fused, pack) = fuse(v41);
+    assert_eq!(count_sched(&fused, &pack, "fused.hc_fold_pre"), 0);
+    assert_eq!(count_sched(&fused, &pack, "elemwise.hc_fold"), folds);
 }

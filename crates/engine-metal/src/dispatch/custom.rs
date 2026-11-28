@@ -1,28 +1,17 @@
 use poem_exec::{DispatchFused, KernelError};
-use poem_ir::{Fused, Operands};
 
 use crate::run::Run;
 
-/// The fused ops this backend's dispatch turns away: every one but the two
-/// it fires. Its rules form none of them
-/// (`every_fused_op_its_rules_form_is_one_dispatch_fires`).
-pub(crate) fn refuses(op: &Fused) -> bool {
+/// The cover symbols this backend's dispatch turns away: every one but the
+/// two it fires.
+pub(crate) fn refuses_symbol(symbol: &str) -> bool {
     !matches!(
-        op,
-        Fused::MatmulSwigluMatmul { .. } | Fused::ResidualAddRmsnorm { .. }
+        symbol,
+        "fused.matmul_swiglu_matmul" | "fused.residual_add_rmsnorm"
     )
 }
 
 impl DispatchFused for Run<'_> {
-    fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
-        let ran = match op {
-            _ if refuses(op) => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Fused::MatmulSwigluMatmul { .. } => self.fused_linear(op),
-            _ => self.fused_elemwise(op),
-        };
-        self.settled(ran).map_err(crate::error::kernel)
-    }
-
     fn cover(
         &mut self,
         trace: &poem_ir::Trace,
@@ -64,16 +53,7 @@ impl DispatchFused for Run<'_> {
                     ..
                 })
             );
-            let op = Fused::ResidualAddRmsnorm {
-                x: *x,
-                y: *y,
-                y_out: *y_out,
-                weight: *w,
-                plus_one,
-                eps: *eps,
-                out: *out,
-            };
-            self.settled(self.fused_elemwise(&op))
+            self.settled(self.residual_add_rmsnorm(*x, *y, *w, plus_one, *eps, *out))
                 .map_err(crate::error::kernel)?;
             return Ok(true);
         }
@@ -123,17 +103,10 @@ impl DispatchFused for Run<'_> {
             && p == packed
             && down_act == h
         {
-            let op = Fused::MatmulSwigluMatmul {
-                act: *act,
-                gate_up: *gate_up,
-                down: *down,
-                intermediate: *intermediate,
-                packed: *packed,
-                h: *h,
-                y: *y,
-            };
-            self.settled(self.fused_linear(&op))
-                .map_err(crate::error::kernel)?;
+            self.settled(
+                self.matmul_swiglu_matmul(*act, *gate_up, *down, *intermediate, *packed, *h, *y),
+            )
+            .map_err(crate::error::kernel)?;
             return Ok(true);
         }
         Ok(false)

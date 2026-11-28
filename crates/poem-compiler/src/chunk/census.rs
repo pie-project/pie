@@ -272,11 +272,8 @@ const POOL_ELEMENT: u64 = 2;
 pub fn pooled(trace: &Trace) -> Vec<(u32, u64)> {
     let mut rows: Vec<(u32, u64)> = Vec::new();
     for node in &trace.nodes {
-        // A gather, or one the compressor's fused op holds.
-        let gather = match &node.op {
-            Operation::Attn(a) => a,
-            Operation::Fused(poem_ir::Fused::PoolCompress { gather, .. }) => &**gather,
-            _ => continue,
+        let Operation::Attn(gather) = &node.op else {
+            continue;
         };
         let Attn::PoolGather {
             pages,
@@ -372,7 +369,6 @@ fn contract_of(op: &Operation) -> Option<Contract> {
         }
         Operation::Attn(Attn::ReplayFloor { .. }) => Contract::Whole,
         Operation::Attn(_) => Contract::Tokens,
-        Operation::Fused(_) => return None,
         _ => Contract::Whole,
     })
 }
@@ -393,7 +389,6 @@ fn conv_input(op: &Operation) -> Option<ValueId> {
 fn ratio_of(op: &Operation) -> Option<u32> {
     match op {
         Operation::Attn(attn) => attn_ratio(attn),
-        Operation::Fused(poem_ir::Fused::PoolAttention { pool, .. }) => attn_ratio(pool),
         _ => None,
     }
 }

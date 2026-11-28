@@ -1,6 +1,6 @@
 use kernels_metal::linear;
 use poem_exec::{DispatchLinear, KernelError};
-use poem_ir::{Fused, Linear, Operands};
+use poem_ir::{Linear, Operands, ValueId};
 
 use crate::run::{Run, TiledFold};
 
@@ -12,101 +12,92 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn fused_linear(&mut self, op: &Fused) -> Result<(), kernels_metal::Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matmul_swiglu_matmul(
+        &mut self,
+        act: ValueId,
+        gate_up: ValueId,
+        down: ValueId,
+        intermediate: u32,
+        packed: ValueId,
+        h: ValueId,
+        y: ValueId,
+    ) -> Result<(), kernels_metal::Error> {
         // The shared expert rides along on the routed register tiles: its rows
         // are tile 0 of their down, which the gated add reads.
-        if let Fused::MatmulSwigluMatmul { y, .. } = op
-            && self.tiles_shared(*y)
-        {
+        if self.tiles_shared(y) {
             return Ok(());
         }
-        match op {
-            Fused::MatmulSwigluMatmul {
-                act,
-                gate_up,
-                down,
-                intermediate,
-                packed,
-                h,
-                y,
-            } => match self
-                .ane()
-                .and_then(|ane| {
-                    let head = ane.head_rows(self.tensor(*act).ok()?.rows);
-                    Some((ane, ane.plan(*gate_up, head, self.dry())?))
-                })
-                .filter(|(_, plan)| self.split_fits(plan, *act, *h, *y))
-            {
-                Some((ane, plan)) => self.mlp_split(
-                    ane,
-                    &plan,
-                    *act,
-                    (*gate_up, *down, *intermediate),
-                    *packed,
-                    *h,
-                    *y,
-                ),
-                None => {
-                    // On the register-fed tile the swiglu runs in the gate and up's launch.
-                    if self.coop_swiglu(*act, *gate_up, *intermediate, *h)? {
-                        return self.linear(&Linear::Matmul {
-                            act: *h,
-                            w: *down,
-                            y: *y,
-                            input_scales: None,
-                            scales: None,
-                            quant: None,
-                            logits: false,
-                        });
-                    }
-                    self.linear(&Linear::Matmul {
-                        act: *act,
-                        w: *gate_up,
-                        y: *packed,
+        match self
+            .ane()
+            .and_then(|ane| {
+                let head = ane.head_rows(self.tensor(act).ok()?.rows);
+                Some((ane, ane.plan(gate_up, head, self.dry())?))
+            })
+            .filter(|(_, plan)| self.split_fits(plan, act, h, y))
+        {
+            Some((ane, plan)) => {
+                self.mlp_split(ane, &plan, act, (gate_up, down, intermediate), packed, h, y)
+            }
+            None => {
+                // On the register-fed tile the swiglu runs in the gate and up's launch.
+                if self.coop_swiglu(act, gate_up, intermediate, h)? {
+                    return self.linear(&Linear::Matmul {
+                        act: h,
+                        w: down,
+                        y,
                         input_scales: None,
                         scales: None,
                         quant: None,
                         logits: false,
-                    })?;
-                    // The down on the register tile reads its input table as
-                    // the swiglu lays it.
-                    let laid = self
-                        .register_counters(*h, *down, self.tensor(*y)?.width)
-                        .map(|counters| self.laid_table(*h, counters))
-                        .transpose()?
-                        .flatten();
-                    match laid {
-                        Some((table, counters)) => linear::mlp::swiglu_table(
-                            self.ctx(),
-                            self.tensor(*packed)?,
-                            *intermediate,
-                            self.tensor(*h)?,
-                            table,
-                            counters,
-                        )?,
-                        None => self.linear(&Linear::Glu {
-                            packed: Some(*packed),
-                            intermediate: *intermediate,
-                            y: *h,
-                            gate: None,
-                            weights: None,
-                            limit: None,
-                            act: poem_ir::GluAct::Swiglu,
-                            up: None,
-                        })?,
-                    }
-                    self.linear(&Linear::Matmul {
-                        act: *h,
-                        w: *down,
-                        y: *y,
-                        input_scales: None,
-                        scales: None,
-                        quant: None,
-                        logits: false,
-                    })
+                    });
                 }
-            },
-            _ => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+                self.linear(&Linear::Matmul {
+                    act,
+                    w: gate_up,
+                    y: packed,
+                    input_scales: None,
+                    scales: None,
+                    quant: None,
+                    logits: false,
+                })?;
+                // The down on the register tile reads its input table as
+                // the swiglu lays it.
+                let laid = self
+                    .register_counters(h, down, self.tensor(y)?.width)
+                    .map(|counters| self.laid_table(h, counters))
+                    .transpose()?
+                    .flatten();
+                match laid {
+                    Some((table, counters)) => linear::mlp::swiglu_table(
+                        self.ctx(),
+                        self.tensor(packed)?,
+                        intermediate,
+                        self.tensor(h)?,
+                        table,
+                        counters,
+                    )?,
+                    None => self.linear(&Linear::Glu {
+                        packed: Some(packed),
+                        intermediate,
+                        y: h,
+                        gate: None,
+                        weights: None,
+                        limit: None,
+                        act: poem_ir::GluAct::Swiglu,
+                        up: None,
+                    })?,
+                }
+                self.linear(&Linear::Matmul {
+                    act: h,
+                    w: down,
+                    y,
+                    input_scales: None,
+                    scales: None,
+                    quant: None,
+                    logits: false,
+                })
+            }
         }
     }
 

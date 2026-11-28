@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use kernels_ir::{Anchored, Region};
 use poem_ir::{Def, Dtype, Ty, ValueDecl};
-use poem_ir::{Fused, Operation, RegionRead, Trace, ValueId};
+use poem_ir::{RegionRead, Trace, ValueId};
 
 use crate::error::{Fault, Result};
 
@@ -44,32 +44,16 @@ pub(crate) static NONE: Regions = Regions {
     anchors: BTreeMap::new(),
 };
 
-/// `trace` with each matmul and the pointwise ops over its product folded
-/// into one `fused.anchored` op where the contraction skeletons serve it
-/// (`compiler.synth_anchors`), and the anchored regions by key.
+/// Non-destructive `Cover` anchor annotation (`skinny = true`): attaches
+/// `Binding::SynthAnchored` / `Binding::SynthEpilogue` covers while leaving
+/// every primitive matmul and epilogue op intact in `trace.nodes`.
 #[cfg(not(feature = "rocm"))]
 #[must_use]
-pub fn fold_anchors(trace: Trace) -> (Trace, BTreeMap<u64, Anchored>) {
-    fold_anchors_with(trace, true)
+pub fn annotate_anchors(trace: Trace) -> (Trace, BTreeMap<u64, Anchored>) {
+    annotate_anchors_with(trace, true)
 }
 
-/// [`fold_anchors`], keeping plain dense rounded epilogues for [`chain::fold`]
-/// where `skinny` is `false` (no skinny contraction skeleton is active, and
-/// `compiler.synth_regions` will fuse a trailing residual add with its norm).
-#[cfg(not(feature = "rocm"))]
-#[must_use]
-pub fn fold_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64, Anchored>) {
-    poem_compiler::fuse::anchor::fold(trace, &|anchored, ins, outs| {
-        let worth = skinny
-            || !anchored.paged.is_empty()
-            || !anchored.windows.is_empty()
-            || anchored.contraction.layout != kernels_ir::Layout::Dense
-            || anchored.contraction.acc.is_none();
-        worth && kernels_cuda::linear::skeleton::serves(anchored, ins, outs).is_ok()
-    })
-}
-
-/// Non-destructive `Cover` companion to [`fold_anchors_with`]: attaches
+/// Non-destructive `Cover` anchor annotation: attaches
 /// `Binding::SynthAnchored` / `Binding::SynthEpilogue` covers while leaving
 /// every primitive matmul and epilogue op intact in `trace.nodes`.
 #[cfg(not(feature = "rocm"))]
@@ -121,17 +105,6 @@ pub fn serves_region(
 /// key, epilogue inputs, outputs, and whether its product landed apart (`true`).
 fn anchored(trace: &Trace) -> Vec<(u32, u64, &[ValueId], &[ValueId], bool)> {
     let mut sites = Vec::new();
-    for (node, n) in (0u32..).zip(&trace.nodes) {
-        match &n.op {
-            Operation::Fused(Fused::Anchored { ins, key, outs, .. }) => {
-                sites.push((node, *key, ins.as_slice(), outs.as_slice(), false));
-            }
-            Operation::Fused(Fused::Epilogue { ins, key, outs, .. }) => {
-                sites.push((node, *key, ins.as_slice(), outs.as_slice(), true));
-            }
-            _ => {}
-        }
-    }
     for cover in &trace.covers {
         for cand in &cover.candidates {
             match cand.binding {
@@ -160,7 +133,7 @@ fn anchored(trace: &Trace) -> Vec<(u32, u64, &[ValueId], &[ValueId], bool)> {
     sites
 }
 
-/// One `fused.region` (or `Binding::SynthRegion` cover) of a trace: its node,
+/// One `Binding::SynthRegion` cover of a trace: its node,
 /// parameters (and how each is read), width, region key and results.
 struct Site<'t> {
     node: u32,
@@ -171,28 +144,9 @@ struct Site<'t> {
     outs: &'t [ValueId],
 }
 
-/// Every `fused.region` or `Binding::SynthRegion` cover of `trace`.
+/// Every `Binding::SynthRegion` cover of `trace`.
 fn regions(trace: &Trace) -> Vec<Site<'_>> {
     let mut sites = Vec::new();
-    for (node, n) in (0u32..).zip(&trace.nodes) {
-        if let Operation::Fused(Fused::Region {
-            ins,
-            reads,
-            width,
-            key,
-            outs,
-        }) = &n.op
-        {
-            sites.push(Site {
-                node,
-                ins,
-                reads,
-                width: *width,
-                body: *key,
-                outs,
-            });
-        }
-    }
     for cover in &trace.covers {
         for cand in &cover.candidates {
             if let poem_ir::Binding::SynthRegion(key) = cand.binding {

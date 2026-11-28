@@ -50,20 +50,45 @@ fn q4_bank(
     }
 }
 
-/// Every fused dense MLP whose weights are affine 4-bit planes in groups
+/// Every dense SwiGLU MLP whose weights are affine 4-bit planes in groups
 /// of 64.
 pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Mlp> {
+    use poem_ir::{GluAct, Linear, Operation};
     let bank = |id| q4_bank(trace, weights, id);
     trace
         .nodes
-        .iter()
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Fused(poem_ir::Fused::MatmulSwigluMatmul {
-                gate_up,
-                down,
-                intermediate,
-                ..
-            }) => Some((gate_up, down, *intermediate)),
+        .windows(3)
+        .filter_map(|w| match (&w[0].op, &w[1].op, &w[2].op) {
+            (
+                Operation::Linear(Linear::Matmul {
+                    w: gate_up,
+                    input_scales: None,
+                    scales: None,
+                    quant: None,
+                    logits: false,
+                    y: packed,
+                    ..
+                }),
+                Operation::Linear(Linear::Glu {
+                    packed: Some(p),
+                    gate: None,
+                    up: None,
+                    weights: None,
+                    intermediate,
+                    act: GluAct::Swiglu,
+                    limit: None,
+                    y: h,
+                }),
+                Operation::Linear(Linear::Matmul {
+                    act: down_act,
+                    w: down,
+                    input_scales: None,
+                    scales: None,
+                    quant: None,
+                    logits: false,
+                    ..
+                }),
+            ) if p == packed && down_act == h => Some((gate_up, down, *intermediate)),
             _ => None,
         })
         .enumerate()

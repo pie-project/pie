@@ -8,7 +8,7 @@ use engine_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
 use poem_ir::GluAct;
-use poem_ir::{Fused, Operation, Trace};
+use poem_ir::{Binding, Trace};
 
 const VOCAB: u32 = 1000;
 const HIDDEN: u64 = 512;
@@ -227,19 +227,16 @@ fn a_fused_geglu_reads_its_affine_bank_as_planes() {
     }
     let fixture = fixture();
 
-    let fused = poem_compiler::fuse::fuse(
-        fixture.trace.clone(),
-        [&poem_compiler::fuse::rules::matmul_glu(&[
-            poem_ir::GluAct::GegluTanh,
-        ])],
-    );
+    let rule = poem_compiler::fuse::rules::matmul_glu(&[poem_ir::GluAct::GegluTanh]);
+    let pack = poem_compiler::fuse::cover::compile_pack("cuda", [&rule]);
+    let glu_id = pack.by_symbol("fused.matmul_glu").map(|b| b.id);
+    let fused = poem_compiler::fuse::cover::annotate_rules(fixture.trace.clone(), [&rule], &pack);
     assert!(
-        fused
-            .nodes
+        fused.covers.iter().any(|c| c
+            .candidates
             .iter()
-            .any(|node| matches!(node.op, Operation::Fused(Fused::MatmulGlu { .. }))),
-        "the gate-up matmul and the geglu over it fold into one epilogue, or this fires \
-         nothing the row-major arm does not"
+            .any(|cand| glu_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+        "the gate-up matmul and the geglu over it form one cover"
     );
 
     let folded = fire(&fixture, Knobs::default()).expect("the folded epilogue serves");

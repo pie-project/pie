@@ -21,12 +21,12 @@ mod search;
 use std::sync::LazyLock;
 
 use poem::pattern::Template;
-use poem_ir::{Dim, Dtype, Fused, Operation, Trace, Ty, ValueId};
+use poem_ir::{Dim, Dtype, Operation, Trace, Ty, ValueId};
 
 use search::{Binding, Shape};
 
-/// One fusion: the fused op it forms (`kernel`, its label), the patterns it
-/// matches and how a match is replaced.
+/// One fusion: the cover symbol it forms (`kernel`, its label), the patterns
+/// it matches, and its admission predicate.
 pub struct Rule {
     kernel: &'static str,
     /// Which of its op's forms the rule forms, where it forms one of several
@@ -34,11 +34,10 @@ pub struct Rule {
     form: &'static str,
     shapes: Vec<Shape>,
     when: fn(&Match) -> bool,
-    replace: fn(&Match) -> Fused,
 }
 
 impl Rule {
-    /// The label of the fused op this rule forms; its profile flag is
+    /// The label of the cover symbol this rule forms; its profile flag is
     /// `fuse.<name>`.
     #[must_use]
     pub fn kernel(&self) -> &'static str {
@@ -46,11 +45,7 @@ impl Rule {
     }
 
     /// A rule whose alternatives are tried in order at each op.
-    fn new(
-        kernel: &'static str,
-        alternatives: impl IntoIterator<Item = Template>,
-        replace: fn(&Match) -> Fused,
-    ) -> Rule {
+    fn new(kernel: &'static str, alternatives: impl IntoIterator<Item = Template>) -> Rule {
         let shapes: Vec<Shape> = alternatives.into_iter().map(Shape::new).collect();
         assert!(!shapes.is_empty(), "`{kernel}` states no pattern");
         Rule {
@@ -58,7 +53,6 @@ impl Rule {
             form: "",
             shapes,
             when: |_| true,
-            replace,
         }
     }
 
@@ -82,6 +76,7 @@ struct Match<'a> {
     binding: &'a Binding,
 }
 
+#[allow(dead_code)]
 impl Match<'_> {
     /// The trace value bound to `name`, if this alternative names it.
     fn get(&self, name: &str) -> Option<ValueId> {
@@ -169,21 +164,3 @@ static ORDER: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
         .map(|rule| (rule.kernel, rule.form))
         .collect()
 });
-
-/// `trace` with every match of `rules` replaced by its fused op. The rules
-/// run in [`rules::all`]'s order whatever order they are given in.
-#[must_use]
-pub fn fuse<'r>(mut trace: Trace, rules: impl IntoIterator<Item = &'r Rule>) -> Trace {
-    let rank = |rule: &&Rule| {
-        ORDER
-            .iter()
-            .position(|at| *at == (rule.kernel, rule.form))
-            .unwrap_or_else(|| panic!("`{}` ({}) is a form no rule forms", rule.kernel, rule.form))
-    };
-    let mut ordered: Vec<&Rule> = rules.into_iter().collect();
-    ordered.sort_by_key(rank);
-    for rule in ordered {
-        trace = search::apply(trace, rule);
-    }
-    search::compact(trace)
-}

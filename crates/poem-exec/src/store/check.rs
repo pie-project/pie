@@ -16,10 +16,8 @@ pub fn no_schedule_straddles_its_readers(trace: &Trace, compiled: &CompiledModel
     let mask_of = |node: usize| &compiled.template()[region_of[node]].mask;
 
     for (at, node) in trace.nodes.iter().enumerate() {
-        let op = match &node.op {
-            Operation::Attn(op) => op,
-            Operation::Fused(poem_ir::Fused::LseSink { attn, .. }) => &**attn,
-            _ => continue,
+        let Operation::Attn(op) = &node.op else {
+            continue;
         };
         let consumed = match op {
             Attn::Decode {

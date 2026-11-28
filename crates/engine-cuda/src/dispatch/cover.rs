@@ -15,10 +15,12 @@ use poem_exec::KernelError;
 #[cfg(feature = "rocm")]
 use poem_ir::GluAct;
 use poem_ir::{
-    ActFn, Attn, Binding, Cover, Elemwise, Fused, Gather, Linear, Node, NormAxis, NormWeight,
-    Operation, Trace, Turn, ValueId,
+    ActFn, Attn, Binding, Cover, Elemwise, Gather, Linear, Node, NormAxis, NormWeight, Operation,
+    Trace, Turn, ValueId,
 };
 
+#[cfg(not(feature = "rocm"))]
+use super::custom::{NormRopeLastAppendSpec, NormRopeTailSpec};
 use crate::run::Run;
 
 impl Run<'_> {
@@ -223,7 +225,7 @@ impl Run<'_> {
                                 logits: route_logits,
                                 bias,
                                 scale,
-                                hint,
+                                hint: _,
                                 experts,
                                 top_k,
                                 score,
@@ -235,21 +237,12 @@ impl Run<'_> {
                 ] = nodes
                     && route_logits == logits
                 {
-                    let op = Fused::MatmulMoeRoute {
-                        act: *act,
-                        w: *w,
-                        bias: *bias,
-                        scale: *scale,
-                        hint: *hint,
-                        experts: *experts,
-                        top_k: *top_k,
-                        score: *score,
-                        logits: *logits,
-                        routes: *routes,
-                        weights: *weights,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_moe_route(
+                            *act, *w, *bias, *scale, *experts, *top_k, *score, *logits, *routes,
+                            *weights,
+                        )
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.matmul_split_rows" => {
@@ -280,16 +273,9 @@ impl Run<'_> {
                 ] = nodes
                     && x == y
                 {
-                    let op = Fused::MatmulSplitRows {
-                        act: *act,
-                        w: *w,
-                        width: *width,
-                        y: *y,
-                        left: *left,
-                        right: *right,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_split_rows(*act, *w, *width, *left, *right)
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.lse_sink" => {
@@ -302,7 +288,6 @@ impl Run<'_> {
                         op:
                             Operation::Attn(Attn::Sink {
                                 sink,
-                                head_dim,
                                 o_out,
                                 ..
                             }),
@@ -310,13 +295,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::LseSink {
-                        attn: Box::new(attn.clone()),
-                        sink: *sink,
-                        head_dim: *head_dim,
-                        o_out: *o_out,
-                    };
-                    self.lse_sink(&op).map_err(crate::error::kernel)?;
+                    self.lse_sink(attn, *sink, *o_out)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -365,14 +345,8 @@ impl Run<'_> {
                     _ => None,
                 };
                 if let Some((window, pool, merge, sink, rotate)) = matched {
-                    let op = Fused::PoolAttention {
-                        window: Box::new(window.clone()),
-                        pool: Box::new(pool.clone()),
-                        merge: Box::new(merge.clone()),
-                        sink: Box::new(sink.clone()),
-                        rotate: rotate.map(|r| Box::new(r.clone())),
-                    };
-                    self.pool_attention(&op).map_err(crate::error::kernel)?;
+                    self.pool_attention(window, pool, merge, sink, rotate)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -433,16 +407,8 @@ impl Run<'_> {
                     _ => None,
                 };
                 if let Some((state, gather, weight, eps, latent, rotate, append)) = matched {
-                    let op = Fused::PoolCompress {
-                        gather: Box::new(gather.clone()),
-                        weight,
-                        eps,
-                        latent,
-                        rotate: Box::new(rotate.clone()),
-                        append: Box::new(append.clone()),
-                        state: state.map(|s| Box::new(s.clone())),
-                    };
-                    self.pool_compress(&op).map_err(crate::error::kernel)?;
+                    self.pool_compress(state, gather, weight, eps, latent, rotate, append)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -483,13 +449,7 @@ impl Run<'_> {
                     _ => None,
                 };
                 if let Some((split, absorb_q, prefill, absorb_out)) = matched {
-                    let op = Fused::MlaPrefillExpanded {
-                        split: split.map(|s| Box::new(s.clone())),
-                        absorb_q: Box::new(absorb_q.clone()),
-                        prefill: Box::new(prefill.clone()),
-                        absorb_out: Box::new(absorb_out.clone()),
-                    };
-                    self.mla_prefill_expanded(&op)
+                    self.mla_prefill_expanded(split, absorb_q, prefill, absorb_out)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -506,11 +466,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::IndexTopkRope {
-                        rotate: Box::new(rotate.clone()),
-                        rank: Box::new(rank.clone()),
-                    };
-                    self.index_topk_rope(&op).map_err(crate::error::kernel)?;
+                    self.index_topk_rope(rotate, rank)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -526,11 +483,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::HcPrenormProject {
-                        norm: Box::new(norm.clone()),
-                        project: Box::new(project.clone()),
-                    };
-                    self.hc_prenorm_project(&op).map_err(crate::error::kernel)?;
+                    self.hc_prenorm_project(norm, project)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -546,11 +500,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::HcGatesNorm {
-                        gates: Box::new(gates.clone()),
-                        norm: Box::new(norm.clone()),
-                    };
-                    self.hc_gates_norm(&op).map_err(crate::error::kernel)?;
+                    self.hc_gates_norm(gates, norm)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -566,11 +517,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::ResBlendRmsnorm {
-                        blend: Box::new(blend.clone()),
-                        norm: Box::new(norm.clone()),
-                    };
-                    self.res_blend_rmsnorm(&op).map_err(crate::error::kernel)?;
+                    self.res_blend_rmsnorm(blend, norm)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -594,13 +542,8 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::HcPre {
-                        norm: Box::new(norm.clone()),
-                        project: Box::new(project.clone()),
-                        gates: Box::new(gates.clone()),
-                        rmsnorm: Box::new(rmsnorm.clone()),
-                    };
-                    self.hc_pre(&op).map_err(crate::error::kernel)?;
+                    self.hc_pre(norm, project, gates, rmsnorm)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -628,20 +571,14 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::HcFoldPre {
-                        fold: Box::new(fold.clone()),
-                        norm: Box::new(norm.clone()),
-                        project: Box::new(project.clone()),
-                        gates: Box::new(gates.clone()),
-                        rmsnorm: Box::new(rmsnorm.clone()),
-                    };
-                    self.hc_fold_pre(&op).map_err(crate::error::kernel)?;
+                    self.hc_fold_pre(fold, norm, project, gates, rmsnorm)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
             "fused.norm_rope_last_append" => {
-                if let Some(op) = decode_norm_rope_last_append(nodes) {
-                    self.norm_rope_last_append(&op)
+                if let Some(spec) = decode_norm_rope_last_append(nodes) {
+                    self.norm_rope_last_append(spec)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -653,14 +590,10 @@ impl Run<'_> {
             }
             "fused.norm_rope_pair" => {
                 if nodes.len() == 5
-                    && let Some(q) = decode_norm_rope(&nodes[0..2])
+                    && let Some(q) = decode_norm_rope_tail(&nodes[0..2])
                     && let Some(kv) = decode_norm_rope_last_append(&nodes[2..5])
                 {
-                    let op = Fused::NormRopePair {
-                        q: Box::new(q),
-                        kv: Box::new(kv),
-                    };
-                    self.norm_rope_pair(&op).map_err(crate::error::kernel)?;
+                    self.norm_rope_pair(q, kv).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -685,7 +618,7 @@ impl Run<'_> {
                                 x,
                                 gate: None,
                                 y,
-                                y_out,
+                                y_out: _,
                             }),
                         ..
                     },
@@ -709,19 +642,21 @@ impl Run<'_> {
                             ..
                         })
                     );
-                    let op = Fused::ResidualAddRmsnorm {
-                        x: *x,
-                        y: *y,
-                        y_out: *y_out,
-                        weight: *w,
-                        plus_one,
-                        eps: *eps,
-                        out: *out,
+                    let run_it = || {
+                        kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm(
+                            self.ctx(),
+                            self.tensor(*x),
+                            &mut self.tensor(*y),
+                            self.tensor(*w),
+                            plus_one,
+                            *eps,
+                            &mut self.tensor(*out),
+                        )
                     };
                     let ran = if self.lane_shaped(*out) {
-                        self.unseated(|| self.fused_elemwise(&op))
+                        self.unseated(run_it)
                     } else {
-                        self.fused_elemwise(&op)
+                        run_it()
                     };
                     ran.map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -759,16 +694,9 @@ impl Run<'_> {
                 ] = nodes
                     && p == packed
                 {
-                    let op = Fused::MatmulGlu {
-                        act: *act,
-                        w: *w,
-                        intermediate: *intermediate,
-                        glu: GluAct::GegluTanh,
-                        packed: *packed,
-                        y: *y,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_glu(*act, *w, *intermediate, *y)
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.matmul_swiglu_matmul" => {
@@ -793,7 +721,7 @@ impl Run<'_> {
                                 gate: None,
                                 up: None,
                                 weights: None,
-                                intermediate,
+                                intermediate: _,
                                 act: GluAct::Swiglu,
                                 limit: None,
                                 y: h,
@@ -817,17 +745,9 @@ impl Run<'_> {
                     && p == packed
                     && down_act == h
                 {
-                    let op = Fused::MatmulSwigluMatmul {
-                        act: *act,
-                        gate_up: *gate_up,
-                        down: *down,
-                        intermediate: *intermediate,
-                        packed: *packed,
-                        h: *h,
-                        y: *y,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_swiglu_matmul(*act, *gate_up, *down, *h, *y)
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.matmul_softcap" => {
@@ -846,21 +766,15 @@ impl Run<'_> {
                         ..
                     },
                     Node {
-                        op: Operation::Elemwise(Elemwise::Softcap { x, cap, x_out }),
+                        op: Operation::Elemwise(Elemwise::Softcap { x, cap, x_out: _ }),
                         ..
                     },
                 ] = nodes
                     && x == y
                 {
-                    let op = Fused::MatmulSoftcap {
-                        act: *act,
-                        w: *w,
-                        cap: *cap,
-                        y: *y,
-                        y_out: *x_out,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_softcap(*act, *w, *cap, *y)
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.matmul_bias" => {
@@ -883,26 +797,32 @@ impl Run<'_> {
                             Operation::Elemwise(Elemwise::AddBias {
                                 out,
                                 bias,
-                                out_out,
+                                out_out: _,
                             }),
                         ..
                     },
                 ] = nodes
                     && out == y
                 {
-                    let op = Fused::MatmulBias {
-                        act: *act,
-                        w: *w,
-                        bias: *bias,
-                        y: *y,
-                        y_out: *out_out,
-                    };
-                    self.fused_linear(&op).map_err(crate::error::kernel)?;
-                    return Ok(true);
+                    return self
+                        .try_matmul_bias(*act, *w, *bias, *y)
+                        .map_err(crate::error::kernel);
                 }
             }
             "fused.qkv_fused_qknorm_rope_vnorm_write" => {
                 if self.try_qkv_fused_write(nodes)? {
+                    return Ok(true);
+                }
+            }
+            "fused.moe_experts" => {
+                if let Some((select, glu, down, sum, gate_add)) = match_moe_4_or_5(nodes)
+                    && let Some(folded_gate) = self
+                        .moe_experts_ordered(select, glu, down, sum, gate_add)
+                        .map_err(crate::error::kernel)?
+                {
+                    if !folded_gate && let Some(gate_add) = gate_add {
+                        poem_exec::DispatchLinear::dispatch(self, gate_add)?;
+                    }
                     return Ok(true);
                 }
             }
@@ -924,17 +844,20 @@ impl Run<'_> {
                     },
                 ] = nodes
                 {
-                    let op = Fused::HcNormProject {
-                        streams: *streams,
-                        eps: *eps,
-                        weight: *weight,
-                        stream_count: *stream_count,
-                        mixes: *mixes,
+                    let run_it = || {
+                        kernels_cuda::elemwise::hc_project::norm_project(
+                            self.ctx(),
+                            self.tensor(*streams),
+                            self.tensor(*weight),
+                            *eps,
+                            *stream_count,
+                            &mut self.tensor(*mixes),
+                        )
                     };
                     let ran = if self.lane_shaped(*mixes) {
-                        self.unseated(|| self.fused_elemwise(&op))
+                        self.unseated(run_it)
                     } else {
-                        self.fused_elemwise(&op)
+                        run_it()
                     };
                     ran.map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -1136,7 +1059,6 @@ impl Run<'_> {
     }
 }
 
-#[cfg(not(feature = "rocm"))]
 fn match_moe_4_or_5(
     nodes: &[Node],
 ) -> Option<(&Linear, &Linear, &Linear, &Linear, Option<&Linear>)> {
@@ -1254,7 +1176,7 @@ fn match_moe_experts(
 }
 
 #[cfg(not(feature = "rocm"))]
-fn decode_norm_rope(nodes: &[Node]) -> Option<Fused> {
+fn decode_norm_rope_tail(nodes: &[Node]) -> Option<NormRopeTailSpec> {
     let [
         Node {
             op:
@@ -1275,8 +1197,13 @@ fn decode_norm_rope(nodes: &[Node]) -> Option<Fused> {
                     head_dim: r_dim,
                     theta,
                     k: None,
-                    turn,
-                    q_out,
+                    turn:
+                        Turn::Last {
+                            rotary_dim,
+                            interleaved,
+                            inverse,
+                            yarn,
+                        },
                     ..
                 }),
             ..
@@ -1293,21 +1220,23 @@ fn decode_norm_rope(nodes: &[Node]) -> Option<Fused> {
         NormWeight::Scale(w) => Some(w),
         NormWeight::PlusOne(_) => return None,
     };
-    Some(Fused::NormRope {
+    Some(NormRopeTailSpec {
         x: *x,
         weight: w,
         head_dim: *head_dim,
         eps: *eps,
         positions: *positions,
+        rotary_dim: *rotary_dim,
         theta: *theta,
-        turn: *turn,
+        interleaved: *interleaved,
+        inverse: *inverse,
+        yarn: *yarn,
         y: *y,
-        q_out: *q_out,
     })
 }
 
 #[cfg(not(feature = "rocm"))]
-fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<Fused> {
+fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<NormRopeLastAppendSpec> {
     let [
         Node {
             op:
@@ -1329,7 +1258,7 @@ fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<Fused> {
                     theta,
                     k: None,
                     turn:
-                        poem_ir::Turn::Last {
+                        Turn::Last {
                             rotary_dim,
                             interleaved,
                             inverse,
@@ -1359,7 +1288,7 @@ fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<Fused> {
     if q != y || k != q_out {
         return None;
     }
-    Some(Fused::NormRopeLastAppend {
+    Some(NormRopeLastAppendSpec {
         x: *x,
         weight: *weight,
         head_dim: *head_dim,
