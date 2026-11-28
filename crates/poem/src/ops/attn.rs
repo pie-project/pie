@@ -278,17 +278,9 @@ pub fn merge_lse(
 }
 
 pub fn logit_softcap(x: &Value, cap: f32) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        poem_ir::Elemwise::Softcap {
-            x: x.id(),
-            cap,
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
+    let scaled = crate::ops::elemwise::mul_scalar(1.0 / cap, x);
+    let t = crate::ops::elemwise::tanh(&scaled);
+    crate::ops::elemwise::mul_scalar(cap, &t)
 }
 
 /// Each row's key and value written to `pages` at its page and offset;
@@ -398,24 +390,9 @@ fn rope_width(kv_a: &Value, kv_lora_rank: u32) -> u64 {
 }
 
 pub fn mla_latents(kv_a: &Value, norm: &Weight, eps: f32, kv_lora_rank: u32) -> (Value, Value) {
-    let r = kv_a.rec();
-    let kv_c = r.fresh(tensor(kv_a.rows(), kv_lora_rank, kv_a.dtype()));
-    let k_pe = r.fresh(tensor(
-        kv_a.rows(),
-        rope_width(kv_a, kv_lora_rank),
-        kv_a.dtype(),
-    ));
-    r.push(
-        Attn::MlaLatents {
-            kv_a: kv_a.id(),
-            weight: r.weight(norm),
-            eps,
-            kv_lora_rank,
-            kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
-        },
-        &[kv_a],
-    );
+    let _ = rope_width(kv_a, kv_lora_rank);
+    let (kv_c_raw, k_pe) = crate::ops::gather::split_rows(kv_a, kv_lora_rank);
+    let kv_c = crate::ops::elemwise::rmsnorm(&kv_c_raw, norm, eps);
     (kv_c, k_pe)
 }
 
@@ -428,26 +405,20 @@ pub fn mla_latents_rope(
     rope_dim: u32,
     theta: f32,
 ) -> (Value, Value) {
-    let r = kv_a.rec();
-    let kv_c = r.fresh(tensor(kv_a.rows(), kv_lora_rank, kv_a.dtype()));
-    let k_pe = r.fresh(tensor(
-        kv_a.rows(),
-        rope_width(kv_a, kv_lora_rank),
-        kv_a.dtype(),
-    ));
-    r.push(
-        Attn::MlaLatentsRope {
-            kv_a: kv_a.id(),
-            positions: positions.id(),
-            weight: r.weight(norm),
-            eps,
-            kv_lora_rank,
-            rope_dim,
-            theta,
-            kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
+    let _ = rope_width(kv_a, kv_lora_rank);
+    let (kv_c_raw, k_pe_raw) = crate::ops::gather::split_rows(kv_a, kv_lora_rank);
+    let kv_c = crate::ops::elemwise::rmsnorm(&kv_c_raw, norm, eps);
+    let (k_pe, _) = crate::ops::elemwise::rope(
+        &k_pe_raw,
+        positions,
+        rope_dim,
+        theta,
+        poem_ir::Turn::Partial {
+            rotary_dim: rope_dim,
+            span: rope_dim / 2,
         },
-        &[kv_a, positions],
+        None,
+        None,
     );
     (kv_c, k_pe)
 }

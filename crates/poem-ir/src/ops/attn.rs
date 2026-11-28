@@ -241,34 +241,6 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
-    MlaLatents {
-        #[input]
-        kv_a: ValueId,
-        #[input]
-        weight: ValueId,
-        eps: f32,
-        kv_lora_rank: u32,
-        #[output]
-        kv_c: ValueId,
-        #[output]
-        k_pe: ValueId,
-    },
-    MlaLatentsRope {
-        #[input]
-        kv_a: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        #[input]
-        weight: ValueId,
-        eps: f32,
-        kv_lora_rank: u32,
-        rope_dim: u32,
-        theta: f32,
-        #[output]
-        kv_c: ValueId,
-        #[output]
-        k_pe: ValueId,
-    },
     MlaSplitQB {
         #[input]
         q_b: ValueId,

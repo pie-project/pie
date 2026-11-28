@@ -1291,15 +1291,295 @@ impl Run<'_> {
                         ..
                     },
                     Node {
-                        op: Operation::Elemwise(Elemwise::Softcap { x, cap, x_out: _ }),
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x,
+                                s: None,
+                                scale: Some(inv_cap),
+                                act: ActFn::Identity,
+                                x_out: s_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x: t_in,
+                                s: None,
+                                scale: None,
+                                act: ActFn::Tanh,
+                                x_out: t_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x: c_in,
+                                s: None,
+                                scale: Some(cap),
+                                act: ActFn::Identity,
+                                x_out: _,
+                            }),
                         ..
                     },
                 ] = nodes
                     && x == y
+                    && t_in == s_out
+                    && c_in == t_out
+                    && (*inv_cap * *cap - 1.0).abs() < 1e-4
                 {
                     return self
                         .try_matmul_softcap(*act, *w, *cap, *y)
                         .map_err(crate::error::kernel);
+                }
+            }
+            "fused.softcap" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x,
+                                s: None,
+                                scale: Some(inv_cap),
+                                act: ActFn::Identity,
+                                x_out: s_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x: t_in,
+                                s: None,
+                                scale: None,
+                                act: ActFn::Tanh,
+                                x_out: t_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Act {
+                                x: c_in,
+                                s: None,
+                                scale: Some(cap),
+                                act: ActFn::Identity,
+                                x_out,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && t_in == s_out
+                    && c_in == t_out
+                    && (*inv_cap * *cap - 1.0).abs() < 1e-4
+                {
+                    let mut dst = self
+                        .inplace_target("fused.softcap", *x, *x_out)
+                        .map_err(crate::error::kernel)?;
+                    kernels_cuda::attn::merge::logit_softcap(self.ctx(), &mut dst, *cap)
+                        .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.mla_latents" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Gather(Gather::SplitRows {
+                                x: kv_a,
+                                width: kv_lora_rank,
+                                left: kv_c_raw,
+                                right: k_pe,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: nx,
+                                weight: NormWeight::Scale(weight),
+                                axis: NormAxis::Row,
+                                eps,
+                                y: kv_c,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && nx == kv_c_raw
+                {
+                    kernels_cuda::attn::mla::latents(
+                        self.ctx(),
+                        self.tensor(*kv_a),
+                        self.tensor(*weight),
+                        *eps,
+                        *kv_lora_rank,
+                        &mut self.tensor(*kv_c),
+                        &mut self.tensor(*k_pe),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.mla_latents_rope" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Gather(Gather::SplitRows {
+                                x: kv_a,
+                                width: kv_lora_rank,
+                                left: kv_c_raw,
+                                right: k_pe_raw,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: nx,
+                                weight: NormWeight::Scale(weight),
+                                axis: NormAxis::Row,
+                                eps,
+                                y: kv_c,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rope {
+                                q: rq,
+                                k: None,
+                                positions,
+                                head_dim: rope_dim,
+                                theta,
+                                turn: Turn::Partial { .. },
+                                freqs: None,
+                                q_out: k_pe,
+                                k_out: None,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && nx == kv_c_raw
+                    && rq == k_pe_raw
+                {
+                    kernels_cuda::attn::mla::latents_rope(
+                        self.ctx(),
+                        self.tensor(*kv_a),
+                        self.tensor(*positions),
+                        self.tensor(*weight),
+                        *eps,
+                        *kv_lora_rank,
+                        *rope_dim,
+                        *theta,
+                        &mut self.tensor(*kv_c),
+                        &mut self.tensor(*k_pe),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.hc_mix" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: gates, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Unary { .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: normed, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Reduce {
+                                axis: poem_ir::ReduceAxis::Stride(h),
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let normed_t = self.tensor(*normed);
+                    let streams = normed_t.width / *h;
+                    kernels_cuda::elemwise::hc::mix(
+                        self.ctx(),
+                        self.tensor(*gates),
+                        normed_t,
+                        streams,
+                        &mut self.tensor(*y),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.hc_inject" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Iota { like: hyper, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Peer { x: o, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { like: gates, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y: hyper_out, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let o_t = self.tensor(*o);
+                    let hyper_t = self.tensor(*hyper);
+                    let streams = hyper_t.width / o_t.width;
+                    let mut dst = self.tensor(*hyper_out);
+                    if dst.ptr != hyper_t.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[hyper_t], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::hc::inject(
+                        self.ctx(),
+                        o_t,
+                        self.tensor(*gates),
+                        streams,
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
                 }
             }
             "fused.matmul_bias" => {

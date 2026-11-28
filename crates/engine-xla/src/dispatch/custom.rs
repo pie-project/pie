@@ -12,8 +12,255 @@ impl DispatchFused for Run<'_> {
         cover: &poem_ir::Cover,
         _rows: u32,
     ) -> Result<bool, KernelError> {
-        use poem_ir::Operation;
+        use poem_ir::{ActFn, Elemwise, Gather, NormAxis, NormWeight, Operation, Turn};
         let nodes = &trace.nodes[cover.span.start as usize..cover.span.end as usize];
+        // Softcap: [Act(1/cap), Act(Tanh), Act(cap)]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x,
+                        s: None,
+                        scale: Some(inv_cap),
+                        act: ActFn::Identity,
+                        x_out: s_out,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x: t_in,
+                        s: None,
+                        scale: None,
+                        act: ActFn::Tanh,
+                        x_out: t_out,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x: c_in,
+                        s: None,
+                        scale: Some(cap),
+                        act: ActFn::Identity,
+                        x_out: _,
+                    }),
+                ..
+            },
+        ] = nodes
+            && t_in == s_out
+            && c_in == t_out
+            && (*inv_cap * *cap - 1.0).abs() < 1e-4
+        {
+            self.ctx().scope("fused.softcap");
+            crate::lower::attn::logit_softcap(self.ctx(), self.tensor(*x), *cap)
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MlaLatents: [SplitRows, Rmsnorm]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Gather(Gather::SplitRows {
+                        x: kv_a,
+                        width: kv_lora_rank,
+                        left: kv_c_raw,
+                        right: k_pe,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: nx,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: kv_c,
+                    }),
+                ..
+            },
+        ] = nodes
+            && nx == kv_c_raw
+        {
+            self.ctx().scope("fused.mla_latents");
+            crate::lower::attn::mla::latents(
+                self.ctx(),
+                self.tensor(*kv_a),
+                self.tensor(*weight),
+                *eps,
+                *kv_lora_rank,
+                self.tensor(*kv_c),
+                self.tensor(*k_pe),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MlaLatentsRope: [SplitRows, Rmsnorm, Rope(Partial)]
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Gather(Gather::SplitRows {
+                        x: kv_a,
+                        width: kv_lora_rank,
+                        left: kv_c_raw,
+                        right: k_pe_raw,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: nx,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: kv_c,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rope {
+                        q: rq,
+                        k: None,
+                        positions,
+                        head_dim: rope_dim,
+                        theta,
+                        turn: Turn::Partial { .. },
+                        freqs: None,
+                        q_out: k_pe,
+                        k_out: None,
+                    }),
+                ..
+            },
+        ] = nodes
+            && nx == kv_c_raw
+            && rq == k_pe_raw
+        {
+            self.ctx().scope("fused.mla_latents_rope");
+            crate::lower::attn::mla::latents_rope(
+                self.ctx(),
+                self.tensor(*kv_a),
+                self.tensor(*positions),
+                self.tensor(*weight),
+                *eps,
+                *kv_lora_rank,
+                *rope_dim,
+                *theta,
+                self.tensor(*kv_c),
+                self.tensor(*k_pe),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // HcMix: 8-node pattern
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gates, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: normed, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Reduce {
+                        axis: poem_ir::ReduceAxis::Stride(h),
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.hc_mix");
+            let normed_t = self.tensor(*normed);
+            let streams = normed_t.width / *h;
+            crate::lower::lower(self.ctx(), |l| {
+                let gates_v = l.read(self.tensor(*gates))?;
+                let normed_v = l.read(normed_t)?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::hc::mix(
+                    l.f(),
+                    gates_v,
+                    normed_v,
+                    streams,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // HcInject: 15-node pattern
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Iota { like: hyper, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Peer { x: o, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { like: gates, .. }),
+                ..
+            },
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y: hyper_out, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.hc_inject");
+            let o_t = self.tensor(*o);
+            let hyper_t = self.tensor(*hyper);
+            let streams = hyper_t.width / o_t.width;
+            crate::lower::lower(self.ctx(), |l| {
+                let gates_v = l.read(self.tensor(*gates))?;
+                let o_v = l.read(o_t)?;
+                let hyper_v = l.read(hyper_t)?;
+                let o_out = self.tensor(*hyper_out);
+                let v = kernels_xla::elemwise::hc::inject(l.f(), o_v, gates_v, streams, hyper_v)?;
+                l.land(o_out, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // MatmulGlu: [Linear::Matmul, Linear::Glu]
         if let [
             poem_ir::Node {

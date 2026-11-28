@@ -46,5 +46,10 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
         vec![
             poem_compiler::fuse::rules::moe_experts(),
             poem_compiler::fuse::rules::matmul_glu(&[poem_ir::GluAct::GegluTanh]),
+            poem_compiler::fuse::rules::softcap(),
+            poem_compiler::fuse::rules::mla_latents_rope(),
+            poem_compiler::fuse::rules::mla_latents(),
+            poem_compiler::fuse::rules::hc_mix(),
+            poem_compiler::fuse::rules::hc_inject(),
         ]
     });

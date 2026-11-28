@@ -634,38 +634,28 @@ pub fn hc_fold(x: &Value, streams: &Value, post_mix: &Value, comb_mix: &Value) -
 }
 
 pub fn hc_mix(gates: &Value, normed: &Value, streams: u32) -> Value {
-    let r = gates.rec();
-    let y = r.fresh(tensor(
-        normed.rows(),
-        normed.width() / u64::from(streams),
-        normed.dtype(),
-    ));
-    r.push(
-        Elemwise::HcMix {
-            gates: gates.id(),
-            normed: normed.id(),
-            streams,
-            y: y.id(),
-        },
-        &[gates, normed],
-    );
-    y
+    let h = (normed.width() / u64::from(streams)) as u32;
+    let gf = cast(gates, Dtype::F32);
+    let g = sigmoid(&gf);
+    let nf = cast(normed, Dtype::F32);
+    let w = mul(&nf, &g);
+    let s = reduce_sum(&w, poem_ir::ReduceAxis::Stride(h));
+    let inv_m = fill(&s, 1.0 / streams as f32);
+    cast(&mul(&s, &inv_m), normed.dtype())
 }
 
 pub fn hc_inject(o: &Value, gates: &Value, streams: u32, hyper: &Value) -> Value {
-    let r = o.rec();
-    let hyper_out = r.fresh(hyper.ty().clone());
-    r.push(
-        Elemwise::HcInject {
-            o: o.id(),
-            gates: gates.id(),
-            streams,
-            hyper: hyper.id(),
-            hyper_out: hyper_out.id(),
-        },
-        &[o, gates, hyper],
-    );
-    hyper_out
+    let h = o.width() as u32;
+    let total = h * streams;
+    let cols = iota(hyper, total);
+    let h_fill = fill(hyper, h as f32);
+    let o_idx = mod_(&cols, &h_fill);
+    let o_rep = peer(o, &o_idx);
+    let inv_m = fill(gates, 1.0 / streams as f32);
+    let two = fill(gates, 2.0);
+    let g = mul(&sigmoid(&mul(&cast(gates, Dtype::F32), &inv_m)), &two);
+    let add_term = mul(&cast(&o_rep, Dtype::F32), &g);
+    cast(&add(&cast(hyper, Dtype::F32), &add_term), hyper.dtype())
 }
 
 pub fn ple_gate(key: &Value, query: &Value, value: &Value, streams: u32) -> Value {

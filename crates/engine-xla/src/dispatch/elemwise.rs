@@ -399,9 +399,6 @@ impl Run<'_> {
                     l.land(o_r_out, v)
                 })
             }
-            Elemwise::Softcap { x, cap, x_out: _ } => {
-                crate::lower::attn::logit_softcap(self.ctx(), self.tensor(*x), *cap)
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -911,32 +908,6 @@ impl Run<'_> {
                 let o_x = self.tensor(*x);
                 let v = elemwise::norm::silu_scaled(l.f(), *s, x_v)?;
                 l.land(o_x, v)
-            }),
-            Elemwise::HcMix {
-                gates,
-                normed,
-                streams,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gates_v = l.read(self.tensor(*gates))?;
-                let normed_v = l.read(self.tensor(*normed))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::mix(l.f(), gates_v, normed_v, *streams, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Elemwise::HcInject {
-                o,
-                gates,
-                streams,
-                hyper,
-                hyper_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gates_v = l.read(self.tensor(*gates))?;
-                let o_v = l.read(self.tensor(*o))?;
-                let hyper_v = l.read(self.tensor(*hyper))?;
-                let o_hyper = self.tensor(*hyper);
-                let v = elemwise::hc::inject(l.f(), o_v, gates_v, *streams, hyper_v)?;
-                l.land(o_hyper, v)
             }),
             Elemwise::PleGate {
                 key,

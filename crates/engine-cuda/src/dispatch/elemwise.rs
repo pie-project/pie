@@ -745,34 +745,6 @@ impl Run<'_> {
                 let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
                 elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
             }
-            Elemwise::HcMix {
-                gates,
-                normed,
-                streams,
-                y,
-            } => elemwise::hc::mix(
-                self.ctx(),
-                self.tensor(*gates),
-                self.tensor(*normed),
-                *streams,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::HcInject {
-                o,
-                gates,
-                streams,
-                hyper,
-                hyper_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.hc_inject", *hyper, *hyper_out)?;
-                elemwise::hc::inject(
-                    self.ctx(),
-                    self.tensor(*o),
-                    self.tensor(*gates),
-                    *streams,
-                    &mut dst,
-                )
-            }
             Elemwise::Modulate {
                 x,
                 m,
@@ -799,10 +771,6 @@ impl Run<'_> {
                 lane_of_row.map(|lanes| self.tensor(lanes)),
                 &mut self.tensor(*y_out),
             ),
-            Elemwise::Softcap { x, cap, x_out } => {
-                let mut dst = self.inplace_target("elemwise.softcap", *x, *x_out)?;
-                kernels_cuda::attn::merge::logit_softcap(self.ctx(), &mut dst, *cap)
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,

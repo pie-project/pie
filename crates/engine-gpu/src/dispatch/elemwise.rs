@@ -205,9 +205,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*y),
                 lane_of_row.map(|lanes| self.tensor(lanes)),
             ),
-            Elemwise::Softcap { x, cap, x_out: _ } => {
-                kernels_slang::attn::merge::logit_softcap(self.ctx, self.tensor(*x), *cap)
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -371,31 +368,6 @@ impl<B: Backend> Run<'_, B> {
                 act: poem_ir::ActFn::Silu,
                 ..
             } => kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
-            Elemwise::HcMix {
-                gates,
-                normed,
-                streams,
-                y,
-            } => kernels_slang::elemwise::hc::mix(
-                self.ctx,
-                self.tensor(*gates),
-                self.tensor(*normed),
-                *streams,
-                self.tensor(*y),
-            ),
-            Elemwise::HcInject {
-                o,
-                gates,
-                streams,
-                hyper,
-                hyper_out: _,
-            } => kernels_slang::elemwise::hc::inject(
-                self.ctx,
-                self.tensor(*o),
-                self.tensor(*gates),
-                *streams,
-                self.tensor(*hyper),
-            ),
             Elemwise::PleGate {
                 key,
                 query,

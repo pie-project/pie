@@ -441,8 +441,6 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::Sink { .. }
             | Attn::MergeLse { .. }
             | Attn::MlaPlan { .. }
-            | Attn::MlaLatents { .. }
-            | Attn::MlaLatentsRope { .. }
             | Attn::MlaSplitQB { .. }
             | Attn::MlaAbsorbQ { .. }
             | Attn::MlaAbsorbOut { .. }

@@ -75,7 +75,15 @@ pub use window::{Copies, Gathered, GatheredTable, Window, Windows};
 pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
     std::sync::LazyLock::new(|| {
         use poem_compiler::fuse::rules;
-        vec![rules::residual_add_rmsnorm(), rules::matmul_swiglu_matmul()]
+        vec![
+            rules::residual_add_rmsnorm(),
+            rules::matmul_swiglu_matmul(),
+            rules::softcap(),
+            rules::mla_latents_rope(),
+            rules::mla_latents(),
+            rules::hc_mix(),
+            rules::hc_inject(),
+        ]
     });
 
 #[cfg(test)]

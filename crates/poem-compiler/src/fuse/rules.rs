@@ -68,6 +68,11 @@ pub fn all() -> Vec<Rule> {
         moe_experts(),
         moe_select_glu(),
         matmul_softcap(),
+        softcap(),
+        mla_latents_rope(),
+        mla_latents(),
+        hc_mix(),
+        hc_inject(),
         matmul_bias(),
         matmul_moe_route(),
         matmul_split_rows(),
@@ -1134,10 +1139,136 @@ pub fn matmul_softcap() -> Rule {
     let pattern = template(|p| {
         let y = linear::lm_head(&p.rows("act", W), &p.weight("w", [W, W]));
         p.name("y", &y);
-        let y_out = attn::logit_softcap(&y, p.f32("cap"));
+        let scaled = elemwise::mul_scalar(p.f32("inv_cap"), &y);
+        p.name("scaled", &scaled);
+        let t = elemwise::tanh(&scaled);
+        p.name("tanh", &t);
+        let y_out = elemwise::mul_scalar(p.f32("cap"), &t);
         p.export("y_out", &y_out);
     });
     Rule::new("fused.matmul_softcap", [pattern])
+}
+
+#[must_use]
+pub fn softcap() -> Rule {
+    let pattern = template(|p| {
+        let x = p.rows("x", W);
+        let scaled = elemwise::mul_scalar(p.f32("inv_cap"), &x);
+        p.name("scaled", &scaled);
+        let t = elemwise::tanh(&scaled);
+        p.name("tanh", &t);
+        let y_out = elemwise::mul_scalar(p.f32("cap"), &t);
+        p.export("y_out", &y_out);
+    });
+    Rule::new("fused.softcap", [pattern])
+}
+
+#[must_use]
+pub fn mla_latents() -> Rule {
+    let pattern = template(|p| {
+        let (kv_c_raw, k_pe) = gather::split_rows(&p.rows("kv_a", 2 * W), W as u32);
+        p.free("width");
+        p.name("kv_c_raw", &kv_c_raw);
+        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), p.f32("eps"));
+        p.export("kv_c", &kv_c);
+        p.export("k_pe", &k_pe);
+    });
+    Rule::new("fused.mla_latents", [pattern])
+}
+
+#[must_use]
+pub fn mla_latents_rope() -> Rule {
+    let pattern = template(|p| {
+        let (kv_c_raw, k_pe_raw) = gather::split_rows(&p.rows("kv_a", 2 * W), W as u32);
+        p.free("width");
+        p.name("kv_c_raw", &kv_c_raw);
+        p.name("k_pe_raw", &k_pe_raw);
+        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), p.f32("eps"));
+        let d = p.u32("rope_dim");
+        p.free("span");
+        let (k_pe, _) = elemwise::rope(
+            &k_pe_raw,
+            &p.indices("positions"),
+            d,
+            p.f32("theta"),
+            Turn::Partial {
+                rotary_dim: d,
+                span: W as u32 / 2,
+            },
+            None,
+            None,
+        );
+        p.export("kv_c", &kv_c);
+        p.export("k_pe", &k_pe);
+    });
+    Rule::new("fused.mla_latents_rope", [pattern])
+}
+
+#[must_use]
+pub fn hc_mix() -> Rule {
+    let pattern = template(|p| {
+        let gates = p.rows("gates", 4 * W);
+        let normed = p.rows("normed", 4 * W);
+        let gf = elemwise::cast(&gates, Dtype::F32);
+        p.name("gf", &gf);
+        let g = elemwise::sigmoid(&gf);
+        p.name("g", &g);
+        let nf = elemwise::cast(&normed, Dtype::F32);
+        p.name("nf", &nf);
+        let w = elemwise::mul(&nf, &g);
+        p.name("w", &w);
+        p.free("axis");
+        let s = elemwise::reduce_sum(&w, poem_ir::ReduceAxis::Stride(W as u32));
+        p.name("s", &s);
+        let inv_m = elemwise::fill(&s, p.f32("inv_m"));
+        p.name("inv_m", &inv_m);
+        let scaled = elemwise::mul(&s, &inv_m);
+        p.name("scaled", &scaled);
+        let y = elemwise::cast(&scaled, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.hc_mix", [pattern])
+}
+
+#[must_use]
+pub fn hc_inject() -> Rule {
+    let pattern = template(|p| {
+        let o = p.rows("o", W);
+        let gates = p.rows("gates", 4);
+        let hyper = p.rows("hyper", 4 * W);
+        p.free("width");
+        let cols = elemwise::iota(&hyper, 4 * W as u32);
+        p.name("cols", &cols);
+        let h_fill = elemwise::fill(&hyper, p.f32("h"));
+        p.name("h_fill", &h_fill);
+        let o_idx = elemwise::mod_(&cols, &h_fill);
+        p.name("o_idx", &o_idx);
+        let o_rep = elemwise::peer(&o, &o_idx);
+        p.name("o_rep", &o_rep);
+        let inv_m = elemwise::fill(&gates, p.f32("inv_m"));
+        p.name("inv_m", &inv_m);
+        let two = elemwise::fill(&gates, 2.0);
+        p.name("two", &two);
+        let gf = elemwise::cast(&gates, Dtype::F32);
+        p.name("gf", &gf);
+        let gs = elemwise::mul(&gf, &inv_m);
+        p.name("gs", &gs);
+        let sig = elemwise::sigmoid(&gs);
+        p.name("sig", &sig);
+        let g = elemwise::mul(&sig, &two);
+        p.name("g", &g);
+        let of = elemwise::cast(&o_rep, Dtype::F32);
+        p.name("of", &of);
+        let term = elemwise::mul(&of, &g);
+        p.name("term", &term);
+        let hf = elemwise::cast(&hyper, Dtype::F32);
+        p.name("hf", &hf);
+        let sum = elemwise::add(&hf, &term);
+        p.name("sum", &sum);
+        let y = elemwise::cast(&sum, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.hc_inject", [pattern])
 }
 
 #[must_use]

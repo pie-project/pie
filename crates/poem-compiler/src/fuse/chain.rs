@@ -635,7 +635,6 @@ fn lowers(op: &Operation) -> bool {
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
             Elemwise::Layernorm { .. } => true,
             Elemwise::Act { .. } => true,
-            Elemwise::Softcap { .. } => true,
             Elemwise::GateSigmoidMul { heads, .. } => heads.is_none(),
             Elemwise::Clamp { bounds, .. } => matches!(bounds, Bounds::Fixed { .. }),
             // AttnRes's blend of a row's closed blocks and its prefix
@@ -1173,7 +1172,6 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
                 Elemwise::ResidualAdd { gate: None, .. }
                 | Elemwise::Binary { .. }
                 | Elemwise::Act { .. }
-                | Elemwise::Softcap { .. }
                 | Elemwise::GateSigmoidMul { heads: None, .. }
                 | Elemwise::Clamp { .. },
             ) => None,
@@ -1979,13 +1977,6 @@ impl Builder {
                     }
                     ActFn::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
                 };
-                self.set(*x_out, out);
-            }
-            Elemwise::Softcap { x, cap, x_out } => {
-                let cap = self.konst(*cap);
-                let t = self.push(Op::Binary(Binary::Div, self.get(*x)?, cap));
-                let th = self.tanh(t);
-                let out = self.push(Op::Binary(Binary::Mul, cap, th));
                 self.set(*x_out, out);
             }
             Elemwise::GateSigmoidMul {

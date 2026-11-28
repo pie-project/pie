@@ -194,7 +194,6 @@ const OUTER: &[&str] = &[
     "attn.plan_decode",
     "elemwise.act",
     "elemwise.rmsnorm",
-    "elemwise.softcap",
     "gather.embed",
     "gather.rows",
     "linear.matmul",

@@ -288,9 +288,6 @@ impl Run<'_> {
                 lane_of_row.map(|lanes| self.tensor(lanes)).transpose()?,
                 self.tensor(*r)?,
             ),
-            Elemwise::Softcap { x, cap, x_out: _ } => {
-                kernels_metal::attn::logit_softcap(self.ctx(), self.tensor(*x)?, *cap)
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -498,31 +495,6 @@ impl Run<'_> {
                 act: poem_ir::ActFn::Silu,
                 ..
             } => elemwise::pointwise::silu_scaled(self.ctx(), *s, self.tensor(*x)?),
-            Elemwise::HcMix {
-                gates,
-                normed,
-                streams,
-                y,
-            } => elemwise::hc::mix(
-                self.ctx(),
-                self.tensor(*gates)?,
-                self.tensor(*normed)?,
-                *streams,
-                self.tensor(*y)?,
-            ),
-            Elemwise::HcInject {
-                o,
-                gates,
-                streams,
-                hyper,
-                hyper_out: _,
-            } => elemwise::hc::inject(
-                self.ctx(),
-                self.tensor(*o)?,
-                self.tensor(*gates)?,
-                *streams,
-                self.tensor(*hyper)?,
-            ),
             Elemwise::PleGate {
                 key,
                 query,

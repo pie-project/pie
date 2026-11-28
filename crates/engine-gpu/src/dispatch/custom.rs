@@ -4,7 +4,252 @@ use poem_ir::Operands;
 use crate::backend::Backend;
 use crate::run::Run;
 
-impl<B: Backend> DispatchFused for Run<'_, B> {}
+impl<B: Backend> DispatchFused for Run<'_, B> {
+    fn cover(
+        &mut self,
+        trace: &poem_ir::Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        use poem_ir::{ActFn, Elemwise, Gather, NormAxis, NormWeight, Operation, Turn};
+        let nodes = &trace.nodes[cover.span.start as usize..cover.span.end as usize];
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x,
+                        s: None,
+                        scale: Some(inv_cap),
+                        act: ActFn::Identity,
+                        x_out: s_out,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x: t_in,
+                        s: None,
+                        scale: None,
+                        act: ActFn::Tanh,
+                        x_out: t_out,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Act {
+                        x: c_in,
+                        s: None,
+                        scale: Some(cap),
+                        act: ActFn::Identity,
+                        x_out: _,
+                    }),
+                ..
+            },
+        ] = nodes
+            && t_in == s_out
+            && c_in == t_out
+            && (*inv_cap * *cap - 1.0).abs() < 1e-4
+        {
+            kernels_slang::attn::merge::logit_softcap(self.ctx, self.tensor(*x), *cap)
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Gather(Gather::SplitRows {
+                        x: kv_a,
+                        width: kv_lora_rank,
+                        left: kv_c_raw,
+                        right: k_pe,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: nx,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: kv_c,
+                    }),
+                ..
+            },
+        ] = nodes
+            && nx == kv_c_raw
+        {
+            kernels_slang::attn::mla::latents(
+                self.ctx,
+                self.tensor(*kv_a),
+                self.tensor(*weight),
+                *eps,
+                *kv_lora_rank,
+                self.tensor(*kv_c),
+                self.tensor(*k_pe),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op:
+                    Operation::Gather(Gather::SplitRows {
+                        x: kv_a,
+                        width: kv_lora_rank,
+                        left: kv_c_raw,
+                        right: k_pe_raw,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: nx,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: kv_c,
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Rope {
+                        q: rq,
+                        k: None,
+                        positions,
+                        head_dim: rope_dim,
+                        theta,
+                        turn: Turn::Partial { .. },
+                        freqs: None,
+                        q_out: k_pe,
+                        k_out: None,
+                    }),
+                ..
+            },
+        ] = nodes
+            && nx == kv_c_raw
+            && rq == k_pe_raw
+        {
+            kernels_slang::attn::mla::latents_rope(
+                self.ctx,
+                self.tensor(*kv_a),
+                self.tensor(*positions),
+                self.tensor(*weight),
+                *eps,
+                *kv_lora_rank,
+                *rope_dim,
+                *theta,
+                self.tensor(*kv_c),
+                self.tensor(*k_pe),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gates, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: normed, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Reduce {
+                        axis: poem_ir::ReduceAxis::Stride(h),
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let normed_t = self.tensor(*normed);
+            let streams = normed_t.width / *h;
+            kernels_slang::elemwise::hc::mix(
+                self.ctx,
+                self.tensor(*gates),
+                normed_t,
+                streams,
+                self.tensor(*y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Iota { like: hyper, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Peer { x: o, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { like: gates, .. }),
+                ..
+            },
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y: hyper_out, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let o_t = self.tensor(*o);
+            let hyper_t = self.tensor(*hyper);
+            let dst = self.tensor(*hyper_out);
+            let streams = hyper_t.width / o_t.width;
+            kernels_slang::gather::rows::concat_cols(self.ctx, &[hyper_t], dst)
+                .and_then(|()| {
+                    kernels_slang::elemwise::hc::inject(
+                        self.ctx,
+                        o_t,
+                        self.tensor(*gates),
+                        streams,
+                        dst,
+                    )
+                })
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {
     fn dispatch(&mut self, op: &poem_ir::Conv) -> Result<(), KernelError> {

@@ -257,14 +257,6 @@ pub enum Elemwise {
         #[output(alias = x)]
         x_out: ValueId,
     },
-    /// `cap · tanh(x / cap)`, in place.
-    Softcap {
-        #[input]
-        x: ValueId,
-        cap: f32,
-        #[output(alias = x)]
-        x_out: ValueId,
-    },
     ResBlend {
         #[input]
         prefix: ValueId,
@@ -372,26 +364,6 @@ pub enum Elemwise {
         hc_eps: f32,
         #[output]
         y: ValueId,
-    },
-    HcMix {
-        #[input]
-        gates: ValueId,
-        #[input]
-        normed: ValueId,
-        streams: u32,
-        #[output]
-        y: ValueId,
-    },
-    HcInject {
-        #[input]
-        o: ValueId,
-        #[input]
-        gates: ValueId,
-        #[input]
-        hyper: ValueId,
-        streams: u32,
-        #[output(alias = hyper)]
-        hyper_out: ValueId,
     },
     PleGate {
         #[input]

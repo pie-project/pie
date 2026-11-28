@@ -83,6 +83,11 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::res_blend_rmsnorm(),
             rules::hc_fold_pre(),
             rules::hc_pre(),
+            rules::softcap(),
+            rules::mla_latents_rope(),
+            rules::mla_latents(),
+            rules::hc_mix(),
+            rules::hc_inject(),
         ]
     });
 #[cfg(feature = "rocm")]
@@ -98,6 +103,11 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::residual_add_rmsnorm(),
             rules::matmul_glu(&[GluAct::GegluTanh]),
             rules::matmul_softcap(),
+            rules::softcap(),
+            rules::mla_latents_rope(),
+            rules::mla_latents(),
+            rules::hc_mix(),
+            rules::hc_inject(),
             rules::matmul_bias(),
             rules::matmul_swiglu_matmul(),
             rules::moe_experts(),

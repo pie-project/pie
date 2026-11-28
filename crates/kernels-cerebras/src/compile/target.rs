@@ -151,7 +151,11 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 }) => {
                     tied = Some(*w) == table;
                 }
-                Operation::Elemwise(Elemwise::Softcap { cap, .. }) => softcap = Some(*cap),
+                Operation::Elemwise(Elemwise::Act {
+                    act: poem_ir::ActFn::Identity,
+                    scale: Some(cap),
+                    ..
+                }) if *cap > 1.0 => softcap = Some(*cap),
                 Operation::Gather(Gather::Select { width, .. }) => ple = Some(*width),
                 _ => {}
             }

@@ -216,7 +216,6 @@ fn extract_pack_specs(
                     poem_ir::Operation::Elemwise(poem_ir::Elemwise::Act { scale, .. }) => {
                         scale.unwrap_or(1.0)
                     }
-                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Softcap { cap, .. }) => *cap,
                     other => {
                         return Err(format!(
                             "spec_scale({idx}) expected act/softcap op, found {}",

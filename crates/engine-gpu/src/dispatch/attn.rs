@@ -872,44 +872,6 @@ impl<B: Backend> Run<'_, B> {
                 self.put(*plan, StructSlot::Mla(built));
                 Ok(())
             }
-            Attn::MlaLatents {
-                kv_a,
-                weight,
-                eps,
-                kv_lora_rank,
-                kv_c,
-                k_pe,
-            } => kernels_slang::attn::mla::latents(
-                self.ctx,
-                self.tensor(*kv_a),
-                self.tensor(*weight),
-                *eps,
-                *kv_lora_rank,
-                self.tensor(*kv_c),
-                self.tensor(*k_pe),
-            ),
-            Attn::MlaLatentsRope {
-                kv_a,
-                positions,
-                weight,
-                eps,
-                kv_lora_rank,
-                rope_dim,
-                theta,
-                kv_c,
-                k_pe,
-            } => kernels_slang::attn::mla::latents_rope(
-                self.ctx,
-                self.tensor(*kv_a),
-                self.tensor(*positions),
-                self.tensor(*weight),
-                *eps,
-                *kv_lora_rank,
-                *rope_dim,
-                *theta,
-                self.tensor(*kv_c),
-                self.tensor(*k_pe),
-            ),
             Attn::MlaSplitQB {
                 q_b,
                 heads,
