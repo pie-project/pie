@@ -22,7 +22,7 @@ pub struct DeviceFacts {
     pub library_forms: LibraryForms,
 }
 
-pub use eta_compiler::plan::LibraryForms;
+pub use eta_ir::artifact::LibraryForms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireLimits {
@@ -199,7 +199,7 @@ impl HostOps {
     /// `Port::Parents` read from a channel) reads its chosen beam's page
     /// list at its finish.
     #[must_use]
-    pub fn needed_by(package: &eta_compiler::codegen::launch::LaunchPackage) -> Vec<HostOp> {
+    pub fn needed_by(package: &eta_ir::artifact::LaunchPackage) -> Vec<HostOp> {
         let beam = package
             .ports
             .iter()

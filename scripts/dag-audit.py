@@ -34,13 +34,13 @@ TIERS = {
     "pie-poem-ir": 0,
     "pie-poem-ir-macros": 0,
     "pie-eta-ir": 0,
-    "eta-compiler": 0,
     "ztensor": 0,
     "comm": 0,
     # Tier 1: runtime<->shard & cluster fabric wire contracts
     "engine": 1,
     "fabric": 1,
     # Tier 2: compiler & execution backends
+    "eta-compiler": 2,
     "pie-poem-compiler": 2,
     "poem-compiler": 2,
     "backend-cpu": 2,
@@ -177,7 +177,7 @@ def check_tiers_and_seams(graph, pkgs):
     engine_forbidden = (
         backend_crates
         | kernel_crates
-        | {"shard", "runtime", "worker", "poem-compiler", "pie-poem-compiler"}
+        | {"shard", "runtime", "worker", "poem-compiler", "pie-poem-compiler", "eta-compiler"}
     )
     for bad in sorted(engine_deps & engine_forbidden):
         problems.append(f"clean-seam violation: `engine` transitively depends on `{bad}`")

@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use eta_compiler::codegen::cuda::region_analysis::RegionAnalysis;
-use eta_compiler::codegen::launch::LaunchPackage;
-use eta_compiler::codegen::program::EmittedKernel;
+use eta_ir::artifact::{EmittedKernel, LaunchPackage, RegionAnalysis};
 use eta_ir::registry::GeometryClass;
 
 use crate::channel::ChannelSeed;

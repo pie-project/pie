@@ -6,22 +6,7 @@ use eta_ir::registry::Port;
 use eta_ir::types::{Dtype, Shape, ValueType};
 use eta_ir::validate::BoundTrace;
 
-eta_ir::declare_tagged_enum! {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    pub enum SymbolicExtent {
-        RowCount = 0, "row_count";
-        TokenCount = 1, "token_count";
-        SampledRows = 2, "sampled_rows";
-        QueryLen = 3, "query_len";
-        KeyLen = 4, "key_len";
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum Dimension {
-    Static(u32),
-    Symbolic(SymbolicExtent),
-}
+pub use eta_ir::artifact::{Dimension, SymbolicExtent};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SymbolicType {

@@ -23,8 +23,6 @@ profile = { package = "pie-profile", path = "../profile" }
 
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir", features = ["serde"] }
 
-eta-compiler = { path = "../eta-compiler" }
-
 serde = { version = "1.0", features = ["derive"] }
 
 thiserror = "2.0"
