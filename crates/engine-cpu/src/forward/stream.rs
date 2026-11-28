@@ -815,10 +815,16 @@ impl Run<'_> {
                 self.put(y, rows, vec![value; rows * width as usize])
             }
             Elemwise::Cast { x, y } => {
-                let xs = self.floats(x)?;
-                let rows = xs.rows;
-                let v = xs.v.to_vec();
-                self.put(y, rows, v)
+                if let Ok(xs) = self.floats(x) {
+                    let rows = xs.rows;
+                    let v = xs.v.to_vec();
+                    self.put(y, rows, v)
+                } else {
+                    let xs = self.ints(x)?;
+                    let rows = xs.rows;
+                    let v: Vec<f32> = xs.v.iter().map(|&i| i as f32).collect();
+                    self.put(y, rows, v)
+                }
             }
             Elemwise::Reduce { x, op, axis, y } => {
                 let xs = self.floats(x)?;

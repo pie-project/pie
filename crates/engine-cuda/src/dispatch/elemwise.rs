@@ -878,20 +878,6 @@ impl Run<'_> {
                 &mut self.tensor(*post_mix),
                 &mut self.tensor(*comb_mix),
             ),
-            Elemwise::HcFold {
-                x,
-                streams,
-                post_mix,
-                comb_mix,
-                y,
-            } => elemwise::hc::fold(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*streams),
-                self.tensor(*post_mix),
-                self.tensor(*comb_mix),
-                &mut self.tensor(*y),
-            ),
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_cuda::Error::Unsupported { op: op.name() })

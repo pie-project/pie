@@ -639,6 +639,139 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // HcFold (11 + 8*m nodes)
+        if nodes.len() >= 19
+            && (nodes.len() - 11).is_multiple_of(8)
+            && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[1].op
+            && matches!(nodes[2].op, Operation::Elemwise(Elemwise::Iota { .. }))
+            && let Operation::Elemwise(Elemwise::Peer { x: post_mix, .. }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Peer { x: comb_mix, .. }) = &nodes[14].op
+            && let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op
+        {
+            kernels_slang::elemwise::hc::fold(
+                self.ctx,
+                self.tensor(*x),
+                self.tensor(*streams),
+                self.tensor(*post_mix),
+                self.tensor(*comb_mix),
+                self.tensor(*y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MergeLse (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Cast { x: o1, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: o2, .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Binary {
+                x: lse1,
+                y: lse2,
+                op: poem_ir::BinaryOp::Max,
+                ..
+            }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Cast { y: o, .. }) = &nodes[24].op
+            && let Operation::Elemwise(Elemwise::Select { y: lse, .. }) = &nodes[30].op
+        {
+            let o1_t = self.tensor(*o1);
+            let lse1_t = self.tensor(*lse1);
+            let heads = lse1_t.width;
+            let head_dim = o1_t.width / heads;
+            kernels_slang::attn::merge::merge_lse(
+                self.ctx,
+                o1_t,
+                lse1_t,
+                self.tensor(*o2),
+                self.tensor(*lse2),
+                heads,
+                head_dim,
+                self.tensor(*o),
+                self.tensor(*lse),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexLayernormRope (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Layernorm {
+                x: k,
+                weight: Some(weight),
+                bias: Some(bias),
+                eps,
+                ..
+            }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[10].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[12].op
+            && matches!(
+                nodes[14].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[27].op
+            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[30].op
+        {
+            let src = self.tensor(*k);
+            let dst = self.tensor(*k_out);
+            kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                .and_then(|()| {
+                    kernels_slang::attn::index::layernorm_rope(
+                        self.ctx,
+                        dst,
+                        self.tensor(*positions),
+                        self.tensor(*weight),
+                        self.tensor(*bias),
+                        *eps,
+                        *rope_dim_f as u32,
+                        *theta,
+                    )
+                })
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexRope (30 nodes)
+        if nodes.len() == 30
+            && let Operation::Elemwise(Elemwise::Iota { like: q, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: head_dim_f, ..
+            }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[9].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[11].op
+            && matches!(
+                nodes[13].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[26].op
+            && let Operation::Elemwise(Elemwise::Cast { y: q_out, .. }) = &nodes[29].op
+        {
+            let src = self.tensor(*q);
+            let dst = self.tensor(*q_out);
+            let head_dim = *head_dim_f as u32;
+            let heads = src.width / head_dim;
+            kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                .and_then(|()| {
+                    kernels_slang::attn::index::rope(
+                        self.ctx,
+                        dst,
+                        self.tensor(*positions),
+                        heads,
+                        head_dim,
+                        *rope_dim_f as u32,
+                        *theta,
+                    )
+                })
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

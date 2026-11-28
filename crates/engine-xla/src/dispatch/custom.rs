@@ -698,6 +698,156 @@ impl DispatchFused for Run<'_> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // HcFold (11 + 8*m nodes)
+        if nodes.len() >= 19
+            && (nodes.len() - 11).is_multiple_of(8)
+            && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[1].op
+            && matches!(nodes[2].op, Operation::Elemwise(Elemwise::Iota { .. }))
+            && let Operation::Elemwise(Elemwise::Peer { x: post_mix, .. }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Peer { x: comb_mix, .. }) = &nodes[14].op
+            && let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op
+        {
+            self.ctx().scope("fused.hc_fold");
+            crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(*x))?;
+                let post_mix_v = l.read(self.tensor(*post_mix))?;
+                let comb_mix_v = l.read(self.tensor(*comb_mix))?;
+                let streams_v = l.read(self.tensor(*streams))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::hc::fold(
+                    l.f(),
+                    x_v,
+                    streams_v,
+                    post_mix_v,
+                    comb_mix_v,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MergeLse (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Cast { x: o1, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: o2, .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Binary {
+                x: lse1,
+                y: lse2,
+                op: poem_ir::BinaryOp::Max,
+                ..
+            }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Cast { y: o, .. }) = &nodes[24].op
+            && let Operation::Elemwise(Elemwise::Select { y: lse, .. }) = &nodes[30].op
+        {
+            self.ctx().scope("fused.merge_lse");
+            let o1_t = self.tensor(*o1);
+            let lse1_t = self.tensor(*lse1);
+            let heads = lse1_t.width;
+            let head_dim = o1_t.width / heads;
+            crate::lower::attn::merge_lse(
+                self.ctx(),
+                o1_t,
+                lse1_t,
+                self.tensor(*o2),
+                self.tensor(*lse2),
+                heads,
+                head_dim,
+                self.tensor(*o),
+                self.tensor(*lse),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexLayernormRope (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Layernorm {
+                x: k,
+                weight: Some(weight),
+                bias: Some(bias),
+                eps,
+                ..
+            }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[10].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[12].op
+            && matches!(
+                nodes[14].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[27].op
+            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[30].op
+        {
+            self.ctx().scope("fused.index_layernorm_rope");
+            crate::lower::lower(self.ctx(), |l| {
+                let kv = l.read(self.tensor(*k))?;
+                let pv = l.read(self.tensor(*positions))?;
+                let wv = l.read(self.tensor(*weight))?;
+                let bv = l.read(self.tensor(*bias))?;
+                let o_k = self.tensor(*k_out);
+                let v = kernels_xla::attn::index::layernorm_rope(
+                    l.f(),
+                    kv,
+                    pv,
+                    wv,
+                    bv,
+                    *eps,
+                    *rope_dim_f as u32,
+                    *theta,
+                )?;
+                l.land(o_k, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexRope (30 nodes)
+        if nodes.len() == 30
+            && let Operation::Elemwise(Elemwise::Iota { like: q, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: head_dim_f, ..
+            }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[9].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[11].op
+            && matches!(
+                nodes[13].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[26].op
+            && let Operation::Elemwise(Elemwise::Cast { y: q_out, .. }) = &nodes[29].op
+        {
+            self.ctx().scope("fused.index_rope");
+            let q_t = self.tensor(*q);
+            let head_dim = *head_dim_f as u32;
+            let heads = q_t.width / head_dim;
+            crate::lower::lower(self.ctx(), |l| {
+                let qv = l.read(q_t)?;
+                let pv = l.read(self.tensor(*positions))?;
+                let o_q = self.tensor(*q_out);
+                let v = kernels_xla::attn::index::rope(
+                    l.f(),
+                    qv,
+                    pv,
+                    heads,
+                    head_dim,
+                    *rope_dim_f as u32,
+                    *theta,
+                )?;
+                l.land(o_q, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // MatmulGlu: [Linear::Matmul, Linear::Glu]
         if let [
             poem_ir::Node {

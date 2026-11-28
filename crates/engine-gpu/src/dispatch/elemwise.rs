@@ -735,20 +735,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*post_mix),
                 self.tensor(*comb_mix),
             ),
-            Elemwise::HcFold {
-                x,
-                streams,
-                post_mix,
-                comb_mix,
-                y,
-            } => kernels_slang::elemwise::hc::fold(
-                self.ctx,
-                self.tensor(*x),
-                self.tensor(*streams),
-                self.tensor(*post_mix),
-                self.tensor(*comb_mix),
-                self.tensor(*y),
-            ),
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })

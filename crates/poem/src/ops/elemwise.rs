@@ -554,19 +554,25 @@ pub fn hc_collapse(
 }
 
 pub fn hc_fold(x: &Value, streams: &Value, post_mix: &Value, comb_mix: &Value) -> Value {
-    let r = x.rec();
-    let y = r.fresh(streams.ty().clone());
-    r.push(
-        Elemwise::HcFold {
-            x: x.id(),
-            streams: streams.id(),
-            post_mix: post_mix.id(),
-            comb_mix: comb_mix.id(),
-            y: y.id(),
-        },
-        &[x, streams, post_mix, comb_mix],
-    );
-    y
+    let h = u32::try_from(x.width()).expect("hidden width fits u32");
+    let total = u32::try_from(streams.width()).expect("streams width fits u32");
+    let m = total / h;
+    let xf = cast(x, Dtype::F32);
+    let sf = cast(streams, Dtype::F32);
+    let cols = iota(streams, total);
+    let h_v = fill(streams, h as f32);
+    let j = floor(&div(&cols, &h_v));
+    let k = mod_(&cols, &h_v);
+    let mut acc = mul(&peer(post_mix, &j), &peer(&xf, &k));
+    for i in 0..m {
+        let c_off = fill(streams, (i * m) as f32);
+        let c_idx = add(&c_off, &j);
+        let s_off = fill(streams, (i * h) as f32);
+        let s_idx = add(&s_off, &k);
+        let term = mul(&peer(comb_mix, &c_idx), &peer(&sf, &s_idx));
+        acc = add(&acc, &term);
+    }
+    cast(&acc, streams.dtype())
 }
 
 pub fn hc_mix(gates: &Value, normed: &Value, streams: u32) -> Value {
@@ -988,8 +994,10 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
                 panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
             }
         }
-        // [rows, W] with [rows]
-        ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)]) if rx == ry => {
+        // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
+        ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)])
+            if rx == ry || matches!((rx, ry), (Dim::Readouts, Dim::Tokens)) =>
+        {
             vec![*rx, Dim::Const(*wx)]
         }
         // [rows, W] with [W] or [1] weight row (also [rows, 1] with [W] -> [rows, W])

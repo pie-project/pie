@@ -277,18 +277,6 @@ pub enum Elemwise {
         #[output(F32)]
         comb_mix: ValueId,
     },
-    HcFold {
-        #[input]
-        x: ValueId,
-        #[input]
-        streams: ValueId,
-        #[input]
-        post_mix: ValueId,
-        #[input]
-        comb_mix: ValueId,
-        #[output]
-        y: ValueId,
-    },
     Modulate {
         #[input]
         x: ValueId,

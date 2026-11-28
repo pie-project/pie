@@ -20,7 +20,9 @@ use poem_ir::{
 };
 
 #[cfg(not(feature = "rocm"))]
-use super::custom::{HcNormSpec, HcProjectSpec, NormRopeLastAppendSpec, NormRopeTailSpec};
+use super::custom::{
+    HcFoldSpec, HcNormSpec, HcProjectSpec, MergeLseSpec, NormRopeLastAppendSpec, NormRopeTailSpec,
+};
 use crate::run::Run;
 
 impl Run<'_> {
@@ -348,51 +350,30 @@ impl Run<'_> {
                 }
             }
             "fused.pool_attention" => {
-                let matched = match nodes {
-                    [
-                        Node {
-                            op: Operation::Attn(w @ Attn::Prefill { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(p @ Attn::PoolLse { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(m @ Attn::MergeLse { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(s @ Attn::Sink { .. }),
-                            ..
-                        },
-                    ] => Some((w, p, m, s, None)),
-                    [
-                        Node {
-                            op: Operation::Attn(w @ Attn::Prefill { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(p @ Attn::PoolLse { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(m @ Attn::MergeLse { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(s @ Attn::Sink { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Elemwise(r @ Elemwise::Rope { .. }),
-                            ..
-                        },
-                    ] => Some((w, p, m, s, Some(r))),
-                    _ => None,
-                };
-                if let Some((window, pool, merge, sink, rotate)) = matched {
-                    self.pool_attention(window, pool, merge, sink, rotate)
+                if (nodes.len() == 34 || nodes.len() == 35)
+                    && let Node {
+                        op: Operation::Attn(w @ Attn::Prefill { .. }),
+                        ..
+                    } = &nodes[0]
+                    && let Node {
+                        op: Operation::Attn(p @ Attn::PoolLse { .. }),
+                        ..
+                    } = &nodes[1]
+                    && let Some(m) = decode_merge_lse(&nodes[2..33])
+                    && let Node {
+                        op: Operation::Attn(s @ Attn::Sink { .. }),
+                        ..
+                    } = &nodes[33]
+                {
+                    let rotate = if nodes.len() == 35 {
+                        match &nodes[34].op {
+                            Operation::Elemwise(r @ Elemwise::Rope { .. }) => Some(r),
+                            _ => return Ok(false),
+                        }
+                    } else {
+                        None
+                    };
+                    self.pool_attention(w, p, m, s, rotate)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -596,22 +577,20 @@ impl Run<'_> {
                 }
             }
             "fused.hc_fold_pre" => {
-                if nodes.len() == 13
-                    && let Node {
-                        op: Operation::Elemwise(fold @ Elemwise::HcFold { .. }),
-                        ..
-                    } = &nodes[0]
-                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[1..10])
-                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[10])
+                if nodes.len() >= 31
+                    && let fold_len = nodes.len() - 12
+                    && let Some(fold) = decode_hc_fold(&nodes[0..fold_len])
+                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[fold_len..fold_len + 9])
+                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[fold_len + 9])
                     && normed == norm.y
                     && let Node {
                         op: Operation::Elemwise(gates @ Elemwise::HcGates { stream_count, .. }),
                         ..
-                    } = &nodes[11]
+                    } = &nodes[fold_len + 10]
                     && let Node {
                         op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    } = &nodes[12]
+                    } = &nodes[fold_len + 11]
                 {
                     let project = HcProjectSpec {
                         normed,
@@ -2078,6 +2057,101 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.hc_fold" => {
+                if let Some(fold) = decode_hc_fold(nodes) {
+                    kernels_cuda::elemwise::hc::fold(
+                        self.ctx(),
+                        self.tensor(fold.x),
+                        self.tensor(fold.streams),
+                        self.tensor(fold.post_mix),
+                        self.tensor(fold.comb_mix),
+                        &mut self.tensor(fold.y),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.merge_lse" => {
+                if let Some(m) = decode_merge_lse(nodes) {
+                    let o1_t = self.tensor(m.o1);
+                    let lse1_t = self.tensor(m.lse1);
+                    let heads = lse1_t.width;
+                    let head_dim = o1_t.width / heads;
+                    kernels_cuda::attn::merge::merge_lse(
+                        self.ctx(),
+                        o1_t,
+                        lse1_t,
+                        self.tensor(m.o2),
+                        self.tensor(m.lse2),
+                        heads,
+                        head_dim,
+                        &mut self.tensor(m.o),
+                        &mut self.tensor(m.lse),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.index_layernorm_rope" => {
+                if nodes.len() == 31
+                    && let Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Layernorm {
+                                x: k,
+                                weight: Some(weight),
+                                bias: Some(bias),
+                                eps,
+                                ..
+                            }),
+                        ..
+                    } = &nodes[0]
+                    && let Some((_, positions, _, rope_dim, theta, k_out)) =
+                        decode_index_rope(&nodes[1..31])
+                {
+                    let src = self.tensor(*k);
+                    let mut dst = self.tensor(k_out);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::attn::index::layernorm_rope(
+                        self.ctx(),
+                        &mut dst,
+                        self.tensor(positions),
+                        self.tensor(*weight),
+                        self.tensor(*bias),
+                        *eps,
+                        rope_dim,
+                        theta,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.index_rope" => {
+                if let Some((q, positions, head_dim, rope_dim, theta, q_out)) =
+                    decode_index_rope(nodes)
+                {
+                    let src = self.tensor(q);
+                    let heads = src.width / head_dim;
+                    let mut dst = self.tensor(q_out);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::attn::index::rope(
+                        self.ctx(),
+                        &mut dst,
+                        self.tensor(positions),
+                        heads,
+                        head_dim,
+                        rope_dim,
+                        theta,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             _ => {}
         }
         Ok(false)
@@ -2756,4 +2830,145 @@ fn decode_hc_matmul(node: &Node) -> Option<(ValueId, ValueId, ValueId)> {
 fn infer_hc_stream_count(mix_hc: u32) -> Option<u32> {
     (1..=kernels_cuda::elemwise::hc::MAX_HC_MULT)
         .find(|&m| mix_hc == 2 * m + m * m || mix_hc == 2 * m || mix_hc == m)
+}
+
+#[cfg(feature = "rocm")]
+#[derive(Clone, Copy)]
+struct HcFoldSpec {
+    x: ValueId,
+    streams: ValueId,
+    post_mix: ValueId,
+    comb_mix: ValueId,
+    y: ValueId,
+}
+
+#[cfg(feature = "rocm")]
+#[derive(Clone, Copy)]
+struct MergeLseSpec {
+    o1: ValueId,
+    lse1: ValueId,
+    o2: ValueId,
+    lse2: ValueId,
+    o: ValueId,
+    lse: ValueId,
+}
+
+fn decode_hc_fold(nodes: &[Node]) -> Option<HcFoldSpec> {
+    if nodes.len() < 19 || !(nodes.len() - 11).is_multiple_of(8) {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[1].op else {
+        return None;
+    };
+    if !matches!(nodes[2].op, Operation::Elemwise(Elemwise::Iota { .. })) {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Peer { x: post_mix, .. }) = &nodes[7].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Peer { x: comb_mix, .. }) = &nodes[14].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op else {
+        return None;
+    };
+    Some(HcFoldSpec {
+        x: *x,
+        streams: *streams,
+        post_mix: *post_mix,
+        comb_mix: *comb_mix,
+        y: *y,
+    })
+}
+
+fn decode_merge_lse(nodes: &[Node]) -> Option<MergeLseSpec> {
+    if nodes.len() != 31 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Cast { x: o1, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: o2, .. }) = &nodes[1].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary {
+        x: lse1,
+        y: lse2,
+        op: poem_ir::BinaryOp::Max,
+        ..
+    }) = &nodes[7].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y: o, .. }) = &nodes[24].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Select { y: lse, .. }) = &nodes[30].op else {
+        return None;
+    };
+    Some(MergeLseSpec {
+        o1: *o1,
+        lse1: *lse1,
+        o2: *o2,
+        lse2: *lse2,
+        o: *o,
+        lse: *lse,
+    })
+}
+
+fn decode_index_rope(nodes: &[Node]) -> Option<(ValueId, ValueId, u32, u32, f32, ValueId)> {
+    if nodes.len() != 30 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Iota { like: q, .. }) = &nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill {
+        value: head_dim_f, ..
+    }) = &nodes[1].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[9].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[11].op else {
+        return None;
+    };
+    if !matches!(
+        nodes[13].op,
+        Operation::Elemwise(Elemwise::Unary {
+            op: poem_ir::UnaryOp::Cos,
+            ..
+        })
+    ) || !matches!(
+        nodes[14].op,
+        Operation::Elemwise(Elemwise::Unary {
+            op: poem_ir::UnaryOp::Sin,
+            ..
+        })
+    ) || !matches!(nodes[20].op, Operation::Elemwise(Elemwise::Peer { .. }))
+    {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Fill {
+        value: rope_dim_f, ..
+    }) = &nodes[26].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { y: q_out, .. }) = &nodes[29].op else {
+        return None;
+    };
+    Some((
+        *q,
+        *positions,
+        *head_dim_f as u32,
+        *rope_dim_f as u32,
+        *theta,
+        *q_out,
+    ))
 }

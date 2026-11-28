@@ -21,6 +21,10 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.ple_gate"
             | "fused.hc_rmsnorm_f32"
             | "fused.hc_collapse"
+            | "fused.hc_fold"
+            | "fused.merge_lse"
+            | "fused.index_layernorm_rope"
+            | "fused.index_rope"
             | "fused.gate_sigmoid_mul"
             | "fused.hadamard"
     )
@@ -776,6 +780,137 @@ impl DispatchFused for Run<'_> {
                     return Ok(true);
                 }
             }
+        }
+        // HcFold (11 + 8*m nodes)
+        if nodes.len() >= 19
+            && (nodes.len() - 11).is_multiple_of(8)
+            && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[1].op
+            && matches!(nodes[2].op, Operation::Elemwise(Elemwise::Iota { .. }))
+            && let Operation::Elemwise(Elemwise::Peer { x: post_mix, .. }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Peer { x: comb_mix, .. }) = &nodes[14].op
+            && let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op
+        {
+            let r = kernels_metal::elemwise::hc::fold(
+                self.ctx(),
+                self.tensor(*x).map_err(crate::error::kernel)?,
+                self.tensor(*streams).map_err(crate::error::kernel)?,
+                self.tensor(*post_mix).map_err(crate::error::kernel)?,
+                self.tensor(*comb_mix).map_err(crate::error::kernel)?,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MergeLse (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Cast { x: o1, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { x: o2, .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Binary {
+                x: lse1,
+                y: lse2,
+                op: poem_ir::BinaryOp::Max,
+                ..
+            }) = &nodes[7].op
+            && let Operation::Elemwise(Elemwise::Cast { y: o, .. }) = &nodes[24].op
+            && let Operation::Elemwise(Elemwise::Select { y: lse, .. }) = &nodes[30].op
+        {
+            let o1_t = self.tensor(*o1).map_err(crate::error::kernel)?;
+            let lse1_t = self.tensor(*lse1).map_err(crate::error::kernel)?;
+            let heads = lse1_t.width;
+            let head_dim = o1_t.width / heads;
+            let r = kernels_metal::attn::merge_lse(
+                self.ctx(),
+                o1_t,
+                lse1_t,
+                self.tensor(*o2).map_err(crate::error::kernel)?,
+                self.tensor(*lse2).map_err(crate::error::kernel)?,
+                heads,
+                head_dim,
+                self.tensor(*o).map_err(crate::error::kernel)?,
+                self.tensor(*lse).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexLayernormRope (31 nodes)
+        if nodes.len() == 31
+            && let Operation::Elemwise(Elemwise::Layernorm {
+                x: k,
+                weight: Some(weight),
+                bias: Some(bias),
+                eps,
+                ..
+            }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[10].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[12].op
+            && matches!(
+                nodes[14].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[27].op
+            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[30].op
+        {
+            let src = self.tensor(*k).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*k_out).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::attn::index::layernorm_rope(
+                    self.ctx(),
+                    dst,
+                    self.tensor(*positions)?,
+                    self.tensor(*weight)?,
+                    self.tensor(*bias)?,
+                    *eps,
+                    *rope_dim_f as u32,
+                    *theta,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // IndexRope (30 nodes)
+        if nodes.len() == 30
+            && let Operation::Elemwise(Elemwise::Iota { like: q, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: head_dim_f, ..
+            }) = &nodes[1].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[9].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[11].op
+            && matches!(
+                nodes[13].op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Cos,
+                    ..
+                })
+            )
+            && let Operation::Elemwise(Elemwise::Fill {
+                value: rope_dim_f, ..
+            }) = &nodes[26].op
+            && let Operation::Elemwise(Elemwise::Cast { y: q_out, .. }) = &nodes[29].op
+        {
+            let src = self.tensor(*q).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*q_out).map_err(crate::error::kernel)?;
+            let head_dim = *head_dim_f as u32;
+            let heads = src.width / head_dim;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::attn::index::rope(
+                    self.ctx(),
+                    dst,
+                    self.tensor(*positions)?,
+                    heads,
+                    head_dim,
+                    *rope_dim_f as u32,
+                    *theta,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
         }
         // ResidualAddRmsnorm: [ResidualAdd, Rmsnorm]
         if let [

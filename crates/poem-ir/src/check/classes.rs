@@ -439,7 +439,6 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::ScoreCapture { .. }
             | Attn::ScorePages { .. }
             | Attn::Sink { .. }
-            | Attn::MergeLse { .. }
             | Attn::MlaPlan { .. }
             | Attn::MlaSplitQB { .. }
             | Attn::MlaAbsorbQ { .. }
@@ -458,8 +457,6 @@ fn writes_cache(op: &Operation) -> bool {
             }
             | Attn::KvEnds { .. }
             | Attn::WindowSink { .. }
-            | Attn::IndexLayernormRope { .. }
-            | Attn::IndexRope { .. }
             | Attn::IndexTopk { .. }
             | Attn::IndexBlockMean { .. }
             | Attn::PoolBoundary { decode: true, .. }

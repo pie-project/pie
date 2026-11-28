@@ -12,12 +12,13 @@ use poem_compiler::fuse::rules;
 use poem_ir::{Operands, Trace};
 
 /// The hyper-connection rules CUDA forms.
-const HC: [&str; 5] = [
+const HC: [&str; 6] = [
     "fused.hc_fold_pre",
     "fused.hc_pre",
     "fused.hc_prenorm_project",
     "fused.hc_gates_norm",
     "fused.hc_collapse",
+    "fused.hc_fold",
 ];
 
 fn fuse(trace: Trace) -> (Trace, poem_ir::Piepack) {
@@ -56,14 +57,6 @@ fn ops(trace: &Trace, pack: &poem_ir::Piepack) -> Vec<String> {
         }
     }
     out
-}
-
-fn count_raw(trace: &Trace, name: &str) -> usize {
-    trace
-        .nodes
-        .iter()
-        .filter(|node| node.op.name() == name)
-        .count()
 }
 
 fn count_sched(trace: &Trace, pack: &poem_ir::Piepack, name: &str) -> usize {
@@ -126,7 +119,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     let (fused, pack) = fuse(mid);
     assert_eq!(
         ops(&fused, &pack),
-        ["fused.hc_fold_pre", "elemwise.act", "elemwise.hc_fold"]
+        ["fused.hc_fold_pre", "elemwise.act", "fused.hc_fold"]
     );
 
     // The first sublayer's streams are the embedding's, expanded: no fold
@@ -143,7 +136,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
             "gather.concat_cols",
             "fused.hc_pre",
             "elemwise.act",
-            "elemwise.hc_fold"
+            "fused.hc_fold"
         ]
     );
 
@@ -166,7 +159,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     assert_eq!(
         ops(&fused, &pack),
         [
-            "elemwise.hc_fold",
+            "fused.hc_fold",
             "fused.hc_prenorm_project",
             "fused.hc_collapse"
         ]
@@ -184,11 +177,11 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     assert_eq!(
         ops(&fused, &pack),
         [
-            "elemwise.hc_fold",
+            "fused.hc_fold",
             "elemwise.residual_add",
             "fused.hc_pre",
             "elemwise.act",
-            "elemwise.hc_fold"
+            "fused.hc_fold"
         ]
     );
 
@@ -215,7 +208,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     let (fused, pack) = fuse(shifted);
     let kept = ops(&fused, &pack);
     assert!(!kept.iter().any(|s| s == "fused.hc_fold_pre"), "{kept:?}");
-    assert_eq!(count_of(&kept, "elemwise.hc_fold"), 2, "{kept:?}");
+    assert_eq!(count_of(&kept, "fused.hc_fold"), 2, "{kept:?}");
 }
 
 fn count_of(ops: &[String], name: &str) -> usize {
@@ -232,16 +225,17 @@ fn every_fold_of_a_deepseek_v4_trunk_but_the_last_lands_with_the_next_pre_mix() 
             .trace(poem::Platform::Cuda)
     };
     let v4 = traced("dsv4-flash-mini-bf16-kv-bf16");
-    let folds = count_raw(&v4, "elemwise.hc_fold");
-    assert!(folds > 2, "{folds} folds");
     let (fused, pack) = fuse(v4);
+    let folds = count_sched(&fused, &pack, "fused.hc_fold_pre")
+        + count_sched(&fused, &pack, "fused.hc_fold");
+    assert!(folds > 2, "{folds} folds");
     assert_eq!(count_sched(&fused, &pack, "fused.hc_fold_pre"), folds - 1);
-    assert_eq!(count_sched(&fused, &pack, "elemwise.hc_fold"), 1);
+    assert_eq!(count_sched(&fused, &pack, "fused.hc_fold"), 1);
     assert_eq!(count_sched(&fused, &pack, "fused.hc_pre"), 1);
 
     let v41 = traced("dsv41-flash-mini-bf16-mxfp4-kv-bf16");
-    let folds = count_raw(&v41, "elemwise.hc_fold");
     let (fused, pack) = fuse(v41);
+    let folds = count_sched(&fused, &pack, "fused.hc_fold");
+    assert!(folds > 2, "{folds} folds");
     assert_eq!(count_sched(&fused, &pack, "fused.hc_fold_pre"), 0);
-    assert_eq!(count_sched(&fused, &pack, "elemwise.hc_fold"), folds);
 }

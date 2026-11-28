@@ -197,22 +197,6 @@ pub enum Attn {
         #[output(alias = o)]
         o_out: ValueId,
     },
-    MergeLse {
-        #[input]
-        o1: ValueId,
-        #[input(F32)]
-        lse1: ValueId,
-        #[input]
-        o2: ValueId,
-        #[input(F32)]
-        lse2: ValueId,
-        heads: u32,
-        head_dim: u32,
-        #[output]
-        o: ValueId,
-        #[output(F32)]
-        lse: ValueId,
-    },
     /// Each row's key and value written at its page and offset; without
     /// `v`, `k` is one plane a pool reads as both (a shared-kv latent).
     KvAppend {
@@ -337,33 +321,6 @@ pub enum Attn {
         o: ValueId,
         #[output(F32)]
         lse: Option<ValueId>,
-    },
-    IndexLayernormRope {
-        #[input]
-        k: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input]
-        bias: ValueId,
-        eps: f32,
-        rope_dim: u32,
-        theta: f32,
-        #[output(alias = k)]
-        k_out: ValueId,
-    },
-    IndexRope {
-        #[input]
-        q: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        heads: u32,
-        head_dim: u32,
-        rope_dim: u32,
-        theta: f32,
-        #[output(alias = q)]
-        q_out: ValueId,
     },
     IndexTopk {
         #[input]

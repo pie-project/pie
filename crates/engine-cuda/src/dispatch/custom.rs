@@ -65,6 +65,27 @@ pub(super) struct NormRopeTailSpec {
     pub y: ValueId,
 }
 
+/// Decoded `hc_fold` parameters from its pure-math sequence.
+#[derive(Clone, Copy)]
+pub(super) struct HcFoldSpec {
+    pub x: ValueId,
+    pub streams: ValueId,
+    pub post_mix: ValueId,
+    pub comb_mix: ValueId,
+    pub y: ValueId,
+}
+
+/// Decoded `merge_lse` parameters from its pure-math sequence.
+#[derive(Clone, Copy)]
+pub(super) struct MergeLseSpec {
+    pub o1: ValueId,
+    pub lse1: ValueId,
+    pub o2: ValueId,
+    pub lse2: ValueId,
+    pub o: ValueId,
+    pub lse: ValueId,
+}
+
 /// Decoded `hc_rmsnorm_f32` parameters from its 9-op math sequence.
 #[derive(Clone, Copy)]
 pub(super) struct HcNormSpec {
@@ -105,20 +126,13 @@ impl Run<'_> {
     /// [`Run::hc_pre`]'s pre-mix.
     pub(super) fn hc_fold_pre(
         &mut self,
-        fold: &Elemwise,
+        fold: HcFoldSpec,
         norm: HcNormSpec,
         project: HcProjectSpec,
         gates: &Elemwise,
         rmsnorm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
         if let (
-            Elemwise::HcFold {
-                x,
-                streams,
-                post_mix: post_in,
-                comb_mix: comb_in,
-                y: folded,
-            },
             Elemwise::HcGates {
                 scale,
                 base,
@@ -137,17 +151,17 @@ impl Run<'_> {
                 axis: NormAxis::Row,
                 ..
             },
-        ) = (fold, gates, rmsnorm)
+        ) = (gates, rmsnorm)
             && let tuning = self.ctx().tuning()
             && (tuning.hc_mega_from()..=tuning.hc_mega_until()).contains(&self.tensor(*y).rows)
         {
             let emits = self.tensor(*y).width.is_multiple_of(256);
             let held = self.hc_pre_held(*y, emits)?;
             let seam = kernels_cuda::elemwise::hc::Seam {
-                x: self.tensor(*x),
-                streams: self.tensor(*streams),
-                post_mix: self.tensor(*post_in),
-                comb_mix: self.tensor(*comb_in),
+                x: self.tensor(fold.x),
+                streams: self.tensor(fold.streams),
+                post_mix: self.tensor(fold.post_mix),
+                comb_mix: self.tensor(fold.comb_mix),
                 mix_eps: norm.eps,
                 hc_fn: self.tensor(project.weight),
                 stream_count: project.stream_count,
@@ -164,7 +178,7 @@ impl Run<'_> {
             if kernels_cuda::elemwise::hc::fold_pre(
                 self.ctx(),
                 seam,
-                &mut self.tensor(*folded),
+                &mut self.tensor(fold.y),
                 held,
                 &mut self.tensor(*post_mix),
                 &mut self.tensor(*comb_mix),
@@ -178,7 +192,14 @@ impl Run<'_> {
                 self.drop_held();
             }
         }
-        self.elemwise(fold)?;
+        kernels_cuda::elemwise::hc::fold(
+            self.ctx(),
+            self.tensor(fold.x),
+            self.tensor(fold.streams),
+            self.tensor(fold.post_mix),
+            self.tensor(fold.comb_mix),
+            &mut self.tensor(fold.y),
+        )?;
         self.pre_mix(norm, project, gates, rmsnorm)
     }
 
@@ -551,7 +572,7 @@ impl Run<'_> {
         &mut self,
         window: &Attn,
         pool: &Attn,
-        merge: &Attn,
+        merge: MergeLseSpec,
         sinked: &Attn,
         rotate: Option<&Elemwise>,
     ) -> Result<(), kernels_cuda::Error> {
@@ -571,7 +592,7 @@ impl Run<'_> {
         &mut self,
         window: &Attn,
         pool: &Attn,
-        merge: &Attn,
+        merge: MergeLseSpec,
         sinked: &Attn,
         rotate: Option<&Elemwise>,
     ) -> Result<bool, kernels_cuda::Error> {
@@ -746,7 +767,21 @@ impl Run<'_> {
             return Ok(false);
         }
         self.attention(pool)?;
-        self.attention(merge)?;
+        let o1_t = self.tensor(merge.o1);
+        let lse1_t = self.tensor(merge.lse1);
+        let heads = lse1_t.width;
+        let head_dim = o1_t.width / heads;
+        kernels_cuda::attn::merge::merge_lse(
+            self.ctx(),
+            o1_t,
+            lse1_t,
+            self.tensor(merge.o2),
+            self.tensor(merge.lse2),
+            heads,
+            head_dim,
+            &mut self.tensor(merge.o),
+            &mut self.tensor(merge.lse),
+        )?;
         self.attention(sinked).map(|()| false)
     }
 
@@ -756,26 +791,23 @@ impl Run<'_> {
     fn pool_sinked(
         &mut self,
         pool: &poem_ir::Attn,
-        merge: &poem_ir::Attn,
+        merge: MergeLseSpec,
         sink: poem_ir::ValueId,
         o_out: poem_ir::ValueId,
     ) -> Result<bool, kernels_cuda::Error> {
-        let (
-            poem_ir::Attn::PoolLse {
-                q,
-                positions,
-                request_of_token,
-                selection,
-                entries,
-                ratio,
-                top_k,
-                heads,
-                head_dim,
-                sm_scale,
-                ..
-            },
-            poem_ir::Attn::MergeLse { o1, lse1, .. },
-        ) = (pool, merge)
+        let poem_ir::Attn::PoolLse {
+            q,
+            positions,
+            request_of_token,
+            selection,
+            entries,
+            ratio,
+            top_k,
+            heads,
+            head_dim,
+            sm_scale,
+            ..
+        } = pool
         else {
             return Ok(false);
         };
@@ -795,7 +827,7 @@ impl Run<'_> {
             *heads,
             *head_dim,
             *sm_scale,
-            (self.tensor(*o1), self.tensor(*lse1)),
+            (self.tensor(merge.o1), self.tensor(merge.lse1)),
             self.tensor(sink),
             &mut self.tensor(o_out),
         )

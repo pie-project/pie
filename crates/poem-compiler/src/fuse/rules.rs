@@ -103,6 +103,10 @@ pub fn all() -> Vec<Rule> {
         hc_gates_norm(),
         hc_rmsnorm_f32(),
         hc_collapse(),
+        hc_fold(),
+        merge_lse(),
+        index_layernorm_rope(),
+        index_rope(),
         gate_sigmoid_mul(),
         hadamard(),
         res_blend_rmsnorm(),
@@ -121,6 +125,7 @@ pub fn all() -> Vec<Rule> {
 pub fn hc_fold_pre() -> Rule {
     let pattern = template(|p| {
         p.free("value");
+        p.free("width");
         let streams = elemwise::hc_fold(
             &p.rows("x", W),
             &p.rows("residual", 4 * W),
@@ -330,6 +335,83 @@ pub fn hadamard() -> Rule {
     Rule::new("fused.hadamard", patterns)
 }
 
+#[must_use]
+pub fn hc_fold() -> Rule {
+    let pattern = template(|p| {
+        p.free("value");
+        p.free("width");
+        let y = elemwise::hc_fold(
+            &p.rows("x", W),
+            &p.rows("streams", 4 * W),
+            &p.rows("post_mix", 4),
+            &p.rows("comb_mix", 16),
+        );
+        p.export("y", &y);
+    });
+    Rule::new("fused.hc_fold", [pattern])
+}
+
+#[must_use]
+pub fn merge_lse() -> Rule {
+    let pattern = template(|p| {
+        p.free("value");
+        let o1 = p.rows("o1", 4 * W);
+        let lse1 = p.value(
+            "lse1",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(4)],
+                dtype: Dtype::F32,
+            },
+        );
+        let o2 = p.rows("o2", 4 * W);
+        let lse2 = p.value(
+            "lse2",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(4)],
+                dtype: Dtype::F32,
+            },
+        );
+        let (o, lse) = attn::merge_lse(&o1, &lse1, &o2, &lse2, 4, W as u32);
+        p.export("o", &o);
+        p.export("lse", &lse);
+    });
+    Rule::new("fused.merge_lse", [pattern])
+}
+
+#[must_use]
+pub fn index_layernorm_rope() -> Rule {
+    let pattern = template(|p| {
+        p.free("value");
+        p.free("width");
+        let k = p.rows("k", W);
+        let positions = p.indices("positions");
+        let y = attn::index_layernorm_rope(
+            &k,
+            &positions,
+            &p.weight("weight", [W]),
+            p.f32("eps"),
+            &p.weight("bias", [W]),
+            32,
+            10_000.0,
+        );
+        p.export("k_out", &y);
+    });
+    Rule::new("fused.index_layernorm_rope", [pattern])
+}
+
+#[must_use]
+pub fn index_rope() -> Rule {
+    let pattern = template(|p| {
+        p.free("value");
+        p.free("width");
+        let q = p.rows("q", 4 * W);
+        let positions = p.indices("positions");
+        let y = attn::index_rope(&q, &positions, 4, W as u32, 32, 10_000.0);
+        p.export("q_out", &y);
+    });
+    Rule::new("fused.index_rope", [pattern])
+}
+
 /// DeepSeek-V4's attention: windowed and compressed-pool (all entries or the
 /// indexed ones) log-sum-exp attention over one q, their merge and the sinks;
 /// the window floored at each row's replay floor where it states one.
@@ -343,6 +425,7 @@ pub fn pool_attention() -> Rule {
             let d = p.u32("d");
             let sm_scale = p.f32("sm_scale");
             p.free("window");
+            p.free("value");
             let floor = floored.then(|| p.indices("floor"));
             let (o, lse) = both(attn::prefill(
                 &q,

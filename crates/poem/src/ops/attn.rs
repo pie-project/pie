@@ -258,22 +258,39 @@ pub fn merge_lse(
     heads: u32,
     head_dim: u32,
 ) -> (Value, Value) {
-    let r = o1.rec();
-    let o = r.fresh(o1.ty().clone());
-    let lse = r.fresh(lse1.ty().clone());
-    r.push(
-        Attn::MergeLse {
-            o1: o1.id(),
-            lse1: lse1.id(),
-            o2: o2.id(),
-            lse2: lse2.id(),
-            heads,
-            head_dim,
-            o: o.id(),
-            lse: lse.id(),
-        },
-        &[o1, lse1, o2, lse2],
+    let _ = (heads, head_dim);
+    let a = crate::ops::elemwise::cast(o1, Dtype::F32);
+    let b = crate::ops::elemwise::cast(o2, Dtype::F32);
+    let big = crate::ops::elemwise::fill(lse1, 3.0e38);
+    let f1 = crate::ops::elemwise::lt(&crate::ops::elemwise::abs(lse1), &big);
+    let f2 = crate::ops::elemwise::lt(&crate::ops::elemwise::abs(lse2), &big);
+    let mx = crate::ops::elemwise::max(lse1, lse2);
+    let ln2 = crate::ops::elemwise::fill(lse1, std::f32::consts::LN_2);
+    let w1 = crate::ops::elemwise::exp(&crate::ops::elemwise::mul(
+        &crate::ops::elemwise::sub(lse1, &mx),
+        &ln2,
+    ));
+    let w2 = crate::ops::elemwise::exp(&crate::ops::elemwise::mul(
+        &crate::ops::elemwise::sub(lse2, &mx),
+        &ln2,
+    ));
+    let total = crate::ops::elemwise::add(&w1, &w2);
+    let inv = crate::ops::elemwise::recip(&total);
+    let nw1 = crate::ops::elemwise::mul(&w1, &inv);
+    let nw2 = crate::ops::elemwise::mul(&w2, &inv);
+    let merged = crate::ops::elemwise::add(
+        &crate::ops::elemwise::mul(&a, &nw1),
+        &crate::ops::elemwise::mul(&b, &nw2),
     );
+    let ov1 = crate::ops::elemwise::select(&f1, &merged, &b);
+    let o = crate::ops::elemwise::cast(&crate::ops::elemwise::select(&f2, &ov1, &a), o1.dtype());
+    let log2e = crate::ops::elemwise::fill(lse1, std::f32::consts::LOG2_E);
+    let lm = crate::ops::elemwise::add(
+        &mx,
+        &crate::ops::elemwise::mul(&crate::ops::elemwise::log(&total), &log2e),
+    );
+    let lv1 = crate::ops::elemwise::select(&f1, &lm, lse2);
+    let lse = crate::ops::elemwise::select(&f2, &lv1, lse1);
     (o, lse)
 }
 
@@ -673,22 +690,9 @@ pub fn index_layernorm_rope(
     rope_dim: u32,
     theta: f32,
 ) -> Value {
-    let r = k.rec();
-    let k_out = r.fresh(k.ty().clone());
-    r.push(
-        Attn::IndexLayernormRope {
-            k: k.id(),
-            positions: positions.id(),
-            weight: r.weight(norm),
-            bias: r.weight(bias),
-            eps,
-            rope_dim,
-            theta,
-            k_out: k_out.id(),
-        },
-        &[k, positions],
-    );
-    k_out
+    let normed = crate::ops::elemwise::layernorm(k, norm, bias, eps);
+    let hd = u32::try_from(k.width()).expect("index key width fits u32");
+    index_rope(&normed, positions, 1, hd, rope_dim, theta)
 }
 
 pub fn index_rope(
@@ -699,21 +703,42 @@ pub fn index_rope(
     rope_dim: u32,
     theta: f32,
 ) -> Value {
-    let r = q.rec();
-    let q_out = r.fresh(q.ty().clone());
-    r.push(
-        Attn::IndexRope {
-            q: q.id(),
-            positions: positions.id(),
-            heads,
-            head_dim,
-            rope_dim,
-            theta,
-            q_out: q_out.id(),
-        },
-        &[q, positions],
+    let total = heads * head_dim;
+    let cols = crate::ops::elemwise::iota(q, total);
+    let hd_f = crate::ops::elemwise::fill(q, head_dim as f32);
+    let in_head = crate::ops::elemwise::mod_(&cols, &hd_f);
+    let two = crate::ops::elemwise::fill(q, 2.0);
+    let pair = crate::ops::elemwise::floor(&crate::ops::elemwise::div(&in_head, &two));
+    let odd = crate::ops::elemwise::mod_(&in_head, &two);
+    let neg_scale = crate::ops::elemwise::fill(q, -2.0 / rope_dim as f32);
+    let exp_arg = crate::ops::elemwise::mul(&pair, &neg_scale);
+    let theta_v = crate::ops::elemwise::fill(q, theta);
+    let inv_freq = crate::ops::elemwise::pow(&theta_v, &exp_arg);
+    let pos_f = crate::ops::elemwise::cast(positions, Dtype::F32);
+    let ang = crate::ops::elemwise::mul(&pos_f, &inv_freq);
+    let c = crate::ops::elemwise::cos(&ang);
+    let s = crate::ops::elemwise::sin(&ang);
+    let one = crate::ops::elemwise::fill(q, 1.0);
+    let mate_col = crate::ops::elemwise::select(
+        &odd,
+        &crate::ops::elemwise::sub(&cols, &one),
+        &crate::ops::elemwise::add(&cols, &one),
     );
-    q_out
+    let qf = crate::ops::elemwise::cast(q, Dtype::F32);
+    let mv = crate::ops::elemwise::peer(&qf, &mate_col);
+    let qc = crate::ops::elemwise::mul(&qf, &c);
+    let ms = crate::ops::elemwise::mul(&mv, &s);
+    let turned = crate::ops::elemwise::select(
+        &odd,
+        &crate::ops::elemwise::add(&qc, &ms),
+        &crate::ops::elemwise::sub(&qc, &ms),
+    );
+    let rd_f = crate::ops::elemwise::fill(q, rope_dim as f32);
+    let in_rope = crate::ops::elemwise::lt(&in_head, &rd_f);
+    crate::ops::elemwise::cast(
+        &crate::ops::elemwise::select(&in_rope, &turned, &qf),
+        q.dtype(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

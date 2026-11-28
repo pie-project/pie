@@ -1399,28 +1399,6 @@ impl Run<'_> {
                 l.land(o_x, v2)?;
                 Ok(())
             }),
-            Elemwise::HcFold {
-                x,
-                streams,
-                post_mix,
-                comb_mix,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let post_mix_v = l.read(self.tensor(*post_mix))?;
-                let comb_mix_v = l.read(self.tensor(*comb_mix))?;
-                let streams_v = l.read(self.tensor(*streams))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::fold(
-                    l.f(),
-                    x_v,
-                    streams_v,
-                    post_mix_v,
-                    comb_mix_v,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })

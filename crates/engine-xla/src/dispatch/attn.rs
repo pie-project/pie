@@ -684,26 +684,6 @@ impl Run<'_> {
                 self.tensor(*sink),
                 *head_dim,
             ),
-            Attn::MergeLse {
-                o1,
-                lse1,
-                o2,
-                lse2,
-                heads,
-                head_dim,
-                o,
-                lse,
-            } => crate::lower::attn::merge_lse(
-                self.ctx(),
-                self.tensor(*o1),
-                self.tensor(*lse1),
-                self.tensor(*o2),
-                self.tensor(*lse2),
-                *heads,
-                *head_dim,
-                self.tensor(*o),
-                self.tensor(*lse),
-            ),
             Attn::KvAppend {
                 k,
                 v: Some(v),
@@ -998,43 +978,6 @@ impl Run<'_> {
                     None => crate::lower::attn::mla::flash(self.ctx(), call, *self.pool(*cache)),
                 }
             }
-
-            Attn::IndexLayernormRope {
-                k,
-                positions,
-                weight,
-                bias,
-                eps,
-                rope_dim,
-                theta,
-                k_out: _,
-            } => crate::lower::attn::index::layernorm_rope(
-                self.ctx(),
-                self.tensor(*k),
-                self.tensor(*positions),
-                self.tensor(*weight),
-                self.tensor(*bias),
-                *eps,
-                *rope_dim,
-                *theta,
-            ),
-            Attn::IndexRope {
-                q,
-                positions,
-                heads,
-                head_dim,
-                rope_dim,
-                theta,
-                q_out: _,
-            } => crate::lower::attn::index::rope(
-                self.ctx(),
-                self.tensor(*q),
-                self.tensor(*positions),
-                *heads,
-                *head_dim,
-                *rope_dim,
-                *theta,
-            ),
 
             Attn::IndexTopk {
                 q,
