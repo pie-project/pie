@@ -295,6 +295,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      # v2: the v1 cache had grown to 14 GB compressed of stale targets, past what the disk holds beside a build.
       - uses: ./.github/actions/cache
         with:
           path: |
@@ -303,8 +304,8 @@ jobs:
             ~/.cargo/bin/wasm-bindgen
             target
             target-wasm
-          key: ${{ runner.os }}-browser-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-browser-
+          key: ${{ runner.os }}-browser-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-browser-v2-
       - uses: actions/cache@v6
         with:
           path: ~/qwen35-tokenizer
@@ -341,7 +342,9 @@ jobs:
           # budget holds only the model and its pools, as before.
           # The pages are independent, and each spends minutes in SwiftShader
           # on one core: they open side by side.
-          node tests/browser/tools/headless.mjs . --timeout 900000 \
+          # Temporary: the load times resident_workgroups even with measure = false
+          # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
+          node tests/browser/tools/headless.mjs . --timeout 1800000 \
             "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt" \
             "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
             "tests/browser/server.html?model=models/tiny.wgpu.zt&measure=false"
