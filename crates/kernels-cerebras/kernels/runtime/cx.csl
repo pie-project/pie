@@ -36,6 +36,7 @@ param XKEEP: u16 = 0;  // 1 (diagnostics): copies of each reduction's sum (xred)
 param XDLY: u16 = 0;   // (NRM 2, diagnostics) unit 0's wait after the embedding chunk arrives
 param FIFOW: u16 = 32; // the reductions' FIFO depth (words)
 param SEATS: u16 = 1;  // a ring of seats (ops/seats.csl): unit 0 takes each seat's first x from xs //+seats
+param EMQ: u16 = 0;    // (seats) 1: the token loop's embeddings into a FIFO (at least a seat a unit) //+seats
 param EMW: u16 = 1;    // (seats, HG 1) the most words a group root takes a pass (its x and its chain's) //+seats
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
@@ -100,7 +101,7 @@ const red = @import_module("ops/red.csl", .{ .fab = fab, .IN1 = q_e, .IN2 = q_w,
 // for the launch at its start: the head never waits on unit 0, so more seats than units ride //+seats
 // the loop without the hand-offs closing a cycle; a pass's read out through the loop-back, idle //+seats
 // between the reductions //+seats
-const EMN: u16 = SEATS * (if (HG == 0) Hc else EMW); //+seats
+const EMN: u16 = if (EMQ == 1) SEATS * (if (HG == 0) Hc else EMW) else 1; //+seats
 var embuf = @zeros([EMN]f32); //+seats
 const emq = @allocate_fifo(embuf); //+seats
 const ut_e = @get_ut_id(6); //+seats
@@ -108,9 +109,14 @@ const ut_f = @get_ut_id(7); //+seats
 // (HG 1: a group's root alone faces the head, its chain's words after its x) //+seats
 fn em_words(fl: u32) u16 { return Hc + (if (HG == 1) @as(u16, rcfg[RQ + 13]) else 0); } //+seats
 fn em_post(fl: u32) void { //+seats
-  if ((fl & 4) != 0 and (HG == 0 or (fl & 128) == 0) and n_steps > SEATS) { @fmovs(emq, fab.fin(q_em, @as(u16, n_steps - SEATS) * em_words(fl)), .{ .async = true, .ut_id = ut_e }); } //+seats
+  if (EMQ == 1 and (fl & 4) != 0 and (HG == 0 or (fl & 128) == 0) and n_steps > SEATS) { @fmovs(emq, fab.fin(q_em, @as(u16, n_steps - SEATS) * em_words(fl)), .{ .async = true, .ut_id = ut_e }); } //+seats
 } //+seats
 fn em_take(fl: u32) void { //+seats
+  if (EMQ == 0) { //+seats
+    @fmovs(x_d, fab.fin(q_em, Hc)); //+seats
+    if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_em, em_words(fl) - Hc)); } //+seats
+    return; //+seats
+  } //+seats
   @fmovs(fab.fout(q_lo, em_words(fl)), emq, .{ .async = true, .ut_id = ut_f }); //+seats
   @fmovs(x_d, fab.fin(q_lb, Hc)); //+seats
   if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_lb, em_words(fl) - Hc)); } //+seats

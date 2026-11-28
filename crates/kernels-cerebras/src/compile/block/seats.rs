@@ -94,6 +94,10 @@ impl Block for Seats {
                 _ => continue,
             };
             kb.params.set("SEATS", Value::Int(i64::from(m)));
+            // (the FIFO at a seat a unit or more: below, the loop's latency bounds the lap anyway)
+            if kb.source == "cx.csl" && m >= p.units {
+                kb.params.set("EMQ", Value::Int(1));
+            }
             // (a head by row groups: a group's root takes its rows' embedding words a pass)
             if let (true, Some(g), Some(&Value::Int(hc))) = (
                 kb.source == "cx.csl",
