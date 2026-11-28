@@ -202,14 +202,6 @@ pub enum Elemwise {
         #[output(alias = y)]
         y_out: ValueId,
     },
-    AddBias {
-        #[input]
-        bias: ValueId,
-        #[input]
-        out: ValueId,
-        #[output(alias = out)]
-        out_out: ValueId,
-    },
     /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
     /// device scalar `s`, or 1.
     Act {
@@ -360,6 +352,41 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
+}
+
+/// Decodes the 3-node pure-math `add_bias` expansion (`Cast(out -> xf)`,
+/// `Binary(Add, xf, bias -> sum)`, `Cast(sum -> out_out)`), returning
+/// `(bias, out, out_out)`.
+#[must_use]
+pub fn decode_add_bias(nodes: &[crate::Node]) -> Option<(ValueId, ValueId, ValueId)> {
+    let [
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: out, y: xf }),
+            ..
+        },
+        crate::Node {
+            op:
+                crate::Operation::Elemwise(Elemwise::Binary {
+                    x: a0,
+                    y: bias,
+                    op: BinaryOp::Add,
+                    z: sum,
+                }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: c_in, y: out_out }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if a0 == xf && c_in == sum {
+        Some((*bias, *out, *out_out))
+    } else {
+        None
+    }
 }
 
 /// What an [`Elemwise::Binary`] computes.

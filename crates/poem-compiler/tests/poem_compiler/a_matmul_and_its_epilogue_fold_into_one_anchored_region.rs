@@ -67,7 +67,7 @@ fn a_bias_and_a_soft_cap_are_the_products_epilogue() {
     });
     let formed = anchors(&t, &all);
     let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4]);
+    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4, 5, 6]);
     let c = &anchor.anchored.contraction;
     assert_eq!((c.n, c.k, c.layout), (N as u32, K as u32, Layout::Dense));
     assert_eq!(

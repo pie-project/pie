@@ -17,12 +17,12 @@ pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
     ActFn, BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormNext, NormWeight,
-    ReduceAxis, ReduceOp, ResidualGate, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
+    ReduceAxis, ReduceOp, ResidualGate, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn, decode_add_bias,
 };
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};
 pub use sampling::Sampling;
-pub use ssm::Ssm;
+pub use ssm::{GdnGatesMatch, Ssm, decode_gdn_gates, gdn_gates_of, gdn_gates_of_slices};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {

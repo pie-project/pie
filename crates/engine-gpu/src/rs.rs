@@ -442,17 +442,20 @@ impl Layout {
             }
         }
         for (at, node) in trace.nodes.iter().enumerate() {
-            let Operation::Ssm(Ssm::GdnGates { ba, gates, .. }) = &node.op else {
+            let Operation::Gather(poem_ir::Gather::ConcatCols { y: gates, .. }) = &node.op else {
                 continue;
             };
-            let cache = *gates_cache.get(&gates.0).ok_or_else(|| Fault::Unbound {
+            let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
+                continue;
+            };
+            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    gates.0
+                    m.gates.0
                 ),
             })?;
-            plane(&mut layout, cache, Role::Ba, *ba, at, None)?;
-            region(&mut layout, cache, "gates", *gates, at)?;
+            plane(&mut layout, cache, Role::Ba, m.ba, at, None)?;
+            region(&mut layout, cache, "gates", m.gates, at)?;
         }
         // A region lives on to the last op that reads its value extended.
         for (at, node) in trace.nodes.iter().enumerate() {

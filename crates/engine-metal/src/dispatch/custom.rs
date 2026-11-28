@@ -32,6 +32,8 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.moe_sigmoid_gate_add"
             | "fused.modulate"
             | "fused.moe_bias_sum"
+            | "fused.add_bias"
+            | "fused.gdn_gates"
     )
 }
 
@@ -1062,6 +1064,42 @@ impl DispatchFused for Run<'_> {
                 self.tensor(*weights).map_err(crate::error::kernel)?,
                 self.tensor(*y).map_err(crate::error::kernel)?,
             );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // AddBias (3 nodes)
+        if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
+            let src = self.tensor(out).map_err(crate::error::kernel)?;
+            let dst = self.tensor(out_out).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::elemwise::pointwise::add_bias(self.ctx(), self.tensor(bias)?, dst)
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // GdnGates (19 nodes)
+        if let Some(m) = poem_ir::decode_gdn_gates(nodes) {
+            let r = if let Some(seat) = self.rs_seat() {
+                let prep = (
+                    m.ba,
+                    self.tensor(m.dt_bias).map_err(crate::error::kernel)?,
+                    self.tensor(m.a_log).map_err(crate::error::kernel)?,
+                );
+                if self.read_only_by_scan(m.gates) {
+                    seat.prepped.borrow_mut().insert(m.gates.0, prep);
+                    Ok(())
+                } else {
+                    self.rs_prep(&seat, prep, m.gates)
+                }
+            } else {
+                kernels_metal::ssm::gdn_prep(
+                    self.ctx(),
+                    self.tensor(m.ba).map_err(crate::error::kernel)?,
+                    self.tensor(m.dt_bias).map_err(crate::error::kernel)?,
+                    self.tensor(m.a_log).map_err(crate::error::kernel)?,
+                    self.tensor(m.gates).map_err(crate::error::kernel)?,
+                )
+            };
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }

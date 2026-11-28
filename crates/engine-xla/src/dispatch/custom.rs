@@ -883,6 +883,40 @@ impl DispatchFused for Run<'_> {
             self.ctx().scope("fused.matmul_glu");
             return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
         }
+        // AddBias (3 nodes)
+        if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
+            self.ctx().scope("fused.add_bias");
+            crate::lower::lower(self.ctx(), |l| {
+                let bias_v = l.read(self.tensor(bias))?;
+                let out_v = l.read(self.tensor(out))?;
+                let o_out = self.tensor(out_out);
+                let v = kernels_xla::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
+                l.land(o_out, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // GdnGates (19 nodes)
+        if let Some(m) = poem_ir::decode_gdn_gates(nodes) {
+            self.ctx().scope("fused.gdn_gates");
+            if let Some(seat) = self.rs_seat() {
+                const OP: &str = "ssm.gdn_gates";
+                let ext_ba = self
+                    .rs_extend(OP, &seat, m.ba)
+                    .map_err(crate::error::kernel)?;
+                let ext_gates = self
+                    .rs_out(OP, &seat, m.gates)
+                    .map_err(crate::error::kernel)?;
+                self.gdn_prep(ext_ba, m.dt_bias, m.a_log, ext_gates)
+                    .map_err(crate::error::kernel)?;
+                self.rs_land(OP, &seat, ext_gates, m.gates)
+                    .map_err(crate::error::kernel)?;
+            } else {
+                self.gdn_prep(self.tensor(m.ba), m.dt_bias, m.a_log, self.tensor(m.gates))
+                    .map_err(crate::error::kernel)?;
+            }
+            return Ok(true);
+        }
         // HcGates (comb=false: 35 nodes, comb=true: 42 + 7*sinkhorn nodes)
         if let Some((
             normed,

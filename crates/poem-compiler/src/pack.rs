@@ -229,19 +229,17 @@ fn biased(trace: &Trace, shape: &[Param], read: &[u32], y: ValueId) -> Option<Bi
     if read[y.0 as usize] != 1 {
         return None;
     }
-    trace.nodes.iter().enumerate().find_map(|(at, node)| {
-        let Operation::Elemwise(Elemwise::AddBias { bias, out, out_out }) = &node.op else {
-            return None;
-        };
-        if *out != y {
+    (0..trace.nodes.len().saturating_sub(2)).find_map(|at| {
+        let (bias, out, out_out) = poem_ir::decode_add_bias(&trace.nodes[at..at + 3])?;
+        if out != y {
             return None;
         }
-        let param = weight_param(trace, *bias)?;
+        let param = weight_param(trace, bias)?;
         leg(&shape[param as usize]).then_some(Biased {
             at,
             param,
-            bias: *bias,
-            out: *out_out,
+            bias,
+            out: out_out,
         })
     })
 }
@@ -642,7 +640,7 @@ fn consistent(trace: &Trace, groups: Vec<Group>) -> Vec<Group> {
     let sites_of = |g: &Group| -> BTreeSet<usize> {
         let mut sites: BTreeSet<usize> = g.nodes.iter().copied().collect();
         if let Some(b) = &g.biases {
-            sites.extend(b.iter().map(|b| b.at));
+            sites.extend(b.iter().flat_map(|b| [b.at, b.at + 1, b.at + 2]));
         }
         sites
     };
@@ -937,23 +935,45 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
         let mut extra = Vec::new();
         let y = match &group.biases {
             Some(biases) if selected_bias.is_none() => {
+                let f32_ty = match &y_ty {
+                    Ty::Tensor { shape, .. } => Ty::Tensor {
+                        shape: shape.clone(),
+                        dtype: poem_ir::Dtype::F32,
+                    },
+                    other => other.clone(),
+                };
+                let xf = fresh(&mut trace, f32_ty.clone());
+                let sum = fresh(&mut trace, f32_ty);
                 let z = fresh(&mut trace, y_ty.clone());
                 let rows: u64 = group.widths.iter().sum();
                 if let Ty::Tensor { shape, .. } = &mut trace.values[biases[0].bias.0 as usize].ty {
                     shape[0] = Dim::Const(rows);
                 }
                 for b in biases {
-                    drop.insert(b.at);
+                    drop.extend([b.at, b.at + 1, b.at + 2]);
                 }
                 let node = &trace.nodes[first];
+                let guard = node.guard.clone();
+                let layer = node.layer;
                 extra.push(Node {
-                    op: Operation::Elemwise(Elemwise::AddBias {
-                        bias: biases[0].bias,
-                        out: y,
-                        out_out: z,
+                    op: Operation::Elemwise(Elemwise::Cast { x: y, y: xf }),
+                    guard: guard.clone(),
+                    layer,
+                });
+                extra.push(Node {
+                    op: Operation::Elemwise(Elemwise::Binary {
+                        x: xf,
+                        y: biases[0].bias,
+                        op: poem_ir::BinaryOp::Add,
+                        z: sum,
                     }),
-                    guard: node.guard.clone(),
-                    layer: node.layer,
+                    guard: guard.clone(),
+                    layer,
+                });
+                extra.push(Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x: sum, y: z }),
+                    guard,
+                    layer,
                 });
                 z
             }

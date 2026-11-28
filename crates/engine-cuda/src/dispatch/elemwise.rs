@@ -296,14 +296,6 @@ impl Run<'_> {
                 let mut dst = self.inplace_target("elemwise.residual_add", *y, *y_out)?;
                 elemwise::pointwise::residual_add(self.ctx(), self.tensor(*x), &mut dst)
             }
-            Elemwise::AddBias {
-                bias,
-                out,
-                out_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.add_bias", *out, *out_out)?;
-                elemwise::pointwise::add_bias(self.ctx(), self.tensor(*bias), &mut dst)
-            }
             Elemwise::Act {
                 scale: Some(s),
                 x,

@@ -356,15 +356,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*x),
                 self.tensor(*y),
             ),
-            Elemwise::AddBias {
-                bias,
-                out,
-                out_out: _,
-            } => kernels_slang::elemwise::pointwise::add_bias(
-                self.ctx,
-                self.tensor(*bias),
-                self.tensor(*out),
-            ),
 
             Elemwise::Act {
                 scale: Some(s),

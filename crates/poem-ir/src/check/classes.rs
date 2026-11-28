@@ -480,7 +480,7 @@ fn writes_cache(op: &Operation) -> bool {
         | Operation::Gather(_)
         | Operation::Collective(_)
         | Operation::Sampling(_) => false,
-        Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. } | Ssm::GdnGates { .. }),
+        Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. }),
     }
 }
 

@@ -567,8 +567,12 @@ impl Body<'_, '_> {
                 Gather::SplitQkv { .. } | Gather::SplitQGate { .. } | Gather::SplitRows { .. },
             ) => {
                 let a = acts.first().map_or(At::Any, |&v| self.at(v));
+                let m = acts.first().and_then(|v| self.made.get(v).copied());
                 for &o in &outs {
-                    self.set(o, a);
+                    self.at.insert(o, a);
+                    if let Some(m) = m {
+                        self.made.insert(o, m);
+                    }
                 }
                 Ok(())
             }
@@ -653,9 +657,8 @@ impl Body<'_, '_> {
                 self.mixer(op, Some(kind), &acts, &outs)
             }
             Operation::Attn(Attn::KvAppend { .. } | Attn::Sink { .. })
-            | Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GdnGates { .. }) => {
-                self.mixer(op, None, &acts, &outs)
-            }
+            | Operation::Ssm(Ssm::CausalConv1d { .. }) => self.mixer(op, None, &acts, &outs),
+            Operation::Gather(Gather::ConcatCols { .. }) => self.elementwise(op, &acts, &outs),
             Operation::Gather(Gather::Embed { .. } | Gather::Select { .. }) => {
                 match self.phases.last_mut() {
                     Some(Phase::SideIn { ops }) => ops.push(op),
@@ -670,7 +673,6 @@ impl Body<'_, '_> {
                 if matches!(
                     e.name(),
                     "elemwise.act"
-                        | "elemwise.add_bias"
                         | "elemwise.binary"
                         | "elemwise.cast"
                         | "elemwise.fill"
@@ -925,12 +927,12 @@ mod tests {
         let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
-            "Rr1 Cr Mr2 Cc X4 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr1 Cr Mr2 Cc X21 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
         );
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
-            "Rr1 Cr Mr1 Rc2 Cc X3 Mc1 Rr3 Cr Mr1 Rc1 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr3"
+            "Rr1 Cr Mr1 Rc4 Cc X3 Mc1 Rr5 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr3"
         );
     }
 

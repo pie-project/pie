@@ -381,17 +381,20 @@ impl Layout {
             }
         }
         for node in &trace.nodes {
-            let Operation::Ssm(Ssm::GdnGates { ba, gates, .. }) = &node.op else {
+            let Operation::Gather(poem_ir::Gather::ConcatCols { y: gates, .. }) = &node.op else {
                 continue;
             };
-            let cache = *gates_cache.get(&gates.0).ok_or_else(|| Fault::Unbound {
+            let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
+                continue;
+            };
+            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    gates.0
+                    m.gates.0
                 ),
             })?;
-            plane(&mut layout, cache, Role::Ba, *ba, None)?;
-            region(&mut layout, cache, "gates", *gates)?;
+            plane(&mut layout, cache, Role::Ba, m.ba, None)?;
+            region(&mut layout, cache, "gates", m.gates)?;
         }
         // The corrected row (`ChunkProfile::rs_corrected`, Metal's profile):
         // a buffered gated-delta row keeps its keys (the conv output's key
@@ -403,7 +406,9 @@ impl Layout {
                 .nodes
                 .iter()
                 .filter_map(|node| match &node.op {
-                    Operation::Ssm(Ssm::GdnGates { gates, .. }) => Some(gates.0),
+                    Operation::Gather(poem_ir::Gather::ConcatCols { y: gates, .. }) => {
+                        poem_ir::gdn_gates_of(trace, *gates).map(|(_, m)| m.gates.0)
+                    }
                     _ => None,
                 })
                 .collect();

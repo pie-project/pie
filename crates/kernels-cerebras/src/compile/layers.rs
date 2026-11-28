@@ -31,7 +31,7 @@ fn with(op: &'static str, width: u32, names: &[&str]) -> Op {
 fn residual(s: &Shape, width: u32, bias: Option<&str>) -> Phase {
     let mut ops = Vec::new();
     if let Some(b) = bias {
-        ops.push(with("elemwise.add_bias", width, &[b]));
+        ops.push(with("elemwise.binary", width, &[b]));
     }
     if s.norm.sandwich {
         ops.push(op("elemwise.rmsnorm", width));
@@ -112,7 +112,7 @@ fn body(s: &Shape, l: usize) -> LayerBody {
     let mut qk = Vec::new();
     if a.bias {
         qk.push(with(
-            "elemwise.add_bias",
+            "elemwise.binary",
             0,
             &["q_bias", "k_bias", "v_bias"],
         ));
@@ -167,7 +167,7 @@ fn body(s: &Shape, l: usize) -> LayerBody {
     if s.moe.is_some_and(|m| m.router_bias) {
         phases.push(Phase::Root {
             axis: Axis::Col,
-            ops: vec![with("elemwise.add_bias", 0, &["router_bias"])],
+            ops: vec![with("elemwise.binary", 0, &["router_bias"])],
         });
     }
     phases.extend([

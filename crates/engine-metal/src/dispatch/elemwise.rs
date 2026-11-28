@@ -501,11 +501,6 @@ impl Run<'_> {
                 y,
                 y_out: _,
             } => elemwise::pointwise::residual_add(self.ctx(), self.tensor(*x)?, self.tensor(*y)?),
-            Elemwise::AddBias {
-                bias,
-                out,
-                out_out: _,
-            } => elemwise::pointwise::add_bias(self.ctx(), self.tensor(*bias)?, self.tensor(*out)?),
             Elemwise::Act {
                 scale: Some(s),
                 x,

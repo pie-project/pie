@@ -890,17 +890,6 @@ impl Run<'_> {
                 let rows = xs.rows;
                 self.put(x_out, rows, out)
             }
-            Elemwise::AddBias { bias, out, out_out } => {
-                let (b, xs) = (self.floats(bias)?, self.floats(out)?);
-                if b.v.len() != xs.width {
-                    return Err(format!("a bias of {} on rows of {}", b.v.len(), xs.width));
-                }
-                let v = (xs.v.iter().enumerate())
-                    .map(|(i, x)| x + b.v[i % xs.width])
-                    .collect();
-                let rows = xs.rows;
-                self.put(out_out, rows, v)
-            }
             Elemwise::ResidualAdd {
                 x,
                 gate: Some(gate),

@@ -130,40 +130,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } => {
-                // A step's `[b | a]` lands in the buffer with its recurrence
-                // (`gdn_step_carried`).
-                let step = self.rs_step_gates(*gates);
-                if self.rs_extended() && !step {
-                    const OP: &str = "ssm.gdn_gates";
-                    self.rs_begin();
-                    let ba_ext = self.rs_extend(OP, *ba, true)?;
-                    let mut gates_ext = self.rs_out(OP, *gates)?;
-                    kernels_cuda::ssm::gdn_gates(
-                        self.rs_ext_ctx(OP)?,
-                        ba_ext,
-                        self.tensor(*dt_bias),
-                        self.tensor(*a_log),
-                        &mut gates_ext,
-                    )?;
-                    return self.rs_land(OP, gates_ext, *gates);
-                }
-                if !step {
-                    self.rs_move("ssm.gdn_gates", *ba, self.tensor(*ba))?;
-                }
-                kernels_cuda::ssm::gdn_gates(
-                    self.ctx(),
-                    self.tensor(*ba),
-                    self.tensor(*dt_bias),
-                    self.tensor(*a_log),
-                    &mut self.tensor(*gates),
-                )
-            }
             Ssm::GatedDelta {
                 qkv,
                 z,
@@ -501,18 +467,45 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    pub(super) fn gdn_gates_op(
+        &mut self,
+        ba: ValueId,
+        dt_bias: ValueId,
+        a_log: ValueId,
+        gates: ValueId,
+    ) -> Result<(), kernels_cuda::Error> {
+        let step = self.rs_step_gates(gates);
+        if self.rs_extended() && !step {
+            const OP: &str = "ssm.gdn_gates";
+            self.rs_begin();
+            let ba_ext = self.rs_extend(OP, ba, true)?;
+            let mut gates_ext = self.rs_out(OP, gates)?;
+            kernels_cuda::ssm::gdn_gates(
+                self.rs_ext_ctx(OP)?,
+                ba_ext,
+                self.tensor(dt_bias),
+                self.tensor(a_log),
+                &mut gates_ext,
+            )?;
+            return self.rs_land(OP, gates_ext, gates);
+        }
+        if !step {
+            self.rs_move("ssm.gdn_gates", ba, self.tensor(ba))?;
+        }
+        kernels_cuda::ssm::gdn_gates(
+            self.ctx(),
+            self.tensor(ba),
+            self.tensor(dt_bias),
+            self.tensor(a_log),
+            &mut self.tensor(gates),
+        )
+    }
+
     /// The gate prep `gates` comes from: its `[b | a]`, `dt_bias` and
     /// `A_log`.
     fn gdn_gated(&self, gates: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
-        let poem_ir::Def::Op(node) = self.values().get(gates.0 as usize)?.def else {
-            return None;
-        };
-        match &self.nodes().get(node as usize)?.op {
-            poem_ir::Operation::Ssm(Ssm::GdnGates {
-                ba, dt_bias, a_log, ..
-            }) => Some((*ba, *dt_bias, *a_log)),
-            _ => None,
-        }
+        poem_ir::gdn_gates_of_slices(self.nodes(), self.values(), gates)
+            .map(|(_, m)| (m.ba, m.dt_bias, m.a_log))
     }
 
     /// A gated-delta layer's buffered planes, as its kernels read them: the

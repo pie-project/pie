@@ -132,7 +132,7 @@ impl Needs {
                 Phase::Root { ops, .. } => {
                     for o in ops {
                         match o.op {
-                            "elemwise.add_bias" => {
+                            "elemwise.binary" => {
                                 for b in o.params.iter().filter_map(|p| bias_on(p)) {
                                     match b {
                                         BiasOn::Qkv => n.attn_bias = true,

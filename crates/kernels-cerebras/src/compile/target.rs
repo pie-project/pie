@@ -168,7 +168,15 @@ pub fn shape(trace: &Trace) -> R<Shape> {
         let y = &mut layers[l];
         let refuse = |what: String| format!("{}: layer {l}: {what}", trace.name);
         match &node.op {
-            Operation::Elemwise(Elemwise::AddBias { bias, .. }) => {
+            Operation::Elemwise(Elemwise::Binary {
+                y: bias,
+                op: poem_ir::BinaryOp::Add,
+                ..
+            }) if matches!(
+                trace.values.get(bias.0 as usize).map(|d| &d.def),
+                Some(Def::Weight(_))
+            ) =>
+            {
                 let name = match trace.values.get(bias.0 as usize).map(|d| &d.def) {
                     Some(Def::Weight(p)) => trace.params[*p as usize].name.as_str(),
                     _ => "",
@@ -179,7 +187,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     Some(BiasOn::Router) => y.router_bias = true,
                     None => {
                         return Err(refuse(format!(
-                            "elemwise.add_bias of {name}: no kernel adds that bias"
+                            "elemwise.binary bias of {name}: no kernel adds that bias"
                         )));
                     }
                 }

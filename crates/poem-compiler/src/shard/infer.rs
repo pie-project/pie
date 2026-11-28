@@ -57,24 +57,17 @@ const UNPACKS: [&str; 3] = [
 
 /// Per-head ops affine in what they follow, which a partial sum reaches
 /// as it does a sum: reduced first, no pair recut for it.
-const AFFINE: [&str; 3] = [
-    "elemwise.add_bias",
-    "ssm.short_conv",
-    "ssm.short_conv_chunked",
-];
+const AFFINE: [&str; 2] = ["ssm.short_conv", "ssm.short_conv_chunked"];
 
 /// The weights an op reads one row a head or channel of the shares it
 /// follows, cut along their rows with them; any other weight a per-head op
 /// reads (a head norm's, one row for every head) is whole.
-const PER_HEAD: [(&str, &str); 26] = [
+const PER_HEAD: [(&str, &str); 23] = [
     ("linear.matmul_grouped", "w"),
-    ("elemwise.add_bias", "bias"),
     ("attn.sink", "sink"),
     ("attn.window_sink", "sink"),
     ("attn.mla_absorb_q", "kv_b"),
     ("attn.mla_absorb_out", "kv_b"),
-    ("ssm.gdn_gates", "a_log"),
-    ("ssm.gdn_gates", "dt_bias"),
     ("ssm.kda", "a_log"),
     ("ssm.kda", "dt_bias"),
     ("ssm.kda_chunked", "a_log"),
@@ -524,7 +517,7 @@ impl<'r, 't> Walk<'r, 't> {
             }
             return;
         }
-        let rule = rules::rule_of(op, |v| self.trace().values.get(v.0 as usize).map(|d| &d.ty));
+        let rule = rules::rule_of(op, self.trace());
         // Partial sums any op but a sum reads are reduced first. A score
         // capture adds into a row the ranks hold a term of each, so its
         // `into` stays one.
@@ -787,7 +780,14 @@ impl<'r, 't> Walk<'r, 't> {
             !matches!(h, Held::Split(_)) && !(*h == Held::Whole && self.width(*v) == Some(1))
         });
         let refused = split && unlike || reads_cache && !heads.cache.allows(cut, split);
-        let held = if !summed.is_empty() && !AFFINE.contains(&op.name()) {
+        let is_binary_bias = matches!(
+            op,
+            Operation::Elemwise(poem_ir::Elemwise::Binary {
+                op: poem_ir::BinaryOp::Add | poem_ir::BinaryOp::Sub,
+                ..
+            })
+        ) && others.iter().any(|v| self.param(*v).is_some());
+        let held = if !summed.is_empty() && !AFFINE.contains(&op.name()) && !is_binary_bias {
             self.reject(&summed)
         } else if refused {
             self.reject(&shares(&helds))
@@ -820,7 +820,11 @@ impl<'r, 't> Walk<'r, 't> {
                     .iter()
                     .find(|(_, sub)| tree::ids(sub).contains(v))
                     .map_or("", |(n, _)| *n);
-                if PER_HEAD.contains(&(op.name(), name)) {
+                let per_channel_binary = matches!(
+                    op,
+                    Operation::Elemwise(poem_ir::Elemwise::Binary { .. })
+                ) && like.and_then(|l| self.width(l)) == self.width(*v);
+                if PER_HEAD.contains(&(op.name(), name)) || per_channel_binary {
                     self.beside(p, like, &Held::Split(all.clone()), true);
                     let count = GROUPED
                         .iter()
@@ -972,7 +976,6 @@ impl<'r, 't> Walk<'r, 't> {
                 }
             }
             ("ssm.kda" | "ssm.kda_chunked", "mixed") => vec![(width / 3, None); 3],
-            ("ssm.gdn_gates", "ba") => vec![(width / 2, None); 2],
             ("ssm.mamba2" | "ssm.mamba2_chunked", "xbc") => {
                 match (int("heads"), int("groups"), int("state_dim")) {
                     (Some(heads), Some(groups), Some(state)) => {

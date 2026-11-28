@@ -79,7 +79,7 @@ pub trait Serve: Backend {
     type Stamps;
 
     /// The fusions the backend implements.
-    const FUSIONS: &'static [poem_compiler::fuse::Rule];
+    fn fusions() -> &'static [poem_compiler::fuse::Rule];
 
     /// Whether a step's frames are recorded to replay: a recorded fire binds
     /// buffers that stand across fires, so the rows a gather of its token ids
@@ -1655,7 +1655,7 @@ impl<B: Serve> Shell<B> {
         let mut boot = boot;
         let (device, mut tuning) = B::open(boot.device, boot.residency.device, boot.handed.take())?;
         let tier = B::tier(&device);
-        let rules = poem_compiler::fuse::flags::on(tuning.profile(), B::FUSIONS);
+        let rules = poem_compiler::fuse::flags::on(tuning.profile(), B::fusions());
         let pack = poem_compiler::fuse::cover::compile_pack("gpu", rules.iter().copied());
         let mut boot = Boot {
             trace: poem_compiler::fuse::cover::annotate_rules(boot.trace, rules, &pack),

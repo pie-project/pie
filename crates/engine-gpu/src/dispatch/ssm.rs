@@ -208,19 +208,13 @@ impl<B: Backend> Run<'_, B> {
         op: &'static str,
         gates: ValueId,
     ) -> Result<gdn_recurrent::Gated, kernels_slang::Error> {
-        let node = match self.values().get(gates.0 as usize).map(|decl| &decl.def) {
-            Some(poem_ir::Def::Op(node)) => self.nodes().get(*node as usize),
-            _ => None,
-        };
-        match node.map(|node| &node.op) {
-            Some(poem_ir::Operation::Ssm(Ssm::GdnGates {
-                ba, dt_bias, a_log, ..
-            })) => Ok(gdn_recurrent::Gated {
-                ba: self.attended(*ba),
-                dt_bias: self.slang_of(*dt_bias),
-                a_log: self.slang_of(*a_log),
+        match poem_ir::gdn_gates_of_slices(self.nodes(), self.values(), gates) {
+            Some((_, m)) => Ok(gdn_recurrent::Gated {
+                ba: self.attended(m.ba),
+                dt_bias: self.slang_of(m.dt_bias),
+                a_log: self.slang_of(m.a_log),
             }),
-            _ => Err(kernels_slang::Error::Backend {
+            None => Err(kernels_slang::Error::Backend {
                 op,
                 detail: format!(
                     "the gates value {} no gate prep forms, which a carried step forms its \
@@ -229,6 +223,37 @@ impl<B: Backend> Run<'_, B> {
                 ),
             }),
         }
+    }
+
+    pub(super) fn gdn_gates_op(
+        &mut self,
+        ba: ValueId,
+        dt_bias: ValueId,
+        a_log: ValueId,
+        gates: ValueId,
+    ) -> Result<(), kernels_slang::Error> {
+        if let Some(seat) = self.rs_extending() {
+            const OP: &str = "ssm.gdn_gates";
+            let ext_ba = self.rs_extend(OP, &seat, ba)?;
+            let ext_gates = self.rs_out(OP, &seat, gates)?;
+            gdn_prep::gdn_prep(
+                self.ctx,
+                ext_ba,
+                self.slang_of(dt_bias),
+                self.slang_of(a_log),
+                ext_gates,
+                kernels_slang::ssm::RowSpan::whole(ext_ba),
+            )?;
+            return self.rs_land(OP, &seat, ext_gates, gates);
+        }
+        gdn_prep::gdn_prep(
+            self.ctx,
+            self.attended(ba),
+            self.slang_of(dt_bias),
+            self.slang_of(a_log),
+            self.attended(gates),
+            self.row_span(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -368,26 +393,6 @@ impl<B: Backend> Run<'_, B> {
                     ext_y,
                 )?;
                 self.rs_land(OP, &seat, ext_y, *y)
-            }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } if self.rs_extending().is_some() => {
-                const OP: &str = "ssm.gdn_gates";
-                let seat = self.rs_extending().expect("guarded");
-                let ext_ba = self.rs_extend(OP, &seat, *ba)?;
-                let ext_gates = self.rs_out(OP, &seat, *gates)?;
-                gdn_prep::gdn_prep(
-                    ctx,
-                    ext_ba,
-                    self.slang_of(*dt_bias),
-                    self.slang_of(*a_log),
-                    ext_gates,
-                    kernels_slang::ssm::RowSpan::whole(ext_ba),
-                )?;
-                self.rs_land(OP, &seat, ext_gates, *gates)
             }
             Ssm::GatedDelta {
                 qkv,
@@ -586,19 +591,6 @@ impl<B: Backend> Run<'_, B> {
                 *dilation,
                 self.attended(*y),
                 self.row0(),
-            ),
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } => gdn_prep::gdn_prep(
-                ctx,
-                self.attended(*ba),
-                self.slang_of(*dt_bias),
-                self.slang_of(*a_log),
-                self.attended(*gates),
-                self.row_span(),
             ),
             Ssm::GatedDelta {
                 qkv,

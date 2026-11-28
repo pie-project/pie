@@ -121,22 +121,6 @@ impl Run<'_> {
                 };
                 self.rs_convolve(&seat, &conv, *y).map(|_| ())
             }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } if self.rs_seat().is_some() => {
-                let seat = self.rs_seat().expect("guarded");
-                let prep = (*ba, self.tensor(*dt_bias)?, self.tensor(*a_log)?);
-                // The scan that alone reads the gates derives them as it
-                // stages its rows, and lands the window's own.
-                if self.read_only_by_scan(*gates) {
-                    seat.prepped.borrow_mut().insert(gates.0, prep);
-                    return Ok(());
-                }
-                self.rs_prep(&seat, prep, *gates)
-            }
             Ssm::GatedDelta {
                 qkv,
                 z: _,
@@ -419,18 +403,6 @@ impl Run<'_> {
                     ),
                 }
             }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } => ssm::gdn_prep(
-                self.ctx(),
-                self.tensor(*ba)?,
-                self.tensor(*dt_bias)?,
-                self.tensor(*a_log)?,
-                self.tensor(*gates)?,
-            ),
             Ssm::GatedDelta {
                 qkv,
                 z,

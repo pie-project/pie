@@ -603,7 +603,6 @@ fn lowers(op: &Operation) -> bool {
     match op {
         Operation::Elemwise(e) => match e {
             Elemwise::ResidualAdd { .. } => true,
-            Elemwise::AddBias { .. } => true,
             Elemwise::Binary { .. } => true,
             Elemwise::Rmsnorm { axis, .. } => matches!(axis, NormAxis::Row | NormAxis::Head(_)),
             // a rotation of q alone at the frequencies it states (`Last`'s
@@ -1396,10 +1395,6 @@ impl Builder {
             } => {
                 let h = self.push(Op::Fma(self.part(*g, 0)?, self.get(*x)?, self.get(*y)?));
                 self.set(*y_out, h);
-            }
-            Elemwise::AddBias { bias, out, out_out } => {
-                let z = self.push(Op::Binary(Binary::Add, self.get(*out)?, self.get(*bias)?));
-                self.set(*out_out, z);
             }
             Elemwise::Binary { x, y, op, z } => {
                 let (x, y) = (self.get(*x)?, self.get(*y)?);

@@ -59,6 +59,8 @@ flags! {
     Snake = "fuse.snake" => "fused.snake",
     PleGate = "fuse.ple_gate" => "fused.ple_gate",
     MatmulBias = "fuse.matmul_bias" => "fused.matmul_bias",
+    AddBias = "fuse.add_bias" => "fused.add_bias",
+    GdnGates = "fuse.gdn_gates" => "fused.gdn_gates",
     MatmulMoeRoute = "fuse.matmul_moe_route" => "fused.matmul_moe_route",
     MatmulSplitRows = "fuse.matmul_split_rows" => "fused.matmul_split_rows",
     NormRope = "fuse.norm_rope" => "fused.norm_rope",

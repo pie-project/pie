@@ -201,19 +201,6 @@ impl Run<'_> {
                 })?;
                 self.rs_land(OP, &seat, ext_y, *y)
             }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } if self.rs_seat().is_some() => {
-                const OP: &str = "ssm.gdn_gates";
-                let seat = self.rs_seat().expect("guarded");
-                let ext_ba = self.rs_extend(OP, &seat, *ba)?;
-                let ext_gates = self.rs_out(OP, &seat, *gates)?;
-                self.gdn_prep(ext_ba, *dt_bias, *a_log, ext_gates)?;
-                self.rs_land(OP, &seat, ext_gates, *gates)
-            }
             Ssm::GatedDelta {
                 qkv,
                 z: _,
@@ -403,12 +390,6 @@ impl Run<'_> {
                     l.land(pool.new_conv_state, next)
                 })
             }
-            Ssm::GdnGates {
-                ba,
-                dt_bias,
-                a_log,
-                gates,
-            } => self.gdn_prep(self.tensor(*ba), *dt_bias, *a_log, self.tensor(*gates)),
             Ssm::GatedDelta {
                 qkv,
                 gates,
@@ -693,7 +674,7 @@ impl Run<'_> {
     }
 
     /// `[b | a]` into `gates`.
-    fn gdn_prep(
+    pub(super) fn gdn_prep(
         &self,
         ba: Tensor,
         dt_bias: poem_ir::ValueId,

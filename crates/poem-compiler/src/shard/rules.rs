@@ -132,7 +132,6 @@ fn heads(name: &str) -> Option<Heads> {
         "elemwise.rmsnorm_gated_by" => Heads::of(&["x", "gate"], &["heads"]),
         // q, and k where the rotation turns one.
         "elemwise.rope" => Heads::of(&["q", "k"], &[]),
-        "elemwise.add_bias" => Heads::of(&["out"], &[]),
         "gather.split_qkv" => Heads::of(&["packed"], &["q_width", "kv_width"]),
         // Its heads are q's and kv's, each rank's share of each.
         "gather.split_qkv_padded" => Heads::of(&["packed"], &[HEAD_PAIR]),
@@ -157,7 +156,6 @@ fn heads(name: &str) -> Option<Heads> {
         "ssm.causal_conv1d" | "ssm.causal_conv1d_chunked" => {
             Heads::of(&["x"], &[]).cache(Cache::Split)
         }
-        "ssm.gdn_gates" => Heads::of(&["ba"], &[]),
         "ssm.short_conv" | "ssm.short_conv_chunked" => Heads::of(&["x"], &[]).cache(Cache::Split),
         // Each head's run of `x` against the one table every head reads.
         "linear.rel_bias" => Heads::of(&["x"], &["heads"]),
@@ -175,8 +173,16 @@ fn heads(name: &str) -> Option<Heads> {
 }
 
 /// [`rule`], with type-aware overrides for row-wide head norms, scalar
-/// broadcast binary ops, and per-lane row broadcasts.
-pub(super) fn rule_of<'a>(op: &Operation, ty: impl Fn(ValueId) -> Option<&'a Ty>) -> Rule {
+/// broadcast binary ops, 1D per-channel weight binary ops, and per-lane row
+/// broadcasts.
+pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
+    let ty = |v: ValueId| trace.values.get(v.0 as usize).map(|d| &d.ty);
+    let is_weight = |v: ValueId| {
+        matches!(
+            trace.values.get(v.0 as usize).map(|d| &d.def),
+            Some(poem_ir::Def::Weight(_))
+        )
+    };
     let width = |v: ValueId| match ty(v) {
         Some(Ty::Tensor { shape, .. }) => match shape.last() {
             Some(Dim::Const(w)) => Some(*w),
@@ -203,6 +209,14 @@ pub(super) fn rule_of<'a>(op: &Operation, ty: impl Fn(ValueId) -> Option<&'a Ty>
     }
     if let Operation::Elemwise(Elemwise::Binary { x, y, op: bin, .. }) = op {
         let (wx, wy) = (width(*x), width(*y));
+        // A 1D per-channel weight operand (bias, gain, dt_bias, a_log) follows
+        // its activation's head/channel split and is cut beside it.
+        if is_weight(*y) && !is_weight(*x) && wy.is_some_and(|w| w > 1) {
+            return Rule::Heads(Heads::of(&["x"], &[]));
+        }
+        if is_weight(*x) && !is_weight(*y) && wx.is_some_and(|w| w > 1) {
+            return Rule::Heads(Heads::of(&["y"], &[]));
+        }
         match bin {
             BinaryOp::Mul => {
                 if wx == Some(1) && wy != Some(1) {
@@ -406,7 +420,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
     };
     let mut outs = Vec::new();
     op.outputs(&mut outs);
-    let dists = match rule_of(op, |v| pass.trace.values.get(v.0 as usize).map(|d| &d.ty)) {
+    let dists = match rule_of(op, &pass.trace) {
         Rule::Whole => {
             at.whole_except(pass, &[])?;
             at.check_state(pass, false, Cache::Whole)?;

@@ -459,7 +459,6 @@ fn rs_rows(
             defined.insert(out.0, at);
         }
     }
-    let op_of = |id: ValueId| defined.get(&id.0).map(|n| &trace.nodes[*n].op);
     // The prompt convs the rs buffer covers (`crate::rs::buffered_convs`,
     // the rule every backend's rs layout reads), by their output: a
     // recurrence's planes start with its conv's input, and a conv no
@@ -504,10 +503,7 @@ fn rs_rows(
                 v_dim,
                 ..
             }) => {
-                let ba = match op_of(*gates) {
-                    Some(Operation::Ssm(Ssm::GdnGates { ba, .. })) => Some(*ba),
-                    _ => None,
-                };
+                let ba = poem_ir::gdn_gates_of(trace, *gates).map(|(_, m)| m.ba);
                 if let Some((x, ba)) = conv_x(*qkv).zip(ba) {
                     let mut planes = vec![(x, None), (ba, None)];
                     if rs_corrected {

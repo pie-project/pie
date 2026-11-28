@@ -211,17 +211,10 @@ pub fn copy(x: &Value) -> Value {
 }
 
 pub fn add_bias(bias: &Weight, out: &Value) -> Value {
-    let r = out.rec();
-    let out_out = r.fresh(out.ty().clone());
-    r.push(
-        Elemwise::AddBias {
-            bias: r.weight(bias),
-            out: out.id(),
-            out_out: out_out.id(),
-        },
-        &[out],
-    );
-    out_out
+    let xf = cast(out, Dtype::F32);
+    let b = weight_val(&xf, bias);
+    let sum = add(&xf, &b);
+    cast(&sum, out.dtype())
 }
 
 pub fn snake(x: &Value, alpha: &Weight, beta: &Weight) -> Value {

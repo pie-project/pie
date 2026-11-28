@@ -60,7 +60,9 @@ impl Serve for Api {
 
     type Stamps = crate::device::Stamps;
 
-    const FUSIONS: &'static [poem_compiler::fuse::Rule] = &crate::FUSIONS;
+    fn fusions() -> &'static [poem_compiler::fuse::Rule] {
+        &crate::FUSIONS
+    }
 
     const MAX_BUFFER_SOURCE: &'static str = "the least of wgpu::Limits::max_buffer_size, \
         max_storage_buffer_binding_size and, on Vulkan, maxMemoryAllocationSize";

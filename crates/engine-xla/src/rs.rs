@@ -268,17 +268,20 @@ impl Layout {
             }
         }
         for node in &trace.nodes {
-            let Operation::Ssm(Ssm::GdnGates { ba, gates, .. }) = &node.op else {
+            let Operation::Gather(poem_ir::Gather::ConcatCols { y: gates, .. }) = &node.op else {
                 continue;
             };
-            let cache = *gates_cache.get(&gates.0).ok_or_else(|| Fault::Unbound {
+            let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) else {
+                continue;
+            };
+            let cache = *gates_cache.get(&m.gates.0).ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "the gates value {} `ssm.gdn_gates` lands, which no delta scan reads",
-                    gates.0
+                    m.gates.0
                 ),
             })?;
-            plane(&mut layout, cache, Role::Ba, *ba)?;
-            region(&mut layout, cache, "gates", *gates)?;
+            plane(&mut layout, cache, Role::Ba, m.ba)?;
+            region(&mut layout, cache, "gates", m.gates)?;
         }
         if layout.planes.is_empty() {
             return Ok(None);

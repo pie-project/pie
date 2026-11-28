@@ -100,7 +100,12 @@ fn a_backend_forms_only_the_kernels_it_lists() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.residual_add_rmsnorm"])),
-        ["linear.matmul", "elemwise.add_bias"]
+        [
+            "linear.matmul",
+            "elemwise.cast",
+            "elemwise.binary",
+            "elemwise.cast",
+        ]
     );
 }
 
@@ -113,7 +118,13 @@ fn a_value_read_past_the_match_keeps_the_pair_apart() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_bias"])),
-        ["linear.matmul", "elemwise.add_bias", "elemwise.act"]
+        [
+            "linear.matmul",
+            "elemwise.cast",
+            "elemwise.binary",
+            "elemwise.cast",
+            "elemwise.act",
+        ]
     );
 }
 
@@ -143,7 +154,9 @@ fn an_op_that_overwrites_what_the_match_reads_keeps_it_in_place() {
         [
             "linear.matmul",
             "elemwise.residual_add",
-            "elemwise.add_bias"
+            "elemwise.cast",
+            "elemwise.binary",
+            "elemwise.cast",
         ]
     );
 }
@@ -1160,7 +1173,7 @@ fn a_gated_delta_step_folds_into_one_launch() {
         poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d { conv_width: 4, .. })
     ));
     assert!(matches!(
-        slice[3].op,
+        slice[21].op,
         poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta {
             k_heads: 1,
             v_heads: 2,
@@ -1171,13 +1184,16 @@ fn a_gated_delta_step_folds_into_one_launch() {
 
 #[test]
 fn a_gated_delta_step_whose_conv_is_read_elsewhere_stays_apart() {
-    let fused = fuse(trace(|p| drop(gdn_step(p, true))), &["fused.gdn_step"]);
+    let fused = fuse(
+        trace(|p| drop(gdn_step(p, true))),
+        &["fused.gdn_step", "fused.gdn_gates"],
+    );
     assert_eq!(
         ops(&fused),
         [
             "gather.split_rows",
             "ssm.causal_conv1d",
-            "ssm.gdn_gates",
+            "fused.gdn_gates",
             "ssm.gated_delta",
             "elemwise.act"
         ]

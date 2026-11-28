@@ -885,6 +885,23 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             r.map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // AddBias (3 nodes)
+        if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
+            let src = self.tensor(out);
+            let dst = self.tensor(out_out);
+            kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                .and_then(|()| {
+                    kernels_slang::elemwise::pointwise::add_bias(self.ctx, self.tensor(bias), dst)
+                })
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // GdnGates (19 nodes)
+        if let Some(m) = poem_ir::decode_gdn_gates(nodes) {
+            self.gdn_gates_op(m.ba, m.dt_bias, m.a_log, m.gates)
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // HcGates (comb=true: 42 + 7*sinkhorn nodes; comb=false runs on loop floor)
         if nodes.len() >= 49
             && (nodes.len() - 42).is_multiple_of(7)

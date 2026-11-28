@@ -78,6 +78,8 @@ pub fn all() -> Vec<Rule> {
         snake(),
         ple_gate(),
         matmul_bias(),
+        add_bias(),
+        gdn_gates(),
         matmul_moe_route(),
         matmul_split_rows(),
         // After every product's own rules (a product they fold keeps them),
@@ -1740,6 +1742,29 @@ pub fn ple_gate() -> Rule {
 }
 
 #[must_use]
+pub fn add_bias() -> Rule {
+    let pattern = template(|p| {
+        let y_out = elemwise::add_bias(&p.weight("bias", [W]), &p.rows("out", W));
+        p.export("y_out", &y_out);
+    });
+    Rule::new("fused.add_bias", [pattern])
+}
+
+#[must_use]
+pub fn gdn_gates() -> Rule {
+    let pattern = template(|p| {
+        p.free("width");
+        let gates = ssm::gdn_gates(
+            &p.rows("ba", 2 * W),
+            &p.weight("dt_bias", [W]),
+            &p.weight("a_log", [W]),
+        );
+        p.export("gates", &gates);
+    });
+    Rule::new("fused.gdn_gates", [pattern])
+}
+
+#[must_use]
 pub fn matmul_bias() -> Rule {
     let pattern = template(|p| {
         let y = linear::matmul(&p.rows("act", W), &p.weight("w", [W, W]));
@@ -2143,8 +2168,9 @@ pub fn hc_norm_project() -> Rule {
 #[must_use]
 pub fn gdn_step() -> Rule {
     let pattern = template(|p| {
+        p.free("width");
         let qkvz = p.rows("qkvz", 1 << 40);
-        let (qkv, z) = gather::split_rows(&qkvz, p.u32("width"));
+        let (qkv, z) = gather::split_rows(&qkvz, W as u32);
         p.export("qkv", &qkv);
         p.export("z", &z);
         let conv_state = p.cache("conv_state");
@@ -2158,7 +2184,7 @@ pub fn gdn_step() -> Rule {
         );
         p.name("conv", &conv);
         let gates = ssm::gdn_gates(
-            &p.rows("ba", W),
+            &p.rows("ba", 2 * W),
             &p.weight("dt_bias", [W]),
             &p.weight("a_log", [W]),
         );

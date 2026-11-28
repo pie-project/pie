@@ -353,11 +353,11 @@ fn every_block_table_folds_into_a_copy_of_the_vector_the_stack_shares() {
             )
         };
         let mut folded = 0usize;
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::AddBias { out, .. }) = &node.op else {
+        for w in plan.nodes.windows(3) {
+            let Some((_, out, _)) = poem_ir::decode_add_bias(w) else {
                 continue;
             };
-            if !lane_shaped(*out) {
+            if !lane_shaped(out) {
                 continue;
             }
             let readers = plan
@@ -366,7 +366,7 @@ fn every_block_table_folds_into_a_copy_of_the_vector_the_stack_shares() {
                 .filter(|other| {
                     let mut ins = Vec::new();
                     other.op.inputs(&mut ins);
-                    ins.contains(out)
+                    ins.contains(&out)
                 })
                 .count();
             assert_eq!(

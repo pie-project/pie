@@ -28,9 +28,10 @@ pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, GateActivation,
-    Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis, NormNext, NormWeight,
-    Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResidualGate, RopeForm,
-    RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment, Yarn,
+    Gather, GdnGatesMatch, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis, NormNext,
+    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResidualGate,
+    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment,
+    Yarn, decode_add_bias, decode_gdn_gates, gdn_gates_of, gdn_gates_of_slices,
 };
 pub use poem_ir_macros::Op;
 pub use request::Request;

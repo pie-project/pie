@@ -374,24 +374,11 @@ impl UnitKernel for State {
                      {v_dim}: a state column a value head, its key head's q / k"
                     )));
                 }
-                let gn = find(&|op| {
-                matches!(op, Operation::Ssm(Ssm::GdnGates { gates: g, .. }) if g == gates)
-            })
-            .or_else(|| {
-                // (the gates made before the conv)
-                nodes.iter().copied().find(|&n| {
-                    matches!(&trace.nodes[n as usize].op,
-                        Operation::Ssm(Ssm::GdnGates { gates: g, .. }) if g == gates)
-                })
-            })
-            .ok_or_else(|| refuse_at("gated by no gdn_gates"))?;
-                let Operation::Ssm(Ssm::GdnGates {
-                    ba, dt_bias, a_log, ..
-                }) = &trace.nodes[gn as usize].op
-                else {
-                    unreachable!()
-                };
-                skip.extend([gn, gd]);
+                let (range, gdn_m) = poem_ir::gdn_gates_of(trace, *gates)
+                    .ok_or_else(|| refuse_at("gated by no gdn_gates"))?;
+                let (ba, dt_bias, a_log) = (&gdn_m.ba, &gdn_m.dt_bias, &gdn_m.a_log);
+                skip.extend(range.map(|i| i as u32));
+                skip.insert(gd);
                 let (h, hk, d) = (*v_heads, *k_heads, *k_dim);
                 let xc = r.cols(*x);
                 let bac = r.cols(*ba);

@@ -933,17 +933,6 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            Elemwise::AddBias {
-                bias,
-                out,
-                out_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let bias_v = l.read(self.tensor(*bias))?;
-                let out_v = l.read(self.tensor(*out))?;
-                let o_out = self.tensor(*out);
-                let v = elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
-                l.land(o_out, v)
-            }),
 
             Elemwise::Act {
                 scale: Some(s),

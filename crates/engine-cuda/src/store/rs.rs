@@ -296,10 +296,8 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
                 {
                     total += row_bytes(*x)?;
                 }
-                if let Some(Operation::Ssm(Ssm::GdnGates { ba, .. })) =
-                    defined.get(&gates.0).map(|n| &trace.nodes[*n].op)
-                {
-                    total += row_bytes(*ba)?;
+                if let Some((_, m)) = poem_ir::gdn_gates_of(trace, *gates) {
+                    total += row_bytes(m.ba)?;
                 }
                 total
             }
@@ -538,12 +536,11 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             // writes it when one does: the gate prep's `[b | a]`, or the KDA
             // scan's forget and beta projections.
             let others: Option<Vec<(&str, ValueId, Option<usize>)>> = match reads {
-                Reads::GatedDelta { gates, .. } => written(gates).and_then(|(n, op)| match op {
-                    Operation::Ssm(Ssm::GdnGates { ba, .. }) => {
-                        Some(vec![("the gate prep's `[b | a]`", *ba, Some(n))])
-                    }
-                    _ => None,
-                }),
+                Reads::GatedDelta { gates, .. } => {
+                    poem_ir::gdn_gates_of(trace, gates).map(|(range, m)| {
+                        vec![("the gate prep's `[b | a]`", m.ba, Some(*range.end()))]
+                    })
+                }
                 Reads::Kda { f, b, .. } => Some(vec![
                     ("the forget projection's rows", f, None),
                     ("the beta projection's rows", b, None),

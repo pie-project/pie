@@ -934,8 +934,8 @@ impl Run<'_> {
                 }
             }
             "fused.gdn_step" => {
-                if let [
-                    Node {
+                if nodes.len() == 22
+                    && let Node {
                         op:
                             Operation::Gather(Gather::SplitRows {
                                 x: qkvz,
@@ -944,8 +944,8 @@ impl Run<'_> {
                                 ..
                             }),
                         ..
-                    },
-                    Node {
+                    } = &nodes[0]
+                    && let Node {
                         op:
                             Operation::Ssm(Ssm::CausalConv1d {
                                 x: conv_x,
@@ -957,18 +957,9 @@ impl Run<'_> {
                                 y: conv,
                             }),
                         ..
-                    },
-                    Node {
-                        op:
-                            Operation::Ssm(Ssm::GdnGates {
-                                ba,
-                                dt_bias,
-                                a_log,
-                                gates,
-                            }),
-                        ..
-                    },
-                    Node {
+                    } = &nodes[1]
+                    && let Some(gm) = poem_ir::decode_gdn_gates(&nodes[2..21])
+                    && let Node {
                         op:
                             Operation::Ssm(Ssm::GatedDelta {
                                 qkv: gd_qkv,
@@ -982,13 +973,13 @@ impl Run<'_> {
                                 y,
                             }),
                         ..
-                    },
-                ] = nodes
+                    } = &nodes[21]
                     && conv_x == qkv
                     && gd_qkv == conv
                     && gd_z == z
-                    && gd_gates == gates
+                    && *gd_gates == gm.gates
                 {
+                    let (ba, dt_bias, a_log) = (&gm.ba, &gm.dt_bias, &gm.a_log);
                     if !self.rs_extended() && self.rs_buffered(*qkv) {
                         const OP: &str = "fused.gdn_step";
                         let conv_pool = self.recurrent_absolute(*conv_state);
@@ -1308,8 +1299,8 @@ impl Run<'_> {
                 }
             }
             "fused.matmul_bias" => {
-                if let [
-                    Node {
+                if nodes.len() == 4
+                    && let Node {
                         op:
                             Operation::Linear(Linear::Matmul {
                                 act,
@@ -1321,21 +1312,12 @@ impl Run<'_> {
                                 y,
                             }),
                         ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::AddBias {
-                                out,
-                                bias,
-                                out_out: _,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && out == y
+                    } = &nodes[0]
+                    && let Some((bias, out, y_out)) = poem_ir::decode_add_bias(&nodes[1..4])
+                    && out == *y
                 {
                     return self
-                        .try_matmul_bias(*act, *w, *bias, *y)
+                        .try_matmul_bias(*act, *w, bias, y_out)
                         .map_err(crate::error::kernel);
                 }
             }
@@ -2148,6 +2130,30 @@ impl Run<'_> {
                         )
                         .map_err(crate::error::kernel)?;
                     }
+                    return Ok(true);
+                }
+            }
+            "fused.add_bias" => {
+                if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
+                    let src = self.tensor(out);
+                    let mut dst = self.tensor(out_out);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::pointwise::add_bias(
+                        self.ctx(),
+                        self.tensor(bias),
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.gdn_gates" => {
+                if let Some(m) = poem_ir::decode_gdn_gates(nodes) {
+                    self.gdn_gates_op(m.ba, m.dt_bias, m.a_log, m.gates)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }

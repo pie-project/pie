@@ -15,6 +15,11 @@ pub mod tuning;
 
 pub use boot::open;
 
-/// The fusions this backend implements: none, so the compiler forms no
-/// fused op here.
-pub static FUSIONS: [poem_compiler::fuse::Rule; 0] = [];
+/// The fusions this backend implements.
+pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
+    std::sync::LazyLock::new(|| {
+        vec![
+            poem_compiler::fuse::rules::gdn_gates(),
+            poem_compiler::fuse::rules::add_bias(),
+        ]
+    });
