@@ -55,49 +55,61 @@ fn q4_bank(
 pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Mlp> {
     use poem_ir::{GluAct, Linear, Operation};
     let bank = |id| q4_bank(trace, weights, id);
-    trace
-        .nodes
-        .windows(3)
-        .filter_map(|w| match (&w[0].op, &w[1].op, &w[2].op) {
-            (
-                Operation::Linear(Linear::Matmul {
-                    w: gate_up,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                    y: packed,
-                    ..
-                }),
-                Operation::Linear(Linear::Glu {
-                    packed: Some(p),
-                    gate: None,
-                    up: None,
-                    weights: None,
-                    intermediate,
-                    act: GluAct::Swiglu,
-                    limit: None,
-                    y: h,
-                }),
-                Operation::Linear(Linear::Matmul {
-                    act: down_act,
-                    w: down,
-                    input_scales: None,
-                    scales: None,
-                    quant: None,
-                    logits: false,
-                    ..
-                }),
-            ) if p == packed && down_act == h => Some((gate_up, down, *intermediate)),
-            _ => None,
-        })
+    let mut found = Vec::new();
+    for at in 0..trace.nodes.len() {
+        let Operation::Linear(Linear::Matmul {
+            w: gate_up,
+            input_scales: None,
+            scales: None,
+            quant: None,
+            logits: false,
+            y: packed,
+            ..
+        }) = &trace.nodes[at].op
+        else {
+            continue;
+        };
+        let Some((
+            glu_len,
+            poem_ir::GluMatch {
+                packed: Some(p),
+                gate: None,
+                up: None,
+                weights: None,
+                intermediate,
+                act: GluAct::Swiglu,
+                limit: None,
+                y: h,
+            },
+        )) = poem_ir::decode_glu_prefix(&trace.nodes[at + 1..], &trace.values)
+        else {
+            continue;
+        };
+        let Some(Operation::Linear(Linear::Matmul {
+            act: down_act,
+            w: down,
+            input_scales: None,
+            scales: None,
+            quant: None,
+            logits: false,
+            ..
+        })) = trace.nodes.get(at + 1 + glu_len).map(|n| &n.op)
+        else {
+            continue;
+        };
+        if p == *packed && *down_act == h {
+            found.push((*gate_up, *down, intermediate));
+        }
+    }
+    found
+        .into_iter()
         .enumerate()
         .filter_map(|(layer, (gate_up, down, intermediate))| {
             Some(Mlp {
                 layer: layer as u32,
-                key: *gate_up,
-                gate_up: bank(*gate_up)?,
-                down: bank(*down)?,
+                key: gate_up,
+                gate_up: bank(gate_up)?,
+                down: bank(down)?,
                 intermediate,
             })
         })

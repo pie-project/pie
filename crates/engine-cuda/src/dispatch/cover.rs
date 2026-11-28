@@ -194,11 +194,11 @@ impl Run<'_> {
             }
             "fused.moe_mega" => {
                 if let Some((select, GluOrRelu2::Glu(glu), down, sum, gate_add)) =
-                    match_moe_4_or_5(nodes)
+                    match_moe_4_or_5(nodes, self.values())
                 {
                     #[cfg(feature = "cuda")]
                     if self
-                        .moe_mega(select, glu, down, sum)
+                        .moe_mega(select, &glu, down, sum)
                         .map_err(crate::error::kernel)?
                     {
                         if let Some(ga) = gate_add {
@@ -212,7 +212,9 @@ impl Run<'_> {
                 }
             }
             "fused.moe_experts" => {
-                if let Some((select, glu, down, norm, sum, gate_add)) = match_moe_experts(nodes) {
+                if let Some((select, glu, down, norm, sum, gate_add)) =
+                    match_moe_experts(nodes, self.values())
+                {
                     #[cfg(feature = "cuda")]
                     {
                         self.moe_experts_or_fallback(select, glu, down, norm, sum, gate_add)
@@ -224,7 +226,7 @@ impl Run<'_> {
                 }
             }
             "fused.moe_select_glu" => {
-                if let Some((select, glu)) = match_moe_select_glu(nodes) {
+                if let Some((select, glu)) = match_moe_select_glu(nodes, self.values()) {
                     #[cfg(feature = "cuda")]
                     return self.select_glu(select, glu).map_err(crate::error::kernel);
                     #[cfg(not(feature = "cuda"))]
@@ -748,7 +750,7 @@ impl Run<'_> {
                 }
             }
             "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
-                if nodes.len() == 8
+                if nodes.len() >= 8
                     && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
                     && let [
                         Node {
@@ -775,38 +777,28 @@ impl Run<'_> {
                                 }),
                             ..
                         },
-                        Node {
-                            op:
-                                Operation::Linear(Linear::Glu {
-                                    packed: Some(p),
-                                    gate: None,
-                                    up: None,
-                                    weights: None,
-                                    intermediate,
-                                    act: GluAct::Swiglu,
-                                    limit: None,
-                                    y: h,
-                                }),
-                            ..
-                        },
-                        Node {
-                            op:
-                                Operation::Linear(Linear::Matmul {
-                                    act: down_act,
-                                    w: down,
-                                    input_scales: None,
-                                    scales: None,
-                                    quant: None,
-                                    logits: false,
-                                    y: z,
-                                }),
-                            ..
-                        },
-                    ] = &nodes[4..8]
+                    ] = &nodes[4..6]
+                    && let Some((glu_len, glu)) =
+                        poem_ir::decode_glu_prefix(&nodes[6..], self.values())
+                    && 6 + glu_len + 1 == nodes.len()
+                    && glu.packed == Some(*packed)
+                    && glu.gate.is_none()
+                    && glu.up.is_none()
+                    && glu.weights.is_none()
+                    && glu.act == GluAct::Swiglu
+                    && glu.limit.is_none()
+                    && let Operation::Linear(Linear::Matmul {
+                        act: down_act,
+                        w: down,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: z,
+                    }) = &nodes[6 + glu_len].op
                     && *norm_in == y_out
                     && act == out
-                    && p == packed
-                    && down_act == h
+                    && *down_act == glu.y
                 {
                     let plus_one = matches!(
                         nodes[4].op,
@@ -825,9 +817,9 @@ impl Run<'_> {
                         *out,
                         *gate_up,
                         *down,
-                        *intermediate,
+                        glu.intermediate,
                         *packed,
-                        *h,
+                        glu.y,
                         *z,
                     )
                     .map_err(crate::error::kernel)?;
@@ -1108,90 +1100,62 @@ impl Run<'_> {
                 }
             }
             "fused.matmul_glu" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act,
-                                w,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y: packed,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Glu {
-                                packed: Some(p),
-                                gate: None,
-                                up: None,
-                                weights: None,
-                                intermediate,
-                                act: GluAct::GegluTanh,
-                                limit: None,
-                                y,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && p == packed
+                if nodes.len() >= 2
+                    && let Operation::Linear(Linear::Matmul {
+                        act,
+                        w,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: packed,
+                    }) = &nodes[0].op
+                    && let Some(glu) = poem_ir::decode_glu(&nodes[1..], self.values())
+                    && glu.packed == Some(*packed)
+                    && glu.gate.is_none()
+                    && glu.up.is_none()
+                    && glu.weights.is_none()
+                    && glu.act == GluAct::GegluTanh
+                    && glu.limit.is_none()
                 {
                     return self
-                        .try_matmul_glu(*act, *w, *intermediate, *y)
+                        .try_matmul_glu(*act, *w, glu.intermediate, glu.y)
                         .map_err(crate::error::kernel);
                 }
             }
             "fused.matmul_swiglu_matmul" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act,
-                                w: gate_up,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y: packed,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Glu {
-                                packed: Some(p),
-                                gate: None,
-                                up: None,
-                                weights: None,
-                                intermediate: _,
-                                act: GluAct::Swiglu,
-                                limit: None,
-                                y: h,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act: down_act,
-                                w: down,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && p == packed
-                    && down_act == h
+                if nodes.len() >= 3
+                    && let Operation::Linear(Linear::Matmul {
+                        act,
+                        w: gate_up,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: packed,
+                    }) = &nodes[0].op
+                    && let Some((glu_len, glu)) =
+                        poem_ir::decode_glu_prefix(&nodes[1..], self.values())
+                    && 1 + glu_len + 1 == nodes.len()
+                    && glu.packed == Some(*packed)
+                    && glu.gate.is_none()
+                    && glu.up.is_none()
+                    && glu.weights.is_none()
+                    && glu.act == GluAct::Swiglu
+                    && glu.limit.is_none()
+                    && let Operation::Linear(Linear::Matmul {
+                        act: down_act,
+                        w: down,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y,
+                    }) = &nodes[1 + glu_len].op
+                    && *down_act == glu.y
                 {
                     return self
-                        .try_matmul_swiglu_matmul(*act, *gate_up, *down, *h, *y)
+                        .try_matmul_swiglu_matmul(*act, *gate_up, *down, glu.y, *y)
                         .map_err(crate::error::kernel);
                 }
             }
@@ -1284,9 +1248,9 @@ impl Run<'_> {
             }
             "fused.moe_experts" => {
                 if let Some((select, GluOrRelu2::Glu(glu), down, sum, gate_add)) =
-                    match_moe_4_or_5(nodes)
+                    match_moe_4_or_5(nodes, self.values())
                     && let Some(folded_gate) = self
-                        .moe_experts_ordered(select, glu, down, sum, gate_add)
+                        .moe_experts_ordered(select, &glu, down, sum, gate_add)
                         .map_err(crate::error::kernel)?
                 {
                     if !folded_gate
@@ -2089,6 +2053,17 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.glu" => {
+                if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.glu_op(&m))
+                    } else {
+                        self.glu_op(&m)
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.residual_add" => {
                 if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
                     let run_it = || {
@@ -2691,8 +2666,8 @@ fn decode_moe_bias_sum(
 
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "rocm", allow(dead_code))]
-pub(super) enum GluOrRelu2<'a> {
-    Glu(&'a Linear),
+pub(super) enum GluOrRelu2 {
+    Glu(poem_ir::GluMatch),
     Relu2 { x: ValueId, y: ValueId },
 }
 
@@ -2784,7 +2759,10 @@ pub(super) fn decode_moe_sigmoid_gate_add(nodes: &[Node]) -> Option<MoeGateAddSp
 }
 
 #[cfg(not(feature = "rocm"))]
-fn match_moe_select_glu(nodes: &[Node]) -> Option<(&Linear, GluOrRelu2<'_>)> {
+fn match_moe_select_glu<'a>(
+    nodes: &'a [Node],
+    values: &[poem_ir::ValueDecl],
+) -> Option<(&'a Linear, GluOrRelu2)> {
     let Node {
         op: Operation::Linear(select @ Linear::MoeSelect { .. }),
         ..
@@ -2793,11 +2771,7 @@ fn match_moe_select_glu(nodes: &[Node]) -> Option<(&Linear, GluOrRelu2<'_>)> {
         return None;
     };
     let rest = &nodes[1..];
-    if let [Node {
-        op: Operation::Linear(glu @ Linear::Glu { .. }),
-        ..
-    }] = rest
-    {
+    if let Some(glu) = poem_ir::decode_glu(rest, values) {
         return Some((select, GluOrRelu2::Glu(glu)));
     }
     if let Some((x, y)) = decode_relu2(rest) {
@@ -2807,9 +2781,16 @@ fn match_moe_select_glu(nodes: &[Node]) -> Option<(&Linear, GluOrRelu2<'_>)> {
 }
 
 #[allow(clippy::type_complexity)]
-fn match_moe_4_or_5(
-    nodes: &[Node],
-) -> Option<(&Linear, GluOrRelu2<'_>, &Linear, &Linear, Option<MoeGateAddSpec>)> {
+fn match_moe_4_or_5<'a>(
+    nodes: &'a [Node],
+    values: &[poem_ir::ValueDecl],
+) -> Option<(
+    &'a Linear,
+    GluOrRelu2,
+    &'a Linear,
+    &'a Linear,
+    Option<MoeGateAddSpec>,
+)> {
     let Node {
         op: Operation::Linear(select @ Linear::MoeSelect { .. }),
         ..
@@ -2817,15 +2798,11 @@ fn match_moe_4_or_5(
     else {
         return None;
     };
-    let (glu, idx) = match nodes.get(1) {
-        Some(Node {
-            op: Operation::Linear(glu @ Linear::Glu { .. }),
-            ..
-        }) => (GluOrRelu2::Glu(glu), 2usize),
-        _ => {
-            let (x, y) = decode_relu2(nodes.get(1..6)?)?;
-            (GluOrRelu2::Relu2 { x, y }, 6usize)
-        }
+    let (glu, idx) = if let Some((len, m)) = poem_ir::decode_glu_prefix(&nodes[1..], values) {
+        (GluOrRelu2::Glu(m), 1 + len)
+    } else {
+        let (x, y) = decode_relu2(nodes.get(1..6)?)?;
+        (GluOrRelu2::Relu2 { x, y }, 6usize)
     };
     let Node {
         op: Operation::Linear(down @ Linear::MoeSelect { .. }),
@@ -2851,17 +2828,18 @@ fn match_moe_4_or_5(
 
 #[cfg(not(feature = "rocm"))]
 #[allow(clippy::type_complexity)]
-fn match_moe_experts(
-    nodes: &[Node],
+fn match_moe_experts<'a>(
+    nodes: &'a [Node],
+    values: &[poem_ir::ValueDecl],
 ) -> Option<(
-    &Linear,
-    GluOrRelu2<'_>,
-    &Linear,
-    Option<&Elemwise>,
-    &Linear,
+    &'a Linear,
+    GluOrRelu2,
+    &'a Linear,
+    Option<&'a Elemwise>,
+    &'a Linear,
     Option<MoeGateAddSpec>,
 )> {
-    if let Some((s, g, d, sum, ga)) = match_moe_4_or_5(nodes) {
+    if let Some((s, g, d, sum, ga)) = match_moe_4_or_5(nodes, values) {
         return Some((s, g, d, None, sum, ga));
     }
     let Node {
@@ -2871,15 +2849,11 @@ fn match_moe_experts(
     else {
         return None;
     };
-    let (glu, idx) = match nodes.get(1) {
-        Some(Node {
-            op: Operation::Linear(glu @ Linear::Glu { .. }),
-            ..
-        }) => (GluOrRelu2::Glu(glu), 2usize),
-        _ => {
-            let (x, y) = decode_relu2(nodes.get(1..6)?)?;
-            (GluOrRelu2::Relu2 { x, y }, 6usize)
-        }
+    let (glu, idx) = if let Some((len, m)) = poem_ir::decode_glu_prefix(&nodes[1..], values) {
+        (GluOrRelu2::Glu(m), 1 + len)
+    } else {
+        let (x, y) = decode_relu2(nodes.get(1..6)?)?;
+        (GluOrRelu2::Relu2 { x, y }, 6usize)
     };
     let Node {
         op: Operation::Linear(down @ Linear::MoeSelect { .. }),

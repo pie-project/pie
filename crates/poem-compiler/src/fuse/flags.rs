@@ -46,6 +46,7 @@ flags! {
     ResidualAddRmsnormMatmulSwigluMatmul = "fuse.residual_add_rmsnorm_matmul_swiglu_matmul" => "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
     MatmulSwigluMatmul = "fuse.matmul_swiglu_matmul" => "fused.matmul_swiglu_matmul",
     MatmulGlu = "fuse.matmul_glu" => "fused.matmul_glu",
+    Glu = "fuse.glu" => "fused.glu",
     MoeMega = "fuse.moe_mega" => "fused.moe_mega",
     MoeExperts = "fuse.moe_experts" => "fused.moe_experts",
     MoeSelectGlu = "fuse.moe_select_glu" => "fused.moe_select_glu",

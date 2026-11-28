@@ -976,6 +976,10 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
+            self.glu_op(&m).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

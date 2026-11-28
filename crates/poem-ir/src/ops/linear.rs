@@ -96,26 +96,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    /// A gated linear unit: `act(gate) · up` over `[gate | up]` rows
-    /// (`packed`, `intermediate` columns of each) or two planes (`gate`,
-    /// `up`, `intermediate` wide), clamped at `limit` where stated, each row
-    /// times its route's f32 weight before it rounds where `weights` is given
-    /// (an expert scaling its activations before its down leg quantizes).
-    Glu {
-        #[input]
-        packed: Option<ValueId>,
-        #[input]
-        gate: Option<ValueId>,
-        #[input]
-        up: Option<ValueId>,
-        #[input(F32)]
-        weights: Option<ValueId>,
-        intermediate: u32,
-        act: GluAct,
-        limit: Option<f32>,
-        #[output]
-        y: ValueId,
-    },
     RelBias {
         #[input]
         x: ValueId,
@@ -217,4 +197,462 @@ pub enum Linear {
         #[output(alias = y)]
         y_out: ValueId,
     },
+}
+
+/// Decoded operands of the pure-math `glu` expansion (packed via
+/// `Gather::SplitRows` or separate `(gate, up)` planes, optional `limit` clamp,
+/// any [`GluAct`], optional per-row f32 `weights`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GluMatch {
+    pub packed: Option<ValueId>,
+    pub gate: Option<ValueId>,
+    pub up: Option<ValueId>,
+    pub weights: Option<ValueId>,
+    pub intermediate: u32,
+    pub act: GluAct,
+    pub limit: Option<f32>,
+    pub y: ValueId,
+}
+
+/// Decodes a pure-math `glu` expansion starting at `nodes[0]`, returning
+/// `(consumed_nodes, GluMatch)`.
+#[must_use]
+pub fn decode_glu_prefix(
+    nodes: &[crate::Node],
+    values: &[crate::ValueDecl],
+) -> Option<(usize, GluMatch)> {
+    use crate::{BinaryOp, Dim, Elemwise, Gather, Operation, Ty, UnaryOp};
+    let mut i = 0usize;
+    let (packed, gate, up, intermediate) = match &nodes.get(i)?.op {
+        Operation::Gather(Gather::SplitRows {
+            x,
+            width,
+            left,
+            right,
+        }) => {
+            i += 1;
+            (Some(*x), *left, *right, *width)
+        }
+        Operation::Elemwise(Elemwise::Cast { x: g0, .. }) => {
+            let Operation::Elemwise(Elemwise::Cast { x: u0, .. }) = &nodes.get(i + 1)?.op else {
+                return None;
+            };
+            let w = match &values.get(g0.0 as usize)?.ty {
+                Ty::Tensor { shape, .. } => match shape.last()? {
+                    Dim::Const(w) => u32::try_from(*w).ok()?,
+                    _ => return None,
+                },
+                Ty::Struct(_) => return None,
+            };
+            (None, *g0, *u0, w)
+        }
+        _ => return None,
+    };
+
+    let Operation::Elemwise(Elemwise::Cast { x: g_in, y: mut gf }) = nodes.get(i)?.op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: u_in, y: mut uf }) = nodes.get(i + 1)?.op else {
+        return None;
+    };
+    if g_in != gate || u_in != up {
+        return None;
+    }
+    i += 2;
+
+    // Optional `limit` clamp: `min(gf, lim)` and `clamp(uf, -lim, lim)`.
+    let mut limit = None;
+    if let Some(
+        [
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Fill {
+                        like: fl0,
+                        width: 1,
+                        value: lim,
+                        y: hi,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: mn0,
+                        y: mn1,
+                        op: BinaryOp::Min,
+                        z: gf1,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Fill {
+                        like: fl1,
+                        width: 1,
+                        value: neg_lim,
+                        y: lo,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: mx0,
+                        y: mx1,
+                        op: BinaryOp::Max,
+                        z: uf1,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: umn0,
+                        y: umn1,
+                        op: BinaryOp::Min,
+                        z: uf2,
+                    }),
+                ..
+            },
+        ],
+    ) = nodes.get(i..i + 5)
+        && *fl0 == gf
+        && *mn0 == gf
+        && *mn1 == *hi
+        && *fl1 == uf
+        && (*neg_lim + *lim).abs() <= 1e-6 * lim.abs().max(1.0)
+        && *mx0 == uf
+        && *mx1 == *lo
+        && *umn0 == *uf1
+        && *umn1 == *hi
+    {
+        gf = *gf1;
+        uf = *uf2;
+        limit = Some(*lim);
+        i += 5;
+    }
+
+    // Activation on `gf`.
+    let (mut act, gated) = match &nodes.get(i)?.op {
+        Operation::Elemwise(Elemwise::Unary {
+            x,
+            op: UnaryOp::Silu,
+            y,
+        }) if *x == gf => {
+            i += 1;
+            (GluAct::Swiglu, *y)
+        }
+        Operation::Elemwise(Elemwise::Unary {
+            x,
+            op: UnaryOp::Gelu { tanh: true },
+            y,
+        }) if *x == gf => {
+            i += 1;
+            (GluAct::GegluTanh, *y)
+        }
+        Operation::Elemwise(Elemwise::Fill {
+            like,
+            width: 1,
+            value: p0,
+            y: f0,
+        }) if *like == gf => {
+            // Distinguish `SwigluAlpha` (4 nodes) vs `Situ` (7 nodes).
+            if let Some(
+                [
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: m0,
+                                y: m1,
+                                op: BinaryOp::Mul,
+                                z: ga,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                x: s_in,
+                                op: UnaryOp::Sigmoid,
+                                y: s,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: g0,
+                                y: g1,
+                                op: BinaryOp::Mul,
+                                z: gated,
+                            }),
+                        ..
+                    },
+                ],
+            ) = nodes.get(i + 1..i + 4)
+                && *m0 == gf
+                && *m1 == *f0
+                && *s_in == *ga
+                && *g0 == gf
+                && *g1 == *s
+            {
+                let alpha = *p0;
+                i += 4;
+                (GluAct::SwigluAlpha { alpha }, *gated)
+            } else if let Some(
+                [
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like: l1,
+                                width: 1,
+                                value: _,
+                                y: ib,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: m0,
+                                y: m1,
+                                op: BinaryOp::Mul,
+                                z: gb,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                x: t_in,
+                                op: UnaryOp::Tanh,
+                                y: t,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: b0,
+                                y: b1,
+                                op: BinaryOp::Mul,
+                                z: bt,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                x: s_in,
+                                op: UnaryOp::Sigmoid,
+                                y: s,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: gs0,
+                                y: gs1,
+                                op: BinaryOp::Mul,
+                                z: gated,
+                            }),
+                        ..
+                    },
+                ],
+            ) = nodes.get(i + 1..i + 7)
+                && *l1 == gf
+                && *m0 == gf
+                && *m1 == *ib
+                && *t_in == *gb
+                && *b0 == *f0
+                && *b1 == *t
+                && *s_in == gf
+                && *gs0 == *bt
+                && *gs1 == *s
+            {
+                let beta = *p0;
+                i += 7;
+                (GluAct::Situ { beta, up_cap: None }, *gated)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    // Transform on `uf`.
+    let up_eff = match &mut act {
+        GluAct::SwigluAlpha { .. } => {
+            let [
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like: l1,
+                            width: 1,
+                            value: one_val,
+                            y: one,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: a0,
+                            y: a1,
+                            op: BinaryOp::Add,
+                            z: up1,
+                        }),
+                    ..
+                },
+            ] = nodes.get(i..i + 2)?
+            else {
+                return None;
+            };
+            if *l1 != uf || *one_val != 1.0 || *a0 != uf || *a1 != *one {
+                return None;
+            }
+            i += 2;
+            *up1
+        }
+        GluAct::Situ { up_cap, .. } => {
+            if let Some(
+                [
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like: l0,
+                                width: 1,
+                                value: cap,
+                                y: c,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like: l1,
+                                width: 1,
+                                value: _,
+                                y: ic,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: m0,
+                                y: m1,
+                                op: BinaryOp::Mul,
+                                z: uc,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                x: t_in,
+                                op: UnaryOp::Tanh,
+                                y: ut,
+                            }),
+                        ..
+                    },
+                    crate::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: c0,
+                                y: c1,
+                                op: BinaryOp::Mul,
+                                z: capped,
+                            }),
+                        ..
+                    },
+                ],
+            ) = nodes.get(i..i + 5)
+                && *l0 == uf
+                && *l1 == uf
+                && *m0 == uf
+                && *m1 == *ic
+                && *t_in == *uc
+                && *c0 == *c
+                && *c1 == *ut
+            {
+                *up_cap = Some(*cap);
+                i += 5;
+                *capped
+            } else {
+                uf
+            }
+        }
+        _ => uf,
+    };
+
+    // `prod = gated * up_eff`
+    let Operation::Elemwise(Elemwise::Binary {
+        x: p0,
+        y: p1,
+        op: BinaryOp::Mul,
+        z: mut prod,
+    }) = nodes.get(i)?.op
+    else {
+        return None;
+    };
+    if p0 != gated || p1 != up_eff {
+        return None;
+    }
+    i += 1;
+
+    // Optional per-row route weight scaling `prod = prod * weights`.
+    let mut weights = None;
+    if let Some(crate::Node {
+        op:
+            Operation::Elemwise(Elemwise::Binary {
+                x: w0,
+                y: w,
+                op: BinaryOp::Mul,
+                z: prod2,
+            }),
+        ..
+    }) = nodes.get(i)
+        && *w0 == prod
+    {
+        weights = Some(*w);
+        prod = *prod2;
+        i += 1;
+    }
+
+    // Final cast back to output dtype.
+    let Operation::Elemwise(Elemwise::Cast { x: c_in, y }) = nodes.get(i)?.op else {
+        return None;
+    };
+    if c_in != prod {
+        return None;
+    }
+    i += 1;
+
+    let (gate_out, up_out) = if packed.is_some() {
+        (None, None)
+    } else {
+        (Some(gate), Some(up))
+    };
+    Some((
+        i,
+        GluMatch {
+            packed,
+            gate: gate_out,
+            up: up_out,
+            weights,
+            intermediate,
+            act,
+            limit,
+            y,
+        },
+    ))
+}
+
+/// Decodes a pure-math `glu` expansion spanning the entire `nodes` slice.
+#[must_use]
+pub fn decode_glu(nodes: &[crate::Node], values: &[crate::ValueDecl]) -> Option<GluMatch> {
+    let (len, m) = decode_glu_prefix(nodes, values)?;
+    (len == nodes.len()).then_some(m)
 }

@@ -64,6 +64,7 @@ pub fn all() -> Vec<Rule> {
         residual_add_rmsnorm_matmul_swiglu_matmul(),
         matmul_swiglu_matmul(),
         matmul_glu(&[GluAct::GegluTanh, GluAct::Swiglu]),
+        glu(),
         moe_mega(),
         moe_experts(),
         moe_select_glu(),
@@ -501,6 +502,78 @@ pub fn residual_add() -> Rule {
         p.export("y_out", &r_out);
     });
     Rule::new("fused.residual_add", [gated_lane, gated_row, plain])
+}
+
+/// Standalone pure-math GLU (all 4 activations, packed or separate `(gate, up)`,
+/// optional `limit` clamp, optional MoE route `weights`).
+#[must_use]
+pub fn glu() -> Rule {
+    let acts = [
+        GluAct::Swiglu,
+        GluAct::SwigluAlpha { alpha: 1.702 },
+        GluAct::GegluTanh,
+        GluAct::Situ {
+            beta: 2.0,
+            up_cap: Some(10.0),
+        },
+        GluAct::Situ {
+            beta: 2.0,
+            up_cap: None,
+        },
+    ];
+    let mut alts = Vec::new();
+    for weighted in [true, false] {
+        for packed in [true, false] {
+            for limit in [Some(7.0f32), None] {
+                for &act in &acts {
+                    // Only Swiglu / SwigluAlpha use `limit`; only Swiglu uses `weights`
+                    // (plus cover all packed+weighted combinations cleanly).
+                    if limit.is_some()
+                        && !matches!(act, GluAct::Swiglu | GluAct::SwigluAlpha { .. })
+                    {
+                        continue;
+                    }
+                    if weighted && !packed {
+                        continue;
+                    }
+                    alts.push(template(move |p| {
+                        p.free("width");
+                        p.free("value");
+                        let (x, up, inter) = if packed {
+                            let rows = if weighted {
+                                p.value(
+                                    "packed",
+                                    Ty::Tensor {
+                                        shape: vec![Dim::TokensTimes(2), Dim::Const(2 * W)],
+                                        dtype: Dtype::Bf16,
+                                    },
+                                )
+                            } else {
+                                p.rows("packed", 2 * W)
+                            };
+                            (rows, None, Some(W as u32))
+                        } else {
+                            let g = p.rows("gate", W);
+                            let u = p.rows("up", W);
+                            (g, Some(u), None)
+                        };
+                        let w = weighted.then(|| {
+                            p.value(
+                                "weights",
+                                Ty::Tensor {
+                                    shape: vec![Dim::Tokens, Dim::Const(2)],
+                                    dtype: Dtype::F32,
+                                },
+                            )
+                        });
+                        let y = linear::glu(&x, act, inter, up.as_ref(), w.as_ref(), limit);
+                        p.export("y", &y);
+                    }));
+                }
+            }
+        }
+    }
+    Rule::new("fused.glu", alts)
 }
 
 #[must_use]
@@ -1086,20 +1159,14 @@ pub fn residual_add_rmsnorm_matmul() -> Rule {
 pub fn residual_add_rmsnorm_matmul_swiglu_matmul() -> Rule {
     let chain = |norm: Norm| {
         template(move |p| {
+            p.free("width");
             let y_out = elemwise::residual_add(&p.rows("x", W), &p.rows("y", W));
             p.export("y_out", &y_out);
             let out = norm.apply(p, &y_out, "weight", "eps");
             p.export("out", &out);
             let packed = linear::matmul(&out, &p.weight("gate_up", [2 * W, W]));
             p.name("packed", &packed);
-            let h = linear::glu(
-                &packed,
-                GluAct::Swiglu,
-                Some(p.u32("intermediate")),
-                None,
-                None,
-                None,
-            );
+            let h = linear::glu(&packed, GluAct::Swiglu, Some(W as u32), None, None, None);
             p.name("h", &h);
             let z = linear::matmul(&h, &p.weight("down", [W, W]));
             p.export("z", &z);
@@ -1117,16 +1184,10 @@ pub fn residual_add_rmsnorm_matmul_swiglu_matmul() -> Rule {
 #[must_use]
 pub fn matmul_swiglu_matmul() -> Rule {
     let pattern = template(|p| {
+        p.free("width");
         let packed = linear::matmul(&p.rows("act", W), &p.weight("gate_up", [2 * W, W]));
         p.name("packed", &packed);
-        let h = linear::glu(
-            &packed,
-            GluAct::Swiglu,
-            Some(p.u32("intermediate")),
-            None,
-            None,
-            None,
-        );
+        let h = linear::glu(&packed, GluAct::Swiglu, Some(W as u32), None, None, None);
         p.name("h", &h);
         let y = linear::matmul(&h, &p.weight("down", [W, W]));
         p.export("y", &y);
@@ -1158,6 +1219,8 @@ pub fn moe_mega() -> Rule {
     ];
     for (w4a8, first, clamped, gated) in forms {
         alternatives.push(template(move |p| {
+            p.free("width");
+            p.free("value");
             let x = p.rows("x", W);
             let routes = p.value(
                 "routes",
@@ -1173,7 +1236,8 @@ pub fn moe_mega() -> Rule {
                     dtype: Dtype::F32,
                 },
             );
-            let top_k = p.u32("top_k");
+            let top_k = W as u32;
+            p.free("top_k");
             let select_of = |x: &poem::Value, bank: &'static str| {
                 if w4a8 {
                     linear::select::quantized(
@@ -1191,10 +1255,10 @@ pub fn moe_mega() -> Rule {
             let hidden = linear::glu(
                 &packed,
                 GluAct::Swiglu,
-                Some(p.u32("intermediate")),
+                Some((W / 2) as u32),
                 None,
                 first.then_some(&weights),
-                clamped.then(|| p.f32("limit")),
+                clamped.then_some(7.0),
             );
             p.name("hidden", &hidden);
             let routed = select_of(&hidden, "down");
@@ -1231,9 +1295,11 @@ pub fn moe_experts() -> Rule {
         .flat_map(|s| (0..3).map(move |d| (s, d)))
         .chain([(3, 3), (4, 4)]);
     for (select, down) in legs {
-        for glu in 0..6 {
+        for glu in 0..7 {
             for (gated, normed) in [(true, false), (false, false), (false, true)] {
                 alternatives.push(template(move |p| {
+                    p.free("width");
+                    p.free("value");
                     let x = p.rows("x", W);
                     let routes = p.value(
                         "routes",
@@ -1242,7 +1308,8 @@ pub fn moe_experts() -> Rule {
                             dtype: Dtype::I32,
                         },
                     );
-                    let top_k = p.u32("top_k");
+                    let top_k = W as u32;
+                    p.free("top_k");
                     let select_of = |x: &poem::Value,
                                      bank: &'static str,
                                      bias: &'static str,
@@ -1277,7 +1344,7 @@ pub fn moe_experts() -> Rule {
                         0 => linear::glu(
                             &packed,
                             GluAct::Swiglu,
-                            Some(p.u32("intermediate")),
+                            Some((W / 2) as u32),
                             None,
                             None,
                             None,
@@ -1285,46 +1352,51 @@ pub fn moe_experts() -> Rule {
                         1 => linear::glu(
                             &packed,
                             GluAct::Swiglu,
-                            Some(p.u32("intermediate")),
+                            Some((W / 2) as u32),
                             None,
                             None,
-                            Some(p.f32("limit")),
+                            Some(7.0),
                         ),
                         3 => linear::glu(
                             &packed,
                             GluAct::GegluTanh,
-                            Some(p.u32("intermediate")),
+                            Some((W / 2) as u32),
                             None,
                             None,
                             None,
                         ),
-                        4 => {
-                            // Kimi-K3's SiTU, its up cap whatever it holds.
-                            p.free("up_cap");
-                            linear::glu(
-                                &packed,
-                                GluAct::Situ {
-                                    beta: p.f32("beta"),
-                                    up_cap: None,
-                                },
-                                Some(p.u32("intermediate")),
-                                None,
-                                None,
-                                None,
-                            )
-                        }
+                        4 => linear::glu(
+                            &packed,
+                            GluAct::Situ {
+                                beta: 2.0,
+                                up_cap: None,
+                            },
+                            Some((W / 2) as u32),
+                            None,
+                            None,
+                            None,
+                        ),
+                        6 => linear::glu(
+                            &packed,
+                            GluAct::Situ {
+                                beta: 2.0,
+                                up_cap: Some(10.0),
+                            },
+                            Some((W / 2) as u32),
+                            None,
+                            None,
+                            None,
+                        ),
                         // Nemotron-H's ungated experts: the select's rows
                         // are the up rows alone.
                         5 => linear::relu2(&packed),
                         _ => linear::glu(
                             &packed,
-                            GluAct::SwigluAlpha {
-                                alpha: p.f32("alpha"),
-                            },
-                            Some(p.u32("intermediate")),
+                            GluAct::SwigluAlpha { alpha: 1.702 },
+                            Some((W / 2) as u32),
                             None,
                             None,
-                            Some(p.f32("limit")),
+                            Some(7.0),
                         ),
                     };
                     p.name("hidden", &hidden);
@@ -1365,6 +1437,8 @@ pub fn moe_experts() -> Rule {
     // before the down leg quantizes them, and the routes are summed plainly
     // with the shared expert's row added.
     alternatives.push(template(|p| {
+        p.free("width");
+        p.free("value");
         let x = p.rows("x", W);
         let routes = p.value(
             "routes",
@@ -1373,7 +1447,8 @@ pub fn moe_experts() -> Rule {
                 dtype: Dtype::I32,
             },
         );
-        let top_k = p.u32("top_k");
+        let top_k = W as u32;
+        p.free("top_k");
         let packed =
             linear::select::quantized(&x, &p.weight_at("bank", [W, W, W], W4A8), &routes, top_k);
         p.name("packed", &packed);
@@ -1387,10 +1462,10 @@ pub fn moe_experts() -> Rule {
         let hidden = linear::glu(
             &packed,
             GluAct::Swiglu,
-            Some(p.u32("intermediate")),
+            Some((W / 2) as u32),
             None,
             Some(&weights),
-            Some(p.f32("limit")),
+            Some(7.0),
         );
         p.name("hidden", &hidden);
         let routed = linear::select::quantized(
@@ -1415,6 +1490,8 @@ pub fn moe_select_glu() -> Rule {
     for select in 0..3 {
         for glu in 0..5 {
             alternatives.push(template(|p| {
+                p.free("width");
+                p.free("value");
                 let x = p.rows("x", W);
                 let bank = p.weight("bank", [W, W, W]);
                 let routes = p.value(
@@ -1424,7 +1501,8 @@ pub fn moe_select_glu() -> Rule {
                         dtype: Dtype::I32,
                     },
                 );
-                let top_k = p.u32("top_k");
+                let top_k = W as u32;
+                p.free("top_k");
                 let packed = match select {
                     0 => linear::select::plain(&x, &bank, &routes, top_k),
                     1 => {
@@ -1438,7 +1516,7 @@ pub fn moe_select_glu() -> Rule {
                     0 => linear::glu(
                         &packed,
                         GluAct::Swiglu,
-                        Some(p.u32("intermediate")),
+                        Some((W / 2) as u32),
                         None,
                         None,
                         None,
@@ -1446,28 +1524,26 @@ pub fn moe_select_glu() -> Rule {
                     1 => linear::glu(
                         &packed,
                         GluAct::Swiglu,
-                        Some(p.u32("intermediate")),
+                        Some((W / 2) as u32),
                         None,
                         None,
-                        Some(p.f32("limit")),
+                        Some(7.0),
                     ),
                     3 => linear::glu(
                         &packed,
                         GluAct::GegluTanh,
-                        Some(p.u32("intermediate")),
+                        Some((W / 2) as u32),
                         None,
                         None,
                         None,
                     ),
                     _ => linear::glu(
                         &packed,
-                        GluAct::SwigluAlpha {
-                            alpha: p.f32("alpha"),
-                        },
-                        Some(p.u32("intermediate")),
+                        GluAct::SwigluAlpha { alpha: 1.702 },
+                        Some((W / 2) as u32),
                         None,
                         None,
-                        Some(p.f32("limit")),
+                        Some(7.0),
                     ),
                 };
                 p.export("y", &y);
@@ -1485,10 +1561,12 @@ pub fn matmul_glu(acts: &[GluAct]) -> Rule {
     let alternatives: Vec<Template> = acts
         .iter()
         .map(|&act| {
-            template(|p| {
+            template(move |p| {
+                p.free("width");
+                p.free("value");
                 let packed = linear::matmul(&p.rows("act", W), &p.weight("w", [2 * W, W]));
                 p.name("packed", &packed);
-                let y = linear::glu(&packed, act, Some(p.u32("intermediate")), None, None, None);
+                let y = linear::glu(&packed, act, Some(W as u32), None, None, None);
                 p.export("y", &y);
             })
         })

@@ -192,7 +192,7 @@ impl Run<'_> {
             quant: None,
             logits: false,
         })?;
-        self.linear(&Linear::Glu {
+        self.glu_op(&poem_ir::GluMatch {
             packed: Some(packed),
             gate: None,
             up: None,
@@ -363,9 +363,6 @@ impl Run<'_> {
             Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
                 self.linear_matmul(op)
             }
-            Linear::Glu { .. } => {
-                self.linear_activation(op)
-            }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::MoeSelect { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),
@@ -525,11 +522,10 @@ impl Run<'_> {
         }
     }
 
-    /// A gated or plain activation over a product: the GLU forms, GELU-tanh,
-    /// squared ReLU.
-    fn linear_activation(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    /// A gated activation over a product: all GLU forms.
+    pub(super) fn glu_op(&self, op: &poem_ir::GluMatch) -> Result<(), kernels_cuda::Error> {
         match op {
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 y,
@@ -548,7 +544,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 limit: Some(limit),
@@ -570,7 +566,7 @@ impl Run<'_> {
             }
             // An unclamped unit clamps at the largest finite f32, which keeps
             // every finite value.
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 limit,
@@ -591,7 +587,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 gate: Some(gate),
                 up: Some(up),
                 weights: Some(weights),
@@ -612,7 +608,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 weights: Some(weights),
@@ -633,7 +629,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 gate: Some(gate),
                 up: Some(up),
                 limit,
@@ -655,7 +651,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 gate: Some(gate),
                 up: Some(up),
                 limit,
@@ -676,7 +672,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 gate: Some(gate),
                 up: Some(up),
                 y,
@@ -697,7 +693,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 gate: Some(gate),
                 up: Some(up),
                 y,
@@ -716,7 +712,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 y,
@@ -735,7 +731,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 y,
@@ -757,8 +753,7 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            Linear::Glu { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            poem_ir::GluMatch { .. } => Err(kernels_cuda::Error::Unsupported { op: "linear.glu" }),
         }
     }
 

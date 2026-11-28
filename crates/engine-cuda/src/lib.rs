@@ -107,6 +107,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::moe_bias_sum(),
             rules::add_bias(),
             rules::gdn_gates(),
+            rules::glu(),
         ]
     });
 #[cfg(feature = "rocm")]
@@ -145,6 +146,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::moe_bias_sum(),
             rules::add_bias(),
             rules::gdn_gates(),
+            rules::glu(),
             rules::matmul_bias(),
             rules::matmul_swiglu_matmul(),
             rules::moe_experts(),
@@ -205,10 +207,7 @@ pub fn residual_norms(
 fn reads(op: &poem_ir::Operation) -> Reads {
     match op {
         poem_ir::Operation::Linear(
-            poem_ir::Linear::Glu {
-                weights: Some(_), ..
-            }
-            | poem_ir::Linear::MoeRoute {
+            poem_ir::Linear::MoeRoute {
                 score: poem_ir::RouteScore::Predict,
                 ..
             }

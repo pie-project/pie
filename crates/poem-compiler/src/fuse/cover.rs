@@ -215,12 +215,8 @@ fn cluster_and_attach_in_place(
         let len = c.span.end - c.span.start;
         c.span = start..(start + len);
     }
-    // Remap `uses.readers` in O(total reader edges) instead of rebuilding from scratch.
-    for readers in &mut uses.readers {
-        for r in readers.iter_mut() {
-            *r = new_pos[*r as usize];
-        }
-    }
+    // Remap `uses.readers` and `uses.trees` in place instead of rebuilding from scratch.
+    uses.permute(&order, &new_pos);
 
     let span = span_start..span_end;
     let cover_id = insert_cover(trace, uses, span, realization, explicit_io);

@@ -103,6 +103,20 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
         let mut run = vec![at];
         let mut next = at + 1;
         while next < count && next <= at + chain::REACH && run.len() <= chain::MAX_CHAIN {
+            if run.len() == 1
+                && !taken[next as usize]
+                && trace.nodes[next as usize].guard == trace.nodes[at as usize].guard
+                && let Some((len, _)) = glu_of(trace, next, &product)
+                && run.len() + len <= chain::MAX_CHAIN + 1
+                && (next..next + len as u32).all(|k| {
+                    !taken[k as usize]
+                        && trace.nodes[k as usize].guard == trace.nodes[at as usize].guard
+                })
+            {
+                run.extend(next..next + len as u32);
+                next += len as u32;
+                continue;
+            }
             if !taken[next as usize] && joins(trace, &run, next, &product) {
                 let mut ins = Vec::new();
                 trace.nodes[next as usize].op.inputs(&mut ins);
@@ -294,23 +308,21 @@ fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
     })
 }
 
-/// The width of each half of the packed product `node`'s GLU reads, where
-/// it is one reading the product as its `[gate | up]` halves.
-fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<u32> {
-    match trace.nodes[node as usize].op {
-        Operation::Linear(Linear::Glu {
-            packed: Some(packed),
-            gate: None,
-            up: None,
-            weights: None,
-            limit: None,
-            intermediate,
-            ..
-        }) if packed == product.y && intermediate.checked_mul(2) == Some(product.rows) => {
-            Some(intermediate)
-        }
-        _ => None,
-    }
+/// The node count and half-width of the packed product `node`'s GLU, where
+/// `node` starts a packed pure-math GLU reading `product.y` as `[gate | up]`.
+fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<(usize, u32)> {
+    let (len, m) = poem_ir::decode_glu_prefix(&trace.nodes[node as usize..], &trace.values)?;
+    (m.packed == Some(product.y)
+        && m.weights.is_none()
+        && m.limit.is_none()
+        && m.intermediate.checked_mul(2) == Some(product.rows)
+        && matches!(
+            m.act,
+            poem_ir::GluAct::Swiglu
+                | poem_ir::GluAct::GegluTanh
+                | poem_ir::GluAct::Situ { .. }
+        ))
+    .then_some((len, m.intermediate))
 }
 
 /// The epilogue's width over `run` (a matmul then its ops) and its layout:
@@ -318,7 +330,7 @@ fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<u32> {
 /// reads it so.
 fn layout_of(trace: &Trace, run: &[u32], product: &Product) -> (u32, Layout) {
     match run.get(1).and_then(|&n| glu_of(trace, n, product)) {
-        Some(half) => (half, Layout::Packed(2)),
+        Some((_, half)) => (half, Layout::Packed(2)),
         None => (product.rows, Layout::Dense),
     }
 }
@@ -612,7 +624,11 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
     let epilogue = &run[1..];
     // A split's pieces: each value over one computed over the whole tile,
     // landing its piece.
-    let windows = windows_of(trace, run, product);
+    let windows = if parts == 1 {
+        windows_of(trace, run, product)
+    } else {
+        BTreeMap::new()
+    };
     // A KV append the run ends in: its k and v paged into the cache.
     let append = epilogue
         .iter()
@@ -698,9 +714,14 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                 }
             }
             Operation::Gather(Gather::SplitRows { x, left, right, .. }) => {
-                let whole = b.get(x)?;
-                for piece in [left, right] {
-                    b.of.insert(piece, whole);
+                if parts == 2 && x == product.y {
+                    b.of.insert(left, b.part(x, 0)?);
+                    b.of.insert(right, b.part(x, width)?);
+                } else {
+                    let whole = b.get(x)?;
+                    for piece in [left, right] {
+                        b.of.insert(piece, whole);
+                    }
                 }
             }
             Operation::Gather(Gather::SplitQGate {

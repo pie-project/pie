@@ -233,6 +233,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 "fused.residual_add"
                     | "fused.add_bias"
                     | "fused.gdn_gates"
+                    | "fused.glu"
                     | "fused.modulate"
                     | "fused.moe_bias_sum"
                     | "fused.moe_sigmoid_gate_add"

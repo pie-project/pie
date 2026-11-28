@@ -99,10 +99,14 @@ fn a_rotation_over_position_axes_lowers_with_its_positions_as_scalars() {
 #[test]
 fn a_gated_mlps_activation_lowers_over_its_packed_halves() {
     let trace = flux2_mini();
-    let at = first(&trace, |op| {
-        matches!(op, Operation::Linear(Linear::Glu { .. }))
-    });
-    let chain = lower_run(&trace, &[at]).expect("the activation lowers");
+    let (at, len) = (0..trace.nodes.len())
+        .find_map(|i| {
+            poem_ir::decode_glu_prefix(&trace.nodes[i..], &trace.values)
+                .map(|(l, _)| (i as u32, l as u32))
+        })
+        .expect("a glu activation in flux2_mini");
+    let run: Vec<u32> = (at..at + len).collect();
+    let chain = lower_run(&trace, &run).expect("the activation lowers");
     let reg = &chain.region;
     let w = reg.width as usize;
     assert_eq!(reg.params, vec![Shape::Row, Shape::Row]);

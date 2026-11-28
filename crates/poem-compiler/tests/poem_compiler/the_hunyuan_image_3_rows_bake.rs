@@ -308,20 +308,21 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
             quantized,
             "{deployment}: the routed banks are quantized on the flagship rows alone"
         );
-        let swiglus = plan
-            .nodes
-            .iter()
-            .filter(|node| {
+        let swiglus = (0..plan.nodes.len())
+            .filter(|&i| {
                 matches!(
-                    &node.op,
-                    Operation::Linear(Linear::Glu {
-                        packed: Some(_),
-                        gate: None,
-                        weights: None,
-                        limit: None,
-                        act: poem_ir::GluAct::Swiglu,
-                        ..
-                    })
+                    poem_ir::decode_glu_prefix(&plan.nodes[i..], &plan.values),
+                    Some((
+                        _,
+                        poem_ir::GluMatch {
+                            packed: Some(_),
+                            gate: None,
+                            weights: None,
+                            limit: None,
+                            act: poem_ir::GluAct::Swiglu,
+                            ..
+                        }
+                    ))
                 )
             })
             .count();

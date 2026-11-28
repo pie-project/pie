@@ -226,6 +226,19 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
         if is_weight(*x) && !is_weight(*y) && wx.is_some_and(|w| w > 1) {
             return Rule::Heads(Heads::of(&["y"], &[]));
         }
+        // MoE routed rows `[TokensTimes(k), W]` scaled by route weights `[Tokens, k]`.
+        if matches!(bin, BinaryOp::Mul)
+            && matches!(
+                (ty(*x), ty(*y)),
+                (
+                    Some(Ty::Tensor { shape: sx, .. }),
+                    Some(Ty::Tensor { shape: sy, .. }),
+                ) if matches!(sx.first(), Some(Dim::TokensTimes(_)))
+                    && matches!(sy.first(), Some(Dim::Tokens))
+            )
+        {
+            return Rule::Heads(Heads::of(&["x"], &[]));
+        }
         match bin {
             BinaryOp::Mul => {
                 if wx == Some(1) && wy != Some(1) {
@@ -262,15 +275,6 @@ pub(super) fn rule(op: &Operation) -> Rule {
             NormAxis::Row => Rule::Norm,
             NormAxis::Head(_) => Rule::Heads(Heads::of(&["x"], &[])),
             NormAxis::Group(_) => Rule::Whole,
-        };
-    }
-    // A gated unit splits with its columns, packed or as two planes; one of
-    // routed rows scales each row by its route's weight, which every rank
-    // reads whole.
-    if let Operation::Linear(Linear::Glu { packed, .. }) = op {
-        return match packed {
-            Some(_) => Rule::Heads(Heads::of(&["packed"], &["intermediate"])),
-            None => Rule::Heads(Heads::of(&["gate", "up"], &["intermediate"])),
         };
     }
     // A scale (the identity times a scalar) is linear in what it scales.

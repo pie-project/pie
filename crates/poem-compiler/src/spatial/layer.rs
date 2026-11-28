@@ -555,6 +555,12 @@ impl Body<'_, '_> {
     }
 
     fn node(&mut self, at: usize) -> R<()> {
+        if self.glu.is_none()
+            && let Some((_, m)) =
+                poem_ir::decode_glu_prefix(&self.r.trace.nodes[at..], &self.r.trace.values)
+        {
+            self.glu = Some(m.act);
+        }
         let node = &self.r.trace.nodes[at];
         let (mut ins, mut outs) = (Vec::new(), Vec::new());
         node.op.inputs(&mut ins);
@@ -687,10 +693,6 @@ impl Body<'_, '_> {
                         | "elemwise.unary"
                 ) =>
             {
-                self.elementwise(op, &acts, &outs)
-            }
-            Operation::Linear(Linear::Glu { act, .. }) => {
-                self.glu = Some(*act);
                 self.elementwise(op, &acts, &outs)
             }
             Operation::Linear(Linear::MoeRoute { .. } | Linear::MoeCombine { .. }) => {
@@ -905,7 +907,7 @@ mod tests {
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
             form(&p.bodies[0]),
-            "Rr1 Cr Mr1 Rc1 Cc X2 Mc1 Rr5 Cr Mr1 Rc1 Cc Mc1 Rr4"
+            "Rr1 Cr Mr1 Rc1 Cc X2 Mc1 Rr5 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
         assert_eq!(
             p.bodies[0].mixers().next(),
@@ -926,12 +928,12 @@ mod tests {
         let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
-            "Rr1 Cr Mr2 Cc X21 Mc1 Rr5 Cr Mr1 Rc1 Cc Mc1 Rr4"
+            "Rr1 Cr Mr2 Cc X21 Mc1 Rr5 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
-            "Rr1 Cr Mr1 Rc4 Cc X3 Mc1 Rr8 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
+            "Rr1 Cr Mr1 Rc4 Cc X3 Mc1 Rr8 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
         );
     }
 

@@ -107,7 +107,7 @@ pub fn shape(trace: &Trace) -> Vec<Param> {
 #[derive(Debug)]
 enum Form {
     /// Read by one gated unit as its gate (the first) and its up.
-    Glu { at: usize },
+    Glu,
     /// Read side by side, in the legs' order, by one concat (node `at`):
     /// the joined result is what it makes.
     Concat { at: usize },
@@ -271,28 +271,25 @@ fn subgroups(
         (legs.len() >= 2 && distinct.len() == legs.len() && legs.iter().all(|i| left.contains(i)))
             .then_some(legs)
     };
-    for (at, node) in trace.nodes.iter().enumerate() {
-        match &node.op {
-            Operation::Linear(Linear::Glu {
-                packed: None,
-                gate: Some(g),
-                up: Some(u),
-                ..
-            }) if read[g.0 as usize] == 1 && read[u.0 as usize] == 1 => {
-                if let Some(legs) = take(&left, &[*g, *u]) {
-                    left.retain(|i| !legs.contains(i));
-                    out.push((legs, Form::Glu { at }));
-                }
+    for at in 0..trace.nodes.len() {
+        if let Some((_, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+            && m.packed.is_none()
+            && let (Some(g), Some(u)) = (m.gate, m.up)
+            && read[g.0 as usize] == 1
+            && read[u.0 as usize] == 1
+        {
+            if let Some(legs) = take(&left, &[g, u]) {
+                left.retain(|i| !legs.contains(i));
+                out.push((legs, Form::Glu));
             }
-            Operation::Gather(Gather::ConcatCols { xs, .. })
-                if xs.iter().all(|x| read[x.0 as usize] == 1) =>
-            {
-                if let Some(legs) = take(&left, xs) {
-                    left.retain(|i| !legs.contains(i));
-                    out.push((legs, Form::Concat { at }));
-                }
-            }
-            _ => {}
+            continue;
+        }
+        if let Operation::Gather(Gather::ConcatCols { xs, .. }) = &trace.nodes[at].op
+            && xs.iter().all(|x| read[x.0 as usize] == 1)
+            && let Some(legs) = take(&left, xs)
+        {
+            left.retain(|i| !legs.contains(i));
+            out.push((legs, Form::Concat { at }));
         }
     }
     // Every leg left, when one cuts by more than one segment, is one
@@ -477,11 +474,12 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
                 continue;
             }
             let ((gate_bank, gate_bias, gate), (up_bank, up_bias, up)) = (at(0), at(1));
-            let glu = trace.nodes.iter().position(|n| {
-                matches!(&n.op, Operation::Linear(Linear::Glu { packed: None, gate: Some(g), up: Some(u), .. })
-                    if *g == gate && *u == up)
+            let glu = (0..trace.nodes.len()).find(|&at| {
+                poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values).is_some_and(
+                    |(_, m)| m.packed.is_none() && m.gate == Some(gate) && m.up == Some(up),
+                )
             });
-            let Some(glu) = glu.filter(|_| read[gate.0 as usize] == 1 && read[up.0 as usize] == 1)
+            let Some(_) = glu.filter(|_| read[gate.0 as usize] == 1 && read[up.0 as usize] == 1)
             else {
                 continue;
             };
@@ -521,7 +519,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
                     .collect(),
                 params: params.to_vec(),
                 nodes,
-                form: Form::Glu { at: glu },
+                form: Form::Glu,
                 axis: 1,
             });
             continue;
@@ -980,26 +978,16 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
             _ => y,
         };
         match group.form {
-            Form::Glu { at } => {
-                if let Operation::Linear(Linear::Glu {
-                    packed, gate, up, ..
-                }) = &mut trace.nodes[at].op
-                {
-                    *packed = Some(y);
-                    *gate = None;
-                    *up = None;
-                }
+            Form::Glu | Form::Split => {
+                let node = &trace.nodes[first];
+                let (guard, layer) = (node.guard.clone(), node.layer);
+                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard, layer);
             }
             Form::Concat { at } => {
                 if let Operation::Gather(Gather::ConcatCols { y: made, .. }) = &trace.nodes[at].op {
                     subst.insert(*made, y);
                 }
                 drop.insert(at);
-            }
-            Form::Split => {
-                let node = &trace.nodes[first];
-                let (guard, layer) = (node.guard.clone(), node.layer);
-                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard, layer);
             }
         }
         after.insert(first, extra);

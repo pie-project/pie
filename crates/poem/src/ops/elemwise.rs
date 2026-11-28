@@ -1046,6 +1046,12 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
                 panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
             }
         }
+        // MoE routed rows `[TokensTimes(k), W]` scaled by route weights `[Tokens, k]`.
+        ([Dim::TokensTimes(k), Dim::Const(wx)], [Dim::Tokens, Dim::Const(k2)])
+            if *k2 == u64::from(*k) =>
+        {
+            vec![Dim::TokensTimes(*k), Dim::Const(*wx)]
+        }
         // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
         ([rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)], [Dim::Tokens | Dim::Readouts, Dim::Const(wy)])
             if wx == wy =>

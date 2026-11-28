@@ -12,6 +12,159 @@ impl<B: Backend> DispatchLinear for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_slang::Error> {
+        match op {
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => kernels_slang::linear::glu::swiglu(
+                self.ctx,
+                self.tensor(*packed),
+                *intermediate,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit: Some(limit),
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => kernels_slang::linear::glu::swiglu_clamp(
+                self.ctx,
+                self.tensor(*packed),
+                *intermediate,
+                *limit,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit,
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => kernels_slang::linear::glu::swiglu_clamp_alpha(
+                self.ctx,
+                self.tensor(*packed),
+                *intermediate,
+                limit.unwrap_or(f32::MAX),
+                *alpha,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => kernels_slang::linear::glu::swiglu_clamp_split(
+                self.ctx,
+                self.tensor(*gate),
+                self.tensor(*up),
+                limit.unwrap_or(f32::MAX),
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => kernels_slang::linear::glu::swiglu_clamp_alpha_split(
+                self.ctx,
+                self.tensor(*gate),
+                self.tensor(*up),
+                limit.unwrap_or(f32::MAX),
+                *alpha,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => kernels_slang::linear::glu::situ_split(
+                self.ctx,
+                self.tensor(*gate),
+                self.tensor(*up),
+                *beta,
+                *up_cap,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => kernels_slang::linear::glu::geglu_tanh(
+                self.ctx,
+                self.tensor(*gate),
+                self.tensor(*up),
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => kernels_slang::linear::glu::geglu_tanh_packed(
+                self.ctx,
+                self.tensor(*packed),
+                *intermediate,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => kernels_slang::linear::glu::situ(
+                self.ctx,
+                self.tensor(*packed),
+                *intermediate,
+                *beta,
+                *up_cap,
+                self.tensor(*y),
+            ),
+            poem_ir::GluMatch { .. } => {
+                Err(kernels_slang::Error::Unsupported { op: "linear.glu" })
+            }
+        }
+    }
+
     /// The logits of a bank cut by its rows (`Run::bank_pieces`): each run
     /// of rows lands its columns in the logits room, then the runs take
     /// their columns of `y` side by side.
@@ -155,124 +308,6 @@ impl<B: Backend> Run<'_, B> {
                 },
             },
 
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => kernels_slang::linear::glu::swiglu(
-                self.ctx,
-                self.tensor(*packed),
-                *intermediate,
-                self.tensor(*y),
-            ),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit: Some(limit),
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => kernels_slang::linear::glu::swiglu_clamp(
-                self.ctx,
-                self.tensor(*packed),
-                *intermediate,
-                *limit,
-                self.tensor(*y),
-            ),
-            // An unclamped unit clamps at the largest finite f32, which keeps
-            // every finite value (a shader may assume no infinity).
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit,
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => kernels_slang::linear::glu::swiglu_clamp_alpha(
-                self.ctx,
-                self.tensor(*packed),
-                *intermediate,
-                limit.unwrap_or(f32::MAX),
-                *alpha,
-                self.tensor(*y),
-            ),
-
-            // Legs the pack left apart: the packed forms over a gate and an
-            // up plane, an unclamped SwiGLU clamped at the largest finite f32.
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => kernels_slang::linear::glu::swiglu_clamp_split(
-                self.ctx,
-                self.tensor(*gate),
-                self.tensor(*up),
-                limit.unwrap_or(f32::MAX),
-                self.tensor(*y),
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => kernels_slang::linear::glu::swiglu_clamp_alpha_split(
-                self.ctx,
-                self.tensor(*gate),
-                self.tensor(*up),
-                limit.unwrap_or(f32::MAX),
-                *alpha,
-                self.tensor(*y),
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => kernels_slang::linear::glu::situ_split(
-                self.ctx,
-                self.tensor(*gate),
-                self.tensor(*up),
-                *beta,
-                *up_cap,
-                self.tensor(*y),
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => kernels_slang::linear::glu::geglu_tanh(
-                self.ctx,
-                self.tensor(*gate),
-                self.tensor(*up),
-                self.tensor(*y),
-            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             Linear::RelBias { .. }
@@ -291,22 +326,6 @@ impl<B: Backend> Run<'_, B> {
                 quant: Some(_),
                 ..
             }
-            | Linear::Glu {
-                packed: None,
-                gate: Some(_),
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            }
-            | Linear::Glu {
-                packed: Some(_),
-                gate: None,
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            }
             | Linear::MoeCombine {
                 weights: None,
                 shared: Some(_),
@@ -314,41 +333,6 @@ impl<B: Backend> Run<'_, B> {
             } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => kernels_slang::linear::glu::geglu_tanh_packed(
-                self.ctx,
-                self.tensor(*packed),
-                *intermediate,
-                self.tensor(*y),
-            ),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => kernels_slang::linear::glu::situ(
-                self.ctx,
-                self.tensor(*packed),
-                *intermediate,
-                *beta,
-                *up_cap,
-                self.tensor(*y),
-            ),
-
-            // The forms no builder makes.
-            Linear::Glu { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,

@@ -341,27 +341,21 @@ fn routes_return(
     // a gate's and an up's, into the GLU; the down select out of it.
     let mut selects = Vec::new();
     let mut glu = None;
-    for node in &lowered.nodes[at..] {
-        match node.op {
-            Operation::Linear(Linear::MoeSelect {
-                x, bank, routes, y, ..
-            }) if routes == local => {
-                let Def::Weight(p) = lowered.values[bank.0 as usize].def else {
-                    panic!("a bank is a weight");
-                };
-                selects.push((x, y, &lowered.params[p as usize].name));
-            }
-            Operation::Linear(Linear::Glu {
-                packed,
-                gate,
-                up,
-                intermediate,
-                y,
-                ..
-            }) if glu.is_none() && !selects.is_empty() => {
-                glu = Some((packed, gate, up, intermediate as usize, y));
-            }
-            _ => {}
+    for i in at..lowered.nodes.len() {
+        if let Operation::Linear(Linear::MoeSelect {
+            x, bank, routes, y, ..
+        }) = lowered.nodes[i].op
+            && routes == local
+        {
+            let Def::Weight(p) = lowered.values[bank.0 as usize].def else {
+                panic!("a bank is a weight");
+            };
+            selects.push((x, y, &lowered.params[p as usize].name));
+        } else if glu.is_none()
+            && !selects.is_empty()
+            && let Some((_, m)) = poem_ir::decode_glu_prefix(&lowered.nodes[i..], &lowered.values)
+        {
+            glu = Some((m.packed, m.gate, m.up, m.intermediate as usize, m.y));
         }
     }
     let (packed, gate, up, inter, glu_out) = glu.expect("the last layer's experts gate");

@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, NormAxis, NormWeight,
+    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, NormAxis, NormWeight,
     Operands, Operation, ReduceAxis, ReduceOp, RopeForm, Trace, Turn, Ty, UnaryOp,
     ValueId,
 };
@@ -474,15 +474,11 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
 /// two halves.
 fn reads_with(op: &Operation, width: u32, explicit: bool) -> Vec<Read> {
     match op {
-        Operation::Linear(Linear::Glu {
-            packed: Some(packed),
-            gate: None,
-            up: None,
-            intermediate,
-            ..
-        }) if explicit => [0, *intermediate]
+        Operation::Gather(Gather::SplitRows {
+            x, width: split_w, ..
+        }) if explicit => [0, *split_w]
             .map(|from| Read {
-                value: *packed,
+                value: *x,
                 by: None,
                 from,
                 half: true,
@@ -657,27 +653,10 @@ fn lowers_explicitly(op: &Operation) -> bool {
         }) | Operation::Elemwise(Elemwise::Rope {
             turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Last { .. } | Turn::Yarn { .. },
             ..
-        }) | Operation::Linear(
-            Linear::Glu {
-                packed: Some(_),
-                gate: None,
-                up: None,
-                weights: None,
-                limit: None,
-                act: GluAct::Swiglu | GluAct::GegluTanh | GluAct::Situ { .. },
-                ..
-            } | Linear::Glu {
-                packed: None,
-                gate: Some(_),
-                up: Some(_),
-                weights: None,
-                limit: None,
-                act: GluAct::Swiglu | GluAct::GegluTanh,
-                ..
-            }
-        ) | Operation::Elemwise(
-            Elemwise::RmsnormGated { .. } | Elemwise::RmsnormGatedBy { .. },
-        )
+        }) | Operation::Gather(Gather::SplitRows { .. })
+            | Operation::Elemwise(
+                Elemwise::RmsnormGated { .. } | Elemwise::RmsnormGatedBy { .. },
+            )
     )
 }
 
@@ -1223,7 +1202,7 @@ impl Builder {
     }
 
     /// The part of `v`'s row from column `from`, a row of the region's.
-    fn part(&self, v: ValueId, from: u32) -> Option<u32> {
+    pub(super) fn part(&self, v: ValueId, from: u32) -> Option<u32> {
         self.parts.get(&(v, from)).copied()
     }
 
@@ -1302,87 +1281,20 @@ impl Builder {
                 self.set(*y, row);
                 Some(())
             }
-            Operation::Linear(linear) => self.linear(linear),
+            Operation::Gather(Gather::SplitRows {
+                x,
+                width,
+                left,
+                right,
+            }) if *width == self.width => {
+                let l = self.part(*x, 0)?;
+                let r = self.part(*x, self.width)?;
+                self.set(*left, l);
+                self.set(*right, r);
+                Some(())
+            }
             _ => None,
         }
-    }
-
-    /// A product's activations, each pointwise over its tile: a GLU of a
-    /// packed `[gate | up]` row's two halves (the row's parts, from column
-    /// 0 and from the width on), and the ungated ones. Only a contraction's
-    /// epilogue reads a product so (`fuse::anchor`); a chain lowers none.
-    fn linear(&mut self, op: &Linear) -> Option<()> {
-        match *op {
-            Linear::Glu {
-                packed: Some(packed),
-                gate: None,
-                up: None,
-                weights: None,
-                intermediate,
-                act,
-                limit: None,
-                y,
-            } if intermediate == self.width => {
-                let (gate, up) = (self.part(packed, 0)?, self.part(packed, self.width)?);
-                let gated = match act {
-                    GluAct::Swiglu => {
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, gate, s))
-                    }
-                    GluAct::GegluTanh => self.gelu_tanh(gate),
-                    // Kimi's SiTU: `beta tanh(gate / beta) sigmoid(gate)`, the up capped as
-                    // `cap tanh(up / cap)` where stated
-                    GluAct::Situ { beta, .. } if beta > 0.0 => {
-                        let (b, ib) = (self.konst(beta), self.konst(1.0 / beta));
-                        let gb = self.push(Op::Binary(Binary::Mul, gate, ib));
-                        let t = self.tanh(gb);
-                        let bt = self.push(Op::Binary(Binary::Mul, b, t));
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, bt, s))
-                    }
-                    _ => return None,
-                };
-                let up = match act {
-                    GluAct::Situ {
-                        up_cap: Some(cap), ..
-                    } if cap > 0.0 => {
-                        let (c, ic) = (self.konst(cap), self.konst(1.0 / cap));
-                        let uc = self.push(Op::Binary(Binary::Mul, up, ic));
-                        let t = self.tanh(uc);
-                        self.push(Op::Binary(Binary::Mul, c, t))
-                    }
-                    _ => up,
-                };
-                let out = self.push(Op::Binary(Binary::Mul, gated, up));
-                self.set(y, out);
-            }
-            // a GLU of its gate and up apart (a per-layer embedding's gate by the layer's
-            // row): the same, each read whole
-            Linear::Glu {
-                packed: None,
-                gate: Some(gate),
-                up: Some(up),
-                weights: None,
-                act,
-                limit: None,
-                y,
-                ..
-            } => {
-                let (gate, up) = (self.get(gate)?, self.get(up)?);
-                let gated = match act {
-                    GluAct::Swiglu => {
-                        let s = self.sigmoid(gate);
-                        self.push(Op::Binary(Binary::Mul, gate, s))
-                    }
-                    GluAct::GegluTanh => self.gelu_tanh(gate),
-                    _ => return None,
-                };
-                let out = self.push(Op::Binary(Binary::Mul, gated, up));
-                self.set(y, out);
-            }
-            _ => return None,
-        }
-        Some(())
     }
 
     fn elemwise(&mut self, trace: &Trace, e: &Elemwise) -> Option<()> {

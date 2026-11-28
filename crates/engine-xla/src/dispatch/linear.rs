@@ -19,6 +19,226 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_xla::Error> {
+        match op {
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let packed_v = l.read(self.tensor(*packed))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::swiglu(l.f(), packed_v, *intermediate, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit: Some(limit),
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let packed_v = l.read(self.tensor(*packed))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::swiglu_clamp(
+                    l.f(),
+                    packed_v,
+                    *intermediate,
+                    *limit,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit,
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let packed_v = l.read(self.tensor(*packed))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::swiglu_clamp_alpha(
+                    l.f(),
+                    packed_v,
+                    *intermediate,
+                    limit.unwrap_or(f32::MAX),
+                    *alpha,
+                    o_y.landing(),
+                )?;
+                if let Some(routes) = self.tiled_routes(*packed)
+                    && let Some(t) = self.tiled(*packed, routes)
+                {
+                    let rows = kernels_xla::tensor::Operand {
+                        val: t.rows,
+                        rows: u32::try_from(t.plan.rows()).unwrap_or(u32::MAX),
+                        width: u32::try_from(t.width).unwrap_or(u32::MAX),
+                        dtype: dtype::Dtype::Bf16,
+                    };
+                    let unit = linear::mlp::swiglu_clamp_alpha(
+                        l.f(),
+                        rows,
+                        *intermediate,
+                        limit.unwrap_or(f32::MAX),
+                        *alpha,
+                        kernels_xla::tensor::Landing {
+                            rows: rows.rows,
+                            width: *intermediate,
+                            dtype: dtype::Dtype::Bf16,
+                        },
+                    )?;
+                    let unit = l.f().convert(unit, kernels_xla::hlo::Elem::Bf16);
+                    let kept = linear::moe::retile(t, unit, i64::from(*intermediate));
+                    self.keep_tiled(*y, routes, kept);
+                }
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let up_v = l.read(self.tensor(*up))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::swiglu_split(l.f(), gate_v, up_v, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let up_v = l.read(self.tensor(*up))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::swiglu_clamp_alpha_split(
+                    l.f(),
+                    gate_v,
+                    up_v,
+                    limit.unwrap_or(f32::MAX),
+                    *alpha,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let up_v = l.read(self.tensor(*up))?;
+                let o_y = self.tensor(*y);
+                let v =
+                    linear::mlp::situ_split(l.f(), gate_v, up_v, *beta, *up_cap, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit: Some(limit),
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let up_v = l.read(self.tensor(*up))?;
+                let o_y = self.tensor(*y);
+                let v =
+                    linear::mlp::swiglu_clamp_split(l.f(), gate_v, up_v, *limit, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let up_v = l.read(self.tensor(*up))?;
+                let o_y = self.tensor(*y);
+                let from = l.tuning().glu_land_from;
+                let v = linear::mlp::geglu_tanh(l.f(), gate_v, up_v, o_y.landing())?;
+                let v = glu_landed(l.f(), v, o_y, from);
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let packed_v = l.read(self.tensor(*packed))?;
+                let o_y = self.tensor(*y);
+                let from = l.tuning().glu_land_from;
+                let v =
+                    linear::mlp::geglu_tanh_packed(l.f(), packed_v, *intermediate, o_y.landing())?;
+                let v = glu_landed(l.f(), v, o_y, from);
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let packed_v = l.read(self.tensor(*packed))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mlp::situ(
+                    l.f(),
+                    packed_v,
+                    *intermediate,
+                    *beta,
+                    *up_cap,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
+            poem_ir::GluMatch { .. } => Err(kernels_xla::Error::Unsupported { op: "linear.glu" }),
+        }
+    }
+
     fn linear(&mut self, op: &Linear) -> Result<(), kernels_xla::Error> {
         match op {
             // A product that quantizes its activations runs only on CUDA's
@@ -32,22 +252,6 @@ impl Run<'_> {
                 bias: None,
                 quantized: true,
                 quant: Some(_),
-                ..
-            }
-            | Linear::Glu {
-                packed: None,
-                gate: Some(_),
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            }
-            | Linear::Glu {
-                packed: Some(_),
-                gate: None,
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
                 ..
             }
             | Linear::MoeCombine {
@@ -128,188 +332,6 @@ impl Run<'_> {
 
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::swiglu(l.f(), packed_v, *intermediate, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit: Some(limit),
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::swiglu_clamp(
-                    l.f(),
-                    packed_v,
-                    *intermediate,
-                    *limit,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
-            // An unclamped unit clamps at the largest finite f32, which keeps
-            // every finite value.
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit,
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::swiglu_clamp_alpha(
-                    l.f(),
-                    packed_v,
-                    *intermediate,
-                    limit.unwrap_or(f32::MAX),
-                    *alpha,
-                    o_y.landing(),
-                )?;
-                // The same unit over the rows in tile order, for the routed
-                // select that reads it next (the pair rows above then go
-                // unread, and XLA drops them).
-                if let Some(routes) = self.tiled_routes(*packed)
-                    && let Some(t) = self.tiled(*packed, routes)
-                {
-                    let rows = kernels_xla::tensor::Operand {
-                        val: t.rows,
-                        rows: u32::try_from(t.plan.rows()).unwrap_or(u32::MAX),
-                        width: u32::try_from(t.width).unwrap_or(u32::MAX),
-                        dtype: dtype::Dtype::Bf16,
-                    };
-                    let unit = linear::mlp::swiglu_clamp_alpha(
-                        l.f(),
-                        rows,
-                        *intermediate,
-                        limit.unwrap_or(f32::MAX),
-                        *alpha,
-                        kernels_xla::tensor::Landing {
-                            rows: rows.rows,
-                            width: *intermediate,
-                            dtype: dtype::Dtype::Bf16,
-                        },
-                    )?;
-                    let unit = l.f().convert(unit, kernels_xla::hlo::Elem::Bf16);
-                    let kept = linear::moe::retile(t, unit, i64::from(*intermediate));
-                    self.keep_tiled(*y, routes, kept);
-                }
-                l.land(o_y, v)
-            }),
-
-            // Legs the pack left apart: each packed form over a gate and an up
-            // plane.
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let up_v = l.read(self.tensor(*up))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::swiglu_split(l.f(), gate_v, up_v, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let up_v = l.read(self.tensor(*up))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::swiglu_clamp_alpha_split(
-                    l.f(),
-                    gate_v,
-                    up_v,
-                    limit.unwrap_or(f32::MAX),
-                    *alpha,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let up_v = l.read(self.tensor(*up))?;
-                let o_y = self.tensor(*y);
-                let v =
-                    linear::mlp::situ_split(l.f(), gate_v, up_v, *beta, *up_cap, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit: Some(limit),
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let up_v = l.read(self.tensor(*up))?;
-                let o_y = self.tensor(*y);
-                let v =
-                    linear::mlp::swiglu_clamp_split(l.f(), gate_v, up_v, *limit, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let up_v = l.read(self.tensor(*up))?;
-                let o_y = self.tensor(*y);
-                let from = l.tuning().glu_land_from;
-                let v = linear::mlp::geglu_tanh(l.f(), gate_v, up_v, o_y.landing())?;
-                let v = glu_landed(l.f(), v, o_y, from);
-                l.land(o_y, v)
-            }),
             Linear::RelBias {
                 x,
                 w,
@@ -364,49 +386,6 @@ impl Run<'_> {
                 l.land(o_weights, v1)?;
                 Ok(())
             }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_y = self.tensor(*y);
-                let from = l.tuning().glu_land_from;
-                let v =
-                    linear::mlp::geglu_tanh_packed(l.f(), packed_v, *intermediate, o_y.landing())?;
-                let v = glu_landed(l.f(), v, o_y, from);
-                l.land(o_y, v)
-            }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::situ(
-                    l.f(),
-                    packed_v,
-                    *intermediate,
-                    *beta,
-                    *up_cap,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
-
-            // The forms no builder makes.
-            Linear::Glu { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,

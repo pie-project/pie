@@ -848,40 +848,31 @@ impl DispatchFused for Run<'_> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // MatmulGlu: [Linear::Matmul, Linear::Glu]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Linear(Linear::Matmul {
-                        act,
-                        w,
-                        input_scales: None,
-                        scales: None,
-                        quant: None,
-                        logits: false,
-                        y: packed,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Linear(Linear::Glu {
-                        packed: Some(glu_in),
-                        gate: None,
-                        up: None,
-                        weights: None,
-                        intermediate,
-                        act: glu,
-                        limit: None,
-                        y,
-                    }),
-                ..
-            },
-        ] = nodes
-            && glu_in == packed
+        // MatmulGlu: [Linear::Matmul, Glu (packed)]
+        if nodes.len() >= 6
+            && let Operation::Linear(Linear::Matmul {
+                act,
+                w,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+                y: packed,
+            }) = &nodes[0].op
+            && let Some(poem_ir::GluMatch {
+                packed: Some(glu_in),
+                gate: None,
+                up: None,
+                weights: None,
+                intermediate,
+                act: glu,
+                limit: None,
+                y,
+            }) = poem_ir::decode_glu(&nodes[1..], self.values())
+            && glu_in == *packed
         {
             self.ctx().scope("fused.matmul_glu");
-            return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
+            return self.glu_gemm(*act, *w, intermediate, glu, y);
         }
         // ResidualAdd (4 nodes ungated; 6 or 7 nodes gated)
         if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
@@ -1136,16 +1127,12 @@ impl DispatchFused for Run<'_> {
             return Ok(true);
         }
         // MoeExperts: [MoeSelect, Glu, MoeSelect, MoeCombine] (+ optional 7-node MoeSigmoidGateAdd)
-        if let Some((select, glu, down, sum, gate_add)) = if nodes.len() == 4 || nodes.len() == 11 {
-            if let [
-                poem_ir::Node {
-                    op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(glu @ Linear::Glu { .. }),
-                    ..
-                },
+        if nodes.len() >= 8
+            && let Operation::Linear(select @ Linear::MoeSelect { .. }) = &nodes[0].op
+            && let Some((glu_len, glu)) = poem_ir::decode_glu_prefix(&nodes[1..], self.values())
+            && let tail = &nodes[1 + glu_len..]
+            && (tail.len() == 2 || tail.len() == 9)
+            && let [
                 poem_ir::Node {
                     op: Operation::Linear(down @ Linear::MoeSelect { .. }),
                     ..
@@ -1154,41 +1141,42 @@ impl DispatchFused for Run<'_> {
                     op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
                     ..
                 },
-            ] = &nodes[0..4]
-            {
-                if nodes.len() == 4 {
-                    Some((select, glu, down, sum, None))
-                } else {
-                    decode_moe_sigmoid_gate_add(&nodes[4..11])
-                        .map(|ga| (select, glu, down, sum, Some(ga)))
-                }
+            ] = &tail[0..2]
+        {
+            let gate_add = if tail.len() == 2 {
+                Some(None)
             } else {
-                None
-            }
-        } else {
-            None
-        } {
-            self.ctx().scope("fused.moe_experts");
-            if self.moe_experts(select, glu, down, sum)? {
-                if let Some((routed, shared, gate, y)) = gate_add {
-                    crate::lower::lower(self.ctx(), |l| {
-                        let routed_v = l.read(self.tensor(routed))?;
-                        let shared_v = l.read(self.tensor(shared))?;
-                        let gate_v = l.read(self.tensor(gate))?;
-                        let o_y = self.tensor(y);
-                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
-                            l.f(),
-                            routed_v,
-                            shared_v,
-                            gate_v,
-                            o_y.landing(),
-                        )?;
-                        l.land(o_y, v)
-                    })
-                    .map_err(crate::error::kernel)?;
+                decode_moe_sigmoid_gate_add(&tail[2..9]).map(Some)
+            };
+            if let Some(gate_add) = gate_add {
+                self.ctx().scope("fused.moe_experts");
+                if self.moe_experts(select, &glu, down, sum)? {
+                    if let Some((routed, shared, gate, y)) = gate_add {
+                        crate::lower::lower(self.ctx(), |l| {
+                            let routed_v = l.read(self.tensor(routed))?;
+                            let shared_v = l.read(self.tensor(shared))?;
+                            let gate_v = l.read(self.tensor(gate))?;
+                            let o_y = self.tensor(y);
+                            let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                                l.f(),
+                                routed_v,
+                                shared_v,
+                                gate_v,
+                                o_y.landing(),
+                            )?;
+                            l.land(o_y, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                    }
+                    return Ok(true);
                 }
-                return Ok(true);
             }
+        }
+        // Standalone GLU
+        if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
+            self.ctx().scope("fused.glu");
+            self.glu_op(&m).map_err(crate::error::kernel)?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1482,7 +1470,7 @@ impl Run<'_> {
     fn moe_experts(
         &mut self,
         select: &Linear,
-        glu: &Linear,
+        glu: &poem_ir::GluMatch,
         down: &Linear,
         sum: &Linear,
     ) -> Result<bool, KernelError> {
@@ -1504,7 +1492,7 @@ impl Run<'_> {
         else {
             return Ok(false);
         };
-        let Linear::Glu {
+        let poem_ir::GluMatch {
             packed: Some(glu_in),
             gate: None,
             up: None,

@@ -179,28 +179,21 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         // (its width the down bank's [E, H, I] last, below)
         (rnodes, a, 0, None, (b1, 0, 0), None, Act::Relu2)
     } else {
-        let glu = after(&|op| {
-            matches!(op, Operation::Linear(Linear::Glu { packed, gate, up, weights: None,
-                limit: None, .. })
-                if *packed == Some(y1) || (*gate == Some(y1) && up.is_some()))
-        })
-        .ok_or_else(|| refuse("activates its experts by no plain gated unit"))?;
-        let Operation::Linear(Linear::Glu {
-            packed,
-            up,
-            intermediate,
-            act,
-            y: a,
-            ..
-        }) = &trace.nodes[glu as usize].op
-        else {
-            unreachable!()
-        };
-        let i = *intermediate;
-        let (gate_half, up_half, s_up) = if packed.is_some() {
+        let (glu_at, glu_len, m) = (s1 as usize + 1..trace.nodes.len())
+            .find_map(|at| {
+                let (len, m) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)?;
+                (m.weights.is_none()
+                    && m.limit.is_none()
+                    && (m.packed == Some(y1) || (m.gate == Some(y1) && m.up.is_some())))
+                .then_some((at, len, m))
+            })
+            .ok_or_else(|| refuse("activates its experts by no plain gated unit"))?;
+        let i = m.intermediate;
+        let a = m.y;
+        let (gate_half, up_half, s_up) = if m.packed.is_some() {
             ((b1, 2 * i, 0), (b1, 2 * i, i), None)
         } else {
-            let u = up.ok_or_else(|| refuse("activates no up"))?;
+            let u = m.up.ok_or_else(|| refuse("activates no up"))?;
             let su = after(&|op| {
                 plain(op, *routes)
                     && matches!(op, Operation::Linear(Linear::MoeSelect { x: sx, y, .. })
@@ -210,12 +203,13 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
             let (_, b2, _) = select(su);
             ((b1, i, 0), (b2, i, 0), Some(su))
         };
-        let act = match act {
+        let act = match m.act {
             poem_ir::GluAct::Swiglu => Act::Silu,
             poem_ir::GluAct::GegluTanh => Act::GeluTanh,
             a => return Err(refuse(&format!("activates its experts by {a:?}"))),
         };
-        (vec![glu], *a, i, Some(gate_half), up_half, s_up, act)
+        let gnodes: Vec<u32> = (glu_at..glu_at + glu_len).map(|n| n as u32).collect();
+        (gnodes, a, i, Some(gate_half), up_half, s_up, act)
     };
     let s2 = after(&|op| {
         plain(op, *routes)

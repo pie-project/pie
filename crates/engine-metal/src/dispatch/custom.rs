@@ -1203,53 +1203,50 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // MatmulSwigluMatmul: [Matmul(gate_up), Glu(Swiglu), Matmul(down)]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Linear(Linear::Matmul {
-                        act,
-                        w: gate_up,
-                        input_scales: None,
-                        scales: None,
-                        quant: None,
-                        logits: false,
-                        y: packed,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Linear(Linear::Glu {
-                        packed: Some(p),
-                        gate: None,
-                        up: None,
-                        weights: None,
-                        intermediate,
-                        act: GluAct::Swiglu,
-                        limit: None,
-                        y: h,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Linear(Linear::Matmul {
-                        act: down_act,
-                        w: down,
-                        input_scales: None,
-                        scales: None,
-                        quant: None,
-                        logits: false,
-                        y,
-                    }),
-                ..
-            },
-        ] = nodes
-            && p == packed
-            && down_act == h
+        // MatmulSwigluMatmul: [Matmul(gate_up), Glu(Swiglu, packed), Matmul(down)]
+        if nodes.len() >= 7
+            && let Operation::Linear(Linear::Matmul {
+                act,
+                w: gate_up,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+                y: packed,
+            }) = &nodes[0].op
+            && let Some((
+                glu_len,
+                poem_ir::GluMatch {
+                    packed: Some(p),
+                    gate: None,
+                    up: None,
+                    weights: None,
+                    intermediate,
+                    act: GluAct::Swiglu,
+                    limit: None,
+                    y: h,
+                },
+            )) = poem_ir::decode_glu_prefix(&nodes[1..], self.values())
+            && 1 + glu_len + 1 == nodes.len()
+            && let Operation::Linear(Linear::Matmul {
+                act: down_act,
+                w: down,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+                y,
+            }) = &nodes[1 + glu_len].op
+            && p == *packed
+            && *down_act == h
         {
-            let r = self.matmul_swiglu_matmul(*act, *gate_up, *down, *intermediate, *packed, *h, *y);
+            let r = self.matmul_swiglu_matmul(*act, *gate_up, *down, intermediate, *packed, h, *y);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standalone GLU
+        if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
+            let r = self.glu_op(&m);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }

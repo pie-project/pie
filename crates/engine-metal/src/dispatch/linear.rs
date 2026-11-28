@@ -77,7 +77,7 @@ impl Run<'_> {
                         table,
                         counters,
                     )?,
-                    None => self.linear(&Linear::Glu {
+                    None => self.glu_op(&poem_ir::GluMatch {
                         packed: Some(packed),
                         intermediate,
                         y: h,
@@ -106,6 +106,222 @@ impl Run<'_> {
     /// alone: `h` lands as the matmul and the swiglu land it, and the packed
     /// plane between them is left unwritten (nothing past the MLP reads it).
     /// False where they run as their own launches.
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_metal::Error> {
+        match op {
+            // The register chain's gate-up landed its SwiGLU already.
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } if self.tiles_swiglu(*packed, *y) => Ok(()),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => match self.chain_swiglu(*packed, *y)? {
+                Some((sorted_packed, sorted_h, perm)) => linear::mlp::swiglu_sorted(
+                    self.ctx(),
+                    sorted_packed,
+                    *intermediate,
+                    perm,
+                    sorted_h,
+                ),
+                None => match self.producer_table(*y)? {
+                    Some((table, counters)) => linear::mlp::swiglu_table(
+                        self.ctx(),
+                        self.tensor(*packed)?,
+                        *intermediate,
+                        self.tensor(*y)?,
+                        table,
+                        counters,
+                    ),
+                    None => linear::mlp::swiglu(
+                        self.ctx(),
+                        self.tensor(*packed)?,
+                        *intermediate,
+                        self.tensor(*y)?,
+                    ),
+                },
+            },
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit: Some(limit),
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => linear::mlp::swiglu_clamp(
+                self.ctx(),
+                self.tensor(*packed)?,
+                *intermediate,
+                *limit,
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit,
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => {
+                let limit = limit.unwrap_or(f32::MAX);
+                match self.chain_swiglu(*packed, *y)? {
+                    Some((sorted_packed, sorted_h, perm)) => {
+                        linear::mlp::swiglu_clamp_alpha_sorted(
+                            self.ctx(),
+                            sorted_packed,
+                            *intermediate,
+                            limit,
+                            *alpha,
+                            perm,
+                            sorted_h,
+                        )
+                    }
+                    None => linear::mlp::swiglu_clamp_alpha(
+                        self.ctx(),
+                        self.tensor(*packed)?,
+                        *intermediate,
+                        limit,
+                        *alpha,
+                        self.tensor(*y)?,
+                    ),
+                }
+            }
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => linear::mlp::swiglu_clamp_split(
+                self.ctx(),
+                self.tensor(*gate)?,
+                self.tensor(*up)?,
+                limit.unwrap_or(f32::MAX),
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => linear::mlp::swiglu_clamp_alpha_split(
+                self.ctx(),
+                self.tensor(*gate)?,
+                self.tensor(*up)?,
+                limit.unwrap_or(f32::MAX),
+                *alpha,
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => linear::mlp::situ_split(
+                self.ctx(),
+                self.tensor(*gate)?,
+                self.tensor(*up)?,
+                *beta,
+                *up_cap,
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => linear::mlp::geglu_tanh(
+                self.ctx(),
+                self.tensor(*gate)?,
+                self.tensor(*up)?,
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => match self.chain_swiglu(*packed, *y)? {
+                Some((sorted_packed, sorted_h, perm)) => match self.chain_sums()? {
+                    Some((sums, tile)) => linear::mlp::geglu_tanh_sorted_sums(
+                        self.ctx(),
+                        sorted_packed,
+                        *intermediate,
+                        perm,
+                        sorted_h,
+                        sums,
+                        tile,
+                    ),
+                    None => linear::mlp::geglu_tanh_sorted(
+                        self.ctx(),
+                        sorted_packed,
+                        *intermediate,
+                        perm,
+                        sorted_h,
+                    ),
+                },
+                None => linear::mlp::geglu_tanh_packed(
+                    self.ctx(),
+                    self.tensor(*packed)?,
+                    *intermediate,
+                    self.tensor(*y)?,
+                ),
+            },
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => linear::mlp::situ(
+                self.ctx(),
+                self.tensor(*packed)?,
+                *intermediate,
+                *beta,
+                *up_cap,
+                self.tensor(*y)?,
+            ),
+            poem_ir::GluMatch { .. } => Err(kernels_metal::Error::Unsupported { op: "linear.glu" }),
+        }
+    }
+
     fn coop_swiglu(
         &self,
         act: poem_ir::ValueId,
@@ -683,174 +899,6 @@ impl Run<'_> {
                 ),
             },
 
-            // The register chain's gate-up landed its SwiGLU already.
-            Linear::Glu {
-                packed: Some(packed),
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } if self.tiles_swiglu(*packed, *y) => Ok(()),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => match self.chain_swiglu(*packed, *y)? {
-                // The chain's gate-up rows sit sorted in the routed stack's
-                // output: the swiglu runs there and lands in its input.
-                Some((sorted_packed, sorted_h, perm)) => linear::mlp::swiglu_sorted(
-                    self.ctx(),
-                    sorted_packed,
-                    *intermediate,
-                    perm,
-                    sorted_h,
-                ),
-                None => {
-                    // The down projection on the register tile reads its
-                    // input table as the activation lays it.
-                    match self.producer_table(*y)? {
-                        Some((table, counters)) => linear::mlp::swiglu_table(
-                            self.ctx(),
-                            self.tensor(*packed)?,
-                            *intermediate,
-                            self.tensor(*y)?,
-                            table,
-                            counters,
-                        ),
-                        None => linear::mlp::swiglu(
-                            self.ctx(),
-                            self.tensor(*packed)?,
-                            *intermediate,
-                            self.tensor(*y)?,
-                        ),
-                    }
-                }
-            },
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit: Some(limit),
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => linear::mlp::swiglu_clamp(
-                self.ctx(),
-                self.tensor(*packed)?,
-                *intermediate,
-                *limit,
-                self.tensor(*y)?,
-            ),
-            // An unclamped unit clamps at the largest finite f32, which keeps
-            // every finite value (a fast-math shader may assume no infinity).
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit,
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => {
-                let limit = limit.unwrap_or(f32::MAX);
-                match self.chain_swiglu(*packed, *y)? {
-                    Some((sorted_packed, sorted_h, perm)) => {
-                        linear::mlp::swiglu_clamp_alpha_sorted(
-                            self.ctx(),
-                            sorted_packed,
-                            *intermediate,
-                            limit,
-                            *alpha,
-                            perm,
-                            sorted_h,
-                        )
-                    }
-                    None => linear::mlp::swiglu_clamp_alpha(
-                        self.ctx(),
-                        self.tensor(*packed)?,
-                        *intermediate,
-                        limit,
-                        *alpha,
-                        self.tensor(*y)?,
-                    ),
-                }
-            }
-            // Legs the pack left apart: the packed forms over a gate and an
-            // up plane, an unclamped SwiGLU clamped at the largest finite f32.
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => linear::mlp::swiglu_clamp_split(
-                self.ctx(),
-                self.tensor(*gate)?,
-                self.tensor(*up)?,
-                limit.unwrap_or(f32::MAX),
-                self.tensor(*y)?,
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => linear::mlp::swiglu_clamp_alpha_split(
-                self.ctx(),
-                self.tensor(*gate)?,
-                self.tensor(*up)?,
-                limit.unwrap_or(f32::MAX),
-                *alpha,
-                self.tensor(*y)?,
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => linear::mlp::situ_split(
-                self.ctx(),
-                self.tensor(*gate)?,
-                self.tensor(*up)?,
-                *beta,
-                *up_cap,
-                self.tensor(*y)?,
-            ),
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => linear::mlp::geglu_tanh(
-                self.ctx(),
-                self.tensor(*gate)?,
-                self.tensor(*up)?,
-                self.tensor(*y)?,
-            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             Linear::RelBias { .. }
@@ -869,22 +917,6 @@ impl Run<'_> {
                 quant: Some(_),
                 ..
             }
-            | Linear::Glu {
-                packed: None,
-                gate: Some(_),
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            }
-            | Linear::Glu {
-                packed: Some(_),
-                gate: None,
-                weights: Some(_),
-                limit: Some(_),
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            }
             | Linear::MoeCombine {
                 weights: None,
                 shared: Some(_),
@@ -892,61 +924,6 @@ impl Run<'_> {
             } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => match self.chain_swiglu(*packed, *y)? {
-                Some((sorted_packed, sorted_h, perm)) => match self.chain_sums()? {
-                    Some((sums, tile)) => linear::mlp::geglu_tanh_sorted_sums(
-                        self.ctx(),
-                        sorted_packed,
-                        *intermediate,
-                        perm,
-                        sorted_h,
-                        sums,
-                        tile,
-                    ),
-                    None => linear::mlp::geglu_tanh_sorted(
-                        self.ctx(),
-                        sorted_packed,
-                        *intermediate,
-                        perm,
-                        sorted_h,
-                    ),
-                },
-                None => linear::mlp::geglu_tanh_packed(
-                    self.ctx(),
-                    self.tensor(*packed)?,
-                    *intermediate,
-                    self.tensor(*y)?,
-                ),
-            },
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => linear::mlp::situ(
-                self.ctx(),
-                self.tensor(*packed)?,
-                *intermediate,
-                *beta,
-                *up_cap,
-                self.tensor(*y)?,
-            ),
-
-            // The forms no builder makes.
-            Linear::Glu { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,

@@ -395,124 +395,6 @@ impl Run<'_> {
             },
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    fan,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit: Some(limit),
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu_clamp(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    fan,
-                    *limit,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                limit: Some(limit),
-                y,
-                gate: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu_clamp_alpha(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    fan,
-                    *limit,
-                    *alpha,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                weights: Some(weights),
-                limit: Some(limit),
-                y,
-                packed: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu_clamp_split_routed(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    self.tensor(*up),
-                    self.tensor(*weights),
-                    fan,
-                    *limit,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                weights: Some(weights),
-                limit: Some(limit),
-                y,
-                gate: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                // Read back through e4m3 here, for the W4A8 select that
-                // would read it back.
-                #[cfg(feature = "cuda")]
-                if self.lands_read_back(*y)
-                    && linear::glu::swiglu_clamp_routed_e4m3(
-                        self.ctx(),
-                        self.tensor(*packed),
-                        *intermediate,
-                        self.tensor(*weights),
-                        fan,
-                        *limit,
-                        &mut self.tensor(*y),
-                    )?
-                {
-                    return Ok(());
-                }
-                linear::glu::swiglu_clamp_routed(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    self.tensor(*weights),
-                    fan,
-                    *limit,
-                    &mut self.tensor(*y),
-                )
-            }
             Linear::MoeCombine {
                 routed,
                 shared: Some(shared),
@@ -525,111 +407,6 @@ impl Run<'_> {
                 self.tensor(*shared),
                 &mut self.tensor(*y),
             ),
-            // Legs the pack left apart: an unclamped unit clamps at infinity,
-            // which keeps every finite value.
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::Swiglu,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu_clamp_split(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    self.tensor(*up),
-                    fan,
-                    limit.unwrap_or(f32::INFINITY),
-                    &mut self.tensor(*y),
-                )
-            }
-            // MiniMax's unit, its legs apart.
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                limit,
-                y,
-                packed: None,
-                weights: None,
-                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::swiglu_clamp_alpha_split(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    self.tensor(*up),
-                    fan,
-                    limit.unwrap_or(f32::INFINITY),
-                    *alpha,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                gate: Some(gate),
-                up: Some(up),
-                y,
-                packed: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::geglu_tanh(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    self.tensor(*up),
-                    fan,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::GegluTanh,
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::geglu_tanh_packed(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    fan,
-                    &mut self.tensor(*y),
-                )
-            }
-            Linear::Glu {
-                packed: Some(packed),
-                intermediate,
-                y,
-                gate: None,
-                weights: None,
-                limit: None,
-                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
-                ..
-            } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::situ(
-                    self.ctx(),
-                    self.tensor(*packed),
-                    *intermediate,
-                    fan,
-                    *beta,
-                    *up_cap,
-                    &mut self.tensor(*y),
-                )
-            }
-            // The forms no builder makes.
-            Linear::Glu { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -1133,6 +910,228 @@ impl Run<'_> {
         linear::glu::relu2(self.ctx(), self.tensor(x), fan, &mut self.tensor(y))
     }
 
+    pub(super) fn glu_op(&self, op: &poem_ir::GluMatch) -> Result<(), kernels_cuda::Error> {
+        match op {
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    fan,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit: Some(limit),
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu_clamp(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    fan,
+                    *limit,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                limit: Some(limit),
+                y,
+                gate: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu_clamp_alpha(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    fan,
+                    *limit,
+                    *alpha,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                weights: Some(weights),
+                limit: Some(limit),
+                y,
+                packed: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu_clamp_split_routed(
+                    self.ctx(),
+                    self.tensor(*gate),
+                    self.tensor(*up),
+                    self.tensor(*weights),
+                    fan,
+                    *limit,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                weights: Some(weights),
+                limit: Some(limit),
+                y,
+                gate: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                #[cfg(feature = "cuda")]
+                if self.lands_read_back(*y)
+                    && linear::glu::swiglu_clamp_routed_e4m3(
+                        self.ctx(),
+                        self.tensor(*packed),
+                        *intermediate,
+                        self.tensor(*weights),
+                        fan,
+                        *limit,
+                        &mut self.tensor(*y),
+                    )?
+                {
+                    return Ok(());
+                }
+                linear::glu::swiglu_clamp_routed(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    self.tensor(*weights),
+                    fan,
+                    *limit,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu_clamp_split(
+                    self.ctx(),
+                    self.tensor(*gate),
+                    self.tensor(*up),
+                    fan,
+                    limit.unwrap_or(f32::INFINITY),
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                limit,
+                y,
+                packed: None,
+                weights: None,
+                act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::swiglu_clamp_alpha_split(
+                    self.ctx(),
+                    self.tensor(*gate),
+                    self.tensor(*up),
+                    fan,
+                    limit.unwrap_or(f32::INFINITY),
+                    *alpha,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                gate: Some(gate),
+                up: Some(up),
+                y,
+                packed: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::geglu_tanh(
+                    self.ctx(),
+                    self.tensor(*gate),
+                    self.tensor(*up),
+                    fan,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::GegluTanh,
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::geglu_tanh_packed(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    fan,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Situ { beta, up_cap, .. },
+                ..
+            } => {
+                let fan = self.plane_fan(*y);
+                linear::glu::situ(
+                    self.ctx(),
+                    self.tensor(*packed),
+                    *intermediate,
+                    fan,
+                    *beta,
+                    *up_cap,
+                    &mut self.tensor(*y),
+                )
+            }
+            poem_ir::GluMatch { .. } => Err(kernels_cuda::Error::Unsupported { op: "linear.glu" }),
+        }
+    }
+
     pub(super) fn moe_sigmoid_gate_add_op(
         &mut self,
         ga: super::cover::MoeGateAddSpec,
@@ -1153,7 +1152,7 @@ impl Run<'_> {
     pub(super) fn select_glu(
         &mut self,
         select: &Linear,
-        glu: super::cover::GluOrRelu2<'_>,
+        glu: super::cover::GluOrRelu2,
     ) -> Result<bool, kernels_cuda::Error> {
         use super::cover::GluOrRelu2;
         use linear::gemm_sm100::Glu;
@@ -1170,7 +1169,7 @@ impl Run<'_> {
                 quant: Some(ActQuant::E4m3 { gran: 32 | 128 }),
                 ..
             },
-            GluOrRelu2::Glu(Linear::Glu {
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 gate: None,
@@ -1180,7 +1179,7 @@ impl Run<'_> {
                 ..
             }),
         ) = (select, glu)
-            && sy == packed
+            && *sy == packed
             && !linear::gemm_sm100::supported()
             && let Some((fp8, atoms)) = self.mxfp4_fp8_bank(*bank)
         {
@@ -1188,7 +1187,7 @@ impl Run<'_> {
             if route_t.rows * route_t.width >= self.ctx().tuning().mxfp4_fp8_from() {
                 let experts = self.planes(*bank).0.rows;
                 let x = self.tensor(*x);
-                let mut out = self.tensor(*y);
+                let mut out = self.tensor(y);
                 return linear::moe::select_fp8_w8a8_glu(
                     self.ctx(),
                     x,
@@ -1238,8 +1237,8 @@ impl Run<'_> {
         if linear::gemm_sm100::supported() && !self.ctx().tuning().moe_tc5() {
             return Ok(false);
         }
-        let (packed, y, glu) = match *glu {
-            Linear::Glu {
+        let (packed, y, glu) = match glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 gate: None,
@@ -1248,7 +1247,7 @@ impl Run<'_> {
                 act: poem_ir::GluAct::Swiglu,
                 ..
             } => (packed, y, Glu::Swiglu),
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 limit: Some(limit),
@@ -1257,7 +1256,7 @@ impl Run<'_> {
                 act: poem_ir::GluAct::Swiglu,
                 ..
             } => (packed, y, Glu::SwigluClamp { limit }),
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 limit: Some(limit),
@@ -1266,7 +1265,7 @@ impl Run<'_> {
                 act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
                 ..
             } => (packed, y, Glu::SwigluClampAlpha { limit, alpha }),
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 gate: None,
@@ -1275,7 +1274,7 @@ impl Run<'_> {
                 act: poem_ir::GluAct::GegluTanh,
                 ..
             } => (packed, y, Glu::GegluTanh),
-            Linear::Glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 gate: None,
@@ -1518,7 +1517,7 @@ impl Run<'_> {
     pub(super) fn moe_experts_or_fallback(
         &mut self,
         select: &Linear,
-        glu: super::cover::GluOrRelu2<'_>,
+        glu: super::cover::GluOrRelu2,
         down: &Linear,
         norm: Option<&poem_ir::Elemwise>,
         sum: &Linear,
@@ -1534,7 +1533,7 @@ impl Run<'_> {
         );
         let read_back = match (glu, down) {
             (
-                GluOrRelu2::Glu(Linear::Glu {
+                GluOrRelu2::Glu(poem_ir::GluMatch {
                     y: rows,
                     packed: Some(_),
                     gate: None,
@@ -1550,7 +1549,7 @@ impl Run<'_> {
                     quantized: true,
                     ..
                 },
-            ) if x == rows => Some(*rows),
+            ) if *x == rows => Some(rows),
             _ => None,
         };
         let apart = |me: &mut Self| -> Result<(), kernels_cuda::Error> {
@@ -1558,7 +1557,7 @@ impl Run<'_> {
                 if !me.select_glu(select, glu)? {
                     me.linear(select)?;
                     match glu {
-                        GluOrRelu2::Glu(op) => me.linear(op)?,
+                        GluOrRelu2::Glu(op) => me.glu_op(&op)?,
                         GluOrRelu2::Relu2 { x, y } => me.relu2_op(x, y)?,
                     }
                 }
@@ -1589,7 +1588,7 @@ impl Run<'_> {
     pub(super) fn moe_experts(
         &mut self,
         select: &Linear,
-        glu: super::cover::GluOrRelu2<'_>,
+        glu: super::cover::GluOrRelu2,
         down: &Linear,
         norm: Option<&poem_ir::Elemwise>,
         sum: &Linear,
@@ -1619,7 +1618,7 @@ impl Run<'_> {
         // DeepSeek's form: the route weights scale the GLU's rows before the
         // down leg, and the routes sum plainly with the shared row added.
         if let (
-            GluOrRelu2::Glu(Linear::Glu {
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 weights: Some(weights),
@@ -1638,8 +1637,6 @@ impl Run<'_> {
             },
         ) = (glu, sum)
         {
-            let (packed, intermediate, weights, limit, hidden) =
-                (*packed, *intermediate, *weights, *limit, *hidden);
             let (summed, shared, y) = (*summed, *shared, *y);
             if gate_add.is_some() || normed.is_some() {
                 return Ok(false);
@@ -1666,7 +1663,7 @@ impl Run<'_> {
             return linear::moe::experts_weighted_first(self.ctx(), m, shared, &mut out, tables);
         }
         let (packed, hidden, intermediate, glu) = match glu {
-            GluOrRelu2::Glu(Linear::Glu {
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1675,8 +1672,8 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            }) => (*packed, *y, *intermediate, Glu::Swiglu),
-            GluOrRelu2::Glu(Linear::Glu {
+            }) => (packed, y, intermediate, Glu::Swiglu),
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1685,8 +1682,8 @@ impl Run<'_> {
                 weights: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            }) => (*packed, *y, *intermediate, Glu::SwigluClamp { limit: *limit }),
-            GluOrRelu2::Glu(Linear::Glu {
+            }) => (packed, y, intermediate, Glu::SwigluClamp { limit }),
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1696,15 +1693,12 @@ impl Run<'_> {
                 act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
                 ..
             }) => (
-                *packed,
-                *y,
-                *intermediate,
-                Glu::SwigluClampAlpha {
-                    limit: *limit,
-                    alpha: *alpha,
-                },
+                packed,
+                y,
+                intermediate,
+                Glu::SwigluClampAlpha { limit, alpha },
             ),
-            GluOrRelu2::Glu(Linear::Glu {
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1713,8 +1707,8 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::GegluTanh,
                 ..
-            }) => (*packed, *y, *intermediate, Glu::GegluTanh),
-            GluOrRelu2::Glu(Linear::Glu {
+            }) => (packed, y, intermediate, Glu::GegluTanh),
+            GluOrRelu2::Glu(poem_ir::GluMatch {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1724,11 +1718,11 @@ impl Run<'_> {
                 act: poem_ir::GluAct::Situ { beta, up_cap, .. },
                 ..
             }) => (
-                *packed,
-                *y,
-                *intermediate,
+                packed,
+                y,
+                intermediate,
                 Glu::Situ {
-                    beta: *beta,
+                    beta,
                     cap: up_cap.unwrap_or(0.0),
                 },
             ),
@@ -1795,7 +1789,7 @@ impl Run<'_> {
     pub(super) fn moe_mega(
         &mut self,
         select: &Linear,
-        glu: &Linear,
+        glu: &poem_ir::GluMatch,
         down: &Linear,
         sum: &Linear,
     ) -> Result<bool, kernels_cuda::Error> {
@@ -1807,7 +1801,7 @@ impl Run<'_> {
         if !linear::moe::mega_takes(self.ctx(), self.tensor(routes)) {
             return Ok(false);
         }
-        let Linear::Glu {
+        let poem_ir::GluMatch {
             packed: Some(packed),
             gate: None,
             up: None,

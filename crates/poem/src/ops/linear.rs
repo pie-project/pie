@@ -138,40 +138,71 @@ pub fn glu(
     weights: Option<&Value>,
     limit: Option<f32>,
 ) -> Value {
-    let r = x.rec();
-    let (packed, gate, intermediate, y) = match up {
+    use crate::ops::{elemwise, gather};
+    let (gate, up_val) = match up {
         None => {
             let intermediate =
                 intermediate.expect("a packed gated unit states its intermediate width");
-            let y = r.fresh(tensor(x.rows(), intermediate, x.dtype()));
-            (Some(x.id()), None, intermediate, y)
+            gather::split_rows(x, intermediate)
         }
-        Some(_) => {
+        Some(u) => {
             let width = u32::try_from(x.width()).expect("a gate plane is narrower than 2^32");
             assert!(
                 intermediate.is_none_or(|i| i == width),
                 "a gate plane {width} wide is its own intermediate width"
             );
-            (None, Some(x.id()), width, r.fresh(x.ty().clone()))
+            (x.clone(), u.clone())
         }
     };
-    let mut ins = vec![x];
-    ins.extend(up);
-    ins.extend(weights);
-    r.push(
-        Linear::Glu {
-            packed,
-            gate,
-            up: up.map(Value::id),
-            weights: weights.map(Value::id),
-            intermediate,
-            act: gating,
-            limit,
-            y: y.id(),
-        },
-        &ins,
-    );
-    y
+    let mut gf = elemwise::cast(&gate, Dtype::F32);
+    let mut uf = elemwise::cast(&up_val, Dtype::F32);
+    if let Some(lim) = limit {
+        let hi = elemwise::fill(&gf, lim);
+        gf = elemwise::min(&gf, &hi);
+        let lo = elemwise::fill(&uf, -lim);
+        let uf1 = elemwise::max(&uf, &lo);
+        uf = elemwise::min(&uf1, &hi);
+    }
+    let gated = match gating {
+        GluAct::Swiglu => elemwise::unary(&gf, poem_ir::UnaryOp::Silu),
+        GluAct::GegluTanh => elemwise::unary(&gf, poem_ir::UnaryOp::Gelu { tanh: true }),
+        GluAct::SwigluAlpha { alpha } => {
+            let a = elemwise::fill(&gf, alpha);
+            let ga = elemwise::mul(&gf, &a);
+            let s = elemwise::sigmoid(&ga);
+            elemwise::mul(&gf, &s)
+        }
+        GluAct::Situ { beta, .. } => {
+            let b = elemwise::fill(&gf, beta);
+            let ib = elemwise::fill(&gf, 1.0 / beta);
+            let gb = elemwise::mul(&gf, &ib);
+            let t = elemwise::tanh(&gb);
+            let bt = elemwise::mul(&b, &t);
+            let s = elemwise::sigmoid(&gf);
+            elemwise::mul(&bt, &s)
+        }
+    };
+    let up_eff = match gating {
+        GluAct::SwigluAlpha { .. } => {
+            let one = elemwise::fill(&uf, 1.0);
+            elemwise::add(&uf, &one)
+        }
+        GluAct::Situ {
+            up_cap: Some(cap), ..
+        } => {
+            let c = elemwise::fill(&uf, cap);
+            let ic = elemwise::fill(&uf, 1.0 / cap);
+            let uc = elemwise::mul(&uf, &ic);
+            let ut = elemwise::tanh(&uc);
+            elemwise::mul(&c, &ut)
+        }
+        _ => uf,
+    };
+    let mut prod = elemwise::mul(&gated, &up_eff);
+    if let Some(w) = weights {
+        prod = elemwise::mul(&prod, w);
+    }
+    elemwise::cast(&prod, x.dtype())
 }
 
 pub fn gelu_tanh(x: &Value) -> Value {

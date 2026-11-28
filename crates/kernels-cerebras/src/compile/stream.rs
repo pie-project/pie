@@ -83,6 +83,15 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
             continue;
         }
         let refuse = |what: String| format!("{name}: node {at}: {what}");
+        if glu.is_none()
+            && let Some((_, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+            && !matches!(m.act, poem_ir::GluAct::Situ { .. })
+        {
+            glu = Some((
+                m.intermediate,
+                crate::compile::target::act(&m.act).map_err(refuse)?,
+            ));
+        }
         match &node.op {
             Operation::Attn(Attn::Ragged {
                 mask,
@@ -188,20 +197,6 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
             }
             Operation::Elemwise(Elemwise::Layernorm { eps: e, .. }) => {
                 eps.get_or_insert(*e);
-            }
-            // (each MLP prints as its region does: the shape states the first, for the
-            // reading's description alone)
-            Operation::Linear(Linear::Glu {
-                intermediate, act, ..
-            }) if glu.is_none() => {
-                // (an activation the templates run none of, Kimi's SiTU, the regions print
-                // alone: the shape states no MLP)
-                if !matches!(act, poem_ir::GluAct::Situ { .. }) {
-                    glu = Some((
-                        *intermediate,
-                        crate::compile::target::act(act).map_err(refuse)?,
-                    ));
-                }
             }
             Operation::Linear(Linear::Matmul {
                 input_scales,

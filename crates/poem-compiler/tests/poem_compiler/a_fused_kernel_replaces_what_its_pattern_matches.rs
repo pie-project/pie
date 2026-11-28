@@ -176,10 +176,10 @@ fn a_dense_mlp_folds_into_one_op() {
     );
     assert_eq!(ops(&fused), ["fused.matmul_swiglu_matmul"]);
     let slice = fused.first_cover_nodes();
-    let poem_ir::Operation::Linear(poem_ir::Linear::Glu { intermediate, .. }) = &slice[1].op else {
+    let Some((_, glu)) = poem_ir::decode_glu_prefix(&slice[1..], &fused.trace.values) else {
         panic!("the second op of the cover is the glu");
     };
-    assert_eq!(*intermediate, 64);
+    assert_eq!(glu.intermediate, 64);
 }
 
 #[test]
@@ -197,7 +197,12 @@ fn a_dense_mlp_whose_intermediate_is_read_elsewhere_stays_apart() {
         ops(&fused),
         [
             "linear.matmul",
-            "linear.glu",
+            "gather.split_rows",
+            "elemwise.cast",
+            "elemwise.cast",
+            "elemwise.unary",
+            "elemwise.binary",
+            "elemwise.cast",
             "linear.matmul",
             "elemwise.act"
         ]

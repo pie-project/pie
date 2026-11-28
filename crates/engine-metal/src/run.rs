@@ -607,33 +607,31 @@ impl<'c> Run<'c> {
             });
         }
         self.chain.set(None);
-        let (packed, hidden) = match self.sole_reader(y).map(|n| &n.op) {
-            Some(Operation::Linear(
-                Linear::Glu {
+        let &[glu_at] = self.readers_of(y) else {
+            return Ok(Sorted::default());
+        };
+        let (packed, hidden) = match poem_ir::decode_glu_prefix(
+            &self.nodes[glu_at as usize..],
+            self.values,
+        ) {
+            Some((
+                _,
+                poem_ir::GluMatch {
                     packed: Some(packed),
                     y: hidden,
                     gate: None,
                     weights: None,
                     limit: None,
-                    act: poem_ir::GluAct::Swiglu,
+                    act: poem_ir::GluAct::Swiglu | poem_ir::GluAct::GegluTanh,
                     ..
                 }
-                | Linear::Glu {
+                | poem_ir::GluMatch {
                     packed: Some(packed),
                     y: hidden,
                     gate: None,
                     weights: None,
                     limit: Some(_),
                     act: poem_ir::GluAct::SwigluAlpha { .. },
-                    ..
-                }
-                | Linear::Glu {
-                    packed: Some(packed),
-                    y: hidden,
-                    gate: None,
-                    weights: None,
-                    limit: None,
-                    act: poem_ir::GluAct::GegluTanh,
                     ..
                 },
             )) => (packed, hidden),
@@ -648,7 +646,7 @@ impl<'c> Run<'c> {
             quantized: true,
             quant: None,
             ..
-        })) = self.sole_reader(*hidden).map(|n| &n.op)
+        })) = self.sole_reader(hidden).map(|n| &n.op)
         else {
             return Ok(Sorted::default());
         };
@@ -661,7 +659,7 @@ impl<'c> Run<'c> {
         else {
             return Ok(Sorted::default());
         };
-        if *packed != y || down_x != hidden || *down_routes != routes || folded != routed {
+        if packed != y || *down_x != hidden || *down_routes != routes || folded != routed {
             return Ok(Sorted::default());
         }
         let stack = |x: ValueId, bank: ValueId, y: ValueId| -> Ran<Option<(u32, u32)>> {
@@ -677,12 +675,12 @@ impl<'c> Run<'c> {
         let Some((padded, tile)) = stack(x, bank, y)? else {
             return Ok(Sorted::default());
         };
-        if stack(*hidden, *down_bank, *routed)? != Some((padded, tile)) {
+        if stack(hidden, *down_bank, *routed)? != Some((padded, tile)) {
             return Ok(Sorted::default());
         }
         let sums_tile = match self.routed_scratch()? {
             Some(scratch) => kernels_metal::linear::moe::mpp_sums_tile(
-                self.tensor(*hidden)?,
+                self.tensor(hidden)?,
                 self.planes(*down_bank)?,
                 self.tensor(*routed)?,
                 self.experts(routes),
@@ -695,7 +693,7 @@ impl<'c> Run<'c> {
             step: ChainStep::GateUp,
             routes,
             packed: y,
-            hidden: *hidden,
+            hidden,
             routed: *routed,
             padded,
             sums_tile,
@@ -821,16 +819,22 @@ impl<'c> Run<'c> {
         {
             return Ok(false);
         }
-        let Some(Operation::Linear(Linear::Glu {
-            packed: Some(packed),
-            intermediate,
-            y: hidden,
-            gate: None,
-            weights: None,
-            limit: None,
-            act: poem_ir::GluAct::Swiglu,
-            ..
-        })) = self.sole_reader(y).map(|n| &n.op)
+        let &[glu_at] = self.readers_of(y) else {
+            return Ok(false);
+        };
+        let Some((
+            _,
+            poem_ir::GluMatch {
+                packed: Some(packed),
+                intermediate,
+                y: hidden,
+                gate: None,
+                weights: None,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                ..
+            },
+        )) = poem_ir::decode_glu_prefix(&self.nodes[glu_at as usize..], self.values)
         else {
             return Ok(false);
         };
@@ -843,7 +847,7 @@ impl<'c> Run<'c> {
             quantized: true,
             quant: None,
             ..
-        })) = self.sole_reader(*hidden).map(|n| &n.op)
+        })) = self.sole_reader(hidden).map(|n| &n.op)
         else {
             return Ok(false);
         };
@@ -862,10 +866,10 @@ impl<'c> Run<'c> {
         else {
             return Ok(false);
         };
-        if *packed != y || down_x != hidden || *down_routes != routes || summed != routed {
+        if packed != y || *down_x != hidden || *down_routes != routes || summed != routed {
             return Ok(false);
         }
-        let inter = *intermediate;
+        let inter = intermediate;
         let (gate_up, down) = (self.planes(bank)?, self.planes(*down_bank)?);
         let columns = self.tensor(*routed)?.width;
         if self.tensor(y)?.width != 2 * inter
@@ -929,7 +933,7 @@ impl<'c> Run<'c> {
             step: TiledStep::GateUp,
             routes,
             packed: y,
-            hidden: *hidden,
+            hidden,
             routed: *routed,
             tiles,
             shared,
@@ -973,16 +977,27 @@ impl<'c> Run<'c> {
                 quant: None,
                 logits: false,
             }) => {
-                let Operation::Linear(Linear::Glu {
-                    packed: Some(p),
-                    intermediate,
-                    act: poem_ir::GluAct::Swiglu,
-                    y: h,
-                    ..
-                }) = &at(2)?.op
+                let glu_start = (fold_at + 2) as usize;
+                let (
+                    glu_len,
+                    poem_ir::GluMatch {
+                        packed: Some(p),
+                        intermediate,
+                        act: poem_ir::GluAct::Swiglu,
+                        y: h,
+                        ..
+                    },
+                ) = poem_ir::decode_glu_prefix(self.nodes.get(glu_start..)?, self.values)?
                 else {
                     return None;
                 };
+                if !self.nodes[glu_start..glu_start + glu_len]
+                    .iter()
+                    .all(|n| n.guard == fold.guard)
+                {
+                    return None;
+                }
+                let down_off = 2 + u32::try_from(glu_len).ok()?;
                 let Operation::Linear(Linear::Matmul {
                     act: da,
                     w: down,
@@ -991,14 +1006,15 @@ impl<'c> Run<'c> {
                     scales: None,
                     quant: None,
                     logits: false,
-                }) = &at(3)?.op
+                }) = &at(down_off)?.op
                 else {
                     return None;
                 };
-                if p != packed || da != h || !self.walks_in_turn(fold_at, fold_at + 5) {
+                let next = down_off + 1;
+                if p != *packed || *da != h || !self.walks_in_turn(fold_at, fold_at + next + 1) {
                     return None;
                 }
-                (*act, *gate_up, *down, *intermediate, *y, 4u32)
+                (*act, *gate_up, *down, intermediate, *y, next)
             }
             _ => return None,
         };

@@ -537,10 +537,7 @@ impl Reader<'_> {
 
 /// The nodes a row op's run may hold: the elementwise ops the root regions lower.
 fn rooted(op: &Operation) -> bool {
-    matches!(
-        op,
-        Operation::Elemwise(_) | Operation::Linear(Linear::Glu { .. })
-    )
+    matches!(op, Operation::Elemwise(_))
 }
 
 /// No step: the value it makes is columns of another (an adapter's correction is its product

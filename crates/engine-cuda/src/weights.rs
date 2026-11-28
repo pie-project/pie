@@ -1317,14 +1317,10 @@ impl Weights {
         };
         // A select whose product a GLU reads is a gate-up leg; the rest are
         // down legs, copied only where the profile says (`kernel.moe.mxfp4_bf16_down`).
-        let glu_in: std::collections::BTreeSet<_> = trace
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.op {
-                Operation::Linear(Linear::Glu {
-                    packed: Some(p), ..
-                }) => Some(*p),
-                _ => None,
+        let glu_in: std::collections::BTreeSet<_> = (0..trace.nodes.len())
+            .filter_map(|at| {
+                poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+                    .and_then(|(_, m)| m.packed)
             })
             .collect();
         let gate_up = |op: &Linear| match op {

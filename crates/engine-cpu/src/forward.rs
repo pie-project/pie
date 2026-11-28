@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GluAct, Guard, Linear, NormAxis,
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, NormAxis,
     NormWeight, Operands, Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm,
     Trace, Turn, Ty, ValueId,
 };
@@ -1481,39 +1481,6 @@ impl Run<'_> {
                     }
                 }
                 self.put(y, count, out)
-            }
-            Linear::Glu {
-                packed,
-                gate,
-                up,
-                weights: None,
-                intermediate,
-                act: GluAct::Swiglu,
-                limit: None,
-                y,
-            } => {
-                let i = intermediate as usize;
-                let (rows, out) = match (packed, gate, up) {
-                    (Some(p), None, None) => {
-                        let p = self.floats(p)?;
-                        let out = (0..p.rows)
-                            .flat_map(|t| {
-                                let row = p.row(t);
-                                (0..i).map(move |c| row[c] * sigmoid(row[c]) * row[i + c])
-                            })
-                            .collect();
-                        (p.rows, out)
-                    }
-                    (None, Some(g), Some(u)) => {
-                        let (g, u) = (self.floats(g)?, self.floats(u)?);
-                        let out = (g.v.iter().zip(u.v))
-                            .map(|(g, u)| g * sigmoid(*g) * u)
-                            .collect();
-                        (g.rows, out)
-                    }
-                    _ => return Err("a glu of neither one packed plane nor two".into()),
-                };
-                self.put(y, rows, out)
             }
             Linear::MoeCombine {
                 routed,

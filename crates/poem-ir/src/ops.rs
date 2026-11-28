@@ -21,7 +21,7 @@ pub use elemwise::{
     decode_add_bias, decode_gated_residual_add, decode_residual_add,
 };
 pub use gather::{Gather, PixelOrder, TapKind};
-pub use linear::{ActQuant, GluAct, Linear, RouteScore};
+pub use linear::{ActQuant, GluAct, GluMatch, Linear, RouteScore, decode_glu, decode_glu_prefix};
 pub use sampling::Sampling;
 pub use ssm::{GdnGatesMatch, Ssm, decode_gdn_gates, gdn_gates_of, gdn_gates_of_slices};
 

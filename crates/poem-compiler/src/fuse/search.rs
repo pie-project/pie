@@ -43,7 +43,7 @@ impl Shape {
         let trace = &template.trace;
         assert!(!trace.nodes.is_empty(), "a pattern holds at least one op");
         let trees = trace.nodes.iter().map(|n| tree::of(&n.op)).collect();
-        let kinds = trace
+        let kinds: Vec<Kind> = trace
             .values
             .iter()
             .map(|decl| match decl.def {
@@ -72,15 +72,28 @@ impl Shape {
                         .map(|v| Step::Defines(p, v))
                 })
                 .or_else(|| {
+                    // Prefer non-Fill ops reading a Computed value first so
+                    // `Fill` constants are resolved deterministically via
+                    // `Step::Defines` from the op that consumes them, and we
+                    // avoid fanning out over shared external inputs (like
+                    // `positions` or `x`) when an internal edge is available.
                     (0..trace.nodes.len())
                         .filter(|&p| !placed[p])
-                        .find_map(|p| {
+                        .filter_map(|p| {
+                            let is_fill =
+                                matches!(trace.nodes[p].op, Operation::Elemwise(poem_ir::Elemwise::Fill { .. }));
                             let mut ins = Vec::new();
                             trace.nodes[p].op.inputs(&mut ins);
                             ins.into_iter()
-                                .find(|v| bound.contains(v))
-                                .map(|v| Step::Reads(p, v))
+                                .filter(|v| bound.contains(v))
+                                .min_by_key(|v| kinds[v.0 as usize] != Kind::Computed)
+                                .map(|v| {
+                                    let rank = (is_fill, kinds[v.0 as usize] != Kind::Computed);
+                                    (rank, Step::Reads(p, v))
+                                })
                         })
+                        .min_by_key(|(rank, _)| *rank)
+                        .map(|(_, step)| step)
                 })
                 .expect("a pattern's ops are connected through the values they share");
             let (Step::Defines(p, _) | Step::Reads(p, _)) = next else {
@@ -122,6 +135,7 @@ fn operands(op: &Operation, sink: &mut BTreeSet<ValueId>) {
 pub(super) struct Uses {
     pub(super) readers: Vec<Vec<u32>>,
     pub(super) held: Vec<bool>,
+    trees: Vec<Tree>,
 }
 
 impl Uses {
@@ -148,7 +162,26 @@ impl Uses {
                 held[v.0 as usize] = true;
             }
         }
-        Uses { readers, held }
+        let trees = trace.nodes.iter().map(|n| tree::of(&n.op)).collect();
+        Uses {
+            readers,
+            held,
+            trees,
+        }
+    }
+
+    pub(super) fn permute(&mut self, order: &[usize], new_pos: &[u32]) {
+        for readers in &mut self.readers {
+            for r in readers.iter_mut() {
+                *r = new_pos[*r as usize];
+            }
+        }
+        let old = std::mem::take(&mut self.trees);
+        let mut slots: Vec<Option<Tree>> = old.into_iter().map(Some).collect();
+        self.trees = order
+            .iter()
+            .map(|&idx| slots[idx].take().expect("bijective permutation"))
+            .collect();
     }
 }
 
@@ -236,7 +269,7 @@ fn extend(
             trace,
             shape,
             &shape.trees[p],
-            &tree::of(&node.op),
+            &uses.trees[t],
             &mut next,
         ) && extend(trace, uses, shape, step + 1, anchor, next, done)
         {

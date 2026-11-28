@@ -20,11 +20,11 @@ fn folds(trace: &poem_ir::Trace, pack: &Piepack) -> Vec<Fold> {
         })
         .map(|c| {
             let slice = &trace.nodes[c.span.start as usize..c.span.end as usize];
-            match (&slice[1].op, &slice[3].op) {
+            let (glu_len, glu) = poem_ir::decode_glu_prefix(&slice[1..], &trace.values)
+                .unwrap_or_else(|| panic!("a mega-MoE has no GLU: {slice:?}"));
+            match (glu.weights, &slice[1 + glu_len + 1].op) {
                 (
-                    Operation::Linear(Linear::Glu {
-                        weights: Some(_), ..
-                    }),
+                    Some(_),
                     Operation::Linear(Linear::MoeCombine {
                         weights: None,
                         shared,
@@ -34,7 +34,7 @@ fn folds(trace: &poem_ir::Trace, pack: &Piepack) -> Vec<Fold> {
                     shared: shared.is_some(),
                 },
                 (
-                    Operation::Linear(Linear::Glu { weights: None, .. }),
+                    None,
                     Operation::Linear(Linear::MoeCombine {
                         weights: Some(_),
                         shared: None,

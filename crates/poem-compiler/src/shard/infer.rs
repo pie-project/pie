@@ -992,7 +992,6 @@ impl<'r, 't> Walk<'r, 't> {
             ("ssm.mamba2" | "ssm.mamba2_chunked", "z" | "dt") => {
                 vec![(width, int("heads"))]
             }
-            ("linear.glu", "packed") => vec![(width / 2, None); 2],
             ("gather.split_qkv_padded", "packed") => padded_qkv(t)
                 .map_or_else(Vec::new, |pieces| {
                     pieces.into_iter().map(|(w, h)| (w, Some(h))).collect()

@@ -233,7 +233,7 @@ fn fire_exclusive(classes: &ClassTable, merge: ValueId, budget: &Budget) -> bool
 #[cfg(test)]
 mod tests {
     use poem_ir::{
-        Collective, CommId, Def, Dim, Dtype, Guard, Linear, Node, Operation, RuntimeInput, Trace,
+        Collective, CommId, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace,
         Ty, ValueDecl, ValueId,
     };
 
@@ -313,16 +313,7 @@ mod tests {
         // A second region on the complementary guard so both classes are active and lowering runs.
         let other = add_val(Def::Op(2), Dim::Tokens, 8, Dtype::Bf16);
         trace.nodes.push(Node {
-            op: Operation::Linear(Linear::Glu {
-                packed: Some(x),
-                gate: None,
-                up: None,
-                weights: None,
-                intermediate: 4,
-                limit: None,
-                act: poem_ir::GluAct::Swiglu,
-                y: other,
-            }),
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
             guard: !guard.clone(),
             layer: Some(0),
         });

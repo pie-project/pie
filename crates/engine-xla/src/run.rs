@@ -303,6 +303,10 @@ impl<'c> Run<'c> {
         }
     }
 
+    pub(crate) fn values(&self) -> &'c [ValueDecl] {
+        self.values
+    }
+
     /// Hands the walk this fire's streamed-weight tables.
     #[must_use]
     pub fn with_streamed(

@@ -41,7 +41,7 @@ impl Run<'_> {
     fn routed_mlp(
         &mut self,
         select: &poem_ir::Linear,
-        glu: &poem_ir::Linear,
+        glu: &poem_ir::GluMatch,
         down: &poem_ir::Linear,
         sum: &poem_ir::Linear,
     ) -> Option<(kernels_cuda::linear::moe::RoutedMlp, ValueId)> {
@@ -78,8 +78,8 @@ impl Run<'_> {
         else {
             return None;
         };
-        let (intermediate, limit, glu_in, glu_out) = match glu {
-            Linear::Glu {
+        let (intermediate, limit, glu_in, glu_out) = match *glu {
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 y,
@@ -88,8 +88,8 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => (*intermediate, None, *packed, *y),
-            Linear::Glu {
+            } => (intermediate, None, packed, y),
+            poem_ir::GluMatch {
                 packed: Some(packed),
                 intermediate,
                 limit: Some(limit),
@@ -98,7 +98,7 @@ impl Run<'_> {
                 weights: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => (*intermediate, Some(*limit), *packed, *y),
+            } => (intermediate, Some(limit), packed, y),
             _ => return None,
         };
         if routes != down_routes || glu_in != *packed || glu_out != *h || summed != routed {
@@ -200,37 +200,41 @@ impl Run<'_> {
         if ga_start < 4 {
             return None;
         }
-        let [
-            poem_ir::Node {
-                op: Operation::Linear(select @ Linear::MoeSelect {
+        let poem_ir::Node {
+            op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
+            ..
+        } = &nodes[ga_start - 1]
+        else {
+            return None;
+        };
+        let poem_ir::Node {
+            op: Operation::Linear(down @ Linear::MoeSelect { .. }),
+            ..
+        } = &nodes[ga_start - 2]
+        else {
+            return None;
+        };
+        let values = self.values();
+        let (select, glu) = (0..ga_start - 2).rev().find_map(|sel_at| {
+            let Operation::Linear(
+                select @ Linear::MoeSelect {
                     x,
                     bias: None,
                     quantized: false,
                     quant: None,
                     ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Linear(glu @ Linear::Glu { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                ..
-            },
-        ] = &nodes[ga_start - 4..ga_start]
-        else {
-            return None;
-        };
-        if *x != act {
-            return None;
-        }
-        let (p, y) = self.routed_mlp(select, glu, down, sum)?;
+                },
+            ) = &nodes[sel_at].op
+            else {
+                return None;
+            };
+            if *x != act {
+                return None;
+            }
+            let glu = poem_ir::decode_glu(&nodes[sel_at + 1..ga_start - 2], values)?;
+            Some((select, glu))
+        })?;
+        let (p, y) = self.routed_mlp(select, &glu, down, sum)?;
         Some((p, y, gate_add))
     }
 
@@ -276,7 +280,7 @@ impl Run<'_> {
     pub(super) fn moe_experts_ordered(
         &mut self,
         select: &poem_ir::Linear,
-        glu: &poem_ir::Linear,
+        glu: &poem_ir::GluMatch,
         down: &poem_ir::Linear,
         sum: &poem_ir::Linear,
         gate_add: Option<crate::dispatch::cover::MoeGateAddSpec>,

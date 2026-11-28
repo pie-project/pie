@@ -167,6 +167,11 @@ pub fn shape(trace: &Trace) -> R<Shape> {
         }
         let y = &mut layers[l];
         let refuse = |what: String| format!("{}: layer {l}: {what}", trace.name);
+        if y.glu.is_none()
+            && let Some((_, m)) = poem_ir::decode_glu_prefix(&trace.nodes[at..], &trace.values)
+        {
+            y.glu = Some((m.intermediate, m.act));
+        }
         match &node.op {
             Operation::Elemwise(Elemwise::Binary {
                 y: bias,
@@ -274,9 +279,6 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     value_dim: *v_dim,
                 });
             }
-            Operation::Linear(Linear::Glu {
-                intermediate, act, ..
-            }) if y.glu.is_none() => y.glu = Some((*intermediate, *act)),
             Operation::Linear(Linear::MoeRoute { experts, top_k, .. }) => {
                 y.moe = Some((*experts, *top_k));
             }
