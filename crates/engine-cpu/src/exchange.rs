@@ -74,7 +74,7 @@ impl Exchange {
     }
 }
 
-/// Typed tensor payload carried across a pipeline [`P2pPipe`].
+/// Typed tensor payload carried across a pipeline [`P2pPipe`] or remote host P2P channel.
 #[derive(Clone, Debug)]
 pub enum P2pPayload {
     Floats {
@@ -87,6 +87,70 @@ pub enum P2pPayload {
         width: usize,
         v: Vec<i32>,
     },
+}
+
+impl P2pPayload {
+    /// Encodes this payload into compact bit-exact little-endian bytes for cross-process P2P.
+    #[must_use]
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Floats { rows, width, v } => {
+                let mut out = Vec::with_capacity(9 + v.len() * 4);
+                out.push(0u8);
+                out.extend_from_slice(&(*rows as u32).to_le_bytes());
+                out.extend_from_slice(&(*width as u32).to_le_bytes());
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                out
+            }
+            Self::Ints { rows, width, v } => {
+                let mut out = Vec::with_capacity(9 + v.len() * 4);
+                out.push(1u8);
+                out.extend_from_slice(&(*rows as u32).to_le_bytes());
+                out.extend_from_slice(&(*width as u32).to_le_bytes());
+                for &x in v {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                out
+            }
+        }
+    }
+
+    /// Decodes bit-exact bytes produced by [`Self::to_wire_bytes`].
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 9 {
+            return Err(format!("P2P wire payload too short ({} bytes)", bytes.len()));
+        }
+        let kind = bytes[0];
+        let rows = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+        let width = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+        let body = &bytes[9..];
+        if !body.len().is_multiple_of(4) {
+            return Err(format!("P2P wire payload misaligned ({} body bytes)", body.len()));
+        }
+        match kind {
+            0 => {
+                let v = body
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                Ok(Self::Floats { rows, width, v })
+            }
+            1 => {
+                let v = body
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from_le_bytes(c))
+                    .collect();
+                Ok(Self::Ints { rows, width, v })
+            }
+            other => Err(format!("unknown P2P wire payload kind {other}")),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -180,6 +244,21 @@ pub enum CommEndpoint {
     },
     P2pSend(Arc<P2pPipe>),
     P2pRecv(Arc<P2pPipe>),
+    #[cfg(not(target_arch = "wasm32"))]
+    RemoteP2pSend {
+        dst_rank: u32,
+        client: Arc<Mutex<comm::HostClient>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    RemoteP2pRecv {
+        src_rank: u32,
+        client: Arc<Mutex<comm::HostClient>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    RemoteCollective {
+        rank: usize,
+        client: Arc<Mutex<comm::HostClient>>,
+    },
 }
 
 /// Per-rank communicator table for arbitrary `PP x TP x EP` CPU meshes.
@@ -196,6 +275,12 @@ pub struct MeshComm {
     pub control_overlay_sends: Vec<Arc<P2pPipe>>,
     /// Receiving shard pipe for `ControlPlan::Overlay` (`ControlSource::CommRecv`).
     pub control_overlay_recv: Option<Arc<P2pPipe>>,
+    /// Cross-process `ControlPlan::Overlay` broadcast endpoints (`(dst_rank, HostClient)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub remote_overlay_sends: Vec<(u32, Arc<Mutex<comm::HostClient>>)>,
+    /// Cross-process `ControlPlan::Overlay` receiver (`(src_rank, HostClient)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub remote_overlay_recv: Option<(u32, Arc<Mutex<comm::HostClient>>)>,
 }
 
 /// Canonical communicator ID for `Stage P-1 -> Stage 0..P-1` `ControlPlan::Overlay` broadcast.
@@ -298,6 +383,10 @@ impl MeshComm {
                             endpoints,
                             control_overlay_sends,
                             control_overlay_recv,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            remote_overlay_sends: Vec::new(),
+                            #[cfg(not(target_arch = "wasm32"))]
+                            remote_overlay_recv: None,
                         },
                     );
                 }
@@ -317,10 +406,34 @@ impl MeshComm {
         for pipe in &self.control_overlay_sends {
             pipe.send(wave_slot, payload.clone());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.remote_overlay_sends.is_empty() {
+            use comm::CollectiveBackend;
+            let bytes = payload.to_wire_bytes();
+            for (dst_rank, client) in &self.remote_overlay_sends {
+                if let Ok(guard) = client.lock() {
+                    let _ = guard.send_bytes(COMM_CONTROL_OVERLAY, *dst_rank, wave_slot, &bytes);
+                }
+            }
+        }
     }
 
     /// Receives `ControlPlan::Overlay` masked device-fed tokens on a non-Eta peer shard.
     pub fn recv_control_overlay(&self, wave_slot: u32) -> Result<Vec<u32>, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((src_rank, client)) = &self.remote_overlay_recv {
+            let bytes = client
+                .lock()
+                .map_err(|_| "remote overlay client mutex poisoned".to_string())?
+                .recv_bytes_vec(COMM_CONTROL_OVERLAY, *src_rank, wave_slot)
+                .map_err(|e| format!("remote ControlPlan::Overlay recv: {e}"))?;
+            return match P2pPayload::from_wire_bytes(&bytes)? {
+                P2pPayload::Ints { v, .. } => Ok(v.into_iter().map(|t| t as u32).collect()),
+                other => Err(format!(
+                    "unexpected remote ControlPlan::Overlay payload: {other:?}"
+                )),
+            };
+        }
         let Some(pipe) = &self.control_overlay_recv else {
             return Err("rank has no ControlPlan::Overlay receiver pipe".into());
         };
@@ -329,6 +442,166 @@ impl MeshComm {
             other => Err(format!(
                 "unexpected ControlPlan::Overlay payload: {other:?}"
             )),
+        }
+    }
+
+    /// Builds a [`MeshComm`] backed by cross-process [`comm::HostClient`] connections
+    /// described in `comm_cfg` (TCP or UDS+SHM).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_comm_config(
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> Result<Self, String> {
+        use std::net::SocketAddr;
+        use std::path::PathBuf;
+
+        let mut endpoints = BTreeMap::new();
+        let mut remote_overlay_sends = Vec::new();
+        let mut remote_overlay_recv = None;
+        for ch in &comm_cfg.channels {
+            let addr_str = ch
+                .peers
+                .first()
+                .map(|p| p.address.as_str())
+                .ok_or_else(|| format!("comm channel {:?} missing coordinator endpoint", ch.id))?;
+            let transport_addr = match ch.transport {
+                comm::CommTransportKind::Tcp => {
+                    let sock: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|e| format!("invalid TCP comm address {addr_str:?}: {e}"))?;
+                    comm::TransportAddr::Tcp(sock)
+                }
+                #[cfg(unix)]
+                comm::CommTransportKind::Shm => {
+                    let (sock, shm) = match addr_str.split_once('|') {
+                        Some((s, d)) => (PathBuf::from(s), Some(PathBuf::from(d))),
+                        None => (PathBuf::from(addr_str), None),
+                    };
+                    comm::TransportAddr::Uds {
+                        socket_path: sock,
+                        shm_dir: shm,
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported cross-process CPU comm transport {other:?}"
+                    ));
+                }
+            };
+            let mut hs = comm::CommHandshake::new(ch.id, ch.local_rank, ch.world_size);
+            if let Some(tok) = auth_token {
+                hs.credential = Some(tok.to_string());
+            }
+            let client = comm::HostClient::connect(&transport_addr, hs)
+                .map_err(|e| format!("connect comm channel {:?} at {addr_str}: {e}", ch.id))?;
+            let client = Arc::new(Mutex::new(client));
+            match ch.kind {
+                comm::CommGroupKind::PpEdge {
+                    src_stage,
+                    dst_stage,
+                } => {
+                    if coord.pp_stage == src_stage {
+                        endpoints.insert(
+                            ch.id,
+                            CommEndpoint::RemoteP2pSend {
+                                dst_rank: 1,
+                                client,
+                            },
+                        );
+                    } else if coord.pp_stage == dst_stage {
+                        endpoints.insert(
+                            ch.id,
+                            CommEndpoint::RemoteP2pRecv {
+                                src_rank: 0,
+                                client,
+                            },
+                        );
+                    }
+                }
+                comm::CommGroupKind::Tp | comm::CommGroupKind::Ep { .. } => {
+                    endpoints.insert(
+                        ch.id,
+                        CommEndpoint::RemoteCollective {
+                            rank: ch.local_rank as usize,
+                            client,
+                        },
+                    );
+                }
+                comm::CommGroupKind::OverlayFeedback => {
+                    if coord.owns_eta() {
+                        for peer in &ch.peers {
+                            if peer.rank != ch.local_rank {
+                                remote_overlay_sends.push((peer.rank, Arc::clone(&client)));
+                            }
+                        }
+                    } else if let Some(src) = ch.peers.first() {
+                        remote_overlay_recv = Some((src.rank, client));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            pp_stage: coord.pp_stage as usize,
+            pp_world: coord.pp_size as usize,
+            tp_rank: coord.tp_rank as usize,
+            tp_world: coord.tp_size as usize,
+            ep_rank: coord.ep_rank as usize,
+            ep_world: coord.ep_size as usize,
+            endpoints,
+            control_overlay_sends: Vec::new(),
+            control_overlay_recv: None,
+            remote_overlay_sends,
+            remote_overlay_recv,
+        })
+    }
+
+    /// Sends a P2P payload over either an in-process [`P2pPipe`] or cross-process [`comm::HostClient`].
+    pub fn send_p2p(&self, comm: CommId, tag: u32, payload: P2pPayload) -> Result<(), String> {
+        match self.endpoints.get(&comm) {
+            Some(CommEndpoint::P2pSend(pipe)) => {
+                pipe.send(tag, payload);
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(CommEndpoint::RemoteP2pSend { dst_rank, client }) => {
+                use comm::CollectiveBackend;
+                let bytes = payload.to_wire_bytes();
+                client
+                    .lock()
+                    .map_err(|_| "remote P2P client mutex poisoned".to_string())?
+                    .send_bytes(comm, *dst_rank, tag, &bytes)
+                    .map_err(|e| format!("remote P2P send on {comm:?}: {e}"))
+            }
+            _ => Err(format!("Collective::Send on {comm:?} has no P2P send pipe")),
+        }
+    }
+
+    /// Receives a P2P payload from either an in-process [`P2pPipe`] or cross-process [`comm::HostClient`].
+    pub fn recv_p2p(&self, comm: CommId, tag: u32) -> Result<P2pPayload, String> {
+        match self.endpoints.get(&comm) {
+            Some(CommEndpoint::P2pRecv(pipe)) => pipe.recv(tag),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(CommEndpoint::RemoteP2pRecv { src_rank, client }) => {
+                let bytes = client
+                    .lock()
+                    .map_err(|_| "remote P2P client mutex poisoned".to_string())?
+                    .recv_bytes_vec(comm, *src_rank, tag)
+                    .map_err(|e| format!("remote P2P recv on {comm:?}: {e}"))?;
+                P2pPayload::from_wire_bytes(&bytes)
+            }
+            _ => Err(format!("Collective::Recv on {comm:?} has no P2P recv pipe")),
+        }
+    }
+
+    /// Looks up a remote collective client if `comm` is bound to cross-process transport.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn remote_collective(&self, comm: CommId) -> Option<(usize, &Arc<Mutex<comm::HostClient>>)> {
+        match self.endpoints.get(&comm)? {
+            CommEndpoint::RemoteCollective { rank, client } => Some((*rank, client)),
+            _ => None,
         }
     }
 

@@ -314,6 +314,8 @@ pub struct ShardGroup {
     shards: BTreeMap<u32, Shard>,
     facts: BTreeMap<u32, ShardFacts>,
     events: Arc<Mutex<GroupEvents>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>>,
     next_frame_id: u64,
 }
 
@@ -360,6 +362,8 @@ impl ShardGroup {
             shards,
             facts,
             events,
+            #[cfg(not(target_arch = "wasm32"))]
+            comm_coordinators: Arc::new(Mutex::new(Vec::new())),
             next_frame_id: 1,
         }
     }
@@ -391,6 +395,9 @@ impl ShardGroup {
             tap_sink: None,
             step_offset: 0,
         }));
+        #[cfg(not(target_arch = "wasm32"))]
+        let comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         // Wire each shard's event sink into the replica-wide capacity/eviction/fault aggregator.
         for stage in &spec.stages {
@@ -399,11 +406,19 @@ impl ShardGroup {
                     Error::Invalid(format!("missing shard {}", member.shard_id))
                 })?;
                 let ev_ref = Arc::clone(&events);
+                #[cfg(not(target_arch = "wasm32"))]
+                let coords_ref = Arc::clone(&comm_coordinators);
                 let shard_id = member.shard_id;
                 let pp_stage = member.coord.pp_stage;
                 let tp_rank = member.coord.tp_rank;
                 let owns_eta = member.owns_eta;
                 shard.set_event_sink(Arc::new(move |ev| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let ShardEvent::Fault(reason) = &ev {
+                        for coord in coords_ref.lock().unwrap().iter() {
+                            coord.abort(reason);
+                        }
+                    }
                     let (evict_cb, comp_cb, cap_cb, tap_cb) = {
                         let mut guard = ev_ref.lock().unwrap();
                         match &ev {
@@ -522,8 +537,17 @@ impl ShardGroup {
             shards,
             facts,
             events,
+            #[cfg(not(target_arch = "wasm32"))]
+            comm_coordinators,
             next_frame_id: 1,
         })
+    }
+
+    /// Attaches cross-process `comm::HostCoordinator` handles owned by this
+    /// replica so any fatal shard fault immediately aborts blocked sibling peers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_comm_coordinators(&mut self, coords: Vec<comm::HostCoordinator>) {
+        self.comm_coordinators.lock().unwrap().extend(coords);
     }
 
     /// Replica-level [`Loaded`] facts derived from Stage `P-1` Rank 0 (the sole Eta
@@ -901,26 +925,40 @@ impl ShardGroup {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let outcomes: Vec<(u32, Result<FrameAck>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.shards.len());
-            for (&shard_id, shard) in &mut self.shards {
-                let mut pkt = packet.clone();
-                if shard_id != eta_id {
-                    for sp in &mut pkt.steps {
-                        sp.step.attachments.clear();
-                        sp.inbound_cells.clear();
+        let outcomes: Vec<(u32, Result<FrameAck>)> = {
+            let coords_abort = Arc::clone(&self.comm_coordinators);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(self.shards.len());
+                for (&shard_id, shard) in &mut self.shards {
+                    let mut pkt = packet.clone();
+                    if shard_id != eta_id {
+                        for sp in &mut pkt.steps {
+                            sp.step.attachments.clear();
+                            sp.inbound_cells.clear();
+                        }
                     }
+                    let coords_ref = Arc::clone(&coords_abort);
+                    handles.push(scope.spawn(move || {
+                        let res = shard.fire(pkt);
+                        if let Err(err) = &res {
+                            let reason = format!("shard {shard_id} fire failed: {err}");
+                            for c in coords_ref.lock().unwrap().iter() {
+                                c.abort(&reason);
+                            }
+                        }
+                        (shard_id, res)
+                    }));
                 }
-                handles.push(scope.spawn(move || (shard_id, shard.fire(pkt))));
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| (u32::MAX, Err(Error::Device("shard worker panicked".into()))))
-                })
-                .collect()
-        });
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (u32::MAX, Err(Error::Device("shard worker panicked".into())))
+                        })
+                    })
+                    .collect()
+            })
+        };
 
         #[cfg(target_arch = "wasm32")]
         let outcomes: Vec<(u32, Result<FrameAck>)> = self

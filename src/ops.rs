@@ -6,4 +6,5 @@ pub mod model;
 pub mod node;
 pub mod profile;
 pub mod run;
+pub mod shard;
 pub mod tune;

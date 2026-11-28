@@ -25,6 +25,8 @@ pub mod config;
 pub mod disk;
 #[cfg(feature = "net")]
 pub mod serve;
+#[cfg(feature = "net")]
+pub mod shard_host;
 #[cfg(feature = "standalone")]
 pub mod standalone;
 pub mod translate;

@@ -554,6 +554,8 @@ pub(crate) fn create_engine_backend(
                 home,
                 1,
                 1,
+                &[],
+                None,
                 frames_in_flight,
                 residency,
                 max_context,
@@ -604,7 +606,7 @@ pub(crate) fn create_engine_backend(
 }
 
 /// Opens a `PP x TP` CPU [`shard::group::ShardGroup`] over `backend-cpu` loopback
-/// shards for real end-to-end serving (Phase 2 Track D).
+/// and/or remote TLS 1.3 [`shard::Shard::connect`] shards for real end-to-end serving.
 #[cfg(feature = "net")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_cpu_shard_group(
@@ -613,21 +615,49 @@ pub(crate) fn create_cpu_shard_group(
     home: &Path,
     pp_degree: usize,
     tp_degree: usize,
+    pp_shards: &[String],
+    auth_token_file: Option<&Path>,
     frames_in_flight: u8,
     residency: engine::Residency,
     max_context: Option<u32>,
     overrides: &runtime::engine::load::Overrides,
 ) -> Result<GroupEngine> {
     use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, SocketAddr};
 
+    use comm::{
+        CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, HandshakePolicy,
+        HostCoordinator, PeerEndpoint, TransportAddr,
+    };
     use engine::wire::{
-        MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
+        CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan,
+        StageAssignment,
     };
     use engine_cpu::exchange::MeshComm;
     use poem_compiler::project::{MeshPlan, project_all_stages};
+    use shard::remote::{RemoteConnectConfig, load_auth_token_file};
 
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
+
+    if !pp_shards.is_empty() && pp_shards.len() != pp_degree {
+        anyhow::bail!(
+            "--pp-shards lists {} stages, expected {pp_degree}",
+            pp_shards.len()
+        );
+    }
+    let has_remote = pp_shards.iter().any(|s| s != "local");
+    if has_remote && tp_degree > 1 {
+        anyhow::bail!("--pp-shards with remote stages currently supports tp=1 per stage");
+    }
+    let auth_token = if has_remote {
+        let token_path = auth_token_file.ok_or_else(|| {
+            anyhow!("--auth-token-file is required when --pp-shards names remote endpoints")
+        })?;
+        Some(load_auth_token_file(token_path).map_err(anyhow::Error::from)?)
+    } else {
+        None
+    };
 
     let pp = u32::try_from(pp_degree.max(1)).context("pp_degree fits u32")?;
     let tp = u32::try_from(tp_degree.max(1)).context("tp_degree fits u32")?;
@@ -707,11 +737,54 @@ pub(crate) fn create_cpu_shard_group(
         (traces, stages)
     };
 
-    let grid = (pp > 1 || tp > 1).then(|| MeshComm::build_grid(pp as usize, tp as usize, 1));
+    // For cross-process remote PP stages, bind one authenticated TCP `HostCoordinator`
+    // per adjacent stage edge `(s -> s + 1)` plus one for `ControlPlan::Overlay` (`CommId(200)`).
+    let mut edge_coords: Vec<HostCoordinator> = Vec::new();
+    let mut edge_addrs: Vec<String> = Vec::new();
+    let mut overlay_addr: Option<String> = None;
+    let total_shards = pp * tp;
+    if has_remote && pp > 1 {
+        let token = auth_token.as_ref().expect("validated auth token");
+        for edge_idx in 0..(pp - 1) {
+            let policy = HandshakePolicy::open_loopback(CommId(100 + edge_idx), 2)
+                .with_shared_secret("shard-auth", token.clone());
+            let coord = HostCoordinator::bind_tcp(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                policy,
+                None,
+            )
+            .map_err(|e| anyhow!("bind PP edge comm coordinator: {e}"))?;
+            let TransportAddr::Tcp(bound) = coord.addr() else {
+                unreachable!("bind_tcp always returns TransportAddr::Tcp");
+            };
+            edge_addrs.push(bound.to_string());
+            edge_coords.push(coord);
+        }
+        let ov_policy = HandshakePolicy::open_loopback(CommId(200), total_shards)
+            .with_shared_secret("shard-auth", token.clone());
+        let ov_coord = HostCoordinator::bind_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ov_policy,
+            None,
+        )
+        .map_err(|e| anyhow!("bind PP overlay comm coordinator: {e}"))?;
+        let TransportAddr::Tcp(bound) = ov_coord.addr() else {
+            unreachable!("bind_tcp always returns TransportAddr::Tcp");
+        };
+        overlay_addr = Some(bound.to_string());
+        edge_coords.push(ov_coord);
+    }
+
+    let grid = (!has_remote && (pp > 1 || tp > 1))
+        .then(|| MeshComm::build_grid(pp as usize, tp as usize, 1));
     let mut shards = BTreeMap::new();
     let mut shard_plans = BTreeMap::new();
 
     for s in 0..pp {
+        let stage_endpoint = pp_shards
+            .get(s as usize)
+            .map(String::as_str)
+            .unwrap_or("local");
         for t in 0..tp {
             let shard_id = s * tp + t;
             let trace = stage_traces
@@ -727,6 +800,84 @@ pub(crate) fn create_cpu_shard_group(
                 tp_rank: t,
                 tp_size: tp,
             };
+            let mut comm_cfg = CommConfig::default();
+            if has_remote && pp > 1 {
+                if s > 0 {
+                    let prev = s - 1;
+                    comm_cfg.channels.push(CommChannelConfig {
+                        id: CommId(100 + prev),
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: prev,
+                            dst_stage: s,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size: 2,
+                        local_rank: 1,
+                        peers: vec![PeerEndpoint {
+                            rank: 0,
+                            node_id: "coord".into(),
+                            address: edge_addrs[prev as usize].clone(),
+                            device_ordinal: None,
+                        }],
+                        auth: CommAuth::SharedSecret {
+                            token_id: "shard-auth".into(),
+                        },
+                    });
+                }
+                if s + 1 < pp {
+                    comm_cfg.channels.push(CommChannelConfig {
+                        id: CommId(100 + s),
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: s,
+                            dst_stage: s + 1,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size: 2,
+                        local_rank: 0,
+                        peers: vec![PeerEndpoint {
+                            rank: 1,
+                            node_id: "coord".into(),
+                            address: edge_addrs[s as usize].clone(),
+                            device_ordinal: None,
+                        }],
+                        auth: CommAuth::SharedSecret {
+                            token_id: "shard-auth".into(),
+                        },
+                    });
+                }
+                if let Some(ov_addr) = &overlay_addr {
+                    let eta_rank = (pp - 1) * tp;
+                    let ov_peers: Vec<PeerEndpoint> = if coord.owns_eta() {
+                        (0..total_shards)
+                            .filter(|&r| r != eta_rank)
+                            .map(|r| PeerEndpoint {
+                                rank: r,
+                                node_id: "coord".into(),
+                                address: ov_addr.clone(),
+                                device_ordinal: None,
+                            })
+                            .collect()
+                    } else {
+                        vec![PeerEndpoint {
+                            rank: eta_rank,
+                            node_id: "coord".into(),
+                            address: ov_addr.clone(),
+                            device_ordinal: None,
+                        }]
+                    };
+                    comm_cfg.channels.push(CommChannelConfig {
+                        id: CommId(200),
+                        kind: CommGroupKind::OverlayFeedback,
+                        transport: CommTransportKind::Tcp,
+                        world_size: total_shards,
+                        local_rank: shard_id,
+                        peers: ov_peers,
+                        auth: CommAuth::SharedSecret {
+                            token_id: "shard-auth".into(),
+                        },
+                    });
+                }
+            }
             let mut req = base_request.clone();
             req.trace = trace;
             shard_plans.insert(
@@ -735,22 +886,32 @@ pub(crate) fn create_cpu_shard_group(
                     handshake: ShardHandshake::default(),
                     coord,
                     request: req,
-                    comm: Default::default(),
+                    comm: comm_cfg,
                     global_analysis: global_analysis.clone(),
                 },
             );
-            let cpu = match (&opts.seed, &grid) {
-                (Some(seed), Some(g)) => backend_cpu::CpuBackend::with_mesh(
-                    backend_cpu::deterministic_weights(*seed),
-                    g[&(s as usize, t as usize, 0)].clone(),
-                ),
-                (Some(seed), None) => backend_cpu::CpuBackend::deterministic(*seed),
-                (None, Some(g)) => backend_cpu::CpuBackend::from_checkpoint_with_mesh(
-                    g[&(s as usize, t as usize, 0)].clone(),
-                ),
-                (None, None) => backend_cpu::CpuBackend::from_checkpoint(),
+            let shard = if stage_endpoint == "local" {
+                let mut cpu = match (&opts.seed, &grid) {
+                    (Some(seed), Some(g)) => backend_cpu::CpuBackend::with_mesh(
+                        backend_cpu::deterministic_weights(*seed),
+                        g[&(s as usize, t as usize, 0)].clone(),
+                    ),
+                    (Some(seed), None) => backend_cpu::CpuBackend::deterministic(*seed),
+                    (None, Some(g)) => backend_cpu::CpuBackend::from_checkpoint_with_mesh(
+                        g[&(s as usize, t as usize, 0)].clone(),
+                    ),
+                    (None, None) => backend_cpu::CpuBackend::from_checkpoint(),
+                };
+                if let Some(tok) = &auth_token {
+                    cpu = cpu.with_auth_token(tok.clone());
+                }
+                shard::Shard::loopback(Box::new(cpu))
+            } else {
+                let tok = auth_token.as_ref().expect("validated auth token");
+                shard::Shard::connect(stage_endpoint, RemoteConnectConfig::new(tok.clone()))
+                    .map_err(|e| anyhow!("Shard::connect({stage_endpoint}) for stage {s}: {e}"))?
             };
-            shards.insert(shard_id, shard::Shard::loopback(Box::new(cpu)));
+            shards.insert(shard_id, shard);
         }
     }
 
@@ -766,8 +927,11 @@ pub(crate) fn create_cpu_shard_group(
         wave_depth: pp,
         comm: Default::default(),
     };
-    let group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+    let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
         .map_err(|e| anyhow!("ShardGroup::open(cpu pp={pp} tp={tp}): {e}"))?;
+    if !edge_coords.is_empty() {
+        group.attach_comm_coordinators(edge_coords);
+    }
     let mut loaded = group
         .loaded()
         .ok_or_else(|| anyhow!("ShardGroup::open(cpu) produced no Loaded facts"))?;

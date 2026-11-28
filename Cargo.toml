@@ -222,6 +222,11 @@ mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
+backend-cpu = { path = "crates/backend-cpu" }
+comm = { path = "crates/comm" }
+engine = { path = "crates/engine" }
+poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
+shard = { path = "crates/shard" }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

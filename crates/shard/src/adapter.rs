@@ -11,7 +11,7 @@ use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::program::InstanceId;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts,
-    ShardLoadPlan, ShardMutation, StepControl, WIRE_PROTOCOL_VERSION,
+    ShardLoadPlan, ShardMutation, StepControl,
 };
 use engine::{Engine, StepDone, StepOutcome};
 use eta_ir::container::HostRole;
@@ -750,12 +750,7 @@ impl Backend for EngineBackendAdapter {
     }
 
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
-        if plan.handshake.protocol_version != WIRE_PROTOCOL_VERSION {
-            return Err(Error::Load(format!(
-                "wire protocol version mismatch: shard expects {WIRE_PROTOCOL_VERSION}, got {}",
-                plan.handshake.protocol_version
-            )));
-        }
+        plan.handshake.verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
         let page_size = plan.request.budgets.page_size.max(1);
         let shard_layout = Some(engine::wire::shard_layout_from_trace(

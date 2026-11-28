@@ -59,7 +59,11 @@ pub(crate) fn load_model_engines(
         } else {
             e.tensor_parallel_size as usize
         };
-        let pp_degree = e.pipeline_parallel_size.max(1) as usize;
+        let pp_degree = if !e.pp_shards.is_empty() {
+            e.pp_shards.len()
+        } else {
+            e.pipeline_parallel_size.max(1) as usize
+        };
         #[cfg(feature = "net")]
         let is_cpu = flavor == Flavor::Cpu;
         #[cfg(not(feature = "net"))]
@@ -132,6 +136,8 @@ pub(crate) fn load_model_engines(
                     home,
                     pp_degree,
                     tp_degree,
+                    &e.pp_shards,
+                    e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,
                     e.max_context,

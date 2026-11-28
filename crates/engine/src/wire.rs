@@ -23,8 +23,26 @@ use crate::program::{
 };
 use crate::transfer::{KvCopy, KvHandle, StateCopy};
 
-/// Current wire protocol version verified during `Open(ShardLoadPlan)`.
+/// Current wire protocol version verified during `Open(ShardLoadPlan)` and TLS handshake.
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
+
+/// Deterministic compile-time FNV-1a 64-bit hash helper for IR schema stamps.
+const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Frozen `poem-ir` wire schema hash validated across remote shard connections.
+pub const POEM_IR_SCHEMA_HASH: u64 = fnv1a_64(concat!("pie-poem-ir:v1:", env!("CARGO_PKG_VERSION")).as_bytes());
+
+/// Frozen `eta-ir` wire schema hash validated across remote shard connections.
+pub const ETA_IR_SCHEMA_HASH: u64 = fnv1a_64(concat!("pie-eta-ir:v1:", env!("CARGO_PKG_VERSION")).as_bytes());
 
 /// Handshake metadata verified by a shard before loading a trace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +57,42 @@ impl Default for ShardHandshake {
     fn default() -> Self {
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
-            poem_ir_schema_hash: 0,
-            eta_ir_schema_hash: 0,
+            poem_ir_schema_hash: POEM_IR_SCHEMA_HASH,
+            eta_ir_schema_hash: ETA_IR_SCHEMA_HASH,
             build_abi_stamp: env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+}
+
+impl ShardHandshake {
+    /// Verifies that `self` matches `expected` across protocol version, IR schema
+    /// hashes, and build ABI stamp.
+    pub fn verify(&self, expected: &Self) -> Result<()> {
+        if self.protocol_version != expected.protocol_version {
+            return Err(Error::Load(format!(
+                "wire protocol version mismatch: expected {}, got {}",
+                expected.protocol_version, self.protocol_version
+            )));
+        }
+        if self.poem_ir_schema_hash != expected.poem_ir_schema_hash {
+            return Err(Error::Load(format!(
+                "poem-ir schema hash mismatch: expected {:#018x}, got {:#018x}",
+                expected.poem_ir_schema_hash, self.poem_ir_schema_hash
+            )));
+        }
+        if self.eta_ir_schema_hash != expected.eta_ir_schema_hash {
+            return Err(Error::Load(format!(
+                "eta-ir schema hash mismatch: expected {:#018x}, got {:#018x}",
+                expected.eta_ir_schema_hash, self.eta_ir_schema_hash
+            )));
+        }
+        if self.build_abi_stamp != expected.build_abi_stamp {
+            return Err(Error::Load(format!(
+                "build ABI stamp mismatch: expected {:?}, got {:?}",
+                expected.build_abi_stamp, self.build_abi_stamp
+            )));
+        }
+        Ok(())
     }
 }
 

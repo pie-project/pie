@@ -379,6 +379,12 @@ impl HostCoordinator {
     pub fn fault_reason(&self) -> Option<String> {
         self.shared.state.lock().unwrap().faulted.clone()
     }
+
+    /// Poisons all active collectives and P2P waits immediately with `reason`
+    /// so blocked sibling ranks wake up with `CommError::Disconnected`.
+    pub fn abort(&self, reason: &str) {
+        self.shared.mark_peer_disconnected(u32::MAX, reason);
+    }
 }
 
 impl Drop for HostCoordinator {
@@ -884,6 +890,15 @@ impl HostClient {
             Ok(bytes)
         } else {
             Ok(inline.unwrap_or_default())
+        }
+    }
+
+    /// Receives a variable-length point-to-point byte payload from `src_rank` on `(comm, tag)`.
+    pub fn recv_bytes_vec(&self, comm: CommId, src_rank: u32, tag: u32) -> CommResult<Vec<u8>> {
+        self.check_comm(comm)?;
+        match self.rpc(&WireReq::RecvBytes { src_rank, tag })? {
+            WireResp::Bytes { inline, shm_file } => self.read_incoming(inline, shm_file),
+            other => Err(CommError::Transport(format!("unexpected resp: {other:?}"))),
         }
     }
 

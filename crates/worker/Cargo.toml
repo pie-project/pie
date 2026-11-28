@@ -50,6 +50,7 @@ profile-fire = ["runtime/profile-fire"]
 test-slot-fill = ["runtime/test-slot-fill", "engine-cuda?/test-slot-fill", "engine-metal?/test-slot-fill"]
 
 [dependencies]
+comm = { path = "../comm" }
 units = { path = "../units" }
 runtime = { path = "../runtime" }
 media = { path = "../media", optional = true }

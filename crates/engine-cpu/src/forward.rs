@@ -1505,10 +1505,9 @@ impl Run<'_> {
         match *op {
             // Point-to-point pipeline send across stages.
             Collective::Send { x, comm, tag, .. } => {
-                let pipe = self
+                let mesh = self
                     .mesh
-                    .and_then(|m| m.p2p_send(comm))
-                    .ok_or_else(|| format!("Collective::Send on {comm:?} has no P2P send pipe"))?;
+                    .ok_or_else(|| format!("Collective::Send on {comm:?} has no bound mesh"))?;
                 let payload = match self.held(x)? {
                     Held::Floats { rows, width, v } => P2pPayload::Floats {
                         rows: *rows,
@@ -1524,16 +1523,14 @@ impl Run<'_> {
                         return Err(format!("Collective::Send cannot send opaque value {}", x.0));
                     }
                 };
-                pipe.send(tag, payload);
-                Ok(())
+                mesh.send_p2p(comm, tag, payload)
             }
             // Point-to-point pipeline receive from upstream stage.
             Collective::Recv { comm, tag, y, .. } => {
-                let pipe = self
+                let mesh = self
                     .mesh
-                    .and_then(|m| m.p2p_recv(comm))
-                    .ok_or_else(|| format!("Collective::Recv on {comm:?} has no P2P recv pipe"))?;
-                match pipe.recv(tag)? {
+                    .ok_or_else(|| format!("Collective::Recv on {comm:?} has no bound mesh"))?;
+                match mesh.recv_p2p(comm, tag)? {
                     P2pPayload::Floats { rows, width: _, v } => self.put(y, rows, v),
                     P2pPayload::Ints { rows, width, v } => {
                         self.put_ints(y, rows, width, v);
@@ -1544,6 +1541,19 @@ impl Run<'_> {
             // A sum's terms added in rank order, so every rank lands the
             // same bits.
             Collective::AllReduce { buf, buf_out, comm } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((_, client)) = self.mesh.and_then(|m| m.remote_collective(comm)) {
+                    use comm::{CollectiveBackend, ReduceOp};
+                    let held = self.floats(buf)?;
+                    let rows = held.rows;
+                    let mut data = held.v.to_vec();
+                    client
+                        .lock()
+                        .map_err(|_| "remote collective mutex poisoned".to_string())?
+                        .all_reduce_f32(comm, ReduceOp::Sum, &mut data)
+                        .map_err(|e| format!("remote AllReduce on {comm:?}: {e}"))?;
+                    return self.put(buf_out, rows, data);
+                }
                 let (rank, exchange) = self.collective_endpoint(comm)?;
                 let resolved = self.resolve(buf)?;
                 let held = self.floats(buf)?;

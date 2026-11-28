@@ -823,6 +823,13 @@ pub struct EngineConfig {
     /// Pipeline stages the model is partitioned across (`P >= 1`).
     #[serde(default = "default_pp_size")]
     pub pipeline_parallel_size: u32,
+    /// Optional explicit per-stage shard endpoints (`--pp-shards 127.0.0.1:9100,local`).
+    /// Each entry is either `"local"` or `"host:port"` pointing to a remote `pie shard --listen`.
+    #[serde(default)]
+    pub pp_shards: Vec<String>,
+    /// Bearer token file authenticating remote `Shard::connect` and cross-process `comm` links.
+    #[serde(default)]
+    pub auth_token_file: Option<PathBuf>,
     /// Slots each expert-parallel rank holds past its share of a MoE layer's
     /// experts, which the busiest experts' replicas fill.
     #[serde(default)]

@@ -23,7 +23,6 @@ use engine::transfer::MemoryDomain;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
     ShardEvent, ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode,
-    WIRE_PROTOCOL_VERSION,
 };
 use engine::{StatedSteps, StepDone, StepOutcome};
 use engine_cpu::exchange::MeshComm;
@@ -228,6 +227,7 @@ enum PageState {
 pub struct CpuBackend {
     weights: Option<WeightFn>,
     mesh: Option<MeshComm>,
+    auth_token: Option<String>,
     trace: Option<Trace>,
     owns_eta: bool,
     pp_stage: u32,
@@ -264,6 +264,7 @@ impl CpuBackend {
         Self {
             weights: None,
             mesh: None,
+            auth_token: None,
             trace: None,
             owns_eta: true,
             pp_stage: 0,
@@ -317,6 +318,14 @@ impl CpuBackend {
     #[must_use]
     pub fn with_fault_on_frame(mut self, frame_id: u64, reason: impl Into<String>) -> Self {
         self.fault_on_frame = Some((frame_id, reason.into()));
+        self
+    }
+
+    /// Configures the local shared-secret bearer token used to authenticate to
+    /// cross-process `comm::HostCoordinator` channels described in `ShardLoadPlan::comm`.
+    #[must_use]
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
         self
     }
 
@@ -617,11 +626,17 @@ impl Backend for CpuBackend {
     }
 
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
-        if plan.handshake.protocol_version != WIRE_PROTOCOL_VERSION {
-            return Err(Error::Load(format!(
-                "wire protocol version mismatch: expected {WIRE_PROTOCOL_VERSION}, got {}",
-                plan.handshake.protocol_version
-            )));
+        plan.handshake
+            .verify(&engine::wire::ShardHandshake::default())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mesh.is_none() && !plan.comm.channels.is_empty() {
+            let mesh = MeshComm::from_comm_config(
+                plan.coord,
+                &plan.comm,
+                self.auth_token.as_deref(),
+            )
+            .map_err(Error::Load)?;
+            self.mesh = Some(mesh);
         }
         let page_size = plan.request.budgets.page_size.max(1);
         let max_context = plan.request.budgets.max_context.max(page_size);

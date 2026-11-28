@@ -6,6 +6,8 @@ pub mod adapter;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod remote;
 pub mod vm_pool;
 
 use std::collections::{HashMap, VecDeque};
@@ -44,6 +46,8 @@ enum Transport {
     Local(Box<dyn Backend>),
     #[cfg(not(target_arch = "wasm32"))]
     Loopback(loopback::LoopbackClient),
+    #[cfg(not(target_arch = "wasm32"))]
+    Remote(remote::RemoteClient),
 }
 
 /// Callback dispatchers and piggybacked channel buffers wired to a [`Shard`]'s
@@ -197,12 +201,35 @@ impl Shard {
         }
     }
 
+    /// Connects to a remote `pie shard --listen` server over authenticated TLS 1.3.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect(addr: &str, cfg: remote::RemoteConnectConfig) -> Result<Self> {
+        let mut client = remote::RemoteClient::connect(addr, cfg)?;
+        let kind_static = intern_kind(client.backend_kind());
+        let bridge = Arc::new(Mutex::new(EventBridge::default()));
+        let bridge_cb = Arc::clone(&bridge);
+        client.set_event_sink(Arc::new(move |ev| dispatch_event(&bridge_cb, ev)));
+        Ok(Self {
+            transport: Mutex::new(Transport::Remote(client)),
+            kind_static,
+            committed_covers: &[],
+            facts: None,
+            next_frame_id: 1,
+            bridge,
+            cache: Mutex::new(QueryCache::default()),
+            piggyback_channels: true,
+            pending_inbound: Mutex::new(Vec::new()),
+        })
+    }
+
     /// Opens the shard with `plan`, caching immutable post-load [`ShardFacts`].
     pub fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
         let facts = match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.open(plan)?,
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.open(plan)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.open(plan)?,
         };
         self.kind_static = intern_kind(&facts.kind);
         self.facts = Some(facts.clone());
@@ -230,6 +257,8 @@ impl Shard {
             Transport::Local(b) => b.apply(mutations)?,
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.apply(mutations)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.apply(mutations)?,
         };
         if flushed > 0 && ack.results.len() >= flushed {
             ack.results.drain(0..flushed);
@@ -243,10 +272,12 @@ impl Shard {
             Transport::Local(b) => b.fire(packet),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.fire(packet),
         }
     }
 
-    /// Fires a [`FramePacket`] using pipelined async FIFO when on an asynchronous loopback shard.
+    /// Fires a [`FramePacket`] using pipelined async FIFO when on an asynchronous loopback or remote shard.
     pub fn fire_pipelined(&mut self, packet: FramePacket) -> Result<FrameAck> {
         #[cfg(not(target_arch = "wasm32"))]
         let is_async = self.facts.as_ref().is_some_and(|f| f.asynchronous);
@@ -256,6 +287,10 @@ impl Shard {
             Transport::Loopback(c) if is_async => c.fire_async(packet),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.fire(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) if is_async => c.fire_async(packet),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.fire(packet),
         }
     }
 
@@ -265,6 +300,8 @@ impl Shard {
             Transport::Local(b) => b.drain_events(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.drain_events(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.drain_events(),
         }
     }
 
@@ -414,7 +451,7 @@ impl Engine for Shard {
         match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.host_room(),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) => None,
+            Transport::Loopback(_) | Transport::Remote(_) => None,
         }
     }
 
@@ -423,6 +460,8 @@ impl Engine for Shard {
             Transport::Local(b) => b.live(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) => c.live(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Remote(c) => c.live(),
         }
     }
 
@@ -430,7 +469,7 @@ impl Engine for Shard {
         match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.bind_thread(),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) => Ok(()),
+            Transport::Loopback(_) | Transport::Remote(_) => Ok(()),
         }
     }
 
@@ -909,7 +948,7 @@ impl Pool for Shard {
         match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.set_poison_queue(queue),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) => {}
+            Transport::Loopback(_) | Transport::Remote(_) => {}
         }
     }
 }
@@ -1003,7 +1042,7 @@ impl Peers for Shard {
         match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.export_kv_handle(),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) => None,
+            Transport::Loopback(_) | Transport::Remote(_) => None,
         }
     }
 
@@ -1011,7 +1050,7 @@ impl Peers for Shard {
         match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.peer_layout(),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) => None,
+            Transport::Loopback(_) | Transport::Remote(_) => None,
         }
     }
 

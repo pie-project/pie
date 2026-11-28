@@ -53,6 +53,9 @@ enum Command {
     /// Serve a pinned-DRAM KV Pool over TCP.
     Pool(ops::node::PoolArgs),
 
+    /// Serve a headless remote Shard over authenticated TLS 1.3 (`--listen --auth-token-file`).
+    Shard(ops::shard::ShardArgs),
+
     Run(ops::run::RunArgs),
 
     Model {
@@ -123,6 +126,14 @@ struct ServeArgs {
     /// Pipeline-parallel stage count (`P >= 1`), overriding `[engine] pipeline_parallel_size`.
     #[arg(long, value_name = "P")]
     pp: Option<u32>,
+
+    /// Explicit comma-separated PP stage endpoints (`127.0.0.1:9100,local`).
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    pp_shards: Vec<String>,
+
+    /// Shared-secret bearer token file for remote `Shard::connect` (`--pp-shards`).
+    #[arg(long, value_name = "PATH")]
+    auth_token_file: Option<std::path::PathBuf>,
 
     /// Tensor-parallel rank count (`T >= 1`), overriding `[engine] tensor_parallel_size`.
     #[arg(long, value_name = "T")]
@@ -233,13 +244,14 @@ async fn run() -> anyhow::Result<ExitCode> {
         Command::Serve(args) => return serve(cli.global, cli.diag.as_deref(), &args).await,
         Command::Node(args) => return ops::node::run_node(cli.global, args).await,
         Command::Pool(args) => return ops::node::run_pool(cli.global, args).await,
+        Command::Shard(args) => return ops::shard::run_shard(cli.global, args).await,
         _ => {}
     }
 
     pie::daemon::init_command(&cli.global);
 
     let answer = match cli.command {
-        Command::Serve(_) | Command::Node(_) | Command::Pool(_) => {
+        Command::Serve(_) | Command::Node(_) | Command::Pool(_) | Command::Shard(_) => {
             unreachable!("long-running daemon commands return before one-shot op dispatch")
         }
 
@@ -440,6 +452,14 @@ fn apply_serve_overrides(
     }
     if let Some(pp) = args.pp {
         worker.engine.pipeline_parallel_size = pp;
+    }
+    if !args.pp_shards.is_empty() {
+        worker.engine.pp_shards = args.pp_shards.clone();
+        worker.engine.pipeline_parallel_size =
+            u32::try_from(args.pp_shards.len()).context("pp_shards fits u32")?;
+    }
+    if let Some(path) = &args.auth_token_file {
+        worker.engine.auth_token_file = Some(path.clone());
     }
     if let Some(tp) = args.tp {
         worker.engine.tensor_parallel_size = tp;
