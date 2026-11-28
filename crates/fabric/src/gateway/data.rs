@@ -37,6 +37,9 @@ pub struct Request {
     pub executors: Vec<WorkerId>,
     #[serde(default)]
     pub user: String,
+    /// Explicit target model requested by the client/gateway (`want_model` routing).
+    #[serde(default)]
+    pub want_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

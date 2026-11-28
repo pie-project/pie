@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use client_api::{ClientMessage, ServerMessage};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use tokio::sync::{mpsc, watch};
-use worker_api::{BlobRef, Priority, Request, Tokens};
+use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 
 use crate::policy::By;
-use controller_api::Outcome;
+use fabric::control::Outcome;
 
 const DEFAULT_PIPE_CAP: usize = 256;
 
@@ -280,6 +280,7 @@ impl Inner {
             message: input.message,
             cluster_props: Default::default(),
             executors: Vec::new(),
+            want_model: None,
         };
 
         if let Err(refusal) = self
@@ -390,6 +391,7 @@ impl Inner {
                 message: input.message.clone(),
                 cluster_props: Default::default(),
                 executors: Vec::new(),
+                want_model: None,
             };
             let (tx, rx) = mpsc::channel(self.pipe_cap);
             self.turns.lock().unwrap().insert(
@@ -619,7 +621,7 @@ impl Sessions {
         }
     }
 
-    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> worker_api::Control {
+    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> fabric::gateway::Control {
         self.feed_from(req_id, chunk, None).await
     }
 
@@ -630,8 +632,8 @@ impl Sessions {
         req_id: ReqId,
         mut chunk: Tokens,
         from: Option<WorkerId>,
-    ) -> worker_api::Control {
-        use worker_api::Control;
+    ) -> fabric::gateway::Control {
+        use fabric::gateway::Control;
 
         let sink = {
             let mut turns = self.inner.turns.lock().unwrap();
@@ -1057,7 +1059,7 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 mod tests {
     use super::*;
     use client_api::ServerMessage;
-    use worker_api::Control;
+    use fabric::gateway::Control;
 
     struct MockRouter {
         admit_ok: AtomicBool,

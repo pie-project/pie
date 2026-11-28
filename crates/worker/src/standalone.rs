@@ -4,7 +4,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use anyhow::{Context, Result};
-use controller_api::{
+use fabric::control::{
     Ack, DirectoryView, GatewayInfo, Neighbors, RoutingTable, StateReport, WorkerInfo, WorkerStatus,
 };
 use ids::{GatewayId, MemberId, WorkerId};
@@ -69,7 +69,7 @@ impl gateway::GatewayControl for EmbeddedControl {
     async fn cluster_events(
         &self,
         gateway: GatewayId,
-        events: Vec<controller_api::ProcessEvent>,
+        events: Vec<fabric::control::ProcessEvent>,
     ) -> Result<()> {
         self.0.cluster_events(gateway, events);
         Ok(())
@@ -78,7 +78,7 @@ impl gateway::GatewayControl for EmbeddedControl {
     fn decisions_watch(
         &self,
         gateway: GatewayId,
-    ) -> watch::Receiver<controller_api::GatewayDecisions> {
+    ) -> watch::Receiver<fabric::control::GatewayDecisions> {
         self.0.decisions_watch(gateway)
     }
 

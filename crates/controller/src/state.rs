@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use controller_api::{Health, Role, WorkerStatus};
+use fabric::control::{EpGroupMember, Health, Role, WorkerStatus};
 use ids::{GatewayId, MemberId, WorkerId};
 
 #[derive(Debug, Clone)]
@@ -16,6 +16,8 @@ pub struct Worker {
     /// Unreachable once its heartbeats have lagged for half the eviction
     /// timeout: routed around before it is evicted.
     pub health: Health,
+    /// Coupled EP fault domain (`None` for independent `--dp` replicas).
+    pub ep_group: Option<EpGroupMember>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,7 @@ impl Cluster {
                 last_hb: now,
                 health: Health::Healthy,
                 load: WorkerStatus::default(),
+                ep_group: None,
             },
         );
         id
@@ -143,7 +146,13 @@ impl Cluster {
                 }
                 None => false,
             },
+            MemberId::Node(_) | MemberId::Pool(_) => true,
         }
+    }
+
+    /// Deregisters a worker cleanly. Returns true if the worker existed.
+    pub fn remove_worker(&mut self, id: WorkerId) -> bool {
+        self.workers.remove(&id).is_some()
     }
 
     /// Answers whether the routing table changes: the kv bucket crossed, the

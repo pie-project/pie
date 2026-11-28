@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, anyhow};
 use client_api::{ClientMessage, ServerMessage};
-use controller_api::GatewayEndpoint;
+use fabric::control::GatewayEndpoint;
 use futures::StreamExt;
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use runtime::server::ClientId;
@@ -12,7 +12,7 @@ use tarpc::serde_transport::tcp;
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::sync::{Mutex, Notify, mpsc};
-use worker_api::{
+use fabric::gateway::{
     Accepted, Control, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Priority, Request, Tokens,
     WorkerControl, connect_gateway_link, dispatch_codec,
 };
@@ -266,8 +266,15 @@ impl WorkerControl for WorkerControlServer {
         }
     }
 
-    async fn share_groups(self, _: tarpc::context::Context, grants: controller_api::ShareGrants) {
+    async fn share_groups(self, _: tarpc::context::Context, grants: fabric::control::ShareGrants) {
         runtime::policy::grants::install(grants.version, grants.groups, grants.default);
+    }
+
+    async fn memory_budgets(
+        self,
+        _: tarpc::context::Context,
+        _directives: fabric::control::BudgetDirectives,
+    ) {
     }
 
     async fn plex_session(
@@ -668,7 +675,7 @@ async fn run_turn(
             fired = async { start.as_mut().expect("armed").await }, if start.is_some() => {
                 start = None;
                 if fired.is_ok() {
-                    let _ = gateway.started(worker_api::until_link_lost(), req_id).await;
+                    let _ = gateway.started(fabric::gateway::until_link_lost(), req_id).await;
                 }
             }
             _ = cancel.notified() => {
@@ -692,7 +699,7 @@ async fn run_turn(
                     start = Some(rx);
                     armed = true;
                 }
-                match gateway.push_tokens(worker_api::until_link_lost(), req_id, Tokens::Chunk(msg)).await {
+                match gateway.push_tokens(fabric::gateway::until_link_lost(), req_id, Tokens::Chunk(msg)).await {
                     Ok(Control::Continue) => {}
                     Ok(Control::Abort) => {
                         tracing::debug!(%req_id, "gateway piggybacked abort");
@@ -716,7 +723,7 @@ async fn run_turn(
 
 async fn push_eos(gateway: &GatewayInboundClient, req_id: ReqId) -> TurnEnd {
     match gateway
-        .push_tokens(worker_api::until_link_lost(), req_id, Tokens::Eos)
+        .push_tokens(fabric::gateway::until_link_lost(), req_id, Tokens::Eos)
         .await
     {
         Ok(_) => TurnEnd::Done,

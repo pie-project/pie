@@ -13,7 +13,7 @@ use futures::StreamExt;
 use ids::{ReqId, SessionId, WorkerId};
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
-use worker_api::{
+use fabric::gateway::{
     Accepted, Priority, Request, WorkerControl, connect_gateway_link, dispatch_codec,
 };
 
@@ -56,7 +56,14 @@ impl WorkerControl for NoTurns {
 
     /// A pool serves runs by key and keys nothing itself: grants are the
     /// asking workers' to check.
-    async fn share_groups(self, _: tarpc::context::Context, _: controller_api::ShareGrants) {}
+    async fn share_groups(self, _: tarpc::context::Context, _: fabric::control::ShareGrants) {}
+
+    async fn memory_budgets(
+        self,
+        _: tarpc::context::Context,
+        _: fabric::control::BudgetDirectives,
+    ) {
+    }
 }
 
 /// Where a pool keeps every page beyond its memory.
@@ -152,7 +159,7 @@ async fn link(pool: &engine_cpu::Pool, listen: &str, gateway: &str, id: WorkerId
     let addr = gateway.strip_prefix("tcp://").unwrap_or(gateway);
     let mut conn = tcp::connect(addr, dispatch_codec);
     conn.config_mut()
-        .max_frame_length(worker_api::LINK_MAX_FRAME_BYTES);
+        .max_frame_length(fabric::gateway::LINK_MAX_FRAME_BYTES);
     let transport = conn
         .await
         .with_context(|| format!("dialing the gateway at {gateway}"))?;
@@ -183,7 +190,7 @@ async fn link(pool: &engine_cpu::Pool, listen: &str, gateway: &str, id: WorkerId
             .filter_map(|run| Some((*run.last()?, run)))
             .collect();
         // Sent each tick, changed or not: it is how the link is seen gone.
-        let report = worker_api::StateReport {
+        let report = fabric::gateway::StateReport {
             peer: Some(listen.to_string()),
             added: now.difference(&said).copied().collect(),
             removed: said.difference(&now).copied().collect(),

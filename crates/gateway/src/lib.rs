@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use axum::Router;
-use controller_api::GatewayInfo;
+use fabric::control::GatewayInfo;
 use ids::{ReqId, SessionId, WorkerId};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-use worker_api::Request;
+use fabric::gateway::Request;
 
 use crate::admission::AdmissionDecision;
 use crate::blob::{BlobStore, GatewayOriginStore};
@@ -27,7 +27,7 @@ use crate::policy::By;
 use crate::route::RoutingHandle;
 use crate::session::{AdmitReject, DispatchFail, Facts, Sessions, TurnRouter};
 use crate::worker::WorkerRegistry;
-use controller_api::Outcome;
+use fabric::control::Outcome;
 
 pub use crate::controller::GatewayControl;
 
@@ -406,7 +406,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
 }
 
 pub async fn run(config: Config) -> Result<GatewayHandle> {
-    let control = controller_api::ControllerLink::dial(&config.controller).await?;
+    let control = fabric::control::ControllerLink::dial(&config.controller).await?;
     run_with(config, control).await
 }
 

@@ -47,7 +47,7 @@ use client_api::{ClientMessage, Props, ServerMessage};
 use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
-use worker_api::{Priority, Tokens};
+use fabric::gateway::{Priority, Tokens};
 
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;

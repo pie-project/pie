@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use anyhow::Result;
-use controller_api::{
+use fabric::control::{
     Ack, ControllerLink, DirectoryView, GatewayDecisions, GatewayInfo, HEARTBEAT_INTERVAL,
     ProcessEvent, RoutingTable, StateReport,
 };

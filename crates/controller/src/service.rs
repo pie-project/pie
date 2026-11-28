@@ -9,7 +9,7 @@ use tarpc::tokio_serde::formats::Bincode;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use controller_api::{
+use fabric::control::{
     Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, RoutingTable,
     WorkerInfo, WorkerStatus,
 };
@@ -29,6 +29,10 @@ impl Control for ControlServer {
 
     async fn register_gateway(self, _: tarpc::context::Context, info: GatewayInfo) -> GatewayId {
         self.handle.register_gateway(info).await
+    }
+
+    async fn deregister_worker(self, _: tarpc::context::Context, id: WorkerId) {
+        self.handle.deregister_worker(id).await;
     }
 
     async fn heartbeat(self, _: tarpc::context::Context, id: MemberId) -> Ack {
@@ -51,7 +55,7 @@ impl Control for ControlServer {
         self,
         _: tarpc::context::Context,
         worker: WorkerId,
-        report: controller_api::StateReport,
+        report: fabric::control::StateReport,
     ) {
         self.handle.report_state(worker, report);
     }
@@ -64,7 +68,7 @@ impl Control for ControlServer {
         self,
         _: tarpc::context::Context,
         asker: WorkerId,
-        keys: Vec<controller_api::Key>,
+        keys: Vec<fabric::control::Key>,
     ) -> Vec<(WorkerId, String, u32)> {
         self.handle.locate(asker, &keys)
     }
@@ -77,7 +81,7 @@ impl Control for ControlServer {
         self,
         _: tarpc::context::Context,
         since: u64,
-    ) -> controller_api::DirectoryView {
+    ) -> fabric::control::DirectoryView {
         self.handle.watch_directory_poll(since).await
     }
 
@@ -85,7 +89,7 @@ impl Control for ControlServer {
         self,
         _: tarpc::context::Context,
         gateway: GatewayId,
-        events: Vec<controller_api::ProcessEvent>,
+        events: Vec<fabric::control::ProcessEvent>,
     ) {
         self.handle.cluster_events(gateway, events);
     }
@@ -95,7 +99,7 @@ impl Control for ControlServer {
         _: tarpc::context::Context,
         gateway: GatewayId,
         since: u64,
-    ) -> controller_api::GatewayDecisions {
+    ) -> fabric::control::GatewayDecisions {
         self.handle.watch_decisions_poll(gateway, since).await
     }
 }

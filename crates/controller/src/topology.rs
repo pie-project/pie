@@ -1,4 +1,4 @@
-use controller_api::{GatewayEndpoint, Neighbors, RoutableWorker, RoutingTable};
+use fabric::control::{GatewayEndpoint, Neighbors, RoutableWorker, RoutingTable};
 use ids::WorkerId;
 
 use crate::state::Cluster;
@@ -39,6 +39,7 @@ pub fn reassign(cluster: &Cluster) -> (Topology, RoutingTable) {
             engine: w.engine.clone(),
             health: w.health,
             coarse_load: w.load,
+            ep_group: w.ep_group,
         })
         .collect();
     workers.sort_unstable_by_key(|r| r.id.0);
@@ -75,7 +76,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    use controller_api::Role;
+    use fabric::control::Role;
 
     #[test]
     fn roster_projects_into_every_neighbors() {

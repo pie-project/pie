@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use client_api::{ClientMessage, Props};
-use controller_api::{
+use fabric::control::{
     GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder, ShareGrants,
 };
 use ids::{GatewayId, ReqId, WorkerId};
 use tokio::sync::{Notify, mpsc, watch};
-use worker_api::Request;
+use fabric::gateway::Request;
 
 use crate::admission::{AdmissionDecision, RejectReason};
 use crate::controller::GatewayControl;
@@ -667,12 +667,12 @@ mod tests {
     use std::collections::HashSet;
 
     use controller::cluster::Host;
-    use controller_api::{
+    use fabric::control::{
         Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, StateReport,
         WorkerStatus,
     };
     use ids::{MemberId, SessionId, TenantId};
-    use worker_api::Priority;
+    use fabric::gateway::Priority;
 
     use super::*;
 
@@ -697,6 +697,7 @@ mod tests {
                         used_tokens: 250,
                         draining: false,
                     },
+                    ep_group: None,
                 },
                 RoutableWorker {
                     id: WorkerId(2),
@@ -714,6 +715,7 @@ mod tests {
                         used_tokens: 250,
                         draining: false,
                     },
+                    ep_group: None,
                 },
             ],
         }
@@ -727,6 +729,7 @@ mod tests {
             user: "u".into(),
             priority: Priority::Normal,
             blobs: Vec::new(),
+            want_model: None,
             message: ClientMessage::LaunchProcess {
                 corr_id: 1,
                 inferlet: "chat".into(),

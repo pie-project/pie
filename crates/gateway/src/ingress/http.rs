@@ -15,7 +15,7 @@ use crate::GatewayState;
 use crate::ingress::identity;
 use crate::session::{Identity, SessionHandle, TokenRx, TurnInput};
 use client_api::ClientMessage;
-use worker_api::{Priority, Tokens};
+use fabric::gateway::{Priority, Tokens};
 
 pub async fn generate(
     State(state): State<GatewayState>,

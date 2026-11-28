@@ -4,11 +4,11 @@
 //! greets it and holds kv of the same layout learns its agent, and reads its
 //! pages straight into its own.
 //!
-//! [`Hello`]: worker_api::peer::Hello
+//! [`Hello`]: fabric::peer::Hello
 
 use anyhow::Result;
 use futures::future::BoxFuture;
-use worker_api::peer::KvAccess;
+use fabric::peer::KvAccess;
 
 /// This worker's open kv agent: peers read and write the kv it registered
 /// until it drops, and not after.
@@ -37,7 +37,7 @@ pub unsafe fn open(name: &str, handle: engine::KvHandle) -> Result<KvAgent> {
     Ok(KvAgent(()))
 }
 
-/// What this worker's peer [`worker_api::peer::Hello`] says of its kv.
+/// What this worker's peer [`fabric::peer::Hello`] says of its kv.
 pub fn access() -> Option<KvAccess> {
     imp::access()
 }
@@ -368,7 +368,7 @@ mod imp {
     use transport::{
         Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
     };
-    use worker_api::peer::KvAccess;
+    use fabric::peer::KvAccess;
 
     use super::transfers::{Status, Transfers};
 
@@ -499,7 +499,7 @@ mod imp {
 mod imp {
     use anyhow::{Result, bail};
     use futures::future::BoxFuture;
-    use worker_api::peer::KvAccess;
+    use fabric::peer::KvAccess;
 
     #[allow(unsafe_code)]
     pub unsafe fn open(_name: &str, _handle: engine::KvHandle) -> Result<()> {

@@ -19,13 +19,13 @@ default = ["net"]
 # in-process runtime an app embeds (`embedded`, `Server` without `listen`).
 net = [
     "dep:client",
-    "controller-api/client",
+    "fabric/client",
+    "fabric/links",
     "dep:mimalloc",
     "dep:libmimalloc-sys",
     "dep:reqwest",
     "dep:tarpc",
     "dep:tokio-tungstenite",
-    "dep:worker-api",
     "dep:transport",
     "transport/tcp",
     "dep:engine-cpu",
@@ -60,8 +60,7 @@ engine-wgpu = { path = "../engine-wgpu", optional = true }
 engine-xla = { path = "../engine-xla", optional = true }
 engine-cerebras = { path = "../engine-cerebras", optional = true }
 poem = { package = "pie-poem", path = "../poem" }
-controller-api = { path = "../controller-api" }
-worker-api = { path = "../worker-api", optional = true }
+fabric = { path = "../fabric" }
 
 engine = { path = "../engine" }
 shard = { path = "../shard" }

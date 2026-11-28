@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use controller_api::{Health, Role, RoutingTable};
+use fabric::control::{Health, Role, RoutingTable};
 use ids::WorkerId;
 use tokio::sync::watch;
-use worker_api::{Accepted, Request};
+use fabric::gateway::{Accepted, Request};
 
 use crate::admission::{AdmissionDecision, admit};
 
@@ -154,10 +154,10 @@ fn select_candidates(
 mod tests {
     use super::*;
     use client_api::ClientMessage;
-    use controller_api::{RoutableWorker, WorkerStatus};
+    use fabric::control::{RoutableWorker, WorkerStatus};
     use ids::{ReqId, SessionId, TenantId};
     use std::sync::Mutex;
-    use worker_api::Priority;
+    use fabric::gateway::Priority;
 
     fn worker(id: u64, model: &str, health: Health, kv: u8, inflight: u32) -> RoutableWorker {
         RoutableWorker {
@@ -172,6 +172,7 @@ mod tests {
                 inflight,
                 ..WorkerStatus::default()
             },
+            ep_group: None,
         }
     }
 
@@ -249,6 +250,7 @@ mod tests {
             blobs: Vec::new(),
             cluster_props: Default::default(),
             executors: Vec::new(),
+            want_model: None,
             message: ClientMessage::Query {
                 corr_id: 1,
                 subject: "s".to_string(),

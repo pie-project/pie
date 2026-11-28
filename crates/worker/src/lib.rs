@@ -46,7 +46,7 @@ pub mod http;
 mod link;
 
 pub use config::Config;
-pub use controller_api::Role;
+pub use fabric::control::Role;
 #[cfg(feature = "net")]
 pub use link::control::ControlLink;
 #[cfg(feature = "net")]

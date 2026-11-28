@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use client_api::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
-use controller_api::{
+use fabric::control::{
     DirectoryView, GatewayDecisions, Health, PlacementView, ProcessEvent, ReplicateOrder, Role,
     RoutingTable, ShareGrants,
 };
@@ -403,6 +403,7 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         terminated,
         replicate: if courier { orders(shared) } else { Vec::new() },
         share,
+        budgets: Default::default(),
     }
 }
 
@@ -424,7 +425,7 @@ fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
             .find(|(w, _)| *w == worker)
             .map(|(_, peer)| peer.clone())
     };
-    let page = |group: &controller_api::GroupView| {
+    let page = |group: &fabric::control::GroupView| {
         group
             .sites
             .iter()
@@ -466,7 +467,7 @@ fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
             }
         }
     }
-    let groups: HashMap<String, &controller_api::GroupView> = directory
+    let groups: HashMap<String, &fabric::control::GroupView> = directory
         .groups
         .iter()
         .map(|(key, group)| (hex(key), group))
@@ -715,9 +716,9 @@ impl Port {
             ProcessEvent::Exited { req, outcome } => {
                 let id = pid(gateway, req);
                 let outcome = match outcome {
-                    controller_api::Outcome::Completed => "completed",
-                    controller_api::Outcome::Failed => "failed",
-                    controller_api::Outcome::Cancelled => "cancelled",
+                    fabric::control::Outcome::Completed => "completed",
+                    fabric::control::Outcome::Failed => "failed",
+                    fabric::control::Outcome::Cancelled => "cancelled",
                 };
                 host.exited(&id, outcome, None, None, 0);
                 if let Some(live) = self.shared.live.lock().unwrap().get_mut(&gateway) {
@@ -848,8 +849,8 @@ impl Port {
                         .map(|(_, tier)| *tier);
                     // A pool keeps what it holds in host memory.
                     let tier = match off {
-                        Some(controller_api::OffDevice::Disk) => Tier::Disk,
-                        Some(controller_api::OffDevice::Host) => Tier::Host,
+                        Some(fabric::control::OffDevice::Disk) => Tier::Disk,
+                        Some(fabric::control::OffDevice::Host) => Tier::Host,
                         None if pools.contains(w) => Tier::Host,
                         None => Tier::Device,
                     };
@@ -993,7 +994,7 @@ impl Port {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use controller_api::GroupView;
+    use fabric::control::GroupView;
 
     fn shared(tables: Tables, directory: DirectoryView) -> Shared {
         Shared {
@@ -1090,7 +1091,7 @@ mod tests {
 
         let exited = ProcessEvent::Exited {
             req: 7,
-            outcome: controller_api::Outcome::Cancelled,
+            outcome: fabric::control::Outcome::Cancelled,
         };
         port.apply(one, exited.clone());
         assert_eq!(decisions_of(&port.shared, two, false).terminated.len(), 1);
@@ -1123,7 +1124,7 @@ mod tests {
         let table = RoutingTable {
             epoch: 1,
             author: None,
-            workers: vec![controller_api::RoutableWorker {
+            workers: vec![fabric::control::RoutableWorker {
                 id: WorkerId(1),
                 addr: String::new(),
                 role: Role::Decode,
@@ -1131,6 +1132,7 @@ mod tests {
                 engine: String::new(),
                 health: Health::Healthy,
                 coarse_load: Default::default(),
+                ep_group: None,
             }],
         };
         let host = Host::start(
@@ -1157,7 +1159,7 @@ mod tests {
         let table = RoutingTable {
             epoch: 1,
             author: None,
-            workers: vec![controller_api::RoutableWorker {
+            workers: vec![fabric::control::RoutableWorker {
                 id: WorkerId(1),
                 addr: String::new(),
                 role: Role::Decode,
@@ -1165,6 +1167,7 @@ mod tests {
                 engine: String::new(),
                 health: Health::Healthy,
                 coarse_load: Default::default(),
+                ep_group: None,
             }],
         };
         let host = Host::start(

@@ -24,8 +24,7 @@ members = [
     "crates/profile-macros",
 
     "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
     "crates/shard",
 
@@ -96,8 +95,7 @@ default-members = [
     "crates/profile",
     "crates/profile-macros",
     "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
     "crates/shard",
     "crates/poem-exec",
@@ -205,7 +203,7 @@ ztensor = { workspace = true }
 tokenizer = { path = "crates/tokenizer" }
 client = { package = "pie-client", path = "crates/client" }
 ids = { path = "crates/ids" }
-controller-api = { path = "crates/controller-api" }
+fabric = { path = "crates/fabric", features = ["client", "links"] }
 
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }

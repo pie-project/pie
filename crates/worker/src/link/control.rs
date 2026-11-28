@@ -2,7 +2,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use controller_api::{
+use fabric::control::{
     Ack, ControllerLink, HEARTBEAT_INTERVAL, Neighbors, StateReport, WorkerInfo, WorkerStatus,
 };
 use ids::{MemberId, WorkerId};

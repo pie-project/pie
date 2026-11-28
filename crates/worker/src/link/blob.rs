@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use worker_api::BlobRef;
+use fabric::gateway::BlobRef;
 
 /// The bytes of `blob` from its origin, asked for once: any answer but the
 /// blob fails by the blob and the status, a 502 as any other.

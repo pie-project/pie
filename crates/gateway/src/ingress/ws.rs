@@ -13,7 +13,7 @@ use crate::ingress::identity;
 use crate::session::{Identity, SessionError, TokenRx, TurnInput};
 use crate::worker::{MAX_CLIENT_FRAME_BYTES, MAX_CLIENT_FRAME_RECV_BYTES};
 use client_api::ClientMessage;
-use worker_api::{Priority, Tokens};
+use fabric::gateway::{Priority, Tokens};
 
 pub async fn ws(
     State(state): State<GatewayState>,

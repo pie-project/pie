@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
-use controller_api::Role;
+use fabric::control::Role;
 pub use engine::runahead::Runahead;
 use serde::{Deserialize, Serialize};
 

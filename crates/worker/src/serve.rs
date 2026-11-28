@@ -2,7 +2,7 @@ mod banner;
 use banner::StartupBanner;
 
 use anyhow::{Context, Result, bail};
-use controller_api::{Role, WorkerInfo};
+use fabric::control::{Role, WorkerInfo};
 use ids::WorkerId;
 use std::path::Path;
 
@@ -55,7 +55,7 @@ pub struct RuntimeHandle {
 enum ClusterControl {
     None,
     Distributed {
-        _client: controller_api::ControllerLink,
+        _client: fabric::control::ControllerLink,
         worker_id: WorkerId,
     },
     Embedded {
@@ -292,7 +292,7 @@ async fn assemble_control_and_edge(
             controller,
             gateways,
         } => {
-            let client = controller_api::ControllerLink::dial(&controller)
+            let client = fabric::control::ControllerLink::dial(&controller)
                 .await
                 .with_context(|| format!("dialing controller at {controller}"))?;
             let (edge, control_tasks, worker_id) = assemble_distributed(
@@ -348,6 +348,8 @@ async fn assemble_distributed<C: ControlLink>(
         engine,
         addr,
         prior: None,
+        ep_group: None,
+        node: None,
     };
     let worker_id = ControlLink::register_worker(&control, info.clone())
         .await

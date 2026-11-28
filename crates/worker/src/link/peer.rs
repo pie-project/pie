@@ -16,8 +16,8 @@ use futures::future::BoxFuture;
 use ids::WorkerId;
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
-use worker_api::dispatch_codec;
-use worker_api::peer::{Hello, PEER_MAX_FRAME_BYTES, Pages, Peer, PeerClient, Prefill};
+use fabric::gateway::dispatch_codec;
+use fabric::peer::{Hello, PEER_MAX_FRAME_BYTES, Pages, Peer, PeerClient, Prefill};
 
 /// What this worker says of itself. Its class is the engine and the
 /// deployment, which names the served variant; the page size rides in the
@@ -46,6 +46,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
         }),
         identity,
         kv: super::kv::access(),
+        shard_layouts: Vec::new(),
     }
 }
 
@@ -229,10 +230,11 @@ impl Peer for PeerServer {
             class,
             format,
             bulk,
-            held: pages.held.map(|held| worker_api::peer::HeldPages {
+            held: pages.held.map(|held| fabric::peer::HeldPages {
                 lease: held.lease,
                 pages: held.pages,
             }),
+            hybrid: None,
         })
     }
 
@@ -300,9 +302,9 @@ impl Dialed {
 }
 
 /// The wire's name for how a pass's pages come back.
-fn to_wire(delivery: runtime::offload::prefill::Delivery) -> worker_api::peer::Delivery {
+fn to_wire(delivery: runtime::offload::prefill::Delivery) -> fabric::peer::Delivery {
     use runtime::offload::prefill::Delivery as Here;
-    use worker_api::peer::Delivery as Wire;
+    use fabric::peer::Delivery as Wire;
     match delivery {
         Here::Fetched => Wire::Fetched,
         Here::InPlace => Wire::InPlace,
@@ -310,9 +312,9 @@ fn to_wire(delivery: runtime::offload::prefill::Delivery) -> worker_api::peer::D
     }
 }
 
-fn from_wire(delivery: worker_api::peer::Delivery) -> runtime::offload::prefill::Delivery {
+fn from_wire(delivery: fabric::peer::Delivery) -> runtime::offload::prefill::Delivery {
     use runtime::offload::prefill::Delivery as Here;
-    use worker_api::peer::Delivery as Wire;
+    use fabric::peer::Delivery as Wire;
     match delivery {
         Wire::Fetched => Here::Fetched,
         Wire::InPlace => Here::InPlace,
@@ -358,7 +360,7 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
         Box::pin(async move {
             // A prefill may wait on the peer's capacity: it fails only when
             // the link goes.
-            let ctx = worker_api::until_link_lost();
+            let ctx = fabric::gateway::until_link_lost();
             let t0 = Instant::now();
             let pages = client
                 .prefill(
@@ -589,7 +591,7 @@ pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
                 .filter_map(|run| Some((*run.last()?, run)))
                 .collect();
         let walk = walk.elapsed();
-        let report = worker_api::StateReport {
+        let report = fabric::gateway::StateReport {
             peer: peer.clone(),
             added: if full {
                 now.iter().copied().collect()
@@ -634,9 +636,9 @@ pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
                 off.iter()
                     .map(|(key, on_disk)| {
                         let tier = if *on_disk {
-                            controller_api::OffDevice::Disk
+                            fabric::control::OffDevice::Disk
                         } else {
-                            controller_api::OffDevice::Host
+                            fabric::control::OffDevice::Host
                         };
                         (*key, tier)
                     })

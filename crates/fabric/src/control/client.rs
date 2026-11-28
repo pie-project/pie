@@ -1,7 +1,4 @@
-//! The link a worker or a gateway keeps to the controller: dialed again when
-//! it goes, so a controller restarted on its address is found again. Its
-//! watches start over against the new one, and the next heartbeat hears it
-//! does not know the caller, which registers again under its id.
+//! Reconnecting link from a worker, gateway, pool, or node to the controller.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -16,7 +13,7 @@ use tarpc::serde_transport::unix;
 use tarpc::tokio_serde::formats::Bincode;
 use tokio::sync::watch;
 
-use crate::ControlClient;
+use super::ControlClient;
 
 /// Four beats inside the controller's default heartbeat timeout (8 s).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);

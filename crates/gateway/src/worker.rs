@@ -3,14 +3,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
-use controller_api::WorkerStatus;
+use fabric::control::WorkerStatus;
 use futures::StreamExt;
 use ids::{ReqId, WorkerId};
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::watch;
-use worker_api::{
+use fabric::gateway::{
     Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
     accept_gateway_link, dispatch_codec,
 };
@@ -56,7 +56,7 @@ struct RegistryInner {
     /// Where reports from the workers that link only here (pools) go: the
     /// controller's directory. None: no controller, and they go nowhere.
     sink: Option<Arc<dyn crate::controller::DirectorySink>>,
-    directory: watch::Receiver<controller_api::DirectoryView>,
+    directory: watch::Receiver<fabric::control::DirectoryView>,
     /// The workers whose reports came through this gateway.
     relayed: std::sync::Mutex<HashSet<WorkerId>>,
 }
@@ -71,7 +71,7 @@ impl WorkerRegistry {
     /// and passes the reports of workers that link only here to `sink`.
     pub(crate) fn with_directory(
         sink: Option<Arc<dyn crate::controller::DirectorySink>>,
-        directory: watch::Receiver<controller_api::DirectoryView>,
+        directory: watch::Receiver<fabric::control::DirectoryView>,
     ) -> Self {
         let (connected_tx, _rx) = watch::channel(Arc::new(HashSet::new()));
         Self {
@@ -278,7 +278,7 @@ impl GatewayInbound for InboundServer {
         self,
         _: tarpc::context::Context,
         worker_id: WorkerId,
-        report: worker_api::StateReport,
+        report: fabric::gateway::StateReport,
     ) {
         // Only a worker that links to no controller (a pool) reports here.
         self.registry

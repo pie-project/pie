@@ -828,7 +828,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "builtins",
- "controller-api",
+ "fabric",
  "futures",
  "ids",
  "pie-client-api",
@@ -843,19 +843,6 @@ dependencies = [
  "toml",
  "tracing",
  "units",
-]
-
-[[package]]
-name = "controller-api"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "ids",
- "serde",
- "serde_json",
- "tarpc",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2123,6 +2110,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "ids",
+ "pie-client-api",
+ "serde",
+ "serde_json",
+ "state",
+ "tarpc",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-serde",
+ "tracing",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2378,7 +2383,7 @@ dependencies = [
  "builtins",
  "bytes",
  "controller",
- "controller-api",
+ "fabric",
  "futures",
  "ids",
  "pie-client-api",
@@ -2389,7 +2394,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "worker-api",
 ]
 
 [[package]]
@@ -4212,8 +4216,8 @@ dependencies = [
  "checkpoint",
  "clap",
  "controller",
- "controller-api",
  "dirs",
+ "fabric",
  "flate2",
  "gateway",
  "ids",
@@ -8295,7 +8299,6 @@ dependencies = [
  "builtins",
  "checkpoint",
  "controller",
- "controller-api",
  "engine",
  "engine-cerebras",
  "engine-cpu",
@@ -8304,6 +8307,7 @@ dependencies = [
  "engine-vulkan",
  "engine-wgpu",
  "engine-xla",
+ "fabric",
  "futures",
  "gateway",
  "ids",
@@ -8332,25 +8336,7 @@ dependencies = [
  "tracing",
  "transport",
  "units",
- "worker-api",
  "ztensor",
-]
-
-[[package]]
-name = "worker-api"
-version = "0.6.0"
-dependencies = [
- "controller-api",
- "futures",
- "ids",
- "pie-client-api",
- "serde",
- "state",
- "tarpc",
- "thiserror 2.0.21",
- "tokio",
- "tokio-serde",
- "tracing",
 ]
 
 [[package]]

@@ -1,13 +1,16 @@
-use controller_api::WorkerStatus;
+//! Bidirectional Gateway ↔ Worker/Pool dispatch & streaming RPCs.
+
 use ids::{ReqId, SessionId, WorkerId};
 
+use crate::control::{BudgetDirectives, ShareGrants, WorkerStatus};
+
 mod data;
+#[cfg(feature = "links")]
 mod link;
-pub mod peer;
 
-pub use controller_api::StateReport;
-
+pub use crate::control::StateReport;
 pub use data::{Accepted, BlobRef, Control, Priority, Request, Tokens};
+#[cfg(feature = "links")]
 pub use link::{
     ChannelOrIoError, LINK_MAX_FRAME_BYTES, TwoWayMessage, accept_gateway_link,
     connect_gateway_link, dispatch_codec, spawn_twoway, until_link_lost,
@@ -45,10 +48,8 @@ pub trait WorkerControl {
 
     async fn set_priority(req_id: ReqId, p: Priority);
 
-    // The session's client is gone: tear it down so its processes are
-    // terminated and their KV seats returned, rather than running on
-    // unread. Sent to every connected worker; one that never held the
-    // session ignores it.
+    /// The session's client is gone: tear it down so its processes are
+    /// terminated and their KV seats returned.
     async fn end_session(session: SessionId);
 
     async fn drain();
@@ -64,5 +65,8 @@ pub trait WorkerControl {
 
     /// The cluster's share grants as of `grants.version`, whole; an older
     /// version than the worker holds is ignored.
-    async fn share_groups(grants: controller_api::ShareGrants);
+    async fn share_groups(grants: ShareGrants);
+
+    /// Tier-1 cluster PLEX `memory-budgets` directives pushed to workers/pools.
+    async fn memory_budgets(directives: BudgetDirectives);
 }

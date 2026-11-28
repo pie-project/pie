@@ -1,11 +1,35 @@
+//! Controller ↔ Worker/Gateway/Pool/Node control-plane wire types and RPCs.
+
 use serde::{Deserialize, Serialize};
 
-pub use ids::{GatewayId, MemberId, WorkerId};
+pub use ids::{GatewayId, MemberId, NodeId, PoolId, WorkerId};
 
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
 pub use client::{ControllerLink, HEARTBEAT_INTERVAL};
+
+/// Identifier of an expert-parallel coupled fault domain (`--ep E`).
+///
+/// Unlike independent `--dp` replicas, all ranks sharing an [`EpGroupId`] form
+/// a single atomic failure domain: losing any rank withdraws the entire group
+/// from gateway routing and fails traffic over to healthy replicas/groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct EpGroupId(pub u64);
+
+impl std::fmt::Display for EpGroupId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ep-group#{}", self.0)
+    }
+}
+
+/// Expert-parallel group membership carried by coupled `--ep` runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EpGroupMember {
+    pub group: EpGroupId,
+    pub ep_rank: u32,
+    pub ep_size: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,8 +78,7 @@ pub enum Health {
 pub struct WorkerInfo {
     pub role: Role,
     pub model: String,
-    /// The engine kind it serves on, as its config spells it (`[engine]
-    /// type`).
+    /// The engine kind it serves on, as its config spells it (`[engine] type`).
     #[serde(default)]
     pub engine: String,
     pub addr: String,
@@ -64,6 +87,12 @@ pub struct WorkerInfo {
     /// worker keeps its links and its turns.
     #[serde(default)]
     pub prior: Option<WorkerId>,
+    /// Coupled EP group membership (`None` for independent `--dp` replicas).
+    #[serde(default)]
+    pub ep_group: Option<EpGroupMember>,
+    /// Physical host supervisor node hosting this runtime (`None` if standalone).
+    #[serde(default)]
+    pub node: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +151,9 @@ pub struct RoutableWorker {
     pub engine: String,
     pub health: Health,
     pub coarse_load: WorkerStatus,
+    /// Coupled EP fault domain (`None` for independent `--dp` replicas).
+    #[serde(default)]
+    pub ep_group: Option<EpGroupMember>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,8 +239,7 @@ pub struct DirectoryView {
     /// Where each worker that serves other workers' passes listens
     /// (`offload.listen`).
     pub links: Vec<(WorkerId, String)>,
-    /// What each worker's policy published about it, as `(name, JSON
-    /// value)`.
+    /// What each worker's policy published about it, as `(name, JSON value)`.
     pub published: Vec<(WorkerId, Vec<(String, String)>)>,
     /// Each worker's kv page in tokens, and whether its disk tier is kept.
     pub disk_tiers: Vec<(WorkerId, (u32, bool))>,
@@ -224,7 +255,7 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// Props as JSON text by name: this crate takes no `client-api`.
+/// Props as JSON text by name.
 pub type JsonProps = Vec<(String, String)>;
 
 /// What a gateway tells the cluster policy about its processes, in order. A
@@ -306,9 +337,7 @@ pub struct ReplicateOrder {
 }
 
 /// The cluster's cross-tenant share grants (pie's PLEX extension,
-/// `pie:plex-ext/share-groups`), whole. Each grant carries its id: it changes
-/// with every change to that group's row (the default's with the default),
-/// so KV keyed under one grant never matches under the next.
+/// `pie:plex-ext/share-groups`), whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareGrants {
     /// Grows with every change; 0: no table yet.
@@ -317,6 +346,40 @@ pub struct ShareGrants {
     pub groups: Vec<(String, Vec<String>, u64)>,
     /// The tenants of every group without a row, and the grant's id.
     pub default: Option<(Vec<String>, u64)>,
+}
+
+/// Scope of a Tier-1 cluster PLEX `memory-budgets` directive (Rev 7 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BudgetScope {
+    All,
+    Shard(u32),
+    Node(String),
+}
+
+/// Target of a Tier-1 cluster PLEX `memory-budgets` row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BudgetTarget {
+    /// Typed prefixed worker id (`"rt:<id>"` or `"pool:<id>"`).
+    pub worker: String,
+    pub scope: BudgetScope,
+}
+
+/// Memory budget directive enacted by Tier-1 cluster PLEX (`memory-budgets`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BudgetDirective {
+    pub device_bytes: Option<u64>,
+    pub yield_ratio: f32,
+    /// Fail-closed lease TTL in milliseconds; reverting to static CLI floor on expiry.
+    #[serde(default)]
+    pub lease_ms: u64,
+}
+
+/// Versioned snapshot of cluster-wide `memory-budgets` directives pushed to workers/nodes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BudgetDirectives {
+    pub version: u64,
+    pub rows: Vec<(BudgetTarget, BudgetDirective)>,
+    pub default: Option<BudgetDirective>,
 }
 
 /// The cluster policy's decisions about one gateway's processes,
@@ -339,6 +402,9 @@ pub struct GatewayDecisions {
     pub replicate: Vec<ReplicateOrder>,
     /// The share grants, for every worker the gateway links.
     pub share: ShareGrants,
+    /// Versioned `memory-budgets` directives (fail-closed to static CLI floor when empty/expired).
+    #[serde(default)]
+    pub budgets: BudgetDirectives,
 }
 
 #[tarpc::service]
@@ -346,6 +412,9 @@ pub trait Control {
     async fn register_worker(info: WorkerInfo) -> WorkerId;
 
     async fn register_gateway(info: GatewayInfo) -> GatewayId;
+
+    /// Cleanly deregisters a worker (or triggers atomic `EpGroup` withdrawal if coupled).
+    async fn deregister_worker(id: WorkerId);
 
     async fn heartbeat(id: MemberId) -> Ack;
 
@@ -388,10 +457,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lib_every_case() {
+    fn control_every_case() {
         role_parses_cli_spelling();
         routing_table_serde_round_trip();
-        node_id_routes_either_kind();
+        member_id_routes_every_kind();
     }
 
     fn role_parses_cli_spelling() {
@@ -425,6 +494,11 @@ mod tests {
                     inflight: 5,
                     ..WorkerStatus::default()
                 },
+                ep_group: Some(EpGroupMember {
+                    group: EpGroupId(9),
+                    ep_rank: 0,
+                    ep_size: 2,
+                }),
             }],
         };
 
@@ -433,11 +507,13 @@ mod tests {
         assert_eq!(table, back);
     }
 
-    fn node_id_routes_either_kind() {
+    fn member_id_routes_every_kind() {
         assert_eq!(MemberId::from(WorkerId(1)), MemberId::Worker(WorkerId(1)));
         assert_eq!(
             MemberId::from(GatewayId(2)),
             MemberId::Gateway(GatewayId(2))
         );
+        assert_eq!(MemberId::from(NodeId(3)), MemberId::Node(NodeId(3)));
+        assert_eq!(MemberId::from(PoolId(4)), MemberId::Pool(PoolId(4)));
     }
 }
