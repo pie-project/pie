@@ -6,14 +6,14 @@ use controller_api::{
     ProcessEvent, RoutingTable, StateReport,
 };
 use futures::future::BoxFuture;
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 use tokio::sync::watch;
 
 pub trait GatewayControl: Clone + Send + Sync + 'static {
     fn register_gateway(&self, info: GatewayInfo)
     -> impl Future<Output = Result<GatewayId>> + Send;
 
-    fn heartbeat(&self, id: NodeId) -> impl Future<Output = Result<Ack>> + Send;
+    fn heartbeat(&self, id: MemberId) -> impl Future<Output = Result<Ack>> + Send;
 
     fn routing_watch(&self) -> watch::Receiver<RoutingTable>;
 
@@ -94,7 +94,7 @@ impl GatewayControl for ControllerLink {
         .await
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Ack> {
+    async fn heartbeat(&self, id: MemberId) -> Result<Ack> {
         self.call(
             "heartbeat",
             |c, ctx| async move { c.heartbeat(ctx, id).await },
@@ -163,7 +163,7 @@ pub(crate) async fn heartbeat_loop<C: GatewayControl>(
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     loop {
         ticker.tick().await;
-        match control.heartbeat(NodeId::Gateway(id)).await {
+        match control.heartbeat(MemberId::Gateway(id)).await {
             Ok(Ack::Ok) => {}
             Ok(Ack::ReRegister) => {
                 tracing::warn!(%id, "controller lost our registration; re-registering");

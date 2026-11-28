@@ -3,7 +3,7 @@ use kernels_slang::Tensor;
 use poem_compiler::Budget;
 use poem_ir::Dtype;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{GpuApi, Buffer as _};
 use crate::error::{Fault, Result};
 use crate::store::TableSeat;
 use crate::store::kv::{Geometry, Paging};
@@ -352,7 +352,7 @@ pub struct BeamRoom {
 }
 
 #[derive(Debug)]
-pub struct Inputs<B: Backend> {
+pub struct Inputs<B: GpuApi> {
     store: B::Buffer,
     laid: Laid,
     /// Staged apart from the store: their size is the groups', not the load's.
@@ -660,7 +660,7 @@ impl Laid {
     }
 }
 
-impl<B: Backend> Inputs<B> {
+impl<B: GpuApi> Inputs<B> {
     /// An arm's inputs, its store laid at `laid`.
     pub fn reserve(device: &B::Context, laid: Laid) -> Result<Inputs<B>> {
         Ok(Inputs {
@@ -1571,7 +1571,7 @@ pub fn rs_carry_ints(lanes: u64, rows: u64, page_tokens: u32) -> u64 {
     lanes * u64::from(kernels_slang::ssm::CARRY_HEADER) + rows + pages
 }
 
-fn i32s<B: Backend>(
+fn i32s<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,
@@ -1583,7 +1583,7 @@ fn i32s<B: Backend>(
 }
 
 /// `rows` entries of `width` i32 units each: a slot table.
-fn entries<B: Backend>(
+fn entries<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,
@@ -1595,7 +1595,7 @@ fn entries<B: Backend>(
     Ok(Tensor::new(buf, rows, width, Dtype::I32))
 }
 
-fn u32s<B: Backend>(
+fn u32s<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,

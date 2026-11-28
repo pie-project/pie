@@ -6,7 +6,7 @@ use engine::rs::{LanePlan, Run};
 use kernels_slang::{Segments, Tensor};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{GpuApi, Buffer as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 
@@ -101,14 +101,14 @@ pub struct Layout {
 /// lane, for the top rung's lanes) beside its carve would push the top rung
 /// past it. Each is a binding of its own; one past a binding is refused by
 /// name at load.
-pub struct Reservation<B: Backend> {
+pub struct Reservation<B: GpuApi> {
     planes: B::Buffer,
     rows: u32,
     work: B::Buffer,
     lanes: u32,
 }
 
-impl<B: Backend> Reservation<B> {
+impl<B: GpuApi> Reservation<B> {
     /// The planes for `rows` extended rows, packed by their lives, and the
     /// work plane for `lanes` lanes, each within `binding` bytes.
     pub fn lay(
@@ -681,7 +681,7 @@ impl Layout {
 
 impl Seat {
     #[allow(clippy::too_many_arguments)]
-    pub fn mint<B: Backend>(
+    pub fn mint<B: GpuApi>(
         handles: &Handles<B>,
         layout: &Arc<Layout>,
         buffers: &Buffers,

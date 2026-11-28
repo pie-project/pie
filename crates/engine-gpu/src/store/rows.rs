@@ -26,7 +26,7 @@ use kernels_slang::Tensor;
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Gather, Operands, Operation, ParamSource, Trace};
 
-use crate::backend::{Backend, Buffer as _, Context as _, Frame as _, Pending as _};
+use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Pending as _};
 use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::Handles;
@@ -202,12 +202,12 @@ impl RowsShape {
 }
 
 /// An arm's stage and staged buffers, a table each.
-type Arm<B> = (Vec<<B as Backend>::Buffer>, Vec<<B as Backend>::Buffer>);
+type Arm<B> = (Vec<<B as GpuApi>::Buffer>, Vec<<B as GpuApi>::Buffer>);
 
 /// One row shape's cache: which slot each block lies in, the device's view
 /// of that, the uses counted and the rows staged a fire.
 #[derive(Debug)]
-struct Cache<B: Backend> {
+struct Cache<B: GpuApi> {
     shape: RowsShape,
     /// Each block's slot ref, [`NOT_HELD`] where none.
     slots: Vec<u32>,
@@ -228,7 +228,7 @@ struct Cache<B: Backend> {
     unit: u64,
 }
 
-impl<B: Backend> Cache<B> {
+impl<B: GpuApi> Cache<B> {
     fn resident(&self) -> u32 {
         u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
     }
@@ -236,7 +236,7 @@ impl<B: Backend> Cache<B> {
 
 /// The load's row tables.
 #[derive(Debug)]
-pub struct RowCaches<B: Backend> {
+pub struct RowCaches<B: GpuApi> {
     caches: Vec<Cache<B>>,
     /// Each streamed table's cache and its place among the cache's tables.
     by_param: BTreeMap<usize, (usize, usize)>,
@@ -247,7 +247,7 @@ pub struct RowCaches<B: Backend> {
     by_tokens: bool,
 }
 
-impl<B: Backend> RowCaches<B> {
+impl<B: GpuApi> RowCaches<B> {
     /// The caches of `shapes` of `trace`, nothing resident; a fire stages up
     /// to `rows` rows a table, in a stage of each of `arms` fire arms.
     pub fn new(

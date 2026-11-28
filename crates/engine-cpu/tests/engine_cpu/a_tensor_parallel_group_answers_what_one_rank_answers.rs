@@ -218,7 +218,7 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
         assert!(
             (split.params.iter())
                 .any(|p| p.name == "layers.0.q_norm"
-                    && matches!(p.shard, poem_ir::Shard::Cut { .. })),
+                    && matches!(p.shard, poem_ir::Split::Cut { .. })),
             "{ranks} ranks: q's norm is cut with q's heads"
         );
         let got = group(&split, ranks as usize);

@@ -166,7 +166,7 @@ fn a_tied_table_cut_by_its_rows_answers_what_one_rank_answers() {
             .find(|p| p.name == "embed")
             .expect("the tied table");
         assert!(
-            matches!(embed.shard, poem_ir::Shard::Cut { axis: 0, .. }),
+            matches!(embed.shard, poem_ir::Split::Cut { axis: 0, .. }),
             "{ranks} ranks: the tied table is cut by its rows, not {:?}",
             embed.shard
         );

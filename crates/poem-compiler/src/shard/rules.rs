@@ -4,7 +4,7 @@
 
 use poem_ir::{
     ActFn, Attn, BinaryOp, Collective, Dim, Dtype, Elemwise, Gather, Linear, NormAxis, Operands,
-    Operation, RaggedMask, Shard, Ty, ValueId,
+    Operation, RaggedMask, Split, Ty, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -676,7 +676,7 @@ impl At {
                 let unsplit = format!("`{op}`.{field} of [{q}, {kv}] does not split {world} ways");
                 let heads = u64::try_from(*kv).ok().filter(|h| *h > 0);
                 let kv_parts = if kv_split {
-                    Shard::parts(heads, u64::from(pass.world))
+                    Split::parts(heads, u64::from(pass.world))
                         .map(i128::from)
                         .map_err(|_| unsplit.clone())?
                 } else {
@@ -695,7 +695,7 @@ impl At {
             let unsplit = format!("`{op}`.{field} of {n} does not split {world} ways");
             let parts = if *field == KV_HEADS {
                 let heads = u64::try_from(*n).ok().filter(|h| *h > 0);
-                Shard::parts(heads, u64::from(pass.world))
+                Split::parts(heads, u64::from(pass.world))
                     .map(i128::from)
                     .map_err(|_| unsplit.clone())?
             } else {
@@ -764,7 +764,7 @@ impl At {
             (Some(parts), _) => parts,
             (None, Some(Tree::Int(n))) => {
                 let n = u64::try_from(*n).map_err(|_| "a negative head count")?;
-                Shard::parts(Some(n), u64::from(pass.world))
+                Split::parts(Some(n), u64::from(pass.world))
                     .map_err(|why| format!("`{}`: {why}", self.name))?
             }
             (None, _) => return Ok(()),

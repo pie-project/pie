@@ -11,7 +11,7 @@ pub use eta_exec::tables::{
 
 pub use eta_compiler::codegen::steps::Bases;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{GpuApi, Buffer as _};
 use crate::error::{Fault, Result};
 use crate::guest::held::Held;
 
@@ -90,7 +90,7 @@ pub fn step_records(steps: &[wgsl::Step], areas: &[u32], stride: u64, bases: Bas
 /// overlaps none of the run the instance's tables take: a heap write, the
 /// one write a guest's data steers, reaches no host-written word. Refused by
 /// name.
-pub fn bases<B: Backend>(
+pub fn bases<B: GpuApi>(
     status: &Held<B>,
     tables: &[Held<B>; 4],
     args: &Held<B>,
@@ -130,7 +130,7 @@ pub fn bases<B: Backend>(
 /// word 0 of their own exact bindings. The bases then hold wherever the run
 /// moves. Refused by name where a table lies off the run or a word. The run
 /// (its segment's slab id, first and last byte) is the second of the pair.
-pub fn run_bases<B: Backend>(
+pub fn run_bases<B: GpuApi>(
     tables: &[Held<B>; 4],
     slot_bytes: u64,
 ) -> Result<(Bases, (u64, u64, u64))> {

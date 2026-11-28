@@ -18,7 +18,7 @@ use poem_exec::fire::{
 use poem_ir::{Dtype, Gather, Operation, RuntimeInput, Trace, Ty, ValueId};
 
 use crate::arena::Span;
-use crate::backend::{Backend, Buffer as _, Context as _, Frame as _, Pending as _, Tactics as _};
+use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Pending as _, Tactics as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::inputs::Inputs;
@@ -35,11 +35,11 @@ use engine::fire::Masking;
 use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase};
 use engine::runahead::Runahead;
 
-/// What a backend crate supplies beside its [`Backend`] to serve a load:
+/// What a backend crate supplies beside its [`GpuApi`] to serve a load:
 /// how it opens its device, encodes kernels over a frame, and submits and
 /// lands a step. Its hooks run over the shell's fields, which are public
 /// for them.
-pub trait Serve: Backend {
+pub trait Serve: GpuApi {
     /// What a load hands the device: its pick, its profiles, its chunk size.
     type DeviceBoot;
 
@@ -531,7 +531,7 @@ pub struct Launch<'l, B: Serve> {
 
 /// A guest input's cell: wire bytes on the host, or a cell the device keeps.
 #[derive(Debug, Clone)]
-pub enum InputCell<B: Backend> {
+pub enum InputCell<B: GpuApi> {
     Host {
         bytes: Vec<u8>,
         dtype: eta_ir::types::Dtype,
@@ -550,12 +550,12 @@ pub enum InputCell<B: Backend> {
 
 /// An output a lane read out: its seat, offset, element count, dtype and
 /// name.
-pub type ReadSeat<'a, B> = (&'a <B as Backend>::Buffer, u64, u32, eta_ir::Dtype, &'a str);
+pub type ReadSeat<'a, B> = (&'a <B as GpuApi>::Buffer, u64, u32, eta_ir::Dtype, &'a str);
 
 /// A cell a guest channel keeps on the device: `bytes` at `at` of `buffer`
 /// (a pool segment, where the channel's `Channel` slots lie).
 #[derive(Debug, Clone)]
-pub struct DeviceCell<B: Backend> {
+pub struct DeviceCell<B: GpuApi> {
     pub buffer: B::Buffer,
     pub at: u64,
     pub bytes: u64,
@@ -1262,7 +1262,7 @@ pub struct PixelSpans {
 /// An evacuation staged and not committed ([`Shell::stage_evacuation`]):
 /// its copies in a frame not yet submitted, the chunk table it replaced,
 /// and the weight caches' entries under the new one.
-pub struct StagedEvacuation<B: Backend> {
+pub struct StagedEvacuation<B: GpuApi> {
     frame: B::Frame,
     was: engine::chunk::ChunkTable,
     rows: Vec<Vec<u8>>,
@@ -2812,7 +2812,7 @@ impl<B: Serve> Shell<B> {
         // load is ready: its pipeline built, its clock read. Its curve time
         // is the estimate's own matmul curve at its shape, plus a launch. A
         // load that runs nothing on a device (a naming load, which lands no
-        // bytes: `Backend::LANDS`) submits nothing to re-time.
+        // bytes: `GpuApi::LANDS`) submits nothing to re-time.
         let probe = match submit_bound.as_mut() {
             Some(held) if B::LANDS => {
                 let (m, n, k) = crate::submit::PROBE;
@@ -9516,7 +9516,7 @@ struct MergeLand {
     fed: bool,
 }
 
-struct InputCopy<'a, B: Backend> {
+struct InputCopy<'a, B: GpuApi> {
     cell: &'a DeviceCell<B>,
     at: u64,
     bytes: u64,

@@ -51,7 +51,7 @@
 use engine::program::{GuestState, ScratchPlace};
 
 use crate::arena::ALIGN;
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{GpuApi, Buffer as _};
 use crate::error::{Fault, Result};
 use crate::store::Pools;
 use crate::store::layout::INSTANCE;
@@ -316,7 +316,7 @@ pub struct Facts {
 }
 
 impl Facts {
-    pub fn of<B: Backend>(pools: &Pools<B>) -> Result<Facts> {
+    pub fn of<B: GpuApi>(pools: &Pools<B>) -> Result<Facts> {
         Ok(Facts {
             chunk: pools.layout().chunk_bytes,
             segment_chunks: pools.layout().segment_chunks,
@@ -330,7 +330,7 @@ impl Facts {
 /// segment buffer span it resolves to, which [`Placed::rebind`] follows
 /// after an evacuation and [`Placed::retarget`] after an unpark.
 #[derive(Debug, Clone)]
-pub struct Placed<B: Backend> {
+pub struct Placed<B: GpuApi> {
     place: ScratchPlace,
     bytes: u64,
     /// Its first bytes a later fire reads ([`GuestLayout::resident`]),
@@ -339,7 +339,7 @@ pub struct Placed<B: Backend> {
     span: Option<(B::Buffer, u64)>,
 }
 
-impl<B: Backend> Placed<B> {
+impl<B: GpuApi> Placed<B> {
     /// `bytes` of state at `place`; refused by name where the place does
     /// not hold them whole in one span of one segment.
     pub fn at(pools: &Pools<B>, place: &ScratchPlace, bytes: u64) -> Result<Placed<B>> {

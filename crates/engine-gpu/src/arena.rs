@@ -22,7 +22,7 @@ use poem_compiler::{ArenaMap, Budgets, CompiledModel, FireRows, Placement};
 use poem_exec::store::arena::rect;
 use poem_ir::{Dim, Dtype, Trace, Ty, ValueId};
 
-use crate::backend::{Backend, Tactics};
+use crate::backend::{GpuApi, Tactics};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::run::{Scored, SlotTable};
@@ -240,7 +240,7 @@ impl Rung {
 /// The activation span: every rung's carve, and the buffer and place the
 /// pool gave it.
 #[derive(Debug)]
-pub struct Span<B: Backend> {
+pub struct Span<B: GpuApi> {
     /// Ascending; the last is the top fire's (the compiler's own carve).
     rungs: Vec<Rung>,
     /// For each rung, the carve its fires take ([`Span::widen`]).
@@ -255,7 +255,7 @@ pub struct Span<B: Backend> {
     place: Option<(B::Buffer, u64)>,
 }
 
-impl<B: Backend> Span<B> {
+impl<B: GpuApi> Span<B> {
     /// The carve and rooms of every rung of `tokens` (ascending, the last
     /// `budgets`' own ceiling); nothing placed yet.
     #[allow(clippy::too_many_arguments)]

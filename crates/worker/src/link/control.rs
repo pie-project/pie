@@ -5,7 +5,7 @@ use anyhow::Result;
 use controller_api::{
     Ack, ControllerLink, HEARTBEAT_INTERVAL, Neighbors, StateReport, WorkerInfo, WorkerStatus,
 };
-use ids::{NodeId, WorkerId};
+use ids::{MemberId, WorkerId};
 use tokio::sync::watch;
 
 use super::gateway::GatewayLinkManager;
@@ -28,7 +28,7 @@ fn restart_after_lost_registration() -> ! {
 pub trait ControlLink: Clone + Send + Sync + 'static {
     fn register_worker(&self, info: WorkerInfo) -> impl Future<Output = Result<WorkerId>> + Send;
 
-    fn heartbeat(&self, id: NodeId) -> impl Future<Output = Result<Ack>> + Send;
+    fn heartbeat(&self, id: MemberId) -> impl Future<Output = Result<Ack>> + Send;
 
     fn report_worker(
         &self,
@@ -72,7 +72,7 @@ impl ControlLink for ControllerLink {
         .await
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Ack> {
+    async fn heartbeat(&self, id: MemberId) -> Result<Ack> {
         self.call(
             "heartbeat",
             |c, ctx| async move { c.heartbeat(ctx, id).await },
@@ -168,7 +168,7 @@ pub fn spawn_control_tasks<C: ControlLink>(
         };
         loop {
             ticker.tick().await;
-            match heartbeat_ctrl.heartbeat(NodeId::Worker(worker_id)).await {
+            match heartbeat_ctrl.heartbeat(MemberId::Worker(worker_id)).await {
                 Ok(Ack::Ok) => {}
                 // The controller does not know this worker (it restarted, or
                 // timed it out): register again as the same worker. Only if

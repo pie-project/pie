@@ -407,7 +407,7 @@ fn legs_held_whole_join_whole() {
         .iter()
         .map(|p| match p.name.as_str() {
             "gate" | "up" => poem_ir::Param {
-                shard: poem_ir::Shard::Cut {
+                shard: poem_ir::Split::Cut {
                     axis: 0,
                     segments: vec![INTER],
                     heads: Vec::new(),

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub use ids::{GatewayId, NodeId, WorkerId};
+pub use ids::{GatewayId, MemberId, WorkerId};
 
 #[cfg(feature = "client")]
 mod client;
@@ -347,7 +347,7 @@ pub trait Control {
 
     async fn register_gateway(info: GatewayInfo) -> GatewayId;
 
-    async fn heartbeat(id: NodeId) -> Ack;
+    async fn heartbeat(id: MemberId) -> Ack;
 
     async fn report_worker(id: WorkerId, status: WorkerStatus);
 
@@ -434,7 +434,7 @@ mod tests {
     }
 
     fn node_id_routes_either_kind() {
-        assert_eq!(NodeId::from(WorkerId(1)), NodeId::Worker(WorkerId(1)));
-        assert_eq!(NodeId::from(GatewayId(2)), NodeId::Gateway(GatewayId(2)));
+        assert_eq!(MemberId::from(WorkerId(1)), MemberId::Worker(WorkerId(1)));
+        assert_eq!(MemberId::from(GatewayId(2)), MemberId::Gateway(GatewayId(2)));
     }
 }

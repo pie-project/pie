@@ -27,7 +27,7 @@ impl Drop for KvAgent {
 ///
 /// # Safety
 ///
-/// As for [`transport::Backend::register`]: every region of `handle` must
+/// As for [`transport::Transport::register`]: every region of `handle` must
 /// stay allocated, and unraced by this worker while peers may read or write
 /// it, until the returned [`KvAgent`] drops.
 #[allow(unsafe_code)]
@@ -366,7 +366,7 @@ mod imp {
     use anyhow::{Context, Result, anyhow, bail};
     use futures::future::BoxFuture;
     use transport::{
-        Backend, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
+        Transport, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
     };
     use worker_api::peer::KvAccess;
 

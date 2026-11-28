@@ -32,7 +32,7 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Collective, Def, Dim, Dtype, Elemwise, Gather, GluAct, Guard, Linear, NormAxis,
-    NormWeight, Operands, Operation, ParamSource, RouteScore, RuntimeInput, Shard, Ssm, Trace,
+    NormWeight, Operands, Operation, ParamSource, RouteScore, RuntimeInput, Split, Ssm, Trace,
     Turn, Ty, ValueId,
 };
 
@@ -254,13 +254,13 @@ impl Forward {
             let v = match (param.source, param.experts) {
                 (ParamSource::Registered, _) => vec![0.0; rows * each],
                 (ParamSource::Checkpoint, None) => match &param.shard {
-                    Shard::Cut {
+                    Split::Cut {
                         axis,
                         segments,
                         heads,
                     } if world > 1 => {
                         let parts = (0..segments.len())
-                            .map(|i| Shard::parts(heads.get(i).copied(), world as u64))
+                            .map(|i| Split::parts(heads.get(i).copied(), world as u64))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|why| format!("`{}`: {why}", param.name))?;
                         let cut = Cut {

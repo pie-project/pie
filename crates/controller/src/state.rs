@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use controller_api::{Health, Role, WorkerStatus};
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 
 #[derive(Debug, Clone)]
 pub struct Worker {
@@ -120,9 +120,9 @@ impl Cluster {
         self.gateways.keys().min().copied()
     }
 
-    pub fn touch(&mut self, node: NodeId, now: Instant) -> bool {
+    pub fn touch(&mut self, node: MemberId, now: Instant) -> bool {
         match node {
-            NodeId::Worker(id) => match self.workers.get_mut(&id) {
+            MemberId::Worker(id) => match self.workers.get_mut(&id) {
                 Some(w) => {
                     w.last_hb = now;
                     if w.health == Health::Unreachable {
@@ -136,7 +136,7 @@ impl Cluster {
                 }
                 None => false,
             },
-            NodeId::Gateway(id) => match self.gateways.get_mut(&id) {
+            MemberId::Gateway(id) => match self.gateways.get_mut(&id) {
                 Some(g) => {
                     g.last_hb = now;
                     true
@@ -238,7 +238,7 @@ mod health {
         );
         assert_eq!(cluster.workers[&id].health, Health::Unreachable);
         assert!(!cluster.grade(t0 + Duration::from_secs(6), lag), "once");
-        cluster.touch(NodeId::Worker(id), t0 + Duration::from_secs(6));
+        cluster.touch(MemberId::Worker(id), t0 + Duration::from_secs(6));
         assert_eq!(cluster.workers[&id].health, Health::Healthy);
     }
 }

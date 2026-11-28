@@ -2,16 +2,16 @@ use kernels_slang::attn::sdpa;
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::{Attn, Dim, IndexScore, Operands, StructKind, Ty};
 
-use crate::backend::{Backend, Tactics as _};
+use crate::backend::{GpuApi, Tactics as _};
 use crate::run::{Run, StructSlot};
 
-impl<B: Backend> DispatchAttn for Run<'_, B> {
+impl<B: GpuApi> DispatchAttn for Run<'_, B> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
         self.attention(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// Every windowed layer's fold into its ring (CONTRACT-BC 19, 21), one
     /// dispatch a fire, after its walk: every attention reading a ring (its
     /// own layer's and a shared tail's, which reads its owner's) reads the
@@ -42,7 +42,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn prefill_tables(
         &self,
         plan: poem_ir::ValueId,

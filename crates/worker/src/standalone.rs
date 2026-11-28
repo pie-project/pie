@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use controller_api::{
     Ack, DirectoryView, GatewayInfo, Neighbors, RoutingTable, StateReport, WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -22,7 +22,7 @@ impl ControlLink for EmbeddedControl {
         Ok(self.0.register_worker(info).await)
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Ack> {
+    async fn heartbeat(&self, id: MemberId) -> Result<Ack> {
         Ok(self.0.heartbeat(id).await)
     }
 
@@ -58,7 +58,7 @@ impl gateway::GatewayControl for EmbeddedControl {
         Ok(self.0.register_gateway(info).await)
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Ack> {
+    async fn heartbeat(&self, id: MemberId) -> Result<Ack> {
         Ok(self.0.heartbeat(id).await)
     }
 

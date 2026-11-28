@@ -519,7 +519,7 @@ const ATTN_SETS_MOST: usize = 256;
 /// How a backend times a committed frame: `(adapter ns where it has
 /// timestamps, host ns around the submit and the wait)`.
 pub type Timer<'a, B> =
-    &'a dyn Fn(<B as crate::backend::Backend>::Frame) -> Result<(Option<u64>, u64)>;
+    &'a dyn Fn(<B as crate::backend::GpuApi>::Frame) -> Result<(Option<u64>, u64)>;
 
 /// The kinds of work a rates step's fires do: a first fire's estimate is
 /// grown from measured fires of its own kind ([`grown`]).

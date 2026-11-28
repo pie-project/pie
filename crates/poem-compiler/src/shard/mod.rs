@@ -20,7 +20,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use poem_ir::{
-    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Shard, Trace, Ty, ValueDecl, ValueId,
+    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -251,7 +251,7 @@ impl Pass {
         };
         let param = &self.trace.params[p as usize];
         match &param.shard {
-            Shard::Cut {
+            Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -262,15 +262,15 @@ impl Pass {
                     .map(|(i, width)| {
                         Ok(Block {
                             width: *width,
-                            parts: Shard::parts(heads.get(i).copied(), u64::from(self.world))
+                            parts: Split::parts(heads.get(i).copied(), u64::from(self.world))
                                 .map_err(|why| format!("`{}`: {why}", param.name))?,
                         })
                     })
                     .collect::<Result<_, String>>()?;
                 Ok(Some((*axis, blocks)))
             }
-            Shard::Replicated => Ok(None),
-            Shard::Inferred => Err(format!(
+            Split::Replicated => Ok(None),
+            Split::Inferred => Err(format!(
                 "`{}` leaves its cut to inference, which has not run",
                 param.name
             )),
@@ -287,7 +287,7 @@ impl Pass {
                 name,
                 planes,
                 head_dim,
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } => kv_parts(planes, *head_dim, u64::from(self.world))
                 .map(Some)
@@ -339,10 +339,10 @@ impl Pass {
         Some(matches!(
             &self.trace.caches[c as usize],
             CacheRow::Kv {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } | CacheRow::State {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             }
         ))
@@ -457,7 +457,7 @@ impl Pass {
         // Each param's cut extent, whole and one rank's share.
         let mut shares = vec![None; self.trace.params.len()];
         for (at, param) in self.trace.params.iter_mut().enumerate() {
-            if let Shard::Cut {
+            if let Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -465,7 +465,7 @@ impl Pass {
             {
                 let whole: u64 = segments.iter().sum();
                 for (i, segment) in segments.iter_mut().enumerate() {
-                    let parts = Shard::parts(heads.get(i).copied(), world)
+                    let parts = Split::parts(heads.get(i).copied(), world)
                         .map_err(|why| format!("`{}`: {why}", param.name))?;
                     *segment = split(*segment, parts, &param.name)?;
                 }
@@ -506,7 +506,7 @@ impl Pass {
                     name,
                     planes,
                     head_dim,
-                    shard: Shard::Cut { segments, .. },
+                    shard: Split::Cut { segments, .. },
                     ..
                 } => {
                     let parts = kv_parts(planes, *head_dim, world)
@@ -519,7 +519,7 @@ impl Pass {
                 CacheRow::State {
                     name,
                     slab,
-                    shard: Shard::Cut { axis, segments, .. },
+                    shard: Split::Cut { axis, segments, .. },
                     ..
                 } => {
                     let extent = &mut slab[*axis as usize];
@@ -543,7 +543,7 @@ fn kv_parts(planes: &[u64], head_dim: u32, world: u64) -> Result<u64, String> {
         .map(|plane| (head_dim > 0 && plane.is_multiple_of(head_dim)).then(|| plane / head_dim))
         .min()
         .flatten();
-    Shard::parts(heads, world)
+    Split::parts(heads, world)
 }
 
 fn split(whole: u64, world: u64, name: &str) -> Result<u64, String> {

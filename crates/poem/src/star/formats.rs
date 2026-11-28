@@ -429,7 +429,7 @@ thread_local! {
     /// The weights the compiler lays out tiled for the deployment being read.
     pub(crate) static TILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The cuts the compiler inferred for the deployment being read.
-    pub(crate) static CUTS: RefCell<Vec<(String, crate::Shard)>> = const { RefCell::new(Vec::new()) };
+    pub(crate) static CUTS: RefCell<Vec<(String, crate::Split)>> = const { RefCell::new(Vec::new()) };
     /// Set while a deployment's formats are recognized without its lowering
     /// (`Package::may_read`): whether anything read the lowering.
     pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -448,13 +448,13 @@ fn lowering_read() {
 /// `w` as the deployment being read cuts it: as it states, else as the
 /// compiler inferred, else whole.
 pub(crate) fn resolved(mut w: Weight) -> Weight {
-    if w.shard == crate::Shard::Inferred {
+    if w.shard == crate::Split::Inferred {
         lowering_read();
         w.shard = CUTS.with(|cuts| {
             cuts.borrow()
                 .iter()
                 .find(|(name, _)| *name == w.name)
-                .map_or(crate::Shard::Replicated, |(_, cut)| cut.clone())
+                .map_or(crate::Split::Replicated, |(_, cut)| cut.clone())
         });
     }
     w

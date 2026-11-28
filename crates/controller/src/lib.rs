@@ -18,7 +18,7 @@ use controller_api::{
     Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, ProcessEvent, RoutingTable,
     StateReport, WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 
 use actor::{Actor, ActorConfig, Command};
 use topology::{Topology, empty_routing, project};
@@ -155,7 +155,7 @@ impl ControllerHandle {
         rx.await.expect("controller actor stopped")
     }
 
-    pub async fn heartbeat(&self, id: NodeId) -> Ack {
+    pub async fn heartbeat(&self, id: MemberId) -> Ack {
         let (reply, rx) = oneshot::channel();
         let _ = self.cmd.send(Command::Heartbeat { node: id, reply }).await;
         rx.await.expect("controller actor stopped")

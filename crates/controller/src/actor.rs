@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use controller_api::{Ack, RoutingTable, WorkerInfo, WorkerStatus};
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 
 use crate::state::Cluster;
 use crate::topology::{Topology, reassign, routing_only};
@@ -19,7 +19,7 @@ pub enum Command {
         reply: oneshot::Sender<GatewayId>,
     },
     Heartbeat {
-        node: NodeId,
+        node: MemberId,
         reply: oneshot::Sender<Ack>,
     },
     ReportWorker {

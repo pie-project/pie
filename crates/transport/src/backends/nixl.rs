@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use crate::core::{
-    Backend, BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
+    Transport, BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
 };
 use crate::error::{Result, TransportError};
 use engine::{DeviceReach, KvHandle, MemoryDomain};
@@ -296,7 +296,7 @@ fn build_xfer_dlist(handle: &KvHandle, runs: &[(u32, u32)]) -> Result<nixl_capi_
     Ok(dl)
 }
 
-impl Backend for NixlBackend {
+impl Transport for NixlBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Nixl
     }

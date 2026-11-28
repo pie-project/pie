@@ -5,7 +5,7 @@ use kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
 use poem_exec::fire::At;
 use poem_ir::{Def, Dim, Dtype, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::dispatch::copy::CopyPlan;
 use crate::handles::Handles;
 use crate::scratch::FireScratch;
@@ -253,7 +253,7 @@ struct Split {
     begun: u32,
 }
 
-pub struct Run<'c, B: Backend> {
+pub struct Run<'c, B: GpuApi> {
     pub ctx: &'c Ctx<'c>,
 
     handles: &'c Handles<B>,
@@ -317,7 +317,7 @@ pub struct Run<'c, B: Backend> {
     dense: &'c crate::dense::Dense,
 }
 
-impl<'c, B: Backend> Run<'c, B> {
+impl<'c, B: GpuApi> Run<'c, B> {
     pub fn tuning(&self) -> &'c B::Tuning {
         self.tuning
     }

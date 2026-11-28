@@ -6,7 +6,7 @@ use engine_gpu::backend::OnDone;
 use super::{Api, Buffer, Context, Frame, Pending};
 use engine_gpu::error::{Fault, Result};
 
-impl engine_gpu::Backend for Api {
+impl engine_gpu::GpuApi for Api {
     const NAME: &'static str = "wgpu";
 
     const MAPS_HOST: bool = false;

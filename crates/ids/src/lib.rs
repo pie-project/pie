@@ -18,29 +18,38 @@ impl std::fmt::Display for GatewayId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NodeId(pub u64);
+
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "node#{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum NodeId {
+pub enum MemberId {
     Worker(WorkerId),
     Gateway(GatewayId),
 }
 
-impl From<WorkerId> for NodeId {
+impl From<WorkerId> for MemberId {
     fn from(id: WorkerId) -> Self {
-        NodeId::Worker(id)
+        MemberId::Worker(id)
     }
 }
 
-impl From<GatewayId> for NodeId {
+impl From<GatewayId> for MemberId {
     fn from(id: GatewayId) -> Self {
-        NodeId::Gateway(id)
+        MemberId::Gateway(id)
     }
 }
 
-impl std::fmt::Display for NodeId {
+impl std::fmt::Display for MemberId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NodeId::Worker(id) => write!(f, "{id}"),
-            NodeId::Gateway(id) => write!(f, "{id}"),
+            MemberId::Worker(id) => write!(f, "{id}"),
+            MemberId::Gateway(id) => write!(f, "{id}"),
         }
     }
 }

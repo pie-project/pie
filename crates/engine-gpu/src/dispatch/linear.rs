@@ -1,17 +1,17 @@
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Linear, Operands, ValueId};
 
-use crate::backend::{Backend, Tactics as _};
+use crate::backend::{GpuApi, Tactics as _};
 use crate::run::Run;
 use kernels_slang::linear::moe::select;
 
-impl<B: Backend> DispatchLinear for Run<'_, B> {
+impl<B: GpuApi> DispatchLinear for Run<'_, B> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
         self.linear(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// The logits of a bank cut by its rows (`Run::bank_pieces`): each run
     /// of rows lands its columns in the logits room, then the runs take
     /// their columns of `y` side by side.
@@ -717,7 +717,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// A dense matmul from `act` by the weight `w` at its plane's tactic at
     /// the rows ([`crate::dense`]). A naming sink is told every way it goes: `matmul`
     /// at each tactic some fire of up to the load's most rows takes, each
@@ -792,7 +792,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// A routed matmul of `pairs` pairs: `batched` over sorted expert tiles
     /// at the device's tile rows, sort width and tier where the load
     /// reserved the routed scratch and the shape serves it (it answers

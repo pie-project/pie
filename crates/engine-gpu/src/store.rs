@@ -15,7 +15,7 @@ use kernels_slang::{KvPool, Segments, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
-use crate::backend::{Backend, Buffer as _, Context as _, Frame as _, Memory, Pending as _};
+use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Memory, Pending as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::run::{CachePool, CacheTable};
@@ -677,7 +677,7 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
 }
 
 #[derive(Debug)]
-pub struct Pools<B: Backend> {
+pub struct Pools<B: GpuApi> {
     paging: Paging,
     rows: Vec<Row>,
     compressed: Vec<Compressed>,
@@ -719,7 +719,7 @@ pub fn slot_entries(units: &[u32]) -> Result<Vec<i32>> {
     units.iter().map(|&unit| slot_entry(unit)).collect()
 }
 
-impl<B: Backend> Pools<B> {
+impl<B: GpuApi> Pools<B> {
     /// The bytes of one chunk of the pool.
     #[must_use]
     pub fn chunk_bytes(&self) -> u64 {
@@ -2181,7 +2181,7 @@ impl<B: Backend> Pools<B> {
 
     /// The segments a load backs: the null chunk's and the span's where
     /// the pool resizes, every one where it is laid whole
-    /// ([`Backend::RESIZES_POOL`]).
+    /// ([`GpuApi::RESIZES_POOL`]).
     #[must_use]
     pub fn load_segments(&self) -> u32 {
         if self.pool.resizes() {
@@ -2235,10 +2235,10 @@ impl<B: Backend> Pools<B> {
 
 /// Host chunks laid out like the device's, one id space beside them: a
 /// mapped host buffer frames copy through where the API maps host memory
-/// ([`Backend::MAPS_HOST`]), else process memory the device side is read
+/// ([`GpuApi::MAPS_HOST`]), else process memory the device side is read
 /// and written through the queue.
 #[derive(Debug)]
-enum HostChunks<B: Backend> {
+enum HostChunks<B: GpuApi> {
     Mapped(Option<B::Buffer>),
     Heap(Vec<u8>),
 }
@@ -2299,7 +2299,7 @@ fn keep_edges(
 /// stands for the file's life where the API maps host memory, else through
 /// stages that live for one copy, so an idle tier holds no memory.
 #[derive(Debug)]
-enum Spill<B: Backend> {
+enum Spill<B: GpuApi> {
     Mapped {
         file: engine::disk::SlotFile,
         stage: B::Buffer,
@@ -2315,7 +2315,7 @@ enum Spill<B: Backend> {
     },
 }
 
-impl<B: Backend> Spill<B> {
+impl<B: GpuApi> Spill<B> {
     /// The file of `budget` bytes in chunks of `chunk_bytes`, a slot's
     /// cover `stride` bytes at most.
     fn open(

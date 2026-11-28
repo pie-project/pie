@@ -1,22 +1,22 @@
 use poem_exec::{DispatchFused, KernelError};
 use poem_ir::{Fused, Operands};
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::run::Run;
 
-impl<B: Backend> DispatchFused for Run<'_, B> {
+impl<B: GpuApi> DispatchFused for Run<'_, B> {
     fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
         Err(KernelError::Unsupported { op: op.name() })
     }
 }
 
-impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {
+impl<B: GpuApi> poem_exec::DispatchConv for Run<'_, B> {
     fn dispatch(&mut self, op: &poem_ir::Conv) -> Result<(), KernelError> {
         self.conv(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), kernels_slang::Error> {
         use kernels_slang::conv::{conv3d, group_norm, resample, rule};
         use poem_ir::Conv;
@@ -251,7 +251,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> poem_exec::DispatchProbe for Run<'_, B> {
+impl<B: GpuApi> poem_exec::DispatchProbe for Run<'_, B> {
     fn probe(&mut self, node: &poem_ir::Node) {
         self.split_at(node);
     }

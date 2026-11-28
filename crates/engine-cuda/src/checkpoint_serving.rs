@@ -393,7 +393,7 @@ mod tests {
                 .map(|name| poem_ir::Param {
                     name: (*name).to_string(),
                     shape: vec![4096],
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                     dtype: poem_ir::Dtype::U8,
                     source: poem_ir::ParamSource::default(),
                     layout: poem_ir::ParamLayout::default(),

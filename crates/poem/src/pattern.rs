@@ -124,7 +124,7 @@ impl Pattern {
             window: None,
             head_dim: 0,
             live: None,
-            shard: poem_ir::Shard::Replicated,
+            shard: poem_ir::Split::Replicated,
             rows: None,
         });
         let id = self.rec.cache(&row);

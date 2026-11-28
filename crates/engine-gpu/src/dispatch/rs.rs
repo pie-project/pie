@@ -1,7 +1,7 @@
 use kernels_slang::{Error, Tensor};
 use poem_ir::ValueId;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{GpuApi, Buffer as _};
 use crate::rs::Seat;
 use crate::run::Run;
 
@@ -27,7 +27,7 @@ struct Arenas {
     bound: Vec<(u64, Tensor)>,
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// Where byte `at` of handle `handle`'s binding lies among `arenas`: its
     /// arena buffer (bound whole, the first two a fire names) and its word.
     fn arena_place(

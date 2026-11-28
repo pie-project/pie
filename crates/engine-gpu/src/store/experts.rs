@@ -43,7 +43,7 @@ use kernels_slang::linear::moe::select::ExpertTable;
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Linear, Operands, Operation, ParamSource, Trace};
 
-use crate::backend::{Backend, Buffer as _, Context as _, Frame as _};
+use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _};
 use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::{Binding, Handles};
@@ -256,7 +256,7 @@ impl ExpertShape {
 /// One expert shape's cache: which slot each atom lies in, the device's
 /// view of that, the uses counted and the experts staged a fire.
 #[derive(Debug)]
-struct Cache<B: Backend> {
+struct Cache<B: GpuApi> {
     shape: ExpertShape,
     /// Each atom's slot ref, [`NOT_HELD`] where none.
     slots: Vec<u32>,
@@ -275,7 +275,7 @@ struct Cache<B: Backend> {
     unit: u64,
 }
 
-impl<B: Backend> Cache<B> {
+impl<B: GpuApi> Cache<B> {
     fn resident(&self) -> u32 {
         u32::try_from(self.slots.iter().filter(|&&s| s != NOT_HELD).count()).unwrap_or(u32::MAX)
     }
@@ -293,7 +293,7 @@ pub type StageKey = (u32, u32, u32, usize, usize, u32, u32);
 /// and, in order, each stage's host step, which a recorded fire's replay
 /// repeats between the segments its flushes cut.
 #[derive(Default)]
-pub struct Staged<B: Backend> {
+pub struct Staged<B: GpuApi> {
     pub last: Option<StageKey>,
     pub cuts: Vec<Cut<B>>,
 }
@@ -301,7 +301,7 @@ pub struct Staged<B: Backend> {
 /// One stage's host step: the routes of layer `layer` of cache `cache`,
 /// `bytes` of them where `routes` lies.
 #[derive(Clone)]
-pub struct Cut<B: Backend> {
+pub struct Cut<B: GpuApi> {
     cache: usize,
     layer: usize,
     routes: Binding<B>,
@@ -310,7 +310,7 @@ pub struct Cut<B: Backend> {
 
 /// The load's routed experts.
 #[derive(Debug)]
-pub struct ExpertCaches<B: Backend> {
+pub struct ExpertCaches<B: GpuApi> {
     caches: Vec<Cache<B>>,
     /// Each streamed plane's cache, layer and place among the layer's.
     by_param: BTreeMap<usize, (usize, usize, usize)>,
@@ -318,7 +318,7 @@ pub struct ExpertCaches<B: Backend> {
     spare: B::Buffer,
 }
 
-impl<B: Backend> ExpertCaches<B> {
+impl<B: GpuApi> ExpertCaches<B> {
     /// The caches of `shapes`, nothing resident.
     pub fn new(device: &B::Context, shapes: Vec<ExpertShape>, chunk_bytes: u64) -> Result<Self> {
         let mut caches = Vec::with_capacity(shapes.len());

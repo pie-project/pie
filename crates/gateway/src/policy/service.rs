@@ -671,7 +671,7 @@ mod tests {
         Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, StateReport,
         WorkerStatus,
     };
-    use ids::{NodeId, SessionId, TenantId};
+    use ids::{MemberId, SessionId, TenantId};
     use worker_api::Priority;
 
     use super::*;
@@ -754,7 +754,7 @@ mod tests {
             Ok(GatewayId(0))
         }
 
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
 
@@ -1302,7 +1302,7 @@ mod tests {
         async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
             Ok(GatewayId(0))
         }
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
         fn routing_watch(&self) -> watch::Receiver<RoutingTable> {
@@ -1412,7 +1412,7 @@ mod tests {
         async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
             Ok(GatewayId(0))
         }
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
         fn routing_watch(&self) -> watch::Receiver<RoutingTable> {
@@ -1538,7 +1538,7 @@ mod tests {
             async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
                 Ok(GatewayId(0))
             }
-            async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+            async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
                 Ok(Ack::Ok)
             }
             fn routing_watch(&self) -> watch::Receiver<RoutingTable> {

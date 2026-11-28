@@ -16,7 +16,7 @@ use eta_exec::{ChannelState, ExecPlan, InterpInstance, StepOutcome, Value};
 use eta_ir::container::{ChanDType, HostRole};
 use eta_ir::registry::{GeometryClass, Port, PortMask};
 
-use crate::backend::{Backend, Frame as _};
+use crate::backend::{GpuApi, Frame as _};
 use crate::error::{Fault, Result};
 use crate::guest::held::{self, Held};
 use crate::program::{Refusal, numel_of};
@@ -155,7 +155,7 @@ pub type Kept<B> = Arc<Mutex<HashMap<ChannelId, Cell<B>>>>;
 
 /// Where a channel keeps a cell on the device.
 #[derive(Debug)]
-pub struct Cell<B: Backend> {
+pub struct Cell<B: GpuApi> {
     place: CellPlace<B>,
     bytes: u64,
     /// A pass kept a cell here the host has not superseded.
@@ -163,7 +163,7 @@ pub struct Cell<B: Backend> {
 }
 
 #[derive(Debug)]
-enum CellPlace<B: Backend> {
+enum CellPlace<B: GpuApi> {
     /// In the channel's `Channel` slots (one run where the cell is past a
     /// slot).
     Pooled(Held<B>),
@@ -172,7 +172,7 @@ enum CellPlace<B: Backend> {
     Own(B::Buffer),
 }
 
-impl<B: Backend> Cell<B> {
+impl<B: GpuApi> Cell<B> {
     /// A cell of `bytes` for channel `id` in `slots`: a run of `Channel`
     /// slots, or, past a chunk, a buffer of the engine's own on `device`.
     pub fn of(
@@ -303,12 +303,12 @@ impl<B: Backend> Cell<B> {
 /// An instance's view of the kept cells: its channels by their program's
 /// index, over the engine's one set.
 #[derive(Debug)]
-pub struct Cells<B: Backend> {
+pub struct Cells<B: GpuApi> {
     channels: Vec<ChannelId>,
     kept: Kept<B>,
 }
 
-impl<B: Backend> Cells<B> {
+impl<B: GpuApi> Cells<B> {
     #[must_use]
     pub fn new(channels: Vec<ChannelId>, kept: Kept<B>) -> Cells<B> {
         Cells { channels, kept }
@@ -439,7 +439,7 @@ pub fn device_cell_bytes(shape: &[u32], dtype: ChanDType, host_role: HostRole) -
 /// one, else a run of adjacent slots (`Footprint::contiguous`); none where
 /// the host reads the channel, or the cell is past a chunk (the engine
 /// keeps that one).
-pub fn cell_facts<B: Backend>(
+pub fn cell_facts<B: GpuApi>(
     channel: u32,
     shape: &[u32],
     dtype: ChanDType,
@@ -500,7 +500,7 @@ pub fn host_reads_not(package: &LaunchPackage, channel: u32, reads: PortMask) ->
 /// The device cell holding lane `lane_at`'s one token, where the device
 /// keeps the instance's `embed_tokens` cell: what the next forward copies
 /// its token from, queued behind the pass that kept it.
-pub fn token_feed<B: Backend>(
+pub fn token_feed<B: GpuApi>(
     plan: &ExecPlan,
     inst: &InterpInstance,
     geometry: GeometryClass,
@@ -705,7 +705,7 @@ pub fn fire_deferred<B, P, S>(
     mut depart: impl FnMut(InstanceId, B::Pending),
 ) -> std::result::Result<(), Refusal>
 where
-    B: Backend,
+    B: GpuApi,
     B::Pending: Clone,
     P: LandedPass,
 {

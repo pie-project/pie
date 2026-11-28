@@ -1,16 +1,16 @@
-use crate::backend::{Backend, Buffer as _, Tactics as _};
+use crate::backend::{GpuApi, Buffer as _, Tactics as _};
 use crate::run::Run;
 use kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
 
-impl<B: Backend> DispatchSsm for Run<'_, B> {
+impl<B: GpuApi> DispatchSsm for Run<'_, B> {
     fn dispatch(&mut self, op: &Ssm) -> Result<(), KernelError> {
         self.ssm(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn state_pool(&self, id: ValueId) -> StatePool {
         let pool = self.recurrent(id);
         StatePool {

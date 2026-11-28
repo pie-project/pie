@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::backend::{Backend, Buffer, Context, Frame, Memory, OnDone, Pending};
+use crate::backend::{GpuApi, Buffer, Context, Frame, Memory, OnDone, Pending};
 use crate::books::{Books, Owner};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
@@ -312,7 +312,7 @@ impl Pending for Landed {
     }
 }
 
-impl<B: Serve> Backend for Named<B> {
+impl<B: Serve> GpuApi for Named<B> {
     const NAME: &'static str = B::NAME;
 
     /// No host mapping stands behind a reservation of nothing: host chunks

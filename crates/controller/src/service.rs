@@ -13,7 +13,7 @@ use controller_api::{
     Ack, Control, ControlRequest, ControlResponse, GatewayInfo, Neighbors, RoutingTable,
     WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 
 use crate::Handle;
 
@@ -31,7 +31,7 @@ impl Control for ControlServer {
         self.handle.register_gateway(info).await
     }
 
-    async fn heartbeat(self, _: tarpc::context::Context, id: NodeId) -> Ack {
+    async fn heartbeat(self, _: tarpc::context::Context, id: MemberId) -> Ack {
         self.handle.heartbeat(id).await
     }
 

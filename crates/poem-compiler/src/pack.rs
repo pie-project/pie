@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem::Join;
 use poem_ir::{
     Def, Dim, Elemwise, Gather, Linear, Node, Operands, Operation, Param, ParamLayout,
-    ParamPlacement, ParamSource, Shard, Trace, Ty, ValueDecl, ValueId,
+    ParamPlacement, ParamSource, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 /// The joins [`pack`] makes of `trace`, in the order it makes them.
@@ -92,10 +92,10 @@ pub fn pack_as(trace: Trace, shape: &[Param]) -> Trace {
 #[must_use]
 pub fn shape(trace: &Trace) -> Vec<Param> {
     let mut params = trace.params.clone();
-    if params.iter().any(|p| p.shard == Shard::Inferred) {
+    if params.iter().any(|p| p.shard == Split::Inferred) {
         let cuts = crate::shard::infer::infer(trace);
         for (param, cut) in params.iter_mut().zip(cuts) {
-            if param.shard == Shard::Inferred {
+            if param.shard == Split::Inferred {
                 param.shard = cut;
             }
         }
@@ -177,20 +177,20 @@ fn leg_along(param: &Param, along: u32) -> bool {
         && param.placement == ParamPlacement::Device
         && param.layout == ParamLayout::Natural
         && param.experts.is_none()
-        && matches!(&param.shard, Shard::Cut { axis, .. } if *axis == along)
+        && matches!(&param.shard, Split::Cut { axis, .. } if *axis == along)
 }
 
 /// Whether the ranks cut `param`, or hold it whole where the count of
 /// them cannot split what its dataflow cuts: legs join only with legs held
 /// alike.
 fn cut(param: &Param) -> bool {
-    matches!(param.shard, Shard::Cut { .. })
+    matches!(param.shard, Split::Cut { .. })
 }
 
 /// The segments `param`'s cut holds.
 fn segments(param: &Param) -> usize {
     match &param.shard {
-        Shard::Cut { segments, .. } => segments.len(),
+        Split::Cut { segments, .. } => segments.len(),
         _ => 0,
     }
 }
@@ -199,7 +199,7 @@ fn segments(param: &Param) -> usize {
 /// join only with legs that do (a joined cut either holds each segment's
 /// heads whole or cuts every segment evenly).
 fn headed(param: &Param) -> bool {
-    matches!(&param.shard, Shard::Cut { heads, .. } if !heads.is_empty())
+    matches!(&param.shard, Split::Cut { heads, .. } if !heads.is_empty())
 }
 
 /// The planes stored beside the param named `name` (`name.scales`, ...),
@@ -677,7 +677,7 @@ fn consistent(trace: &Trace, groups: Vec<Group>) -> Vec<Group> {
 /// of neither (a scalar input scale) is the first leg's.
 fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64]) -> Param {
     let first = legs[0];
-    let Shard::Cut { .. } = first.shard else {
+    let Split::Cut { .. } = first.shard else {
         let mut shape = first.shape.clone();
         let along =
             |leg: &Param, i: usize| leg.shape.len() == rank || leg.shape.get(axis) == rows.get(i);
@@ -694,7 +694,7 @@ fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64])
     let mut heads = Vec::new();
     let mut rows = 0;
     for leg in legs {
-        if let Shard::Cut {
+        if let Split::Cut {
             segments: s,
             heads: h,
             ..
@@ -715,7 +715,7 @@ fn joined(name: String, legs: &[&Param], axis: usize, rank: usize, rows: &[u64])
     Param {
         name,
         shape,
-        shard: Shard::Cut {
+        shard: Split::Cut {
             axis: axis as u32,
             segments,
             heads,

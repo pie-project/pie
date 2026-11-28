@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, InputAxis, Node, Operands, Operation, Output, Param,
-    ParamLayout, ParamSource, Platform, RuntimeInput, Shard, Trace, Ty, ValueDecl, ValueId,
+    ParamLayout, ParamSource, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 use crate::declare::Weight;
@@ -483,7 +483,7 @@ fn intern(
     p: &mut Trace,
     name: String,
     shape: Vec<u64>,
-    shard: Shard,
+    shard: Split,
     dtype: Dtype,
     source: ParamSource,
     layout: ParamLayout,
@@ -804,14 +804,14 @@ impl<T: Arm> Switch<'_, T> {
     }
 }
 
-fn restated(shard: &Shard, logical: &[u64], plane: &[u64], name: &str) -> Shard {
+fn restated(shard: &Split, logical: &[u64], plane: &[u64], name: &str) -> Split {
     restate(shard, logical, plane).unwrap_or_else(|why| panic!("`{name}`: {why}"))
 }
 
 /// The cut `shard` of a weight `logical` wide states of one of its planes,
 /// stored `plane` wide: the same axis, its segments in the plane's blocks.
-pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, String> {
-    let Shard::Cut {
+pub fn restate(shard: &Split, logical: &[u64], plane: &[u64]) -> Result<Split, String> {
+    let Split::Cut {
         axis,
         segments,
         heads,
@@ -827,7 +827,7 @@ pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, S
     // and per-expert scales under a cut of its contracted axis) is held
     // whole by every rank.
     let Some(&stored) = plane.get(at) else {
-        return Ok(Shard::Replicated);
+        return Ok(Split::Replicated);
     };
     // An axis before the cut is stored verbatim, or (a block-fp8
     // projection's block exponents) one a 128- or 32-wide block.
@@ -860,7 +860,7 @@ pub fn restate(shard: &Shard, logical: &[u64], plane: &[u64]) -> Result<Shard, S
             }
         })
         .collect::<Result<_, _>>()?;
-    Ok(Shard::Cut {
+    Ok(Split::Cut {
         axis: *axis,
         segments,
         heads: heads.clone(),

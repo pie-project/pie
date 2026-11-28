@@ -5,7 +5,7 @@ use poem_exec::store::check::{self, rebase};
 use poem_exec::store::kv::Geometry;
 use poem_ir::{Dtype, Trace};
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::error::{Fault, Result};
 use crate::handles::{Handles, NIL};
 
@@ -417,7 +417,7 @@ impl Windows {
         out
     }
 
-    pub fn bind<B: Backend>(&mut self, handles: &Handles<B>, packed: u32) -> Result<()> {
+    pub fn bind<B: GpuApi>(&mut self, handles: &Handles<B>, packed: u32) -> Result<()> {
         let ints = self.packed().len() as u32;
         self.table = Some(Tensor::new(packed, ints, 1, Dtype::I32));
         let mut at = 0u64;
