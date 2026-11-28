@@ -39,8 +39,31 @@ impl Run<'_> {
         }
         // Mirror `Run::enter` so EP received-row state is accurate for the cover.
         self.enter(&nodes[0]);
+        let capturing = crate::device::alloc::is_capturing(self.ctx().stream());
 
         for cand in &cover.candidates {
+            // Axiom 4.1: never execute an EagerOnly (HostLiveRows) realization
+            // inside a captured CUDA Graph; fall back to the next CaptureSafe
+            // candidate or descend the laminar tree.
+            let effective_mode = match cand.binding {
+                Binding::Pack(binding_id) => self
+                    .piepack()
+                    .and_then(|p| p.get(binding_id))
+                    .map_or(cand.mode, |b| {
+                        let abi_mode = b.abi.infer_capability();
+                        if matches!(cand.mode, poem_ir::ExecCapability::EagerOnly)
+                            || matches!(abi_mode, poem_ir::ExecCapability::EagerOnly)
+                        {
+                            poem_ir::ExecCapability::EagerOnly
+                        } else {
+                            poem_ir::ExecCapability::CaptureSafe
+                        }
+                    }),
+                _ => cand.mode,
+            };
+            if capturing && effective_mode == poem_ir::ExecCapability::EagerOnly {
+                continue;
+            }
             match cand.binding {
                 Binding::SynthRegion(key) => {
                     let (reads, width) = cand

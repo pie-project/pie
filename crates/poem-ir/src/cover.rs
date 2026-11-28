@@ -74,13 +74,93 @@ pub enum RealizeGuard {
     Dynamic { batch_dep: bool },
 }
 
+/// Static bucket row ceiling frozen into a captured graph (Axiom 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BucketRows(pub u32);
+
+/// Device pointer to a runtime-updated HBM window struct (`offset`, `live`)
+/// read on graph replay without re-capturing (Axiom 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeviceWindowPtr(pub u64);
+
+/// Host-side live row count baked directly into kernel launch arguments:
+/// unsafe to freeze inside a graph capture whose replay rows vary (Axiom 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HostLiveRows(pub u32);
+
+/// Row-extent source read by one launch parameter in a kernel's declared ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RowSource {
+    /// Tensor buffer pointer, weight, or row-independent scalar.
+    TensorOrScalar,
+    /// Reads the captured bucket ceiling ([`BucketRows`]) — capture-safe.
+    BucketRows,
+    /// Reads dynamic live rows/offsets from HBM via [`DeviceWindowPtr`] — capture-safe.
+    DeviceWindowPtr,
+    /// Reads host-side [`HostLiveRows`] directly as a kernel arg — forces [`ExecCapability::EagerOnly`].
+    HostLiveRows,
+}
+
+/// Typed kernel parameter ABI declaring the row source of each launch parameter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct BindingAbi {
+    /// Row source read by each launch parameter (in ABI order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<RowSource>,
+}
+
+impl BindingAbi {
+    /// Standard capture-safe ABI reading `(BucketRows, DeviceWindowPtr)`.
+    #[must_use]
+    pub fn capture_safe() -> Self {
+        Self {
+            params: vec![RowSource::BucketRows, RowSource::DeviceWindowPtr],
+        }
+    }
+
+    /// Eager-only ABI baking host-side [`HostLiveRows`] into kernel arguments.
+    #[must_use]
+    pub fn eager_host_live() -> Self {
+        Self {
+            params: vec![RowSource::HostLiveRows],
+        }
+    }
+
+    /// Constructs a typed ABI from explicit launch-parameter row sources.
+    #[must_use]
+    pub fn from_params(params: impl Into<Vec<RowSource>>) -> Self {
+        Self {
+            params: params.into(),
+        }
+    }
+
+    /// Infers [`ExecCapability`] from the declared parameter row sources:
+    /// any [`RowSource::HostLiveRows`] forces [`ExecCapability::EagerOnly`].
+    #[must_use]
+    pub fn infer_capability(&self) -> ExecCapability {
+        ExecCapability::from_row_sources(&self.params)
+    }
+}
+
 /// Execution capability inferred from kernel ABI (Axiom 4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecCapability {
-    /// Reads `DeviceWindowPtr` + `BucketRows`: safe inside CUDA Graphs.
+    /// Reads [`DeviceWindowPtr`] + [`BucketRows`]: safe inside CUDA Graphs.
     CaptureSafe,
-    /// Requires `HostLiveRows` or dynamic page-table staging: eager execution only.
+    /// Requires [`HostLiveRows`] or dynamic page-table staging: eager execution only.
     EagerOnly,
+}
+
+impl ExecCapability {
+    /// Infers execution capability from launch parameter [`RowSource`] tokens.
+    #[must_use]
+    pub fn from_row_sources(params: &[RowSource]) -> Self {
+        if params.contains(&RowSource::HostLiveRows) {
+            ExecCapability::EagerOnly
+        } else {
+            ExecCapability::CaptureSafe
+        }
+    }
 }
 
 /// Physical weight/memory layout requirement declared orthogonally to logical

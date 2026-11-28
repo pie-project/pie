@@ -23,6 +23,7 @@ mod a_bidirectional_attention_adds_its_relative_bias_through_the_engine;
 mod a_bound_guest_holds_its_scratch_as_state;
 mod a_buffer_asked_after_ready_is_refused_by_name;
 mod a_buffer_frees_after_another_context_closes;
+mod a_capability_typed_abi_enforces_capture_safety_and_sanitizer;
 #[cfg(feature = "cuda")]
 mod a_capture_survives_a_load_on_another_thread;
 mod a_cell_no_op_reads_is_taken_and_not_copied;

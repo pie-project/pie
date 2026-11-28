@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use poem_ir::{
-    Binding, Cover, CoverId, Def, ExecCapability, LayoutReq, Operands, Piepack, Realization,
-    RealizeGuard, RegionRead, SynthSite, Trace, ValueId,
+    Binding, BindingAbi, Cover, CoverId, Def, ExecCapability, LayoutReq, Operands, Piepack,
+    Realization, RealizeGuard, RegionRead, SynthSite, Trace, ValueId,
 };
 
 use super::anchor;
@@ -64,9 +64,9 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
             Vec::new()
         };
         let cost_us = crate::FamilyCosts::default().custom;
-        let _id = pack.push_binding(
+        let _id = pack.push_binding_with_abi(
             rule.kernel,
-            ExecCapability::CaptureSafe,
+            BindingAbi::capture_safe(),
             cost_us,
             layout_reqs,
             op_sig,
@@ -419,7 +419,7 @@ pub fn annotate_rules<'r>(
                         } else {
                             RealizeGuard::Dynamic { batch_dep: true }
                         },
-                        mode: pack_binding.mode,
+                        mode: pack_binding.abi.infer_capability(),
                         binding: Binding::Pack(pack_binding.id),
                         aliases,
                         layout_reqs: pack_binding.layout_reqs.clone(),

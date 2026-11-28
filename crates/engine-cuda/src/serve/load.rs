@@ -1074,6 +1074,27 @@ impl Shell {
         let shifted = regions_shifting(&boot.trace, &compiled);
         let lane_shifted = regions_lane_shifting(&boot.trace, &compiled);
         let staging = crate::exports::regions_staging(&boot.trace, &compiled);
+        for (region_idx, region) in compiled.template().iter().enumerate() {
+            if region.eager_only {
+                let symbols: Vec<&str> = boot
+                    .trace
+                    .covers
+                    .iter()
+                    .filter(|c| c.span.start >= region.nodes.start && c.span.end <= region.nodes.end)
+                    .flat_map(|c| c.candidates.iter())
+                    .filter_map(|cand| match cand.binding {
+                        poem_ir::Binding::Pack(id) => pack.get(id).map(|b| b.symbol.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                tracing::info!(
+                    region = region_idx,
+                    nodes = ?region.nodes,
+                    eager_bindings = ?symbols,
+                    "region marked eager-only by capability-typed ABI (Axiom 4.1); excluded from graph capture"
+                );
+            }
+        }
         let schedule_readers = regions_launching_schedules(&boot.trace, &compiled);
         crate::voxels::relabel_conv_weights(&device, &boot.trace, weights.table())?;
         if boot.knobs.diagnostics.arm_trace {

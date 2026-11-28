@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cover::{BindingId, ExecCapability, LayoutReq};
+use crate::cover::{BindingAbi, BindingId, ExecCapability, LayoutReq};
 
 /// Binary header magic for `.piepack` v1 files.
 pub const MAGIC: &[u8; 8] = b"PIEPACK\x01";
@@ -50,6 +50,9 @@ pub struct PackBinding {
     pub symbol: String,
     /// Capability inferred from kernel ABI (`CaptureSafe` vs `EagerOnly`).
     pub mode: ExecCapability,
+    /// Typed parameter row-source ABI from which `mode` is inferred (Axiom 4.1).
+    #[serde(default)]
+    pub abi: BindingAbi,
     /// Expected launch latency in microseconds (used by `lowering::region_us`).
     pub cost_us: f32,
     /// Orthogonal physical memory / weight layout requirements per boundary input.
@@ -86,6 +89,11 @@ pub enum PackError {
     },
     Decode(String),
     NonDenseBindingIds,
+    CapabilityMismatch {
+        binding: BindingId,
+        declared: ExecCapability,
+        inferred: ExecCapability,
+    },
 }
 
 impl fmt::Display for PackError {
@@ -102,6 +110,15 @@ impl fmt::Display for PackError {
             PackError::NonDenseBindingIds => {
                 f.write_str("piepack binding ids must be densely indexed 0..bindings.len()")
             }
+            PackError::CapabilityMismatch {
+                binding,
+                declared,
+                inferred,
+            } => write!(
+                f,
+                "piepack binding {} declared capability {declared:?} but its ABI infers {inferred:?}",
+                binding.0
+            ),
         }
     }
 }
@@ -119,7 +136,35 @@ impl Piepack {
         }
     }
 
-    /// Appends a binding and returns its assigned dense [`BindingId`].
+    /// Appends a binding with an explicit typed [`BindingAbi`], automatically
+    /// inferring [`ExecCapability`] from its row-source tokens (Axiom 4.1).
+    pub fn push_binding_with_abi(
+        &mut self,
+        symbol: impl Into<String>,
+        abi: BindingAbi,
+        cost_us: f32,
+        layout_reqs: Vec<(u8, LayoutReq)>,
+        op_signature: Vec<String>,
+        forbids_aliasing: bool,
+    ) -> BindingId {
+        let mode = abi.infer_capability();
+        let id = BindingId(self.bindings.len() as u32);
+        self.bindings.push(PackBinding {
+            id,
+            symbol: symbol.into(),
+            mode,
+            abi,
+            cost_us,
+            layout_reqs,
+            op_signature,
+            forbids_aliasing,
+            unconditional: false,
+        });
+        id
+    }
+
+    /// Appends a binding and returns its assigned dense [`BindingId`],
+    /// deriving the canonical [`BindingAbi`] for `mode`.
     pub fn push_binding(
         &mut self,
         symbol: impl Into<String>,
@@ -129,18 +174,18 @@ impl Piepack {
         op_signature: Vec<String>,
         forbids_aliasing: bool,
     ) -> BindingId {
-        let id = BindingId(self.bindings.len() as u32);
-        self.bindings.push(PackBinding {
-            id,
-            symbol: symbol.into(),
-            mode,
+        let abi = match mode {
+            ExecCapability::CaptureSafe => BindingAbi::capture_safe(),
+            ExecCapability::EagerOnly => BindingAbi::eager_host_live(),
+        };
+        self.push_binding_with_abi(
+            symbol,
+            abi,
             cost_us,
             layout_reqs,
             op_signature,
             forbids_aliasing,
-            unconditional: false,
-        });
-        id
+        )
     }
 
     /// Marks `id` as unconditional (never declines at runtime).
@@ -168,6 +213,14 @@ impl Piepack {
         for (i, b) in self.bindings.iter().enumerate() {
             if b.id.0 as usize != i {
                 return Err(PackError::NonDenseBindingIds);
+            }
+            let inferred = b.abi.infer_capability();
+            if b.mode != inferred {
+                return Err(PackError::CapabilityMismatch {
+                    binding: b.id,
+                    declared: b.mode,
+                    inferred,
+                });
             }
         }
         let payload = postcard::to_allocvec(self).map_err(|e| PackError::Decode(e.to_string()))?;
@@ -210,6 +263,14 @@ impl Piepack {
             if b.id.0 as usize != i {
                 return Err(PackError::NonDenseBindingIds);
             }
+            let inferred = b.abi.infer_capability();
+            if b.mode != inferred {
+                return Err(PackError::CapabilityMismatch {
+                    binding: b.id,
+                    declared: b.mode,
+                    inferred,
+                });
+            }
         }
         Ok((pack, actual))
     }
@@ -250,6 +311,57 @@ mod tests {
         let (decoded, decoded_digest) = Piepack::decode(&bytes).expect("decodes");
         assert_eq!(decoded, pack);
         assert_eq!(decoded_digest, digest);
+
+        // Capability inference from typed BindingAbi row tokens (Axiom 4.1).
+        let mut abi_pack = Piepack::new("cuda-sm89");
+        let cap_id = abi_pack.push_binding_with_abi(
+            "custom.capture_safe",
+            BindingAbi::from_params([
+                crate::cover::RowSource::TensorOrScalar,
+                crate::cover::RowSource::BucketRows,
+                crate::cover::RowSource::DeviceWindowPtr,
+            ]),
+            1.0,
+            vec![],
+            vec!["elemwise.act".into()],
+            false,
+        );
+        let eager_id = abi_pack.push_binding_with_abi(
+            "custom.host_live",
+            BindingAbi::from_params([
+                crate::cover::RowSource::TensorOrScalar,
+                crate::cover::RowSource::HostLiveRows,
+            ]),
+            0.8,
+            vec![],
+            vec!["elemwise.act".into()],
+            false,
+        );
+        assert_eq!(
+            abi_pack.get(cap_id).unwrap().mode,
+            ExecCapability::CaptureSafe
+        );
+        assert_eq!(
+            abi_pack.get(eager_id).unwrap().mode,
+            ExecCapability::EagerOnly
+        );
+        let (abi_bytes, _) = abi_pack.encode().expect("valid typed pack encodes");
+        let (abi_dec, _) = Piepack::decode(&abi_bytes).expect("valid typed pack decodes");
+        assert_eq!(abi_dec.get(eager_id).unwrap().mode, ExecCapability::EagerOnly);
+
+        // Tampering mode to CaptureSafe on a HostLiveRows ABI is rejected.
+        abi_pack.bindings[eager_id.0 as usize].mode = ExecCapability::CaptureSafe;
+        let err = abi_pack
+            .encode()
+            .expect_err("tampered capability must be rejected");
+        assert!(matches!(
+            err,
+            PackError::CapabilityMismatch {
+                binding,
+                declared: ExecCapability::CaptureSafe,
+                inferred: ExecCapability::EagerOnly,
+            } if binding == eager_id
+        ));
         assert_eq!(decoded.get(b1).unwrap().symbol, "fused.moe_mega");
 
         // Flip a payload byte -> digest mismatch rejected cleanly.

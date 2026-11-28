@@ -10,6 +10,40 @@ pub(crate) fn coalesce(trace: &Trace, classes: &ClassTable) -> Result<Vec<Region
     coalesce_breaking(trace, classes, &std::collections::BTreeSet::new())
 }
 
+/// Whether `cover` unconditionally requires [`poem_ir::ExecCapability::EagerOnly`]
+/// with no [`poem_ir::ExecCapability::CaptureSafe`] candidate or child fallback
+/// (Axiom 4.1).
+fn cover_forces_eager(trace: &Trace, cover: &poem_ir::Cover) -> bool {
+    if cover.candidates.is_empty() {
+        return false;
+    }
+    let has_capture_safe_cand = cover
+        .candidates
+        .iter()
+        .any(|c| c.mode == poem_ir::ExecCapability::CaptureSafe);
+    if has_capture_safe_cand {
+        return false;
+    }
+    let has_unconditional_eager = cover.candidates.iter().any(|c| {
+        c.mode == poem_ir::ExecCapability::EagerOnly
+            && matches!(c.guard, poem_ir::RealizeGuard::Unconditional)
+    });
+    if !has_unconditional_eager {
+        return false;
+    }
+    // If any nested child cover offers a CaptureSafe realization, capture can
+    // descend the laminar tree rather than forcing the entire region eager.
+    let child_has_capture_safe = cover.children.iter().any(|cid| {
+        trace.covers.get(cid.0 as usize).is_some_and(|child| {
+            child
+                .candidates
+                .iter()
+                .any(|c| c.mode == poem_ir::ExecCapability::CaptureSafe)
+        })
+    });
+    !child_has_capture_safe
+}
+
 /// [`coalesce`], a region also starting at each node of `breaks`.
 pub(crate) fn coalesce_breaking(
     trace: &Trace,
@@ -31,6 +65,9 @@ pub(crate) fn coalesce_breaking(
             &node.op,
             Operation::Collective(c) if c.comm() == poem_ir::CommId::Ep
         );
+        let eager_only = cover_of[j as usize]
+            .and_then(|cid| trace.covers.get(cid.0 as usize))
+            .is_some_and(|cover| cover_forces_eager(trace, cover));
         let mask = classes.node_mask[j as usize].clone();
 
         // A top-level Cover::span is indivisible: never break mid-cover, and
@@ -52,10 +89,16 @@ pub(crate) fn coalesce_breaking(
                 && !(j > 0 && break_after.contains(&(j - 1)))
                 && !breaks.contains(&j));
         match regions.last_mut() {
-            Some(open) if open.phase == phase && open.mask == mask && joins => {
+            Some(open)
+                if open.phase == phase
+                    && open.mask == mask
+                    && (same_cover || open.eager_only == eager_only)
+                    && joins =>
+            {
                 open.nodes.end = j + 1;
                 open.collective |= collective;
                 open.ep_collective |= ep_collective;
+                open.eager_only |= eager_only;
                 open_axis = open_axis.or(axis);
                 open.axis = open_axis;
             }
@@ -72,6 +115,7 @@ pub(crate) fn coalesce_breaking(
                     close: None,
                     collective,
                     ep_collective,
+                    eager_only,
                 });
                 open_axis = axis;
             }
@@ -304,5 +348,95 @@ mod tests {
         let err2 = coalesce(&b2.trace, &classes2)
             .expect_err("heterogeneous-phase cover must be rejected rather than merged");
         assert_eq!(err2, Error::HeterogeneousCover { cover: 0, node: 1 });
+    }
+
+    #[test]
+    fn eager_only_cover_marks_region_eager_unless_capture_safe_fallback_exists() {
+        use poem_ir::{Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard};
+
+        // 1. Unconditional EagerOnly with no CaptureSafe fallback -> region.eager_only == true.
+        let mut b = Build::new();
+        let x = b.input(4);
+        let y0 = b.op(x, 4, Guard::Always);
+        let y1 = b.op(y0, 4, Guard::Always);
+        let y2 = b.op(y1, 4, Guard::Always);
+        b.out(y2);
+        b.trace.covers.push(Cover {
+            span: 1..2,
+            children: Vec::new(),
+            ins: vec![y0],
+            outs: vec![y1],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Unconditional,
+                mode: ExecCapability::EagerOnly,
+                binding: Binding::Pack(BindingId(0)),
+                aliases: Vec::new(),
+                layout_reqs: Vec::new(),
+                synth: None,
+                cost_us: 1.0,
+            }],
+        });
+        let regions = regions_of(&b);
+        assert_eq!(regions.len(), 3, "eager cover splits into its own region");
+        assert!(!regions[0].eager_only);
+        assert!(regions[1].eager_only);
+        assert!(!regions[2].eager_only);
+
+        // 2. Adding a CaptureSafe child or fallback candidate keeps the region capturable!
+        b.trace.covers[0].candidates.push(Realization {
+            guard: RealizeGuard::Unconditional,
+            mode: ExecCapability::CaptureSafe,
+            binding: Binding::Pack(BindingId(1)),
+            aliases: Vec::new(),
+            layout_reqs: Vec::new(),
+            synth: None,
+            cost_us: 1.5,
+        });
+        let regions_fallback = regions_of(&b);
+        assert!(
+            regions_fallback.iter().all(|r| !r.eager_only),
+            "cover with CaptureSafe fallback must stay capturable"
+        );
+
+        // 3. EagerOnly parent with CaptureSafe child cover also stays capturable via descent.
+        let mut b3 = Build::new();
+        let x3 = b3.input(4);
+        let a = b3.op(x3, 4, Guard::Always);
+        let c = b3.op(a, 4, Guard::Always);
+        b3.out(c);
+        b3.trace.covers = vec![
+            Cover {
+                span: 0..2,
+                children: vec![CoverId(1)],
+                ins: vec![x3],
+                outs: vec![c],
+                candidates: vec![Realization {
+                    guard: RealizeGuard::Unconditional,
+                    mode: ExecCapability::EagerOnly,
+                    binding: Binding::Pack(BindingId(0)),
+                    aliases: Vec::new(),
+                    layout_reqs: Vec::new(),
+                    synth: None,
+                    cost_us: 1.0,
+                }],
+            },
+            Cover {
+                span: 0..1,
+                children: vec![],
+                ins: vec![x3],
+                outs: vec![a],
+                candidates: vec![Realization {
+                    guard: RealizeGuard::Unconditional,
+                    mode: ExecCapability::CaptureSafe,
+                    binding: Binding::Pack(BindingId(1)),
+                    aliases: Vec::new(),
+                    layout_reqs: Vec::new(),
+                    synth: None,
+                    cost_us: 1.2,
+                }],
+            },
+        ];
+        let regions3 = regions_of(&b3);
+        assert!(regions3.iter().all(|r| !r.eager_only));
     }
 }

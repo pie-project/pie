@@ -243,6 +243,9 @@ pub struct Windows {
     runs: Vec<u32>,
     of_region: Vec<(u32, u32)>,
     axes: Vec<poem_ir::RowAxis>,
+    /// Regions whose covers unconditionally require `ExecCapability::EagerOnly`
+    /// (`CompiledModel::template()[i].eager_only`): always admitted as `Admit::Island`.
+    eager_only: Vec<bool>,
     slots: Slots,
 
     live_words: Vec<u32>,
@@ -310,12 +313,14 @@ impl Windows {
         let mut runs: Vec<u32> = Vec::with_capacity(compiled.template().len());
         let mut of_region: Vec<(u32, u32)> = Vec::with_capacity(compiled.template().len());
         let mut axes: Vec<poem_ir::RowAxis> = Vec::with_capacity(compiled.template().len());
+        let mut eager_only: Vec<bool> = Vec::with_capacity(compiled.template().len());
         let mut spans: Vec<MaskSpan> = Vec::new();
         let segment_cap = fallback::max_runs(compiled);
 
         for (at, region) in compiled.template().iter().enumerate() {
             let axis = compiled.axis_of(at);
             axes.push(axis);
+            eager_only.push(region.eager_only);
             tables[axis].spans_into(&region.mask, &mut spans);
             let patch = match tables[poem_ir::RowAxis::Patches].span(&region.mask) {
                 Ok(span) => span.unwrap_or_default(),
@@ -404,6 +409,7 @@ impl Windows {
             runs,
             of_region,
             axes,
+            eager_only,
             slots,
             live_words: Vec::new(),
             seat: Seat::default(),
@@ -705,6 +711,11 @@ impl Windows {
         staging: Staging<'_>,
     ) -> Admit {
         if self.axis_of(region) == poem_ir::RowAxis::Voxels {
+            return Admit::Island;
+        }
+        // Axiom 4.1: an EagerOnly cover with no CaptureSafe fallback is never
+        // placed inside a captured CUDA Graph.
+        if self.eager_only.get(region as usize).copied().unwrap_or(false) {
             return Admit::Island;
         }
         // A staging attention at a prefill's width launches eagerly: what it
@@ -1311,6 +1322,7 @@ mod tests {
             axis: None,
             collective: false,
             ep_collective: false,
+            eager_only: false,
         }
     }
 
@@ -1372,6 +1384,7 @@ mod tests {
             runs: Vec::new(),
             of_region: Vec::new(),
             axes: Vec::new(),
+            eager_only: Vec::new(),
             slots: Slots::new(2, 8, 1, 1, 64, 1, 32, false),
             live_words: Vec::new(),
             seat: Seat::default(),

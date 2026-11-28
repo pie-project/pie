@@ -121,6 +121,10 @@ pub struct Region {
     /// `Dispatch`/`Combine`), which must NEVER be placed under a batch-class
     /// `If`/`Switch` guard because EP ranks run independent batches.
     pub ep_collective: bool,
+    /// True when this region contains a cover whose realization unconditionally
+    /// requires [`poem_ir::ExecCapability::EagerOnly`] with no `CaptureSafe`
+    /// fallback (Axiom 4.1): graph capture must treat this region as an eager island.
+    pub eager_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
