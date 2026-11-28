@@ -142,7 +142,7 @@ pub fn unit_chains(plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
                 pts: (0..u.rect.h).map(|ly| Coord::new(x, o.y + ly)).collect(),
                 root: u.cy as usize,
                 l1: COL_L1,
-                l2: level2(COL_L2, plan.col_group()),
+                l2: level2(COL_L2, red.col),
                 cast: COL_CAST,
                 loopback: false,
                 slot: COL_REDUCE,
@@ -158,8 +158,7 @@ pub fn unit_chains(plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
 
 /// The weight column each row's handoff turns in on arriving at `u`: column r, but over a ring a
 /// turn takes a level-2 input its reduction roles leave idle ([`common::weight`]), so a row whose
-/// column heads a group of both reductions (a shared-KV sharer's: a row group, its column
-/// input the line's) swaps columns with the nearest row it can; and a unit
+/// column heads a group of both reductions swaps columns with the nearest row it can; and a unit
 /// of halves turns in its MoE half (an attention PE's last read of a pass, the MoE half's x it
 /// drops, has no partial after it to order the turn's re-colour by).
 ///
@@ -170,28 +169,15 @@ pub fn turns(plan: &Plan, u: &Unit) -> Vec<u32> {
         _ => 0,
     };
     let mut col: Vec<u32> = (half..half + u.rows()).collect();
-    let (gr, gc) = (plan.partition.reduce.row, plan.col_group());
-    // (a sharer's column level-2 input holds the shared-KV line: its turns take the row's)
-    let kv = super::shared_kv::units(plan).1.contains(&u.index);
-    if plan.seats <= 1 || gr == 0 || (gc == 0 && !kv) {
+    let red = &plan.partition.reduce;
+    if plan.seats <= 1 || red.row == 0 || red.col == 0 {
         return col;
     }
     // (a chain's member k from its root heads a level-2 group at k = 1 mod g)
-    let heads = |k: u32, g: u32| g > 0 && k >= 1 && (k - 1).is_multiple_of(g);
-    if kv {
-        // the columns heading no row group, in order (one a row)
-        let free: Vec<u32> = (half..u.cols())
-            .filter(|&c| !heads((u.col_x(c) - u.rect.x).abs_diff(u.cx), gr))
-            .collect();
-        if free.len() >= col.len() {
-            let n = col.len();
-            col.clone_from_slice(&free[..n]);
-        }
-        return col;
-    }
+    let heads = |k: u32, g: u32| k >= 1 && (k - 1).is_multiple_of(g);
     let both = |r: u32, c: u32| {
-        heads((u.col_x(c) - u.rect.x).abs_diff(u.cx), gr)
-            && heads((u.row_y(r) - u.rect.y).abs_diff(u.cy), gc)
+        heads((u.col_x(c) - u.rect.x).abs_diff(u.cx), red.row)
+            && heads((u.row_y(r) - u.rect.y).abs_diff(u.cy), red.col)
     };
     let n = col.len();
     for r in 0..n {

@@ -233,16 +233,27 @@ fn kv_post() void { //-seats
   fab.iqc(7, pe.rcfg[pe.RQ + 12]); //-seats
   @fmovs(kvb_d, fab.fin(pe.q_ym, 17), .{ .async = true, .ut_id = ut_k }); //-seats
 } //-seats
-// (seats) the KVS colour holds the column's level-2 input (iq5) for good, the column reduction //+seats
-// one level: a pass's words come through a receive posted a pass ahead (at the launch's start, //+seats
-// then at each pass's end), the line held back by the fabric till then (no queue re-coloured, no //+seats
-// credit) //+seats
+// (seats) the KVS colour holds iq0 (memcpy's between launches) for a launch: a pass's words come //+seats
+// through a receive posted a pass ahead (at the launch's start, then at each pass's end), the line //+seats
+// held back by the fabric till then, the queue empty at the launch's end //+seats
+const q_k0 = @get_input_queue(0); //+seats
+const ut_k0 = @get_ut_id(0); //+seats
 var kv_left: u32 = 0; //+seats
 fn kv_arm() void { //+seats
   kvb[16] = -1.0; //+seats
-  @fmovs(kvb_d, fab.fin(pe.q_yb, 17), .{ .async = true, .ut_id = ut_k }); //+seats
+  @fmovs(kvb_d, fab.fin(q_k0, 17), .{ .async = true, .ut_id = ut_k0 }); //+seats
 } //+seats
-fn kv_launch(n: u32) void { kv_left = n; if (n > 0) { kv_arm(); } } //+seats
+const tcfg = @import_module("<tile_config>"); //+seats
+const iqcfg = tcfg.input_queue_config; //+seats
+fn kv_launch(n: u32) void { //+seats
+  kv_left = n; //+seats
+  if (n == 0) { return; } //+seats
+  // (the colour, the filter off: memcpy's H2D leaves iq0's on) //+seats
+  const addr = iqcfg.get_input_queue_config_addr(0); //+seats
+  const v: u16 = @get_config(addr, iqcfg.in_queue_addr_range); //+seats
+  @set_config(addr, (v & 0xf7e0) | @as(u16, pe.rcfg[pe.RQ + 12]), iqcfg.in_queue_addr_range); //+seats
+  kv_arm(); //+seats
+} //+seats
 var chk = @zeros([1]f32);
 fn kv_take(pos: u32, s: u32) void {
   posq(pos); //-seats

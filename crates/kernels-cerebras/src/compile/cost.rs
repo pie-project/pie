@@ -96,7 +96,7 @@ impl Features {
         };
         let (rl, rh) = (p.rows / 2, p.rows - p.rows / 2);
         let half = |a: u32, b: u32, g: u32| chain_cycles(a, g).max(chain_cycles(b, g));
-        let chain = layers * 2.0 * (half(cl, ch, p.reduce.row) + half(rl, rh, plan.col_group()));
+        let chain = layers * 2.0 * (half(cl, ch, p.reduce.row) + half(rl, rh, p.reduce.col));
         let head = f64::from(p.head.vocab_rows) * (h / f64::from(p.head.cols.max(1))).ceil();
         // the control line: the band's row of head columns (gpt-oss), else a column of head rows
         let line = if p.attn_cols.is_some() {
