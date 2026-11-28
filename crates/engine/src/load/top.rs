@@ -348,16 +348,12 @@ fn elementwise_bytes(trace: &Trace) -> Vec<u64> {
                 | poem_ir::Fused::RmsnormResidualAdd { .. }
                 | poem_ir::Fused::NormRope { .. }
                 | poem_ir::Fused::NormRopePair { .. }
-                | poem_ir::Fused::NormModulate { .. }
-                | poem_ir::Fused::GatedResidualNormModulate { .. }
                 | poem_ir::Fused::ResBlendRmsnorm { .. },
             ) => 1,
             Operation::Fused(
                 poem_ir::Fused::NormRopeLastAppend { .. }
                 | poem_ir::Fused::QGateNormRopeAppend { .. }
-                | poem_ir::Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | poem_ir::Fused::RopeYarnAppend { .. }
-                | poem_ir::Fused::SplitRopeYarnAppend { .. },
+                | poem_ir::Fused::QkvFusedQknormRopeVnormWrite { .. },
             ) => 2,
             Operation::Attn(
                 poem_ir::Attn::KvAppend { .. }

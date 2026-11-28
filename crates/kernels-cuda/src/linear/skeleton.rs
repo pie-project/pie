@@ -856,9 +856,62 @@ impl Epilogue {
         })
     }
 
-    /// Compiles every kernel `skeletons` fires of this body at `n x k` (or
-    /// reads it from the disk cache) and loads it on the current device: an
-    /// epilogue a load forms is loaded with the model, before a fire.
+    /// Collects every contraction-skeleton kernel handle `load_every` needs
+    /// for `n x k` into `out` without compiling yet, so callers can compile
+    /// all families across a trace in a single parallel [`crate::jit::load_batch`].
+    pub fn collect_every(
+        &self,
+        n: u32,
+        k: u32,
+        tuning: &Tuning,
+        out: &mut Vec<&'static Kernel>,
+    ) -> Result<(), Error> {
+        let (ni, ki) = (count_of(n)?, count_of(k)?);
+        for skeleton in Skeleton::ALL {
+            let rows: Vec<u32> = match skeleton {
+                Skeleton::Gemv => vec![1],
+                Skeleton::Rows => (1..=ROWS_M).collect(),
+                // one kernel at every count of rows
+                Skeleton::Skinny => vec![1],
+            };
+            for m in rows {
+                if skeleton.covers(self, count_of(m)?, ni, ki, tuning) {
+                    out.push(skeleton.kernel(self, m, n, k, tuning)?);
+                }
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(leg) = RowLeg::prepare(self, n) {
+            for piece in leg.pieces {
+                piece.kernel.push_kernels(out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Collects the unfused row-leg kernel handles over `n` columns into `out`
+    /// without compiling yet.
+    pub fn collect_leg(&self, n: u32, out: &mut Vec<&'static Kernel>) -> Result<(), Error> {
+        #[cfg(feature = "cuda")]
+        {
+            let Some(leg) = RowLeg::prepare(self, n) else {
+                return Err(refuse(
+                    OP,
+                    format!("the unfused leg's row kernel over {n} columns did not load"),
+                ));
+            };
+            for piece in leg.pieces {
+                piece.kernel.push_kernels(out);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (n, out);
+        Ok(())
+    }
+
+    /// Compiles every kernel `skeletons` fires of this body at `n x k` in a
+    /// single batched NVRTC invocation (`N -> 1`) and loads them on the
+    /// current device.
     pub fn load(
         &self,
         skeletons: &[(Skeleton, u32)],
@@ -866,10 +919,11 @@ impl Epilogue {
         k: u32,
         tuning: &Tuning,
     ) -> Result<(), Error> {
+        let mut kernels = Vec::with_capacity(skeletons.len());
         for &(skeleton, m) in skeletons {
-            skeleton.kernel(self, m, n, k, tuning)?.load()?;
+            kernels.push(skeleton.kernel(self, m, n, k, tuning)?);
         }
-        Ok(())
+        crate::jit::load_batch(&kernels)
     }
 }
 
@@ -1237,17 +1291,19 @@ impl RowLeg {
     /// too: a model loads on each device before any fire of it, where a
     /// module load cannot wait behind a peer's collective.
     pub(crate) fn loaded(epi: &Epilogue, n: u32) -> bool {
-        RowLeg::of(epi, n)
-            .is_some_and(|leg| leg.pieces.iter().all(|piece| piece.kernel.load().is_ok()))
+        let Some(leg) = RowLeg::prepare(epi, n) else {
+            return false;
+        };
+        let mut kernels = Vec::with_capacity(leg.pieces.len() * 2);
+        for piece in leg.pieces {
+            piece.kernel.push_kernels(&mut kernels);
+        }
+        crate::jit::load_batch(&kernels).is_ok()
     }
 
-    /// The row skeleton's kernels for `epi` over `n` columns, loaded on the
-    /// current device, or `None` where the row skeleton does not carry it
-    /// ([`Epilogue::leg`]).
-    pub(crate) fn of(epi: &Epilogue, n: u32) -> Option<RowLeg> {
-        /// Each epilogue's leg by the epilogue and the tile's columns, or
-        /// `None` where the row skeleton does not carry it: cut, printed and
-        /// loaded once, though an eager fire asks at every product.
+    /// Cuts and interns the row skeleton's pieces for `epi` over `n` columns
+    /// without loading their cubins yet (used by batched compilation).
+    pub(crate) fn prepare(epi: &Epilogue, n: u32) -> Option<RowLeg> {
         type Legs = HashMap<(u64, u32), Option<RowLeg>>;
         static LEGS: OnceLock<Mutex<Legs>> = OnceLock::new();
         let mut legs = LEGS
@@ -1260,7 +1316,6 @@ impl RowLeg {
             for piece in shape.pieces {
                 let kernel =
                     crate::synth::synth(&piece.region, &shape.ins, piece.outs.len()).ok()?;
-                kernel.load().ok()?;
                 pieces.push(Piece {
                     kernel,
                     from: piece.from,
@@ -1275,6 +1330,19 @@ impl RowLeg {
                 product: if epi.round { Dtype::Bf16 } else { Dtype::F32 },
             })
         })
+    }
+
+    /// The row skeleton's kernels for `epi` over `n` columns, loaded on the
+    /// current device, or `None` where the row skeleton does not carry it
+    /// ([`Epilogue::leg`]).
+    pub(crate) fn of(epi: &Epilogue, n: u32) -> Option<RowLeg> {
+        let leg = RowLeg::prepare(epi, n)?;
+        let mut kernels = Vec::with_capacity(leg.pieces.len() * 2);
+        for piece in leg.pieces {
+            piece.kernel.push_kernels(&mut kernels);
+        }
+        crate::jit::load_batch(&kernels).ok()?;
+        Some(leg)
     }
 
     /// The epilogue over `products` (`m x parts · n`, the plain product of

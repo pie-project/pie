@@ -44,12 +44,7 @@ pub(crate) fn current_device() -> Result<usize, Fault> {
 /// `instantiation` of `root` loaded on the current device: from the disk
 /// cache, or compiled and written there.
 pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> {
-    let plain = arch().ok_or(Fault::Device {
-        call: "cuDeviceGet",
-        code: -1,
-    })?;
-    static TCGEN05: OnceLock<bool> = OnceLock::new();
-    let tcgen05 = *TCGEN05.get_or_init(|| features().tcgen05);
+    let (plain, tcgen05) = target_arch()?;
     let target = root.target(plain, tcgen05).ok_or_else(|| Fault::Compile {
         unit: root.name,
         log: format!(
@@ -109,21 +104,218 @@ pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> 
         ms = started.elapsed().as_secs_f64() * 1e3,
         "resolved a device instantiation"
     );
+    resolve_function(module, function)
+}
+
+/// CPU-prepared cubin image plus every `(caller_index, instantiation, mangled)`
+/// entry contained inside it. Safe to produce on worker threads without a CUDA
+/// context; loaded into the driver on the calling thread via [`load_prepared`].
+pub(crate) struct PreparedBatch {
+    pub(crate) root_name: &'static str,
+    pub(crate) cubin: Vec<u8>,
+    pub(crate) entries: Vec<(usize, &'static str, String)>,
+}
+
+/// Queries the current device's compute capability and tcgen05 feature once on
+/// the calling thread before fanning out CPU-only NVRTC compiles.
+pub(crate) fn target_arch() -> Result<(&'static str, bool), Fault> {
+    let plain = arch().ok_or(Fault::Device {
+        call: "cuDeviceGet",
+        code: -1,
+    })?;
+    static TCGEN05: OnceLock<bool> = OnceLock::new();
+    let tcgen05 = *TCGEN05.get_or_init(|| features().tcgen05);
+    Ok((plain, tcgen05))
+}
+
+/// Prepares all instantiations of a single `KernelFamily` (`root`) on the CPU:
+/// hits are resolved from per-symbol inline or batch-indexed disk cache files
+/// (grouping shared `batch_hash` hits so `cuModuleLoadData` runs once), and
+/// all misses are compiled together in **one** NVRTC invocation (`N -> 1`) and
+/// written to a content-addressed batch cubin with per-symbol index entries so
+/// cross-model disk cache reuse stays 100%.
+pub(crate) fn prepare_family(
+    root: Root,
+    items: &[(usize, &'static str)],
+    plain: &'static str,
+    tcgen05: bool,
+) -> Result<Vec<PreparedBatch>, Fault> {
+    use std::collections::BTreeMap;
+
+    let target = root.target(plain, tcgen05).ok_or_else(|| Fault::Compile {
+        unit: root.name,
+        log: format!(
+            "`{}` compiles for an arch-specific target and {plain} has none: \
+             the unit is for another chip",
+            root.name
+        ),
+    })?;
+    let arch = target.as_str();
+    let started = std::time::Instant::now();
+
+    let mut prepared: Vec<PreparedBatch> = Vec::new();
+    let mut indexed_hits: BTreeMap<u64, Vec<(usize, &'static str, String, String)>> =
+        BTreeMap::new();
+    let mut misses: Vec<(usize, &'static str, String)> = Vec::new();
+
+    for &(idx, instantiation) in items {
+        let key = root.key(instantiation, arch);
+        match read_disk_entry(&key) {
+            Some(DiskEntry::Inline { cubin, mangled }) => {
+                prepared.push(PreparedBatch {
+                    root_name: root.name,
+                    cubin,
+                    entries: vec![(idx, instantiation, mangled)],
+                });
+            }
+            Some(DiskEntry::Indexed {
+                batch_hash,
+                mangled,
+            }) => {
+                indexed_hits
+                    .entry(batch_hash)
+                    .or_default()
+                    .push((idx, instantiation, mangled, key));
+            }
+            None => {
+                misses.push((idx, instantiation, key));
+            }
+        }
+    }
+
+    for (batch_hash, entries) in indexed_hits {
+        if let Some(cubin) = read_batch_cubin(batch_hash) {
+            prepared.push(PreparedBatch {
+                root_name: root.name,
+                cubin,
+                entries: entries
+                    .into_iter()
+                    .map(|(idx, inst, mangled, _)| (idx, inst, mangled))
+                    .collect(),
+            });
+        } else {
+            for (idx, inst, _, key) in entries {
+                misses.push((idx, inst, key));
+            }
+        }
+    }
+
+    if !misses.is_empty() {
+        let wanted: Vec<String> = misses
+            .iter()
+            .map(|(_, inst, _)| (*inst).to_owned())
+            .collect();
+        let built = nvrtc::compile_text(&nvrtc::Job {
+            name: root.name,
+            source: root.text.to_owned(),
+            arch,
+            options: root.options,
+            headers: root.header_set(),
+            floor: root.floor,
+            wanted: &wanted,
+        })?;
+        if !built.log.trim().is_empty() {
+            tracing::warn!(
+                root = root.name,
+                count = wanted.len(),
+                arch,
+                log = %built.log,
+                "a batched device family compiled with something to say"
+            );
+        }
+        if built.lowered.len() != misses.len() {
+            return Err(Fault::Compile {
+                unit: root.name,
+                log: format!(
+                    "batched compile asked for {} instantiations and NVRTC returned {}",
+                    misses.len(),
+                    built.lowered.len()
+                ),
+            });
+        }
+        if misses.len() == 1 {
+            let (_, _, ref key) = misses[0];
+            write_disk(key, &built.cubin, &built.lowered[0]);
+        } else {
+            let batch_hash = crate::source::fnv1a64(&built.cubin);
+            write_batch_cubin(batch_hash, &built.cubin);
+            for ((_, _, key), mangled) in misses.iter().zip(&built.lowered) {
+                write_index(key, mangled, batch_hash);
+            }
+        }
+        let entries = misses
+            .into_iter()
+            .zip(built.lowered)
+            .map(|((idx, inst, _), mangled)| (idx, inst, mangled))
+            .collect();
+        tracing::info!(
+            root = root.name,
+            compiled = wanted.len(),
+            total = items.len(),
+            arch,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "batched device family compiled"
+        );
+        prepared.push(PreparedBatch {
+            root_name: root.name,
+            cubin: built.cubin,
+            entries,
+        });
+    }
+
+    Ok(prepared)
+}
+
+/// Loads one [`PreparedBatch`] into the current CUDA context with a single
+/// `cuModuleLoadData` call and resolves every function inside it.
+pub(crate) fn load_prepared(batch: &PreparedBatch) -> Result<Vec<(usize, Resolved)>, Fault> {
+    let module = load_image(batch.root_name, &batch.cubin)?;
+    let mut out = Vec::with_capacity(batch.entries.len());
+    for &(idx, instantiation, ref mangled) in &batch.entries {
+        let function = match entry_by_name(batch.root_name, module, instantiation, mangled) {
+            Ok(f) => f,
+            Err(err) => {
+                if out.is_empty() {
+                    // SAFETY: no handle from `module` has been handed out yet.
+                    unsafe { dr::cuModuleUnload(module) };
+                }
+                return Err(err);
+            }
+        };
+        let resolved = resolve_function_shared(module, function, out.is_empty())?;
+        out.push((idx, resolved));
+    }
+    Ok(out)
+}
+
+fn resolve_function(module: dr::CUmodule, function: dr::CUfunction) -> Result<Resolved, Fault> {
+    resolve_function_shared(module, function, true)
+}
+
+fn resolve_function_shared(
+    module: dr::CUmodule,
+    function: dr::CUfunction,
+    unload_on_err: bool,
+) -> Result<Resolved, Fault> {
     // Loaded now, not at its first launch (lazy loading's), which may come
     // inside a capture.
     // SAFETY: `function` was just resolved from the module loaded above.
     let code = unsafe { dr::cuFuncLoad(function) };
     if code != dr::CUresult::CUDA_SUCCESS {
-        // SAFETY: as below: `module` is loaded, and unloaded once here.
-        unsafe { dr::cuModuleUnload(module) };
+        if unload_on_err {
+            // SAFETY: `module` was just loaded and no handle escaped.
+            unsafe { dr::cuModuleUnload(module) };
+        }
         return Err(Fault::Device {
             call: "cuFuncLoad",
             code: code as i32,
         });
     }
     let params = param_sizes(function).inspect_err(|_| {
-        // SAFETY: as above: `module` is loaded, and unloaded once here.
-        unsafe { dr::cuModuleUnload(module) };
+        if unload_on_err {
+            // SAFETY: `module` was just loaded and no handle escaped.
+            unsafe { dr::cuModuleUnload(module) };
+        }
     })?;
     crate::tally::built();
     Ok(Resolved {
@@ -214,29 +406,124 @@ fn entry_by_name(
     }
 }
 
+const BATCH_INDEX_MAGIC: &[u8; 5] = b"PIEB\x01";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskEntry {
+    Inline { cubin: Vec<u8>, mangled: String },
+    Indexed { batch_hash: u64, mangled: String },
+}
+
 fn disk_path(key: &str) -> Option<PathBuf> {
     let digest = crate::source::fnv1a64(key.as_bytes());
     Some(crate::disk::dir(crate::disk::CUBINS)?.join(format!("{digest:016x}.cubin")))
 }
 
-fn read_disk(key: &str) -> Option<(Vec<u8>, String)> {
-    decode(key, &std::fs::read(disk_path(key)?).ok()?)
+fn batch_cubin_path(batch_hash: u64) -> Option<PathBuf> {
+    Some(crate::disk::dir(crate::disk::CUBINS)?.join(format!("b_{batch_hash:016x}.cubin")))
 }
 
-/// A cache file's entry, if it is whole and under `key`: a file whose
-/// trailing hash disagrees with its body (a torn write, a bad disk) is a
-/// miss, and the recompile overwrites it.
-fn decode(key: &str, bytes: &[u8]) -> Option<(Vec<u8>, String)> {
+fn read_disk_entry(key: &str) -> Option<DiskEntry> {
+    decode_entry(key, &std::fs::read(disk_path(key)?).ok()?)
+}
+
+fn read_disk(key: &str) -> Option<(Vec<u8>, String)> {
+    match read_disk_entry(key)? {
+        DiskEntry::Inline { cubin, mangled } => Some((cubin, mangled)),
+        DiskEntry::Indexed {
+            batch_hash,
+            mangled,
+        } => Some((read_batch_cubin(batch_hash)?, mangled)),
+    }
+}
+
+fn read_batch_cubin(batch_hash: u64) -> Option<Vec<u8>> {
+    decode_batch_cubin(&std::fs::read(batch_cubin_path(batch_hash)?).ok()?)
+}
+
+fn write_atomic(path: &PathBuf, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let staging = path.with_extension(format!(
+        "cubin.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::write(&staging, bytes).is_ok() && std::fs::rename(&staging, path).is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+}
+
+/// Decodes either a batch index record (`PIEB\x01`) or a legacy inline cache
+/// file; any trailing checksum mismatch or key mismatch is treated as a miss.
+fn decode_entry(key: &str, bytes: &[u8]) -> Option<DiskEntry> {
     let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
     if u64::from_le_bytes(sum.try_into().ok()?) != crate::source::fnv1a64(body) {
         return None;
+    }
+    if let Some(rest) = body.strip_prefix(BATCH_INDEX_MAGIC) {
+        let (stored_key, rest) = take_str(rest)?;
+        if stored_key != key {
+            return None;
+        }
+        let (mangled, rest) = take_str(rest)?;
+        if rest.len() != 8 {
+            return None;
+        }
+        let batch_hash = u64::from_le_bytes(rest.try_into().ok()?);
+        return Some(DiskEntry::Indexed {
+            batch_hash,
+            mangled: mangled.to_owned(),
+        });
     }
     let (stored_key, rest) = take_str(body)?;
     if stored_key != key {
         return None;
     }
     let (mangled, cubin) = take_str(rest)?;
-    Some((cubin.to_vec(), mangled.to_owned()))
+    Some(DiskEntry::Inline {
+        cubin: cubin.to_vec(),
+        mangled: mangled.to_owned(),
+    })
+}
+
+#[cfg(test)]
+fn decode(key: &str, bytes: &[u8]) -> Option<(Vec<u8>, String)> {
+    match decode_entry(key, bytes)? {
+        DiskEntry::Inline { cubin, mangled } => Some((cubin, mangled)),
+        DiskEntry::Indexed { .. } => None,
+    }
+}
+
+fn encode_index(key: &str, mangled: &str, batch_hash: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BATCH_INDEX_MAGIC.len() + key.len() + mangled.len() + 24);
+    out.extend_from_slice(BATCH_INDEX_MAGIC);
+    put_str(&mut out, key);
+    put_str(&mut out, mangled);
+    out.extend_from_slice(&batch_hash.to_le_bytes());
+    let sum = crate::source::fnv1a64(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn encode_batch_cubin(cubin: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(cubin.len() + 8);
+    out.extend_from_slice(cubin);
+    let sum = crate::source::fnv1a64(cubin);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn decode_batch_cubin(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    if u64::from_le_bytes(sum.try_into().ok()?) != crate::source::fnv1a64(body) {
+        return None;
+    }
+    Some(body.to_vec())
 }
 
 fn take_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
@@ -248,15 +535,22 @@ fn take_str(bytes: &[u8]) -> Option<(&str, &[u8])> {
 
 fn write_disk(key: &str, cubin: &[u8], mangled: &str) {
     let Some(path) = disk_path(key) else { return };
-    let Some(parent) = path.parent() else { return };
-    if std::fs::create_dir_all(parent).is_err() {
+    write_atomic(&path, &encode(key, cubin, mangled));
+}
+
+fn write_index(key: &str, mangled: &str, batch_hash: u64) {
+    let Some(path) = disk_path(key) else { return };
+    write_atomic(&path, &encode_index(key, mangled, batch_hash));
+}
+
+fn write_batch_cubin(batch_hash: u64, cubin: &[u8]) {
+    let Some(path) = batch_cubin_path(batch_hash) else {
+        return;
+    };
+    if path.exists() {
         return;
     }
-    let out = encode(key, cubin, mangled);
-    let staging = path.with_extension(format!("cubin.{}", std::process::id()));
-    if std::fs::write(&staging, &out).is_ok() && std::fs::rename(&staging, &path).is_err() {
-        let _ = std::fs::remove_file(&staging);
-    }
+    write_atomic(&path, &encode_batch_cubin(cubin));
 }
 
 /// `key`, `mangled` and `cubin`, then the FNV-1a hash of all three.
@@ -383,7 +677,10 @@ fn attribute(device: dr::CUdevice, which: dr::CUdevice_attribute) -> Option<i32>
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode};
+    use super::{
+        DiskEntry, decode, decode_batch_cubin, decode_entry, encode, encode_batch_cubin,
+        encode_index,
+    };
 
     #[test]
     fn a_damaged_cache_file_is_a_miss() {
@@ -399,5 +696,34 @@ mod tests {
             assert_eq!(decode("key", &torn), None, "a flip at byte {at} was loaded");
         }
         assert_eq!(decode("key", &file[..file.len() - 1]), None);
+    }
+
+    #[test]
+    fn batch_index_and_cubin_roundtrip_and_reject_corruption() {
+        let idx = encode_index("k1", "_Z6kernel_m1", 0xdead_beef_cafe_babe);
+        assert_eq!(
+            decode_entry("k1", &idx),
+            Some(DiskEntry::Indexed {
+                batch_hash: 0xdead_beef_cafe_babe,
+                mangled: "_Z6kernel_m1".to_owned(),
+            })
+        );
+        assert_eq!(decode_entry("other", &idx), None);
+        for at in 0..idx.len() {
+            let mut torn = idx.clone();
+            torn[at] ^= 0x01;
+            assert_eq!(decode_entry("k1", &torn), None, "corrupt index at {at}");
+        }
+
+        let blob = encode_batch_cubin(b"\x7fELF batched cubin payload");
+        assert_eq!(
+            decode_batch_cubin(&blob),
+            Some(b"\x7fELF batched cubin payload".to_vec())
+        );
+        for at in 0..blob.len() {
+            let mut torn = blob.clone();
+            torn[at] ^= 0x01;
+            assert_eq!(decode_batch_cubin(&torn), None, "corrupt blob at {at}");
+        }
     }
 }

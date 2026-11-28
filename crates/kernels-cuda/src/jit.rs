@@ -35,7 +35,7 @@ pub use ctx::{
     Ctx, Fire, Launch, PLACED_ALIGN, Pad, SlabKey, Slabs, count_fires, fire_counts, fires,
 };
 pub(crate) use kernel::generated;
-pub use kernel::{Kernel, kernel};
+pub use kernel::{Kernel, kernel, load_batch};
 pub use root::{Features, Root, Toolchain, specific_of};
 
 /// Binds the current device's primary context to this thread, once a

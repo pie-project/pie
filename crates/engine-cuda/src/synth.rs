@@ -175,6 +175,8 @@ impl Regions {
         #[cfg(not(feature = "rocm"))]
         let mut anchors = BTreeMap::new();
         #[cfg(not(feature = "rocm"))]
+        let mut batch_kernels: Vec<&'static kernels_cuda::jit::Kernel> = Vec::new();
+        #[cfg(not(feature = "rocm"))]
         for (node, key, ins, outs, landed) in anchored(trace) {
             let broken = |why: String| Fault::Region {
                 node,
@@ -205,9 +207,9 @@ impl Regions {
             let c = &held.contraction;
             if landed {
                 // its product its own op's: the row skeleton's leg alone
-                epi.load_leg(c.n)?;
+                epi.collect_leg(c.n, &mut batch_kernels)?;
             } else {
-                epi.load_every(c.n, c.k, tuning)?;
+                epi.collect_every(c.n, c.k, tuning, &mut batch_kernels)?;
             }
             anchors.insert(key, epi);
         }
@@ -246,10 +248,15 @@ impl Regions {
             let held: &mut Variants = kernels.entry((body, width)).or_default();
             if !held.iter().any(|(stored, _)| *stored == forms) {
                 let kernel = kernels_cuda::synth::synth(region, &forms, outs.len())?;
+                #[cfg(not(feature = "rocm"))]
+                kernel.push_kernels(&mut batch_kernels);
+                #[cfg(feature = "rocm")]
                 kernel.load()?;
                 held.push((forms, kernel));
             }
         }
+        #[cfg(not(feature = "rocm"))]
+        kernels_cuda::jit::load_batch(&batch_kernels)?;
         Ok(Regions {
             kernels,
             #[cfg(not(feature = "rocm"))]

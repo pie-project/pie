@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::Op;
 use crate::operands::Part;
 use crate::ops::attn::Attn;
-use crate::ops::elemwise::{Elemwise, ModulateForm, Turn, Yarn};
+use crate::ops::elemwise::{Elemwise, Turn, Yarn};
 use crate::ops::linear::{GluAct, Linear, RouteScore};
 use crate::value::ValueId;
 
@@ -159,46 +159,6 @@ pub enum Fused {
         #[part]
         post: Option<PostNorm>,
     },
-    EmbedScaleAdd {
-        #[input(I32)]
-        ids: ValueId,
-        #[input]
-        table: ValueId,
-        vocab: u32,
-        #[output]
-        e: ValueId,
-        embed_scale: f32,
-        #[output]
-        e_scaled: ValueId,
-        #[input]
-        y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
-        out_scale: f32,
-        #[output]
-        y_scaled: ValueId,
-    },
-    EmbedScaleAddSelect {
-        #[input(I32)]
-        ids: ValueId,
-        #[input]
-        table: ValueId,
-        vocab: u32,
-        #[output]
-        e: ValueId,
-        embed_scale: f32,
-        #[output]
-        e_scaled: ValueId,
-        #[input]
-        stacked: ValueId,
-        layer: u32,
-        width: u32,
-        #[output]
-        y_out: ValueId,
-        out_scale: f32,
-        #[output]
-        y_scaled: ValueId,
-    },
     /// A head's RMS norm (scaled by `weight`, or scale-free) and the rotation
     /// of part of each head (a `Rope` under `turn`: its first dims,
     /// `Partial`, or its last, `Last`), the normed heads the rotation's own
@@ -281,40 +241,6 @@ pub enum Fused {
         append: Box<Attn>,
         #[part]
         state: Option<Box<Attn>>,
-    },
-    NormModulate {
-        #[input]
-        x: ValueId,
-        norm: NormKind,
-        #[output]
-        normed: ValueId,
-        #[input]
-        m: ValueId,
-        #[input(I32)]
-        lane_of_row: Option<ValueId>,
-        form: ModulateForm,
-        #[output]
-        y: ValueId,
-    },
-    GatedResidualNormModulate {
-        #[input]
-        r: ValueId,
-        #[input]
-        g: ValueId,
-        #[input]
-        y: ValueId,
-        #[input(I32)]
-        lane_of_row: Option<ValueId>,
-        #[output(alias = r)]
-        r_out: ValueId,
-        norm: NormKind,
-        #[output]
-        normed: ValueId,
-        #[input]
-        m: ValueId,
-        form: ModulateForm,
-        #[output]
-        out: ValueId,
     },
     /// mHC's mix projection of the f32-normed stream row, from the streams
     /// themselves: the norm (no weight) is a row scale, so it lands on the
@@ -626,68 +552,6 @@ pub enum Fused {
         prefill: Box<Attn>,
         #[part]
         absorb_out: Box<Attn>,
-    },
-    /// YaRN over q and k, and the rotated k with its v landed in the paged
-    /// cache at each row's page and offset (`kv_append`); `k_out` is read by
-    /// nothing else.
-    RopeYarnAppend {
-        #[input]
-        q: ValueId,
-        #[input]
-        k: ValueId,
-        #[input]
-        v: ValueId,
-        #[input(I32)]
-        positions: ValueId,
-        head_dim: u32,
-        theta: f32,
-        factor: f32,
-        beta_fast: f32,
-        beta_slow: f32,
-        attention_factor: f32,
-        original_max_position: u32,
-        interleaved: bool,
-        #[input(CACHE)]
-        cache: ValueId,
-        #[input(I32)]
-        write_page: ValueId,
-        #[input(I32)]
-        write_offset: ValueId,
-        #[output(alias = q)]
-        q_out: ValueId,
-        #[output(alias = k)]
-        k_out: ValueId,
-    },
-    /// `RopeYarnAppend` reading q, k and v straight from a packed row split by
-    /// `split_qkv`. `k_out` and `v_out` (the split's k and v) may be left
-    /// unwritten.
-    SplitRopeYarnAppend {
-        #[input]
-        packed: ValueId,
-        q_width: u32,
-        kv_width: u32,
-        #[input(I32)]
-        positions: ValueId,
-        head_dim: u32,
-        theta: f32,
-        factor: f32,
-        beta_fast: f32,
-        beta_slow: f32,
-        attention_factor: f32,
-        original_max_position: u32,
-        interleaved: bool,
-        #[input(CACHE)]
-        cache: ValueId,
-        #[input(I32)]
-        write_page: ValueId,
-        #[input(I32)]
-        write_offset: ValueId,
-        #[output]
-        q_out: ValueId,
-        #[output]
-        k_out: ValueId,
-        #[output]
-        v_out: ValueId,
     },
     /// A routed MLP: gate-up select and GLU (as in `MoeSelectGlu`), the down
     /// select on the same routes, the per-token weighted sum (`MoeCombine`)

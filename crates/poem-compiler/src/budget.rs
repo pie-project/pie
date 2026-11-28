@@ -297,25 +297,19 @@ impl FamilyCosts {
                 } => self.attn,
                 poem_ir::Fused::ResidualAddRmsnorm { .. }
                 | poem_ir::Fused::RmsnormResidualAdd { .. }
-                | poem_ir::Fused::EmbedScaleAdd { .. }
-                | poem_ir::Fused::EmbedScaleAddSelect { .. }
                 | poem_ir::Fused::NormRope { .. }
                 | poem_ir::Fused::HcNormProject { .. }
                 | poem_ir::Fused::NormRopeLastAppend { .. }
                 | poem_ir::Fused::NormRopePair { .. }
-                | poem_ir::Fused::RopeYarnAppend { .. }
-                | poem_ir::Fused::SplitRopeYarnAppend { .. }
                 | poem_ir::Fused::QGateNormRopeAppend {
                     intermediates: poem_ir::ops::fused::Intermediates::Unwritten,
                     ..
                 }
-                | poem_ir::Fused::NormModulate { .. }
                 | poem_ir::Fused::HcPrenormProject { .. }
                 | poem_ir::Fused::HcGatesNorm { .. }
                 | poem_ir::Fused::ResBlendRmsnorm { .. }
                 | poem_ir::Fused::HcFoldPre { .. }
                 | poem_ir::Fused::HcPre { .. }
-                | poem_ir::Fused::GatedResidualNormModulate { .. }
                 | poem_ir::Fused::Region { .. } => self.elemwise,
             },
             poem_ir::Operation::Conv(_) => self.conv,

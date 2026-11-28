@@ -310,16 +310,6 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
                 give(sink, v, role);
             }
         }
-        Operation::Fused(
-            Fused::EmbedScaleAdd { ids, table, .. } | Fused::EmbedScaleAddSelect { ids, table, .. },
-        ) => give(
-            sink,
-            *table,
-            Role::Rows {
-                ids_per_token: 1,
-                hashed: hashed(trace, *ids),
-            },
-        ),
         _ => {}
     }
 }

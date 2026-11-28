@@ -1310,6 +1310,7 @@ mod tests {
             close: None,
             axis: None,
             collective: false,
+            ep_collective: false,
         }
     }
 

@@ -15,19 +15,13 @@ use crate::run::Run;
 pub(crate) fn refuses(op: &Fused) -> bool {
     match op {
         Fused::GdnStep { .. }
-        | Fused::EmbedScaleAdd { .. }
-        | Fused::EmbedScaleAddSelect { .. }
-        | Fused::NormModulate { .. }
-        | Fused::GatedResidualNormModulate { .. }
         | Fused::MatmulBias { .. }
         | Fused::MatmulSoftcap { .. }
         | Fused::MatmulGlu { .. }
         | Fused::ResidualAddRmsnormMatmul { .. }
         | Fused::ResidualAddRmsnormMatmulSwigluMatmul { .. }
         | Fused::RmsnormResidualAdd { .. }
-        | Fused::QGateNormRopeAppend { .. }
-        | Fused::RopeYarnAppend { .. }
-        | Fused::SplitRopeYarnAppend { .. } => true,
+        | Fused::QGateNormRopeAppend { .. } => true,
         // A turn of the tail stays: DeepSeek-V4's q and kv pair falls back
         // to it.
         Fused::NormRope { turn, .. } => !matches!(turn, poem_ir::Turn::Last { .. }),
@@ -53,19 +47,13 @@ impl DispatchFused for Run<'_> {
                 }
             }
             Fused::GdnStep { .. }
-            | Fused::EmbedScaleAdd { .. }
-            | Fused::EmbedScaleAddSelect { .. }
-            | Fused::NormModulate { .. }
-            | Fused::GatedResidualNormModulate { .. }
             | Fused::MatmulBias { .. }
             | Fused::MatmulSoftcap { .. }
             | Fused::MatmulGlu { .. }
             | Fused::ResidualAddRmsnormMatmul { .. }
             | Fused::ResidualAddRmsnormMatmulSwigluMatmul { .. }
             | Fused::RmsnormResidualAdd { .. }
-            | Fused::QGateNormRopeAppend { .. }
-            | Fused::RopeYarnAppend { .. }
-            | Fused::SplitRopeYarnAppend { .. } => unreachable!("`refuses` names it"),
+            | Fused::QGateNormRopeAppend { .. } => unreachable!("`refuses` names it"),
             Fused::ResidualAddRmsnorm { out, .. } => {
                 if self.lane_shaped(*out) {
                     self.unseated(|| self.residual_rmsnorm(op))

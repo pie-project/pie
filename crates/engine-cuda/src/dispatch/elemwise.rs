@@ -1,7 +1,5 @@
 use kernels_cuda::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
-#[cfg(feature = "rocm")]
-use poem_ir::NormKind;
 use poem_ir::{Elemwise, Fused, ModulateForm, MropeForm, Operands, RopeForm, Turn};
 use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate};
 
@@ -21,37 +19,7 @@ impl DispatchElemwise for Run<'_> {
     }
 }
 
-#[cfg(feature = "rocm")]
-fn fused_norm(norm: NormKind, width: u32) -> Option<elemwise::modulate::NormKind> {
-    match norm {
-        NormKind::Layernorm { eps } => {
-            Some(elemwise::modulate::NormKind::LayerNormNoAffine { eps })
-        }
-        NormKind::Rmsnorm { head_dim, eps } if head_dim == width => {
-            Some(elemwise::modulate::NormKind::RmsNormNoScale { eps })
-        }
-        NormKind::Rmsnorm { .. } => None,
-    }
-}
-
 impl Run<'_> {
-    #[cfg(feature = "rocm")]
-    fn scale_free_norm(
-        &self,
-        norm: NormKind,
-        x: Tensor,
-        normed: &mut Tensor,
-    ) -> Result<(), kernels_cuda::Error> {
-        match norm {
-            NormKind::Layernorm { eps } => {
-                elemwise::norm::layernorm_no_scale(self.ctx(), x, eps, normed)
-            }
-            NormKind::Rmsnorm { head_dim, eps } => {
-                elemwise::norm::rmsnorm_no_scale(self.ctx(), x, head_dim, eps, normed)
-            }
-        }
-    }
-
     fn modulate(
         &self,
         form: ModulateForm,
@@ -134,61 +102,6 @@ impl Run<'_> {
                     post,
                 )
             }
-            // CUDA runs a scaled embedding's chain and a DiT block's norm and
-            // modulation as generated regions; ROCm forms their fused ops.
-            #[cfg(feature = "rocm")]
-            Fused::EmbedScaleAdd {
-                ids,
-                table,
-                vocab,
-                e,
-                embed_scale,
-                e_scaled,
-                y,
-                y_out: _,
-                out_scale,
-                y_scaled,
-            } => kernels_cuda::gather::embed_scale_add(
-                self.ctx(),
-                self.tensor(*ids),
-                self.tensor(*table),
-                *vocab,
-                &mut self.tensor(*e),
-                *embed_scale,
-                &mut self.tensor(*e_scaled),
-                &mut self.tensor(*y),
-                *out_scale,
-                &mut self.tensor(*y_scaled),
-            ),
-            #[cfg(feature = "rocm")]
-            Fused::EmbedScaleAddSelect {
-                ids,
-                table,
-                vocab,
-                e,
-                embed_scale,
-                e_scaled,
-                stacked,
-                layer,
-                width,
-                y_out,
-                out_scale,
-                y_scaled,
-            } => kernels_cuda::gather::embed_scale_add_select(
-                self.ctx(),
-                self.tensor(*ids),
-                self.tensor(*table),
-                *vocab,
-                &mut self.tensor(*e),
-                *embed_scale,
-                &mut self.tensor(*e_scaled),
-                self.tensor(*stacked),
-                *layer,
-                *width,
-                &mut self.tensor(*y_out),
-                *out_scale,
-                &mut self.tensor(*y_scaled),
-            ),
             // CUDA runs a head's norm and the turn of its first dims as a
             // generated region; ROCm forms the fused op.
             #[cfg(feature = "rocm")]
@@ -264,102 +177,6 @@ impl Run<'_> {
                 }),
                 &mut self.tensor(*y),
             ),
-            #[cfg(feature = "rocm")]
-            Fused::NormModulate {
-                x,
-                norm,
-                normed,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => {
-                let x_t = self.tensor(*x);
-                let lanes = lane_of_row.map(|lanes| self.tensor(lanes));
-                match (fused_norm(*norm, x_t.width), form) {
-                    (Some(kernel_norm), ModulateForm::ScaleShift) => {
-                        elemwise::modulate::norm_modulate(
-                            self.ctx(),
-                            x_t,
-                            self.tensor(*m),
-                            lanes,
-                            kernel_norm,
-                            &mut self.tensor(*y),
-                        )?;
-                        if self.read_elsewhere(*normed) {
-                            self.scale_free_norm(*norm, x_t, &mut self.tensor(*normed))?;
-                        }
-                        Ok(())
-                    }
-                    _ => {
-                        self.scale_free_norm(*norm, x_t, &mut self.tensor(*normed))?;
-                        self.modulate(
-                            *form,
-                            self.tensor(*normed),
-                            self.tensor(*m),
-                            lanes,
-                            &mut self.tensor(*y),
-                        )
-                    }
-                }
-            }
-            #[cfg(feature = "rocm")]
-            Fused::GatedResidualNormModulate {
-                r,
-                g,
-                y,
-                lane_of_row,
-                r_out: _,
-                norm,
-                normed,
-                m,
-                form,
-                out,
-            } => {
-                let r_t = self.tensor(*r);
-                let lanes = lane_of_row.map(|lanes| self.tensor(lanes));
-                match (fused_norm(*norm, r_t.width), form) {
-                    (Some(kernel_norm), ModulateForm::ScaleShift) => {
-                        elemwise::modulate::gated_residual_norm_modulate(
-                            self.ctx(),
-                            r_t,
-                            self.tensor(*g),
-                            self.tensor(*y),
-                            self.tensor(*m),
-                            lanes,
-                            kernel_norm,
-                            &mut self.tensor(*r),
-                            &mut self.tensor(*out),
-                        )?;
-                        if self.read_elsewhere(*normed) {
-                            self.scale_free_norm(
-                                *norm,
-                                self.tensor(*r),
-                                &mut self.tensor(*normed),
-                            )?;
-                        }
-                        Ok(())
-                    }
-                    _ => {
-                        elemwise::modulate::gated_residual_add(
-                            self.ctx(),
-                            r_t,
-                            self.tensor(*g),
-                            self.tensor(*y),
-                            lanes,
-                            &mut self.tensor(*r),
-                        )?;
-                        self.scale_free_norm(*norm, self.tensor(*r), &mut self.tensor(*normed))?;
-                        self.modulate(
-                            *form,
-                            self.tensor(*normed),
-                            self.tensor(*m),
-                            lanes,
-                            &mut self.tensor(*out),
-                        )
-                    }
-                }
-            }
             _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }

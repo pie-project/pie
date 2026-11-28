@@ -427,13 +427,21 @@ impl Synthesized {
         self.kernel
     }
 
+    /// Appends every kernel handle this synthesized region fires (its primary
+    /// kernel plus its spread twin, if any) to `out` for batched compilation.
+    pub fn push_kernels(self, out: &mut Vec<&'static Kernel>) {
+        if let Some(spread) = self.spread {
+            out.push(spread);
+        }
+        out.push(self.kernel);
+    }
+
     /// Compiles the kernel (or reads it from the disk cache) and loads it on
     /// the current device: what a fire of it needs done first.
     pub fn load(self) -> Result<(), Error> {
-        if let Some(spread) = self.spread {
-            spread.load()?;
-        }
-        self.kernel.load()
+        let mut kernels = Vec::with_capacity(2);
+        self.push_kernels(&mut kernels);
+        crate::jit::load_batch(&kernels)
     }
 
     /// Fires the kernel over `rows` rows, the stage window's live ones

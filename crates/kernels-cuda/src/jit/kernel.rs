@@ -98,6 +98,120 @@ impl Kernel {
     }
 }
 
+/// Compiles (or reads from disk cache) and loads a batch of kernels on the
+/// current device: kernels sharing a `Root` (`KernelFamily`) compile together
+/// in a single NVRTC invocation (`N -> 1`), distinct families compile in
+/// parallel across CPU cores via `std::thread::scope`, and each resulting
+/// batch cubin is loaded into the CUDA driver with one `cuModuleLoadData`.
+pub fn load_batch(kernels: &[&'static Kernel]) -> Result<(), crate::Error> {
+    if kernels.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
+    {
+        load_batch_cuda(kernels).map_err(|fault| fault.at("jit.load_batch"))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = kernels;
+        Err(crate::jit::runtimeless("jit.load_batch"))
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    cache::bind_context()?;
+    let ordinal = cache::current_device()?;
+
+    // Deduplicate and skip already-loaded kernels.
+    let mut seen: HashSet<*const Kernel> = HashSet::with_capacity(kernels.len());
+    let mut pending: Vec<&'static Kernel> = Vec::with_capacity(kernels.len());
+    for &k in kernels {
+        if !seen.insert(std::ptr::from_ref(k)) {
+            continue;
+        }
+        let Some(slot) = k.loaded.get(ordinal) else {
+            return Err(Fault::Device {
+                call: "cudaGetDevice",
+                code: i32::try_from(ordinal).unwrap_or(i32::MAX),
+            });
+        };
+        if let Some(existing) = slot.get() {
+            match existing {
+                Ok(_) => continue,
+                Err(fault) => return Err(fault.clone()),
+            }
+        }
+        pending.push(k);
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let (plain, tcgen05) = cache::target_arch()?;
+
+    // Group pending kernels by Root (`KernelFamily` translation unit).
+    let mut by_file: BTreeMap<&'static str, (Root, Vec<(usize, &'static str)>)> = BTreeMap::new();
+    for (idx, &k) in pending.iter().enumerate() {
+        let Some(root) = k.root else {
+            return Err(Fault::Compile {
+                unit: k.file,
+                log: format!("no carried unit is named `{}`", k.file),
+            });
+        };
+        by_file
+            .entry(k.file)
+            .or_insert_with(|| (root, Vec::new()))
+            .1
+            .push((idx, k.name));
+    }
+
+    let families: Vec<(Root, Vec<(usize, &'static str)>)> = by_file.into_values().collect();
+    let results: Vec<Result<Vec<cache::PreparedBatch>, Fault>> = if families.len() <= 1 {
+        families
+            .iter()
+            .map(|(root, items)| cache::prepare_family(*root, items, plain, tcgen05))
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(families.len());
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<Vec<cache::PreparedBatch>, Fault>>>> =
+            (0..families.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= families.len() {
+                        break;
+                    }
+                    let (root, ref items) = families[i];
+                    let res = cache::prepare_family(root, items, plain, tcgen05);
+                    *slots[i].lock().expect("batch slot lock poisoned") = Some(res);
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().expect("batch slot lock poisoned").expect("slot filled"))
+            .collect()
+    };
+
+    for family_batches in results {
+        for batch in family_batches? {
+            for (idx, resolved) in cache::load_prepared(&batch)? {
+                let _ = pending[idx].loaded[ordinal].set(Ok(resolved));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 impl Kernel {
     /// This kernel loaded on the current device: compiled or read from the

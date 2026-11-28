@@ -477,11 +477,9 @@ fn writes_cache(op: &Operation) -> bool {
         Operation::Fused(op) => matches!(
             op,
             Fused::QkvFusedQknormRopeVnormWrite { .. }
-                | Fused::RopeYarnAppend { .. }
                 | Fused::NormRopeLastAppend { .. }
                 | Fused::PoolCompress { .. }
                 | Fused::NormRopePair { .. }
-                | Fused::SplitRopeYarnAppend { .. }
                 | Fused::QGateNormRopeAppend {
                     intermediates: crate::ops::fused::Intermediates::Unwritten,
                     ..

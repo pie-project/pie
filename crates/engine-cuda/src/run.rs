@@ -1974,17 +1974,6 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
-    #[cfg(feature = "rocm")]
-    pub(crate) fn read_elsewhere(&self, normed: ValueId) -> bool {
-        use poem_ir::Operands as _;
-        let mut inputs: Vec<ValueId> = Vec::new();
-        self.nodes.iter().any(|node| {
-            inputs.clear();
-            node.op.inputs(&mut inputs);
-            inputs.contains(&normed)
-        })
-    }
-
     /// The epilogue the load loaded for the anchored region of `key`.
     #[cfg(not(feature = "rocm"))]
     pub(crate) fn anchor_epilogue(

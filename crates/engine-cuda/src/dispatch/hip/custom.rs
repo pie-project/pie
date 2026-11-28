@@ -75,9 +75,7 @@ impl DispatchFused for Run<'_> {
             | Fused::MoeSelectGlu { .. }
             | Fused::MoeExperts { .. }
             | Fused::MoeMega { .. }
-            | Fused::LseSink { .. }
-            | Fused::RopeYarnAppend { .. }
-            | Fused::SplitRopeYarnAppend { .. } => return self.primitives(op),
+            | Fused::LseSink { .. } => return self.primitives(op),
             Fused::NormRopeLastAppend { .. }
             | Fused::NormRopePair { .. }
             | Fused::IndexTopkRope { .. }
@@ -91,12 +89,8 @@ impl DispatchFused for Run<'_> {
             | Fused::ResBlendRmsnorm { .. } => unreachable!("`refuses` names it"),
             Fused::ResidualAddRmsnorm { .. }
             | Fused::RmsnormResidualAdd { .. }
-            | Fused::EmbedScaleAdd { .. }
-            | Fused::EmbedScaleAddSelect { .. }
             | Fused::NormRope { .. }
-            | Fused::HcNormProject { .. }
-            | Fused::NormModulate { .. }
-            | Fused::GatedResidualNormModulate { .. } => {
+            | Fused::HcNormProject { .. } => {
                 let mut outputs = Vec::new();
                 op.outputs(&mut outputs);
                 if outputs.first().is_some_and(|out| self.lane_shaped(*out)) {
@@ -372,9 +366,7 @@ impl Run<'_> {
             Fused::MoeSelectGlu { .. } | Fused::MoeMega { .. } | Fused::MoeExperts { .. } => {
                 self.primitives_moe(op)
             }
-            Fused::LseSink { .. }
-            | Fused::RopeYarnAppend { .. }
-            | Fused::SplitRopeYarnAppend { .. } => self.primitives_attn(op),
+            Fused::LseSink { .. } => self.primitives_attn(op),
             _ => Err(crate::error::kernel(kernels_cuda::Error::Unsupported {
                 op: op.name(),
             })),
@@ -560,8 +552,8 @@ impl Run<'_> {
     /// The fused attention steps: the sink-weighted LSE merge, the YaRN rope
     /// and its append (split or not).
     fn primitives_attn(&mut self, op: &Fused) -> Result<(), KernelError> {
-        use poem_exec::{DispatchAttn, DispatchElemwise, DispatchGather};
-        use poem_ir::{Attn, Elemwise, Gather};
+        use poem_exec::DispatchAttn;
+        use poem_ir::Attn;
         match op {
             Fused::LseSink {
                 attn,
@@ -598,125 +590,6 @@ impl Run<'_> {
                         sink: *sink,
                         head_dim: *head_dim,
                         o_out: *o_out,
-                    },
-                )
-            }
-            Fused::RopeYarnAppend {
-                q,
-                k,
-                v,
-                positions,
-                head_dim,
-                theta,
-                factor,
-                beta_fast,
-                beta_slow,
-                attention_factor,
-                original_max_position,
-                interleaved,
-                cache,
-                write_page,
-                write_offset,
-                q_out,
-                k_out,
-            } => {
-                DispatchElemwise::dispatch(
-                    self,
-                    &Elemwise::Rope {
-                        q: *q,
-                        k: Some(*k),
-                        positions: *positions,
-                        head_dim: *head_dim,
-                        theta: *theta,
-                        turn: poem_ir::Turn::Yarn {
-                            yarn: poem_ir::Yarn {
-                                factor: *factor,
-                                beta_fast: *beta_fast,
-                                beta_slow: *beta_slow,
-                                original_max_position: *original_max_position,
-                            },
-                            attention_factor: *attention_factor,
-                            interleaved: *interleaved,
-                        },
-                        freqs: None,
-                        q_out: *q_out,
-                        k_out: Some(*k_out),
-                    },
-                )?;
-                DispatchAttn::dispatch(
-                    self,
-                    &Attn::KvAppend {
-                        k: *k_out,
-                        v: Some(*v),
-                        cache: *cache,
-                        write_page: *write_page,
-                        write_offset: *write_offset,
-                    },
-                )
-            }
-            Fused::SplitRopeYarnAppend {
-                packed,
-                q_width,
-                kv_width,
-                positions,
-                head_dim,
-                theta,
-                factor,
-                beta_fast,
-                beta_slow,
-                attention_factor,
-                original_max_position,
-                interleaved,
-                cache,
-                write_page,
-                write_offset,
-                q_out,
-                k_out,
-                v_out,
-            } => {
-                // The split lands q where the rotation leaves it.
-                DispatchGather::dispatch(
-                    self,
-                    &Gather::SplitQkv {
-                        packed: *packed,
-                        q_width: *q_width,
-                        kv_width: *kv_width,
-                        q: *q_out,
-                        k: *k_out,
-                        v: *v_out,
-                    },
-                )?;
-                DispatchElemwise::dispatch(
-                    self,
-                    &Elemwise::Rope {
-                        q: *q_out,
-                        k: Some(*k_out),
-                        positions: *positions,
-                        head_dim: *head_dim,
-                        theta: *theta,
-                        turn: poem_ir::Turn::Yarn {
-                            yarn: poem_ir::Yarn {
-                                factor: *factor,
-                                beta_fast: *beta_fast,
-                                beta_slow: *beta_slow,
-                                original_max_position: *original_max_position,
-                            },
-                            attention_factor: *attention_factor,
-                            interleaved: *interleaved,
-                        },
-                        freqs: None,
-                        q_out: *q_out,
-                        k_out: Some(*k_out),
-                    },
-                )?;
-                DispatchAttn::dispatch(
-                    self,
-                    &Attn::KvAppend {
-                        k: *k_out,
-                        v: Some(*v_out),
-                        cache: *cache,
-                        write_page: *write_page,
-                        write_offset: *write_offset,
                     },
                 )
             }

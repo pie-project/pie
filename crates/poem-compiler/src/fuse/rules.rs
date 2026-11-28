@@ -7,8 +7,7 @@ use poem::ops::{attn, elemwise, gather, linear, ssm};
 use poem::pattern::{Pattern, Template, template};
 use poem_ir::ops::fused::{Intermediates, PostNorm, Scaled};
 use poem_ir::{
-    ActQuant, Dim, Dtype, Elemwise, Fused, Gather, Linear, ModulateForm, NormKind, Operation,
-    RouteScore, StructKind, Ty,
+    ActQuant, Dim, Dtype, Elemwise, Fused, Gather, Linear, Operation, RouteScore, StructKind, Ty,
 };
 use poem_ir::{NormAxis, NormWeight, Turn};
 
@@ -55,8 +54,6 @@ pub fn all() -> Vec<Rule> {
         qkv_fused_qknorm_rope_vnorm_write(),
         qkv_fused_padded(),
         rmsnorm_residual_add(),
-        embed_scale_add_select(),
-        embed_scale_add(),
         // Before the MLP alone takes its products.
         residual_add_rmsnorm_matmul_swiglu_matmul(),
         matmul_swiglu_matmul(),
@@ -72,8 +69,6 @@ pub fn all() -> Vec<Rule> {
         // before the residual norm alone takes the norm.
         residual_add_rmsnorm_matmul(),
         residual_add_rmsnorm(),
-        gated_residual_norm_modulate(),
-        norm_modulate(),
         norm_rope(Rotated::First),
         hc_norm_project(),
         gdn_step(),
@@ -85,8 +80,6 @@ pub fn all() -> Vec<Rule> {
         norm_rope_last_append_rows(),
         norm_rope(Rotated::Last),
         q_gate_norm_rope_append(Intermediates::Unwritten),
-        split_rope_yarn_append(),
-        rope_yarn_append(),
         pool_attention(),
         hc_fold_pre(),
         hc_pre(),
@@ -575,145 +568,6 @@ pub fn lse_sink() -> Rule {
     )
 }
 
-/// `rope_yarn_append` reading q, k and v straight from a packed q/k/v row
-/// rather than from a split's copies.
-#[must_use]
-pub fn split_rope_yarn_append() -> Rule {
-    let pattern = template(|p| {
-        let packed = p.rows("packed", 3 * W);
-        let (q, k, v) = gather::split_qkv(&packed, p.u32("q_width"), p.u32("kv_width"));
-        p.name("k_split", &k);
-        p.name("v_split", &v);
-        let positions = p.indices("positions");
-        p.free("interleaved");
-        let (q, k) = both(elemwise::rope(
-            &q,
-            &positions,
-            p.u32("d"),
-            p.f32("theta"),
-            Turn::Yarn {
-                yarn: elemwise::Yarn {
-                    factor: p.f32("factor"),
-                    beta_fast: p.f32("beta_fast"),
-                    beta_slow: p.f32("beta_slow"),
-                    original_max_position: p.u32("original_max_position"),
-                },
-                attention_factor: p.f32("attention_factor"),
-                interleaved: false,
-            },
-            Some(&k),
-            None,
-        ));
-        let cache = p.cache("cache");
-        let (write_page, write_offset) = (p.rows("write_page", 1), p.rows("write_offset", 1));
-        attn::kv_append(&k, Some(&v), cache, &write_page, &write_offset);
-        p.export("q_out", &q);
-    });
-    Rule::new("fused.split_rope_yarn_append", [pattern], |m| {
-        Fused::SplitRopeYarnAppend {
-            packed: m.value("packed"),
-            q_width: m.u32("q_width"),
-            kv_width: m.u32("kv_width"),
-            positions: m.value("positions"),
-            head_dim: m.u32("d"),
-            theta: m.f32("theta"),
-            factor: m.f32("factor"),
-            beta_fast: m.f32("beta_fast"),
-            beta_slow: m.f32("beta_slow"),
-            attention_factor: m.f32("attention_factor"),
-            original_max_position: m.u32("original_max_position"),
-            interleaved: matches!(
-                m.op("q_out"),
-                Operation::Elemwise(Elemwise::Rope {
-                    turn: Turn::Yarn {
-                        interleaved: true,
-                        ..
-                    },
-                    ..
-                })
-            ),
-            cache: m.value("cache"),
-            write_page: m.value("write_page"),
-            write_offset: m.value("write_offset"),
-            q_out: m.value("q_out"),
-            k_out: m.value("k_split"),
-            v_out: m.value("v_split"),
-        }
-    })
-    .when(|m| {
-        let d = m.u32("d");
-        m.dtype("packed") == Some(Dtype::Bf16)
-            && d > 0
-            && d % 2 == 0
-            && m.u32("q_width") % d == 0
-            && m.u32("kv_width") % d == 0
-    })
-}
-
-/// YaRN over q and k, and the rotated k written to the cache with its v.
-#[must_use]
-pub fn rope_yarn_append() -> Rule {
-    let pattern = template(|p| {
-        let (q, k, v) = (p.rows("q", W), p.rows("k", W), p.rows("v", W));
-        let positions = p.indices("positions");
-        p.free("interleaved");
-        let (q, k) = both(elemwise::rope(
-            &q,
-            &positions,
-            p.u32("d"),
-            p.f32("theta"),
-            Turn::Yarn {
-                yarn: elemwise::Yarn {
-                    factor: p.f32("factor"),
-                    beta_fast: p.f32("beta_fast"),
-                    beta_slow: p.f32("beta_slow"),
-                    original_max_position: p.u32("original_max_position"),
-                },
-                attention_factor: p.f32("attention_factor"),
-                interleaved: false,
-            },
-            Some(&k),
-            None,
-        ));
-        p.name("k_out", &k);
-        let cache = p.cache("cache");
-        let (write_page, write_offset) = (p.rows("write_page", 1), p.rows("write_offset", 1));
-        attn::kv_append(&k, Some(&v), cache, &write_page, &write_offset);
-        p.export("q_out", &q);
-    });
-    Rule::new("fused.rope_yarn_append", [pattern], |m| {
-        Fused::RopeYarnAppend {
-            q: m.value("q"),
-            k: m.value("k"),
-            v: m.value("v"),
-            positions: m.value("positions"),
-            head_dim: m.u32("d"),
-            theta: m.f32("theta"),
-            factor: m.f32("factor"),
-            beta_fast: m.f32("beta_fast"),
-            beta_slow: m.f32("beta_slow"),
-            attention_factor: m.f32("attention_factor"),
-            original_max_position: m.u32("original_max_position"),
-            interleaved: matches!(
-                m.op("q_out"),
-                Operation::Elemwise(Elemwise::Rope {
-                    turn: Turn::Yarn {
-                        interleaved: true,
-                        ..
-                    },
-                    ..
-                })
-            ),
-            cache: m.value("cache"),
-            write_page: m.value("write_page"),
-            write_offset: m.value("write_offset"),
-            q_out: m.value("q_out"),
-            k_out: m.value("k_out"),
-        }
-    })
-    .when(|m| m.dtype("q") == Some(Dtype::Bf16))
-}
-
 #[derive(Clone, Copy)]
 enum Norm {
     Plain,
@@ -994,75 +848,6 @@ pub fn rmsnorm_residual_add() -> Rule {
         }
     })
     .when(|m| m.width("t").is_some_and(|width| width <= 256 * 32))
-}
-
-/// A scaled embedding added onto the residual stream, the sum scaled again;
-/// `select` names the stacked row the stream is read from.
-fn embed_chain(select: bool) -> Template {
-    template(|p| {
-        let ids = p.indices("ids");
-        let e = gather::embed(&ids, &p.weight("table", [W, W]), p.u32("vocab"));
-        p.export("e", &e);
-        let e_scaled = elemwise::mul_scalar(p.f32("embed_scale"), &e);
-        p.export("e_scaled", &e_scaled);
-        let y = if select {
-            let y = gather::select(&p.rows("stacked", 4 * W), p.u32("layer"), p.u32("width"));
-            p.name("y", &y);
-            y
-        } else {
-            p.rows("y", W)
-        };
-        let y_out = elemwise::residual_add(&e_scaled, &y);
-        p.export("y_out", &y_out);
-        let y_scaled = elemwise::mul_scalar(p.f32("out_scale"), &y_out);
-        p.export("y_scaled", &y_scaled);
-    })
-}
-
-#[must_use]
-pub fn embed_scale_add_select() -> Rule {
-    Rule::new("fused.embed_scale_add_select", [embed_chain(true)], |m| {
-        Fused::EmbedScaleAddSelect {
-            ids: m.value("ids"),
-            table: m.value("table"),
-            vocab: m.u32("vocab"),
-            e: m.value("e"),
-            embed_scale: m.f32("embed_scale"),
-            e_scaled: m.value("e_scaled"),
-            stacked: m.value("stacked"),
-            layer: m.u32("layer"),
-            width: m.u32("width"),
-            y_out: m.value("y_out"),
-            out_scale: m.f32("out_scale"),
-            y_scaled: m.value("y_scaled"),
-        }
-    })
-    .when(dense_table)
-}
-
-/// The fused kernels read the table's rows as plain elements; a packed bank
-/// (gemma-4's per-layer tables at u4) is gathered by its own kernel.
-fn dense_table(m: &Match<'_>) -> bool {
-    m.weight_dtype("table").and_then(Dtype::elem).is_some()
-}
-
-#[must_use]
-pub fn embed_scale_add() -> Rule {
-    Rule::new("fused.embed_scale_add", [embed_chain(false)], |m| {
-        Fused::EmbedScaleAdd {
-            ids: m.value("ids"),
-            table: m.value("table"),
-            vocab: m.u32("vocab"),
-            e: m.value("e"),
-            embed_scale: m.f32("embed_scale"),
-            e_scaled: m.value("e_scaled"),
-            y: m.value("y"),
-            y_out: m.value("y_out"),
-            out_scale: m.f32("out_scale"),
-            y_scaled: m.value("y_scaled"),
-        }
-    })
-    .when(dense_table)
 }
 
 /// A residual add whose sum is normed.
@@ -1751,137 +1536,6 @@ pub fn matmul_split_rows() -> Rule {
             y: m.value("y"),
             left: m.value("left"),
             right: m.value("right"),
-        }
-    })
-}
-
-#[derive(Clone, Copy)]
-enum ScaleFree {
-    Layernorm,
-    Rmsnorm,
-}
-
-impl ScaleFree {
-    const BOTH: [ScaleFree; 2] = [ScaleFree::Layernorm, ScaleFree::Rmsnorm];
-
-    fn apply(self, p: &Pattern, x: &poem::Value) -> poem::Value {
-        match self {
-            ScaleFree::Layernorm => elemwise::layernorm_no_scale(x, p.f32("eps")),
-            ScaleFree::Rmsnorm => elemwise::rmsnorm_no_scale(x, p.u32("head_dim"), p.f32("eps")),
-        }
-    }
-}
-
-fn norm_kind(op: &Operation) -> NormKind {
-    match op {
-        Operation::Elemwise(Elemwise::Layernorm {
-            eps,
-            weight: None,
-            bias: None,
-            ..
-        }) => NormKind::Layernorm { eps: *eps },
-        Operation::Elemwise(Elemwise::Rmsnorm {
-            axis: NormAxis::Head(head_dim),
-            eps,
-            weight: NormWeight::None,
-            ..
-        }) => NormKind::Rmsnorm {
-            head_dim: *head_dim,
-            eps: *eps,
-        },
-        other => panic!("{other:?} is not a scale-free norm"),
-    }
-}
-
-fn modulate_form(op: &Operation) -> ModulateForm {
-    match op {
-        Operation::Elemwise(Elemwise::Modulate { form, .. }) => *form,
-        other => panic!("{other:?} is not a modulation"),
-    }
-}
-
-/// The per-row (or, through `lanes`, per-lane) vectors a modulation reads,
-/// and the rows they are per.
-fn modulation_inputs(p: &Pattern, per_lane: bool) -> (poem::Value, Option<poem::Value>, Dim) {
-    let rows = if per_lane { Dim::Lanes } else { Dim::Tokens };
-    let m = p.value(
-        "m",
-        Ty::Tensor {
-            shape: vec![rows, Dim::Const(2 * W)],
-            dtype: Dtype::Bf16,
-        },
-    );
-    let lanes = per_lane.then(|| p.indices("lanes"));
-    (m, lanes, rows)
-}
-
-/// A gated residual add, normed without a scale and modulated.
-#[must_use]
-pub fn gated_residual_norm_modulate() -> Rule {
-    let chain = |norm: ScaleFree, per_lane: bool| {
-        template(move |p| {
-            let (m, lanes, rows) = modulation_inputs(p, per_lane);
-            let g = p.value(
-                "g",
-                Ty::Tensor {
-                    shape: vec![rows, Dim::Const(W)],
-                    dtype: Dtype::Bf16,
-                },
-            );
-            let r_out =
-                elemwise::gated_residual_add(&p.rows("r", W), &g, &p.rows("y", W), lanes.as_ref());
-            p.export("r_out", &r_out);
-            let normed = norm.apply(p, &r_out);
-            p.export("normed", &normed);
-            p.free("form");
-            let out = elemwise::modulate(&normed, &m, lanes.as_ref(), ModulateForm::ScaleShift);
-            p.export("out", &out);
-        })
-    };
-    let alternatives = ScaleFree::BOTH
-        .into_iter()
-        .flat_map(|norm| [chain(norm, true), chain(norm, false)]);
-    Rule::new("fused.gated_residual_norm_modulate", alternatives, |m| {
-        Fused::GatedResidualNormModulate {
-            r: m.value("r"),
-            g: m.value("g"),
-            y: m.value("y"),
-            lane_of_row: m.get("lanes"),
-            r_out: m.value("r_out"),
-            norm: norm_kind(m.op("normed")),
-            normed: m.value("normed"),
-            m: m.value("m"),
-            form: modulate_form(m.op("out")),
-            out: m.value("out"),
-        }
-    })
-}
-
-/// A norm without a scale, modulated.
-#[must_use]
-pub fn norm_modulate() -> Rule {
-    let pair = |norm: ScaleFree, per_lane: bool| {
-        template(move |p| {
-            let (m, lanes, _) = modulation_inputs(p, per_lane);
-            let normed = norm.apply(p, &p.rows("x", W));
-            p.export("normed", &normed);
-            p.free("form");
-            let y = elemwise::modulate(&normed, &m, lanes.as_ref(), ModulateForm::ScaleShift);
-            p.export("y", &y);
-        })
-    };
-    let alternatives = ScaleFree::BOTH
-        .into_iter()
-        .flat_map(|norm| [pair(norm, true), pair(norm, false)]);
-    Rule::new("fused.norm_modulate", alternatives, |m| {
-        Fused::NormModulate {
-            x: m.value("x"),
-            norm: norm_kind(m.op("normed")),
-            normed: m.value("normed"),
-            m: m.value("m"),
-            lane_of_row: m.get("lanes"),
-            form: modulate_form(m.op("y")),
-            y: m.value("y"),
         }
     })
 }
