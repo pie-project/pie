@@ -415,8 +415,11 @@ impl Engine for CerebrasEngine {
         // are Pie's (its K / V columns' own, a lane's ids its pages).
         let windowed = facts.windowed_layers().map_err(Error::Load)?;
         let lanes = budgets.max_lanes.max(1);
-        // (a ring's shared pool: a page is a pool row, Pie's pages the lanes' rows)
-        let ring_pages = self.ring.as_ref().and_then(ring::Ring::pool_pages);
+        // (a ring's shared pool: Pie's pages over it all, the lanes' rows)
+        let ring_pages = self
+            .ring
+            .as_ref()
+            .and_then(|r| r.pool_pages(paging.page_size));
         let page_size = wafer_pages.map_or(
             ring_pages.map_or(paging.page_size, |(s, _)| s),
             |(_, _, size)| size,

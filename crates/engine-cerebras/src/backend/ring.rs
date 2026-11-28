@@ -53,11 +53,10 @@ struct Seat {
     holds: bool,
 }
 
-/// The seats' shared KV pool: its positions and rows, and each seat's window in it (first
-/// position, positions); `sent` once the wafer was told them.
+/// The seats' shared KV pool: its positions, and each seat's window in it (first position,
+/// positions); `sent` once the wafer was told them.
 struct Pool {
     size: usize,
-    rows: usize,
     wins: Vec<(usize, usize)>,
     sent: bool,
 }
@@ -96,9 +95,7 @@ fn make_room(
     at: Option<usize>,
     (floor, want, least): (usize, usize, usize),
     size: usize,
-    rows: usize,
 ) -> Option<(Windows, usize, usize)> {
-    let up = |n: usize| n.div_ceil(rows) * rows;
     let m = wins.len();
     let open = gaps(wins, size, |k| k != j && !movable(k));
     let (a, b) = match at {
@@ -108,7 +105,7 @@ fn make_room(
             .map(|&(_, b)| (base, b))?,
         None => open
             .iter()
-            .map(|&(a, b)| (up(a), b))
+            .copied()
             .filter(|&(a, b)| a < b)
             .max_by_key(|&(a, b)| b - a)?,
     };
@@ -127,21 +124,20 @@ fn make_room(
                     l = l.min(least);
                 }
                 let room = gaps(&placed, size, fixed);
-                let &(s, _) = room.iter().find(|&&(s, e)| up(s) + l <= e)?;
-                placed[k] = (up(s), l);
+                let &(s, _) = room.iter().find(|&&(s, e)| s + l <= e)?;
+                placed[k] = (s, l);
                 cost += held(k);
             }
             done[k] = true;
         }
         Some((placed, cost, b - a))
     };
-    let n = want.min((b - a) / rows * rows);
-    let shorter = (floor.div_ceil(rows)..n.div_ceil(rows))
+    let n = want.min(b - a);
+    // (n, then shorter in sixteenths down to floor)
+    (0..=16)
         .rev()
-        .map(|r| r * rows);
-    std::iter::once(n)
-        .chain(shorter)
-        .filter(|&n| n >= floor)
+        .filter(|_| n >= floor)
+        .map(|k| floor + (n - floor) * k / 16)
         .find_map(fit)
 }
 
@@ -173,7 +169,6 @@ impl Ring {
         let most = (cap / seats).max(1);
         let pool = pool.map(|(size, rows)| Pool {
             size: size / rows * rows,
-            rows,
             wins: vec![IDLE; seats],
             sent: false,
         });
@@ -201,13 +196,10 @@ impl Ring {
         u32::try_from(self.seats.len()).unwrap_or(u32::MAX)
     }
 
-    /// Pie's pages on a shared pool: (a page's positions, pages), a page a pool row.
-    pub(super) fn pool_pages(&self) -> Option<(u32, u32)> {
+    /// Pie's pages on a shared pool: (a page's positions, pages), `page` positions a page.
+    pub(super) fn pool_pages(&self, page: u32) -> Option<(u32, u32)> {
         let p = self.pool.as_ref()?;
-        Some((
-            u32::try_from(p.rows).ok()?,
-            u32::try_from(p.size / p.rows).ok()?,
-        ))
+        Some((page, u32::try_from(p.size).ok()? / page.max(1)))
     }
 
     /// The positions seat `j` may run: its window's, else a seat's.
@@ -217,11 +209,6 @@ impl Ring {
             .map_or(self.positions, |p| p.wins[j].1.min(self.positions))
     }
 
-    /// The positions a window holds at least: a launch's laps on an idle seat, whole rows.
-    fn least(&self, rows: usize) -> usize {
-        self.most.div_ceil(rows) * rows
-    }
-
     /// The pool's windows for `needs` (a lane, the positions its seat runs to, whether it must):
     /// a window too small grows in place, else moves to a free stretch, else (`must`) every
     /// window is laid out again; a moved window's seat starts again from position 0.
@@ -229,12 +216,11 @@ impl Ring {
         let Some(pool) = self.pool.as_ref() else {
             return Ok(());
         };
-        let (size, rows) = (pool.size, pool.rows);
+        let size = pool.size;
         let m = self.seats.len();
-        let up = |n: usize| n.div_ceil(rows) * rows;
-        let cap = up(self.positions).min(size);
-        let even = size / m / rows * rows;
-        let least = self.least(rows).max(even).min(cap);
+        let cap = self.positions.min(size);
+        let even = size / m;
+        let least = self.most.max(even).min(cap);
         let mut wins = pool.wins.clone();
         let idle = |k: usize, wins: &Windows| {
             let s = self.seats[k];
@@ -262,8 +248,8 @@ impl Ring {
                     "slot {slot} holds {need} positions, a seat at most {cap}"
                 ));
             }
-            let floor = up(need).min(cap);
-            let want = up(2 * need).max(even).max(least).max(floor).min(cap);
+            let floor = need.min(cap);
+            let want = (2 * need).max(least).min(cap);
             let held = |k: usize| {
                 let s = self.seats[k];
                 s.lane.filter(|_| s.holds).map_or(0, |l| self.lane(l).len())
@@ -278,16 +264,8 @@ impl Ring {
                 .into_iter()
                 .filter_map(|(movable, here)| {
                     let at = here.then_some(wins[j].0);
-                    let (placed, cost, room) = make_room(
-                        &wins,
-                        j,
-                        movable,
-                        &held,
-                        at,
-                        (floor, want, least),
-                        size,
-                        rows,
-                    )?;
+                    let (placed, cost, room) =
+                        make_room(&wins, j, movable, &held, at, (floor, want, least), size)?;
                     let again = if here { 0 } else { mine } + if room < cap { room } else { 0 };
                     Some(((cost + again, std::cmp::Reverse(room)), placed))
                 })
@@ -309,8 +287,8 @@ impl Ring {
                         .map_or(if idle { self.lane(l).len() } else { 0 }, |w| w.1),
                     None => 0,
                 };
-                let low = if low { least } else { rows };
-                if n == 0 { 0 } else { up(n).max(low).min(cap) }
+                let low = if low { least } else { 1 };
+                if n == 0 { 0 } else { n.max(low).min(cap) }
             };
             let fits = |t| (0..m).map(|k| held(k, t)).sum::<usize>() <= size;
             let idle = [(true, true), (false, true), (true, false)]
@@ -328,9 +306,7 @@ impl Ring {
                     "the seats' windows take {at} positions of a pool of {size}"
                 ));
             }
-            wins[j].1 += want
-                .saturating_sub(wins[j].1)
-                .min((size - at) / rows * rows);
+            wins[j].1 += want.saturating_sub(wins[j].1).min(size - at);
         }
         for k in 0..m {
             if idle(k, &wins) {
@@ -468,7 +444,9 @@ impl Ring {
                 if let (Some(slot), true) = (s.lane, s.holds)
                     && !slots.contains(&slot)
                 {
+                    // (a launch running on alone stops where a window is full)
                     match self.room(j).saturating_sub(self.lane(slot).len()) {
+                        0 if wants.is_empty() && self.lane(slot).len() < self.positions => laps = 0,
                         0 => {}
                         left => laps = laps.min(left),
                     }
@@ -485,6 +463,10 @@ impl Ring {
             logits: reads,
             windows: None,
         };
+        // (none to run on: nothing out)
+        if passes == 0 && wants.is_empty() {
+            return Ok(launch);
+        }
         let mut out = Vec::with_capacity(m);
         for j in 0..m {
             let laps = (passes + m - 1 - j) / m;
@@ -583,11 +565,10 @@ impl Ring {
         let done = |l: &Lane| l.instance == Some(instance);
         // (a freed seat's window shrinks to an even share)
         let m = self.seats.len();
-        let keep = self.pool.as_ref().map(|p| {
-            (p.size / m / p.rows * p.rows)
-                .min(self.positions)
-                .max(self.least(p.rows))
-        });
+        let keep = self
+            .pool
+            .as_ref()
+            .map(|p| (p.size / m).min(self.positions).max(self.most));
         for (j, s) in self.seats.iter_mut().enumerate() {
             if s.lane.is_some_and(|l| self.lanes.get(&l).is_some_and(done)) {
                 *s = Seat::default();
@@ -728,7 +709,9 @@ impl Ring {
         let samples = wants.iter().any(|w| !w.logits.is_empty());
         if ahead && !samples && self.out.is_none() && self.runs_low(wants) {
             let launch = self.launch(&[])?;
-            dev.post(launch)?;
+            if launch.passes > 0 {
+                dev.post(launch)?;
+            }
         }
         Ok(())
     }
@@ -816,10 +799,10 @@ mod tests {
         fn post(&mut self, l: wafer::Launch) -> Result<(), String> {
             assert!(self.out.is_none() && l.passes > 0 && l.passes <= self.cap);
             self.waits = 0;
-            if let (Some((size, rows)), Some(w)) = (self.pool, &l.windows) {
+            if let (Some((size, _)), Some(w)) = (self.pool, &l.windows) {
                 assert_eq!(w.len(), self.seats.len());
                 for (j, &(b, n)) in w.iter().enumerate() {
-                    assert!(b % rows == 0 && b + n <= size, "window {j} {w:?}");
+                    assert!(b + n <= size, "window {j} {w:?}");
                     for (k, &(c, o)) in w.iter().enumerate().skip(j + 1) {
                         assert!(b + n <= c || c + o <= b, "windows {j} and {k} {w:?}");
                     }
@@ -913,7 +896,7 @@ mod tests {
                 let mut ring = Ring::new(m, positions, 256, [32, 8, 1][rng(3) as usize], pool);
                 positions = ring.positions();
                 // (Pie's lanes hold no more of the pool than its pages)
-                let pages = ring.pool_pages().map(|(s, p)| (s as usize, p as usize));
+                let pages = ring.pool_pages(16).map(|(s, p)| (s as usize, p as usize));
                 let held = |n: usize| pages.map_or(n, |(s, _)| n.div_ceil(s));
                 let room = pages.map_or(usize::MAX, |(_, p)| p);
                 let mut dev = Fake::new(m, positions, 256, rng(3) as usize);

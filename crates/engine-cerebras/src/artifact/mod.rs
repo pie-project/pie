@@ -442,7 +442,7 @@ impl ArtifactModel {
     }
 
     /// The seats' KV windows from here on, (first position, positions) a seat: each within the
-    /// pool, from a multiple of the rows, none over another; no positions: a seat with no sequence.
+    /// pool, from any position, none over another; no positions: a seat with no sequence.
     pub fn windows(&mut self, wins: &[(usize, usize)]) -> R<()> {
         let pool = self.hl.seats.as_ref().map_or(0, |s| s.pool as usize);
         let rows = self.hl.pool_rows() as usize;
@@ -457,7 +457,7 @@ impl ArtifactModel {
         by.sort_unstable();
         let fits = by
             .iter()
-            .all(|&(b, n)| b % rows == 0 && b + n <= pool && n <= self.positions)
+            .all(|&(b, n)| b + n <= pool && n <= self.positions)
             && by.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0);
         if !fits {
             return Err(format!(
