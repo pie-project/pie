@@ -82,7 +82,7 @@ impl engine_gpu::backend::Context<Api> for Context {
     }
 
     fn binds_overlap(&self) -> bool {
-        !crate::device::pipelines::exact_views(self.core().one_segment())
+        Context::binds_overlap(self)
     }
 
     fn name(&self) -> &str {

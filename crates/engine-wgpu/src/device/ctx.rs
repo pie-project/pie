@@ -943,6 +943,11 @@ impl Context {
         }
     }
 
+    #[must_use]
+    pub(crate) fn binds_overlap(&self) -> bool {
+        !crate::device::pipelines::exact_views(self.core.one_segment())
+    }
+
     /// What the capacity has left now, past every reservation and the
     /// driver's own.
     #[must_use]
