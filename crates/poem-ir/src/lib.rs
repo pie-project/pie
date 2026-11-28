@@ -19,7 +19,7 @@ pub use fact::{Builtin, Fact, Facts, SwitchDecl};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, Conv, Elemwise, Fused,
+    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, CommId, Conv, Elemwise, Fused,
     GateActivation, GateHeads, Gather, GluAct, GridRule, IndexScore, Linear, ModulateForm,
     MropeForm, NormAxis, NormKind, NormNext, NormWeight, Operation, PixelOrder, RaggedMask,
     RegionRead, Relative, ResidualGate, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind,

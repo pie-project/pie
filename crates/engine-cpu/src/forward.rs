@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Collective, Def, Dim, Dtype, Elemwise, Gather, GluAct, Guard, Linear, NormAxis,
-    NormWeight, Operands, Operation, ParamSource, RouteScore, RuntimeInput, Shard, Ssm, Trace,
-    Turn, Ty, ValueId,
+    Attn, Collective, Def, Dim, Dtype, Elemwise, Fused, Gather, GluAct, Guard, Linear, NormAxis,
+    NormWeight, Operands, Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm,
+    Trace, Turn, Ty, ValueId,
 };
 
 pub use crate::exchange::{Exchange, Post};
@@ -155,6 +155,8 @@ pub struct Forward {
     weights: Vec<Option<Held>>,
     lanes: Vec<Lane>,
     placed: std::collections::BTreeMap<u32, Placed>,
+    /// Synthesized `kernels-ir` row regions referenced by `Fused::Region` ops.
+    regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
     /// The keys a lane of the load may hold and its kv page size
     /// ([`Forward::at_context`]): what a score capture's row is a mass a
     /// key, or a page, of.
@@ -307,8 +309,20 @@ impl Forward {
             weights,
             lanes,
             placed,
+            regions: std::collections::BTreeMap::new(),
             context: None,
         })
+    }
+
+    /// Attach synthesized `kernels-ir` row regions so `Fused::Region` ops run
+    /// through [`kernels_ir::interp::eval`].
+    #[must_use]
+    pub fn with_regions(
+        mut self,
+        regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
+    ) -> Forward {
+        self.regions = regions;
+        self
     }
 
     /// This forward as a load of `context` keys a lane, in pages of
@@ -332,6 +346,7 @@ impl Forward {
             weights,
             lanes,
             placed: std::collections::BTreeMap::new(),
+            regions: std::collections::BTreeMap::new(),
             context: None,
         }
     }
@@ -398,6 +413,7 @@ impl Forward {
             lanes: &mut self.lanes,
             group: self.group.as_ref(),
             placed: &self.placed,
+            regions: &self.regions,
             context: self.context,
             rows: None,
         };
@@ -498,6 +514,7 @@ struct Run<'a> {
     lanes: &'a mut Vec<Lane>,
     group: Option<&'a Group>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
+    regions: &'a std::collections::BTreeMap<u64, kernels_ir::Region>,
     context: Option<(u32, u32)>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
@@ -591,8 +608,197 @@ impl Run<'_> {
             Operation::Collective(op) => self.collective(op),
             Operation::Conv(op) => self.conv(op),
             Operation::Ssm(op) => self.ssm(op),
+            Operation::Fused(Fused::Region {
+                ins,
+                reads,
+                width,
+                key,
+                outs,
+            }) => self.fused_region(ins, reads, *width, *key, outs),
             other => Err(format!("`{}` has no host forward", Operands::name(other))),
         }
+    }
+
+    fn fused_region(
+        &mut self,
+        ins: &[ValueId],
+        reads: &[RegionRead],
+        region_width: u32,
+        key: u64,
+        outs: &[ValueId],
+    ) -> Result<(), String> {
+        let region = self.regions.get(&key).ok_or_else(|| {
+            format!("`fused.region` {key:016x} has no registered kernels-ir Region")
+        })?;
+        let w = region_width as usize;
+        if w == 0 || region.width != region_width {
+            return Err(format!(
+                "`fused.region` {key:016x} width mismatch: op={region_width}, region={}",
+                region.width
+            ));
+        }
+        if ins.len() != region.params.len() {
+            return Err(format!(
+                "`fused.region` {key:016x}: {} inputs for {} region params",
+                ins.len(),
+                region.params.len()
+            ));
+        }
+        if outs.len() != region.results.len() {
+            return Err(format!(
+                "`fused.region` {key:016x}: {} outputs for {} region results",
+                outs.len(),
+                region.results.len()
+            ));
+        }
+        let row_width = outs
+            .first()
+            .map(|out| width(&self.trace.values[out.0 as usize].ty))
+            .unwrap_or(w);
+        if row_width == 0 || !row_width.is_multiple_of(w) {
+            return Err(format!(
+                "`fused.region` {key:016x}: output width {row_width} is not a multiple of {w}"
+            ));
+        }
+        let parts = row_width / w;
+        let rows = ins
+            .iter()
+            .enumerate()
+            .find_map(|(k, &v)| {
+                let read = reads.get(k).copied().unwrap_or_default();
+                if read.by.is_some() {
+                    return None;
+                }
+                let resolved = self.resolve(v).ok()?;
+                if matches!(self.trace.values[resolved.0 as usize].def, Def::Weight(_)) {
+                    return None;
+                }
+                match self.held(v).ok()? {
+                    Held::Floats { rows, .. } | Held::Ints { rows, .. } => Some(*rows),
+                    Held::Opaque => None,
+                }
+            })
+            .unwrap_or(self.positions.len());
+
+        let mut out_bufs: Vec<Vec<f32>> = (0..outs.len())
+            .map(|_| vec![0.0f32; rows * row_width])
+            .collect();
+        let mut args = Vec::with_capacity(ins.len());
+
+        for r in 0..rows {
+            for p in 0..parts {
+                args.clear();
+                for (k, (&v, &shape)) in ins.iter().zip(&region.params).enumerate() {
+                    let read = reads.get(k).copied().unwrap_or_default();
+                    let from = read.from as usize;
+                    match shape {
+                        kernels_ir::Shape::Scalar => {
+                            let val = match self.held(v)? {
+                                Held::Floats {
+                                    rows: hr,
+                                    width: hw,
+                                    v: fv,
+                                } => {
+                                    if *hr == 1 && *hw == 1 {
+                                        fv[0]
+                                    } else if *hr >= rows && *hw == 1 {
+                                        fv[r]
+                                    } else {
+                                        return Err(format!(
+                                            "`fused.region` scalar input {} has shape {hr}x{hw}",
+                                            v.0
+                                        ));
+                                    }
+                                }
+                                Held::Ints {
+                                    rows: hr,
+                                    width: hw,
+                                    v: iv,
+                                } => {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    if *hr == 1 && *hw == 1 {
+                                        iv[0] as f32
+                                    } else if *hr >= rows && *hw == 1 {
+                                        iv[r] as f32
+                                    } else {
+                                        return Err(format!(
+                                            "`fused.region` scalar int input {} has shape {hr}x{hw}",
+                                            v.0
+                                        ));
+                                    }
+                                }
+                                Held::Opaque => {
+                                    return Err(format!("`fused.region` input {} is opaque", v.0));
+                                }
+                            };
+                            args.push(kernels_ir::interp::Arg::Scalar(val));
+                        }
+                        kernels_ir::Shape::Row => {
+                            let src_row = if let Some(by_idx) = read.by {
+                                let by_val = ins.get(by_idx as usize).copied().ok_or_else(|| {
+                                    format!(
+                                        "`fused.region` param {k} references invalid by index {by_idx}"
+                                    )
+                                })?;
+                                let idx = self.ints(by_val)?;
+                                let picked = idx.v.get(r).copied().ok_or_else(|| {
+                                    format!("`fused.region` gather index out of bounds at row {r}")
+                                })?;
+                                usize::try_from(picked).map_err(|_| {
+                                    format!(
+                                        "`fused.region` negative gather index {picked} at row {r}"
+                                    )
+                                })?
+                            } else {
+                                r
+                            };
+                            let t = self.floats(v)?;
+                            let row_idx = if read.by.is_none() && t.rows == 1 {
+                                0
+                            } else {
+                                src_row
+                            };
+                            if row_idx >= t.rows {
+                                return Err(format!(
+                                    "`fused.region` input {} row {row_idx} out of bounds ({})",
+                                    v.0, t.rows
+                                ));
+                            }
+                            let col = if from + (p + 1) * w <= t.width {
+                                from + p * w
+                            } else {
+                                from
+                            };
+                            if col + w > t.width {
+                                return Err(format!(
+                                    "`fused.region` input {} width {} too narrow for {col}..{}",
+                                    v.0,
+                                    t.width,
+                                    col + w
+                                ));
+                            }
+                            let base = row_idx * t.width + col;
+                            args.push(kernels_ir::interp::Arg::Row(t.v[base..base + w].to_vec()));
+                        }
+                        other => {
+                            return Err(format!(
+                                "`fused.region` unsupported parameter shape {other:?}"
+                            ));
+                        }
+                    }
+                }
+                let results = kernels_ir::interp::eval(region, &args)
+                    .map_err(|why| format!("`fused.region` {key:016x}: {why}"))?;
+                for (o, res) in results.into_iter().enumerate() {
+                    let dst = r * row_width + p * w;
+                    out_bufs[o][dst..dst + w].copy_from_slice(&res);
+                }
+            }
+        }
+        for (&out, buf) in outs.iter().zip(out_bufs) {
+            self.put(out, rows, buf)?;
+        }
+        Ok(())
     }
 
     /// A recurrent mixer: a short causal conv (`ssm.short_conv`), each channel over its last
@@ -1549,6 +1755,132 @@ impl Run<'_> {
                 self.put(routed, mine * k, out)
             }
             _ => Err(format!("`{}` has no host forward", Operands::name(op))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::{ActFn, Output as IrOutput, Param, ParamLayout, ParamPlacement};
+
+    #[test]
+    fn fused_region_runs_through_kernels_ir_interpreter() {
+        // Build a minimal trace: Embed -> Act(Silu) -> Softcap so chain::fold produces a Fused::Region.
+        let mut trace = Trace {
+            name: "cpu_region_test".into(),
+            platform: poem_ir::Platform::Cuda,
+            params: Vec::new(),
+            caches: Vec::new(),
+            values: Vec::new(),
+            nodes: Vec::new(),
+            outputs: Vec::new(),
+            drafter: None,
+            facts: poem_ir::Facts::default(),
+            inputs: Vec::new(),
+        };
+        let w = 8u64;
+        trace.params.push(Param {
+            name: "embed".into(),
+            shape: vec![4, w],
+            dtype: Dtype::Bf16,
+            source: ParamSource::Checkpoint,
+            shard: Shard::Replicated,
+            layout: ParamLayout::Natural,
+            placement: ParamPlacement::Device,
+            experts: None,
+        });
+        let push_val = |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {
+            let id = ValueId(trace.values.len() as u32);
+            trace.values.push(poem_ir::ValueDecl {
+                def,
+                ty: Ty::Tensor {
+                    shape: vec![rows, Dim::Const(cols)],
+                    dtype,
+                },
+            });
+            id
+        };
+        let ids = push_val(&mut trace, Def::Input(RuntimeInput::Tokens), Dim::Tokens, 1, Dtype::I32);
+        let table = push_val(&mut trace, Def::Weight(0), Dim::Const(4), w, Dtype::Bf16);
+        let e = push_val(&mut trace, Def::Op(0), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Gather(Gather::Embed {
+                ids,
+                weights: None,
+                table,
+                scales: None,
+                vocab: 4,
+                concat: false,
+                y: e,
+            }),
+            guard: Guard::Always,
+            layer: Some(0),
+        });
+        let a = push_val(&mut trace, Def::Op(1), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Act {
+                s: None,
+                x: e,
+                act: ActFn::Silu,
+                scale: None,
+                x_out: a,
+            }),
+            guard: Guard::Always,
+            layer: Some(0),
+        });
+        let y = push_val(&mut trace, Def::Op(2), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::ResidualAdd {
+                x: a,
+                gate: None,
+                y: e,
+                y_out: y,
+            }),
+            guard: Guard::Always,
+            layer: Some(0),
+        });
+        trace.outputs.push(IrOutput {
+            name: "out".into(),
+            value: y,
+            layer: None,
+            grid: None,
+            planes: Vec::new(),
+        });
+
+        let weights = |_name: &str, n: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32) - 12.0) * 0.125).collect()
+        };
+
+        let mut unfused = Forward::new(trace.clone(), None, &weights).expect("unfused forward");
+        let want = unfused.step(&[0, 2, 3], 0, 0).expect("unfused step");
+
+        let (folded_trace, regions) =
+            poem_compiler::fuse::chain::fold(trace, &|_region, _ins, _outs| true);
+        assert!(
+            folded_trace
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Operation::Fused(Fused::Region { .. }))),
+            "expected chain::fold to produce a Fused::Region"
+        );
+        let mut folded = Forward::new(folded_trace, None, &weights)
+            .expect("folded forward")
+            .with_regions(regions);
+        let got = folded.step(&[0, 2, 3], 0, 0).expect("folded step");
+
+        assert_eq!(got.len(), want.len());
+        match (&got[0].values, &want[0].values) {
+            (Values::F32(g), Values::F32(w)) => {
+                assert_eq!(g.len(), w.len());
+                for (i, (gv, wv)) in g.iter().zip(w).enumerate() {
+                    assert!(
+                        (gv - wv).abs() <= 1e-2,
+                        "mismatch at {i}: got {gv}, want {wv}"
+                    );
+                }
+            }
+            other => panic!("unexpected output values: {other:?}"),
         }
     }
 }

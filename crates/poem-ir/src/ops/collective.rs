@@ -3,6 +3,18 @@ use serde::{Deserialize, Serialize};
 use crate::Op;
 use crate::value::ValueId;
 
+/// Which communicator group a collective synchronises over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommId {
+    /// Tensor-parallel group: ranks share the cohort's exact batch classes.
+    Tp,
+    /// Expert-parallel group: ranks run independent DP-Attention batches
+    /// (including idle ranks), so collectives may never sit under a batch guard.
+    Ep,
+    /// Pipeline-parallel stage link.
+    Pp,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "collective")]
 pub enum Collective {
@@ -79,4 +91,17 @@ pub enum Collective {
         #[output]
         routed: ValueId,
     },
+}
+
+impl Collective {
+    /// The communicator group this collective synchronises across.
+    #[must_use]
+    pub const fn comm(&self) -> CommId {
+        match self {
+            Collective::AllReduce { .. }
+            | Collective::AllGather { .. }
+            | Collective::ReduceScatter { .. } => CommId::Tp,
+            Collective::Dispatch { .. } | Collective::Combine { .. } => CommId::Ep,
+        }
+    }
 }

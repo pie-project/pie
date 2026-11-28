@@ -49,6 +49,12 @@ pub(crate) fn lower(
         if claimed[at] {
             continue;
         }
+        // Effect::Collective(CommId::Ep) (and any collective region today)
+        // must never be wrapped in a batch-class `If` guard: EP ranks execute
+        // independent batches (including FireIdle) and would deadlock.
+        if region.collective || region.ep_collective {
+            continue;
+        }
         if !region.windowed(all) {
             continue;
         }
@@ -127,10 +133,12 @@ fn switch_groups(
             continue;
         }
         let all = classes.classes.len();
-        if !members
-            .iter()
-            .all(|&at| regions[at].windowed(all) && fat(trace, &regions[at], profile))
-        {
+        if !members.iter().all(|&at| {
+            !regions[at].collective
+                && !regions[at].ep_collective
+                && regions[at].windowed(all)
+                && fat(trace, &regions[at], profile)
+        }) {
             continue;
         }
         if !pairwise_disjoint(regions, &members) {
@@ -179,4 +187,139 @@ fn fire_exclusive(classes: &ClassTable, merge: ValueId, budget: &Budget) -> bool
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_ir::{
+        Collective, CommId, Def, Dim, Dtype, Guard, Linear, Node, Operation, RuntimeInput, Trace,
+        Ty, ValueDecl, ValueId,
+    };
+
+    use crate::{Budget, DeviceProfile, Lowering, compile};
+
+    fn guarded_ep_collective_trace() -> Trace {
+        let mut trace = Trace {
+            name: "ep_guard_test".into(),
+            platform: poem_ir::Platform::Cuda,
+            params: Vec::new(),
+            caches: Vec::new(),
+            values: Vec::new(),
+            nodes: Vec::new(),
+            outputs: Vec::new(),
+            drafter: None,
+            facts: poem_ir::Facts::default(),
+            inputs: Vec::new(),
+        };
+        let mut add_val = |def: Def, rows: Dim, width: u64, dtype: Dtype| -> ValueId {
+            let id = ValueId(trace.values.len() as u32);
+            trace.values.push(ValueDecl {
+                def,
+                ty: Ty::Tensor {
+                    shape: vec![rows, Dim::Const(width)],
+                    dtype,
+                },
+            });
+            id
+        };
+        let x = add_val(Def::Input(RuntimeInput::Tokens), Dim::Tokens, 8, Dtype::Bf16);
+        let routes = add_val(Def::Input(RuntimeInput::Positions), Dim::Tokens, 2, Dtype::I32);
+        let guard = Guard::Fact(0);
+
+        let rows = add_val(Def::Op(0), Dim::Tokens, 8, Dtype::Bf16);
+        let local = add_val(Def::Op(0), Dim::Tokens, 2, Dtype::I32);
+        let origin = add_val(Def::Op(0), Dim::Tokens, 1, Dtype::I32);
+        let counts = add_val(Def::Op(0), Dim::Const(4), 1, Dtype::I32);
+        let dispatch = Collective::Dispatch {
+            x,
+            routes,
+            weights: None,
+            ep: 2,
+            experts: 8,
+            slots: 4,
+            top_k: 2,
+            layer: 0,
+            rows,
+            local,
+            row_weights: None,
+            origin,
+            counts,
+        };
+        assert_eq!(dispatch.comm(), CommId::Ep);
+        trace.nodes.push(Node {
+            op: Operation::Collective(dispatch),
+            guard: guard.clone(),
+            layer: Some(0),
+        });
+
+        let routed = add_val(Def::Op(1), Dim::TokensTimes(2), 8, Dtype::Bf16);
+        let combine = Collective::Combine {
+            y: rows,
+            origin,
+            local,
+            ep: 2,
+            top_k: 2,
+            routed,
+        };
+        assert_eq!(combine.comm(), CommId::Ep);
+        trace.nodes.push(Node {
+            op: Operation::Collective(combine),
+            guard: guard.clone(),
+            layer: Some(0),
+        });
+
+        // A second region on the complementary guard so both classes are active and lowering runs.
+        let other = add_val(Def::Op(2), Dim::Tokens, 8, Dtype::Bf16);
+        trace.nodes.push(Node {
+            op: Operation::Linear(Linear::Glu {
+                packed: Some(x),
+                gate: None,
+                up: None,
+                weights: None,
+                intermediate: 4,
+                limit: None,
+                act: poem_ir::GluAct::Swiglu,
+                y: other,
+            }),
+            guard: !guard.clone(),
+            layer: Some(0),
+        });
+
+        let out = add_val(
+            Def::Merge(vec![(rows, guard), (other, !Guard::Fact(0))]),
+            Dim::Tokens,
+            8,
+            Dtype::Bf16,
+        );
+        trace.outputs.push(poem_ir::Output {
+            name: "out".into(),
+            value: out,
+            layer: None,
+            grid: None,
+            planes: Vec::new(),
+        });
+        trace
+    }
+
+    #[test]
+    fn ep_collectives_are_never_wrapped_in_if_or_switch() {
+        let trace = guarded_ep_collective_trace();
+        let mut profile = DeviceProfile::default();
+        // Force aggressive lowering so any eligible region would become If/Switch.
+        profile.fat_region_us = 0.0;
+        profile.cond_fixed_us = 0.0;
+        profile.cond_per_arm_us = 0.0;
+        profile.empty_launch_us = 100.0;
+        let compiled = compile(&trace, &Budget::new(1, 16), &profile).expect("compiles");
+        assert!(crate::collectives_are_never_elided(&compiled));
+        let ep_regions: Vec<_> = compiled
+            .regions
+            .iter()
+            .filter(|r| r.ep_collective)
+            .collect();
+        assert!(!ep_regions.is_empty(), "expected EP collective region");
+        for region in ep_regions {
+            assert_eq!(region.lowering, Lowering::AlwaysLaunch);
+        }
+    }
 }

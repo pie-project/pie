@@ -228,9 +228,33 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         }
     }
 
+    let switch_masks: Vec<(u64, bool)> = trace
+        .facts
+        .switches
+        .iter()
+        .filter_map(|decl| {
+            let mut mask = 0u64;
+            for (bit, fact) in trace.facts.table.iter().enumerate() {
+                if bit < facts
+                    && matches!(fact, crate::Fact::Switch { name, .. } if name == &decl.name)
+                {
+                    mask |= 1u64 << bit;
+                }
+            }
+            let present = mask.count_ones() as usize;
+            (present > 0).then_some((mask, present == decl.values.len()))
+        })
+        .collect();
+
     let mut classes: Vec<Class> = Vec::new();
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
     for word in 0..1u64 << facts {
+        if switch_masks.iter().any(|&(mask, all_declared)| {
+            let count = (word & mask).count_ones();
+            if all_declared { count != 1 } else { count > 1 }
+        }) {
+            continue;
+        }
         let mut signature = vec![0u64; guards.len().div_ceil(64)];
         for (g, cond) in guards.iter().enumerate() {
             if cond.holds(word) {
@@ -763,5 +787,54 @@ mod tests {
         assert!(classes.node_mask[append].contains(0));
         assert!(classes.node_mask[0].contains(0));
         assert_eq!(classes.dead, vec![2]);
+    }
+
+    #[test]
+    fn switch_decl_filters_impossible_multi_hot_and_empty_words() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b", "c"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let gc = b.trace.facts.switch("mode", "c");
+        let q = b.input();
+        let a = b.op(q, ga.clone());
+        let bv = b.op(q, gb.clone());
+        let c = b.op(q, gc.clone());
+        let m = b.merge(&[(a, ga), (bv, gb), (c, gc)]);
+        b.out(m);
+
+        // Without SwitchDecl filtering, 0b000 is Uncovered and 0b011/101/110/111 are Ambiguous.
+        let classes = b
+            .resolve()
+            .expect("exact one-hot switch merge resolves cleanly");
+        assert_eq!(classes.classes.len(), 3);
+        let words: Vec<u64> = classes.classes.iter().flat_map(|cl| cl.words.iter().copied()).collect();
+        assert_eq!(words, vec![0b001, 0b010, 0b100]);
+    }
+
+    #[test]
+    fn switch_decl_subset_allows_zero_hot_but_skips_multi_hot() {
+        let mut b = Build::new();
+        b.trace
+            .facts
+            .declare("mode", &["a", "b", "c"])
+            .expect("valid switch");
+        let ga = b.trace.facts.switch("mode", "a");
+        let gb = b.trace.facts.switch("mode", "b");
+        let rest = Guard::and(!ga.clone(), !gb.clone());
+        let q = b.input();
+        let a = b.op(q, ga.clone());
+        let bv = b.op(q, gb.clone());
+        let c = b.op(q, rest.clone());
+        let m = b.merge(&[(a, ga), (bv, gb), (c, rest)]);
+        b.out(m);
+
+        let classes = b.resolve().expect("subset switch resolves without multi-hot 0b11");
+        assert_eq!(classes.classes.len(), 3);
+        let words: Vec<u64> = classes.classes.iter().flat_map(|cl| cl.words.iter().copied()).collect();
+        assert_eq!(words, vec![0b00, 0b01, 0b10]);
     }
 }

@@ -393,6 +393,7 @@ impl Forward {
             lanes: &mut self.lanes,
             group: self.group.as_ref(),
             placed: &self.placed,
+            regions: &self.regions,
             context: self.context,
             rows: Some(&rows),
         };

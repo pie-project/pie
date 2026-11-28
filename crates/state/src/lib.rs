@@ -15,6 +15,9 @@ pub mod format;
 pub mod identity;
 pub mod key;
 
-pub use format::{PageLayout, Plane, Planes, StateFormat, reshard};
+pub use format::{
+    HeadOrder, LayerKind, LayerLayout, PageLayout, Plane, PlaneDistribution, PlanePacking, Planes,
+    ShardLayout, StateFormat, reshard,
+};
 pub use identity::{ModelIdentity, NumericsClass};
 pub use key::{Hash256, cache_domain, chain_slots, page_hash};

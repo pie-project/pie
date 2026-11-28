@@ -26,6 +26,10 @@ pub(crate) fn coalesce_breaking(
         let phase = phase_of(trace, node, &mut outs);
         let axis = node_axis(trace, j, node, &mut outs)?;
         let collective = matches!(node.op, Operation::Collective(_));
+        let ep_collective = matches!(
+            &node.op,
+            Operation::Collective(c) if c.comm() == poem_ir::CommId::Ep
+        );
         let mask = classes.node_mask[j as usize].clone();
 
         let joins = axis.is_none() || open_axis.is_none() || open_axis == axis;
@@ -34,6 +38,7 @@ pub(crate) fn coalesce_breaking(
             Some(open) if open.phase == phase && open.mask == mask && joins => {
                 open.nodes.end = j + 1;
                 open.collective |= collective;
+                open.ep_collective |= ep_collective;
                 open_axis = open_axis.or(axis);
                 open.axis = open_axis;
             }
@@ -49,6 +54,7 @@ pub(crate) fn coalesce_breaking(
                     open: None,
                     close: None,
                     collective,
+                    ep_collective,
                 });
                 open_axis = axis;
             }

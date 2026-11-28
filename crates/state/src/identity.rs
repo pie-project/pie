@@ -47,11 +47,19 @@ pub struct NumericsClass {
     pub weights: String,
     /// The KV cache's element type, such as `bf16` or `fp8-e4m3`.
     pub kv: String,
+    /// Optional digest of the active `.piepack` / `Cover` schedule so strict
+    /// deterministic prefix lookups distinguish different kernel realizations
+    /// without blocking physical wire transfers ([`crate::ShardLayout`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_fingerprint: Option<String>,
 }
 
 impl std::fmt::Display for NumericsClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}/kv-{}", self.engine, self.weights, self.kv)
+        match &self.cover_fingerprint {
+            Some(fp) => write!(f, "{}/{}/kv-{}/{fp}", self.engine, self.weights, self.kv),
+            None => write!(f, "{}/{}/kv-{}", self.engine, self.weights, self.kv),
+        }
     }
 }
 

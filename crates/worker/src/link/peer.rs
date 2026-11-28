@@ -31,6 +31,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
             engine: engine.to_string(),
             weights: untensored(runtime::model::model().name()),
             kv: String::new(),
+            cover_fingerprint: None,
         }),
         format: page_tokens.map(|page_tokens| state::StateFormat {
             layers: 0,

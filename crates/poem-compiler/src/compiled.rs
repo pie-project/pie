@@ -117,6 +117,10 @@ pub struct Region {
     pub open: Option<EventId>,
     pub close: Option<EventId>,
     pub collective: bool,
+    /// True when this region contains a `CommId::Ep` collective (e.g.
+    /// `Dispatch`/`Combine`), which must NEVER be placed under a batch-class
+    /// `If`/`Switch` guard because EP ranks run independent batches.
+    pub ep_collective: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -172,7 +176,10 @@ pub enum Fallback {
 impl Region {
     #[must_use]
     pub fn launches(&self) -> bool {
-        self.phase == Phase::Capture && !self.collective && !self.mask.is_empty()
+        self.phase == Phase::Capture
+            && !self.collective
+            && !self.ep_collective
+            && !self.mask.is_empty()
     }
 
     #[must_use]
