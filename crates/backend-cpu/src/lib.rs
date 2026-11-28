@@ -274,6 +274,12 @@ impl Backend for CpuBackend {
         let inputs = Vec::new();
         let facts = plan.request.trace.facts.clone();
 
+        let shard_layout = Some(engine::wire::shard_layout_from_trace(
+            &plan.request.trace,
+            plan.coord,
+            page_size,
+        ));
+
         self.trace = Some(plan.request.trace);
         self.page_size = page_size;
         self.max_context = max_context;
@@ -364,7 +370,7 @@ impl Backend for CpuBackend {
             supports_peers: false,
             supports_taps: false,
             supports_vm_memory: true,
-            shard_layout: None,
+            shard_layout,
         })
     }
 

@@ -483,3 +483,151 @@ fn a_vm_pin_unpin_cuda() {
     run_vm_suite(dir.path(), &trace, &path, &direct_logits, &direct_tokens, false);
     run_vm_suite(dir.path(), &trace, &path, &direct_logits, &direct_tokens, true);
 }
+
+#[test]
+fn cuda_shard_group_publishes_shard_layout_and_plans_reshard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = poem::trace_hybrid(crate::common_encoder::NAME, &MicroCausal, Platform::Cuda);
+    let weights = Weights::random(&trace, 42);
+    let path = weights.write(dir.path());
+
+    let cuda = match try_open_cuda(dir.path()) {
+        Ok(c) => c,
+        Err(why) => {
+            eprintln!("skipping CUDA ShardGroup hardware test (no CUDA device): {why}");
+            return;
+        }
+    };
+
+    let plan = engine::wire::ShardGroupPlan {
+        replica_id: 0,
+        mesh: engine::wire::MeshDims::single(),
+        stages: vec![engine::wire::StageAssignment {
+            pp_stage: 0,
+            tp_size: 1,
+            layer_start: 0,
+            layer_end: 1,
+            shard_ids: vec![0],
+            backend_kind: "cuda".into(),
+        }],
+        wave_depth: 1,
+        comm: Default::default(),
+    };
+
+    let mut shards = std::collections::BTreeMap::new();
+    shards.insert(
+        0,
+        Shard::loopback(Box::new(EngineBackendAdapter::new(cuda))),
+    );
+    let mut shard_plans = std::collections::BTreeMap::new();
+    shard_plans.insert(
+        0,
+        engine::wire::ShardLoadPlan {
+            handshake: engine::wire::ShardHandshake::default(),
+            coord: engine::wire::ShardCoord::default(),
+            request: load_request(trace.clone(), path.clone()),
+            comm: Default::default(),
+            global_analysis: None,
+        },
+    );
+
+    let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+        .expect("ShardGroup::open on live 1-GPU CUDA");
+
+    // 1. Live CUDA shard published exact ShardLayout in ShardFacts.
+    let facts = group.facts(0).expect("shard 0 facts");
+    assert!(facts.supports_vm_memory);
+    let src_layout = facts
+        .shard_layout
+        .clone()
+        .expect("live CUDA shard must publish ShardLayout");
+    assert_eq!(src_layout.page_tokens, PAGE);
+    assert_eq!(src_layout.layers.len(), 1);
+    assert_eq!(src_layout.layers[0].planes, 2);
+    assert_eq!(src_layout.layers[0].head_dim, HEAD_DIM);
+
+    // 2. Plan asymmetric 1 -> 2 TP reshard directly from the live CUDA shard's layout!
+    let mut dst0 = src_layout.clone();
+    dst0.shard_id = 10;
+    dst0.tp_rank = 0;
+    dst0.tp_size = 2;
+    dst0.layers[0].heads = state::HeadDistribution::HeadSharded {
+        total_heads: HEADS,
+        head_start: 0,
+        head_count: HEADS / 2,
+    };
+    let mut dst1 = dst0.clone();
+    dst1.shard_id = 11;
+    dst1.tp_rank = 1;
+    dst1.layers[0].heads = state::HeadDistribution::HeadSharded {
+        total_heads: HEADS,
+        head_start: HEADS / 2,
+        head_count: HEADS / 2,
+    };
+    let reshard = state::reshard::plan(&[src_layout], &[dst0, dst1])
+        .expect("state::reshard::plan from live CUDA ShardLayout");
+    assert_eq!(reshard.ops.len(), 2);
+    assert!(reshard.is_one_to_one_direct());
+
+    // 3. Allocate + Pin logical pages via ShardGroup and fire a wave on the live GPU!
+    let kv_shape = facts
+        .loaded
+        .caps
+        .chunks
+        .shapes
+        .iter()
+        .find(|s| {
+            s.role == SlotRole::State && matches!(s.kind, SlotKind::List { window: None, .. })
+        })
+        .expect("kv shape")
+        .id;
+    group.alloc_pages(PageKind::Kv, &[0, 1]).expect("alloc");
+    group.pin_pages(PageKind::Kv, &[0, 1]).expect("pin");
+    let ceiling = group.ensure_fire_tokens(64).expect("ensure_fire_tokens");
+    assert!(ceiling >= 64);
+
+    let step = Step {
+        lanes: vec![Lane {
+            slot: 0,
+            tokens: vec![1, 3, 5, 7],
+            positions: vec![0, 1, 2, 3],
+            kv: engine::fire::KvDelta {
+                held: 0,
+                folded: 0,
+                write_end: 4,
+                readable: 0,
+                set: 0,
+            },
+            tables: vec![(kv_shape, vec![0, 1])],
+            readout: Readout::Last,
+            ..Lane::default()
+        }],
+        ..Step::default()
+    };
+    let ctrl = engine::wire::StepControl::from_step(&step, PAGE);
+    let wave = group
+        .fire_wave(
+            engine::wire::CohortId(0),
+            engine::wire::FramePacket {
+                frame_id: engine::fire::FrameId(1),
+                wave_slot: engine::wire::WaveSlot(0),
+                steps: vec![engine::wire::StepPacket {
+                    step,
+                    control: engine::wire::ControlPlan::Inline(ctrl),
+                    inbound_cells: Vec::new(),
+                }],
+            },
+        )
+        .expect("ShardGroup::fire_wave on live CUDA");
+    let settled = group
+        .settle_frame(wave.tail_ack.frame_id)
+        .expect("ShardGroup::settle_frame on live CUDA");
+    let steps = if settled.is_empty() {
+        wave.tail_ack.steps
+    } else {
+        settled
+    };
+    let logits = &steps[0].readouts[0].values;
+    assert_eq!(logits.len(), VOCAB as usize);
+    assert!(logits.iter().all(|x| x.is_finite()));
+}

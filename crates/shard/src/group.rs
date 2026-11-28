@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use engine::EvictionSink;
+use engine::{CompletionSink, EvictionSink};
 use engine::error::{Error, Result};
 use engine::wire::{
     ApplyResult, CohortId, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole, ShardCoord,
@@ -280,6 +280,7 @@ struct GroupEvents {
     evictions: Vec<(u32, PageKind, Vec<u32>)>,
     faults: Vec<ShardFaultRecord>,
     eviction_sink: Option<EvictionSink>,
+    completion_sink: Option<CompletionSink>,
 }
 
 /// Live multi-shard coordinator owning all `PP x TP` [`Shard`] endpoints of one
@@ -313,6 +314,7 @@ impl ShardGroup {
             evictions: Vec::new(),
             faults: Vec::new(),
             eviction_sink: None,
+            completion_sink: None,
         }));
 
         // Wire each shard's event sink into the replica-wide capacity/eviction/fault aggregator.
@@ -325,8 +327,9 @@ impl ShardGroup {
                 let shard_id = member.shard_id;
                 let pp_stage = member.coord.pp_stage;
                 let tp_rank = member.coord.tp_rank;
+                let owns_eta = member.owns_eta;
                 shard.set_event_sink(Arc::new(move |ev| {
-                    let sink_cb = {
+                    let (evict_cb, comp_cb) = {
                         let mut guard = ev_ref.lock().unwrap();
                         match &ev {
                             ShardEvent::CapacityChanged {
@@ -344,14 +347,17 @@ impl ShardGroup {
                                     pressure: *pressure,
                                     host_room: *host_room,
                                 });
-                                None
+                                (None, None)
                             }
                             ShardEvent::EvictedDroppable { kind, pages } => {
                                 guard.evictions.push((shard_id, *kind, pages.clone()));
-                                guard
-                                    .eviction_sink
-                                    .clone()
-                                    .map(|cb| (cb, *kind, pages.clone()))
+                                (
+                                    guard
+                                        .eviction_sink
+                                        .clone()
+                                        .map(|cb| (cb, *kind, pages.clone())),
+                                    None,
+                                )
                             }
                             ShardEvent::Fault(reason) => {
                                 guard.faults.push(ShardFaultRecord {
@@ -360,13 +366,23 @@ impl ShardGroup {
                                     tp_rank,
                                     reason: reason.clone(),
                                 });
-                                None
+                                (None, None)
                             }
-                            _ => None,
+                            ShardEvent::StepSettled { done, outcome, .. } if owns_eta => (
+                                None,
+                                guard
+                                    .completion_sink
+                                    .clone()
+                                    .map(|cb| (cb, *done, outcome.clone())),
+                            ),
+                            _ => (None, None),
                         }
                     };
-                    if let Some((cb, kind, pages)) = sink_cb {
+                    if let Some((cb, kind, pages)) = evict_cb {
                         cb(kind, pages);
+                    }
+                    if let Some((cb, done, outcome)) = comp_cb {
+                        cb(done, outcome);
                     }
                 }));
             }
@@ -404,6 +420,26 @@ impl ShardGroup {
     /// `Unpinned(Droppable)` prefix-cache pages.
     pub fn on_evict(&self, sink: EvictionSink) {
         self.events.lock().unwrap().eviction_sink = Some(sink);
+    }
+
+    /// Waits for `frame_id` to settle on Stage `P-1` Rank 0 (the sole Eta/readout
+    /// owner) and returns its settled [`engine::fire::FireTicket`]s.
+    pub fn settle_frame(&self, frame_id: engine::fire::FrameId) -> Result<Vec<engine::fire::FireTicket>> {
+        let eta_id = self.spec.eta_owner().shard_id;
+        let eta_shard = self
+            .shards
+            .get(&eta_id)
+            .ok_or_else(|| Error::Device(format!("missing Eta owner shard {eta_id}")))?;
+        let ack = eta_shard.apply(vec![ShardMutation::SettleFrame(frame_id)])?;
+        match ack.results.into_iter().next() {
+            Some(ApplyResult::SettledFrame(steps)) => Ok(steps),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Registers a completion listener invoked when Stage `P-1` Rank 0 emits `StepSettled`.
+    pub fn on_completion(&self, sink: CompletionSink) {
+        self.events.lock().unwrap().completion_sink = Some(sink);
     }
 
     /// Snapshot of aggregated heterogeneous capacity across all shards.

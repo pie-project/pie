@@ -336,6 +336,159 @@ pub struct ShardFacts {
     pub shard_layout: Option<state::ShardLayout>,
 }
 
+/// Derives an immutable [`state::ShardLayout`] from a shard's loaded [`poem_ir::Trace`],
+/// mesh [`ShardCoord`], and `page_tokens` so every backend publishes accurate state
+/// geometry in [`ShardFacts::shard_layout`] for `state::reshard::plan` (Rev 7 §2.7).
+#[must_use]
+pub fn shard_layout_from_trace(
+    trace: &poem_ir::Trace,
+    coord: ShardCoord,
+    page_tokens: u32,
+) -> state::ShardLayout {
+    let tp_size = coord.tp_size.max(1);
+    let tp_rank = coord.tp_rank.min(tp_size - 1);
+    let shard_id = coord.pp_stage.saturating_mul(tp_size).saturating_add(tp_rank);
+
+    let mut layers = Vec::with_capacity(trace.caches.len());
+    let mut recurrent_layers = Vec::new();
+    let mut windowed_layers = Vec::new();
+    let mut recurrent_state_bytes = 0u64;
+
+    for (idx, cache) in trace.caches.iter().enumerate() {
+        let layer = idx as u32;
+        match cache {
+            poem_ir::CacheRow::Kv {
+                planes,
+                dtype,
+                window,
+                head_dim,
+                shard,
+                rows,
+                ..
+            } => {
+                let plane_count = u32::try_from(planes.len()).unwrap_or(2);
+                let hd = (*head_dim).max(1);
+                let first_plane = planes.first().copied().unwrap_or(u64::from(hd));
+                let local_heads = if plane_count == 1 {
+                    1
+                } else {
+                    u32::try_from((first_plane / u64::from(hd)).max(1)).unwrap_or(1)
+                };
+                let kind = if let Some(w) = *window {
+                    windowed_layers.push((layer, w));
+                    state::LayerKind::WindowedKv { window: w }
+                } else if plane_count == 1 {
+                    state::LayerKind::Latent {
+                        latent_dim: u32::try_from(first_plane).unwrap_or(hd),
+                    }
+                } else {
+                    state::LayerKind::FullKv
+                };
+                let heads = if plane_count == 1 || matches!(shard, poem_ir::Split::Replicated) {
+                    if plane_count == 1 {
+                        state::HeadDistribution::Replicated
+                    } else {
+                        state::HeadDistribution::HeadSharded {
+                            total_heads: local_heads,
+                            head_start: 0,
+                            head_count: local_heads,
+                        }
+                    }
+                } else {
+                    state::HeadDistribution::HeadSharded {
+                        total_heads: local_heads.saturating_mul(tp_size),
+                        head_start: tp_rank.saturating_mul(local_heads),
+                        head_count: local_heads,
+                    }
+                };
+                let encoding = match rows {
+                    Some(poem_ir::KvRows::V4) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::V4)
+                    }
+                    Some(poem_ir::KvRows::Mx8) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Mx8)
+                    }
+                    Some(poem_ir::KvRows::Nv4) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Nv4)
+                    }
+                    Some(poem_ir::KvRows::Fp4Keys) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Fp4Keys)
+                    }
+                    Some(poem_ir::KvRows::Fp8 { width }) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Fp8 {
+                            width: *width,
+                        })
+                    }
+                    None => {
+                        let bits = match dtype {
+                            poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 32,
+                            poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::I16 | poem_ir::Dtype::U16 => 16,
+                            poem_ir::Dtype::E4m3 | poem_ir::Dtype::E5m2 | poem_ir::Dtype::U8 | poem_ir::Dtype::I8 | poem_ir::Dtype::E8m0 => 8,
+                            _ => 16,
+                        };
+                        state::ElementEncoding::Dense { dtype_bits: bits }
+                    }
+                };
+                layers.push(state::LayerLayout {
+                    layer,
+                    kind,
+                    planes: plane_count,
+                    heads,
+                    head_dim: if plane_count == 1 {
+                        u32::try_from(first_plane).unwrap_or(hd)
+                    } else {
+                        hd
+                    },
+                    axis_order: state::PageAxisOrder::Nhd,
+                    encoding,
+                });
+            }
+            poem_ir::CacheRow::State { slab, dtype, .. } => {
+                let elems: u64 = slab.iter().copied().product();
+                let elem_bytes: u64 = match dtype {
+                    poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 4,
+                    poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 => 2,
+                    _ => 1,
+                };
+                let state_bytes = elems.saturating_mul(elem_bytes);
+                recurrent_layers.push(layer);
+                recurrent_state_bytes = recurrent_state_bytes.saturating_add(state_bytes);
+                layers.push(state::LayerLayout {
+                    layer,
+                    kind: state::LayerKind::Recurrent { state_bytes },
+                    planes: 0,
+                    heads: state::HeadDistribution::Replicated,
+                    head_dim: 0,
+                    axis_order: state::PageAxisOrder::Nhd,
+                    encoding: state::ElementEncoding::Dense {
+                        dtype_bits: (elem_bytes * 8) as u32,
+                    },
+                });
+            }
+        }
+    }
+
+    let hybrid_boundary = if !recurrent_layers.is_empty() || !windowed_layers.is_empty() {
+        Some(state::HybridBoundaryLayout {
+            recurrent_layers,
+            windowed_layers,
+            recurrent_state_bytes,
+        })
+    } else {
+        None
+    };
+
+    state::ShardLayout {
+        shard_id,
+        pp_stage: coord.pp_stage,
+        tp_rank,
+        tp_size,
+        page_tokens: page_tokens.max(1),
+        layers,
+        hybrid_boundary,
+    }
+}
+
 /// Encodes `Vec<u32>` as a single little-endian byte buffer on binary formats
 /// (1 header + bulk copy instead of per-element MessagePack tags).
 mod u32_vec_bytes {

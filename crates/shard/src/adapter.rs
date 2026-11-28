@@ -755,6 +755,11 @@ impl Backend for EngineBackendAdapter {
         }
         self.install_sinks();
         let page_size = plan.request.budgets.page_size.max(1);
+        let shard_layout = Some(engine::wire::shard_layout_from_trace(
+            &plan.request.trace,
+            plan.coord,
+            page_size,
+        ));
         let mut loaded = self.inner.load(plan.request)?;
         self.page_size = page_size;
         let readout_facts = self.inner.readout_facts()?;
@@ -822,7 +827,7 @@ impl Backend for EngineBackendAdapter {
             supports_peers,
             supports_taps,
             supports_vm_memory,
-            shard_layout: None,
+            shard_layout,
         })
     }
 
