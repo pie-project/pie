@@ -7,15 +7,15 @@ mod measure;
 use self::measure::*;
 use poem_compiler::arena::{LiveSlot, Peak};
 use poem_compiler::{Budget, Budgets, CompiledModel, DeviceProfile};
+use poem_exec::fire::landing_requests;
 
 use crate::arena::Arena;
 use crate::device::Context;
 use crate::error::{Fault, Result};
 use crate::exports::{
-    Exports, Feeds, corrected_classes, decoding_of, group_masked_classes, landing_requests,
-    masked_classes, media_classes, one_direction_per_mask, plain_of, read_only_by_decoders,
-    regions_lane_shifting, regions_launching_schedules, regions_shifting, schedule_streams,
-    wide_classes,
+    Exports, Feeds, corrected_classes, decoding_of, group_masked_classes, masked_classes,
+    media_classes, one_direction_per_mask, plain_of, read_only_by_decoders, regions_lane_shifting,
+    regions_launching_schedules, regions_shifting, schedule_streams, wide_classes,
 };
 use crate::inputs::Inputs;
 use crate::program::Plane as ProgramPlane;

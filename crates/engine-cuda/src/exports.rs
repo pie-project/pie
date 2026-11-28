@@ -238,22 +238,6 @@ pub(crate) fn media_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir:
     })
 }
 
-/// Each class's requests, the plainest first.
-#[must_use]
-pub(crate) fn landing_requests(
-    facts: &poem_ir::Facts,
-    classes: &poem_ir::ClassTable,
-) -> Vec<Vec<poem_ir::Request>> {
-    let mut landing = vec![Vec::new(); classes.classes.len()];
-    for request in facts.requests() {
-        let word = facts.word(&request) & classes.mask;
-        if let Some(class) = classes.class_of(word) {
-            landing[class].push(request);
-        }
-    }
-    landing
-}
-
 /// The classes the lattice keys and arms: those a plain request lands in,
 /// and, on a model with a drafter (an output only drafting classes write,
 /// MTP's `mtp.drafts`), those writing it that a request plain but for
@@ -595,6 +579,8 @@ mod tests {
 
     #[test]
     fn every_switch_a_request_carries_lands_in_its_class() {
+        use poem_exec::fire::landing_requests;
+
         let mut facts = poem_ir::Facts::default();
         facts.declare("mode", &["plain", "wide"]).unwrap();
         for builtin in [
