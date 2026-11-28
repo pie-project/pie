@@ -733,21 +733,6 @@ impl Context {
         // can make.
         #[cfg(feature = "test-limits")]
         let max_buffer = max_buffer.min(boot.max_buffer.unwrap_or(u64::MAX));
-        // A test run's adapter binding a stage fewer storage buffers
-        // (`PIE_TEST_STORAGE_BUFFERS`, as SwiftShader's 10): the kernels'
-        // one-segment forms, forced on a device with room. Test builds only.
-        #[cfg(feature = "test-limits")]
-        let limits = {
-            let mut limits = limits;
-            if let Some(fewer) = std::env::var("PIE_TEST_STORAGE_BUFFERS")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-            {
-                limits.max_storage_buffers_per_shader_stage =
-                    limits.max_storage_buffers_per_shader_stage.min(fewer);
-            }
-            limits
-        };
         let subgroup_min = enabled.subgroups.then_some(info.subgroup_min_size);
         let poller = host::Poller::start(device.clone());
         let core = Arc::new(Core {
