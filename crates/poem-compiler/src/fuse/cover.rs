@@ -570,13 +570,34 @@ pub fn annotate_chains(
         if reads.iter().all(|r| r.by.is_none() && r.from == 0) {
             reads.clear();
         }
+        let ins: Vec<ValueId> = ch.ins.iter().map(|i| i.value).collect();
+        let outs: Vec<ValueId> = ch.outs.iter().map(|o| o.value).collect();
+        // Synthesized row kernels read gathered weight tables (e.g. folded
+        // `Gather::Embed`) directly from device memory, never through the
+        // host-streamed row weight cache (Poem 3.0 Axiom 2.2).
+        let layout_reqs: Vec<(u8, LayoutReq)> = ch
+            .ins
+            .iter()
+            .enumerate()
+            .filter_map(|(k, input)| {
+                let is_weight = matches!(
+                    trace.values.get(input.value.0 as usize).map(|d| &d.def),
+                    Some(Def::Weight(_))
+                );
+                if input.by.is_some() && is_weight {
+                    u8::try_from(k).ok().map(|idx| (idx, LayoutReq::DeviceResident))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let realization = Realization {
             guard: RealizeGuard::Unconditional,
             mode: ExecCapability::CaptureSafe,
             binding: Binding::SynthRegion(key),
             // Synthesized row kernels forbid in-place aliasing by default (Rev 2 Refinement 1).
             aliases: Vec::new(),
-            layout_reqs: Vec::new(),
+            layout_reqs,
             synth: Some(SynthSite {
                 reads,
                 width: ch.region.width,
@@ -584,8 +605,6 @@ pub fn annotate_chains(
             }),
             cost_us: crate::FamilyCosts::default().elemwise,
         };
-        let ins: Vec<ValueId> = ch.ins.iter().map(|i| i.value).collect();
-        let outs: Vec<ValueId> = ch.outs.iter().map(|o| o.value).collect();
         if let Some((_, maybe_pos)) = cluster_and_attach_in_place(
             &mut trace,
             &mut uses,

@@ -174,10 +174,9 @@ impl Run<'_> {
             "fused.moe_experts" => {
                 if let Some((select, glu, down, norm, sum, gate_add)) = match_moe_experts(nodes) {
                     #[cfg(feature = "cuda")]
-                    if self
-                        .moe_experts(select, glu, down, norm, sum, gate_add)
-                        .map_err(crate::error::kernel)?
                     {
+                        self.moe_experts_or_fallback(select, glu, down, norm, sum, gate_add)
+                            .map_err(crate::error::kernel)?;
                         return Ok(true);
                     }
                     #[cfg(not(feature = "cuda"))]

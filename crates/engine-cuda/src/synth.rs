@@ -100,10 +100,12 @@ pub fn serves_region(
     }
 }
 
+type AnchoredSite<'t> = (u32, u64, &'t [ValueId], &'t [ValueId], bool);
+
 /// Every `fused.anchored` / `fused.epilogue` (or non-destructive `Cover` with
 /// `Binding::SynthAnchored` / `Binding::SynthEpilogue`) of `trace`: its node,
 /// key, epilogue inputs, outputs, and whether its product landed apart (`true`).
-fn anchored(trace: &Trace) -> Vec<(u32, u64, &[ValueId], &[ValueId], bool)> {
+fn anchored(trace: &Trace) -> Vec<AnchoredSite<'_>> {
     let mut sites = Vec::new();
     for cover in &trace.covers {
         for cand in &cover.candidates {

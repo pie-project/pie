@@ -1499,6 +1499,78 @@ impl Run<'_> {
     /// to the weighted sum (`linear::moe::experts`); false when it does not
     /// take this one.
     #[cfg(feature = "cuda")]
+    /// Dispatches a `fused.moe_experts` cover: tries the fused SM100 tcgen05
+    /// kernel first, and on SM89/non-tcgen05 falls back to `select_glu` +
+    /// `down` wrapped in `keeping_order` (reusing the sorted route order across
+    /// both `MoeSelect` legs so `moe_route_order_scan` launches once per layer)
+    /// and `reading_back` where the down leg consumes e4m3 activations.
+    #[cfg(feature = "cuda")]
+    pub(super) fn moe_experts_or_fallback(
+        &mut self,
+        select: &Linear,
+        glu: &Linear,
+        down: &Linear,
+        norm: Option<&poem_ir::Elemwise>,
+        sum: &Linear,
+        gate_add: Option<&Linear>,
+    ) -> Result<(), kernels_cuda::Error> {
+        if self.moe_experts(select, glu, down, norm, sum, gate_add)? {
+            return Ok(());
+        }
+        let shares = matches!(
+            (routes_of(select), routes_of(down)),
+            (Some(a), Some(b)) if a == b
+        );
+        let read_back = match (glu, down) {
+            (
+                Linear::Glu {
+                    y: rows,
+                    packed: Some(_),
+                    gate: None,
+                    weights: Some(_),
+                    limit: Some(_),
+                    act: poem_ir::GluAct::Swiglu,
+                    ..
+                },
+                Linear::MoeSelect {
+                    x,
+                    quant: Some(ActQuant::E4m3 { gran: 128 }),
+                    bias: None,
+                    quantized: true,
+                    ..
+                },
+            ) if x == rows => Some(*rows),
+            _ => None,
+        };
+        let apart = |me: &mut Self| -> Result<(), kernels_cuda::Error> {
+            let run_pair = |me: &mut Self| -> Result<(), kernels_cuda::Error> {
+                if !me.select_glu(select, glu)? {
+                    me.linear(select)?;
+                    me.linear(glu)?;
+                }
+                Ok(())
+            };
+            if shares {
+                linear::moe::keeping_order(|| run_pair(me))?;
+            } else {
+                run_pair(me)?;
+            }
+            me.linear(down)
+        };
+        match read_back {
+            Some(rows) => self.reading_back(rows, apart)?,
+            None => apart(self)?,
+        }
+        if let Some(norm) = norm {
+            self.elemwise(norm)?;
+        }
+        self.linear(sum)?;
+        match gate_add {
+            Some(gate_add) => self.linear(gate_add),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn moe_experts(
         &mut self,
         select: &Linear,

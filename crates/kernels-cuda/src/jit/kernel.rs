@@ -153,8 +153,11 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
 
     let (plain, tcgen05) = cache::target_arch()?;
 
+    type FamilyItems = (Root, Vec<(usize, &'static str)>);
+    type BatchResultSlot = Mutex<Option<Result<Vec<cache::PreparedBatch>, Fault>>>;
+
     // Group pending kernels by Root (`KernelFamily` translation unit).
-    let mut by_file: BTreeMap<&'static str, (Root, Vec<(usize, &'static str)>)> = BTreeMap::new();
+    let mut by_file: BTreeMap<&'static str, FamilyItems> = BTreeMap::new();
     for (idx, &k) in pending.iter().enumerate() {
         let Some(root) = k.root else {
             return Err(Fault::Compile {
@@ -169,7 +172,7 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
             .push((idx, k.name));
     }
 
-    let families: Vec<(Root, Vec<(usize, &'static str)>)> = by_file.into_values().collect();
+    let families: Vec<FamilyItems> = by_file.into_values().collect();
     let results: Vec<Result<Vec<cache::PreparedBatch>, Fault>> = if families.len() <= 1 {
         families
             .iter()
@@ -181,7 +184,7 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
             .unwrap_or(1)
             .min(families.len());
         let next = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Result<Vec<cache::PreparedBatch>, Fault>>>> =
+        let slots: Vec<BatchResultSlot> =
             (0..families.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {

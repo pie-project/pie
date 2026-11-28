@@ -4,6 +4,7 @@ use crate::run::Run;
 
 /// The cover symbols this backend's dispatch turns away: every one but the
 /// two it fires.
+#[allow(dead_code)]
 pub(crate) fn refuses_symbol(symbol: &str) -> bool {
     !matches!(
         symbol,
@@ -53,8 +54,8 @@ impl DispatchFused for Run<'_> {
                     ..
                 })
             );
-            self.settled(self.residual_add_rmsnorm(*x, *y, *w, plus_one, *eps, *out))
-                .map_err(crate::error::kernel)?;
+            let r = self.residual_add_rmsnorm(*x, *y, *w, plus_one, *eps, *out);
+            self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
         // MatmulSwigluMatmul: [Matmul(gate_up), Glu(Swiglu), Matmul(down)]
@@ -103,10 +104,8 @@ impl DispatchFused for Run<'_> {
             && p == packed
             && down_act == h
         {
-            self.settled(
-                self.matmul_swiglu_matmul(*act, *gate_up, *down, *intermediate, *packed, *h, *y),
-            )
-            .map_err(crate::error::kernel)?;
+            let r = self.matmul_swiglu_matmul(*act, *gate_up, *down, *intermediate, *packed, *h, *y);
+            self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
         Ok(false)

@@ -270,13 +270,15 @@ fn cast_ir(f: &mut Func, x: Val, from: IrElem, to: IrElem) -> Result<Val, Error>
     }
     Ok(match (from, to) {
         (IrElem::Bool, IrElem::F32) => {
-            let one = f.const_f(Elem::F32, 1.0, &f.dims(x).to_vec());
-            let zero = f.const_f(Elem::F32, 0.0, &f.dims(x).to_vec());
+            let dims: Vec<i64> = f.dims(x).into();
+            let one = f.const_f(Elem::F32, 1.0, &dims);
+            let zero = f.const_f(Elem::F32, 0.0, &dims);
             f.select(x, one, zero)?
         }
         (IrElem::Bool, IrElem::U32) => {
-            let one = f.const_i(Elem::U32, 1, &f.dims(x).to_vec());
-            let zero = f.const_i(Elem::U32, 0, &f.dims(x).to_vec());
+            let dims: Vec<i64> = f.dims(x).into();
+            let one = f.const_i(Elem::U32, 1, &dims);
+            let zero = f.const_i(Elem::U32, 0, &dims);
             f.select(x, one, zero)?
         }
         (IrElem::F32, IrElem::Bool) => {
