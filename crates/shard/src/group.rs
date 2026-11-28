@@ -316,6 +316,10 @@ pub struct ShardGroup {
     events: Arc<Mutex<GroupEvents>>,
     #[cfg(not(target_arch = "wasm32"))]
     comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>>,
+    /// True when every shard in this multi-shard replica has an active
+    /// GPU-resident `OverlayFeedback` channel (`CudaIpc` / `Nccl`), enabling
+    /// `ControlPlan::Overlay` captured inside CUDA Graphs with 0 host syncs.
+    has_gpu_overlay: bool,
     next_frame_id: u64,
 }
 
@@ -367,6 +371,7 @@ impl ShardGroup {
             events,
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators: Arc::new(Mutex::new(Vec::new())),
+            has_gpu_overlay: false,
             next_frame_id: 1,
         }
     }
@@ -386,6 +391,17 @@ impl ShardGroup {
                 spec.member_count()
             )));
         }
+
+        let has_gpu_overlay = shards.len() > 1
+            && shard_plans.values().all(|p| {
+                p.comm.channels.iter().any(|ch| {
+                    ch.kind == comm::CommGroupKind::OverlayFeedback
+                        && matches!(
+                            ch.transport,
+                            comm::CommTransportKind::CudaIpc | comm::CommTransportKind::Nccl
+                        )
+                })
+            });
 
         let events = Arc::new(Mutex::new(GroupEvents {
             capacity: ShardGroupCapacity::new(spec.clone()),
@@ -591,6 +607,7 @@ impl ShardGroup {
             events,
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators,
+            has_gpu_overlay,
             next_frame_id: 1,
         })
     }
@@ -979,6 +996,7 @@ impl ShardGroup {
         // writes the next sampled token into `embed_tokens` before the following step's
         // `ResolveStepControl` broadcasts concrete tokens to Stage 0.
         if self.shards.len() > 1
+            && !self.has_gpu_overlay
             && packet.steps.len() > 1
             && packet.steps.iter().any(|sp| !sp.step.attachments.is_empty())
         {
@@ -1298,9 +1316,10 @@ impl Engine for ShardGroup {
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.eta_shard().page_size();
         let mut pending_inbound = self.eta_shard().take_pending_inbound();
-        let use_overlay = self
-            .eta_facts()
-            .is_some_and(|f| f.loaded.caps.device.backend == "cpu");
+        let use_overlay = self.has_gpu_overlay
+            || self
+                .eta_facts()
+                .is_some_and(|f| f.loaded.caps.device.backend == "cpu");
         let steps = frame
             .steps
             .iter()
@@ -1713,6 +1732,7 @@ impl Drop for ShardGroup {
                     bound_in_fire = get("bound_in_fire"),
                     fires_folds = get("fires_folds"),
                     fires_buffers = get("fires_buffers"),
+                    host_syncs = get("host_syncs"),
                     "shard serving live tallies"
                 );
             }

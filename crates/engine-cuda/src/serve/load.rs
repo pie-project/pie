@@ -1467,6 +1467,7 @@ impl Shell {
             ep: None,
             host_comm: None,
             gpu_comm: None,
+            overlay_root: 0,
             skip_next_prologues: false,
             keys,
             products,

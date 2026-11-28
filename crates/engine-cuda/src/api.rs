@@ -84,6 +84,9 @@ pub struct Cuda {
     pending_gpu_comm: Option<(comm::CommConfig, Option<String>)>,
     /// Opened direct GPU-to-GPU transport (`CudaIpc` / `Nccl`).
     gpu_comm: Option<Arc<comm::GpuComm>>,
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) inside the `OverlayFeedback`
+    /// GPU communicator (`(pp_size - 1) * tp_size`).
+    overlay_root: u32,
     /// A weight reload failed partway: the weights are part old, part new,
     /// and nothing fires until a reload lands whole.
     torn: bool,
@@ -113,6 +116,7 @@ impl Cuda {
             host_comm: None,
             pending_gpu_comm: None,
             gpu_comm: None,
+            overlay_root: 0,
             torn: false,
         }
     }
@@ -583,6 +587,7 @@ impl Engine for Cuda {
             rank: coord.tp_rank,
             size: coord.tp_size.max(1),
         };
+        self.overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
         if !bridge.is_empty() {
             self.host_comm = Some(Arc::new(bridge));
@@ -775,6 +780,7 @@ impl Engine for Cuda {
             if !gpu.is_empty() {
                 let gpu = Arc::new(gpu);
                 staged.shell.set_gpu_comm(Some(Arc::clone(&gpu)));
+                staged.shell.set_overlay_root(self.overlay_root);
                 self.gpu_comm = Some(gpu);
             }
         }

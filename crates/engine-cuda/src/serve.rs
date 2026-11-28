@@ -108,6 +108,9 @@ pub struct Shell {
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// Optional direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`, zero host syncs).
     gpu_comm: Option<std::sync::Arc<comm::GpuComm>>,
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) in the `OverlayFeedback`
+    /// GPU communicator.
+    overlay_root: u32,
     /// Set by `resolve_step_control` when prologues for the upcoming step have
     /// already run ahead of `fire`.
     skip_next_prologues: bool,
@@ -1701,6 +1704,10 @@ impl Shell {
         self.gpu_comm = gpu_comm;
     }
 
+    pub fn set_overlay_root(&mut self, root: u32) {
+        self.overlay_root = root;
+    }
+
     #[must_use]
     pub fn gpu_comm(&self) -> Option<&std::sync::Arc<comm::GpuComm>> {
         self.gpu_comm.as_ref()
@@ -1720,9 +1727,11 @@ impl Shell {
         // Wait for any previous step's deferred epilogue sampler to finish writing
         // its token into the device ring cell before running prologues and reading.
         self.device.synchronize()?;
+        self.live.tally(engine::live::Tally::HostSync, 1);
         self.prologue(attachments)?;
         self.skip_next_prologues = true;
         self.device.synchronize()?;
+        self.live.tally(engine::live::Tally::HostSync, 1);
 
         for attached in attachments {
             if attached.adapter_only {

@@ -220,6 +220,7 @@ impl Run<'_> {
                 // the arena; skip when no lane captures scores, and reject cross-PP capture.
                 if crate::sizing::active()
                     || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
+                    || matches!(self.gpu_comm(), crate::run::GpuCommMode::CaptureOnly(_))
                     || self.capture_rows("collective.send").is_err()
                 {
                     return Ok(());
@@ -265,6 +266,7 @@ impl Run<'_> {
             Collective::Recv { y, .. } if self.capture_row(*y) => {
                 if crate::sizing::active()
                     || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
+                    || matches!(self.gpu_comm(), crate::run::GpuCommMode::CaptureOnly(_))
                     || self.capture_rows("collective.recv").is_err()
                 {
                     return Ok(());

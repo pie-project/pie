@@ -1173,7 +1173,8 @@ pub(crate) fn create_gpu_pp_shard_group(
         }
     }
 
-    // Homogeneous same-node CUDA PP uses `CudaIpc` GPU-to-GPU transport by default;
+    // Homogeneous same-node multi-process CUDA PP uses `CudaIpc` GPU-to-GPU transport
+    // by default (including `OverlayFeedback` `CommId(200)` for 0-host-sync graph replay);
     // remote cross-node or heterogeneous (e.g. CUDA + Vulkan) PP uses `HostBridge` (`Tcp`).
     let all_loopback_pp = pp_shards.iter().all(|s| {
         s == "local"
@@ -1181,10 +1182,36 @@ pub(crate) fn create_gpu_pp_shard_group(
             || s.starts_with("[::1]:")
             || s.starts_with("localhost:")
     });
-    let pp_transport = if all_loopback_pp && stage_kinds.iter().all(|k| k == "cuda") {
-        CommTransportKind::CudaIpc
+    let distinct_processes_pp = pp_shards.iter().filter(|s| *s == "local").count() <= 1;
+    let pp_transport =
+        if all_loopback_pp && distinct_processes_pp && stage_kinds.iter().all(|k| k == "cuda") {
+            CommTransportKind::CudaIpc
+        } else {
+            CommTransportKind::Tcp
+        };
+
+    // For homogeneous multi-process CUDA PP, bind an `OverlayFeedback` (`CommId(200)`)
+    // bootstrap coordinator so `ControlPlan::Overlay` broadcasts `StepControl` tokens
+    // directly D2D inside captured CUDA Graphs with zero host syncs per step.
+    let overlay_addr = if pp_transport == CommTransportKind::CudaIpc {
+        let mut ov_policy = HandshakePolicy::open_loopback(CommId(200), pp);
+        if let Some(tok) = &auth_token {
+            ov_policy = ov_policy.with_shared_secret("shard-auth", tok.clone());
+        }
+        let ov_coord = HostCoordinator::bind_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ov_policy,
+            None,
+        )
+        .map_err(|e| anyhow!("bind GPU PP overlay comm coordinator: {e}"))?;
+        let TransportAddr::Tcp(bound) = ov_coord.addr() else {
+            unreachable!("bind_tcp always returns TransportAddr::Tcp");
+        };
+        let addr = bound.to_string();
+        edge_coords.push(ov_coord);
+        Some(addr)
     } else {
-        CommTransportKind::Tcp
+        None
     };
 
     // Build projected stage plans tailored to each stage's actual backend platform.
@@ -1277,6 +1304,26 @@ pub(crate) fn create_gpu_pp_shard_group(
                     address: edge_addrs[s as usize].clone(),
                     device_ordinal: None,
                 }],
+                auth: auth.clone(),
+            });
+        }
+        if let Some(ov_addr) = &overlay_addr {
+            let ov_peers: Vec<PeerEndpoint> = (0..pp)
+                .filter(|&r| r != s)
+                .map(|r| PeerEndpoint {
+                    rank: r,
+                    node_id: "coord".into(),
+                    address: ov_addr.clone(),
+                    device_ordinal: None,
+                })
+                .collect();
+            comm_cfg.channels.push(CommChannelConfig {
+                id: CommId(200),
+                kind: CommGroupKind::OverlayFeedback,
+                transport: CommTransportKind::CudaIpc,
+                world_size: pp,
+                local_rank: s,
+                peers: ov_peers,
                 auth,
             });
         }
@@ -1528,13 +1575,35 @@ pub(crate) fn create_gpu_tp_shard_group(
         CommAuth::None
     };
 
-    // Same-node homogeneous CUDA TP uses `CudaIpc` GPU-to-GPU D2D by default
-    // (zero host syncs inside captured CUDA Graphs); remote/heterogeneous falls
+    // Same-node multi-process homogeneous CUDA TP uses `CudaIpc` GPU-to-GPU D2D by default
+    // (zero host syncs inside captured CUDA Graphs); remote/heterogeneous or in-process falls
     // back to `HostBridge` (`Tcp` / `Shm`).
-    let effective_tp_transport = if all_loopback && rank_kinds.iter().all(|k| k == "cuda") {
-        CommTransportKind::CudaIpc
+    let distinct_processes_tp = tp_shards.iter().filter(|s| *s == "local").count() <= 1;
+    let effective_tp_transport =
+        if all_loopback && distinct_processes_tp && rank_kinds.iter().all(|k| k == "cuda") {
+            CommTransportKind::CudaIpc
+        } else {
+            tp_transport
+        };
+
+    let mut tp_coords = vec![tp_coord];
+    let tp_overlay_addr = if effective_tp_transport == CommTransportKind::CudaIpc {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let mut ov_policy = HandshakePolicy::open_loopback(CommId(200), tp);
+        if let Some(tok) = &auth_token {
+            ov_policy = ov_policy.with_shared_secret("shard-auth", tok.clone());
+        }
+        let ov_coord = HostCoordinator::bind_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ov_policy,
+            None,
+        )
+        .map_err(|e| anyhow!("bind GPU TP overlay comm coordinator: {e}"))?;
+        let addr = comm::format_transport_addr(ov_coord.addr());
+        tp_coords.push(ov_coord);
+        Some(addr)
     } else {
-        tp_transport
+        None
     };
 
     let mut shard_plans = BTreeMap::new();
@@ -1558,6 +1627,26 @@ pub(crate) fn create_gpu_tp_shard_group(
             peers,
             auth: auth.clone(),
         });
+        if let Some(ov_addr) = &tp_overlay_addr {
+            let ov_peers: Vec<PeerEndpoint> = (0..tp)
+                .filter(|&r| r != t)
+                .map(|r| PeerEndpoint {
+                    rank: r,
+                    node_id: "coord".into(),
+                    address: ov_addr.clone(),
+                    device_ordinal: None,
+                })
+                .collect();
+            comm_cfg.channels.push(CommChannelConfig {
+                id: CommId(200),
+                kind: CommGroupKind::OverlayFeedback,
+                transport: CommTransportKind::CudaIpc,
+                world_size: tp,
+                local_rank: t,
+                peers: ov_peers,
+                auth: auth.clone(),
+            });
+        }
         let mut req = base_req.clone();
         req.budgets = rank_budgets[t as usize].clone();
         shard_plans.insert(
@@ -1601,7 +1690,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     };
     let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
         .map_err(|e| anyhow!("ShardGroup::open(gpu tp={tp}): {e}"))?;
-    group.attach_comm_coordinators(vec![tp_coord]);
+    group.attach_comm_coordinators(tp_coords);
 
     let mut loaded = group
         .loaded()

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use comm::GpuTransport as _;
 use kernels_cuda::attn::plan::Shape;
 use poem_compiler::{Budget, CompiledModel};
 use poem_exec::fire::{Filter, walk};
@@ -187,6 +188,7 @@ impl Shell {
                 Some(gc) if self.arming => crate::run::GpuCommMode::CaptureOnly(gc),
                 Some(gc) => crate::run::GpuCommMode::Live(gc),
             },
+            overlay_root: self.overlay_root,
             weights: &self.weights,
             arena: &self.arena,
             pools: &mut self.pools,
@@ -287,6 +289,7 @@ struct FireCtx<'a> {
     ep: Option<&'a crate::ep::EpRank>,
     host_comm: crate::run::HostCommMode<'a>,
     gpu_comm: crate::run::GpuCommMode<'a>,
+    overlay_root: u32,
     weights: &'a Weights,
     arena: &'a Arena,
     pools: &'a mut Pools,
@@ -376,6 +379,9 @@ impl Shell {
             .any(|attached| self.programs.resolves_prologue_put(attached.instance))
         {
             self.device.synchronize()?;
+            if !self.arming {
+                self.live.tally(engine::live::Tally::HostSync, 1);
+            }
         }
         // The lanes' commits gate the body on the device; the host waits on none.
         if let Some(batch) = launched.defer(
@@ -980,7 +986,8 @@ impl FireCtx<'_> {
         .regions(self.regions)
         .ep(self.ep)
         .with_host_comm(self.host_comm)
-        .with_gpu_comm(self.gpu_comm);
+        .with_gpu_comm(self.gpu_comm)
+        .with_overlay_root(self.overlay_root);
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }
@@ -1049,6 +1056,10 @@ impl FireCtx<'_> {
             kernels_rocm::tally::counts(),
             self.live.tallied(engine::live::Tally::Compiled),
         );
+        let gpu_syncs_before = match self.gpu_comm {
+            crate::run::GpuCommMode::Live(gc) => gc.host_sync_count(),
+            _ => 0,
+        };
         let walked = if records && crate::sizing::active() {
             let lanes = forked.filter(|_| {
                 p.bodied && record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
@@ -1057,7 +1068,7 @@ impl FireCtx<'_> {
                 Some(lanes) => Cursor::across(&place, lanes),
                 None => Cursor::new(&place),
             };
-            lay_gate(&run).and_then(|()| {
+            lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
                 walk(
                     self.trace,
                     self.compiled,
@@ -1121,7 +1132,7 @@ impl FireCtx<'_> {
                     );
                 }
                 let mut cursor = Cursor::new(&place);
-                lay_gate(&run).and_then(|()| {
+                lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
                     walk(
                         self.trace,
                         self.compiled,
@@ -1135,7 +1146,7 @@ impl FireCtx<'_> {
             }
         } else {
             let mut cursor = Cursor::new(&place);
-            lay_gate(&run).and_then(|()| {
+            lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
                 walk(
                     self.trace,
                     self.compiled,
@@ -1147,6 +1158,14 @@ impl FireCtx<'_> {
                 .map_err(Fault::from)
             })
         };
+        if !self.arming
+            && let crate::run::GpuCommMode::Live(gc) = self.gpu_comm
+        {
+            let delta = gc.host_sync_count().saturating_sub(gpu_syncs_before);
+            if delta > 0 {
+                self.live.tally(engine::live::Tally::HostSync, delta);
+            }
+        }
         drop(run);
         #[cfg(feature = "rocm")]
         if !self.arming {
@@ -1809,6 +1828,13 @@ pub(super) fn fault_of(fired: Fired, instance: engine::InstanceId, at: &str) -> 
             "instance {instance}'s {at} faulted and stays faulted: {why}"
         )),
     }
+}
+
+/// An eager walk's GPU-resident `ControlPlan::Overlay` broadcast, laid ahead
+/// of the walk as a body records it ahead of its first stretch.
+fn lay_overlay(run: &Run<'_>) -> Result<()> {
+    run.lay_overlay()
+        .map_err(|error| Fault::from(crate::error::kernel(error)))
 }
 
 /// An eager walk's fold gate, laid ahead of the walk as a body records it

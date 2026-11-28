@@ -121,6 +121,12 @@ impl CaptureLayout {
         }
     }
 
+    /// True when the current fire staged at least one capturing lane's score row.
+    #[must_use]
+    pub fn has_capturing_lanes(&self) -> bool {
+        self.named
+    }
+
     /// Stages the fire's tables on `stream`: `keys_at[lane]`, the key row of
     /// the fire's lane `lane` (in the fire's order), 0 where it captures
     /// nothing; its page row right after it.

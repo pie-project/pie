@@ -704,6 +704,10 @@ pub struct Run<'c> {
     /// Optional GPU-to-GPU (`CudaIpc` / `Nccl`) `comm` mode.
     gpu_comm: GpuCommMode<'c>,
 
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) in the `OverlayFeedback`
+    /// GPU communicator.
+    overlay_root: u32,
+
     /// The node launching works on the received rows (an expert region's,
     /// past its dispatch): its kernels see no window of this rank's.
     received: Cell<bool>,
@@ -808,6 +812,7 @@ impl<'c> Run<'c> {
             ep: None,
             host_comm: HostCommMode::Disabled,
             gpu_comm: GpuCommMode::Disabled,
+            overlay_root: 0,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
             fp8_rows: Vec::new(),
@@ -932,8 +937,77 @@ impl<'c> Run<'c> {
     }
 
     #[must_use]
+    pub fn with_overlay_root(mut self, root: u32) -> Self {
+        self.overlay_root = root;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn gpu_comm(&self) -> GpuCommMode<'c> {
         self.gpu_comm
+    }
+
+    /// True when an `OverlayFeedback` GPU channel (`CudaIpc` / `Nccl`) is active
+    /// and should be captured as the leading node of every CUDA Graph body.
+    #[must_use]
+    pub(crate) fn has_gpu_overlay(&self) -> bool {
+        match self.gpu_comm {
+            GpuCommMode::CaptureOnly(gc) | GpuCommMode::Live(gc) => {
+                gc.channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                    .is_some()
+            }
+            GpuCommMode::Disabled => false,
+        }
+    }
+
+    /// Broadcasts the Eta owner's staged device token buffer (`handles.tokens`)
+    /// to every shard over the `OverlayFeedback` GPU communicator on the active
+    /// CUDA stream, with zero host synchronization.
+    ///
+    /// During `GpuCommMode::CaptureOnly` (arming), emits real GPU ops ONLY while
+    /// the stream is capturing a CUDA Graph (`is_capturing == true`), and acts
+    /// as a no-op during non-capturing warm fires so ranks arm independently.
+    pub(crate) fn lay_overlay(&self) -> Result<(), kernels_cuda::Error> {
+        if crate::sizing::active() {
+            return Ok(());
+        }
+        let gc = match self.gpu_comm {
+            GpuCommMode::CaptureOnly(gc)
+                if gc
+                    .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                    .is_some() =>
+            {
+                if !crate::device::graph::is_capturing(self.ctx.stream()) {
+                    return Ok(());
+                }
+                gc
+            }
+            GpuCommMode::Live(gc)
+                if gc
+                    .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                    .is_some() =>
+            {
+                gc
+            }
+            _ => return Ok(()),
+        };
+        let rows = self.ceilings.pads[poem_ir::RowAxis::Tokens]
+            .bucket
+            .max(self.fire.tokens.rows);
+        let bytes = (rows as usize).saturating_mul(4);
+        if bytes == 0 {
+            return Ok(());
+        }
+        gc.broadcast_overlay(
+            self.overlay_root,
+            self.fire.tokens.ptr,
+            bytes,
+            self.ctx.stream() as usize as u64,
+        )
+        .map_err(|e| kernels_cuda::Error::Backend {
+            op: "comm::overlay",
+            detail: e.to_string(),
+        })
     }
 
     /// Notes whether `node` works on the received rows: it makes an expert

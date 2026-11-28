@@ -341,8 +341,9 @@ fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
                 && line.contains("eager=0")
                 && line.contains("compiled=0")
                 && line.contains("built_in_fire=0")
+                && line.contains("host_syncs=0")
                 && !line.contains("fires_folds=0 "),
-            "serving fire ran unrecorded/eager/compiled on a TP=2 rank: {line}"
+            "serving fire ran unrecorded/eager/compiled/host-synced on a TP=2 rank: {line}"
         );
     }
 }
