@@ -19,6 +19,7 @@ use engine::wire::{
     ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode, WIRE_PROTOCOL_VERSION,
 };
 use engine::{StatedSteps, StepDone, StepOutcome};
+use engine_cpu::exchange::MeshComm;
 use engine_cpu::forward::{Forward, Values};
 use eta_ir::registry::{GeometryClass, PortMask};
 use poem_ir::Trace;
@@ -61,6 +62,7 @@ enum PageState {
 /// and logical VM `Pin`/`Unpin` state tracking.
 pub struct CpuBackend {
     weights: WeightFn,
+    mesh: Option<MeshComm>,
     trace: Option<Trace>,
     page_size: u32,
     max_context: u32,
@@ -86,6 +88,7 @@ impl CpuBackend {
     pub fn with_weights(weights: WeightFn) -> Self {
         Self {
             weights,
+            mesh: None,
             trace: None,
             page_size: 16,
             max_context: 4096,
@@ -98,6 +101,15 @@ impl CpuBackend {
             next_fire_id: 1,
             sink: None,
             events: Vec::new(),
+        }
+    }
+
+    /// Creates a [`CpuBackend`] wired into an in-process `PP x TP x EP` [`MeshComm`] grid.
+    #[must_use]
+    pub fn with_mesh(weights: WeightFn, mesh: MeshComm) -> Self {
+        Self {
+            mesh: Some(mesh),
+            ..Self::with_weights(weights)
         }
     }
 
@@ -121,6 +133,17 @@ impl CpuBackend {
         }
     }
 
+    fn build_forward(&self, trace: Trace) -> Result<Forward> {
+        let weights = Arc::clone(&self.weights);
+        let fwd = if let Some(mesh) = &self.mesh {
+            Forward::with_mesh(trace, mesh.clone(), &move |name, n| weights(name, n))
+        } else {
+            Forward::new(trace, None, &move |name, n| weights(name, n))
+        }
+        .map_err(Error::Device)?;
+        Ok(fwd.at_context(self.max_context, self.page_size))
+    }
+
     fn ensure_slot(&mut self, slot: u32) -> Result<&mut Forward> {
         if !self.slots.contains_key(&slot) {
             let trace = self
@@ -128,10 +151,7 @@ impl CpuBackend {
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("CpuBackend fired before Open".into()))?
                 .clone();
-            let weights = Arc::clone(&self.weights);
-            let fwd = Forward::new(trace, None, &move |name, n| weights(name, n))
-                .map_err(Error::Device)?
-                .at_context(self.max_context, self.page_size);
+            let fwd = self.build_forward(trace)?;
             self.slots.insert(slot, fwd);
         }
         Ok(self.slots.get_mut(&slot).expect("slot just inserted"))
@@ -236,11 +256,9 @@ impl Backend for CpuBackend {
         let max_tokens = plan.request.budgets.max_tokens.max(1);
 
         // Validate that the trace constructs cleanly with our weights at Open time.
-        let weights = Arc::clone(&self.weights);
-        let _probe = Forward::new(plan.request.trace.clone(), None, &move |name, n| {
-            weights(name, n)
-        })
-        .map_err(Error::Load)?;
+        let _probe = self
+            .build_forward(plan.request.trace.clone())
+            .map_err(|e| Error::Load(e.to_string()))?;
 
         let classes = poem_ir::LaneClasses::default();
         let inputs = Vec::new();

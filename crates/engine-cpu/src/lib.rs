@@ -20,7 +20,7 @@ pub mod forward;
 pub mod pool;
 pub mod store;
 
-pub use exchange::Exchange;
+pub use exchange::{CommEndpoint, Exchange, MeshComm, P2pPayload, P2pPipe};
 pub use forward::{Forward, Group};
 pub use pool::Pool;
 pub use store::{Dir, Store};

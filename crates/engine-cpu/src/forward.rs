@@ -36,7 +36,7 @@ use poem_ir::{
     Turn, Ty, ValueId,
 };
 
-pub use crate::exchange::{Exchange, Post};
+pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, StreamLane, StreamStep};
 
 mod stream;
@@ -152,6 +152,7 @@ pub struct Group {
 pub struct Forward {
     trace: Trace,
     group: Option<Group>,
+    mesh: Option<MeshComm>,
     weights: Vec<Option<Held>>,
     lanes: Vec<Lane>,
     placed: std::collections::BTreeMap<u32, Placed>,
@@ -225,6 +226,32 @@ impl Forward {
     ) -> Result<Forward, String> {
         let world = group.as_ref().map_or(1, |g| g.exchange.world());
         let rank = group.as_ref().map_or(0, |g| g.rank);
+        Self::build(trace, group, None, rank, world, rank, world, plane)
+    }
+
+    /// `trace` as one rank inside a `PP x TP x EP` [`MeshComm`] grid, supporting
+    /// simultaneous TP (`CommId(0)`), EP (`CommId(1)`), and PP P2P (`CommId(100+s)`).
+    pub fn with_mesh(
+        trace: Trace,
+        mesh: MeshComm,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
+        let (tp_rank, tp_world, ep_rank, ep_world) =
+            (mesh.tp_rank, mesh.tp_world, mesh.ep_rank, mesh.ep_world);
+        Self::build(trace, None, Some(mesh), tp_rank, tp_world, ep_rank, ep_world, plane)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        trace: Trace,
+        group: Option<Group>,
+        mesh: Option<MeshComm>,
+        tp_rank: usize,
+        tp_world: usize,
+        ep_rank: usize,
+        ep_world: usize,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
         let mut placed = std::collections::BTreeMap::new();
         for node in &trace.nodes {
             if let Operation::Collective(Collective::Dispatch {
@@ -235,8 +262,8 @@ impl Forward {
                 ..
             }) = node.op
             {
-                if ep as usize != world {
-                    return Err(format!("a dispatch over {ep} ranks in a group of {world}"));
+                if ep as usize != ep_world {
+                    return Err(format!("a dispatch over {ep} ranks in a group of {ep_world}"));
                 }
                 placed
                     .entry(layer)
@@ -258,9 +285,9 @@ impl Forward {
                         axis,
                         segments,
                         heads,
-                    } if world > 1 => {
+                    } if tp_world > 1 => {
                         let parts = (0..segments.len())
-                            .map(|i| Split::parts(heads.get(i).copied(), world as u64))
+                            .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|why| format!("`{}`: {why}", param.name))?;
                         let cut = Cut {
@@ -269,20 +296,44 @@ impl Forward {
                             segments,
                             parts: &parts,
                         };
-                        cut.share(&plane(&param.name, cut.whole()), rank, world)
+                        cut.share(&plane(&param.name, cut.whole()), tp_rank, tp_world)
                     }
                     _ => plane(&param.name, rows * each),
                 },
                 (ParamSource::Checkpoint, Some(cut)) => {
-                    let whole = plane(&param.name, cut.experts as usize * each);
+                    // Support BOTH EP-only and simultaneous EP + TP on expert banks!
+                    let expert_slice_vals: Vec<f32> = match &param.shard {
+                        Split::Cut {
+                            axis,
+                            segments,
+                            heads,
+                        } if tp_world > 1 => {
+                            let parts = (0..segments.len())
+                                .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|why| format!("`{}`: {why}", param.name))?;
+                            // Whole bank has `cut.experts` on axis 0 and full TP width on `*axis`.
+                            let mut whole_bank_shape = param.shape.clone();
+                            whole_bank_shape[0] = u64::from(cut.experts);
+                            let tp_cut = Cut {
+                                shape: &whole_bank_shape,
+                                axis: *axis as usize,
+                                segments,
+                                parts: &parts,
+                            };
+                            let whole = plane(&param.name, tp_cut.whole());
+                            tp_cut.share(&whole, tp_rank, tp_world)
+                        }
+                        _ => plane(&param.name, cut.experts as usize * each),
+                    };
                     let held = &placed
                         .get(&cut.layer)
                         .ok_or_else(|| format!("`{}`: no dispatch places its layer", param.name))?
                         .held;
                     (0..cut.slots as usize)
                         .flat_map(|s| {
-                            let e = held[rank * cut.slots as usize + s] as usize;
-                            whole[e * each..(e + 1) * each].iter().copied()
+                            let e = held[ep_rank * cut.slots as usize + s] as usize;
+                            expert_slice_vals[e * each..(e + 1) * each].iter().copied()
                         })
                         .collect()
                 }
@@ -304,6 +355,7 @@ impl Forward {
         Ok(Forward {
             trace,
             group,
+            mesh,
             weights,
             lanes,
             placed,
@@ -329,6 +381,7 @@ impl Forward {
         Forward {
             trace,
             group: None,
+            mesh: None,
             weights,
             lanes,
             placed: std::collections::BTreeMap::new(),
@@ -397,6 +450,7 @@ impl Forward {
             positions: &positions,
             lanes: &mut self.lanes,
             group: self.group.as_ref(),
+            mesh: self.mesh.as_ref(),
             placed: &self.placed,
             context: self.context,
             rows: None,
@@ -497,6 +551,7 @@ struct Run<'a> {
     positions: &'a [i32],
     lanes: &'a mut Vec<Lane>,
     group: Option<&'a Group>,
+    mesh: Option<&'a MeshComm>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
     context: Option<(u32, u32)>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
@@ -1029,7 +1084,11 @@ impl Run<'_> {
                 // A table of fewer rows than the vocabulary is this rank's
                 // band of it, the bands in rank order: a token another band
                 // holds looks up zeros, the ranks' rows summed after.
-                let rank = self.group.as_ref().map_or(0, |g| g.rank);
+                let rank = self
+                    .mesh
+                    .map(|m| m.tp_rank)
+                    .or_else(|| self.group.map(|g| g.rank))
+                    .unwrap_or(0);
                 let (ids, table) = (self.ints(ids)?, self.floats(table)?);
                 let first = if table.rows < vocab as usize {
                     rank * table.rows
@@ -1352,17 +1411,70 @@ impl Run<'_> {
         }
     }
 
+    fn collective_endpoint(
+        &self,
+        comm: poem_ir::CommId,
+    ) -> Result<(usize, &Arc<Exchange>), String> {
+        if let Some(mesh) = self.mesh
+            && let Some(ep) = mesh.collective(comm)
+        {
+            return Ok(ep);
+        }
+        if let Some(group) = self.group {
+            return Ok((group.rank, &group.exchange));
+        }
+        Err(format!(
+            "a collective on {comm:?} with no bound group or mesh communicator"
+        ))
+    }
+
     fn collective(&mut self, op: &Collective) -> Result<(), String> {
-        let group = self.group.ok_or("a collective on a forward in no group")?;
         match *op {
+            // Point-to-point pipeline send across stages.
+            Collective::Send { x, comm, tag, .. } => {
+                let pipe = self
+                    .mesh
+                    .and_then(|m| m.p2p_send(comm))
+                    .ok_or_else(|| format!("Collective::Send on {comm:?} has no P2P send pipe"))?;
+                let payload = match self.held(x)? {
+                    Held::Floats { rows, width, v } => P2pPayload::Floats {
+                        rows: *rows,
+                        width: *width,
+                        v: v.as_ref().clone(),
+                    },
+                    Held::Ints { rows, width, v } => P2pPayload::Ints {
+                        rows: *rows,
+                        width: *width,
+                        v: v.clone(),
+                    },
+                    Held::Opaque => {
+                        return Err(format!("Collective::Send cannot send opaque value {}", x.0));
+                    }
+                };
+                pipe.send(tag, payload);
+                Ok(())
+            }
+            // Point-to-point pipeline receive from upstream stage.
+            Collective::Recv { comm, tag, y, .. } => {
+                let pipe = self
+                    .mesh
+                    .and_then(|m| m.p2p_recv(comm))
+                    .ok_or_else(|| format!("Collective::Recv on {comm:?} has no P2P recv pipe"))?;
+                match pipe.recv(tag) {
+                    P2pPayload::Floats { rows, width: _, v } => self.put(y, rows, v),
+                    P2pPayload::Ints { rows, width, v } => {
+                        self.put_ints(y, rows, width, v);
+                        Ok(())
+                    }
+                }
+            }
             // A sum's terms added in rank order, so every rank lands the
             // same bits.
-            Collective::AllReduce { buf, buf_out, .. } => {
+            Collective::AllReduce { buf, buf_out, comm } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let held = self.floats(buf)?;
                 let (rows, mine) = (held.rows, held.v.to_vec());
-                let all = group
-                    .exchange
-                    .all(group.rank, Post::Floats { rows, v: mine });
+                let all = exchange.all(rank, Post::Floats { rows, v: mine });
                 let mut sum = vec![0.0f32; rows * held_width(&all, rows)?];
                 for post in &all {
                     let Post::Floats { v, .. } = &**post else {
@@ -1378,12 +1490,11 @@ impl Run<'_> {
                 self.put(buf_out, rows, sum)
             }
             // Each row the ranks' shares of it side by side, in rank order.
-            Collective::AllGather { x, y, .. } => {
+            Collective::AllGather { x, y, comm } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let held = self.floats(x)?;
                 let (rows, width, mine) = (held.rows, held.width, held.v.to_vec());
-                let all = group
-                    .exchange
-                    .all(group.rank, Post::Floats { rows, v: mine });
+                let all = exchange.all(rank, Post::Floats { rows, v: mine });
                 let mut out = Vec::with_capacity(rows * width * all.len());
                 for t in 0..rows {
                     for post in &all {
@@ -1402,6 +1513,7 @@ impl Run<'_> {
                 top_k,
                 layer,
                 slots,
+                comm,
                 rows,
                 local,
                 row_weights,
@@ -1409,6 +1521,7 @@ impl Run<'_> {
                 counts,
                 ..
             } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let xs = self.floats(x)?;
                 let r = self.ints(routes)?;
                 let w = self.opt_floats(weights)?;
@@ -1422,7 +1535,7 @@ impl Run<'_> {
                     routes: r.v.to_vec(),
                     weights: w.map_or(Vec::new(), |w| w.v.to_vec()),
                 };
-                let all = group.exchange.all(group.rank, post);
+                let all = exchange.all(rank, post);
                 let place = self
                     .placed
                     .get(&layer)
@@ -1462,7 +1575,7 @@ impl Run<'_> {
                                 let row = &place.table[e as usize * place.stride..];
                                 let replica = (s + t * k + j) % row[0] as usize;
                                 let p = row[1 + replica] as usize;
-                                if p / slots == group.rank {
+                                if p / slots == rank {
                                     (p % slots) as i32
                                 } else {
                                     -1
@@ -1502,9 +1615,11 @@ impl Run<'_> {
                 origin,
                 local,
                 top_k,
+                comm,
                 routed,
                 ..
             } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let ys = self.floats(y)?;
                 let k = top_k as usize;
                 let post = Post::Outputs {
@@ -1513,8 +1628,8 @@ impl Run<'_> {
                     local: self.ints(local)?.v.to_vec(),
                 };
                 let width = ys.width;
-                let all = group.exchange.all(group.rank, post);
-                let cap = match &*all[group.rank] {
+                let all = exchange.all(rank, post);
+                let cap = match &*all[rank] {
                     Post::Outputs { origin, .. } => origin.len(),
                     Post::Tokens { .. } | Post::Floats { .. } => 0,
                 };
@@ -1533,7 +1648,7 @@ impl Run<'_> {
                         return Err(format!("rank {d} fired another collective"));
                     };
                     for (i, &o) in origin.iter().enumerate() {
-                        if o < 0 || o as usize / tokens != group.rank {
+                        if o < 0 || o as usize / tokens != rank {
                             continue;
                         }
                         let t = o as usize % tokens;

@@ -68,8 +68,17 @@ impl Dist {
     }
 }
 
-/// The trace each of `world` ranks runs.
+/// The trace each of `world` ranks runs on the default TP communicator.
 pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
+    shard_with_comm(trace, world, poem_ir::CommId::DEFAULT_TP)
+}
+
+/// The trace each of `world` ranks runs, stamping `comm` on all inserted TP collectives.
+pub fn shard_with_comm(
+    trace: Trace,
+    world: u32,
+    comm: poem_ir::CommId,
+) -> Result<Trace, Unshardable> {
     if world == 1 {
         return Ok(trace);
     }
@@ -79,7 +88,7 @@ pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
         world,
         why,
     };
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, comm);
     pass.propagate().map_err(unshardable)?;
     pass.finish().map_err(unshardable)
 }
@@ -113,7 +122,7 @@ pub struct Distribution {
 pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardable> {
     let name = trace.name.clone();
     let values = trace.values.len();
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, poem_ir::CommId::DEFAULT_TP);
     pass.propagate().map_err(|why| Unshardable {
         trace: name,
         world,
@@ -149,6 +158,7 @@ pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardabl
 
 struct Pass {
     world: u32,
+    comm: poem_ir::CommId,
     trace: Trace,
     dists: Vec<Option<Dist>>,
     /// Each node of the input trace, rewritten for one rank, the ops a
@@ -162,10 +172,11 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(trace: Trace, world: u32) -> Pass {
+    fn new(trace: Trace, world: u32, comm: poem_ir::CommId) -> Pass {
         let n = trace.nodes.len();
         Pass {
             world,
+            comm,
             dists: vec![None; trace.values.len()],
             nodes: vec![None; n],
             before: vec![Vec::new(); n],
@@ -370,6 +381,11 @@ impl Pass {
         id
     }
 
+    fn is_folded_whole(&self, v: ValueId) -> bool {
+        self.whole.contains_key(&v)
+            && matches!(self.dists.get(v.0 as usize), Some(Some(Dist::Partial)))
+    }
+
     /// `v` made whole on every rank: itself, or the output of the
     /// collective that follows the op that made it.
     fn whole(&mut self, v: ValueId) -> Result<ValueId, String> {
@@ -393,13 +409,13 @@ impl Pass {
             Dist::Partial => Collective::AllReduce {
                 buf: v,
                 buf_out: out,
-                comm: poem_ir::CommId::DEFAULT_TP,
+                comm: self.comm,
             },
             Dist::Split(blocks) if blocks.len() == 1 && dist.is_even(self.world) => {
                 Collective::AllGather {
                     x: v,
                     y: out,
-                    comm: poem_ir::CommId::DEFAULT_TP,
+                    comm: self.comm,
                 }
             }
             Dist::Split(blocks) => {

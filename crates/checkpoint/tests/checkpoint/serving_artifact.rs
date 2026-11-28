@@ -485,11 +485,13 @@ fn an_artifact_for_another_shell_is_refused_naming_the_field() {
             "the refusal does not say {wanted:?}: {said}"
         );
     }
+    // Parallelism suffixes (`-tpN`, `-ppN`, `-epN`) are decoupled from the
+    // canonical serving `.zt` stamp so local TP/PP/EP slices read directly
+    // from the single artifact with zero extra disk bytes (Rev 7 §2.3).
     let sharded = Stamp::of("cuda", "qwen_3-tp2");
-    assert_eq!(
-        artifact.check(&sharded).unwrap_err().field,
-        serving::Field::Deployment,
-    );
+    assert!(artifact.check(&sharded).is_ok());
+    let pp_sharded = Stamp::of("cuda", "qwen_3-pp2-tp2");
+    assert!(artifact.check(&pp_sharded).is_ok());
     // The kv a config caches at names the deployment and no plane.
     let bf16 = Stamp::of("cuda", "qwen_3-bf16-kv-bf16-tp2");
     assert!(

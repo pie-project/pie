@@ -100,18 +100,30 @@ impl Mismatch {
     }
 }
 
-/// A deployment's name without its `-kv-{kv}` segment, nor an `-ep{n}`
-/// split: the artifact holds every expert whatever ranks load it.
+/// A deployment's name without its `-kv-{kv}`, `-yarn{f}`, `-tp{n}`, `-ep{n}`,
+/// or `-pp{n}` segments: a single canonical `.zt` serving artifact serves every
+/// parallelism topology via zero-copy / 2D-strided `TensorRecipe` slicing
+/// (Rev 7 §2.3 — zero extra disk bytes on local TP/EP/PP).
 fn without_kv(name: &str) -> String {
-    let name = match name.rsplit_once("-ep") {
-        Some((head, ranks)) if !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit()) => {
-            head
+    let mut s = name;
+    loop {
+        let mut stripped = false;
+        for tag in ["-ep", "-tp", "-pp"] {
+            if let Some((head, digits)) = s.rsplit_once(tag)
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                s = head;
+                stripped = true;
+            }
         }
-        _ => name,
-    };
-    match name.find("-kv-") {
+        if !stripped {
+            break;
+        }
+    }
+    match s.find("-kv-") {
         Some(at) => {
-            let rest = &name[at + "-kv-".len()..];
+            let rest = &s[at + "-kv-".len()..];
             let tail = rest.find('-').map_or("", |end| &rest[end..]);
             // Nor does a YaRN stretch (`-yarn{f}`): it turns the rotation, no
             // plane.
@@ -122,9 +134,9 @@ fn without_kv(name: &str) -> String {
                 }
                 None => tail,
             };
-            format!("{}{tail}", &name[..at])
+            format!("{}{tail}", &s[..at])
         }
-        None => name.to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -712,9 +724,10 @@ mod deployment_words {
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4"), base);
         assert_eq!(
             without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4-tp2"),
-            without_kv("qwen3-0.6b-bf16-kv-bf16-tp2")
+            base
         );
-        assert_ne!(without_kv("qwen3-0.6b-bf16-kv-bf16-tp2"), base);
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-tp2"), base);
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-pp2-tp4"), base);
         assert_eq!(
             without_kv("qwen3-30b-a3b-bf16-kv-bf16-ep4"),
             without_kv("qwen3-30b-a3b-bf16-kv-bf16")

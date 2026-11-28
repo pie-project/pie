@@ -406,11 +406,12 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
         Rule::Linear { follow } => {
             at.whole_except(pass, follow)?;
             let followed = at.all_of(follow);
+            let any_folded = followed.iter().any(|&v| pass.is_folded_whole(v));
             let held: Vec<Dist> = followed
                 .iter()
                 .map(|v| pass.dist(*v))
                 .collect::<Result<_, _>>()?;
-            if held.iter().all(|d| *d == held[0]) {
+            if !any_folded && held.iter().all(|d| *d == held[0]) {
                 vec![held[0].clone(); outs.len()]
             } else {
                 for v in followed {
@@ -573,7 +574,7 @@ fn shared_norm(
         .push(Operation::Collective(Collective::AllReduce {
             buf: ss,
             buf_out: summed,
-            comm: poem_ir::CommId::DEFAULT_TP,
+            comm: pass.comm,
         }));
     Ok(Operation::Elemwise(Elemwise::RmsnormBy {
         x,

@@ -1,10 +1,17 @@
-//! The collectives of an expert- or tensor-parallel group whose ranks are
-//! threads of one process: each rank posts what it sends, the ranks meet, and each
-//! reads every rank's post. A post is read before any rank posts the next
-//! one (the ranks meet again after reading), so one exchange carries every
-//! collective of every step, in the order the ranks fire them.
+//! The collectives and point-to-point channels of an expert-, tensor-, or
+//! pipeline-parallel group whose ranks are threads of one process.
+//!
+//! - [`Exchange`]: synchronous collective barrier (`AllReduce`, `AllGather`,
+//!   `Dispatch`, `Combine`) meeting in rank order.
+//! - [`P2pPipe`]: FIFO tag-keyed point-to-point channel (`Collective::Send` /
+//!   `Collective::Recv`) connecting adjacent pipeline stages.
+//! - [`MeshComm`]: per-rank communicator table keyed by [`poem_ir::CommId`]
+//!   composing arbitrary `PP x TP x EP` meshes concurrently on CPU threads.
 
-use std::sync::{Arc, Barrier, Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+use poem_ir::CommId;
 
 /// What a rank brings to one collective.
 #[derive(Clone, Debug)]
@@ -61,5 +68,187 @@ impl Exchange {
             .collect();
         self.meet.wait();
         all
+    }
+}
+
+/// Typed tensor payload carried across a pipeline [`P2pPipe`].
+#[derive(Clone, Debug)]
+pub enum P2pPayload {
+    Floats {
+        rows: usize,
+        width: usize,
+        v: Vec<f32>,
+    },
+    Ints {
+        rows: usize,
+        width: usize,
+        v: Vec<i32>,
+    },
+}
+
+/// Thread-safe FIFO tag-keyed point-to-point channel (`Collective::Send` -> `Collective::Recv`).
+#[derive(Default)]
+pub struct P2pPipe {
+    state: Mutex<BTreeMap<u32, VecDeque<P2pPayload>>>,
+    ready: Condvar,
+}
+
+impl P2pPipe {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Sends `payload` on `tag` (non-blocking).
+    pub fn send(&self, tag: u32, payload: P2pPayload) {
+        let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        guard.entry(tag).or_default().push_back(payload);
+        self.ready.notify_all();
+    }
+
+    /// Receives the next FIFO payload on `tag`, blocking until sent.
+    pub fn recv(&self, tag: u32) -> P2pPayload {
+        let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        loop {
+            if let Some(queue) = guard.get_mut(&tag)
+                && let Some(item) = queue.pop_front()
+            {
+                return item;
+            }
+            guard = self.ready.wait(guard).expect("P2pPipe poisoned");
+        }
+    }
+}
+
+/// One communicator endpoint bound to a [`CommId`] in a [`MeshComm`].
+#[derive(Clone)]
+pub enum CommEndpoint {
+    Collective {
+        rank: usize,
+        exchange: Arc<Exchange>,
+    },
+    P2pSend(Arc<P2pPipe>),
+    P2pRecv(Arc<P2pPipe>),
+}
+
+/// Per-rank communicator table for arbitrary `PP x TP x EP` CPU meshes.
+#[derive(Clone)]
+pub struct MeshComm {
+    pub pp_stage: usize,
+    pub pp_world: usize,
+    pub tp_rank: usize,
+    pub tp_world: usize,
+    pub ep_rank: usize,
+    pub ep_world: usize,
+    pub endpoints: BTreeMap<CommId, CommEndpoint>,
+}
+
+impl MeshComm {
+    /// Builds a complete `pp x tp x ep` mesh of wired [`MeshComm`] handles, indexed
+    /// by `(pp_stage, tp_rank, ep_rank)`.
+    ///
+    /// Uses canonical communicator IDs matching `poem_compiler::project`:
+    /// - `CommId(0)` = intra-stage TP `Exchange(tp)` per `(pp_stage, ep_rank)`
+    /// - `CommId(1)` = stage-scoped EP `Exchange(ep)` per `(pp_stage, tp_rank)`
+    /// - `CommId(100 + s)` = forward PP `P2pPipe` from `(s, t, e)` -> `(s + 1, t, e)`
+    #[must_use]
+    pub fn build_grid(pp: usize, tp: usize, ep: usize) -> BTreeMap<(usize, usize, usize), MeshComm> {
+        let mut tp_exchanges: BTreeMap<(usize, usize), Arc<Exchange>> = BTreeMap::new();
+        for s in 0..pp {
+            for e in 0..ep {
+                tp_exchanges.insert((s, e), Exchange::new(tp));
+            }
+        }
+
+        let mut ep_exchanges: BTreeMap<(usize, usize), Arc<Exchange>> = BTreeMap::new();
+        for s in 0..pp {
+            for t in 0..tp {
+                ep_exchanges.insert((s, t), Exchange::new(ep));
+            }
+        }
+
+        let mut pp_pipes: BTreeMap<(usize, usize, usize), Arc<P2pPipe>> = BTreeMap::new();
+        for s in 0..pp.saturating_sub(1) {
+            for t in 0..tp {
+                for e in 0..ep {
+                    pp_pipes.insert((s, t, e), P2pPipe::new());
+                }
+            }
+        }
+
+        let mut grid = BTreeMap::new();
+        for s in 0..pp {
+            for t in 0..tp {
+                for e in 0..ep {
+                    let mut endpoints = BTreeMap::new();
+                    if tp > 1 {
+                        endpoints.insert(
+                            CommId::DEFAULT_TP,
+                            CommEndpoint::Collective {
+                                rank: t,
+                                exchange: Arc::clone(&tp_exchanges[&(s, e)]),
+                            },
+                        );
+                    }
+                    if ep > 1 {
+                        endpoints.insert(
+                            CommId(1),
+                            CommEndpoint::Collective {
+                                rank: e,
+                                exchange: Arc::clone(&ep_exchanges[&(s, t)]),
+                            },
+                        );
+                    }
+                    if s > 0 {
+                        let pipe = Arc::clone(&pp_pipes[&(s - 1, t, e)]);
+                        endpoints.insert(CommId(100 + (s - 1) as u32), CommEndpoint::P2pRecv(pipe));
+                    }
+                    if s + 1 < pp {
+                        let pipe = Arc::clone(&pp_pipes[&(s, t, e)]);
+                        endpoints.insert(CommId(100 + s as u32), CommEndpoint::P2pSend(pipe));
+                    }
+                    grid.insert(
+                        (s, t, e),
+                        MeshComm {
+                            pp_stage: s,
+                            pp_world: pp,
+                            tp_rank: t,
+                            tp_world: tp,
+                            ep_rank: e,
+                            ep_world: ep,
+                            endpoints,
+                        },
+                    );
+                }
+            }
+        }
+        grid
+    }
+
+    /// Looks up a collective endpoint by `comm`.
+    #[must_use]
+    pub fn collective(&self, comm: CommId) -> Option<(usize, &Arc<Exchange>)> {
+        match self.endpoints.get(&comm)? {
+            CommEndpoint::Collective { rank, exchange } => Some((*rank, exchange)),
+            _ => None,
+        }
+    }
+
+    /// Looks up a P2P send pipe by `comm`.
+    #[must_use]
+    pub fn p2p_send(&self, comm: CommId) -> Option<&Arc<P2pPipe>> {
+        match self.endpoints.get(&comm)? {
+            CommEndpoint::P2pSend(pipe) => Some(pipe),
+            _ => None,
+        }
+    }
+
+    /// Looks up a P2P recv pipe by `comm`.
+    #[must_use]
+    pub fn p2p_recv(&self, comm: CommId) -> Option<&Arc<P2pPipe>> {
+        match self.endpoints.get(&comm)? {
+            CommEndpoint::P2pRecv(pipe) => Some(pipe),
+            _ => None,
+        }
     }
 }

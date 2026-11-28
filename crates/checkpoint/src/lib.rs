@@ -8,6 +8,7 @@ pub mod extent;
 pub mod file;
 pub mod overwrite;
 pub mod plan;
+pub mod recipe;
 pub mod serving;
 mod term;
 

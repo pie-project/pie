@@ -14,6 +14,7 @@ pub mod lowering;
 pub mod pack;
 mod pq;
 pub mod prefetch;
+pub mod project;
 mod region;
 pub mod rs;
 pub mod shard;

@@ -20,8 +20,11 @@ eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 
 [dev-dependencies]
+checkpoint = { path = "../checkpoint" }
 poem = { package = "pie-poem", path = "../poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 shard = { path = "../shard" }
+ztensor = { workspace = true }
 
 [lints]
 workspace = true
