@@ -1704,6 +1704,10 @@ impl Shell {
         self.gpu_comm = gpu_comm;
     }
 
+    pub fn ep_mut(&mut self) -> Option<&mut crate::ep::EpRank> {
+        self.ep.as_mut()
+    }
+
     pub fn set_overlay_root(&mut self, root: u32) {
         self.overlay_root = root;
     }

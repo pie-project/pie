@@ -440,6 +440,191 @@ fn carve(_: i32, _: &[i32], _: &[u64; PARTS]) -> Result<[u64; PARTS]> {
     Err(Fault::Runtimeless)
 }
 
+/// Owns the cross-process CUDA IPC wire allocations created by [`wire_ipc_bootstrap`],
+/// closing peer IPC handles and freeing the local allocation on drop.
+#[derive(Debug)]
+pub struct IpcWireGuard {
+    #[cfg(feature = "cuda")]
+    own_ptr: *mut core::ffi::c_void,
+    #[cfg(feature = "cuda")]
+    peer_ptrs: Vec<*mut core::ffi::c_void>,
+}
+
+// SAFETY: CUDA device pointers and IPC handles may be closed/freed from the
+// thread that owns the guard after binding the device context.
+#[cfg(feature = "cuda")]
+unsafe impl Send for IpcWireGuard {}
+
+impl Drop for IpcWireGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            use crate::device::rt;
+            for &peer in &self.peer_ptrs {
+                if !peer.is_null() {
+                    // SAFETY: opened via `cudaIpcOpenMemHandle` in `wire_ipc_bootstrap`.
+                    unsafe {
+                        let _ = rt::cudaIpcCloseMemHandle(peer);
+                    }
+                }
+            }
+            if !self.own_ptr.is_null() {
+                // SAFETY: allocated via `cudaMalloc` in `wire_ipc_bootstrap`.
+                unsafe {
+                    let _ = rt::cudaFree(self.own_ptr);
+                }
+            }
+        }
+    }
+}
+
+/// Wires a multi-process expert-parallel group across OS processes (including
+/// multiple OS processes sharing a single GPU) using `cudaIpcGetMemHandle` /
+/// `cudaIpcOpenMemHandle` exchanged once over `bootstrap_cfg`.
+#[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+pub fn wire_ipc_bootstrap(
+    bootstrap_cfg: &comm::CommChannelConfig,
+    auth_token: Option<&str>,
+    device: i32,
+    widest: Widest,
+) -> Result<(Vec<Wire>, IpcWireGuard)> {
+    use crate::device::ctx::check;
+    use crate::device::rt;
+
+    let off = |why: String| Fault::program("ep::wire_ipc_bootstrap", why);
+    let world = bootstrap_cfg.world_size;
+    let my_rank = bootstrap_cfg.local_rank;
+    if !(2..=EP_MAX_RANKS).contains(&world) || my_rank >= world {
+        return Err(off(format!(
+            "invalid EP IPC world={world} local_rank={my_rank}"
+        )));
+    }
+    let peer_addr = bootstrap_cfg
+        .peers
+        .first()
+        .map(|p| p.address.as_str())
+        .ok_or_else(|| off("wire_ipc_bootstrap requires bootstrap coordinator address".into()))?;
+    let addr = comm::parse_transport_addr(bootstrap_cfg.transport, peer_addr)
+        .map_err(|e| off(e.to_string()))?;
+
+    let cap = u64::from(world) * u64::from(widest.tokens);
+    let k = u64::from(widest.top_k);
+    let parts = [
+        EP_SIGNAL_BYTES,
+        cap * widest.row_bytes,
+        cap * k * 4,
+        cap * k * 4,
+        cap * 4,
+        u64::from(widest.tokens) * k * widest.out_bytes,
+        ep_scratch_bytes(widest.tokens, world),
+    ];
+    let at = |p: &[u64]| p.iter().map(|b| b.next_multiple_of(256)).sum::<u64>();
+    let total_bytes = at(&parts) as usize;
+
+    crate::device::ctx::bind_thread(device)?;
+    kernels_cuda::collective::load_ep().map_err(crate::error::kernel)?;
+
+    let mut own_raw: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut handle = rt::cudaIpcMemHandle_t { reserved: [0; 64] };
+    // SAFETY: allocates `total_bytes` on the bound CUDA device, zeroes the
+    // signal region, and exports a 64-byte IPC handle for peer OS processes.
+    unsafe {
+        check("cudaMalloc(ep_ipc)", rt::cudaMalloc(&raw mut own_raw, total_bytes))?;
+        check(
+            "cudaMemset(ep_ipc_signals)",
+            rt::cudaMemset(own_raw, 0, EP_SIGNAL_BYTES as usize),
+        )?;
+        check(
+            "cudaIpcGetMemHandle(ep_ipc)",
+            rt::cudaIpcGetMemHandle(&raw mut handle, own_raw),
+        )?;
+    }
+
+    use comm::CollectiveBackend as _;
+    let handle_bytes: [u8; 64] = core::array::from_fn(|i| handle.reserved[i] as u8);
+    let mut all_handles = vec![0u8; 64 * world as usize];
+    let mut hs = comm::CommHandshake::new(bootstrap_cfg.id, my_rank, world);
+    if let comm::CommAuth::SharedSecret { .. } = &bootstrap_cfg.auth
+        && let Some(secret) = auth_token
+    {
+        hs.credential = Some(secret.to_string());
+    }
+    let client = comm::HostClient::connect(&addr, hs)
+        .map_err(|e| off(format!("connect EP IPC bootstrap: {e}")))?;
+    client
+        .all_gather_bytes(bootstrap_cfg.id, &handle_bytes, &mut all_handles)
+        .map_err(|e| off(format!("exchange EP IPC handles: {e}")))?;
+
+    let mut bases: Vec<[u64; PARTS]> = Vec::with_capacity(world as usize);
+    let mut peer_ptrs: Vec<*mut core::ffi::c_void> = Vec::new();
+    for r in 0..world {
+        let base_u64 = if r == my_rank {
+            own_raw as usize as u64
+        } else {
+            let slice = &all_handles[(r as usize) * 64..(r as usize + 1) * 64];
+            let mut peer_handle = rt::cudaIpcMemHandle_t { reserved: [0; 64] };
+            for (dst, &src) in peer_handle.reserved.iter_mut().zip(slice) {
+                *dst = src as core::ffi::c_char;
+            }
+            let mut peer_raw: *mut core::ffi::c_void = core::ptr::null_mut();
+            // SAFETY: valid 64-byte handle exported by peer OS process `r`.
+            unsafe {
+                check(
+                    "cudaIpcOpenMemHandle(ep_ipc)",
+                    rt::cudaIpcOpenMemHandle(
+                        &raw mut peer_raw,
+                        peer_handle,
+                        rt::cudaIpcMemLazyEnablePeerAccess,
+                    ),
+                )?;
+            }
+            peer_ptrs.push(peer_raw);
+            peer_raw as usize as u64
+        };
+        let mut cut = [0u64; PARTS];
+        for (i, c) in cut.iter_mut().enumerate() {
+            *c = base_u64 + at(&parts[..i]);
+        }
+        bases.push(cut);
+    }
+
+    let mut signals = [0u64; EP_MAX_RANKS as usize];
+    for (s, b) in signals.iter_mut().zip(&bases) {
+        *s = b[0];
+    }
+    // Each OS process has its own local quiet barrier (world=1) because cross-process
+    // synchronization is coordinated through `comm`.
+    let quiet = Quiet::new(1);
+    let wires: Vec<Wire> = bases
+        .iter()
+        .enumerate()
+        .map(|(rank, b)| Wire {
+            ep: Ep {
+                rank: rank as u32,
+                world,
+                signals,
+                scratch: b[6],
+                scratch_tokens: widest.tokens,
+            },
+            quiet,
+            widest,
+            rows: b[1],
+            local: b[2],
+            row_weights: b[3],
+            origin: b[4],
+            routed: b[5],
+        })
+        .collect();
+
+    Ok((
+        wires,
+        IpcWireGuard {
+            own_ptr: own_raw,
+            peer_ptrs,
+        },
+    ))
+}
+
 pub mod rebalance;
 
 /// One MoE layer's placement on a rank's device: the table its dispatches
@@ -607,6 +792,46 @@ impl EpRank {
                 (l, loads)
             })
             .collect()
+    }
+
+    /// Exports movable per-layer expert weight planes for [`comm::GpuExpertExchanger`].
+    #[must_use]
+    pub fn expert_planes_for_comm(&self) -> std::collections::BTreeMap<u32, Vec<comm::ExpertPlane>> {
+        self.banks
+            .iter()
+            .filter_map(|(&layer, res)| {
+                res.as_ref().ok().map(|planes| {
+                    let mapped = planes
+                        .iter()
+                        .map(|p| comm::ExpertPlane {
+                            ptr: p.ptr,
+                            slot_bytes: p.slot_bytes,
+                        })
+                        .collect();
+                    (layer, mapped)
+                })
+            })
+            .collect()
+    }
+
+    /// Executes a cross-process GPU [`comm::RebalancePlan`] over `exchanger`
+    /// (`CudaIpc` or `Nccl` P2P send/recv), synchronizes `stream` once all P2P
+    /// copies land, and rewrites each moved layer's placement table in place.
+    pub fn apply_rebalance_over_comm(
+        &mut self,
+        exchanger: &dyn comm::ExpertExchanger,
+        plan: &comm::RebalancePlan,
+        new_tables: &std::collections::BTreeMap<u32, Vec<i32>>,
+        stream: *mut core::ffi::c_void,
+    ) -> Result<()> {
+        exchanger
+            .exchange(plan)
+            .map_err(|e| Fault::program("ep::rebalance_comm", e.to_string()))?;
+        crate::device::ctx::sync(stream)?;
+        for (&layer, table) in new_tables {
+            self.write_table(layer, table)?;
+        }
+        Ok(())
     }
 
     /// Rewrites `layer`'s table in place: a captured body reads it where it

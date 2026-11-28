@@ -30,7 +30,10 @@ pub use gpu::{GpuComm, GpuTransport};
 pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verify_handshake};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{HostClient, HostCoordinator, TransportAddr};
-pub use rebalance::{ExpertExchanger, ExpertLoadSnapshot, ExpertMove, RebalancePlan};
+pub use rebalance::{
+    ExpertExchanger, ExpertLoadSnapshot, ExpertMove, ExpertPlane, GpuExpertExchanger,
+    RebalancePlan, SPARE_SLOT,
+};
 pub use rendezvous::{
     EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous,
 };
