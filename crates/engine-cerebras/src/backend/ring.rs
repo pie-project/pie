@@ -155,7 +155,8 @@ pub(super) struct Ring {
     /// The laps a launch may run, and those past a lane's rows it runs at most.
     most: usize,
     ahead: usize,
-    /// The next launch's laps past its rows: doubled a launch, short again after a lane starts.
+    /// The next launch's laps past its rows: short after a lane joins or leaves (another may
+    /// join behind it, waiting on the launch out), the most otherwise.
     next: usize,
     seats: Vec<Seat>,
     lanes: HashMap<u32, Lane>,
@@ -454,7 +455,8 @@ impl Ring {
         // laps: the rows' and some past them, no seat past its positions
         let need = wants.iter().map(|w| w.1.len() - self.from(w.0, w.1)).max();
         // (a lane joining or restarting: the others' rows wait on its launch, kept short)
-        if wants.iter().any(|w| self.from(w.0, w.1) == 0) {
+        let joins = wants.iter().any(|w| self.from(w.0, w.1) == 0);
+        if joins {
             self.next = FIRST_LOOP;
         }
         let room = wants
@@ -493,7 +495,7 @@ impl Ring {
                 }
             }
             passes = laps * m;
-            self.next = (self.next * 2).min(self.ahead);
+            self.next = if joins { FIRST_LOOP } else { self.ahead };
         }
         let mut launch = wafer::Launch {
             first: vec![0; m],
@@ -598,6 +600,7 @@ impl Ring {
 
     /// The lanes `instance` fired last are done: their seats are free.
     pub(super) fn close(&mut self, instance: InstanceId) {
+        self.next = FIRST_LOOP;
         let done = |l: &Lane| l.instance == Some(instance);
         // (a free seat's window gives back all past an even share, as the ring started)
         let m = self.seats.len();
