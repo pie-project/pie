@@ -496,6 +496,7 @@ def layout(id, deploy):
         fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(id, deploy.weights))
     w = deploy.weights[0]
     d = drafted(id, deploy)
+    trunk_depth = d["layers"]
     if deploy.layers:
         d["layers"] = deploy.layers
     if deploy.experts:
@@ -620,6 +621,7 @@ def layout(id, deploy):
         embed = embed,
         head = head,
         layers = [layer(l) for l in range(d.layers)],
+        draft_base = max(trunk_depth, d.layers),
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
         tower = visual,
@@ -1147,7 +1149,7 @@ def forward(m, inputs):
     head = m.embed if m.head == None else m.head
     hb = None
     if dr != None:
-        hb = arm(dr, inputs, fused, h_block, block_rows(dr))
+        hb = arm(dr, inputs, fused, h_block, block_rows(dr), m.draft_base)
         x = merge([hb, x])
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     logits = ops.linear.lm_head(x, head)

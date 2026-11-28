@@ -246,23 +246,34 @@ fn input_methods(builder: &mut MethodsBuilder) {
 
     /// `block(l, layer, carried)` over every layer in turn, each traced as
     /// that layer's, its result carried to the next; the last result. A
-    /// deployment cut to a depth folds its first layers alone.
+    /// deployment cut to a depth folds its first layers alone. A secondary
+    /// stack with an explicit `base` folds every layer, numbered from that base.
     fn fold_layers<'v>(
         this: &InputHandle,
         #[starlark(require = pos)] layers: UnpackList<Star<'v>>,
         #[starlark(require = pos)] carried: Star<'v>,
         #[starlark(require = pos)] block: Star<'v>,
+        #[starlark(require = named, default = NoneOr::None)] base: NoneOr<u32>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Star<'v>> {
         let rec = input_of(*this).recorder().clone();
         let heap = eval.heap();
         let mut carried = carried;
-        let keep = DEPTH
-            .with(std::cell::Cell::get)
-            .map_or(usize::MAX, |n| n as usize);
+        let (base, keep) = match base {
+            NoneOr::None => (
+                0,
+                DEPTH
+                    .with(std::cell::Cell::get)
+                    .map_or(usize::MAX, |n| n as usize),
+            ),
+            NoneOr::Other(base) => (base, usize::MAX),
+        };
         for (l, layer) in layers.items.into_iter().enumerate().take(keep) {
-            rec.enter(l as u32);
-            let out = eval.eval_function(block, &[heap.alloc(l as u32), layer, carried], &[]);
+            let l = base
+                .checked_add(u32::try_from(l)?)
+                .ok_or_else(|| anyhow::anyhow!("layer number exceeds u32"))?;
+            rec.enter(l);
+            let out = eval.eval_function(block, &[heap.alloc(l), layer, carried], &[]);
             rec.leave();
             carried = out.map_err(|e| anyhow::anyhow!("{e}"))?;
         }

@@ -566,7 +566,7 @@ fn windowed_of(recipe: &ChunkRecipe) -> Vec<engine::chunk::WindowedLayer> {
         .iter()
         .zip(&windowed.region.layer_bytes)
         .map(|(layer, &bytes)| engine::chunk::WindowedLayer {
-            layer: layer.layer.unwrap_or(u32::MAX),
+            layer: layer.layer,
             window: layer.window,
             bytes,
         })

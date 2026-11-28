@@ -12,7 +12,7 @@ use poem_compiler::chunk::{
     WindowBufferSlot, WindowedRow,
 };
 use poem_compiler::{Budget, Budgets, DeviceProfile};
-use poem_ir::{CacheRow, Platform, Trace};
+use poem_ir::{Attn, CacheRow, Def, Operation, Platform, Trace};
 
 fn on(chunk: ChunkProfile) -> DeviceProfile {
     DeviceProfile {
@@ -103,11 +103,7 @@ fn record_bytes(recipe: &ChunkRecipe) -> u64 {
 /// (a list of rate 1 and no window) and no window list.
 fn facts_hold(recipe: &ChunkRecipe) {
     let windowed = recipe.windowed.as_ref().expect("windowed");
-    let layers: Vec<u32> = windowed
-        .layers
-        .iter()
-        .map(|l| l.layer.expect("a windowed layer is a layer's"))
-        .collect();
+    let layers: Vec<u32> = windowed.layers.iter().map(|l| l.layer).collect();
     assert!(layers.windows(2).all(|p| p[0] < p[1]), "{layers:?}");
     for (layer, bytes) in windowed.layers.iter().zip(&windowed.region.layer_bytes) {
         assert!(layer.window > 0 && *bytes > 0, "{layer:?}: {bytes}");
@@ -198,6 +194,55 @@ fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
     let paged = plan(&trace, &Paged);
     facts_hold(&paged);
     assert!(paged.windowed.as_ref().unwrap().ring_shape.is_some());
+}
+
+#[test]
+fn a_depth_cut_keeps_every_draft_ring_at_its_full_trunk_offset() {
+    let deployment = catalog::deployment("qwen36-35b-a3b-dflash2-u4g64-kv-bf16").unwrap();
+    let base = deployment.model.layers;
+    for depth in [Some(2), None] {
+        let mut deployment = deployment.clone();
+        deployment.deploy.layers = depth;
+        let trace = deployment.trace(Platform::Metal);
+        let trunk = trace
+            .nodes
+            .iter()
+            .filter_map(|node| node.layer)
+            .filter(|&l| l < base);
+        assert_eq!(trunk.max(), Some(depth.unwrap_or(base) - 1));
+
+        let recipe = plan(&trace, &Paged);
+        let rings = &recipe.windowed.as_ref().unwrap().layers;
+        let layers: Vec<u32> = rings.iter().map(|ring| ring.layer).collect();
+        assert_eq!(layers, (base..base + 6).collect::<Vec<_>>());
+        facts_hold(&recipe);
+
+        for (layer, ring) in (base..).zip(rings) {
+            let [RowId::Cache(row)] = ring.rows.as_slice() else {
+                panic!("draft layer {layer} must own one cache row");
+            };
+            let mut appends = Vec::new();
+            let mut reads = 0;
+            for node in &trace.nodes {
+                let (cache, append) = match node.op {
+                    Operation::Attn(Attn::KvAppend { cache, .. }) => (cache, true),
+                    Operation::Attn(Attn::Prefill { cache, .. }) => (cache, false),
+                    _ => continue,
+                };
+                if trace.values[cache.0 as usize].def != Def::Cache(*row) {
+                    continue;
+                }
+                assert_eq!(node.layer, Some(layer), "cache row {row}");
+                if append {
+                    appends.push(&node.guard);
+                } else {
+                    reads += 1;
+                }
+            }
+            assert_eq!((appends.len(), reads), (2, 1), "draft layer {layer}");
+            assert_ne!(appends[0], appends[1], "context and draft row guards");
+        }
+    }
 }
 
 #[test]
