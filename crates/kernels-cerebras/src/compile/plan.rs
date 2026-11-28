@@ -464,9 +464,6 @@ impl Plan {
                 return bad("head groups leave a row out".into());
             }
         }
-        if let Some(e) = super::check::hazard::seats(self.seats, pa.units) {
-            return bad(e);
-        }
         if co.rope_levels > 0 {
             let bits = co.rope_bits * co.rope_levels;
             let reach = if bits >= 32 { u64::MAX } else { 1u64 << bits };

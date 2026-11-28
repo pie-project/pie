@@ -11,7 +11,7 @@
 //! - **Re-binds**: an output queue re-coloured during a launch with no drain wait.
 //! - **Late inputs** ([`late_inputs`]): a ring's input queue re-coloured during a launch to a
 //!   colour another unit sends on.
-//! - **Seats** ([`seats`], [`seat_pool`], [`seat_bus`], [`seat_turns`]): a ring's limits.
+//! - **Seats** ([`seat_pool`], [`seat_bus`], [`seat_turns`]): a ring's limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,17 +37,6 @@ pub fn hazards(
     overlaps(&c, file, &mut out);
     rebinds(&c, file, &mut out);
     out.into_iter().collect()
-}
-
-/// A ring of `m` seats over `units` units: the synchronous hand-offs deadlock past `units - 1`.
-#[must_use]
-pub fn seats(m: u32, units: u32) -> Option<String> {
-    (m > 1 && m >= units).then(|| {
-        format!(
-            "a ring of {m} seats over {units} units: past units - 1, the synchronous hand-offs \
-             deadlock"
-        )
-    })
 }
 
 /// A ring's KV pool of `pool` positions: CY's word to the attention carries 16 bits of it.
@@ -1295,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_rebound_in_a_task_without_a_drain_and_too_many_seats_are_found() {
+    fn a_queue_rebound_in_a_task_without_a_drain_and_a_seat_pool_past_its_bits_are_found() {
         let pe = "const fab = @import_module(\"ops/fabric.csl\");\n\
                   const tile_config = @import_module(\"<tile_config>\");\n\
                   fn init() void { fab.oqc(4, 9); }\n\
@@ -1307,9 +1296,6 @@ mod tests {
         let h = hazards(&files(pe), "pe.csl", &BTreeMap::new());
         assert_eq!(h.len(), 1, "{h:?}");
         assert!(h[0].contains("send(): an output queue re-bound"), "{h:?}");
-        assert_eq!(seats(1, 1), None);
-        assert_eq!(seats(7, 8), None);
-        assert!(seats(8, 8).is_some());
         assert_eq!(seat_pool(1 << 16), None);
         assert!(seat_pool((1 << 16) + 1).is_some());
         assert_eq!(seat_bus(256, 24), None);

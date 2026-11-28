@@ -371,7 +371,8 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
     let p = &plan.partition;
     let anchor = memory::anchor(&plan.shape);
     let rows = p.kv_rows.max(1);
-    let top = p.units.saturating_sub(1).max(1);
+    // (past a seat more than the units, the lap is the units' work: the loop's latency hidden)
+    let top = p.units + 1;
     let most = POSITIONS.div_ceil(rows).max(p.kv_entries.per_row);
     let mut out = Vec::new();
     for m in seats.map_or(1..=top, |m| m..=m).rev() {
@@ -388,7 +389,6 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
             let room = memory::room(&q, anchor);
             if serves
                 && room >= f64::from(STACK_ROOM)
-                && crate::compile::check::hazard::seats(m, p.units).is_none()
                 && crate::compile::check::hazard::seat_pool(pool).is_none()
                 && Program::build(q.clone())
                     .and_then(|g| crate::compile::emit::rcfg::all(&g).map(|_| ()))

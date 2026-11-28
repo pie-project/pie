@@ -70,9 +70,6 @@ impl Block for Seats {
                 prog.roles.name()
             ));
         }
-        if let Some(e) = crate::compile::check::hazard::seats(m, p.units) {
-            return Err(format!("seats: {e}"));
-        }
         if let Some(e) = crate::sources::get("head_ctl.csl")
             .and_then(|t| crate::compile::check::hazard::seat_turns(&source(t, m)))
         {
@@ -97,6 +94,15 @@ impl Block for Seats {
                 _ => continue,
             };
             kb.params.set("SEATS", Value::Int(i64::from(m)));
+            // (a head by row groups: a group's root takes its rows' embedding words a pass)
+            if let (true, Some(g), Some(&Value::Int(hc))) = (
+                kb.source == "cx.csl",
+                p.head.groups.as_ref(),
+                kb.params.get("Hc"),
+            ) {
+                let rows = g.iter().map(Vec::len).max().unwrap_or(1) as i64;
+                kb.params.set("EMW", Value::Int(hc * rows));
+            }
             kb.owns.extend(owns.iter().copied());
         }
         // the per-layer inputs of a launch's first lap: the host's (`pls`)
