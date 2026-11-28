@@ -245,18 +245,39 @@ impl<B: Backend> Run<'_, B> {
                 y,
                 z,
                 op: binary,
-            } => kernels_slang::elemwise::pointwise::binary(
-                self.ctx,
-                match binary {
+            } => {
+                let bop = match binary {
                     poem_ir::BinaryOp::Add => kernels_slang::elemwise::pointwise::BinaryOp::Add,
                     poem_ir::BinaryOp::Mul => kernels_slang::elemwise::pointwise::BinaryOp::Mul,
                     poem_ir::BinaryOp::Div => kernels_slang::elemwise::pointwise::BinaryOp::Div,
                     poem_ir::BinaryOp::Mod => kernels_slang::elemwise::pointwise::BinaryOp::Mod,
-                },
-                self.tensor(*x),
-                self.tensor(*y),
-                self.tensor(*z),
-            ),
+                    _ => return Err(kernels_slang::Error::Unsupported { op: op.name() }),
+                };
+                kernels_slang::elemwise::pointwise::binary(
+                    self.ctx,
+                    bop,
+                    self.tensor(*x),
+                    self.tensor(*y),
+                    self.tensor(*z),
+                )
+            }
+            Elemwise::Cast { x, y } => {
+                let src = self.tensor(*x);
+                let dst = self.tensor(*y);
+                if src.dtype == dst.dtype {
+                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
+                    kernels_slang::elemwise::pointwise::cast_f32_to_bf16(self.ctx, src, dst)
+                } else {
+                    Err(kernels_slang::Error::Unsupported { op: op.name() })
+                }
+            }
+            Elemwise::Unary { .. }
+            | Elemwise::Select { .. }
+            | Elemwise::Fill { .. }
+            | Elemwise::Reduce { .. }
+            | Elemwise::Iota { .. }
+            | Elemwise::Peer { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             Elemwise::Act {
                 x,
                 x_out: _,

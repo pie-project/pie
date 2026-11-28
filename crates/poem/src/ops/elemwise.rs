@@ -225,7 +225,7 @@ pub fn residual_add(x: &Value, y: &Value) -> Value {
 }
 
 pub fn copy(x: &Value) -> Value {
-    mul_scalar(0.5, &add(x, x))
+    cast(x, x.dtype())
 }
 
 pub fn add_bias(bias: &Weight, out: &Value) -> Value {
@@ -1012,12 +1012,78 @@ pub fn norm_gate(
     (y, z)
 }
 
+fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
+    if let Some(mut ty) = voxel_meet(x, y) {
+        if op.is_cmp()
+            && let Ty::Tensor { dtype, .. } = &mut ty
+        {
+            *dtype = Dtype::F32;
+        }
+        return ty;
+    }
+    let (
+        Ty::Tensor {
+            shape: sx,
+            dtype: dx,
+        },
+        Ty::Tensor {
+            shape: sy,
+            dtype: dy,
+        },
+    ) = (x.ty(), y.ty())
+    else {
+        panic!("a {op:?}'s operands must be tensors");
+    };
+    let dtype = if op.is_cmp() || *dx == Dtype::F32 || *dy == Dtype::F32 {
+        Dtype::F32
+    } else {
+        assert_eq!(dx, dy, "a {op:?}'s non-f32 operands share a dtype");
+        *dx
+    };
+    let shape = match (sx.as_slice(), sy.as_slice()) {
+        // Exact match
+        (a, b) if a == b => a.to_vec(),
+        // [rows, W] with [rows, G] (G == 1 or W % G == 0)
+        ([rx, Dim::Const(wx)], [ry, Dim::Const(wy)]) if rx == ry => {
+            if *wx == *wy || *wy == 1 || (*wy > 0 && wx % wy == 0) {
+                vec![*rx, Dim::Const(*wx)]
+            } else if *wx == 1 || (*wx > 0 && wy % wx == 0) {
+                vec![*rx, Dim::Const(*wy)]
+            } else {
+                panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
+            }
+        }
+        // [rows, W] with [rows]
+        ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)]) if rx == ry => {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows, W] with [W] or [1] weight row
+        ([rx, Dim::Const(wx)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(wx)])
+            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows, W] with [1, W] or [1, 1] weight row
+        ([rx, Dim::Const(wx)], [Dim::Const(1), Dim::Const(wy)])
+        | ([Dim::Const(1), Dim::Const(wy)], [rx, Dim::Const(wx)])
+            if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        // [rows] with [1] weight scalar
+        ([rx], [Dim::Const(1)]) | ([Dim::Const(1)], [rx]) => vec![*rx],
+        _ => panic!(
+            "cannot broadcast shapes {:?} and {:?} for {op:?}",
+            x.ty(),
+            y.ty()
+        ),
+    };
+    Ty::Tensor { shape, dtype }
+}
+
 fn binary(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Value {
     let r = x.rec();
-    let z = r.fresh(voxel_meet(x, y).unwrap_or_else(|| {
-        assert_eq!(x.ty(), y.ty(), "a {op:?}'s operands share a type");
-        x.ty().clone()
-    }));
+    let z = r.fresh(broadcast_ty(x, y, op));
     r.push(
         Elemwise::Binary {
             x: x.id(),
@@ -1068,6 +1134,298 @@ pub fn div(x: &Value, y: &Value) -> Value {
 /// `x - y·floor(x / y)`, element by element: floored, as Python's `%`.
 pub fn mod_(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Mod)
+}
+
+pub fn sub(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Sub)
+}
+
+pub fn max(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Max)
+}
+
+pub fn min(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Min)
+}
+
+pub fn pow(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Pow)
+}
+
+pub fn gt(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Gt)
+}
+
+pub fn ge(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Ge)
+}
+
+pub fn eq(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Eq)
+}
+
+pub fn ne(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Ne)
+}
+
+pub fn lt(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Lt)
+}
+
+pub fn le(x: &Value, y: &Value) -> Value {
+    binary(x, y, poem_ir::BinaryOp::Le)
+}
+
+/// Lift a declared weight into a broadcastable [`Value`] (no IR node emitted).
+pub fn weight_val(like: &Value, w: &Weight) -> Value {
+    like.rec().weight_value(w)
+}
+
+/// Out-of-place elementwise unary operation.
+pub fn unary(x: &Value, op: poem_ir::UnaryOp) -> Value {
+    let r = x.rec();
+    let y = r.fresh(x.ty().clone());
+    r.push(
+        Elemwise::Unary {
+            x: x.id(),
+            op,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+pub fn exp(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Exp)
+}
+
+pub fn log(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Log)
+}
+
+pub fn recip(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Recip)
+}
+
+pub fn sin(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sin)
+}
+
+pub fn cos(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Cos)
+}
+
+pub fn rsqrt(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Rsqrt)
+}
+
+pub fn erf(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Erf)
+}
+
+pub fn floor(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Floor)
+}
+
+pub fn neg(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Neg)
+}
+
+pub fn abs(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Abs)
+}
+
+pub fn sign(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sign)
+}
+
+pub fn sigmoid(x: &Value) -> Value {
+    unary(x, poem_ir::UnaryOp::Sigmoid)
+}
+
+/// `cond != 0 ? when_true : when_false`, element by element (supports broadcasting).
+pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
+    let r = when_true.rec();
+    let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
+    let out_ty = match (&ab_ty, cond.ty()) {
+        (
+            Ty::Tensor {
+                shape: sab,
+                dtype,
+            },
+            Ty::Tensor { shape: sc, .. },
+        ) => {
+            let shape = match (sab.as_slice(), sc.as_slice()) {
+                ([ra, Dim::Const(wa)], [rc, Dim::Const(wc)])
+                    if ra == rc && *wa == 1 && *wc > 1 =>
+                {
+                    vec![*ra, Dim::Const(*wc)]
+                }
+                _ => sab.clone(),
+            };
+            Ty::Tensor {
+                shape,
+                dtype: *dtype,
+            }
+        }
+        _ => ab_ty,
+    };
+    let y = r.fresh(out_ty);
+    r.push(
+        Elemwise::Select {
+            cond: cond.id(),
+            a: when_true.id(),
+            b: when_false.id(),
+            y: y.id(),
+        },
+        &[cond, when_true, when_false],
+    );
+    y
+}
+
+/// Constant scalar `value` as `[rows(like), 1]` f32 (broadcasts across any width).
+pub fn fill(like: &Value, value: f32) -> Value {
+    fill_width(like, 1, value)
+}
+
+/// Constant scalar `value` as `[rows(like), width]` f32.
+pub fn fill_width(like: &Value, width: u32, value: f32) -> Value {
+    let r = like.rec();
+    let y = r.fresh(tensor(like.rows(), u64::from(width), Dtype::F32));
+    r.push(
+        Elemwise::Fill {
+            like: like.id(),
+            width,
+            value,
+            y: y.id(),
+        },
+        &[like],
+    );
+    y
+}
+
+/// Convert `x` to `dtype` (a real copy when `dtype == x.dtype()`).
+pub fn cast(x: &Value, dtype: Dtype) -> Value {
+    let r = x.rec();
+    let ty = match x.ty() {
+        Ty::Tensor { shape, .. } => Ty::Tensor {
+            shape: shape.clone(),
+            dtype,
+        },
+        other => panic!("cast expects a tensor, got {other:?}"),
+    };
+    let y = r.fresh(ty);
+    r.push(
+        Elemwise::Cast {
+            x: x.id(),
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+/// Reduce `x` along `axis` in f32.
+pub fn reduce(x: &Value, op: poem_ir::ReduceOp, axis: poem_ir::ReduceAxis) -> Value {
+    let r = x.rec();
+    let out_width = match axis {
+        poem_ir::ReduceAxis::Row => 1,
+        poem_ir::ReduceAxis::Head(d) => {
+            assert!(
+                d > 0 && x.width().is_multiple_of(u64::from(d)),
+                "reduce Head({d}) does not divide width {}",
+                x.width()
+            );
+            x.width() / u64::from(d)
+        }
+        poem_ir::ReduceAxis::Stride(s) => {
+            assert!(
+                s > 0 && x.width().is_multiple_of(u64::from(s)),
+                "reduce Stride({s}) does not divide width {}",
+                x.width()
+            );
+            u64::from(s)
+        }
+    };
+    let y = r.fresh(tensor(x.rows(), out_width, Dtype::F32));
+    r.push(
+        Elemwise::Reduce {
+            x: x.id(),
+            op,
+            axis,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+pub fn reduce_sum(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Sum, axis)
+}
+
+pub fn reduce_max(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Max, axis)
+}
+
+pub fn reduce_min(x: &Value, axis: poem_ir::ReduceAxis) -> Value {
+    reduce(x, poem_ir::ReduceOp::Min, axis)
+}
+
+pub fn reduce_sum_row(x: &Value) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_max_row(x: &Value) -> Value {
+    reduce_max(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_min_row(x: &Value) -> Value {
+    reduce_min(x, poem_ir::ReduceAxis::Row)
+}
+
+pub fn reduce_sum_head(x: &Value, head_dim: u32) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Head(head_dim))
+}
+
+pub fn reduce_max_head(x: &Value, head_dim: u32) -> Value {
+    reduce_max(x, poem_ir::ReduceAxis::Head(head_dim))
+}
+
+pub fn reduce_sum_stride(x: &Value, stride: u32) -> Value {
+    reduce_sum(x, poem_ir::ReduceAxis::Stride(stride))
+}
+
+/// Column index `0..width` as f32 (`[rows(like), width]`).
+pub fn iota(like: &Value, width: u32) -> Value {
+    let r = like.rec();
+    let y = r.fresh(tensor(like.rows(), u64::from(width), Dtype::F32));
+    r.push(
+        Elemwise::Iota {
+            like: like.id(),
+            width,
+            y: y.id(),
+        },
+        &[like],
+    );
+    y
+}
+
+/// In-row gather: `y[r, c] = x[r, u32(at[r, c])]`.
+pub fn peer(x: &Value, at: &Value) -> Value {
+    let r = x.rec();
+    assert_eq!(x.rows(), at.rows(), "peer rows match");
+    let y = r.fresh(tensor(x.rows(), at.width(), x.dtype()));
+    r.push(
+        Elemwise::Peer {
+            x: x.id(),
+            at: at.id(),
+            y: y.id(),
+        },
+        &[x, at],
+    );
+    y
 }
 
 pub fn rope_axes(

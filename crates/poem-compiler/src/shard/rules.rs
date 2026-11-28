@@ -4,7 +4,7 @@
 
 use poem_ir::{
     ActFn, Attn, BinaryOp, Collective, Dim, Dtype, Elemwise, Gather, Linear, NormAxis, Operands,
-    Operation, RaggedMask, Shard, Ty, ValueId,
+    Operation, RaggedMask, ReduceAxis, ReduceOp, Shard, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -43,6 +43,10 @@ pub(super) enum Rule {
     /// (over every query head of the model), so the row a rank holds is one
     /// term of a sum, as is the earlier layers' row it adds into.
     Scores,
+    /// A row-axis sum reduction: when its input is split across ranks, each
+    /// rank reduces its local slice and emits `Dist::Partial` (which downstream
+    /// whole consumers reduce with `Collective::AllReduce`).
+    ReduceSum,
 }
 
 /// An op whose `follow` inputs are split by head or channel, every output
@@ -233,12 +237,45 @@ pub(super) fn rule(op: &Operation) -> Rule {
     // splits with them by head or channel.
     if let Operation::Elemwise(Elemwise::Binary { op: binary, .. }) = op {
         return match binary {
-            BinaryOp::Add => Rule::Linear {
+            BinaryOp::Add | BinaryOp::Sub => Rule::Linear {
                 follow: &["x", "y"],
             },
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                Rule::Heads(Heads::of(&["x", "y"], &[]))
-            }
+            BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::Max
+            | BinaryOp::Min
+            | BinaryOp::Pow
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le => Rule::Heads(Heads::of(&["x", "y"], &[])),
+        };
+    }
+    if let Operation::Elemwise(Elemwise::Unary { op: unary, .. }) = op {
+        return match unary {
+            UnaryOp::Neg => Rule::Linear { follow: &["x"] },
+            _ => Rule::Heads(Heads::of(&["x"], &[])),
+        };
+    }
+    if let Operation::Elemwise(Elemwise::Select { .. }) = op {
+        return Rule::Heads(Heads::of(&["cond", "a", "b"], &[]));
+    }
+    if let Operation::Elemwise(Elemwise::Cast { .. }) = op {
+        return Rule::Linear { follow: &["x"] };
+    }
+    if let Operation::Elemwise(Elemwise::Reduce {
+        op: reduce_op,
+        axis,
+        ..
+    }) = op
+    {
+        return match (reduce_op, axis) {
+            (ReduceOp::Sum, ReduceAxis::Row) => Rule::ReduceSum,
+            (_, ReduceAxis::Head(_)) => Rule::Heads(Heads::of(&["x"], &[])),
+            _ => Rule::Whole,
         };
     }
     // A residual add is linear in its two rows; one under a gate reads its
@@ -493,6 +530,29 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 vec![Dist::Whole; outs.len()]
             }
         }
+        Rule::ReduceSum => {
+            at.whole_except(pass, &["x"])?;
+            let x = at.one("x").expect("a reduce reads x");
+            match pass.dist(x)? {
+                Dist::Whole => vec![Dist::Whole; outs.len()],
+                Dist::Partial => {
+                    at.make_whole(pass, x)?;
+                    vec![Dist::Whole; outs.len()]
+                }
+                Dist::Split(blocks) if blocks.iter().all(|b| b.parts == 1) => {
+                    vec![Dist::Whole; outs.len()]
+                }
+                Dist::Split(blocks) if blocks.iter().all(|b| b.parts == u64::from(pass.world)) => {
+                    // Each rank sums its disjoint slice; the result is a partial
+                    // sum across ranks that downstream whole readers AllReduce.
+                    vec![Dist::Partial; outs.len()]
+                }
+                Dist::Split(_) => {
+                    at.make_whole(pass, x)?;
+                    vec![Dist::Whole; outs.len()]
+                }
+            }
+        }
         Rule::Heads(heads) => {
             let follow = heads.follow;
             at.whole_except(pass, follow)?;
@@ -507,19 +567,35 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 .map(|v| pass.dist(*v))
                 .collect::<Result<_, _>>()?;
             let split = held.iter().any(|d| matches!(d, Dist::Split(_)));
-            if split && held.contains(&Dist::Whole) {
+            // Allow broadcasting a Whole scalar (width == 1) alongside Split operands.
+            let non_scalar_whole = followed
+                .iter()
+                .zip(&held)
+                .any(|(v, d)| *d == Dist::Whole && pass.width(*v) != Some(1));
+            if split && non_scalar_whole {
                 return Err(format!("`{}` mixes split and whole values", at.name));
             }
             at.check_state(pass, split, heads.cache)?;
             if split {
                 let whole_kv = heads.cache == Cache::SplitOrWhole && !at.reads_split_cache(pass);
                 at.check_kv_parts(pass, heads.kv)?;
-                let pieces = at.pieces(&held);
+                let split_followed: Vec<ValueId> = followed
+                    .iter()
+                    .zip(&held)
+                    .filter(|(_, d)| matches!(d, Dist::Split(_)))
+                    .map(|(v, _)| *v)
+                    .collect();
+                let split_held: Vec<Dist> = held
+                    .iter()
+                    .filter(|d| matches!(d, Dist::Split(_)))
+                    .cloned()
+                    .collect();
+                let pieces = at.pieces(&split_held);
                 at.scale(pass, heads.scale, !whole_kv)?;
                 at.unpack(&pieces);
                 outs.iter()
                     .enumerate()
-                    .map(|(i, o)| held_like(pass, *o, i, &followed, &held, outs.len()))
+                    .map(|(i, o)| held_like(pass, *o, i, &split_followed, &split_held, outs.len()))
                     .collect::<Result<_, String>>()?
             } else {
                 vec![Dist::Whole; outs.len()]

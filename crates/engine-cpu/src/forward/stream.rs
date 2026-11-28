@@ -710,20 +710,200 @@ impl Run<'_> {
             }
             Elemwise::Binary { x, y, op, z } => {
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
-                let mut out = Vec::with_capacity(xs.v.len());
-                for t in 0..xs.rows {
-                    for (c, &a) in xs.row(t).iter().enumerate() {
-                        let b = ys.v[t * ys.width + if ys.width == 1 { 0 } else { c }];
+                let rows = xs.rows.max(ys.rows);
+                let width = xs.width.max(ys.width);
+                let fetch = |b_rows: usize, b_width: usize, v: &[f32], t: usize, c: usize| -> f32 {
+                    let r = if b_rows == 1 { 0 } else { t };
+                    let col = if b_width == 1 {
+                        0
+                    } else if b_width == width {
+                        c
+                    } else {
+                        c / (width / b_width)
+                    };
+                    v[r * b_width + col]
+                };
+                let mut out = Vec::with_capacity(rows * width);
+                for t in 0..rows {
+                    for c in 0..width {
+                        let a = fetch(xs.rows, xs.width, xs.v, t, c);
+                        let b = fetch(ys.rows, ys.width, ys.v, t, c);
                         out.push(match op {
                             BinaryOp::Add => a + b,
+                            BinaryOp::Sub => a - b,
                             BinaryOp::Mul => a * b,
                             BinaryOp::Div => a / b,
                             BinaryOp::Mod => a - b * (a / b).floor(),
+                            BinaryOp::Max => a.max(b),
+                            BinaryOp::Min => a.min(b),
+                            BinaryOp::Pow => a.powf(b),
+                            BinaryOp::Gt => f32::from(a > b),
+                            BinaryOp::Ge => f32::from(a >= b),
+                            BinaryOp::Eq => f32::from(a == b),
+                            BinaryOp::Ne => f32::from(a != b),
+                            BinaryOp::Lt => f32::from(a < b),
+                            BinaryOp::Le => f32::from(a <= b),
                         });
                     }
                 }
-                let rows = xs.rows;
                 self.put(z, rows, out)
+            }
+            Elemwise::Unary { x, op, y } => {
+                let xs = self.floats(x)?;
+                let out = xs
+                    .v
+                    .iter()
+                    .map(|&v| match op {
+                        poem_ir::UnaryOp::Exp => v.exp(),
+                        poem_ir::UnaryOp::Log => v.ln(),
+                        poem_ir::UnaryOp::Recip => 1.0 / v,
+                        poem_ir::UnaryOp::Sin => v.sin(),
+                        poem_ir::UnaryOp::Cos => v.cos(),
+                        poem_ir::UnaryOp::Sqrt => v.sqrt(),
+                        poem_ir::UnaryOp::Rsqrt => 1.0 / v.sqrt(),
+                        poem_ir::UnaryOp::Tanh => v.tanh(),
+                        poem_ir::UnaryOp::Erf => {
+                            let s = if v < 0.0 { -1.0 } else { 1.0 };
+                            let a = v.abs();
+                            let t = 1.0 / (1.0 + 0.327_591_1 * a);
+                            let poly = ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t
+                                - 0.284_496_74)
+                                * t
+                                + 0.254_829_6)
+                                * t;
+                            s * (1.0 - poly * (-a * a).exp())
+                        }
+                        poem_ir::UnaryOp::Floor => v.floor(),
+                        poem_ir::UnaryOp::Neg => -v,
+                        poem_ir::UnaryOp::Abs => v.abs(),
+                        poem_ir::UnaryOp::Sign => {
+                            if v > 0.0 {
+                                1.0
+                            } else if v < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        poem_ir::UnaryOp::Sigmoid => 1.0 / (1.0 + (-v).exp()),
+                        poem_ir::UnaryOp::Silu => act(ActFn::Silu, v),
+                        poem_ir::UnaryOp::Gelu { tanh } => act(ActFn::Gelu { tanh }, v),
+                    })
+                    .collect();
+                let rows = xs.rows;
+                self.put(y, rows, out)
+            }
+            Elemwise::Select { cond, a, b, y } => {
+                let (cs, as_, bs) = (self.floats(cond)?, self.floats(a)?, self.floats(b)?);
+                let rows = cs.rows.max(as_.rows).max(bs.rows);
+                let width = cs.width.max(as_.width).max(bs.width);
+                let fetch = |b_rows: usize, b_width: usize, v: &[f32], t: usize, c: usize| -> f32 {
+                    let r = if b_rows == 1 { 0 } else { t };
+                    let col = if b_width == 1 {
+                        0
+                    } else if b_width == width {
+                        c
+                    } else {
+                        c / (width / b_width)
+                    };
+                    v[r * b_width + col]
+                };
+                let mut out = Vec::with_capacity(rows * width);
+                for t in 0..rows {
+                    for c in 0..width {
+                        out.push(if fetch(cs.rows, cs.width, cs.v, t, c) != 0.0 {
+                            fetch(as_.rows, as_.width, as_.v, t, c)
+                        } else {
+                            fetch(bs.rows, bs.width, bs.v, t, c)
+                        });
+                    }
+                }
+                self.put(y, rows, out)
+            }
+            Elemwise::Fill {
+                like,
+                width,
+                value,
+                y,
+            } => {
+                let rows = self.floats(like)?.rows;
+                self.put(y, rows, vec![value; rows * width as usize])
+            }
+            Elemwise::Cast { x, y } => {
+                let xs = self.floats(x)?;
+                let rows = xs.rows;
+                let v = xs.v.to_vec();
+                self.put(y, rows, v)
+            }
+            Elemwise::Reduce { x, op, axis, y } => {
+                let xs = self.floats(x)?;
+                let combine = |acc: f32, v: f32| match op {
+                    poem_ir::ReduceOp::Sum => acc + v,
+                    poem_ir::ReduceOp::Max => acc.max(v),
+                    poem_ir::ReduceOp::Min => acc.min(v),
+                };
+                let init = match op {
+                    poem_ir::ReduceOp::Sum => 0.0f32,
+                    poem_ir::ReduceOp::Max => f32::NEG_INFINITY,
+                    poem_ir::ReduceOp::Min => f32::INFINITY,
+                };
+                let mut out = Vec::new();
+                match axis {
+                    poem_ir::ReduceAxis::Row => {
+                        for t in 0..xs.rows {
+                            let acc = xs.row(t).iter().copied().fold(init, combine);
+                            out.push(acc);
+                        }
+                    }
+                    poem_ir::ReduceAxis::Head(d) => {
+                        let d = d as usize;
+                        for t in 0..xs.rows {
+                            for chunk in xs.row(t).chunks_exact(d) {
+                                out.push(chunk.iter().copied().fold(init, combine));
+                            }
+                        }
+                    }
+                    poem_ir::ReduceAxis::Stride(s) => {
+                        let s = s as usize;
+                        let lanes = xs.width / s;
+                        for t in 0..xs.rows {
+                            let row = xs.row(t);
+                            for col in 0..s {
+                                let mut acc = init;
+                                for m in 0..lanes {
+                                    acc = combine(acc, row[m * s + col]);
+                                }
+                                out.push(acc);
+                            }
+                        }
+                    }
+                }
+                let rows = xs.rows;
+                self.put(y, rows, out)
+            }
+            Elemwise::Iota { like, width, y } => {
+                let rows = self.floats(like)?.rows;
+                let w = width as usize;
+                let mut out = Vec::with_capacity(rows * w);
+                for _ in 0..rows {
+                    for c in 0..w {
+                        out.push(c as f32);
+                    }
+                }
+                self.put(y, rows, out)
+            }
+            Elemwise::Peer { x, at, y } => {
+                let (xs, ats) = (self.floats(x)?, self.floats(at)?);
+                let mut out = Vec::with_capacity(ats.v.len());
+                for t in 0..xs.rows {
+                    let row = xs.row(t);
+                    for &idx_f in ats.row(t) {
+                        let idx = (idx_f as usize).min(row.len().saturating_sub(1));
+                        out.push(row[idx]);
+                    }
+                }
+                let rows = xs.rows;
+                self.put(y, rows, out)
             }
             Elemwise::Act {
                 s,

@@ -240,6 +240,19 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
+    /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
+    /// `select`, ...) can read weight rows `[W]` or scalars `[1]` directly.
+    pub fn weight_value(&self, w: &Weight) -> Value {
+        let id = self.weight(w);
+        let ty = self.inner.borrow().values[id.0 as usize].ty.clone();
+        Value {
+            rec: self.clone(),
+            id,
+            over: None,
+            ty,
+        }
+    }
+
     pub fn cache(&self, name: &str) -> ValueId {
         let mut p = self.inner.borrow_mut();
         let index = p

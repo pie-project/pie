@@ -467,6 +467,67 @@ pub enum Elemwise {
         #[output(alias = x)]
         x_out: ValueId,
     },
+    /// `op(x)`, element by element (out-of-place).
+    Unary {
+        #[input]
+        x: ValueId,
+        op: UnaryOp,
+        #[output]
+        y: ValueId,
+    },
+    /// `cond != 0 ? a : b`, element by element (supports broadcasting).
+    Select {
+        #[input]
+        cond: ValueId,
+        #[input]
+        a: ValueId,
+        #[input]
+        b: ValueId,
+        #[output]
+        y: ValueId,
+    },
+    /// Constant scalar `value` broadcast to `[rows(like), width]` f32.
+    Fill {
+        #[input]
+        like: ValueId,
+        width: u32,
+        value: f32,
+        #[output(F32)]
+        y: ValueId,
+    },
+    /// Convert `x` to `y`'s dtype (a lossless copy when `y.dtype == x.dtype`).
+    Cast {
+        #[input]
+        x: ValueId,
+        #[output]
+        y: ValueId,
+    },
+    /// Reduce `x` along `axis` in f32.
+    Reduce {
+        #[input]
+        x: ValueId,
+        op: ReduceOp,
+        axis: ReduceAxis,
+        #[output(F32)]
+        y: ValueId,
+    },
+    /// Column index `0..width` as f32 (`[rows(like), width]`).
+    Iota {
+        #[input]
+        like: ValueId,
+        width: u32,
+        #[output(F32)]
+        y: ValueId,
+    },
+    /// In-row gather: `y[r, c] = x[r, u32(at[r, c])]`.
+    Peer {
+        #[input]
+        x: ValueId,
+        #[input]
+        at: ValueId,
+        #[output]
+        y: ValueId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -495,13 +556,78 @@ pub struct GateHeads {
 }
 
 /// What an [`Elemwise::Binary`] computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinaryOp {
     Add,
+    Sub,
     Mul,
     Div,
     /// `x - y·floor(x / y)`: floored, the sign of `y`, as Python's `%`.
     Mod,
+    Max,
+    Min,
+    Pow,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+}
+
+impl BinaryOp {
+    #[must_use]
+    pub const fn is_cmp(self) -> bool {
+        matches!(
+            self,
+            BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+        )
+    }
+}
+
+/// What an [`Elemwise::Unary`] computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnaryOp {
+    Exp,
+    Log,
+    Recip,
+    Sin,
+    Cos,
+    Sqrt,
+    Rsqrt,
+    Tanh,
+    Erf,
+    Floor,
+    Neg,
+    Abs,
+    Sign,
+    Sigmoid,
+    Silu,
+    Gelu { tanh: bool },
+}
+
+/// What an [`Elemwise::Reduce`] combines with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReduceOp {
+    Sum,
+    Max,
+    Min,
+}
+
+/// Which runs of a row an [`Elemwise::Reduce`] reduces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReduceAxis {
+    /// Whole row `[rows, W] -> [rows, 1]`.
+    Row,
+    /// Contiguous heads of `d` columns `[rows, W] -> [rows, W / d]`.
+    Head(u32),
+    /// Strided lanes of stride `s` (`[rows, M*s] -> [rows, s]`, reducing across `M`).
+    Stride(u32),
 }
 
 /// The function an [`Elemwise::Act`] applies.

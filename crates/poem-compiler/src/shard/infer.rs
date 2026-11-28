@@ -683,6 +683,13 @@ impl<'r, 't> Walk<'r, 't> {
                     })
                     .collect()
             }
+            Rule::ReduceSum => {
+                let out = match field("x").first().map(|x| self.held(*x)) {
+                    Some(Held::Split(origins)) => Held::Partial(origins),
+                    _ => Held::Whole,
+                };
+                vec![out; outs.len()]
+            }
         };
         for (o, h) in outs.into_iter().zip(held) {
             self.held[o.0 as usize] = Some(h);

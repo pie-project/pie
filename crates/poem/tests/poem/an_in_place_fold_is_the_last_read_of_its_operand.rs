@@ -121,20 +121,12 @@ fn the_same_stack_folding_onto_a_copy_traces() {
             }
         }
     }
-    let adds = plan
+    let copies = plan
         .nodes
         .iter()
-        .filter(|n| {
-            matches!(
-                &n.op,
-                Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Add,
-                    ..
-                })
-            )
-        })
+        .filter(|n| matches!(&n.op, Operation::Elemwise(Elemwise::Cast { .. })))
         .count();
-    assert_eq!(adds, BLOCKS, "one copy a block");
+    assert_eq!(copies, BLOCKS, "one copy a block");
 }
 
 fn two_arms_of_one_split_fold_one_rectangle_on_disjoint_rows() {

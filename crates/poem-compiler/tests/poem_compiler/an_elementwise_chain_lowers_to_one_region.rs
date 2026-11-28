@@ -443,3 +443,88 @@ fn every_catalog_chain_has_a_body() {
     assert!(formed > 0, "the catalog forms chains");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Pure-math RMSNorm and Hadamard butterfly written purely in M9b basic
+/// primitives (`cast`, `mul`, `reduce`, `fill`, `rsqrt`, `iota`, `peer`,
+/// `select`, `weight_val`) each lower into ONE schedulable `kernels-ir` Region.
+#[test]
+fn m9_basis_rmsnorm_and_hadamard_lower_to_one_region() {
+    use poem::ops::elemwise;
+    use poem::pattern::template;
+    use poem_ir::{Dtype, ReduceAxis};
+
+    // 1. Pure-math RMSNorm (f32 accumulation, weight-row broadcast, bf16 out)
+    let rms_trace = template(|p| {
+        let x = p.rows("x", 64);
+        let w = elemwise::weight_val(&x, &p.weight("w", [64]));
+        let xf = elemwise::cast(&x, Dtype::F32);
+        let sq = elemwise::mul(&xf, &xf);
+        let ss = elemwise::reduce_sum(&sq, ReduceAxis::Row);
+        let inv_n = elemwise::fill(&x, 1.0 / 64.0);
+        let eps = elemwise::fill(&x, 1e-6);
+        let ms = elemwise::add(&elemwise::mul(&ss, &inv_n), &eps);
+        let r = elemwise::rsqrt(&ms);
+        let y_f32 = elemwise::mul(&elemwise::mul(&xf, &r), &w);
+        let y = elemwise::cast(&y_f32, Dtype::Bf16);
+        p.export("y", &y);
+    })
+    .trace;
+    let rms_chains = chains(&rms_trace, SERVES);
+    assert_eq!(
+        rms_chains.len(),
+        1,
+        "pure-math RMSNorm must fuse into 1 Region"
+    );
+    assert_eq!(
+        rms_chains[0].nodes.len(),
+        rms_trace.nodes.len(),
+        "every RMSNorm basis op must join the single Region"
+    );
+    schedule(&rms_chains[0].region).expect("pure-math RMSNorm Region schedules");
+
+    // 2. Pure-math Hadamard butterfly stages (block=16, 4 stages via iota+peer+select)
+    let had_trace = template(|p| {
+        let x = p.rows("x", 64);
+        let mut h = elemwise::cast(&x, Dtype::F32);
+        for k in 0..4u32 {
+            let cols = elemwise::iota(&h, 64);
+            let two = elemwise::fill(&h, 2.0);
+            let zero = elemwise::fill(&h, 0.0);
+            let stride = elemwise::fill(&h, (1u32 << k) as f32);
+            let parity = elemwise::mod_(&elemwise::floor(&elemwise::div(&cols, &stride)), &two);
+            let is_even = elemwise::eq(&parity, &zero);
+            let mate_idx = elemwise::select(
+                &is_even,
+                &elemwise::add(&cols, &stride),
+                &elemwise::sub(&cols, &stride),
+            );
+            let mate = elemwise::peer(&h, &mate_idx);
+            h = elemwise::select(
+                &is_even,
+                &elemwise::add(&h, &mate),
+                &elemwise::sub(&mate, &h),
+            );
+        }
+        let norm = elemwise::fill(&h, 1.0 / 4.0);
+        let y = elemwise::cast(&elemwise::mul(&h, &norm), Dtype::Bf16);
+        p.export("y", &y);
+    })
+    .trace;
+    let had_chains = chains(&had_trace, SERVES);
+    assert!(
+        !had_chains.is_empty(),
+        "pure-math 4-stage Hadamard must lower into schedulable Regions"
+    );
+    let mut covered_had = vec![false; had_trace.nodes.len()];
+    for chain in &had_chains {
+        schedule(&chain.region).expect("each Hadamard butterfly Region schedules");
+        for &n in &chain.nodes {
+            covered_had[n as usize] = true;
+        }
+    }
+    assert!(
+        covered_had.iter().all(|&c| c),
+        "every Hadamard butterfly op must be covered by loop-floor Regions (chains={})",
+        had_chains.len()
+    );
+}

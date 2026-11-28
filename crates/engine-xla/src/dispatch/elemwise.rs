@@ -522,21 +522,322 @@ impl Run<'_> {
                 y,
                 z,
                 op: binary,
-            } => {
-                let combine = match binary {
-                    poem_ir::BinaryOp::Add => elemwise::act::add,
-                    poem_ir::BinaryOp::Mul => elemwise::act::mul,
-                    poem_ir::BinaryOp::Div => elemwise::act::div,
-                    poem_ir::BinaryOp::Mod => elemwise::act::modulo,
+            } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::{Cmp, Elem};
+                let x_v = l.read(self.tensor(*x))?.val;
+                let y_v = l.read(self.tensor(*y))?.val;
+                let o_z = self.tensor(*z);
+                let land = o_z.landing();
+                let (rows, width) = (i64::from(land.rows), i64::from(land.width));
+                let target_elem = match land.dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    poem_ir::Dtype::I32 => Elem::I32,
+                    poem_ir::Dtype::U32 => Elem::U32,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
                 };
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(self.tensor(*x))?;
-                    let y_v = l.read(self.tensor(*y))?;
-                    let o_z = self.tensor(*z);
-                    let v = combine(l.f(), x_v, y_v, o_z.landing())?;
-                    l.land(o_z, v)
-                })
-            }
+                let bcast = |f: &mut kernels_xla::hlo::Func, v: kernels_xla::hlo::Val| -> Result<kernels_xla::hlo::Val, kernels_xla::Error> {
+                    let v = f.convert(v, Elem::F32);
+                    let d = f.dims(v).to_vec();
+                    if d == [rows, width] {
+                        Ok(v)
+                    } else if d == [rows, 1] {
+                        let s = f.reshape(v, &[rows])?;
+                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
+                    } else if d == [rows] {
+                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
+                    } else if d == [width] {
+                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
+                    } else if d == [1, width] {
+                        let s = f.reshape(v, &[width])?;
+                        f.broadcast(s, &[rows, width], &[1]).map_err(Into::into)
+                    } else if d == [1] || d == [1, 1] {
+                        let s = f.reshape(v, &[])?;
+                        f.splat(s, &[rows, width]).map_err(Into::into)
+                    } else if d.len() == 2 && d[0] == rows && d[1] > 0 && width % d[1] == 0 {
+                        let g = d[1];
+                        let rep = width / g;
+                        let r = f.reshape(v, &[rows, g, 1])?;
+                        let b = f.broadcast(r, &[rows, g, rep], &[0, 1])?;
+                        f.reshape(b, &[rows, width]).map_err(Into::into)
+                    } else {
+                        Err(kernels_xla::Error::Unsupported { op: op.name() })
+                    }
+                };
+                let a = bcast(l.f(), x_v)?;
+                let b = bcast(l.f(), y_v)?;
+                let res = match binary {
+                    poem_ir::BinaryOp::Add => l.f().add(a, b)?,
+                    poem_ir::BinaryOp::Sub => l.f().sub(a, b)?,
+                    poem_ir::BinaryOp::Mul => l.f().mul(a, b)?,
+                    poem_ir::BinaryOp::Div => l.f().div(a, b)?,
+                    poem_ir::BinaryOp::Mod => {
+                        let q = l.f().div(a, b)?;
+                        let fl = l.f().floor(q);
+                        let prod = l.f().mul(fl, b)?;
+                        l.f().sub(a, prod)?
+                    }
+                    poem_ir::BinaryOp::Max => l.f().max(a, b)?,
+                    poem_ir::BinaryOp::Min => l.f().min(a, b)?,
+                    poem_ir::BinaryOp::Pow => l.f().pow(a, b)?,
+                    poem_ir::BinaryOp::Gt => {
+                        let p = l.f().compare(Cmp::Gt, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                    poem_ir::BinaryOp::Ge => {
+                        let p = l.f().compare(Cmp::Ge, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                    poem_ir::BinaryOp::Eq => {
+                        let p = l.f().compare(Cmp::Eq, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                    poem_ir::BinaryOp::Ne => {
+                        let p = l.f().compare(Cmp::Ne, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                    poem_ir::BinaryOp::Lt => {
+                        let p = l.f().compare(Cmp::Lt, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                    poem_ir::BinaryOp::Le => {
+                        let p = l.f().compare(Cmp::Le, a, b)?;
+                        l.f().convert(p, Elem::F32)
+                    }
+                };
+                let out = l.f().convert(res, target_elem);
+                l.land(o_z, out)
+            }),
+            Elemwise::Unary { x, op: uop, y } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::Elem;
+                let x_op = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let land = o_y.landing();
+                let target_elem = match land.dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                };
+                let f = l.f();
+                let xf = f.convert(x_op.val, Elem::F32);
+                let res = match uop {
+                    poem_ir::UnaryOp::Exp => f.exp(xf),
+                    poem_ir::UnaryOp::Log => f.log(xf),
+                    poem_ir::UnaryOp::Recip => {
+                        let one = f.like_f(xf, 1.0);
+                        f.div(one, xf)?
+                    }
+                    poem_ir::UnaryOp::Sin => f.sin(xf),
+                    poem_ir::UnaryOp::Cos => f.cos(xf),
+                    poem_ir::UnaryOp::Sqrt => f.sqrt(xf),
+                    poem_ir::UnaryOp::Rsqrt => f.rsqrt(xf),
+                    poem_ir::UnaryOp::Tanh => f.tanh(xf),
+                    poem_ir::UnaryOp::Erf => f.erf(xf)?,
+                    poem_ir::UnaryOp::Floor => f.floor(xf),
+                    poem_ir::UnaryOp::Neg => f.neg(xf),
+                    poem_ir::UnaryOp::Abs => f.abs(xf),
+                    poem_ir::UnaryOp::Sign => f.sign(xf),
+                    poem_ir::UnaryOp::Sigmoid => {
+                        let neg = f.neg(xf);
+                        let e = f.exp(neg);
+                        let one = f.like_f(xf, 1.0);
+                        let den = f.add(one, e)?;
+                        f.div(one, den)?
+                    }
+                    poem_ir::UnaryOp::Silu => {
+                        let neg = f.neg(xf);
+                        let e = f.exp(neg);
+                        let one = f.like_f(xf, 1.0);
+                        let den = f.add(one, e)?;
+                        let s = f.div(one, den)?;
+                        f.mul(xf, s)?
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh: true } => {
+                        elemwise::act::gelu_tanh(f, x_op, land)?
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh: false } => {
+                        let inv_s2 = f.like_f(xf, core::f64::consts::FRAC_1_SQRT_2);
+                        let half = f.like_f(xf, 0.5);
+                        let one = f.like_f(xf, 1.0);
+                        let sc = f.mul(xf, inv_s2)?;
+                        let e = f.erf(sc)?;
+                        let p = f.add(one, e)?;
+                        let ht = f.mul(half, xf)?;
+                        f.mul(ht, p)?
+                    }
+                };
+                let out = f.convert(res, target_elem);
+                l.land(o_y, out)
+            }),
+            Elemwise::Select { cond, a, b, y } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::{Cmp, Elem};
+                let c_v = l.read(self.tensor(*cond))?.val;
+                let a_v = l.read(self.tensor(*a))?.val;
+                let b_v = l.read(self.tensor(*b))?.val;
+                let o_y = self.tensor(*y);
+                let land = o_y.landing();
+                let (rows, width) = (i64::from(land.rows), i64::from(land.width));
+                let target_elem = match land.dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                };
+                let bcast = |f: &mut kernels_xla::hlo::Func, v: kernels_xla::hlo::Val| -> Result<kernels_xla::hlo::Val, kernels_xla::Error> {
+                    let v = f.convert(v, Elem::F32);
+                    let d = f.dims(v).to_vec();
+                    if d == [rows, width] {
+                        Ok(v)
+                    } else if d == [rows, 1] {
+                        let s = f.reshape(v, &[rows])?;
+                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
+                    } else if d == [rows] {
+                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
+                    } else if d == [width] {
+                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
+                    } else if d == [1] || d == [1, 1] {
+                        let s = f.reshape(v, &[])?;
+                        f.splat(s, &[rows, width]).map_err(Into::into)
+                    } else {
+                        Err(kernels_xla::Error::Unsupported { op: op.name() })
+                    }
+                };
+                let cf = bcast(l.f(), c_v)?;
+                let af = bcast(l.f(), a_v)?;
+                let bf = bcast(l.f(), b_v)?;
+                let zero = l.f().like_f(cf, 0.0);
+                let pred = l.f().compare(Cmp::Ne, cf, zero)?;
+                let res = l.f().select(pred, af, bf)?;
+                let out = l.f().convert(res, target_elem);
+                l.land(o_y, out)
+            }),
+            Elemwise::Fill {
+                like: _,
+                width: _,
+                value,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::Elem;
+                let o_y = self.tensor(*y);
+                let land = o_y.landing();
+                let target_elem = match land.dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                };
+                let v = l.f().const_f(
+                    target_elem,
+                    f64::from(*value),
+                    &[i64::from(land.rows), i64::from(land.width)],
+                );
+                l.land(o_y, v)
+            }),
+            Elemwise::Cast { x, y } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::Elem;
+                let x_v = l.read(self.tensor(*x))?.val;
+                let o_y = self.tensor(*y);
+                let target_elem = match o_y.landing().dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    poem_ir::Dtype::I32 => Elem::I32,
+                    poem_ir::Dtype::U32 => Elem::U32,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                };
+                let v = l.f().convert(x_v, target_elem);
+                l.land(o_y, v)
+            }),
+            Elemwise::Reduce {
+                x,
+                op: rop,
+                axis,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::{Elem, Fold};
+                let x_v = l.read(self.tensor(*x))?.val;
+                let o_y = self.tensor(*y);
+                let f = l.f();
+                let xf = f.convert(x_v, Elem::F32);
+                let [rows, width] = *f.dims(xf) else {
+                    return Err(kernels_xla::Error::Unsupported { op: op.name() });
+                };
+                let fold = match rop {
+                    poem_ir::ReduceOp::Sum => Fold::Sum,
+                    poem_ir::ReduceOp::Max => Fold::Max,
+                    poem_ir::ReduceOp::Min => Fold::Min,
+                };
+                let res = match axis {
+                    poem_ir::ReduceAxis::Row => {
+                        let r = f.reduce(xf, &[1], fold)?;
+                        f.reshape(r, &[rows, 1])?
+                    }
+                    poem_ir::ReduceAxis::Head(d) => {
+                        let hd = i64::from(*d);
+                        let heads = width / hd;
+                        let s = f.reshape(xf, &[rows, heads, hd])?;
+                        f.reduce(s, &[2], fold)?
+                    }
+                    poem_ir::ReduceAxis::Stride(s) => {
+                        let st = i64::from(*s);
+                        let lanes = width / st;
+                        let sh = f.reshape(xf, &[rows, lanes, st])?;
+                        f.reduce(sh, &[1], fold)?
+                    }
+                };
+                l.land(o_y, res)
+            }),
+            Elemwise::Iota {
+                like: _,
+                width: _,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::Elem;
+                let o_y = self.tensor(*y);
+                let land = o_y.landing();
+                let i = l
+                    .f()
+                    .iota(Elem::I32, &[i64::from(land.rows), i64::from(land.width)], 1);
+                let v = l.f().convert(i, Elem::F32);
+                l.land(o_y, v)
+            }),
+            Elemwise::Peer { x, at, y } => crate::lower::lower(self.ctx(), |l| {
+                use kernels_xla::hlo::{Elem, GatherDims};
+                let x_v = l.read(self.tensor(*x))?.val;
+                let at_v = l.read(self.tensor(*at))?.val;
+                let o_y = self.tensor(*y);
+                let f = l.f();
+                let [rows, out_w] = *f.dims(at_v) else {
+                    return Err(kernels_xla::Error::Unsupported { op: op.name() });
+                };
+                let col_idx = f.convert(at_v, Elem::I32);
+                let row_idx = f.iota(Elem::I32, &[rows, out_w], 0);
+                let r_exp = f.reshape(row_idx, &[rows, out_w, 1])?;
+                let c_exp = f.reshape(col_idx, &[rows, out_w, 1])?;
+                let coords = f.concat(&[r_exp, c_exp], 2)?;
+                let gathered = f.gather(
+                    x_v,
+                    coords,
+                    &GatherDims {
+                        offset_dims: vec![],
+                        collapsed_slice_dims: vec![0, 1],
+                        start_index_map: vec![0, 1],
+                        index_vector_dim: 2,
+                        ..GatherDims::default()
+                    },
+                    &[1, 1],
+                )?;
+                let target_elem = match o_y.landing().dtype {
+                    poem_ir::Dtype::F32 => Elem::F32,
+                    poem_ir::Dtype::Bf16 => Elem::Bf16,
+                    poem_ir::Dtype::F16 => Elem::F16,
+                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                };
+                let out = f.convert(gathered, target_elem);
+                l.land(o_y, out)
+            }),
             Elemwise::RopeAxes {
                 x,
                 positions,

@@ -17,7 +17,8 @@ pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
     ActFn, BinaryOp, Bounds, Elemwise, GateActivation, GateHeads, ModulateForm, MropeForm,
-    NormAxis, NormNext, NormWeight, ResidualGate, RopeForm, RopeFreqs, Turn, Yarn,
+    NormAxis, NormNext, NormWeight, ReduceAxis, ReduceOp, ResidualGate, RopeForm, RopeFreqs, Turn,
+    UnaryOp, Yarn,
 };
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};

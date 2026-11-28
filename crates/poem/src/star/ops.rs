@@ -4,6 +4,11 @@
 //! Every op and `Input` method a package can spell the arguments and
 //! result of. Not bound:
 //! `conv::grid`
+//! `elemwise::unary`
+//! `elemwise::reduce`
+//! `elemwise::reduce_sum`
+//! `elemwise::reduce_max`
+//! `elemwise::reduce_min`
 
 use crate::ops;
 use crate::star::bind::spelled::*;
@@ -2139,6 +2144,400 @@ pub(crate) static OPS: &[Op] = &[
             let x: Value = a.next()?;
             let y: Value = a.next()?;
             result(heap, dsl("elemwise.mod", || ops::elemwise::mod_(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sub",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.sub", || ops::elemwise::sub(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "max",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.max", || ops::elemwise::max(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "min",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.min", || ops::elemwise::min(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "pow",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.pow", || ops::elemwise::pow(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "gt",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.gt", || ops::elemwise::gt(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "ge",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.ge", || ops::elemwise::ge(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "eq",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.eq", || ops::elemwise::eq(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "ne",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.ne", || ops::elemwise::ne(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "lt",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.lt", || ops::elemwise::lt(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "le",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let y: Value = a.next()?;
+            result(heap, dsl("elemwise.le", || ops::elemwise::le(&x, &y))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "weight_val",
+        params: &["like", "w"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let w: Weight = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.weight_val", || {
+                    ops::elemwise::weight_val(&like, &w)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "exp",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.exp", || ops::elemwise::exp(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "log",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.log", || ops::elemwise::log(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "recip",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.recip", || ops::elemwise::recip(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sin",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.sin", || ops::elemwise::sin(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "cos",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.cos", || ops::elemwise::cos(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "rsqrt",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.rsqrt", || ops::elemwise::rsqrt(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "erf",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.erf", || ops::elemwise::erf(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "floor",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.floor", || ops::elemwise::floor(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "neg",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.neg", || ops::elemwise::neg(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "abs",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.abs", || ops::elemwise::abs(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sign",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.sign", || ops::elemwise::sign(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "sigmoid",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.sigmoid", || ops::elemwise::sigmoid(&x))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "select",
+        params: &["cond", "when_true", "when_false"],
+        call: |a, heap| {
+            let cond: Value = a.next()?;
+            let when_true: Value = a.next()?;
+            let when_false: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.select", || {
+                    ops::elemwise::select(&cond, &when_true, &when_false)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "fill",
+        params: &["like", "value"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let value: f32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.fill", || ops::elemwise::fill(&like, value))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "fill_width",
+        params: &["like", "width", "value"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let width: u32 = a.next()?;
+            let value: f32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.fill_width", || {
+                    ops::elemwise::fill_width(&like, width, value)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "cast",
+        params: &["x", "dtype"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let dtype: Dtype = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.cast", || ops::elemwise::cast(&x, dtype))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_row", || {
+                    ops::elemwise::reduce_sum_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_max_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_max_row", || {
+                    ops::elemwise::reduce_max_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_min_row",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_min_row", || {
+                    ops::elemwise::reduce_min_row(&x)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_head",
+        params: &["x", "head_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_head", || {
+                    ops::elemwise::reduce_sum_head(&x, head_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_max_head",
+        params: &["x", "head_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_max_head", || {
+                    ops::elemwise::reduce_max_head(&x, head_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "reduce_sum_stride",
+        params: &["x", "stride"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let stride: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.reduce_sum_stride", || {
+                    ops::elemwise::reduce_sum_stride(&x, stride)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "iota",
+        params: &["like", "width"],
+        call: |a, heap| {
+            let like: Value = a.next()?;
+            let width: u32 = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.iota", || ops::elemwise::iota(&like, width))?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "peer",
+        params: &["x", "at"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let at: Value = a.next()?;
+            result(heap, dsl("elemwise.peer", || ops::elemwise::peer(&x, &at))?)
         },
     },
     Op {

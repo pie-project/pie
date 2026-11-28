@@ -382,6 +382,7 @@ impl Run<'_> {
                     poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
                     poem_ir::BinaryOp::Div => elemwise::pointwise::div,
                     poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
+                    _ => return Err(kernels_metal::Error::Unsupported { op: op.name() }),
                 };
                 f(
                     self.ctx(),
@@ -390,6 +391,23 @@ impl Run<'_> {
                     self.tensor(*z)?,
                 )
             }
+            Elemwise::Cast { x, y } => {
+                let src = self.tensor(*x)?;
+                let dst = self.tensor(*y)?;
+                if src.dtype == dst.dtype {
+                    kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
+                    elemwise::pointwise::cast_f32_to_bf16(self.ctx(), src, dst)
+                } else {
+                    Err(kernels_metal::Error::Unsupported { op: op.name() })
+                }
+            }
+            Elemwise::Unary { .. }
+            | Elemwise::Select { .. }
+            | Elemwise::Fill { .. }
+            | Elemwise::Reduce { .. }
+            | Elemwise::Iota { .. }
+            | Elemwise::Peer { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,

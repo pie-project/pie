@@ -915,6 +915,7 @@ impl Run<'_> {
                     poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
                     poem_ir::BinaryOp::Div => elemwise::pointwise::div,
                     poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
+                    _ => return Err(kernels_cuda::Error::Unsupported { op: op.name() }),
                 };
                 f(
                     self.ctx(),
@@ -923,6 +924,25 @@ impl Run<'_> {
                     &mut self.tensor(*z),
                 )
             }
+            Elemwise::Cast { x, y } => {
+                let src = self.tensor(*x);
+                let mut dst = self.tensor(*y);
+                if src.dtype == dst.dtype {
+                    kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                } else if src.dtype == poem_ir::Dtype::F32
+                    && matches!(dst.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16)
+                {
+                    kernels_cuda::linear::cast::cast_fp32_to(self.ctx(), src, &mut dst)
+                } else {
+                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                }
+            }
+            Elemwise::Unary { .. }
+            | Elemwise::Select { .. }
+            | Elemwise::Fill { .. }
+            | Elemwise::Reduce { .. }
+            | Elemwise::Iota { .. }
+            | Elemwise::Peer { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,
