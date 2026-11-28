@@ -87,6 +87,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::standardize(),
             rules::snake(),
             rules::ple_gate(),
+            rules::hc_rmsnorm_f32(),
+            rules::hc_collapse(),
         ]
     });
 

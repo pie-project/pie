@@ -1381,30 +1381,6 @@ impl Run<'_> {
                 l.land(o_x, v)
             }),
 
-            Elemwise::HcRmsnormF32 { streams, eps, y } => crate::lower::lower(self.ctx(), |l| {
-                let streams_v = l.read(self.tensor(*streams))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::rmsnorm_f32(l.f(), streams_v, *eps, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Elemwise::HcProject {
-                normed,
-                weight,
-                stream_count,
-                mixes,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let normed_v = l.read(self.tensor(*normed))?;
-                let hc_fn_v = l.read(self.tensor(*weight))?;
-                let o_mixes = self.tensor(*mixes);
-                let v = elemwise::hc::project(
-                    l.f(),
-                    normed_v,
-                    hc_fn_v,
-                    *stream_count,
-                    o_mixes.landing(),
-                )?;
-                l.land(o_mixes, v)
-            }),
             // The independent form (no combine) is landed on CUDA alone.
             Elemwise::HcGates {
                 normed,
@@ -1446,32 +1422,6 @@ impl Run<'_> {
                 l.land(o_comb_mix, v1)?;
                 l.land(o_x, v2)?;
                 Ok(())
-            }),
-            Elemwise::HcCollapse {
-                mixes,
-                streams,
-                scale,
-                base,
-                stream_count,
-                hc_eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let mixes_v = l.read(self.tensor(*mixes))?;
-                let streams_v = l.read(self.tensor(*streams))?;
-                let scale_v = l.read(self.tensor(*scale))?;
-                let base_v = l.read(self.tensor(*base))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::collapse(
-                    l.f(),
-                    mixes_v,
-                    streams_v,
-                    scale_v,
-                    base_v,
-                    *stream_count,
-                    *hc_eps,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
             }),
             Elemwise::HcFold {
                 x,

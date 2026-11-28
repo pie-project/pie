@@ -284,18 +284,37 @@ impl Run<'_> {
                 logits: false,
                 ..
             } if self.tensor(*act).dtype == Dtype::F32 => {
+                let act_t = self.tensor(*act);
+                let mut y_t = self.tensor(*y);
                 let weight = self.dense_or_decoded(
                     "linear.matmul",
                     *w,
-                    self.tensor(*y).width,
-                    self.tensor(*act).width,
+                    y_t.width,
+                    act_t.width,
                 )?;
+                if y_t.dtype == Dtype::F32
+                    && weight.dtype == Dtype::F32
+                    && let Some(streams) = (1..=kernels_cuda::elemwise::hc::MAX_HC_MULT)
+                        .find(|&m| {
+                            weight.rows == 2 * m + m * m
+                                || weight.rows == 2 * m
+                                || weight.rows == m
+                        })
+                {
+                    return kernels_cuda::elemwise::hc_project::project(
+                        self.ctx(),
+                        act_t,
+                        weight,
+                        streams,
+                        &mut y_t,
+                    );
+                }
                 linear::lane_gemm::act_x_wt(
                     self.ctx(),
                     "linear.matmul",
-                    self.tensor(*act),
+                    act_t,
                     weight,
-                    &mut self.tensor(*y),
+                    &mut y_t,
                 )
             }
             Linear::Matmul {

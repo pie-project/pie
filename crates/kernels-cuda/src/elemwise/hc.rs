@@ -11,7 +11,7 @@ const HC: &str = "elemwise/hc.cu";
 
 const BLOCK: u32 = 256;
 
-pub(crate) const MAX_HC_MULT: u32 = 8;
+pub const MAX_HC_MULT: u32 = 8;
 
 fn stream_fan(op: &'static str, wide: u32, hidden: u32) -> Result<u32, Error> {
     nonzero(op, "the hidden width", hidden)?;

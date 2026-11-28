@@ -12,11 +12,12 @@ use poem_compiler::fuse::rules;
 use poem_ir::{Operands, Trace};
 
 /// The hyper-connection rules CUDA forms.
-const HC: [&str; 4] = [
+const HC: [&str; 5] = [
     "fused.hc_fold_pre",
     "fused.hc_pre",
     "fused.hc_prenorm_project",
     "fused.hc_gates_norm",
+    "fused.hc_collapse",
 ];
 
 fn fuse(trace: Trace) -> (Trace, poem_ir::Piepack) {
@@ -149,8 +150,10 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     // The last fold's streams collapse into one row: projected, not gated.
     let last = template(|p| {
         let streams = fold(p, &p.rows("streams", 256));
+        let normed = elemwise::hc_rmsnorm_f32(&streams, 1e-6);
+        let head = elemwise::hc_project(&normed, &p.weight("head", [4, 256]), 4);
         elemwise::hc_collapse(
-            &mixes(p, &streams, "head"),
+            &head,
             &streams,
             &p.weight("head_scale", [1]),
             &p.weight("head_base", [4]),
@@ -165,7 +168,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         [
             "elemwise.hc_fold",
             "fused.hc_prenorm_project",
-            "elemwise.hc_collapse"
+            "fused.hc_collapse"
         ]
     );
 

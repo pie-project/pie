@@ -20,7 +20,7 @@ use poem_ir::{
 };
 
 #[cfg(not(feature = "rocm"))]
-use super::custom::{NormRopeLastAppendSpec, NormRopeTailSpec};
+use super::custom::{HcNormSpec, HcProjectSpec, NormRopeLastAppendSpec, NormRopeTailSpec};
 use crate::run::Run;
 
 impl Run<'_> {
@@ -519,17 +519,18 @@ impl Run<'_> {
                 }
             }
             "fused.hc_prenorm_project" => {
-                if let [
-                    Node {
-                        op: Operation::Elemwise(norm @ Elemwise::HcRmsnormF32 { .. }),
-                        ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(project @ Elemwise::HcProject { .. }),
-                        ..
-                    },
-                ] = nodes
+                if nodes.len() == 10
+                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
+                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
+                    && normed == norm.y
+                    && let Some(stream_count) = infer_hc_stream_count(self.tensor(weight).rows)
                 {
+                    let project = HcProjectSpec {
+                        normed,
+                        weight,
+                        stream_count,
+                        mixes,
+                    };
                     self.hc_prenorm_project(norm, project)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -570,54 +571,54 @@ impl Run<'_> {
                 }
             }
             "fused.hc_pre" => {
-                if let [
-                    Node {
-                        op: Operation::Elemwise(norm @ Elemwise::HcRmsnormF32 { .. }),
+                if nodes.len() == 12
+                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
+                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
+                    && normed == norm.y
+                    && let Node {
+                        op: Operation::Elemwise(gates @ Elemwise::HcGates { stream_count, .. }),
                         ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(project @ Elemwise::HcProject { .. }),
-                        ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(gates @ Elemwise::HcGates { .. }),
-                        ..
-                    },
-                    Node {
+                    } = &nodes[10]
+                    && let Node {
                         op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    },
-                ] = nodes
+                    } = &nodes[11]
                 {
+                    let project = HcProjectSpec {
+                        normed,
+                        weight,
+                        stream_count: *stream_count,
+                        mixes,
+                    };
                     self.hc_pre(norm, project, gates, rmsnorm)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
             "fused.hc_fold_pre" => {
-                if let [
-                    Node {
+                if nodes.len() == 13
+                    && let Node {
                         op: Operation::Elemwise(fold @ Elemwise::HcFold { .. }),
                         ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(norm @ Elemwise::HcRmsnormF32 { .. }),
+                    } = &nodes[0]
+                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[1..10])
+                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[10])
+                    && normed == norm.y
+                    && let Node {
+                        op: Operation::Elemwise(gates @ Elemwise::HcGates { stream_count, .. }),
                         ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(project @ Elemwise::HcProject { .. }),
-                        ..
-                    },
-                    Node {
-                        op: Operation::Elemwise(gates @ Elemwise::HcGates { .. }),
-                        ..
-                    },
-                    Node {
+                    } = &nodes[11]
+                    && let Node {
                         op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    },
-                ] = nodes
+                    } = &nodes[12]
                 {
+                    let project = HcProjectSpec {
+                        normed,
+                        weight,
+                        stream_count: *stream_count,
+                        mixes,
+                    };
                     self.hc_fold_pre(fold, norm, project, gates, rmsnorm)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -644,7 +645,7 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
-            _ => {}
+            _ => return self.try_shared_pack_cover(sym, nodes),
         }
         Ok(false)
     }
@@ -1334,6 +1335,93 @@ impl Run<'_> {
                         .map_err(crate::error::kernel);
                 }
             }
+            "fused.matmul_bias" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Linear(Linear::Matmul {
+                                act,
+                                w,
+                                input_scales: None,
+                                scales: None,
+                                quant: None,
+                                logits: false,
+                                y,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::AddBias {
+                                out,
+                                bias,
+                                out_out: _,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && out == y
+                {
+                    return self
+                        .try_matmul_bias(*act, *w, *bias, *y)
+                        .map_err(crate::error::kernel);
+                }
+            }
+            "fused.qkv_fused_qknorm_rope_vnorm_write" => {
+                if self.try_qkv_fused_write(nodes)? {
+                    return Ok(true);
+                }
+            }
+            "fused.moe_experts" => {
+                if let Some((select, glu, down, sum, gate_add)) = match_moe_4_or_5(nodes)
+                    && let Some(folded_gate) = self
+                        .moe_experts_ordered(select, glu, down, sum, gate_add)
+                        .map_err(crate::error::kernel)?
+                {
+                    if !folded_gate && let Some(gate_add) = gate_add {
+                        poem_exec::DispatchLinear::dispatch(self, gate_add)?;
+                    }
+                    return Ok(true);
+                }
+            }
+            "fused.hc_norm_project" => {
+                if nodes.len() == 10
+                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
+                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
+                    && normed == norm.y
+                    && let Some(stream_count) = infer_hc_stream_count(self.tensor(weight).rows)
+                {
+                    let run_it = || {
+                        kernels_cuda::elemwise::hc_project::norm_project(
+                            self.ctx(),
+                            self.tensor(norm.streams),
+                            self.tensor(weight),
+                            norm.eps,
+                            stream_count,
+                            &mut self.tensor(mixes),
+                        )
+                    };
+                    let ran = if self.lane_shaped(mixes) {
+                        self.unseated(run_it)
+                    } else {
+                        run_it()
+                    };
+                    ran.map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            _ => return self.try_shared_pack_cover(sym, nodes),
+        }
+        Ok(false)
+    }
+
+    /// Pack covers shared between CUDA and ROCm (M9 pure-math covers).
+    fn try_shared_pack_cover(
+        &mut self,
+        sym: &str,
+        nodes: &[Node],
+    ) -> Result<bool, KernelError> {
+        match sym {
             "fused.softcap" => {
                 if let [
                     Node {
@@ -1452,7 +1540,7 @@ impl Run<'_> {
                                 positions,
                                 head_dim: rope_dim,
                                 theta,
-                                turn: Turn::Partial { .. },
+                                turn: poem_ir::Turn::Partial { .. },
                                 freqs: None,
                                 q_out: k_pe,
                                 k_out: None,
@@ -1784,89 +1872,99 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
-            "fused.matmul_bias" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act,
-                                w,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::AddBias {
-                                out,
-                                bias,
-                                out_out: _,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && out == y
-                {
-                    return self
-                        .try_matmul_bias(*act, *w, *bias, *y)
-                        .map_err(crate::error::kernel);
-                }
-            }
-            "fused.qkv_fused_qknorm_rope_vnorm_write" => {
-                if self.try_qkv_fused_write(nodes)? {
+            "fused.hc_rmsnorm_f32" => {
+                if let Some(norm) = decode_hc_rmsnorm_f32(nodes) {
+                    kernels_cuda::elemwise::hc::rmsnorm_f32(
+                        self.ctx(),
+                        self.tensor(norm.streams),
+                        norm.eps,
+                        &mut self.tensor(norm.y),
+                    )
+                    .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
-            "fused.moe_experts" => {
-                if let Some((select, glu, down, sum, gate_add)) = match_moe_4_or_5(nodes)
-                    && let Some(folded_gate) = self
-                        .moe_experts_ordered(select, glu, down, sum, gate_add)
-                        .map_err(crate::error::kernel)?
-                {
-                    if !folded_gate && let Some(gate_add) = gate_add {
-                        poem_exec::DispatchLinear::dispatch(self, gate_add)?;
-                    }
-                    return Ok(true);
-                }
-            }
-            "fused.hc_norm_project" => {
+            "fused.hc_collapse" => {
                 if let [
                     Node {
-                        op: Operation::Elemwise(Elemwise::HcRmsnormF32 { streams, eps, .. }),
-                        ..
-                    },
-                    Node {
                         op:
-                            Operation::Elemwise(Elemwise::HcProject {
-                                weight,
-                                stream_count,
-                                mixes,
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: mixes,
+                                y: scale,
+                                op: poem_ir::BinaryOp::Mul,
                                 ..
                             }),
                         ..
                     },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                y: base,
+                                op: poem_ir::BinaryOp::Add,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                op: poem_ir::UnaryOp::Sigmoid,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: hc_eps, .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Add,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Reduce {
+                                op: poem_ir::ReduceOp::Sum,
+                                axis: poem_ir::ReduceAxis::Stride(h),
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
                 ] = nodes
                 {
-                    let run_it = || {
-                        kernels_cuda::elemwise::hc_project::norm_project(
-                            self.ctx(),
-                            self.tensor(*streams),
-                            self.tensor(*weight),
-                            *eps,
-                            *stream_count,
-                            &mut self.tensor(*mixes),
-                        )
-                    };
-                    let ran = if self.lane_shaped(*mixes) {
-                        self.unseated(run_it)
-                    } else {
-                        run_it()
-                    };
-                    ran.map_err(crate::error::kernel)?;
+                    let streams_t = self.tensor(*streams);
+                    let stream_count = streams_t.width / *h;
+                    kernels_cuda::elemwise::hc::collapse(
+                        self.ctx(),
+                        self.tensor(*mixes),
+                        streams_t,
+                        self.tensor(*scale),
+                        self.tensor(*base),
+                        stream_count,
+                        *hc_eps,
+                        &mut self.tensor(*y),
+                    )
+                    .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
@@ -2414,4 +2512,138 @@ fn match_rmsnorm_residual_add(
         return None;
     }
     Some((*x, *weight, *eps, *t, *y, *y_out, scale, post))
+}
+
+#[cfg(feature = "rocm")]
+#[derive(Clone, Copy)]
+struct HcNormSpec {
+    streams: ValueId,
+    eps: f32,
+    y: ValueId,
+}
+
+fn decode_hc_rmsnorm_f32(nodes: &[Node]) -> Option<HcNormSpec> {
+    let [
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: streams, y: xf }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sq_a,
+                    y: sq_b,
+                    op: poem_ir::BinaryOp::Mul,
+                    z: sq,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: ss_in,
+                    op: poem_ir::ReduceOp::Sum,
+                    axis: poem_ir::ReduceAxis::Row,
+                    y: ss,
+                }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Fill { like: inv_like, y: inv_w, .. }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: ms_a,
+                    y: ms_b,
+                    op: poem_ir::BinaryOp::Mul,
+                    z: ms,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: eps_like,
+                    value: eps,
+                    y: eps_v,
+                    ..
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sh_a,
+                    y: sh_b,
+                    op: poem_ir::BinaryOp::Add,
+                    z: shifted,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: r_in,
+                    op: poem_ir::UnaryOp::Rsqrt,
+                    y: r,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: out_a,
+                    y: out_b,
+                    op: poem_ir::BinaryOp::Mul,
+                    z: y,
+                }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if sq_a == xf
+        && sq_b == xf
+        && ss_in == sq
+        && inv_like == ss
+        && ms_a == ss
+        && ms_b == inv_w
+        && eps_like == ss
+        && sh_a == ms
+        && sh_b == eps_v
+        && r_in == shifted
+        && out_a == xf
+        && out_b == r
+    {
+        Some(HcNormSpec {
+            streams: *streams,
+            eps: *eps,
+            y: *y,
+        })
+    } else {
+        None
+    }
+}
+
+fn decode_hc_matmul(node: &Node) -> Option<(ValueId, ValueId, ValueId)> {
+    match &node.op {
+        Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            input_scales: None,
+            scales: None,
+            quant: None,
+            logits: false,
+            y,
+        }) => Some((*act, *w, *y)),
+        _ => None,
+    }
+}
+
+fn infer_hc_stream_count(mix_hc: u32) -> Option<u32> {
+    (1..=kernels_cuda::elemwise::hc::MAX_HC_MULT)
+        .find(|&m| mix_hc == 2 * m + m * m || mix_hc == 2 * m || mix_hc == m)
 }

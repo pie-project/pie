@@ -431,21 +431,18 @@ pub fn hc_expand(x: &Value, streams: u32) -> Value {
 }
 
 pub fn hc_rmsnorm_f32(streams: &Value, eps: f32) -> Value {
-    let r = streams.rec();
-    let y = r.fresh(tensor(streams.rows(), streams.width(), Dtype::F32));
-    r.push(
-        Elemwise::HcRmsnormF32 {
-            streams: streams.id(),
-            eps,
-            y: y.id(),
-        },
-        &[streams],
-    );
-    y
+    let xf = cast(streams, Dtype::F32);
+    let sq = mul(&xf, &xf);
+    let ss = reduce_sum(&sq, poem_ir::ReduceAxis::Row);
+    let inv_w = fill(&ss, 1.0 / streams.width() as f32);
+    let ms = mul(&ss, &inv_w);
+    let eps_v = fill(&ss, eps);
+    let shifted = add(&ms, &eps_v);
+    let r = rsqrt(&shifted);
+    mul(&xf, &r)
 }
 
 pub fn hc_project(normed: &Value, dynamic: &Weight, stream_count: u32) -> Value {
-    let r = normed.rec();
     let count = u64::from(stream_count);
     let mix_hc = 2 * count + count * count;
     assert!(
@@ -456,17 +453,7 @@ pub fn hc_project(normed: &Value, dynamic: &Weight, stream_count: u32) -> Value 
         dynamic.dim(0),
         2 * count,
     );
-    let mixes = r.fresh(tensor(normed.rows(), dynamic.dim(0), Dtype::F32));
-    r.push(
-        Elemwise::HcProject {
-            normed: normed.id(),
-            weight: r.weight(dynamic),
-            stream_count,
-            mixes: mixes.id(),
-        },
-        &[normed],
-    );
-    mixes
+    crate::ops::linear::matmul_f32(normed, dynamic)
 }
 
 pub fn hc_gates(
@@ -567,26 +554,17 @@ pub fn hc_collapse(
     stream_count: u32,
     hc_eps: f32,
 ) -> Value {
-    let r = mixes.rec();
-    let count = u64::from(stream_count);
-    let y = r.fresh(tensor(
-        streams.rows(),
-        streams.width() / count,
-        streams.dtype(),
-    ));
-    r.push(
-        Elemwise::HcCollapse {
-            mixes: mixes.id(),
-            streams: streams.id(),
-            scale: r.weight(scale),
-            base: r.weight(base),
-            stream_count,
-            hc_eps,
-            y: y.id(),
-        },
-        &[mixes, streams],
-    );
-    y
+    let h = (streams.width() / u64::from(stream_count)) as u32;
+    let s_w = weight_val(mixes, scale);
+    let b_w = weight_val(mixes, base);
+    let logits = add(&mul(mixes, &s_w), &b_w);
+    let sig = sigmoid(&logits);
+    let eps_v = fill(&logits, hc_eps);
+    let g = add(&sig, &eps_v);
+    let sf = cast(streams, Dtype::F32);
+    let weighted = mul(&sf, &g);
+    let summed = reduce_sum(&weighted, poem_ir::ReduceAxis::Stride(h));
+    cast(&summed, streams.dtype())
 }
 
 pub fn hc_fold(x: &Value, streams: &Value, post_mix: &Value, comb_mix: &Value) -> Value {

@@ -593,13 +593,16 @@ impl Run<'_> {
                 logits: false,
                 ..
             } if self.tensor(*act)?.dtype == poem_ir::Dtype::F32 && self.banked(*w)?.is_none() => {
-                linear::lane_gemm::act_x_wt(
-                    self.ctx(),
-                    "linear.matmul",
-                    self.tensor(*act)?,
-                    self.tensor(*w)?,
-                    self.tensor(*y)?,
-                )
+                let (act_t, w_t, y_t) = (self.tensor(*act)?, self.tensor(*w)?, self.tensor(*y)?);
+                if w_t.dtype == poem_ir::Dtype::F32
+                    && y_t.dtype == poem_ir::Dtype::F32
+                    && let Some(m) = (1..=8u32)
+                        .find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == 2 * m || w_t.rows == m)
+                {
+                    kernels_metal::elemwise::hc::project(self.ctx(), act_t, w_t, m, y_t)
+                } else {
+                    linear::lane_gemm::act_x_wt(self.ctx(), "linear.matmul", act_t, w_t, y_t)
+                }
             }
             Linear::Matmul {
                 act,

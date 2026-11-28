@@ -65,6 +65,23 @@ pub(super) struct NormRopeTailSpec {
     pub y: ValueId,
 }
 
+/// Decoded `hc_rmsnorm_f32` parameters from its 9-op math sequence.
+#[derive(Clone, Copy)]
+pub(super) struct HcNormSpec {
+    pub streams: ValueId,
+    pub eps: f32,
+    pub y: ValueId,
+}
+
+/// Decoded `hc_project` parameters from `Linear::Matmul`.
+#[derive(Clone, Copy)]
+pub(super) struct HcProjectSpec {
+    pub normed: ValueId,
+    pub weight: ValueId,
+    pub stream_count: u32,
+    pub mixes: ValueId,
+}
+
 impl Run<'_> {
     /// The e4m3 1x128 planes a sublayer's pre-mix lands its normed row `y`
     /// in beside the bf16 one, for the GEMM that quantizes it next
@@ -89,8 +106,8 @@ impl Run<'_> {
     pub(super) fn hc_fold_pre(
         &mut self,
         fold: &Elemwise,
-        norm: &Elemwise,
-        project: &Elemwise,
+        norm: HcNormSpec,
+        project: HcProjectSpec,
         gates: &Elemwise,
         rmsnorm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
@@ -101,12 +118,6 @@ impl Run<'_> {
                 post_mix: post_in,
                 comb_mix: comb_in,
                 y: folded,
-            },
-            Elemwise::HcRmsnormF32 { eps: mix_eps, .. },
-            Elemwise::HcProject {
-                weight: plane,
-                stream_count,
-                ..
             },
             Elemwise::HcGates {
                 scale,
@@ -126,7 +137,7 @@ impl Run<'_> {
                 axis: NormAxis::Row,
                 ..
             },
-        ) = (fold, norm, project, gates, rmsnorm)
+        ) = (fold, gates, rmsnorm)
             && let tuning = self.ctx().tuning()
             && (tuning.hc_mega_from()..=tuning.hc_mega_until()).contains(&self.tensor(*y).rows)
         {
@@ -137,9 +148,9 @@ impl Run<'_> {
                 streams: self.tensor(*streams),
                 post_mix: self.tensor(*post_in),
                 comb_mix: self.tensor(*comb_in),
-                mix_eps: *mix_eps,
-                hc_fn: self.tensor(*plane),
-                stream_count: *stream_count,
+                mix_eps: norm.eps,
+                hc_fn: self.tensor(project.weight),
+                stream_count: project.stream_count,
                 gate: kernels_cuda::elemwise::hc::Gate {
                     scale: self.tensor(*scale),
                     base: self.tensor(*base),
@@ -175,8 +186,8 @@ impl Run<'_> {
     /// hyper-connection kernels run (unread rows left unwritten), else as traced.
     pub(super) fn hc_pre(
         &mut self,
-        norm: &Elemwise,
-        project: &Elemwise,
+        norm: HcNormSpec,
+        project: HcProjectSpec,
         gates: &Elemwise,
         rmsnorm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
@@ -186,8 +197,8 @@ impl Run<'_> {
     /// [`Run::hc_pre`] over its parts.
     fn pre_mix(
         &mut self,
-        norm: &poem_ir::Elemwise,
-        project: &poem_ir::Elemwise,
+        norm: HcNormSpec,
+        project: HcProjectSpec,
         gates: &poem_ir::Elemwise,
         rmsnorm: &poem_ir::Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
@@ -195,21 +206,14 @@ impl Run<'_> {
         // norm apart, whose 16-byte forms stream a long fire faster than the
         // block-a-row pre-mix.
         if self.ctx().tuning().hc_tile()
-            && let poem_ir::Elemwise::HcRmsnormF32 { streams, eps, .. } = norm
-            && let poem_ir::Elemwise::HcProject {
-                weight,
-                stream_count,
-                mixes,
-                ..
-            } = project
-            && self.tensor(*streams).rows >= kernels_cuda::elemwise::hc::PRE_WIDE_FROM
+            && self.tensor(norm.streams).rows >= kernels_cuda::elemwise::hc::PRE_WIDE_FROM
             && kernels_cuda::elemwise::hc_project::prenorm_project(
                 self.ctx(),
-                self.tensor(*streams),
-                *eps,
-                self.tensor(*weight),
-                *stream_count,
-                &mut self.tensor(*mixes),
+                self.tensor(norm.streams),
+                norm.eps,
+                self.tensor(project.weight),
+                project.stream_count,
+                &mut self.tensor(project.mixes),
             )?
         {
             self.elemwise(gates)?;
@@ -244,17 +248,6 @@ impl Run<'_> {
         }
         if self.ctx().tuning().hc_tile()
             && let (
-                poem_ir::Elemwise::HcRmsnormF32 {
-                    streams,
-                    eps: mix_eps,
-                    ..
-                },
-                poem_ir::Elemwise::HcProject {
-                    weight: plane,
-                    stream_count,
-                    mixes,
-                    ..
-                },
                 poem_ir::Elemwise::HcGates {
                     scale,
                     base,
@@ -273,23 +266,23 @@ impl Run<'_> {
                     axis: NormAxis::Row,
                     ..
                 },
-            ) = (norm, project, gates, rmsnorm)
+            ) = (gates, rmsnorm)
             && let emits = kernels_cuda::elemwise::hc::pre_emits(
-                &self.tensor(*streams),
-                &self.tensor(*plane),
-                &self.tensor(*mixes),
-                *stream_count,
+                &self.tensor(norm.streams),
+                &self.tensor(project.weight),
+                &self.tensor(project.mixes),
+                project.stream_count,
                 &self.tensor(*weight),
                 &self.tensor(*y),
             )
             && let held = self.hc_pre_held(*y, emits)?
             && kernels_cuda::elemwise::hc::pre(
                 self.ctx(),
-                self.tensor(*streams),
-                *mix_eps,
-                self.tensor(*plane),
-                *stream_count,
-                &mut self.tensor(*mixes),
+                self.tensor(norm.streams),
+                norm.eps,
+                self.tensor(project.weight),
+                project.stream_count,
+                &mut self.tensor(project.mixes),
                 kernels_cuda::elemwise::hc::Gate {
                     scale: self.tensor(*scale),
                     base: self.tensor(*base),
@@ -307,8 +300,19 @@ impl Run<'_> {
         {
             return Ok(());
         }
-        self.elemwise(norm)?;
-        self.elemwise(project)?;
+        kernels_cuda::elemwise::hc::rmsnorm_f32(
+            self.ctx(),
+            self.tensor(norm.streams),
+            norm.eps,
+            &mut self.tensor(norm.y),
+        )?;
+        kernels_cuda::elemwise::hc_project::project(
+            self.ctx(),
+            self.tensor(project.normed),
+            self.tensor(project.weight),
+            project.stream_count,
+            &mut self.tensor(project.mixes),
+        )?;
         self.elemwise(gates)?;
         self.elemwise(rmsnorm)
     }
@@ -423,38 +427,35 @@ impl Run<'_> {
     /// tiled hyper-connection kernels run (normed rows unwritten), else the two.
     pub(super) fn hc_prenorm_project(
         &mut self,
-        norm: &Elemwise,
-        project: &Elemwise,
+        norm: HcNormSpec,
+        project: HcProjectSpec,
     ) -> Result<(), kernels_cuda::Error> {
-        let (
-            Elemwise::HcRmsnormF32 { streams, eps, .. },
-            Elemwise::HcProject {
-                weight,
-                stream_count,
-                mixes,
-                ..
-            },
-        ) = (norm, project)
-        else {
-            return Err(kernels_cuda::Error::Unsupported {
-                op: "fused.hc_prenorm_project",
-            });
-        };
         if self.ctx().tuning().hc_tile() {
             let landed = kernels_cuda::elemwise::hc_project::prenorm_project(
                 self.ctx(),
-                self.tensor(*streams),
-                *eps,
-                self.tensor(*weight),
-                *stream_count,
-                &mut self.tensor(*mixes),
+                self.tensor(norm.streams),
+                norm.eps,
+                self.tensor(project.weight),
+                project.stream_count,
+                &mut self.tensor(project.mixes),
             )?;
             if landed {
                 return Ok(());
             }
         }
-        self.elemwise(norm)?;
-        self.elemwise(project)
+        kernels_cuda::elemwise::hc::rmsnorm_f32(
+            self.ctx(),
+            self.tensor(norm.streams),
+            norm.eps,
+            &mut self.tensor(norm.y),
+        )?;
+        kernels_cuda::elemwise::hc_project::project(
+            self.ctx(),
+            self.tensor(project.normed),
+            self.tensor(project.weight),
+            project.stream_count,
+            &mut self.tensor(project.mixes),
+        )
     }
 
     /// A latent attention's prefill, expanded (a KV head a query head, as vLLM's

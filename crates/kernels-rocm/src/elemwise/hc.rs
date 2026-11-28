@@ -8,7 +8,7 @@ const FILE: &str = "elemwise/hc.hip";
 
 const BLOCK: u32 = 256;
 
-pub(crate) const MAX_HC_MULT: u32 = 8;
+pub const MAX_HC_MULT: u32 = 8;
 
 /// The stream kernels' threads a block. A thread takes 8 columns, so a
 /// 4096-wide stream row is four blocks.

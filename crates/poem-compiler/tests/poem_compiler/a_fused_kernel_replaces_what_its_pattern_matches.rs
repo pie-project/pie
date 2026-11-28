@@ -1092,11 +1092,8 @@ fn an_mhc_norm_read_only_by_its_projection_folds_into_it() {
     assert_eq!(ops(&fused), ["fused.hc_norm_project"]);
     let slice = fused.first_cover_nodes();
     assert!(matches!(
-        slice[1].op,
-        poem_ir::Operation::Elemwise(poem_ir::Elemwise::HcProject {
-            stream_count: 4,
-            ..
-        })
+        slice.last().unwrap().op,
+        poem_ir::Operation::Linear(poem_ir::Linear::Matmul { logits: false, .. })
     ));
 }
 
@@ -1109,14 +1106,12 @@ fn an_mhc_norm_read_elsewhere_stays_written() {
         }),
         &["fused.hc_norm_project"],
     );
-    assert_eq!(
-        ops(&fused),
-        [
-            "elemwise.hc_rmsnorm_f32",
-            "elemwise.hc_project",
-            "elemwise.act"
-        ]
+    assert!(
+        !ops(&fused).iter().any(|s| s == "fused.hc_norm_project"),
+        "normed read elsewhere must not fuse: {:?}",
+        ops(&fused)
     );
+    assert_eq!(ops(&fused).last().map(String::as_str), Some("elemwise.act"));
 }
 
 /// One gated-delta decode step (one key head, two value heads of 128), the

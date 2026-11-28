@@ -450,6 +450,150 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Reduce {
+                    op: poem_ir::ReduceOp::Sum,
+                    axis: poem_ir::ReduceAxis::Row,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: eps, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Rsqrt,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    z: y,
+                    ..
+                }),
+                ..
+            },
+        ] = nodes
+        {
+            kernels_slang::elemwise::hc::rmsnorm_f32(
+                self.ctx,
+                self.tensor(*streams),
+                *eps,
+                self.tensor(*y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    x: mixes,
+                    y: scale,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: base,
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Sigmoid,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: hc_eps, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Reduce {
+                    op: poem_ir::ReduceOp::Sum,
+                    axis: poem_ir::ReduceAxis::Stride(h),
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let streams_t = self.tensor(*streams);
+            let stream_count = streams_t.width / *h;
+            kernels_slang::elemwise::hc::collapse(
+                self.ctx,
+                self.tensor(*mixes),
+                streams_t,
+                self.tensor(*scale),
+                self.tensor(*base),
+                stream_count,
+                *hc_eps,
+                self.tensor(*y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

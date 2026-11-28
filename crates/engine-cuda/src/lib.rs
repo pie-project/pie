@@ -92,6 +92,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::standardize(),
             rules::snake(),
             rules::ple_gate(),
+            rules::hc_rmsnorm_f32(),
+            rules::hc_collapse(),
         ]
     });
 #[cfg(feature = "rocm")]
@@ -115,6 +117,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::clamp(),
             rules::standardize(),
             rules::ple_gate(),
+            rules::hc_rmsnorm_f32(),
+            rules::hc_collapse(),
             rules::matmul_bias(),
             rules::matmul_swiglu_matmul(),
             rules::moe_experts(),

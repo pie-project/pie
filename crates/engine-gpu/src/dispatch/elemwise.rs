@@ -716,24 +716,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*x),
             ),
 
-            Elemwise::HcRmsnormF32 { streams, eps, y } => kernels_slang::elemwise::hc::rmsnorm_f32(
-                self.ctx,
-                self.tensor(*streams),
-                *eps,
-                self.tensor(*y),
-            ),
-            Elemwise::HcProject {
-                normed,
-                weight,
-                stream_count,
-                mixes,
-            } => kernels_slang::elemwise::hc_project::project(
-                self.ctx,
-                self.tensor(*normed),
-                self.tensor(*weight),
-                *stream_count,
-                self.tensor(*mixes),
-            ),
             // The independent form (no combine) is landed on CUDA alone.
             Elemwise::HcGates { comb: false, .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
@@ -764,24 +746,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*x),
                 self.tensor(*post_mix),
                 self.tensor(*comb_mix),
-            ),
-            Elemwise::HcCollapse {
-                mixes,
-                streams,
-                scale,
-                base,
-                stream_count,
-                hc_eps,
-                y,
-            } => kernels_slang::elemwise::hc::collapse(
-                self.ctx,
-                self.tensor(*mixes),
-                self.tensor(*streams),
-                self.tensor(*scale),
-                self.tensor(*base),
-                *stream_count,
-                *hc_eps,
-                self.tensor(*y),
             ),
             Elemwise::HcFold {
                 x,

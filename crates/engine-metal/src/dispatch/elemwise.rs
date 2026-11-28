@@ -869,24 +869,6 @@ impl Run<'_> {
                 }
             }
 
-            Elemwise::HcRmsnormF32 { streams, eps, y } => elemwise::hc::rmsnorm_f32(
-                self.ctx(),
-                self.tensor(*streams)?,
-                *eps,
-                self.tensor(*y)?,
-            ),
-            Elemwise::HcProject {
-                normed,
-                weight,
-                stream_count,
-                mixes,
-            } => elemwise::hc::project(
-                self.ctx(),
-                self.tensor(*normed)?,
-                self.tensor(*weight)?,
-                *stream_count,
-                self.tensor(*mixes)?,
-            ),
             Elemwise::HcGates {
                 normed,
                 streams,
@@ -914,24 +896,6 @@ impl Run<'_> {
                 self.tensor(*x)?,
                 self.tensor(*post_mix)?,
                 self.tensor(*comb_mix)?,
-            ),
-            Elemwise::HcCollapse {
-                mixes,
-                streams,
-                scale,
-                base,
-                stream_count,
-                hc_eps,
-                y,
-            } => elemwise::hc::collapse(
-                self.ctx(),
-                self.tensor(*mixes)?,
-                self.tensor(*streams)?,
-                self.tensor(*scale)?,
-                self.tensor(*base)?,
-                *stream_count,
-                *hc_eps,
-                self.tensor(*y)?,
             ),
             Elemwise::HcFold {
                 x,

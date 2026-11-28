@@ -267,22 +267,6 @@ pub enum Elemwise {
         #[output(alias = x)]
         x_out: ValueId,
     },
-    HcRmsnormF32 {
-        #[input]
-        streams: ValueId,
-        eps: f32,
-        #[output(F32)]
-        y: ValueId,
-    },
-    HcProject {
-        #[input(F32)]
-        normed: ValueId,
-        #[input(F32)]
-        weight: ValueId,
-        stream_count: u32,
-        #[output(F32)]
-        mixes: ValueId,
-    },
     HcGates {
         #[input(F32)]
         normed: ValueId,
@@ -313,20 +297,6 @@ pub enum Elemwise {
         post_mix: ValueId,
         #[input]
         comb_mix: ValueId,
-        #[output]
-        y: ValueId,
-    },
-    HcCollapse {
-        #[input(F32)]
-        mixes: ValueId,
-        #[input]
-        streams: ValueId,
-        #[input(F32)]
-        scale: ValueId,
-        #[input(F32)]
-        base: ValueId,
-        stream_count: u32,
-        hc_eps: f32,
         #[output]
         y: ValueId,
     },

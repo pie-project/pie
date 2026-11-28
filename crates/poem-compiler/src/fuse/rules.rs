@@ -101,6 +101,8 @@ pub fn all() -> Vec<Rule> {
         mla_prefill_expanded(),
         hc_prenorm_project(),
         hc_gates_norm(),
+        hc_rmsnorm_f32(),
+        hc_collapse(),
         res_blend_rmsnorm(),
         lse_sink(),
     ]
@@ -116,6 +118,7 @@ pub fn all() -> Vec<Rule> {
 #[must_use]
 pub fn hc_fold_pre() -> Rule {
     let pattern = template(|p| {
+        p.free("value");
         let streams = elemwise::hc_fold(
             &p.rows("x", W),
             &p.rows("residual", 4 * W),
@@ -153,6 +156,7 @@ pub fn hc_fold_pre() -> Rule {
 #[must_use]
 pub fn hc_pre() -> Rule {
     let pattern = template(|p| {
+        p.free("value");
         let streams = p.rows("streams", 4 * W);
         let normed = elemwise::hc_rmsnorm_f32(&streams, p.f32("mix_eps"));
         p.name("normed", &normed);
@@ -236,14 +240,51 @@ pub fn res_blend_rmsnorm() -> Rule {
 #[must_use]
 pub fn hc_prenorm_project() -> Rule {
     let pattern = template(|p| {
+        p.free("value");
         let streams = p.rows("streams", W);
         let normed = elemwise::hc_rmsnorm_f32(&streams, p.f32("eps"));
         p.name("normed", &normed);
-        p.free("stream_count");
         let mixes = elemwise::hc_project(&normed, &p.weight("weight", [24, W]), 4);
         p.export("mixes", &mixes);
     });
     Rule::new("fused.hc_prenorm_project", [pattern])
+}
+
+#[must_use]
+pub fn hc_rmsnorm_f32() -> Rule {
+    let pattern = template(|p| {
+        p.free("value");
+        let streams = p.rows("streams", W);
+        let y = elemwise::hc_rmsnorm_f32(&streams, p.f32("eps"));
+        p.export("y", &y);
+    });
+    Rule::new("fused.hc_rmsnorm_f32", [pattern])
+}
+
+#[must_use]
+pub fn hc_collapse() -> Rule {
+    let pattern = template(|p| {
+        p.free("axis");
+        p.free("value");
+        let mixes = p.value(
+            "mixes",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(4)],
+                dtype: Dtype::F32,
+            },
+        );
+        let streams = p.rows("streams", 4 * W);
+        let y = elemwise::hc_collapse(
+            &mixes,
+            &streams,
+            &p.weight("scale", [1]),
+            &p.weight("base", [4]),
+            4,
+            p.f32("hc_eps"),
+        );
+        p.export("y", &y);
+    });
+    Rule::new("fused.hc_collapse", [pattern])
 }
 
 /// DeepSeek-V4's attention: windowed and compressed-pool (all entries or the
@@ -1809,10 +1850,10 @@ pub fn norm_rope_last_append() -> Rule {
 #[must_use]
 pub fn hc_norm_project() -> Rule {
     let pattern = template(|p| {
+        p.free("value");
         let normed = elemwise::hc_rmsnorm_f32(&p.rows("streams", W), p.f32("eps"));
-        let count = p.u32("stream_count");
-        let weight = p.weight("weight", [u64::from(count), W]);
-        p.export("mixes", &elemwise::hc_project(&normed, &weight, count));
+        let weight = p.weight("weight", [24, W]);
+        p.export("mixes", &elemwise::hc_project(&normed, &weight, 4));
     });
     Rule::new("fused.hc_norm_project", [pattern])
 }

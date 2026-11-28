@@ -19,6 +19,8 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.standardize"
             | "fused.snake"
             | "fused.ple_gate"
+            | "fused.hc_rmsnorm_f32"
+            | "fused.hc_collapse"
     )
 }
 
@@ -470,6 +472,152 @@ impl DispatchFused for Run<'_> {
                 self.tensor(*query).map_err(crate::error::kernel)?,
                 value_t,
                 streams,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // HcRmsnormF32 (9 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Reduce {
+                    op: poem_ir::ReduceOp::Sum,
+                    axis: poem_ir::ReduceAxis::Row,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: eps, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Rsqrt,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    z: y,
+                    ..
+                }),
+                ..
+            },
+        ] = nodes
+        {
+            let r = kernels_metal::elemwise::hc::rmsnorm_f32(
+                self.ctx(),
+                self.tensor(*streams).map_err(crate::error::kernel)?,
+                *eps,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // HcCollapse (9 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    x: mixes,
+                    y: scale,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: base,
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Sigmoid,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: hc_eps, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Add,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Reduce {
+                    op: poem_ir::ReduceOp::Sum,
+                    axis: poem_ir::ReduceAxis::Stride(h),
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let streams_t = self.tensor(*streams).map_err(crate::error::kernel)?;
+            let stream_count = streams_t.width / *h;
+            let r = kernels_metal::elemwise::hc::collapse(
+                self.ctx(),
+                self.tensor(*mixes).map_err(crate::error::kernel)?,
+                streams_t,
+                self.tensor(*scale).map_err(crate::error::kernel)?,
+                self.tensor(*base).map_err(crate::error::kernel)?,
+                stream_count,
+                *hc_eps,
                 self.tensor(*y).map_err(crate::error::kernel)?,
             );
             self.settled(r).map_err(crate::error::kernel)?;
