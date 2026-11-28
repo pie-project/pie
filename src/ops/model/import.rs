@@ -446,7 +446,10 @@ pub fn run(
             ))
         )));
     }
-
+    if let Some(marker) = consume.then(|| consuming_marker(&source.path)) {
+        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
+            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
+    }
     let mut spool = match &plan {
         Some(plan) if !ordered => {
             let mut spool = Spool::create(&out_file)?;
@@ -496,9 +499,6 @@ pub fn run(
                 "the source files"
             }
         );
-        let marker = consuming_marker(&source.path);
-        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
-            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
     }
     let head = overlay.as_mut().and_then(|overlay| overlay.fetched.take());
     let consumed = consume.then(|| Consumed {
