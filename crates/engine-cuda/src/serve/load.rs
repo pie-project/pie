@@ -237,12 +237,40 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         Vec::new()
     };
     #[cfg(not(feature = "rocm"))]
-    let pack = poem_compiler::fuse::cover::compile_pack(
+    let default_pack = poem_compiler::fuse::cover::compile_pack(
         "cuda",
         kernels.iter().copied().chain(residual_rules.iter().copied()),
     );
     #[cfg(feature = "rocm")]
-    let pack = poem_compiler::fuse::cover::compile_pack("rocm", kernels.iter().copied());
+    let default_pack = poem_compiler::fuse::cover::compile_pack("rocm", kernels.iter().copied());
+    // Axiom 4.3 (M8): load an optional external AOT-compiled `.piepack` from
+    // `boot.knobs.piepack` with zero Starlark runtime; external bindings take
+    // priority ahead of the default Rust-rule pack.
+    let pack = if let Some(ext_path) = &boot.knobs.piepack {
+        let bytes = std::fs::read(ext_path).map_err(|why| Fault::Unbound {
+            what: format!(
+                "piepack={}: failed to read external .piepack: {why}",
+                ext_path.display()
+            ),
+        })?;
+        let (ext_pack, digest) = poem_ir::Piepack::decode(&bytes).map_err(|why| Fault::Unbound {
+            what: format!(
+                "piepack={}: invalid .piepack: {why}",
+                ext_path.display()
+            ),
+        })?;
+        tracing::info!(
+            path = %ext_path.display(),
+            target = %ext_pack.target,
+            digest = %digest,
+            bindings = ext_pack.bindings.len(),
+            "loaded external .piepack (zero Starlark runtime)"
+        );
+        ext_pack.merge_prepend(&default_pack)
+    } else {
+        default_pack
+    };
+    boot.trace = poem_compiler::fuse::cover::annotate_pack(boot.trace.clone(), &pack);
     boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), kernels, &pack);
     #[cfg(not(feature = "rocm"))]
     {
@@ -794,8 +822,13 @@ impl Shell {
         );
         // Every generated kernel compiled and loaded now, before a fire can
         // ask for one.
-        let regions =
-            crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
+        let regions = crate::synth::Regions::load_with_pack(
+            &boot.trace,
+            &folded,
+            &anchored,
+            &device.ctx().tuning(),
+            Some(&pack),
+        )?;
         let (free_before, device_total) = crate::store::device_memory()?;
         crate::device::held::heap_mark();
         // The pool's address space is reserved for every page its bytes

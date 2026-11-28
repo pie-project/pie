@@ -59,6 +59,12 @@ enum Command {
         cmd: ops::profile::ProfileCmd,
     },
 
+    /// Compile or inspect `.piepack` kernel packs (`.star` -> `.piepack` AOT).
+    Pack {
+        #[command(subcommand)]
+        cmd: ops::pack::PackCmd,
+    },
+
     /// Measure this machine's device and write its profile.
     Tune(ops::tune::TuneArgs),
 
@@ -175,6 +181,9 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
         Command::Profile { cmd } => {
             tokio::task::spawn_blocking(move || ops::profile::run(cmd)).await??
+        }
+        Command::Pack { cmd } => {
+            tokio::task::spawn_blocking(move || ops::pack::run(cmd)).await??
         }
         Command::Tune(args) => tokio::task::spawn_blocking(move || ops::tune::run(args)).await??,
     };

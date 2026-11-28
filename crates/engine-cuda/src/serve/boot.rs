@@ -90,6 +90,9 @@ pub struct Knobs {
     pub nccl_transport: crate::comm::Transport,
     /// The user's profile directory; `None` reads only the checked-in ones.
     pub profiles: Option<std::path::PathBuf>,
+    /// Optional external AOT-compiled `.piepack` file path (compiled offline
+    /// from a `.star` manifest with zero Starlark runtime on the shard).
+    pub piepack: Option<std::path::PathBuf>,
     /// A profile used as is instead of resolving one (`chip::pinned`).
     pub chip: Option<profile::Profile>,
     /// Whether the load times what no layer of the device's profile states

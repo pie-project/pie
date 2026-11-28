@@ -624,6 +624,125 @@ pub fn annotate_chains(
     (trace, regions)
 }
 
+/// Matches custom bindings from an external `.star`-compiled [`Piepack`]
+/// (those carrying a [`poem_ir::PackPayload`]) against `trace.nodes`,
+/// clustering and attaching non-destructive [`Cover`] realizations typed by
+/// M5 [`BindingAbi`]. External bindings take priority over built-in rules on
+/// identical spans.
+#[must_use]
+pub fn annotate_pack(mut trace: Trace, pack: &Piepack) -> Trace {
+    let mut uses = Uses::of(&trace);
+    for binding in &pack.bindings {
+        if binding.payload.is_none() || binding.op_signature.is_empty() {
+            continue;
+        }
+        let pat_len = binding.op_signature.len();
+        let mode = binding.abi.infer_capability();
+        let mut i = 0usize;
+        while i + pat_len <= trace.nodes.len() {
+            let matches_sig = (0..pat_len)
+                .all(|j| trace.nodes[i + j].op.name() == binding.op_signature[j]);
+            if !matches_sig {
+                i += 1;
+                continue;
+            }
+            let same_context = (1..pat_len).all(|j| {
+                trace.nodes[i + j].guard == trace.nodes[i].guard
+                    && trace.nodes[i + j].layer == trace.nodes[i].layer
+            });
+            if !same_context {
+                i += 1;
+                continue;
+            }
+            // Verify convex dataflow connectedness for multi-op patterns.
+            if pat_len > 1 {
+                let mut defined = BTreeSet::new();
+                let mut buf = Vec::new();
+                let mut connected = true;
+                for j in 0..pat_len {
+                    if j > 0 {
+                        buf.clear();
+                        trace.nodes[i + j].op.inputs(&mut buf);
+                        if !buf.iter().any(|v| defined.contains(v)) {
+                            connected = false;
+                            break;
+                        }
+                    }
+                    buf.clear();
+                    trace.nodes[i + j].op.outputs(&mut buf);
+                    defined.extend(buf.iter().copied());
+                }
+                if !connected {
+                    i += 1;
+                    continue;
+                }
+            }
+            let span = (i as u32)..((i + pat_len) as u32);
+            let (ins, outs) = boundary_io(&trace, &uses, &span);
+            if ins.is_empty() || outs.is_empty() {
+                i += 1;
+                continue;
+            }
+            if let Some(poem_ir::PackPayload::CudaRowBody {
+                arity: Some((want_ins, want_outs)),
+                ..
+            }) = &binding.payload
+                && (ins.len() as u32 != *want_ins || outs.len() as u32 != *want_outs)
+            {
+                i += 1;
+                continue;
+            }
+            let width = outs
+                .first()
+                .and_then(|v| match &trace.values[v.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => shape.last().and_then(|d| match d {
+                        poem_ir::Dim::Const(w) => u32::try_from(*w).ok(),
+                        _ => None,
+                    }),
+                    poem_ir::Ty::Struct(_) => None,
+                })
+                .unwrap_or(0);
+            let synth = matches!(binding.payload, Some(poem_ir::PackPayload::CudaRowBody { .. }))
+                .then_some(SynthSite {
+                    reads: Vec::new(),
+                    width,
+                    cache: None,
+                });
+            let realization = Realization {
+                guard: if binding.unconditional {
+                    RealizeGuard::Unconditional
+                } else {
+                    RealizeGuard::Dynamic { batch_dep: false }
+                },
+                mode,
+                binding: Binding::Pack(binding.id),
+                aliases: Vec::new(),
+                layout_reqs: binding.layout_reqs.clone(),
+                synth,
+                cost_us: binding.cost_us,
+            };
+            let matched: BTreeSet<usize> = (i..i + pat_len).collect();
+            if let Some((cid, _)) =
+                cluster_and_attach_in_place(&mut trace, &mut uses, &matched, realization.clone(), Some((ins, outs)))
+            {
+                // Ensure external pack binding is tried FIRST if this span already had candidates.
+                let cands = &mut trace.covers[cid.0 as usize].candidates;
+                if cands.len() > 1
+                    && let Some(pos) = cands.iter().position(|c| *c == realization)
+                    && pos > 0
+                {
+                    let r = cands.remove(pos);
+                    cands.insert(0, r);
+                }
+                i += pat_len;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    trace
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

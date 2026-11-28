@@ -103,13 +103,36 @@ impl Run<'_> {
                     return Ok(true);
                 }
                 Binding::Pack(binding_id) => {
-                    let symbol = self
-                        .piepack()
-                        .and_then(|p| p.get(binding_id))
-                        .map(|b| b.symbol.as_str());
-                    if self.try_pack_cover(symbol, nodes)? {
-                        self.walked(&nodes[0]);
-                        return Ok(true);
+                    let binding = self.piepack().and_then(|p| p.get(binding_id));
+                    match binding.and_then(|b| b.payload.as_ref()) {
+                        Some(poem_ir::PackPayload::CudaRowBody { .. }) => {
+                            let width = cand.synth.as_ref().map_or(0u32, |s| s.width);
+                            let key = crate::synth::pack_body_key(binding_id, cover.span.start);
+                            let ran = if cover.outs.first().is_some_and(|out| self.lane_shaped(*out))
+                            {
+                                self.unseated(|| {
+                                    self.region(&cover.ins, &[], width, key, &cover.outs)
+                                })
+                            } else {
+                                self.region(&cover.ins, &[], width, key, &cover.outs)
+                            };
+                            ran.map_err(crate::error::kernel)?;
+                            self.walked(&nodes[0]);
+                            return Ok(true);
+                        }
+                        Some(poem_ir::PackPayload::BuiltinSymbol(sym)) => {
+                            if self.try_pack_cover(Some(sym.as_str()), nodes)? {
+                                self.walked(&nodes[0]);
+                                return Ok(true);
+                            }
+                        }
+                        None => {
+                            let symbol = binding.map(|b| b.symbol.as_str());
+                            if self.try_pack_cover(symbol, nodes)? {
+                                self.walked(&nodes[0]);
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
                 _ => {}

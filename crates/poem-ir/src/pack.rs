@@ -19,6 +19,11 @@ pub const MAGIC: &[u8; 8] = b"PIEPACK\x01";
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// 32-byte BLAKE3 content digest of a [`Piepack`] payload.
+///
+/// > **C10 stub note (out of scope here):** Distributed `PackDigest` agreement
+/// > across homogeneous `comm_tp` / `comm_ep` groups requires `crates/comm`
+/// > collective handshake support and is tracked separately; heterogeneous
+/// > `comm_pp` stages intentionally permit distinct per-stage digests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PackDigest(pub [u8; 32]);
 
@@ -39,6 +44,41 @@ impl fmt::Display for PackDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
     }
+}
+
+/// How a custom `.piepack` kernel extracts a Tier 2 `SpecScalar` (Axiom 3.2)
+/// from the matched primitive IR nodes at load time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SpecExtract {
+    /// Fixed floating-point literal scalar.
+    ConstF32(f32),
+    /// Extract `eps` from node `node_index` inside the matched span (`Rmsnorm`/`Layernorm`).
+    NodeEps(u32),
+    /// Extract `scale` from node `node_index` inside the matched span (`Act`/`Softcap`).
+    NodeScale(u32),
+    /// Extract `1.0` if node `node_index` is `Rmsnorm` with `NormWeight::PlusOne`, else `0.0`.
+    NodePlusOne(u32),
+}
+
+/// Optional executable kernel payload carried by a `.piepack` binding so an
+/// external `.star`-compiled pack can ship a brand-new fused kernel with zero
+/// lines of Rust rebuilt (Axiom 4.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PackPayload {
+    /// Custom CUDA C++ row-skeleton `struct Body` source conforming to
+    /// `elemwise/skeleton.cuh`, JIT-compiled via NVRTC on arrival with Tier 1
+    /// `ShapeStem` caching and Tier 2 `SpecScalar` extraction.
+    CudaRowBody {
+        source: String,
+        passes: u32,
+        shares: bool,
+        stem: String,
+        specs: Vec<SpecExtract>,
+        /// Optional required boundary `(ins, outs)` arity for safe matching.
+        arity: Option<(u32, u32)>,
+    },
+    /// Dispatches through an existing built-in engine kernel symbol.
+    BuiltinSymbol(String),
 }
 
 /// One kernel binding entry inside a [`Piepack`], addressed by [`BindingId`].
@@ -65,6 +105,8 @@ pub struct PackBinding {
     /// Whether this binding is guaranteed to execute unconditionally at runtime
     /// (allowing Arena elision of strictly internal intermediates).
     pub unconditional: bool,
+    /// Optional external kernel payload compiled AOT from a `.star` manifest.
+    pub payload: Option<PackPayload>,
 }
 
 /// A compiled target-specific `.piepack` binding table.
@@ -147,6 +189,32 @@ impl Piepack {
         op_signature: Vec<String>,
         forbids_aliasing: bool,
     ) -> BindingId {
+        self.push_binding_with_payload(
+            symbol,
+            abi,
+            cost_us,
+            layout_reqs,
+            op_signature,
+            forbids_aliasing,
+            false,
+            None,
+        )
+    }
+
+    /// Appends a binding with explicit typed [`BindingAbi`] and optional
+    /// external [`PackPayload`] (compiled AOT from a `.star` manifest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_binding_with_payload(
+        &mut self,
+        symbol: impl Into<String>,
+        abi: BindingAbi,
+        cost_us: f32,
+        layout_reqs: Vec<(u8, LayoutReq)>,
+        op_signature: Vec<String>,
+        forbids_aliasing: bool,
+        unconditional: bool,
+        payload: Option<PackPayload>,
+    ) -> BindingId {
         let mode = abi.infer_capability();
         let id = BindingId(self.bindings.len() as u32);
         self.bindings.push(PackBinding {
@@ -158,9 +226,40 @@ impl Piepack {
             layout_reqs,
             op_signature,
             forbids_aliasing,
-            unconditional: false,
+            unconditional,
+            payload,
         });
         id
+    }
+
+    /// Builds a combined [`Piepack`] with all bindings from `self` prepended
+    /// ahead of `base` (reassigning dense [`BindingId`]s and skipping duplicate
+    /// symbols from `base`), so external `.star`-compiled bindings take
+    /// priority over the default Rust-rule pack.
+    #[must_use]
+    pub fn merge_prepend(&self, base: &Piepack) -> Piepack {
+        let mut merged = Piepack::new(if self.target.is_empty() {
+            base.target.clone()
+        } else {
+            self.target.clone()
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        for b in self.bindings.iter().chain(base.bindings.iter()) {
+            if !seen.insert(b.symbol.clone()) {
+                continue;
+            }
+            let _ = merged.push_binding_with_payload(
+                b.symbol.clone(),
+                b.abi.clone(),
+                b.cost_us,
+                b.layout_reqs.clone(),
+                b.op_signature.clone(),
+                b.forbids_aliasing,
+                b.unconditional,
+                b.payload.clone(),
+            );
+        }
+        merged
     }
 
     /// Appends a binding and returns its assigned dense [`BindingId`],

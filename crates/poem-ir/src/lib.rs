@@ -22,7 +22,7 @@ pub use cover::{
     ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard, RegionRead, RowSource,
     SynthSite,
 };
-pub use pack::{PackBinding, PackDigest, PackError, Piepack};
+pub use pack::{PackBinding, PackDigest, PackError, PackPayload, Piepack, SpecExtract};
 pub use fact::{Builtin, Fact, Facts, SwitchDecl};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};

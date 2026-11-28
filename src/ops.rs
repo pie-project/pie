@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod inferlet;
 pub mod language;
 pub mod model;
+pub mod pack;
 pub mod profile;
 pub mod run;
 pub mod tune;

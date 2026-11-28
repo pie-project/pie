@@ -170,6 +170,83 @@ fn regions(trace: &Trace) -> Vec<Site<'_>> {
     sites
 }
 
+/// Deterministic key for a `.piepack`-embedded `PackPayload::CudaRowBody`
+/// kernel site inside [`Regions`].
+#[must_use]
+pub fn pack_body_key(binding: poem_ir::BindingId, span_start: u32) -> u64 {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(b"PIEPACKB");
+    bytes[8..12].copy_from_slice(&binding.0.to_le_bytes());
+    bytes[12..16].copy_from_slice(&span_start.to_le_bytes());
+    kernels_ir::fnv1a64(&bytes)
+}
+
+fn extract_pack_specs(
+    nodes: &[poem_ir::Node],
+    specs: &[poem_ir::SpecExtract],
+) -> std::result::Result<Vec<kernels_ir::SpecScalar>, String> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match *spec {
+            poem_ir::SpecExtract::ConstF32(v) => out.push(kernels_ir::SpecScalar::F32(v)),
+            poem_ir::SpecExtract::NodeEps(idx) => {
+                let node = nodes.get(idx as usize).ok_or_else(|| {
+                    format!("spec_eps({idx}) out of bounds for {}-node span", nodes.len())
+                })?;
+                let eps = match &node.op {
+                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm { eps, .. })
+                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::Layernorm { eps, .. })
+                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormGated { eps, .. })
+                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormGatedBy { eps, .. })
+                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormBy { eps, .. }) => *eps,
+                    other => {
+                        return Err(format!(
+                            "spec_eps({idx}) expected norm op, found {}",
+                            poem_ir::Operands::name(other)
+                        ));
+                    }
+                };
+                out.push(kernels_ir::SpecScalar::F32(eps));
+            }
+            poem_ir::SpecExtract::NodeScale(idx) => {
+                let node = nodes.get(idx as usize).ok_or_else(|| {
+                    format!("spec_scale({idx}) out of bounds for {}-node span", nodes.len())
+                })?;
+                let scale = match &node.op {
+                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Act { scale, .. }) => {
+                        scale.unwrap_or(1.0)
+                    }
+                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Softcap { cap, .. }) => *cap,
+                    other => {
+                        return Err(format!(
+                            "spec_scale({idx}) expected act/softcap op, found {}",
+                            poem_ir::Operands::name(other)
+                        ));
+                    }
+                };
+                out.push(kernels_ir::SpecScalar::F32(scale));
+            }
+            poem_ir::SpecExtract::NodePlusOne(idx) => {
+                let node = nodes.get(idx as usize).ok_or_else(|| {
+                    format!(
+                        "spec_plus_one({idx}) out of bounds for {}-node span",
+                        nodes.len()
+                    )
+                })?;
+                let off = match &node.op {
+                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
+                        weight: poem_ir::NormWeight::PlusOne(_),
+                        ..
+                    }) => 1.0f32,
+                    _ => 0.0f32,
+                };
+                out.push(kernels_ir::SpecScalar::F32(off));
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Regions {
     /// The kernels `trace`'s regions fire, compiled (or read from the disk
     /// cache) and loaded on the current device, `regions` the compiler's.
@@ -180,6 +257,19 @@ impl Regions {
         regions_of: &BTreeMap<u64, Region>,
         anchored_of: &BTreeMap<u64, Anchored>,
         tuning: &kernels_cuda::tuning::Tuning,
+    ) -> Result<Regions> {
+        Self::load_with_pack(trace, regions_of, anchored_of, tuning, None)
+    }
+
+    /// [`Regions::load`], also compiling any custom `.star`-authored
+    /// [`poem_ir::PackPayload::CudaRowBody`] bindings referenced by `trace`'s
+    /// `Cover` tree (zero Rust rebuild, Axiom 4.3).
+    pub fn load_with_pack(
+        trace: &Trace,
+        regions_of: &BTreeMap<u64, Region>,
+        anchored_of: &BTreeMap<u64, Anchored>,
+        tuning: &kernels_cuda::tuning::Tuning,
+        pack: Option<&poem_ir::Piepack>,
     ) -> Result<Regions> {
         #[cfg(feature = "rocm")]
         {
@@ -272,6 +362,93 @@ impl Regions {
                 #[cfg(feature = "rocm")]
                 kernel.load()?;
                 held.push((forms, kernel));
+            }
+        }
+        // Compile any custom `.star`-authored `PackPayload::CudaRowBody` covers
+        // from an external `.piepack` (0 lines of Rust rebuilt, Axiom 4.3).
+        if let Some(pack) = pack {
+            for cover in &trace.covers {
+                let Some(nodes) = trace.nodes.get(cover.span.start as usize..cover.span.end as usize)
+                else {
+                    continue;
+                };
+                for cand in &cover.candidates {
+                    let poem_ir::Binding::Pack(binding_id) = cand.binding else {
+                        continue;
+                    };
+                    let Some(binding) = pack.get(binding_id) else {
+                        continue;
+                    };
+                    let Some(poem_ir::PackPayload::CudaRowBody {
+                        source,
+                        passes,
+                        shares,
+                        stem,
+                        specs,
+                        ..
+                    }) = &binding.payload
+                    else {
+                        continue;
+                    };
+                    let key = pack_body_key(binding_id, cover.span.start);
+                    let broken = |why: String| Fault::Region {
+                        node: cover.span.start,
+                        body: key,
+                        why,
+                    };
+                    let width = cand.synth.as_ref().map_or(0, |s| s.width);
+                    if width == 0 {
+                        return Err(broken(format!(
+                            "pack binding {:?} has no resolved row width",
+                            binding.symbol
+                        )));
+                    }
+                    let extracted_specs = extract_pack_specs(nodes, specs).map_err(broken)?;
+                    let forms = forms(&trace.values, &cover.ins, &[], |v| dtype_of(trace, v))
+                        .map_err(broken)?;
+                    let results = cover
+                        .outs
+                        .iter()
+                        .map(|&v| {
+                            dtype_of(trace, v)
+                                .map(Out::Rows)
+                                .ok_or_else(|| broken(format!("value {} is a struct", v.0)))
+                        })
+                        .collect::<Result<Vec<Out>>>()?;
+                    let source_hash = kernels_ir::fnv1a64(source.as_bytes());
+                    let body = kernels_cuda::synth::Body {
+                        hash: source_hash,
+                        source: source.clone(),
+                        stem: kernels_ir::ShapeStem {
+                            stem_hash: kernels_ir::fnv1a64(stem.as_bytes()) ^ source_hash,
+                            width,
+                            param_count: cover.ins.len() as u32,
+                            result_count: cover.outs.len() as u32,
+                            spec_count: extracted_specs.len() as u32,
+                        },
+                        specs: extracted_specs,
+                        passes: *passes,
+                        shares: *shares,
+                        table: 0,
+                        late: 0,
+                        packed: None,
+                    };
+                    let held: &mut Variants = kernels.entry((key, width)).or_default();
+                    if !held.iter().any(|(stored, _)| *stored == forms) {
+                        let kernel = kernels_cuda::synth::synth_body_typed(
+                            &body,
+                            &forms,
+                            &results,
+                            width,
+                            !binding.forbids_aliasing,
+                        )?;
+                        #[cfg(not(feature = "rocm"))]
+                        kernel.push_kernels(&mut batch_kernels);
+                        #[cfg(feature = "rocm")]
+                        kernel.load()?;
+                        held.push((forms, kernel));
+                    }
+                }
             }
         }
         #[cfg(not(feature = "rocm"))]

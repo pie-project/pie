@@ -7,6 +7,7 @@ pub mod generative;
 pub mod import;
 pub mod numpy;
 pub mod ops;
+pub mod pack_star;
 pub mod pattern;
 mod record;
 pub mod rope;
@@ -22,8 +23,9 @@ pub use forward::*;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, Def, Dim, Dtype, Elemwise, GateActivation, Gather,
     GeomKind, Guard, IndexScore, InputAxis, Linear, ModulateForm, MropeForm, Operands, Operation,
-    Param, ParamSource, PixelOrder, Platform, RaggedMask, RopeForm, RuntimeInput, Sampling,
-    Selection, Shard, TapKind, Trace, Ty, ValueId, VoxelSegment, resolve_classes,
+    PackDigest, PackPayload, Param, ParamSource, Piepack, PixelOrder, Platform, RaggedMask,
+    RopeForm, RuntimeInput, Sampling, Selection, Shard, SpecExtract, TapKind, Trace, Ty, ValueId,
+    VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};
 
