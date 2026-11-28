@@ -1173,6 +1173,20 @@ pub(crate) fn create_gpu_pp_shard_group(
         }
     }
 
+    // Homogeneous same-node CUDA PP uses `CudaIpc` GPU-to-GPU transport by default;
+    // remote cross-node or heterogeneous (e.g. CUDA + Vulkan) PP uses `HostBridge` (`Tcp`).
+    let all_loopback_pp = pp_shards.iter().all(|s| {
+        s == "local"
+            || s.starts_with("127.0.0.1:")
+            || s.starts_with("[::1]:")
+            || s.starts_with("localhost:")
+    });
+    let pp_transport = if all_loopback_pp && stage_kinds.iter().all(|k| k == "cuda") {
+        CommTransportKind::CudaIpc
+    } else {
+        CommTransportKind::Tcp
+    };
+
     // Build projected stage plans tailored to each stage's actual backend platform.
     let mesh_plan = MeshPlan::new(pp, 1, 1);
     let mut stages_plan = Vec::with_capacity(pp as usize);
@@ -1235,7 +1249,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                     src_stage: prev,
                     dst_stage: s,
                 },
-                transport: CommTransportKind::Tcp,
+                transport: pp_transport,
                 world_size: 2,
                 local_rank: 1,
                 peers: vec![PeerEndpoint {
@@ -1254,7 +1268,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport: CommTransportKind::Tcp,
+                transport: pp_transport,
                 world_size: 2,
                 local_rank: 0,
                 peers: vec![PeerEndpoint {
@@ -1514,6 +1528,15 @@ pub(crate) fn create_gpu_tp_shard_group(
         CommAuth::None
     };
 
+    // Same-node homogeneous CUDA TP uses `CudaIpc` GPU-to-GPU D2D by default
+    // (zero host syncs inside captured CUDA Graphs); remote/heterogeneous falls
+    // back to `HostBridge` (`Tcp` / `Shm`).
+    let effective_tp_transport = if all_loopback && rank_kinds.iter().all(|k| k == "cuda") {
+        CommTransportKind::CudaIpc
+    } else {
+        tp_transport
+    };
+
     let mut shard_plans = BTreeMap::new();
     for t in 0..tp {
         let mut comm_cfg = CommConfig::default();
@@ -1529,7 +1552,7 @@ pub(crate) fn create_gpu_tp_shard_group(
         comm_cfg.channels.push(CommChannelConfig {
             id: CommId::DEFAULT_TP,
             kind: CommGroupKind::Tp,
-            transport: tp_transport,
+            transport: effective_tp_transport,
             world_size: tp,
             local_rank: t,
             peers,

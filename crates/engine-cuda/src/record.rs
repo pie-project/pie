@@ -1046,6 +1046,14 @@ impl Bodies {
                 let gates = body.gate_step == Some(index);
                 match step {
                     Step::Exec { exec, cut } => {
+                        // A synthetic arming fire whose body is already captured with
+                        // cross-rank GPU collectives (`CudaIpc` / `Nccl`) must not replay
+                        // the captured graph solo before peer ranks finish arming.
+                        if at.arming && !matches!(run.gpu_comm(), crate::run::GpuCommMode::Disabled)
+                        {
+                            nth += 1;
+                            continue;
+                        }
                         let launch = !at.eager_twin && nth >= from && nth < upto;
                         nth += 1;
                         if launch {

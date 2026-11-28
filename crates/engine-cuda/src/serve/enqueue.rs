@@ -181,6 +181,12 @@ impl Shell {
                 }
                 Some(hc) => crate::run::HostCommMode::Live(hc),
             },
+            gpu_comm: match self.gpu_comm.as_deref() {
+                None => crate::run::GpuCommMode::Disabled,
+                Some(_) if crate::sizing::active() => crate::run::GpuCommMode::Disabled,
+                Some(gc) if self.arming => crate::run::GpuCommMode::CaptureOnly(gc),
+                Some(gc) => crate::run::GpuCommMode::Live(gc),
+            },
             weights: &self.weights,
             arena: &self.arena,
             pools: &mut self.pools,
@@ -280,6 +286,7 @@ struct FireCtx<'a> {
     regions: &'a crate::synth::Regions,
     ep: Option<&'a crate::ep::EpRank>,
     host_comm: crate::run::HostCommMode<'a>,
+    gpu_comm: crate::run::GpuCommMode<'a>,
     weights: &'a Weights,
     arena: &'a Arena,
     pools: &'a mut Pools,
@@ -972,7 +979,8 @@ impl FireCtx<'_> {
         .expert(&self.compiled.expert)
         .regions(self.regions)
         .ep(self.ep)
-        .with_host_comm(self.host_comm);
+        .with_host_comm(self.host_comm)
+        .with_gpu_comm(self.gpu_comm);
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }

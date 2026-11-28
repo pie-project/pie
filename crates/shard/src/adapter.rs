@@ -274,6 +274,7 @@ impl EngineBackendAdapter {
     }
 
     fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
+        self.inner.bind_thread()?;
         let kind = self.inner.kind();
         match mutation {
             ShardMutation::RegisterProgram(reg) => {

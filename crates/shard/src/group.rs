@@ -534,8 +534,48 @@ impl ShardGroup {
             }
         }
 
-        // Open every shard (sequentially to keep borrow/ownership simple; Open is cold-path).
+        // Open every shard. On native targets with >1 shard, open in parallel so
+        // sibling shards can complete collective/IPC handle exchange (`CudaIpc` /
+        // `Nccl`) inside `Open` without deadlocking.
         let mut facts = BTreeMap::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if shards.len() > 1 {
+            let mut open_pairs: Vec<(u32, &mut Shard, ShardLoadPlan)> =
+                Vec::with_capacity(shards.len());
+            for (&shard_id, shard) in &mut shards {
+                let load_plan = shard_plans.remove(&shard_id).ok_or_else(|| {
+                    Error::Invalid(format!("missing ShardLoadPlan for shard {shard_id}"))
+                })?;
+                open_pairs.push((shard_id, shard, load_plan));
+            }
+            let results: Vec<(u32, Result<ShardFacts>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = open_pairs
+                    .into_iter()
+                    .map(|(shard_id, shard, load_plan)| {
+                        s.spawn(move || (shard_id, shard.open(load_plan)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (0, Err(Error::Device("shard open thread panicked".into()))))
+                    })
+                    .collect()
+            });
+            for (shard_id, res) in results {
+                facts.insert(shard_id, res?);
+            }
+        } else {
+            for (&shard_id, shard) in &mut shards {
+                let load_plan = shard_plans.remove(&shard_id).ok_or_else(|| {
+                    Error::Invalid(format!("missing ShardLoadPlan for shard {shard_id}"))
+                })?;
+                let shard_facts = shard.open(load_plan)?;
+                facts.insert(shard_id, shard_facts);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         for (&shard_id, shard) in &mut shards {
             let load_plan = shard_plans.remove(&shard_id).ok_or_else(|| {
                 Error::Invalid(format!("missing ShardLoadPlan for shard {shard_id}"))

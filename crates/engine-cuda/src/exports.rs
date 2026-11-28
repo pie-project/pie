@@ -401,10 +401,9 @@ pub(crate) fn regions_host_comm(
                     .get(node as usize)
                     .is_some_and(|node| match &node.op {
                         poem_ir::Operation::Collective(
-                            poem_ir::Collective::Send { .. } | poem_ir::Collective::Recv { .. },
-                        ) => true,
-                        poem_ir::Operation::Collective(
-                            poem_ir::Collective::AllReduce { comm, .. }
+                            poem_ir::Collective::Send { comm, .. }
+                            | poem_ir::Collective::Recv { comm, .. }
+                            | poem_ir::Collective::AllReduce { comm, .. }
                             | poem_ir::Collective::AllGather { comm, .. }
                             | poem_ir::Collective::ReduceScatter { comm, .. },
                         ) => hc.has_channel(*comm),

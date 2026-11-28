@@ -76,8 +76,14 @@ pub struct Cuda {
     /// This rank's place in its expert-parallel group (`size` 1 outside
     /// one): which experts' planes its banks load.
     expert: World,
-    /// Optional host-bridged `comm` client table configured by `configure_shard`.
+    /// Optional host-bridged `comm` client table configured by `configure_shard`
+    /// (remote / heterogeneous TCP or SHM only).
     host_comm: Option<Arc<comm::HostBridge>>,
+    /// Pending GPU transport configuration (`CudaIpc` / `Nccl`) opened on the bound
+    /// device ordinal inside `load()` before CUDA graph arming.
+    pending_gpu_comm: Option<(comm::CommConfig, Option<String>)>,
+    /// Opened direct GPU-to-GPU transport (`CudaIpc` / `Nccl`).
+    gpu_comm: Option<Arc<comm::GpuComm>>,
     /// A weight reload failed partway: the weights are part old, part new,
     /// and nothing fires until a reload lands whole.
     torn: bool,
@@ -105,6 +111,8 @@ impl Cuda {
             replay: None,
             expert: World::default(),
             host_comm: None,
+            pending_gpu_comm: None,
+            gpu_comm: None,
             torn: false,
         }
     }
@@ -579,6 +587,15 @@ impl Engine for Cuda {
         if !bridge.is_empty() {
             self.host_comm = Some(Arc::new(bridge));
         }
+        let has_gpu = comm_cfg.channels.iter().any(|c| {
+            matches!(
+                c.transport,
+                comm::CommTransportKind::CudaIpc | comm::CommTransportKind::Nccl
+            )
+        });
+        if has_gpu {
+            self.pending_gpu_comm = Some((comm_cfg.clone(), auth_token.map(str::to_string)));
+        }
         Ok(())
     }
 
@@ -748,6 +765,18 @@ impl Engine for Cuda {
         // collective regions as `Admit::Island` inside captured CUDA graphs.
         if let Some(hc) = &self.host_comm {
             staged.shell.set_host_comm(Some(Arc::clone(hc)));
+        }
+        // Open direct GPU-to-GPU transport (`CudaIpc` / `Nccl`) on `bound` BEFORE
+        // `finish()` so peer IPC handles / NCCL communicators are live when CUDA
+        // graphs are captured (zero islands, zero host syncs per step).
+        if let Some((comm_cfg, auth_token)) = self.pending_gpu_comm.take() {
+            let gpu = comm::GpuComm::open(&comm_cfg, auth_token, bound)
+                .map_err(|e| Error::Load(format!("open GPU comm transport: {e}")))?;
+            if !gpu.is_empty() {
+                let gpu = Arc::new(gpu);
+                staged.shell.set_gpu_comm(Some(Arc::clone(&gpu)));
+                self.gpu_comm = Some(gpu);
+            }
         }
         let mut shell = staged.finish().map_err(fault)?;
         // The context the load serves, a declared one as the load's room cut it.

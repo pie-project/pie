@@ -1466,6 +1466,7 @@ impl Shell {
             regions,
             ep: None,
             host_comm: None,
+            gpu_comm: None,
             skip_next_prologues: false,
             keys,
             products,

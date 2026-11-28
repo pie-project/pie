@@ -623,12 +623,24 @@ pub(crate) struct Fp8Rows {
 }
 
 /// Execution mode for host-bridged `comm` collectives (`Send`/`Recv` and
-/// UDS+SHM/TCP TP collectives) inside [`Run`].
+/// remote/heterogeneous TCP/SHM collectives) inside [`Run`].
 #[derive(Clone, Copy)]
 pub enum HostCommMode<'c> {
     Disabled,
     DryNoOp,
     Live(&'c comm::HostBridge),
+}
+
+/// Execution mode for direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`)
+/// collectives inside [`Run`].
+#[derive(Clone, Copy)]
+pub enum GpuCommMode<'c> {
+    Disabled,
+    /// Arming walk: emits real GPU transport ops ONLY while the stream is
+    /// actively capturing a CUDA Graph (`is_capturing == true`), and acts as a
+    /// no-op during non-capturing warm fires so ranks arm independently.
+    CaptureOnly(&'c comm::GpuComm),
+    Live(&'c comm::GpuComm),
 }
 
 pub struct Run<'c> {
@@ -688,6 +700,9 @@ pub struct Run<'c> {
 
     /// Optional host-bridged `comm` mode.
     host_comm: HostCommMode<'c>,
+
+    /// Optional GPU-to-GPU (`CudaIpc` / `Nccl`) `comm` mode.
+    gpu_comm: GpuCommMode<'c>,
 
     /// The node launching works on the received rows (an expert region's,
     /// past its dispatch): its kernels see no window of this rank's.
@@ -792,6 +807,7 @@ impl<'c> Run<'c> {
             regions: &crate::synth::NONE,
             ep: None,
             host_comm: HostCommMode::Disabled,
+            gpu_comm: GpuCommMode::Disabled,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
             fp8_rows: Vec::new(),
@@ -907,6 +923,17 @@ impl<'c> Run<'c> {
     #[must_use]
     pub(crate) fn host_comm(&self) -> HostCommMode<'c> {
         self.host_comm
+    }
+
+    #[must_use]
+    pub fn with_gpu_comm(mut self, gpu_comm: GpuCommMode<'c>) -> Self {
+        self.gpu_comm = gpu_comm;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn gpu_comm(&self) -> GpuCommMode<'c> {
+        self.gpu_comm
     }
 
     /// Notes whether `node` works on the received rows: it makes an expert

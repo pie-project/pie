@@ -1,3 +1,4 @@
+use comm::GpuTransport as _;
 use kernels_cuda::collective::{self, Landing, Tokens};
 use kernels_cuda::{Error, Tensor};
 use poem_exec::{DispatchCollective, KernelError};
@@ -19,6 +20,26 @@ fn backend(op: &'static str, detail: impl ToString) -> Error {
 }
 
 impl Run<'_> {
+    /// Returns the active [`comm::GpuComm`] if `comm` is backed by a GPU
+    /// transport (`CudaIpc` or `Nccl`) and the current walk should emit GPU
+    /// ops (`Live`, or `CaptureOnly` while recording a CUDA Graph). Returns
+    /// `Ok(None)` when `comm` is a GPU channel in non-capturing arming warmup
+    /// (clean no-op), or `Err(())` when `comm` is not a GPU transport channel.
+    fn gpu_comm_for(&self, comm: poem_ir::CommId) -> std::result::Result<Option<&comm::GpuComm>, ()> {
+        match self.gpu_comm() {
+            crate::run::GpuCommMode::Disabled => Err(()),
+            crate::run::GpuCommMode::CaptureOnly(gc) if gc.has_channel(comm) => {
+                if crate::device::graph::is_capturing(self.ctx().stream()) {
+                    Ok(Some(gc))
+                } else {
+                    Ok(None)
+                }
+            }
+            crate::run::GpuCommMode::Live(gc) if gc.has_channel(comm) => Ok(Some(gc)),
+            _ => Err(()),
+        }
+    }
+
     /// Whether `id` is a capturing lane's row (`Dim::Capturing`), which no
     /// arena value holds.
     fn capture_row(&self, id: poem_ir::ValueId) -> bool {
@@ -37,6 +58,23 @@ impl Run<'_> {
             )),
             Collective::AllReduce { buf, comm, .. } => {
                 if crate::sizing::active() {
+                    return Ok(());
+                }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    let t = self.tensor(*buf);
+                    let elements = (t.rows as usize).saturating_mul(t.width as usize);
+                    gc.all_reduce(
+                        *comm,
+                        comm::ReduceOp::Sum,
+                        t.dtype,
+                        t.ptr,
+                        elements,
+                        self.ctx().stream() as usize as u64,
+                    )
+                    .map_err(|e| backend("collective.all_reduce", e))?;
                     return Ok(());
                 }
                 match self.host_comm() {
@@ -65,6 +103,26 @@ impl Run<'_> {
             }
             Collective::AllGather { x, y, comm } => {
                 if crate::sizing::active() {
+                    return Ok(());
+                }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    let src = self.tensor(*x);
+                    let dst = self.tensor(*y);
+                    let send_elements = (src.rows as usize).saturating_mul(src.width as usize);
+                    gc.all_gather(
+                        *comm,
+                        src.dtype,
+                        src.ptr,
+                        dst.ptr,
+                        send_elements,
+                        src.rows,
+                        src.width,
+                        self.ctx().stream() as usize as u64,
+                    )
+                    .map_err(|e| backend("collective.all_gather", e))?;
                     return Ok(());
                 }
                 match self.host_comm() {
@@ -113,6 +171,25 @@ impl Run<'_> {
                 if crate::sizing::active() {
                     return Ok(());
                 }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    let src = self.tensor(*x);
+                    let dst = self.tensor(*y);
+                    let recv_elements = (dst.rows as usize).saturating_mul(dst.width as usize);
+                    gc.reduce_scatter(
+                        *comm,
+                        comm::ReduceOp::Sum,
+                        src.dtype,
+                        src.ptr,
+                        dst.ptr,
+                        recv_elements,
+                        self.ctx().stream() as usize as u64,
+                    )
+                    .map_err(|e| backend("collective.reduce_scatter", e))?;
+                    return Ok(());
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => return Ok(()),
                     crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
@@ -156,11 +233,21 @@ impl Run<'_> {
                 if crate::sizing::active() {
                     return Ok(());
                 }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    let t = self.tensor(*x);
+                    let nbytes = tensor_bytes(t)?;
+                    return gc
+                        .send_pp(*comm, *tag, t.ptr, nbytes, self.ctx().stream() as usize as u64)
+                        .map_err(|e| backend("collective.send", e));
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => Ok(()),
                     crate::run::HostCommMode::Disabled => Err(backend(
                         "collective.send",
-                        "pipeline P2P send requires a configured host-bridged comm channel",
+                        "pipeline P2P send requires a configured GPU or host comm channel",
                     )),
                     crate::run::HostCommMode::Live(hc) => {
                         let live_rows = self.window().span().rows;
@@ -191,11 +278,21 @@ impl Run<'_> {
                 if crate::sizing::active() {
                     return Ok(());
                 }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    let t = self.tensor(*y);
+                    let nbytes = tensor_bytes(t)?;
+                    return gc
+                        .recv_pp(*comm, *tag, t.ptr, nbytes, self.ctx().stream() as usize as u64)
+                        .map_err(|e| backend("collective.recv", e));
+                }
                 match self.host_comm() {
                     crate::run::HostCommMode::DryNoOp => Ok(()),
                     crate::run::HostCommMode::Disabled => Err(backend(
                         "collective.recv",
-                        "pipeline P2P recv requires a configured host-bridged comm channel",
+                        "pipeline P2P recv requires a configured GPU or host comm channel",
                     )),
                     crate::run::HostCommMode::Live(hc) => {
                         let live_rows = self.window().span().rows;

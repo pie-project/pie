@@ -7,6 +7,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+pub mod gpu;
 pub mod handshake;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
@@ -25,6 +26,7 @@ pub use bridge::{
     HostBridge, decode_bytes_to_f32, encode_f32_to_bytes, format_transport_addr,
     parse_transport_addr,
 };
+pub use gpu::{GpuComm, GpuTransport};
 pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verify_handshake};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{HostClient, HostCoordinator, TransportAddr};
@@ -83,6 +85,9 @@ pub enum CommTransportKind {
     InProcess,
     /// NVIDIA NCCL / NVLink / InfiniBand.
     Nccl,
+    /// Same-node CUDA IPC (`cudaIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
+    /// for zero-host-sync GPU-to-GPU collectives/P2P across OS processes (including 1-GPU).
+    CudaIpc,
     /// AMD RCCL.
     Rccl,
     /// NIXL RDMA / GPUDirect P2P transfer.

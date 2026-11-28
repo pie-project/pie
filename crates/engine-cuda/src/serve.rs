@@ -104,8 +104,10 @@ pub struct Shell {
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,
-    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    /// Optional host-bridged `comm` client table (remote / heterogeneous TCP PP or SHM).
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Optional direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`, zero host syncs).
+    gpu_comm: Option<std::sync::Arc<comm::GpuComm>>,
     /// Set by `resolve_step_control` when prologues for the upcoming step have
     /// already run ahead of `fire`.
     skip_next_prologues: bool,
@@ -1691,6 +1693,17 @@ impl Shell {
         );
         self.segments.clear();
         self.host_comm = host_comm;
+    }
+
+    /// Installs the direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`) used for
+    /// zero-host-sync collectives, P2P, and `ControlPlan::Overlay` inside CUDA Graphs.
+    pub fn set_gpu_comm(&mut self, gpu_comm: Option<std::sync::Arc<comm::GpuComm>>) {
+        self.gpu_comm = gpu_comm;
+    }
+
+    #[must_use]
+    pub fn gpu_comm(&self) -> Option<&std::sync::Arc<comm::GpuComm>> {
+        self.gpu_comm.as_ref()
     }
 
     /// Resolves Eta prologue/envelope token feeds into `control` ahead of a
