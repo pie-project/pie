@@ -261,6 +261,14 @@ pub(crate) fn prepare_family(
             cubin: built.cubin,
             entries,
         });
+    } else if !items.is_empty() {
+        tracing::info!(
+            root = root.name,
+            hits = items.len(),
+            arch,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "batched device family cache hit"
+        );
     }
 
     Ok(prepared)

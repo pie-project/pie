@@ -1704,6 +1704,20 @@ impl Shell {
         } else {
             None
         };
+        // Pre-compile every lazy kernel discovered during `size_arming` in one
+        // parallel chunked NVRTC batch before `arm_bodies` starts.
+        #[cfg(not(feature = "rocm"))]
+        if let Some(ref fp) = walked
+            && !fp.kernels.is_empty()
+        {
+            let t_pre = std::time::Instant::now();
+            kernels_cuda::jit::load_batch(&fp.kernels)?;
+            tracing::info!(
+                kernels = fp.kernels.len(),
+                ms = t_pre.elapsed().as_secs_f64() * 1e3,
+                "pre-warmed size-walk lazy kernels via chunked batch JIT"
+            );
+        }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
         let workspace = placed.as_ref().map_or(0, |placed| {
             kernels_cuda::jit::Slabs::placed_bytes(placed) as u64

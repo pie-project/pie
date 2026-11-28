@@ -156,6 +156,12 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
     type FamilyItems = (Root, Vec<(usize, &'static str)>);
     type BatchResultSlot = Mutex<Option<Result<Vec<cache::PreparedBatch>, Fault>>>;
 
+    /// Maximum instantiations compiled inside a single NVRTC translation unit.
+    /// Keeps header parsing amortized across a chunk while allowing PTXAS
+    /// backend codegen for large families (e.g. 18-symbol `linear/hooked` or
+    /// 12-symbol `linear/moe/select_sm80`) to run in parallel across CPU cores.
+    const MAX_FAMILY_CHUNK: usize = 3;
+
     // Group pending kernels by Root (`KernelFamily` translation unit).
     let mut by_file: BTreeMap<&'static str, FamilyItems> = BTreeMap::new();
     for (idx, &k) in pending.iter().enumerate() {
@@ -172,28 +178,49 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
             .push((idx, k.name));
     }
 
-    let families: Vec<FamilyItems> = by_file.into_values().collect();
-    let results: Vec<Result<Vec<cache::PreparedBatch>, Fault>> = if families.len() <= 1 {
-        families
-            .iter()
+    // Split large families into deterministic stride-interleaved chunks so
+    // heavier instantiations (e.g. higher-M `rows_skeleton`) are balanced
+    // evenly across parallel NVRTC/PTXAS worker threads, while preserving
+    // per-chunk batch cubin caching and per-symbol disk cache reuse.
+    let mut jobs: Vec<FamilyItems> = Vec::with_capacity(by_file.len());
+    for (root, items) in by_file.into_values() {
+        if items.len() <= MAX_FAMILY_CHUNK {
+            jobs.push((root, items));
+        } else {
+            let num_chunks = items.len().div_ceil(MAX_FAMILY_CHUNK);
+            let mut chunks: Vec<Vec<(usize, &'static str)>> =
+                (0..num_chunks).map(|_| Vec::with_capacity(MAX_FAMILY_CHUNK)).collect();
+            for (i, item) in items.into_iter().enumerate() {
+                chunks[i % num_chunks].push(item);
+            }
+            for chunk in chunks {
+                if !chunk.is_empty() {
+                    jobs.push((root, chunk));
+                }
+            }
+        }
+    }
+
+    let results: Vec<Result<Vec<cache::PreparedBatch>, Fault>> = if jobs.len() <= 1 {
+        jobs.iter()
             .map(|(root, items)| cache::prepare_family(*root, items, plain, tcgen05))
             .collect()
     } else {
         let workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1)
-            .min(families.len());
+            .min(jobs.len());
         let next = AtomicUsize::new(0);
         let slots: Vec<BatchResultSlot> =
-            (0..families.len()).map(|_| Mutex::new(None)).collect();
+            (0..jobs.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= families.len() {
+                    if i >= jobs.len() {
                         break;
                     }
-                    let (root, ref items) = families[i];
+                    let (root, ref items) = jobs[i];
                     let res = cache::prepare_family(root, items, plain, tcgen05);
                     *slots[i].lock().expect("batch slot lock poisoned") = Some(res);
                 });

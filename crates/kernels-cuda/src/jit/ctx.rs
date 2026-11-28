@@ -638,6 +638,14 @@ impl Ctx {
         launch: Launch,
         args: &[ArgValue],
     ) -> Result<(), Error> {
+        // During a size-only walk (`crate::sizing`), record every touched
+        // kernel without triggering serial per-kernel NVRTC compiles so the
+        // loader can compile the full set in one parallel chunked `load_batch`.
+        if crate::sizing::active() {
+            crate::sizing::record_kernel(kernel);
+            crate::sizing::counted();
+            return Ok(());
+        }
         let resolved = match kernel.resolve() {
             Ok(resolved) => resolved,
             Err(why) => return Err(unfireable(op, kernel, &why)),

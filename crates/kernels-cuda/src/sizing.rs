@@ -8,11 +8,27 @@
 //! The switch is the walking thread's alone: another engine of the same
 //! process loading on its own thread launches as ever. A read of device
 //! data back to the host has no answer in a walk, so it refuses.
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static LAUNCHES: Cell<u64> = const { Cell::new(0) };
+    static KERNELS: RefCell<(HashSet<usize>, Vec<&'static crate::jit::Kernel>)> =
+        RefCell::new((HashSet::new(), Vec::new()));
+}
+
+/// Records a kernel touched during a size-only walk so the caller can compile
+/// every unique kernel in one parallel chunked [`crate::jit::load_batch`]
+/// before arming.
+pub(crate) fn record_kernel(kernel: &'static crate::jit::Kernel) {
+    let ptr = std::ptr::from_ref(kernel) as usize;
+    KERNELS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0.insert(ptr) {
+            guard.1.push(kernel);
+        }
+    });
 }
 
 /// A launch a walk passed over (a kernel, a library's product): counted,
@@ -33,13 +49,15 @@ pub fn active() -> bool {
     ACTIVE.with(Cell::get)
 }
 
-/// The slabs a walk asked for.
+/// The slabs (and unique kernels) a walk asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Footprint {
     /// By slab name, largest first: the most asked of each key, summed.
     pub slabs: Vec<(&'static str, usize)>,
     /// Every slab the walk asked for, by its key.
     pub keys: Vec<Sized>,
+    /// Every unique device kernel touched during the walk, in first-seen order.
+    pub kernels: Vec<&'static crate::jit::Kernel>,
 }
 
 impl Footprint {
@@ -54,7 +72,11 @@ impl Footprint {
         }
         let mut slabs: Vec<(&'static str, usize)> = by_name.into_iter().collect();
         slabs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        Footprint { slabs, keys }
+        Footprint {
+            slabs,
+            keys,
+            kernels: Vec::new(),
+        }
     }
 
     /// Each key and the bytes to lay it at, as [`crate::jit::Slabs::place`]
@@ -78,14 +100,26 @@ pub struct Sized {
 /// Starts a walk on this thread.
 pub fn begin() {
     crate::jit::device::sizing_reset();
+    KERNELS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        guard.1.clear();
+    });
     ACTIVE.with(|active| active.set(true));
 }
 
-/// Ends this thread's walk: what it would have allocated.
+/// Ends this thread's walk: what it would have allocated, and every unique
+/// kernel it touched.
 #[must_use]
 pub fn end() -> Footprint {
     ACTIVE.with(|active| active.set(false));
-    crate::jit::device::sizing_take()
+    let mut fp = crate::jit::device::sizing_take();
+    fp.kernels = KERNELS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        std::mem::take(&mut guard.1)
+    });
+    fp
 }
 
 /// The address a slab or an unbacked span names in a walk: never
