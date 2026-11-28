@@ -179,20 +179,76 @@ pub fn compiled_embedded() -> [(&'static str, bool); 6] {
     ]
 }
 
+#[must_use]
+pub fn this_box() -> Option<poem_ir::Platform> {
+    #[cfg(feature = "engine-cuda")]
+    {
+        return Some(poem_ir::Platform::Cuda);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        feature = "metal",
+        target_vendor = "apple"
+    ))]
+    {
+        return Some(poem_ir::Platform::Metal);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        feature = "vulkan"
+    ))]
+    {
+        return Some(poem_ir::Platform::Vulkan);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        feature = "wgpu"
+    ))]
+    {
+        return Some(poem_ir::Platform::Wgpu);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        not(feature = "wgpu"),
+        feature = "xla"
+    ))]
+    {
+        return Some(poem_ir::Platform::Xla);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        not(feature = "wgpu"),
+        not(feature = "xla"),
+        feature = "cerebras"
+    ))]
+    {
+        return Some(poem_ir::Platform::Cerebras);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 pub fn default_flavor() -> Option<Flavor> {
-    match runtime::engine::load::this_box()? {
+    match this_box()? {
         #[cfg(feature = "engine-cuda")]
-        runtime::engine::load::Platform::Cuda => Some(Flavor::Cuda),
+        poem_ir::Platform::Cuda => Some(Flavor::Cuda),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        runtime::engine::load::Platform::Metal => Some(Flavor::Metal),
+        poem_ir::Platform::Metal => Some(Flavor::Metal),
         #[cfg(feature = "vulkan")]
-        runtime::engine::load::Platform::Vulkan => Some(Flavor::Vulkan),
+        poem_ir::Platform::Vulkan => Some(Flavor::Vulkan),
         #[cfg(feature = "wgpu")]
-        runtime::engine::load::Platform::Wgpu => Some(Flavor::Wgpu),
+        poem_ir::Platform::Wgpu => Some(Flavor::Wgpu),
         #[cfg(feature = "xla")]
-        runtime::engine::load::Platform::Xla => Some(Flavor::Xla),
+        poem_ir::Platform::Xla => Some(Flavor::Xla),
         #[cfg(feature = "cerebras")]
-        runtime::engine::load::Platform::Cerebras => Some(Flavor::Cerebras),
+        poem_ir::Platform::Cerebras => Some(Flavor::Cerebras),
         #[allow(unreachable_patterns)]
         _ => None,
     }

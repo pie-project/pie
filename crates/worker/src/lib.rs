@@ -1,3 +1,12 @@
+#[cfg(feature = "engine-cuda")]
+extern crate engine_cuda as _;
+
+/// Guest regions compiled in processes of their own: a host program of ROCm
+/// answers [`region_compiler::main_if_asked`] first in its `main` and calls
+/// [`region_compiler::register`].
+#[cfg(feature = "rocm")]
+pub use engine_cuda::program::helper as region_compiler;
+
 #[cfg(feature = "net")]
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;

@@ -376,7 +376,7 @@ pub fn run(
 
     let stamp = stamp_of_deployment(deployment, platform)?;
     let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = runtime::engine::load::sequence(&trace);
+    let ranked = tune::serving_sequence(&trace);
     let groups = groups_of(&landing, &trace)?;
     let entries = merge_order(
         plan.as_ref(),
@@ -680,7 +680,7 @@ fn overlay_onto_artifact(
     let copy_bytes: u64 = copies.iter().map(|copy| copy.raw.span_bytes).sum();
     let stamp = stamp_of_deployment(deployment, platform)?;
     let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = runtime::engine::load::sequence(&trace);
+    let ranked = tune::serving_sequence(&trace);
     let groups = groups_of(&landing, &trace)?;
     let entries = merge_order(plan.as_ref(), &copies, &[], ranked.as_deref(), &groups);
     let ordered = plan.as_ref().is_none_or(|plan| {
@@ -1616,7 +1616,7 @@ fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
     };
     let platform = configured_platform(doc.as_deref())
         .with_context(|| format!("the config at {}", path.display()))?;
-    let Some(platform) = platform.or_else(runtime::engine::load::this_box) else {
+    let Some(platform) = platform.or_else(tune::this_box) else {
         bail!(
             "this pie binary carries no engine, so it cannot say which setup to convert \
              for — and an artifact IS a setup: the backend is stamped in it and printed \

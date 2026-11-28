@@ -10,7 +10,7 @@
 //! A check of a Hugging Face repository reads only what it states of itself
 //! (`local::hf::stated_download`) and runs the matcher an import runs
 //! (`conversion_contract`) and the planner a boot admits by
-//! (`runtime::engine::load::need`). Answers are kept under
+//! (`tune::metal_need`). Answers are kept under
 //! `$PIE_HOME/cache/check` by repository, commit and context.
 
 use std::io::BufRead;
@@ -396,7 +396,7 @@ fn model(source: &str, dir: &Path, context: u32) -> Checked {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };
-    let Some(platform) = runtime::engine::load::this_box() else {
+    let Some(platform) = tune::this_box() else {
         return unsupported(checked, "this pie binary carries no engine");
     };
     let matched = runtime::engine::load::open_source(dir).and_then(|source| {
@@ -542,7 +542,7 @@ fn quantization_words(quantization: &serde_json::Value) -> String {
 /// What a boot of `deployment` at `context` tokens needs of this Mac, and how that fits it.
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 fn need(deployment: &str, context: u32) -> Result<Option<(u64, Fits)>> {
-    let (need, memory) = runtime::engine::load::need(deployment, context)?;
+    let (need, memory) = tune::metal_need(deployment, context)?;
     let bytes = need.bytes();
     let fits = if bytes > need.ceiling {
         Fits::TooLarge

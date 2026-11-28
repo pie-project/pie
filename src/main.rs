@@ -122,10 +122,10 @@ fn main() -> ExitCode {
     // else, and no subcommand of the command line.
     #[cfg(feature = "rocm")]
     {
-        if let Some(code) = runtime::engine::region_compiler::main_if_asked() {
+        if let Some(code) = worker::region_compiler::main_if_asked() {
             return code;
         }
-        runtime::engine::region_compiler::register();
+        worker::region_compiler::register();
     }
     command()
 }

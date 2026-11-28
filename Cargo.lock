@@ -4204,6 +4204,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "tune",
  "worker",
  "ztensor",
 ]
@@ -5152,12 +5153,6 @@ dependencies = [
  "crossbeam",
  "dashmap",
  "engine",
- "engine-cerebras",
- "engine-cuda",
- "engine-metal",
- "engine-vulkan",
- "engine-wgpu",
- "engine-xla",
  "eta-compiler",
  "fancy-regex 0.20.0",
  "futures",
@@ -5206,7 +5201,6 @@ dependencies = [
  "wasmtime-wasi-http",
  "wasmtime-web",
  "web-std",
- "wgpu",
  "winapi-util",
  "ztensor",
 ]
@@ -6723,6 +6717,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tune"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "engine",
+ "engine-cerebras",
+ "engine-cuda",
+ "engine-metal",
+ "engine-vulkan",
+ "engine-wgpu",
+ "engine-xla",
+ "pie-poem",
+ "pie-poem-ir",
+ "pie-profile",
+ "runtime",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8234,11 +8249,18 @@ dependencies = [
  "controller",
  "controller-api",
  "engine",
+ "engine-cerebras",
  "engine-cpu",
+ "engine-cuda",
+ "engine-metal",
+ "engine-vulkan",
+ "engine-wgpu",
+ "engine-xla",
  "futures",
  "gateway",
  "ids",
  "libmimalloc-sys",
+ "media",
  "mimalloc",
  "pie-client",
  "pie-client-api",

@@ -33,23 +33,30 @@ net = [
 ]
 # `pie serve` in one process: the controller and the gateway beside this worker.
 standalone = ["net", "dep:controller", "dep:gateway", "dep:rustls"]
-cuda = ["engine-cuda", "runtime/cuda"]
-rocm = ["engine-cuda", "runtime/rocm"]
+cuda = ["engine-cuda", "engine-cuda/cuda", "dep:media", "media/nvenc"]
+rocm = ["engine-cuda", "engine-cuda/rocm"]
 # engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["runtime/engine-cuda"]
-metal = ["runtime/metal"]
-vulkan = ["runtime/vulkan"]
-wgpu = ["runtime/wgpu"]
-xla = ["runtime/xla"]
-cerebras = ["runtime/cerebras"]
+engine-cuda = ["dep:engine-cuda"]
+metal = ["dep:engine-metal"]
+vulkan = ["dep:engine-vulkan", "engine-vulkan/vulkan"]
+wgpu = ["dep:engine-wgpu", "engine-wgpu/wgpu"]
+xla = ["dep:engine-xla"]
+cerebras = ["dep:engine-cerebras"]
 nixl = ["dep:transport", "transport/nixl", "engine-cpu?/nixl"]
 
 profile-fire = ["runtime/profile-fire"]
-test-slot-fill = ["runtime/test-slot-fill"]
+test-slot-fill = ["runtime/test-slot-fill", "engine-cuda?/test-slot-fill", "engine-metal?/test-slot-fill"]
 
 [dependencies]
 units = { path = "../units" }
 runtime = { path = "../runtime" }
+media = { path = "../media", optional = true }
+engine-cuda = { path = "../engine-cuda", optional = true, default-features = false }
+engine-metal = { path = "../engine-metal", optional = true }
+engine-vulkan = { path = "../engine-vulkan", optional = true }
+engine-wgpu = { path = "../engine-wgpu", optional = true }
+engine-xla = { path = "../engine-xla", optional = true }
+engine-cerebras = { path = "../engine-cerebras", optional = true }
 poem = { package = "pie-poem", path = "../poem" }
 controller-api = { path = "../controller-api" }
 worker-api = { path = "../worker-api", optional = true }

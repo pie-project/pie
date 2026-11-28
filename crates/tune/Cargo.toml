@@ -1,0 +1,49 @@
+[package]
+name = "tune"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Device-profile tuning, check-estimate harnesses, and backend-specific model sizing helpers for pie."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "tune"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = { version = "1.0", optional = true }
+checkpoint = { path = "../checkpoint", default-features = false }
+engine = { path = "../engine" }
+poem = { package = "pie-poem", path = "../poem", optional = true }
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+profile = { package = "pie-profile", path = "../profile" }
+runtime = { path = "../runtime", optional = true }
+serde_json = "1.0"
+tracing = "0.1"
+
+engine-cuda = { path = "../engine-cuda", optional = true, default-features = false }
+engine-metal = { path = "../engine-metal", optional = true }
+engine-vulkan = { path = "../engine-vulkan", optional = true }
+engine-wgpu = { path = "../engine-wgpu", optional = true }
+engine-xla = { path = "../engine-xla", optional = true }
+engine-cerebras = { path = "../engine-cerebras", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+engine-metal = { path = "../engine-metal", optional = true }
+
+[features]
+default = []
+cuda = ["engine-cuda", "engine-cuda/cuda"]
+rocm = ["engine-cuda", "engine-cuda/rocm"]
+engine-cuda = ["dep:engine-cuda", "dep:poem"]
+metal = ["dep:engine-metal", "dep:anyhow", "dep:runtime"]
+vulkan = ["dep:engine-vulkan", "engine-vulkan/vulkan", "dep:runtime"]
+wgpu = ["dep:engine-wgpu", "engine-wgpu/wgpu", "dep:runtime"]
+xla = ["dep:engine-xla"]
+cerebras = ["dep:engine-cerebras"]
+
+[lints]
+workspace = true

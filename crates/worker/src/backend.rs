@@ -8,9 +8,14 @@ use anyhow::Context;
 use anyhow::{Result, anyhow};
 
 #[cfg(feature = "engine-cuda")]
-use runtime::engine::backend::{
-    DeviceBoot, Diagnostics, Knobs, QueueMasks, Transport, World, ordinal_of,
-};
+use engine_cuda::comm::Transport;
+#[cfg(feature = "engine-cuda")]
+use engine_cuda::{DeviceBoot, Diagnostics, Knobs, QueueMasks, World, ordinal_of};
+
+#[cfg(feature = "cuda")]
+fn ensure_nvenc_registered() {
+    runtime::inferlet::register_h264_encoder(media::nvenc::encode_h264);
+}
 
 use crate::backend::flavor::Flavor;
 use crate::config;
@@ -353,7 +358,20 @@ pub(crate) fn create_engine_backend_group(
     }
 
     let ranks = boots.len();
-    let (mut backend, opened) = runtime::engine::backend::open::cuda_group(boots)?;
+    #[cfg(feature = "cuda")]
+    ensure_nvenc_registered();
+    let (mut backend, opened): (runtime::engine::EngineBox, usize) = match boots.len() {
+        0 => return Err(anyhow!("a cuda group requires at least one rank")),
+        1 => (
+            engine_cuda::open(boots.remove(0), runtime::engine::load::contract_for)
+                .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                .map_err(::anyhow::Error::msg)?,
+            1,
+        ),
+        n => engine_cuda::open_group(boots, runtime::engine::load::contract_for)
+            .map(|group| (Box::new(group) as runtime::engine::EngineBox, n))
+            .map_err(::anyhow::Error::msg)?,
+    };
     if opened != ranks {
         return Err(anyhow!(
             "cuda group opened {opened} ranks for {ranks} rank configs"
@@ -418,7 +436,17 @@ pub(crate) fn create_engine_lockstep(
         boots.push(boot);
     }
     let ep = u32::try_from(boots.len()).context("a rank count fits u32")?;
-    let backends = runtime::engine::backend::open::cuda_lockstep(boots)?;
+    #[cfg(feature = "cuda")]
+    ensure_nvenc_registered();
+    let backends: Vec<runtime::engine::EngineBox> =
+        engine_cuda::lockstep::open_lockstep(boots, runtime::engine::load::contract_for)
+            .map(|ranks| {
+                ranks
+                    .into_iter()
+                    .map(|rank| Box::new(rank) as runtime::engine::EngineBox)
+                    .collect()
+            })
+            .map_err(::anyhow::Error::msg)?;
     let budgets = cuda_budgets(max_context, declared_context(snapshot_dir, overrides));
     let landed: Vec<Result<GroupEngine>> = std::thread::scope(|scope| {
         let loads: Vec<_> = backends
@@ -508,11 +536,15 @@ pub(crate) fn create_engine_backend(
         _ => unreachable!("`EngineOptions` has no variants in this build"),
         #[cfg(feature = "engine-cuda")]
         EngineOptions::Cuda(opts) => {
+            #[cfg(feature = "cuda")]
+            ensure_nvenc_registered();
             let boot = device_boot(opts, home, cache_dir, measure)?;
             if opts.verbose {
                 dump_device_boot(home, &boot, group_id, None);
             }
-            let backend = runtime::engine::backend::open::cuda(boot)?;
+            let backend = engine_cuda::open(boot, runtime::engine::load::contract_for)
+                .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                .map_err(::anyhow::Error::msg)?;
             (
                 backend,
                 cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
@@ -538,7 +570,11 @@ pub(crate) fn create_engine_backend(
             ));
             boot_doc.push_str(&format!("measure = {measure}\n"));
             let backend = opened.map_or_else(
-                || runtime::engine::backend::open::metal(boot_doc.as_bytes()),
+                || {
+                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map_err(::anyhow::Error::msg)
+                },
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
@@ -562,7 +598,11 @@ pub(crate) fn create_engine_backend(
                 toml::Value::String(home.join("profiles").display().to_string())
             ));
             let backend = opened.map_or_else(
-                || runtime::engine::backend::open::vulkan(boot_doc.as_bytes()),
+                || {
+                    engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map_err(::anyhow::Error::msg)
+                },
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
@@ -586,7 +626,11 @@ pub(crate) fn create_engine_backend(
                 toml::Value::String(home.join("profiles").display().to_string())
             ));
             let backend = opened.map_or_else(
-                || runtime::engine::backend::open::wgpu(boot_doc.as_bytes()),
+                || {
+                    engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map_err(::anyhow::Error::msg)
+                },
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
@@ -612,7 +656,11 @@ pub(crate) fn create_engine_backend(
                 boot_doc.push_str(&format!("seat_tokens = {tokens}\n"));
             }
             let backend = opened.map_or_else(
-                || runtime::engine::backend::open::xla(boot_doc.as_bytes()),
+                || {
+                    engine_xla::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map_err(::anyhow::Error::msg)
+                },
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
@@ -656,7 +704,9 @@ pub(crate) fn create_engine_backend(
             let mut doc = toml::Table::new();
             doc.insert("cerebras".into(), toml::Value::Table(cerebras));
             let boot_doc = toml::to_string(&doc)?;
-            let backend = runtime::engine::backend::open::cerebras(boot_doc.as_bytes())?;
+            let backend =
+                engine_cerebras::open_engine(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    .map_err(::anyhow::Error::msg)?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
             (backend, budgets, poem_ir::Platform::Cerebras)
         }

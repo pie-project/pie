@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/builtins",
     "crates/runtime",
+    "crates/tune",
     "crates/runtime-sys",
     "crates/controller",
     "crates/units",
@@ -72,6 +73,7 @@ members = [
 default-members = [
     "crates/builtins",
     "crates/runtime",
+    "crates/tune",
     "crates/runtime-sys",
     "crates/controller",
     "crates/units",
@@ -163,15 +165,15 @@ path = "src/bin/pie-pool.rs"
 
 [features]
 default = []
-cuda = ["engine-cuda", "worker/cuda"]
-rocm = ["engine-cuda", "worker/rocm"]
+cuda = ["engine-cuda", "worker/cuda", "tune/cuda"]
+rocm = ["engine-cuda", "worker/rocm", "tune/rocm"]
 # engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["worker/engine-cuda"]
-metal = ["worker/metal"]
-vulkan = ["worker/vulkan"]
-wgpu = ["worker/wgpu"]
-xla = ["worker/xla"]
-cerebras = ["worker/cerebras"]
+engine-cuda = ["worker/engine-cuda", "tune/engine-cuda"]
+metal = ["worker/metal", "tune/metal"]
+vulkan = ["worker/vulkan", "tune/vulkan"]
+wgpu = ["worker/wgpu", "tune/wgpu"]
+xla = ["worker/xla", "tune/xla"]
+cerebras = ["worker/cerebras", "tune/cerebras"]
 profile-fire = ["worker/profile-fire"]
 # Test fills of memory nothing should read; for a golden run of a release build.
 test-slot-fill = ["worker/test-slot-fill"]
@@ -189,6 +191,7 @@ tar = "0.4"
 flate2 = "1"
 worker = { path = "crates/worker", default-features = false, features = ["standalone"] }
 runtime = { path = "crates/runtime" }
+tune = { path = "crates/tune" }
 profile = { package = "pie-profile", path = "crates/profile" }
 poem = { package = "pie-poem", path = "crates/poem" }
 checkpoint = { path = "crates/checkpoint" }

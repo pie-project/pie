@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 path = "rust/lib.rs"
 
 [dependencies]
-runtime = { path = "../../../crates/runtime", features = ["wgpu"] }
+runtime = { path = "../../../crates/runtime" }
 worker = { path = "../../../crates/worker", default-features = false, features = ["wgpu"] }
 engine-wgpu = { path = "../../../crates/engine-wgpu", features = ["wgpu"] }
 ztensor = { workspace = true }

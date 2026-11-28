@@ -62,10 +62,13 @@ pub async fn request(doc: String) -> Result<Device> {
 }
 
 pub fn open(device: Device) -> Result<runtime::engine::EngineBox> {
-    runtime::engine::backend::open::wgpu_on_device(
+    engine_wgpu::open_with_device(
         device.doc.as_bytes(),
+        runtime::engine::load::contract_for,
         device.adapter,
         device.device,
         device.queue,
     )
+    .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+    .map_err(::anyhow::Error::msg)
 }

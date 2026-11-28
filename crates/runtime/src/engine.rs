@@ -4,17 +4,11 @@ pub mod completion;
 pub mod fire;
 pub mod instance;
 pub mod load;
-pub mod profiles;
-/// Guest regions compiled in processes of their own: a host program of ROCm
-/// answers [`region_compiler::main_if_asked`] first in its `main` and calls
-/// [`region_compiler::register`].
-#[cfg(feature = "rocm")]
-pub use engine_cuda::program::helper as region_compiler;
 
 pub use waker;
 
 pub use backend::{
-    EngineBox, EngineSpec, SchedulerLimits, fire_limits, get_spec, open, register_engine_backend,
+    EngineBox, EngineSpec, SchedulerLimits, fire_limits, get_spec, register_engine_backend,
     take_engine_backend, unregister_engine,
 };
 pub use channel::{

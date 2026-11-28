@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-#[cfg(feature = "engine-cuda")]
-extern crate engine_cuda as _;
 
 #[cfg(target_arch = "wasm32")]
 extern crate wasmtime_web as wasmtime_wasi;

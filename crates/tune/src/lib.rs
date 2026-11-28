@@ -291,7 +291,7 @@ fn bench_vulkan<'a>(
         req.profiles,
         artifact,
         deployment,
-        crate::engine::load::contract_for,
+        runtime::engine::load::contract_for,
     )?;
     Ok(Box::new(bench))
 }
@@ -306,7 +306,7 @@ fn bench_wgpu<'a>(
         req.profiles,
         artifact,
         deployment,
-        crate::engine::load::contract_for,
+        runtime::engine::load::contract_for,
     )?;
     Ok(Box::new(bench))
 }
@@ -842,4 +842,125 @@ mod committed_tests {
             }
         }
     }
+}
+
+
+/// What the deployment `name` needs of this Mac's GPU to hold one sequence
+/// of `context` tokens, where the operator states no budget: the rule a boot
+/// admits by, run before any weight is read. Beside it, this Mac's physical
+/// memory.
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub fn metal_need(
+    name: &str,
+    context: u32,
+) -> anyhow::Result<(engine_metal::store::accounting::Need, u64)> {
+    use anyhow::anyhow;
+    let trace = runtime::engine::load::trace(name, poem_ir::Platform::Metal)?;
+    let device = engine_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
+    let caches = device
+        .hold_resident(std::iter::empty(), true)
+        .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
+    let need = engine_metal::store::accounting::Need::of(
+        &trace,
+        context,
+        device.working_set(),
+        device.allocated(),
+        caches,
+    )
+    .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
+    Ok((need, engine_metal::Context::physical_memory()))
+}
+
+#[cfg(feature = "engine-cuda")]
+#[must_use]
+pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
+    let at: std::collections::BTreeMap<&str, usize> = trace
+        .params
+        .iter()
+        .enumerate()
+        .map(|(at, param)| (param.name.as_str(), at))
+        .collect();
+    let mut pairings = engine_cuda::experts::Attachments::new();
+    for (codes, param) in trace.params.iter().enumerate() {
+        let mut companions = Vec::new();
+        if let Some(&scales) = at.get(poem::scales_name(&param.name).as_str()) {
+            companions.push(scales);
+        }
+        if let Some(&biases) = at.get(poem::biases_name(&param.name).as_str()) {
+            companions.push(biases);
+        }
+        if !companions.is_empty() {
+            pairings.insert(codes, companions);
+        }
+    }
+    let order = engine_cuda::experts::serving_order(trace, &pairings).ok()?;
+    Some(
+        order
+            .into_iter()
+            .filter_map(|param| trace.params.get(param))
+            .map(|param| param.name.clone())
+            .collect(),
+    )
+}
+
+#[cfg(not(feature = "engine-cuda"))]
+#[must_use]
+pub fn serving_sequence(_trace: &poem_ir::Trace) -> Option<Vec<String>> {
+    None
+}
+
+#[must_use]
+pub fn this_box() -> Option<poem_ir::Platform> {
+    #[cfg(feature = "engine-cuda")]
+    {
+        return Some(poem_ir::Platform::Cuda);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        feature = "metal",
+        target_vendor = "apple"
+    ))]
+    {
+        return Some(poem_ir::Platform::Metal);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        feature = "vulkan"
+    ))]
+    {
+        return Some(poem_ir::Platform::Vulkan);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        feature = "wgpu"
+    ))]
+    {
+        return Some(poem_ir::Platform::Wgpu);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        not(feature = "wgpu"),
+        feature = "xla"
+    ))]
+    {
+        return Some(poem_ir::Platform::Xla);
+    }
+    #[cfg(all(
+        not(feature = "engine-cuda"),
+        not(all(feature = "metal", target_vendor = "apple")),
+        not(feature = "vulkan"),
+        not(feature = "wgpu"),
+        not(feature = "xla"),
+        feature = "cerebras"
+    ))]
+    {
+        return Some(poem_ir::Platform::Cerebras);
+    }
+    #[allow(unreachable_code)]
+    None
 }

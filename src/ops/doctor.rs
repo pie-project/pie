@@ -542,7 +542,7 @@ fn check_gpus(named_engine: Option<&str>) -> Checks {
 fn check_profiles() -> Checks {
     let mut checks = Vec::new();
     let dir = crate::paths::pie_home().join("profiles");
-    for backend in runtime::engine::profiles::backends() {
+    for backend in tune::backends() {
         let Some((device, facts)) = (backend.probe)() else {
             checks.push((
                 backend.name.to_string(),
