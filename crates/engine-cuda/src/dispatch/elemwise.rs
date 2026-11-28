@@ -1,6 +1,6 @@
 use kernels_cuda::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, ModulateForm, MropeForm, Operands, RopeForm};
+use poem_ir::{Elemwise, MropeForm, Operands, RopeForm};
 use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use crate::run::Run;
@@ -51,25 +51,6 @@ impl Run<'_> {
             )?;
         }
         Ok(d)
-    }
-
-    fn modulate(
-        &self,
-        form: ModulateForm,
-        x: Tensor,
-        m: Tensor,
-        lane_of_row: Option<Tensor>,
-        y: &mut Tensor,
-    ) -> Result<(), kernels_cuda::Error> {
-        match form {
-            ModulateForm::ScaleShift => {
-                elemwise::modulate::scale_shift(self.ctx(), x, m, lane_of_row, y)
-            }
-            ModulateForm::Scale => elemwise::modulate::scale(self.ctx(), x, m, lane_of_row, y),
-            ModulateForm::TanhGate => {
-                elemwise::modulate::tanh_gate(self.ctx(), x, m, lane_of_row, y)
-            }
-        }
     }
 
     /// A rotation at its own frequencies (a checkpoint's rope scaling): `k`
@@ -677,19 +658,6 @@ impl Run<'_> {
                 let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
                 elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
             }
-            Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => self.modulate(
-                *form,
-                self.tensor(*x),
-                self.tensor(*m),
-                lane_of_row.map(|lanes| self.tensor(lanes)),
-                &mut self.tensor(*y),
-            ),
             Elemwise::ResidualAdd {
                 x: y,
                 gate: Some(ResidualGate { g, lane_of_row }),

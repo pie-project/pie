@@ -1105,25 +1105,6 @@ impl Run<'_> {
             ),
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Linear::MoeBiasSum {
-                x,
-                bias,
-                routes,
-                weights,
-                y,
-            } => {
-                // An expert's bias row where the weight cache's table says.
-                let (bias, table) = self.expert_bank(*bias);
-                linear::moe::bias_sum(
-                    self.ctx(),
-                    self.tensor(*x),
-                    bias,
-                    self.tensor(*routes),
-                    self.tensor(*weights),
-                    &mut self.tensor(*y),
-                    table,
-                )
-            }
             Linear::LoraCorrect {
                 x,
                 bank_a,

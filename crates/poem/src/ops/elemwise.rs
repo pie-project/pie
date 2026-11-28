@@ -619,8 +619,24 @@ pub fn ple_gate(key: &Value, query: &Value, value: &Value, streams: u32) -> Valu
     cast(&mul(&cast(&v_rep, Dtype::F32), &g), value.dtype())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModulateForm {
+    ScaleShift,
+    Scale,
+    TanhGate,
+}
+
+impl ModulateForm {
+    #[must_use]
+    pub fn slices(self) -> u64 {
+        match self {
+            ModulateForm::ScaleShift => 2,
+            ModulateForm::Scale | ModulateForm::TanhGate => 1,
+        }
+    }
+}
+
 pub fn modulate(x: &Value, m: &Value, lane_of_row: Option<&Value>, form: ModulateForm) -> Value {
-    let r = x.rec();
     assert_eq!(
         m.width(),
         form.slices() * x.width(),
@@ -644,20 +660,35 @@ pub fn modulate(x: &Value, m: &Value, lane_of_row: Option<&Value>, form: Modulat
             "a per-row vector shares the rows it modulates"
         ),
     }
-    let y = r.fresh(x.ty().clone());
-    let mut ins = vec![x, m];
-    ins.extend(lane_of_row);
-    r.push(
-        Elemwise::Modulate {
-            x: x.id(),
-            m: m.id(),
-            lane_of_row: lane_of_row.map(Value::id),
-            form,
-            y: y.id(),
-        },
-        &ins,
-    );
-    y
+    let m_rows = match lane_of_row {
+        Some(lanes) => crate::ops::gather::gather_rows(m, lanes),
+        None => m.clone(),
+    };
+    let xf = cast(x, Dtype::F32);
+    let out = match form {
+        ModulateForm::ScaleShift => {
+            let w = u32::try_from(x.width()).expect("modulation width fits u32");
+            let (sc, sh) = crate::ops::gather::split_rows(&m_rows, w);
+            let scf = cast(&sc, Dtype::F32);
+            let shf = cast(&sh, Dtype::F32);
+            let one = fill(&xf, 1.0);
+            let grown = add(&scf, &one);
+            let prod = mul(&xf, &grown);
+            add(&prod, &shf)
+        }
+        ModulateForm::Scale => {
+            let scf = cast(&m_rows, Dtype::F32);
+            let one = fill(&xf, 1.0);
+            let grown = add(&scf, &one);
+            mul(&xf, &grown)
+        }
+        ModulateForm::TanhGate => {
+            let mf = cast(&m_rows, Dtype::F32);
+            let t = tanh(&mf);
+            mul(&xf, &t)
+        }
+    };
+    cast(&out, x.dtype())
 }
 
 pub fn gated_residual_add(

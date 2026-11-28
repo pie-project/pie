@@ -678,33 +678,6 @@ impl<B: Backend> Run<'_, B> {
 
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Linear::MoeBiasSum {
-                x,
-                bias,
-                routes,
-                weights,
-                y,
-            } => {
-                let routes = self.tensor(*routes);
-                match self.expert_table("linear.moe_bias_sum", None, Some(*bias), routes)? {
-                    Some(table) => kernels_slang::linear::moe::combine::bias_sum_tabled(
-                        self.ctx,
-                        self.tensor(*x),
-                        &table,
-                        routes,
-                        self.tensor(*weights),
-                        self.tensor(*y),
-                    ),
-                    None => kernels_slang::linear::moe::combine::bias_sum(
-                        self.ctx,
-                        self.tensor(*x),
-                        self.tensor(*bias),
-                        routes,
-                        self.tensor(*weights),
-                        self.tensor(*y),
-                    ),
-                }
-            }
         }
     }
 }

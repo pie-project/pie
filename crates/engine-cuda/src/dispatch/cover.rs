@@ -2086,6 +2086,71 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.modulate" => {
+                if let Some((form, x, m, lanes, y)) = decode_modulate(nodes) {
+                    let x_t = self.tensor(x);
+                    let m_t = self.tensor(m);
+                    let lanes_t = lanes.map(|l| self.tensor(l));
+                    let mut y_t = self.tensor(y);
+                    match form {
+                        ModKind::ScaleShift => kernels_cuda::elemwise::modulate::scale_shift(
+                            self.ctx(),
+                            x_t,
+                            m_t,
+                            lanes_t,
+                            &mut y_t,
+                        ),
+                        ModKind::Scale => kernels_cuda::elemwise::modulate::scale(
+                            self.ctx(),
+                            x_t,
+                            m_t,
+                            lanes_t,
+                            &mut y_t,
+                        ),
+                        ModKind::TanhGate => kernels_cuda::elemwise::modulate::tanh_gate(
+                            self.ctx(),
+                            x_t,
+                            m_t,
+                            lanes_t,
+                            &mut y_t,
+                        ),
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.moe_bias_sum" => {
+                if let Some((x, bias, routes, weights, y)) = decode_moe_bias_sum(nodes) {
+                    #[cfg(not(feature = "rocm"))]
+                    {
+                        let (bias_t, table) = self.expert_bank(bias);
+                        kernels_cuda::linear::moe::bias_sum(
+                            self.ctx(),
+                            self.tensor(x),
+                            bias_t,
+                            self.tensor(routes),
+                            self.tensor(weights),
+                            &mut self.tensor(y),
+                            table,
+                        )
+                        .map_err(crate::error::kernel)?;
+                    }
+                    #[cfg(feature = "rocm")]
+                    {
+                        kernels_cuda::linear::moe::bias_sum(
+                            self.ctx(),
+                            self.tensor(x),
+                            self.tensor(bias),
+                            self.tensor(routes),
+                            self.tensor(weights),
+                            &mut self.tensor(y),
+                            self.bank_table(bias),
+                        )
+                        .map_err(crate::error::kernel)?;
+                    }
+                    return Ok(true);
+                }
+            }
             "fused.hc_fold" => {
                 if let Some(fold) = decode_hc_fold(nodes) {
                     kernels_cuda::elemwise::hc::fold(
@@ -2374,6 +2439,123 @@ impl Run<'_> {
         )
         .map_err(crate::error::kernel)?;
         Ok(true)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ModKind {
+    ScaleShift,
+    Scale,
+    TanhGate,
+}
+
+fn decode_modulate(
+    nodes: &[Node],
+) -> Option<(ModKind, ValueId, ValueId, Option<ValueId>, ValueId)> {
+    let (m_orig, lanes, m_rows, rest) = match nodes.first() {
+        Some(Node {
+            op: Operation::Gather(Gather::Rows { x: m, rows, y: mr }),
+            ..
+        }) => (Some(*m), Some(*rows), Some(*mr), &nodes[1..]),
+        _ => (None, None, None, nodes),
+    };
+    let resolve_m = |seen: ValueId| -> Option<ValueId> {
+        match (m_orig, m_rows) {
+            (Some(orig), Some(mr)) => (seen == mr).then_some(orig),
+            _ => Some(seen),
+        }
+    };
+    // ScaleShift (9 nodes): [Cast(x), SplitRows(m), Cast(sc), Cast(sh), Fill(1), Add, Mul, Add, Cast(y)]
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Gather(Gather::SplitRows { x: m, left: sc, right: sh, .. }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: sc_in, y: scf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: sh_in, y: shf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: grown }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: s0, y: s1, op: poem_ir::BinaryOp::Add, z: sum }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && sc_in == sc
+        && sh_in == sh
+        && like == xf
+        && *value == 1.0
+        && a0 == scf
+        && a1 == one
+        && m0 == xf
+        && m1 == grown
+        && s0 == prod
+        && s1 == shf
+        && c_in == sum
+    {
+        return resolve_m(*m).map(|m| (ModKind::ScaleShift, *x, m, lanes, *y));
+    }
+    // Scale (6 nodes): [Cast(x), Cast(m), Fill(1), Add, Mul, Cast(y)]
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: scf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: grown }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && like == xf
+        && *value == 1.0
+        && a0 == scf
+        && a1 == one
+        && m0 == xf
+        && m1 == grown
+        && c_in == prod
+    {
+        return resolve_m(*m).map(|m| (ModKind::Scale, *x, m, lanes, *y));
+    }
+    // TanhGate (5 nodes): [Cast(x), Cast(m), Unary(Tanh), Mul, Cast(y)]
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: mf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Unary { x: t_in, op: poem_ir::UnaryOp::Tanh, y: t }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && t_in == mf
+        && m0 == xf
+        && m1 == t
+        && c_in == prod
+    {
+        return resolve_m(*m).map(|m| (ModKind::TanhGate, *x, m, lanes, *y));
+    }
+    None
+}
+
+fn decode_moe_bias_sum(
+    nodes: &[Node],
+) -> Option<(ValueId, ValueId, ValueId, ValueId, ValueId)> {
+    let [
+        Node {
+            op: Operation::Gather(Gather::Embed {
+                ids: routes,
+                weights: Some(weights),
+                table: bias,
+                scales: None,
+                concat: false,
+                y: b,
+                ..
+            }),
+            ..
+        },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = nodes
+    else {
+        return None;
+    };
+    if b_in == b && a0 == xf && a1 == bf && c_in == sum {
+        Some((*x, *bias, *routes, *weights, *y))
+    } else {
+        None
     }
 }
 

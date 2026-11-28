@@ -449,19 +449,63 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
         let d = dims(deployment);
         let ty = |id: ValueId| plan.values[id.0 as usize].ty.clone();
         let (mut lane_scales, mut row_pads) = (0usize, 0usize);
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                ..
-            }) = &node.op
-            else {
+        let mut i = 0;
+        while i < plan.nodes.len() {
+            let matched = if let Some(
+                [
+                    poem_ir::Node {
+                        op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                        ..
+                    },
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: mc, .. }), .. },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                        ..
+                    },
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { op: poem_ir::BinaryOp::Add, .. }), .. },
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { op: poem_ir::BinaryOp::Mul, .. }), .. },
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                ],
+            ) = plan.nodes.get(i..i + 7)
+                && mc == mr
+                && like == xf
+                && *value == 1.0
+            {
+                Some((*x, *m, Some(*lanes), poem::ModulateForm::Scale, 7usize))
+            } else if let Some(
+                [
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                    poem_ir::Node {
+                        op: Operation::Gather(poem_ir::Gather::SplitRows { x: m, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    _,
+                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                ],
+            ) = plan.nodes.get(i..i + 9)
+                && like == xf
+                && *value == 1.0
+            {
+                Some((*x, *m, None, poem::ModulateForm::ScaleShift, 9usize))
+            } else {
+                None
+            };
+            let Some((x, m, lane_of_row, form, step)) = matched else {
+                i += 1;
                 continue;
             };
+            i += step;
             assert_eq!(
-                ty(*x),
+                ty(x),
                 Ty::Tensor {
                     shape: vec![Dim::Tokens, Dim::Const(u64::from(d.dim))],
                     dtype: Dtype::Bf16,
@@ -470,9 +514,9 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
             match lane_of_row {
                 Some(lanes) => {
                     lane_scales += 1;
-                    assert_eq!(*form, poem::ModulateForm::Scale);
+                    assert_eq!(form, poem::ModulateForm::Scale);
                     assert_eq!(
-                        ty(*m),
+                        ty(m),
                         Ty::Tensor {
                             shape: vec![Dim::Lanes, Dim::Const(u64::from(d.dim))],
                             dtype: Dtype::F32,
@@ -487,9 +531,9 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
                 }
                 None => {
                     row_pads += 1;
-                    assert_eq!(*form, poem::ModulateForm::ScaleShift);
+                    assert_eq!(form, poem::ModulateForm::ScaleShift);
                     assert_eq!(
-                        ty(*m),
+                        ty(m),
                         Ty::Tensor {
                             shape: vec![Dim::Tokens, Dim::Const(u64::from(2 * d.dim))],
                             dtype: Dtype::F32,

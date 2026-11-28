@@ -277,17 +277,6 @@ pub enum Elemwise {
         #[output(F32)]
         comb_mix: ValueId,
     },
-    Modulate {
-        #[input]
-        x: ValueId,
-        #[input]
-        m: ValueId,
-        #[input(I32)]
-        lane_of_row: Option<ValueId>,
-        form: ModulateForm,
-        #[output]
-        y: ValueId,
-    },
     Sinusoid {
         #[input(F32)]
         t: ValueId,
@@ -392,23 +381,6 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ModulateForm {
-    ScaleShift,
-    Scale,
-    TanhGate,
-}
-
-impl ModulateForm {
-    #[must_use]
-    pub fn slices(self) -> u64 {
-        match self {
-            ModulateForm::ScaleShift => 2,
-            ModulateForm::Scale | ModulateForm::TanhGate => 1,
-        }
-    }
 }
 
 /// What an [`Elemwise::Binary`] computes.

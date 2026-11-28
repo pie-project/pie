@@ -80,7 +80,24 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
                 quant: None,
                 ..
             }) => std::iter::once(*bank).chain(*bias).collect(),
-            Operation::Linear(Linear::MoeBiasSum { bias, .. }) => vec![*bias],
+            Operation::Gather(poem_ir::Gather::Embed {
+                ids,
+                weights: Some(_),
+                table: bias,
+                scales: None,
+                concat: false,
+                ..
+            }) if matches!(
+                trace.values.get(ids.0 as usize).map(|d| &d.def),
+                Some(Def::Op(n))
+                    if matches!(
+                        trace.nodes.get(*n as usize).map(|n| &n.op),
+                        Some(Operation::Linear(Linear::MoeRoute { .. }))
+                    )
+            ) =>
+            {
+                vec![*bias]
+            }
             _ => Vec::new(),
         };
         for v in &inputs {

@@ -187,9 +187,17 @@ impl Body<'_, '_> {
             Operation::Gather(Gather::PackRows { .. }) => self.mixer(op, None, acts, outs),
             // each row's output back in its place: with the attention that made it
             Operation::Gather(Gather::UnpackRows { .. }) => self.elementwise(op, acts, outs),
-            // the rows a reading reads out: a row selection commutes with each row's own ops,
-            // so the rows flow on and the host keeps the ones it names
-            Operation::Gather(Gather::Rows { .. }) if readout(self.r.trace, node) => {
+            // the rows a reading reads out, or a per-lane vector broadcast to every row of its
+            // lane: row selection commutes with each row's own ops
+            Operation::Gather(Gather::Rows { x, .. })
+                if readout(self.r.trace, node)
+                    || self
+                        .r
+                        .trace
+                        .values
+                        .get(x.0 as usize)
+                        .is_some_and(|d| per_lane(&d.ty)) =>
+            {
                 self.elementwise(op, acts, outs)
             }
             Operation::Attn(Attn::Ragged {
@@ -694,7 +702,7 @@ mod tests {
         let double = p.bodies[p.stages[1].sides[0].body].clone();
         assert_eq!(
             form(&double),
-            "Rr2 Cr Mr1 Rc4 Cc X3 B X2 Mc1 Rr3 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr1 I1 Rr1 I2 Rr5 Cr Mr1 Rc4 Cc X3 B X2 Mc1 Rr2 I1 Rr1 I2 Rr5 Cr Mr1 Rc1 Cc Mc1 Rr1"
         );
         assert_eq!(
             double.mixers().next(),
@@ -706,8 +714,14 @@ mod tests {
             })
         );
         let single = &p.bodies[p.stages[3].sides[0].body];
-        assert_eq!(form(single), "Rr2 Cr Mr1 Rc4 Cc X3 B X2 Mc1 Rc1 Cc Mc1 Rr2");
-        assert_eq!(form(&p.bodies[p.stages[5].sides[0].body]), "Rr2 Cr Mr1");
+        assert_eq!(
+            form(single),
+            "Rr1 I1 Rr1 I2 Rr5 Cr Mr1 Rc4 Cc X3 B X2 Mc1 Rc1 Cc Mc1 Rr2"
+        );
+        assert_eq!(
+            form(&p.bodies[p.stages[5].sides[0].body]),
+            "Rr1 I1 Rr1 I2 Rr5 Cr Mr1"
+        );
         // the timestep's and guidance's embeddings, the modulations: once a step
         assert!(p.lanes.has("elemwise.sinusoid"));
         let hosts: Vec<(&str, HostKind)> = p.host.iter().map(|h| (h.op.op, h.kind)).collect();

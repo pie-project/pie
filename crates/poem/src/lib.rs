@@ -20,11 +20,12 @@ pub mod star;
 pub use declare::*;
 pub use fact::Predicate;
 pub use forward::*;
+pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, Def, Dim, Dtype, Elemwise, GateActivation, Gather,
-    GeomKind, Guard, IndexScore, InputAxis, Linear, ModulateForm, MropeForm, Operands, Operation,
-    PackDigest, PackPayload, Param, ParamSource, Piepack, PixelOrder, Platform, RaggedMask,
-    RopeForm, RuntimeInput, Sampling, Selection, Shard, SpecExtract, TapKind, Trace, Ty, ValueId,
+    GeomKind, Guard, IndexScore, InputAxis, Linear, MropeForm, Operands, Operation, PackDigest,
+    PackPayload, Param, ParamSource, Piepack, PixelOrder, Platform, RaggedMask, RopeForm,
+    RuntimeInput, Sampling, Selection, Shard, SpecExtract, TapKind, Trace, Ty, ValueId,
     VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};

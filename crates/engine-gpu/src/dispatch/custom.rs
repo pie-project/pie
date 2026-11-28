@@ -820,8 +820,155 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // Modulate (ScaleShift/Scale/TanhGate × optional Gather::Rows)
+        if let Some((form, x, m, lanes, y)) = decode_modulate_gpu(nodes) {
+            kernels_slang::elemwise::modulate::modulate(
+                self.ctx,
+                form,
+                self.tensor(x),
+                match lanes {
+                    Some(_) => self.uncut(m),
+                    None => self.tensor(m),
+                },
+                lanes.map(|l| self.tensor(l)),
+                self.tensor(y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MoeBiasSum (5 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Gather(Gather::Embed {
+                    ids: routes,
+                    weights: Some(weights),
+                    table: bias,
+                    scales: None,
+                    concat: false,
+                    y: b,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }), .. },
+            poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }), .. },
+            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+        ] = nodes
+            && b_in == b
+            && a0 == xf
+            && a1 == bf
+            && c_in == sum
+        {
+            let routes_t = self.tensor(*routes);
+            let r = match self
+                .expert_table("linear.moe_bias_sum", None, Some(*bias), routes_t)
+                .map_err(crate::error::kernel)?
+            {
+                Some(table) => kernels_slang::linear::moe::combine::bias_sum_tabled(
+                    self.ctx,
+                    self.tensor(*x),
+                    &table,
+                    routes_t,
+                    self.tensor(*weights),
+                    self.tensor(*y),
+                ),
+                None => kernels_slang::linear::moe::combine::bias_sum(
+                    self.ctx,
+                    self.tensor(*x),
+                    self.tensor(*bias),
+                    routes_t,
+                    self.tensor(*weights),
+                    self.tensor(*y),
+                ),
+            };
+            r.map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
+}
+
+fn decode_modulate_gpu(
+    nodes: &[poem_ir::Node],
+) -> Option<(
+    kernels_slang::elemwise::modulate::Form,
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    Option<poem_ir::ValueId>,
+    poem_ir::ValueId,
+)> {
+    use kernels_slang::elemwise::modulate::Form;
+    use poem_ir::{BinaryOp, Elemwise, Gather, Node, Operation, UnaryOp};
+    let (m_orig, lanes, m_rows, rest) = match nodes.first() {
+        Some(Node {
+            op: Operation::Gather(Gather::Rows { x: m, rows, y: mr }),
+            ..
+        }) => (Some(*m), Some(*rows), Some(*mr), &nodes[1..]),
+        _ => (None, None, None, nodes),
+    };
+    let resolve_m = |seen| match (m_orig, m_rows) {
+        (Some(orig), Some(mr)) => (seen == mr).then_some(orig),
+        _ => Some(seen),
+    };
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Gather(Gather::SplitRows { x: m, left: sc, right: sh, .. }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: sc_in, y: scf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: sh_in, y: shf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: grown }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: s0, y: s1, op: BinaryOp::Add, z: sum }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && sc_in == sc
+        && sh_in == sh
+        && like == xf
+        && *value == 1.0
+        && a0 == scf
+        && a1 == one
+        && m0 == xf
+        && m1 == grown
+        && s0 == prod
+        && s1 == shf
+        && c_in == sum
+    {
+        return resolve_m(*m).map(|m| (Form::ScaleShift, *x, m, lanes, *y));
+    }
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: scf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: grown }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && like == xf
+        && *value == 1.0
+        && a0 == scf
+        && a1 == one
+        && m0 == xf
+        && m1 == grown
+        && c_in == prod
+    {
+        return resolve_m(*m).map(|m| (Form::Scale, *x, m, lanes, *y));
+    }
+    if let [
+        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: mf }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Unary { x: t_in, op: UnaryOp::Tanh, y: t }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
+        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+    ] = rest
+        && t_in == mf
+        && m0 == xf
+        && m1 == t
+        && c_in == prod
+    {
+        return resolve_m(*m).map(|m| (Form::TanhGate, *x, m, lanes, *y));
+    }
+    None
 }
 
 impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {

@@ -110,7 +110,14 @@ impl Needs {
                     mixer: Mixer::Gdn { .. },
                     ..
                 } => n.gdn = true,
-                Phase::SideIn { .. } => n.side_in = true,
+                Phase::SideIn { ops } => {
+                    n.side_in = true;
+                    for o in ops {
+                        if o.op == "gather.embed" && o.params.iter().any(|p| p.ends_with("bias")) {
+                            n.expert_bias = true;
+                        }
+                    }
+                }
                 Phase::Matvec {
                     experts: Some(_),
                     weights,
@@ -137,7 +144,6 @@ impl Needs {
                             "elemwise.rmsnorm" => {
                                 n.qk_norm |= o.params.iter().any(|p| head_norm(p));
                             }
-                            "linear.moe_bias_sum" => n.expert_bias = true,
                             _ => {}
                         }
                     }

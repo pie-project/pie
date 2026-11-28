@@ -4,9 +4,7 @@
 //! no stream kernel takes is refused by name; nothing is dropped.
 
 use poem_compiler::spatial::layer::stream::{self as program, RowClass, StreamProgram};
-use poem_ir::{
-    Attn, Elemwise, Linear, ModulateForm, NormAxis, Operation, RaggedMask, RopeForm, Trace,
-};
+use poem_ir::{Attn, Elemwise, Linear, NormAxis, Operation, RaggedMask, RopeForm, Trace};
 use serde::Serialize;
 
 use crate::compile::plan::Act;
@@ -79,7 +77,7 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
     let prog = program::lower_with(trace, &analysis, classes, &crate::kernel::claims)?;
     let runs = |g: &poem_ir::Guard| classes.iter().any(|c| g.holds(c.word));
     let (mut attn, mut rope, mut glu, mut eps) = (None, None, None, None);
-    let (mut qk_norm, mut modulations) = (false, Vec::new());
+    let (mut qk_norm, modulations) = (false, Vec::new());
     for (at, node) in trace.nodes.iter().enumerate() {
         if !runs(&node.guard) {
             continue;
@@ -190,16 +188,6 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
             }
             Operation::Elemwise(Elemwise::Layernorm { eps: e, .. }) => {
                 eps.get_or_insert(*e);
-            }
-            Operation::Elemwise(Elemwise::Modulate { form, .. }) => {
-                let f = match form {
-                    ModulateForm::ScaleShift => "scale_shift",
-                    ModulateForm::Scale => "scale",
-                    ModulateForm::TanhGate => "tanh_gate",
-                };
-                if !modulations.contains(&f.to_string()) {
-                    modulations.push(f.to_string());
-                }
             }
             // (each MLP prints as its region does: the shape states the first, for the
             // reading's description alone)

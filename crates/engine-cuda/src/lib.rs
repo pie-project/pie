@@ -101,6 +101,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::gate_sigmoid_mul(),
             rules::relu2(),
             rules::moe_sigmoid_gate_add(),
+            rules::modulate(),
+            rules::moe_bias_sum(),
         ]
     });
 #[cfg(feature = "rocm")]
@@ -133,6 +135,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::gate_sigmoid_mul(),
             rules::relu2(),
             rules::moe_sigmoid_gate_add(),
+            rules::modulate(),
+            rules::moe_bias_sum(),
             rules::matmul_bias(),
             rules::matmul_swiglu_matmul(),
             rules::moe_experts(),

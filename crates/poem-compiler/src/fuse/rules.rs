@@ -111,6 +111,8 @@ pub fn all() -> Vec<Rule> {
         hadamard(),
         relu2(),
         moe_sigmoid_gate_add(),
+        modulate(),
+        moe_bias_sum(),
         res_blend_rmsnorm(),
         lse_sink(),
     ]
@@ -341,6 +343,66 @@ pub fn moe_sigmoid_gate_add() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.moe_sigmoid_gate_add", [scalar, wide])
+}
+
+#[must_use]
+pub fn modulate() -> Rule {
+    use poem::ModulateForm;
+    let mut alts = Vec::new();
+    for form in [
+        ModulateForm::ScaleShift,
+        ModulateForm::Scale,
+        ModulateForm::TanhGate,
+    ] {
+        for by_lane in [true, false] {
+            alts.push(template(move |p| {
+                p.free("width");
+                let x = p.rows("x", W);
+                let m_width = form.slices() * W;
+                let m = if by_lane {
+                    p.value(
+                        "m",
+                        Ty::Tensor {
+                            shape: vec![Dim::Lanes, Dim::Const(m_width)],
+                            dtype: Dtype::F32,
+                        },
+                    )
+                } else {
+                    p.rows("m", m_width)
+                };
+                let lanes = by_lane.then(|| p.indices("lane_of_row"));
+                let y = elemwise::modulate(&x, &m, lanes.as_ref(), form);
+                p.export("y", &y);
+            }));
+        }
+    }
+    Rule::new("fused.modulate", alts)
+}
+
+#[must_use]
+pub fn moe_bias_sum() -> Rule {
+    let pattern = template(|p| {
+        p.free("vocab");
+        let x = p.rows("x", W);
+        let bias = p.weight("bias", [W, W]);
+        let routes = p.value(
+            "routes",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(W)],
+                dtype: Dtype::I32,
+            },
+        );
+        let weights = p.value(
+            "weights",
+            Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(W)],
+                dtype: Dtype::F32,
+            },
+        );
+        let y = linear::moe_bias_sum(&x, &bias, &routes, &weights);
+        p.export("y", &y);
+    });
+    Rule::new("fused.moe_bias_sum", [pattern])
 }
 
 #[must_use]

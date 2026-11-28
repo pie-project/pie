@@ -369,7 +369,7 @@ impl Run<'_> {
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::MoeSelect { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),
-            Linear::MoeCombine { .. } | Linear::MoeBiasSum { .. } => self.linear_moe_combine(op),
+            Linear::MoeCombine { .. } => self.linear_moe_combine(op),
         }
     }
 
@@ -1149,23 +1149,6 @@ impl Run<'_> {
             ),
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Linear::MoeBiasSum {
-                x,
-                bias,
-                routes,
-                weights,
-                y,
-            } => linear::moe::bias_sum(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*bias),
-                self.tensor(*routes),
-                self.tensor(*weights),
-                &mut self.tensor(*y),
-                // A bias the weight cache streams is a one-plane bank read
-                // through its table.
-                self.bank_table(*bias),
-            ),
             _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }

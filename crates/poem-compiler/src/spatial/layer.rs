@@ -692,9 +692,9 @@ impl Body<'_, '_> {
                 self.glu = Some(*act);
                 self.elementwise(op, &acts, &outs)
             }
-            Operation::Linear(
-                Linear::MoeRoute { .. } | Linear::MoeCombine { .. } | Linear::MoeBiasSum { .. },
-            ) => self.elementwise(op, &acts, &outs),
+            Operation::Linear(Linear::MoeRoute { .. } | Linear::MoeCombine { .. }) => {
+                self.elementwise(op, &acts, &outs)
+            }
             _ if self.r.stream => self.stream_node(&node.op, op, &acts, &outs),
             _ => Err(format!("{name} has no spatial lowering")),
         }
@@ -930,7 +930,7 @@ mod tests {
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
-            "Rr1 Cr Mr1 Rc2 Cc X3 Mc1 Rr3 Cr Mr1 Rc1 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr3"
+            "Rr1 Cr Mr1 Rc2 Cc X3 Mc1 Rr3 Cr Mr1 Rc1 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr3"
         );
     }
 

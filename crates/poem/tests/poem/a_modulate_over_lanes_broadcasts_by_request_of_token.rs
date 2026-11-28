@@ -92,18 +92,34 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
 
     let modulate = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            }) => Some((*x, *m, *lane_of_row, *form, *y)),
+        .windows(10)
+        .find_map(|w| match w {
+            [
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                    ..
+                },
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { y, .. }), .. },
+            ] if sp == mr && like == xf && *value == 1.0 => {
+                Some((*x, *m, Some(*lanes), ModulateForm::ScaleShift, *y))
+            }
             _ => None,
         })
-        .expect("the modulation is one node");
+        .expect("the modulation is lowered to pure math");
     assert_eq!(modulate.3, ModulateForm::ScaleShift);
     assert_eq!(
         ty(&trace, modulate.1),
@@ -170,14 +186,28 @@ fn a_per_token_vector_names_no_lane_map() {
     let trace = trace_hybrid("adaln", &AdaLn(By::Token), Platform::Cuda);
     let (x, m, lanes) = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Modulate {
-                x, m, lane_of_row, ..
-            }) => Some((*x, *m, *lane_of_row)),
+        .windows(9)
+        .find_map(|w| match w {
+            [
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: m, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+            ] if like == xf && *value == 1.0 => Some((*x, *m, None::<poem_ir::ValueId>)),
             _ => None,
         })
-        .expect("the modulation is one node");
+        .expect("the modulation is lowered to pure math");
     assert_eq!(lanes, None);
     assert_eq!(
         ty(&trace, m),

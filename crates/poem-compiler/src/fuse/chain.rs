@@ -41,9 +41,9 @@ use std::collections::BTreeMap;
 use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, ModulateForm, NormAxis,
-    NormWeight, Operands, Operation, ReduceAxis, ReduceOp, ResidualGate, RopeForm, Trace, Turn, Ty,
-    UnaryOp, ValueId,
+    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, NormAxis, NormWeight,
+    Operands, Operation, ReduceAxis, ReduceOp, ResidualGate, RopeForm, Trace, Turn, Ty, UnaryOp,
+    ValueId,
 };
 
 /// The most ops one chain holds.
@@ -410,7 +410,7 @@ impl Read {
 /// What `op` reads, over rows of `width`: each input as its own rows, but a
 /// modulation's vectors (scale, then shift, of a row twice as wide) and a
 /// residual's gate, each its row's or picked by the row's lane.
-pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
+pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
     let parted = |value: ValueId, by: Option<ValueId>, from: u32| Read {
         value,
         by,
@@ -419,20 +419,6 @@ pub(super) fn reads_of(op: &Operation, width: u32) -> Vec<Read> {
         elem: false,
     };
     match op {
-        Operation::Elemwise(Elemwise::Modulate {
-            x,
-            m,
-            lane_of_row,
-            form,
-            ..
-        }) => {
-            let mut reads = vec![Read::plain(*x), parted(*m, *lane_of_row, 0)];
-            if *form == ModulateForm::ScaleShift {
-                reads.push(parted(*m, *lane_of_row, width));
-            }
-            reads.extend(lane_of_row.map(Read::plain));
-            reads
-        }
         Operation::Elemwise(Elemwise::ResidualAdd {
             x,
             gate: Some(ResidualGate { g, lane_of_row }),
@@ -617,11 +603,6 @@ fn lowers(op: &Operation) -> bool {
     match op {
         Operation::Elemwise(e) => match e {
             Elemwise::ResidualAdd { .. } => true,
-            // a modulation by its scale (and shift), not tanh's gate (a
-            // tanh the kernels take as `tanhf`)
-            Elemwise::Modulate { form, .. } => {
-                matches!(form, ModulateForm::ScaleShift | ModulateForm::Scale)
-            }
             Elemwise::AddBias { .. } => true,
             Elemwise::Binary { .. } => true,
             Elemwise::Rmsnorm { axis, .. } => matches!(axis, NormAxis::Row | NormAxis::Head(_)),
@@ -1415,21 +1396,6 @@ impl Builder {
             } => {
                 let h = self.push(Op::Fma(self.part(*g, 0)?, self.get(*x)?, self.get(*y)?));
                 self.set(*y_out, h);
-            }
-            // `x (1 + scale) + shift` in one rounding, or `x (1 + scale)`,
-            // as the modulation kernels land it
-            Elemwise::Modulate { x, m, form, y, .. } => {
-                let x = self.get(*x)?;
-                let one = self.konst(1.0);
-                let grown = self.push(Op::Binary(Binary::Add, one, self.part(*m, 0)?));
-                let out = match form {
-                    ModulateForm::ScaleShift => {
-                        self.push(Op::Fma(x, grown, self.part(*m, self.width)?))
-                    }
-                    ModulateForm::Scale => self.push(Op::Binary(Binary::Mul, x, grown)),
-                    ModulateForm::TanhGate => return None,
-                };
-                self.set(*y, out);
             }
             Elemwise::AddBias { bias, out, out_out } => {
                 let z = self.push(Op::Binary(Binary::Add, self.get(*out)?, self.get(*bias)?));

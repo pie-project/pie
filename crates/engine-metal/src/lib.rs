@@ -97,6 +97,8 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::hadamard(),
             rules::relu2(),
             rules::moe_sigmoid_gate_add(),
+            rules::modulate(),
+            rules::moe_bias_sum(),
         ]
     });
 

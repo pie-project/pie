@@ -1,7 +1,7 @@
 use crate::handle::Tensor;
 use kernels_xla::elemwise;
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, ModulateForm, MropeForm, RopeForm, ValueId};
+use poem_ir::{Elemwise, MropeForm, RopeForm, ValueId};
 use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use poem_ir::Operands;
@@ -114,19 +114,11 @@ impl Run<'_> {
     }
 }
 
-fn modulate_form(form: ModulateForm) -> elemwise::act::Form {
-    match form {
-        ModulateForm::ScaleShift => elemwise::act::Form::ScaleShift,
-        ModulateForm::Scale => elemwise::act::Form::Scale,
-        ModulateForm::TanhGate => elemwise::act::Form::TanhGate,
-    }
-}
-
 impl Run<'_> {
     /// A modulation plane: with a row→lane map its rows are indexed by the
     /// map's (fire-wide) lane ids, so it is the uncut plane; without one it
     /// rides the rows and is cut to the window like them.
-    fn per_lane(&self, m: ValueId, lane_of_row: Option<ValueId>) -> Tensor {
+    pub(super) fn per_lane(&self, m: ValueId, lane_of_row: Option<ValueId>) -> Tensor {
         match lane_of_row {
             Some(_) => self.uncut(m),
             None => self.tensor(m),
@@ -320,27 +312,6 @@ impl Run<'_> {
                 let x_v = l.read(self.tensor(*x))?;
                 let o_y = self.tensor(*y);
                 let v = elemwise::norm::layernorm_no_scale(l.f(), x_v, *eps, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let m_v = l.read(self.per_lane(*m, *lane_of_row))?;
-                let lane_of_row_v = l.read_opt(lane_of_row.map(|lanes| self.tensor(lanes)))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::act::modulate(
-                    l.f(),
-                    modulate_form(*form),
-                    x_v,
-                    m_v,
-                    lane_of_row_v,
-                    o_y.landing(),
-                )?;
                 l.land(o_y, v)
             }),
             Elemwise::ResidualAdd {

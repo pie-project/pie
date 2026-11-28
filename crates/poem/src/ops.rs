@@ -2,8 +2,7 @@ use crate::declare::Weight;
 use crate::record::{Recorder, Value};
 use poem_ir::{
     ActQuant, Attn, Collective, Dim, Dtype, Elemwise, GateActivation, Gather, IndexScore, Linear,
-    ModulateForm, MropeForm, PixelOrder, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind,
-    Ty, ValueId,
+    MropeForm, PixelOrder, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind, Ty, ValueId,
 };
 
 pub mod attn;

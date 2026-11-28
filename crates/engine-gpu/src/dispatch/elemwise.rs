@@ -140,31 +140,6 @@ impl<B: Backend> Run<'_, B> {
                 let ([x, y], window) = self.windowed([*x, *y]);
                 kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, *eps, y, window)
             }
-            Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => kernels_slang::elemwise::modulate::modulate(
-                self.ctx,
-                match form {
-                    poem_ir::ModulateForm::ScaleShift => {
-                        kernels_slang::elemwise::modulate::Form::ScaleShift
-                    }
-                    poem_ir::ModulateForm::Scale => kernels_slang::elemwise::modulate::Form::Scale,
-                    poem_ir::ModulateForm::TanhGate => {
-                        kernels_slang::elemwise::modulate::Form::TanhGate
-                    }
-                },
-                self.tensor(*x),
-                match lane_of_row {
-                    Some(_) => self.uncut(*m),
-                    None => self.tensor(*m),
-                },
-                lane_of_row.map(|lanes| self.tensor(lanes)),
-                self.tensor(*y),
-            ),
             Elemwise::ResidualAdd {
                 x: y,
                 gate: Some(ResidualGate { g, lane_of_row }),

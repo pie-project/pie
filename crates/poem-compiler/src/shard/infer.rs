@@ -524,7 +524,7 @@ impl<'r, 't> Walk<'r, 't> {
             }
             return;
         }
-        let rule = rules::rule_of(op, |v| self.width(v));
+        let rule = rules::rule_of(op, |v| self.trace().values.get(v.0 as usize).map(|d| &d.ty));
         // Partial sums any op but a sum reads are reduced first. A score
         // capture adds into a row the ranks hold a term of each, so its
         // `into` stays one.

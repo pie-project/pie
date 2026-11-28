@@ -1,6 +1,6 @@
 use kernels_metal::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
-use poem_ir::{Elemwise, ModulateForm, MropeForm, Operands, RopeForm, ValueId};
+use poem_ir::{Elemwise, MropeForm, Operands, RopeForm, ValueId};
 use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use crate::run::Run;
@@ -241,27 +241,6 @@ impl Run<'_> {
                 self.ctx(),
                 self.tensor(*x)?,
                 *eps,
-                self.tensor(*y)?,
-            ),
-            Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => elemwise::modulate::modulate(
-                self.ctx(),
-                match form {
-                    ModulateForm::ScaleShift => elemwise::modulate::Form::ScaleShift,
-                    ModulateForm::Scale => elemwise::modulate::Form::Scale,
-                    ModulateForm::TanhGate => elemwise::modulate::Form::TanhGate,
-                },
-                self.tensor(*x)?,
-                match lane_of_row {
-                    Some(_) => self.uncut(*m)?,
-                    None => self.tensor(*m)?,
-                },
-                lane_of_row.map(|lanes| self.tensor(lanes)).transpose()?,
                 self.tensor(*y)?,
             ),
             Elemwise::ResidualAdd {

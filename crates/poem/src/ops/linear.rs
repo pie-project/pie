@@ -359,19 +359,17 @@ pub fn moe_sum_add(routed: &Value, shared: &Value) -> Value {
 }
 
 pub fn moe_bias_sum(x: &Value, bias: &Weight, routes: &Value, weights: &Value) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Linear::MoeBiasSum {
-            x: x.id(),
-            bias: r.weight(bias),
-            routes: routes.id(),
-            weights: weights.id(),
-            y: y.id(),
-        },
-        &[x, routes, weights],
+    use crate::ops::{elemwise, gather};
+    let b = gather::embed_weighted(
+        routes,
+        weights,
+        bias,
+        u32::try_from(bias.dim(0)).expect("expert count fits u32"),
     );
-    y
+    let xf = elemwise::cast(x, Dtype::F32);
+    let bf = elemwise::cast(&b, Dtype::F32);
+    let sum = elemwise::add(&xf, &bf);
+    elemwise::cast(&sum, x.dtype())
 }
 
 pub fn moe_sigmoid_gate_add(routed: &Value, shared: &Value, gate: &Value) -> Value {

@@ -255,14 +255,15 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
             }
         }
     };
-    let linear = |sink: &mut Vec<(ValueId, Role)>, op: &Linear| match op {
-        Linear::MoeSelect {
+    let linear = |sink: &mut Vec<(ValueId, Role)>, op: &Linear| {
+        if let Linear::MoeSelect {
             bank,
             bias,
             routes,
             input_scales,
             ..
-        } => {
+        } = op
+        {
             let role = Role::Expert {
                 top_k: width(trace, *routes),
                 routes: *routes,
@@ -271,20 +272,36 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
                 give(sink, v, role);
             }
         }
-        Linear::MoeBiasSum { bias, routes, .. } => {
-            give(
-                sink,
-                *bias,
-                Role::Expert {
-                    top_k: width(trace, *routes),
-                    routes: *routes,
-                },
-            );
-        }
-        _ => {}
+    };
+    let is_moe_routes = |v: ValueId| {
+        matches!(
+            trace.values.get(v.0 as usize).map(|d| &d.def),
+            Some(Def::Op(n))
+                if matches!(
+                    trace.nodes.get(*n as usize).map(|n| &n.op),
+                    Some(Operation::Linear(Linear::MoeRoute { .. }))
+                )
+        )
     };
     match op {
         Operation::Linear(op) => linear(sink, op),
+        Operation::Gather(Gather::Embed {
+            ids,
+            weights: Some(_),
+            table,
+            scales: None,
+            concat: false,
+            ..
+        }) if is_moe_routes(*ids) => {
+            give(
+                sink,
+                *table,
+                Role::Expert {
+                    top_k: width(trace, *ids),
+                    routes: *ids,
+                },
+            );
+        }
         Operation::Gather(Gather::Embed {
             ids,
             weights: None,

@@ -80,6 +80,8 @@ flags! {
     Hadamard = "fuse.hadamard" => "fused.hadamard",
     Relu2 = "fuse.relu2" => "fused.relu2",
     MoeSigmoidGateAdd = "fuse.moe_sigmoid_gate_add" => "fused.moe_sigmoid_gate_add",
+    Modulate = "fuse.modulate" => "fused.modulate",
+    MoeBiasSum = "fuse.moe_bias_sum" => "fused.moe_bias_sum",
     HcFold = "fuse.hc_fold" => "fused.hc_fold",
     MergeLse = "fuse.merge_lse" => "fused.merge_lse",
     IndexLayernormRope = "fuse.index_layernorm_rope" => "fused.index_layernorm_rope",

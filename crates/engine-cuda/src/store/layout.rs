@@ -683,11 +683,20 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 // An expert bias summed into the routed rows (gpt-oss's
                 // down leg): a one-plane bank the sum reads through its
                 // table.
-                Operation::Linear(Linear::MoeBiasSum { bias, .. })
-                    if packs
-                        && planes.is_empty()
-                        && matches!(trace.values.get(bias.0 as usize).map(|d| &d.def),
-                            Some(Def::Weight(w)) if *w as usize == at) =>
+                Operation::Gather(poem_ir::Gather::Embed {
+                    ids,
+                    weights: Some(_),
+                    table: bias,
+                    scales: None,
+                    concat: false,
+                    ..
+                }) if packs
+                    && planes.is_empty()
+                    && matches!(trace.values.get(bias.0 as usize).map(|d| &d.def),
+                        Some(Def::Weight(w)) if *w as usize == at)
+                    && matches!(trace.values.get(ids.0 as usize).map(|d| &d.def),
+                        Some(Def::Op(n)) if matches!(trace.nodes.get(*n as usize).map(|n| &n.op),
+                            Some(Operation::Linear(Linear::MoeRoute { .. })))) =>
                 {
                     read = true;
                 }

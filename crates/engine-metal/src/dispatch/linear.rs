@@ -1286,20 +1286,6 @@ impl Run<'_> {
             },
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Linear::MoeBiasSum {
-                x,
-                bias,
-                routes,
-                weights,
-                y,
-            } => linear::moe::bias_sum(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*bias)?,
-                self.tensor(*routes)?,
-                self.tensor(*weights)?,
-                self.tensor(*y)?,
-            ),
         }
     }
 }

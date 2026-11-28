@@ -190,7 +190,21 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 y.expert_bias |= bias.is_some();
                 y.quantized |= *quantized;
             }
-            Operation::Linear(Linear::MoeBiasSum { .. }) => y.expert_bias = true,
+            Operation::Gather(poem_ir::Gather::Embed {
+                ids,
+                weights: Some(_),
+                ..
+            }) if matches!(
+                trace.values.get(ids.0 as usize).map(|d| &d.def),
+                Some(Def::Op(n))
+                    if matches!(
+                        trace.nodes.get(*n as usize).map(|n| &n.op),
+                        Some(Operation::Linear(Linear::MoeRoute { .. }))
+                    )
+            ) =>
+            {
+                y.expert_bias = true;
+            }
             Operation::Linear(Linear::MoeCombine {
                 shared: Some(_), ..
             }) => {

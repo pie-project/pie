@@ -849,22 +849,6 @@ impl Run<'_> {
             }),
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
-            Linear::MoeBiasSum {
-                x,
-                bias,
-                routes,
-                weights,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let bias_v = l.read(self.tensor(*bias))?;
-                let routes_v = l.read(self.tensor(*routes))?;
-                let weights_v = l.read(self.tensor(*weights))?;
-                let o_y = self.tensor(*y);
-                let v =
-                    linear::moe::bias_sum(l.f(), x_v, bias_v, routes_v, weights_v, o_y.landing())?;
-                l.land(o_y, v)
-            }),
         }
     }
 }

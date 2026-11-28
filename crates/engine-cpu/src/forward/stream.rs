@@ -7,8 +7,8 @@
 //! voxels (or patches) in (t, h, w) order.
 
 use poem_ir::{
-    ActFn, Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, ModulateForm,
-    Operands, RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
+    ActFn, Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands,
+    RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
 };
 
 use super::{Forward, Held, Output, Run, Values, dot, sigmoid};
@@ -638,29 +638,6 @@ impl Run<'_> {
                         let g = w.as_ref().map_or(1.0, |w| w[i]);
                         let b = b.as_ref().map_or(0.0, |b| b[i]);
                         out.push((v - mean) * inv * g + b);
-                    }
-                }
-                let rows = xs.rows;
-                self.put(y, rows, out)
-            }
-            Elemwise::Modulate {
-                x,
-                m,
-                lane_of_row,
-                form,
-                y,
-            } => {
-                let (xs, ms) = (self.floats(x)?, self.floats(m)?);
-                let w = xs.width;
-                let mut out = Vec::with_capacity(xs.v.len());
-                for t in 0..xs.rows {
-                    let mr = ms.row(self.lane_row(lane_of_row, t)?);
-                    for (c, &v) in xs.row(t).iter().enumerate() {
-                        out.push(match form {
-                            ModulateForm::ScaleShift => v.mul_add(1.0 + mr[c], mr[w + c]),
-                            ModulateForm::Scale => v * (1.0 + mr[c]),
-                            ModulateForm::TanhGate => mr[c].tanh() * v,
-                        });
                     }
                 }
                 let rows = xs.rows;

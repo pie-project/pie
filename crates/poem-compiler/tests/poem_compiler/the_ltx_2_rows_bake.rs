@@ -392,13 +392,35 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         let d = dims(deployment);
         let ty = |id: ValueId| plan.values[id.0 as usize].ty.clone();
         let mut modulates = 0usize;
-        for node in &plan.nodes {
-            let Operation::Elemwise(Elemwise::Modulate {
-                x, m, lane_of_row, ..
-            }) = &node.op
+        for w in plan.nodes.windows(10) {
+            let [
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                    ..
+                },
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+            ] = w
             else {
                 continue;
             };
+            if sp != mr || like != xf || *value != 1.0 {
+                continue;
+            }
+            let lane_of_row = Some(*lanes);
             modulates += 1;
             let width = match ty(*x) {
                 Ty::Tensor { shape, dtype } => {

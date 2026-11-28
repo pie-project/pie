@@ -203,18 +203,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    MoeBiasSum {
-        #[input]
-        x: ValueId,
-        #[input]
-        bias: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input(F32)]
-        weights: ValueId,
-        #[output]
-        y: ValueId,
-    },
     LoraCorrect {
         #[input]
         x: ValueId,

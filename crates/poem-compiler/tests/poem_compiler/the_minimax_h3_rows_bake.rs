@@ -453,21 +453,43 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
         let plan = trace(deployment, Platform::Cuda);
         let mut modulates = 0usize;
         let mut folds = 0usize;
+        for w in plan.nodes.windows(10) {
+            if let [
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: _, y: mr }),
+                    ..
+                },
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { y: xf, .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: sp, .. }),
+                    ..
+                },
+                _,
+                _,
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    ..
+                },
+                _,
+                _,
+                _,
+                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+            ] = w
+                && sp == mr
+                && like == xf
+                && *value == 1.0
+            {
+                modulates += 1;
+                let ty = &plan.values[m.0 as usize].ty;
+                assert!(
+                    matches!(ty, Ty::Tensor { shape, dtype: Dtype::F32 }
+                        if matches!(shape.as_slice(), [Dim::Lanes, _])),
+                    "`{deployment}`: a lane-vector chain lands `[Lanes, ·]` f32, not {ty:?}"
+                );
+            }
+        }
         for node in &plan.nodes {
             match &node.op {
-                Operation::Elemwise(Elemwise::Modulate { m, lane_of_row, .. }) => {
-                    modulates += 1;
-                    assert!(
-                        lane_of_row.is_some(),
-                        "`{deployment}`: H3 modulates per LANE, broadcast by request_of_token"
-                    );
-                    let ty = &plan.values[m.0 as usize].ty;
-                    assert!(
-                        matches!(ty, Ty::Tensor { shape, dtype: Dtype::F32 }
-                            if matches!(shape.as_slice(), [Dim::Lanes, _])),
-                        "`{deployment}`: a lane-vector chain lands `[Lanes, ·]` f32, not {ty:?}"
-                    );
-                }
                 Operation::Elemwise(Elemwise::ResidualAdd {
                     gate: Some(_),
                     y: r,

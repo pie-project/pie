@@ -174,9 +174,24 @@ fn heads(name: &str) -> Option<Heads> {
     })
 }
 
-/// [`rule`], a norm over heads as wide as the row it reads (a row norm
-/// spelled a head the row wide) read as the row norm it is.
-pub(super) fn rule_of(op: &Operation, width: impl Fn(ValueId) -> Option<u64>) -> Rule {
+/// [`rule`], with type-aware overrides for row-wide head norms, scalar
+/// broadcast binary ops, and per-lane row broadcasts.
+pub(super) fn rule_of<'a>(op: &Operation, ty: impl Fn(ValueId) -> Option<&'a Ty>) -> Rule {
+    let width = |v: ValueId| match ty(v) {
+        Some(Ty::Tensor { shape, .. }) => match shape.last() {
+            Some(Dim::Const(w)) => Some(*w),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Operation::Gather(Gather::Rows { x, .. }) = op
+        && matches!(
+            ty(*x),
+            Some(Ty::Tensor { shape, .. }) if matches!(shape.first(), Some(Dim::Lanes))
+        )
+    {
+        return Rule::Whole;
+    }
     if let Operation::Elemwise(Elemwise::Rmsnorm {
         x,
         axis: NormAxis::Head(d),
@@ -391,7 +406,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
     };
     let mut outs = Vec::new();
     op.outputs(&mut outs);
-    let dists = match rule_of(op, |v| pass.width(v)) {
+    let dists = match rule_of(op, |v| pass.trace.values.get(v.0 as usize).map(|d| &d.ty)) {
         Rule::Whole => {
             at.whole_except(pass, &[])?;
             at.check_state(pass, false, Cache::Whole)?;
