@@ -21,8 +21,9 @@ use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
 use engine::program::{FireFacts, GuestState, ReadoutFacts};
 use engine::transfer::MemoryDomain;
 use engine::wire::{
-    ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, PageKind, ShardEvent,
-    ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode, WIRE_PROTOCOL_VERSION,
+    ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
+    ShardEvent, ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode,
+    WIRE_PROTOCOL_VERSION,
 };
 use engine::{StatedSteps, StepDone, StepOutcome};
 use engine_cpu::exchange::MeshComm;
@@ -960,6 +961,13 @@ impl Backend for CpuBackend {
         let mut tickets = Vec::with_capacity(packet.steps.len());
 
         for (step_idx, step_pkt) in packet.steps.into_iter().enumerate() {
+            let overlay_mask = match &step_pkt.control {
+                ControlPlan::Overlay {
+                    device_lane_mask,
+                    ..
+                } => Some(device_lane_mask.clone()),
+                ControlPlan::Inline(_) => None,
+            };
             let mut ctrl = step_pkt.control.base().clone();
             if ctrl.lanes() != step_pkt.step.lanes.len() {
                 return Err(Error::Invalid(format!(
@@ -982,6 +990,48 @@ impl Backend for CpuBackend {
                     let _ = self.guest.publish(*instance, *channel, cell)?;
                 }
                 self.resolve_step_control(&step_pkt.step, &mut ctrl, false)?;
+                // `ControlPlan::Overlay` (`ControlSource::CommRecv`): broadcast ONLY the
+                // device-fed lanes selected by `device_lane_mask` to upstream/TP peer shards.
+                if let Some(mask) = &overlay_mask
+                    && let Some(mesh) = &self.mesh
+                {
+                    let mut overlay_tokens = Vec::new();
+                    for lane_idx in 0..ctrl.lanes() {
+                        let word = lane_idx / 64;
+                        let bit = lane_idx % 64;
+                        if mask.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0) {
+                            let s = ctrl.qo_indptr[lane_idx] as usize;
+                            let e = ctrl.qo_indptr[lane_idx + 1] as usize;
+                            overlay_tokens.extend_from_slice(&ctrl.tokens[s..e]);
+                        }
+                    }
+                    mesh.send_control_overlay(packet.wave_slot.0, &overlay_tokens);
+                }
+            } else if let Some(mask) = &overlay_mask
+                && let Some(mesh) = &self.mesh
+            {
+                let incoming = mesh
+                    .recv_control_overlay(packet.wave_slot.0)
+                    .map_err(Error::Device)?;
+                let mut cursor = 0usize;
+                for lane_idx in 0..ctrl.lanes() {
+                    let word = lane_idx / 64;
+                    let bit = lane_idx % 64;
+                    if mask.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0) {
+                        let s = ctrl.qo_indptr[lane_idx] as usize;
+                        let e = ctrl.qo_indptr[lane_idx + 1] as usize;
+                        let need = e.saturating_sub(s);
+                        if cursor + need > incoming.len() {
+                            return Err(Error::Device(format!(
+                                "ControlPlan::Overlay short payload: need {} tokens, got {}",
+                                cursor + need,
+                                incoming.len()
+                            )));
+                        }
+                        ctrl.tokens[s..e].copy_from_slice(&incoming[cursor..cursor + need]);
+                        cursor += need;
+                    }
+                }
             }
 
             let mut seen_slots = BTreeSet::new();

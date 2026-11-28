@@ -143,6 +143,17 @@ impl P2pPipe {
         }
     }
 
+    /// Non-blocking discard of one queued item (if any) without waiting for a producer.
+    pub fn try_discard_one(&self) {
+        let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        for queue in guard.queues.values_mut() {
+            if queue.pop_front().is_some() {
+                return;
+            }
+        }
+        guard.aborted = None;
+    }
+
     /// Receives the next FIFO payload on `tag`, blocking until sent or aborted.
     pub fn recv(&self, tag: u32) -> Result<P2pPayload, String> {
         let mut guard = self.state.lock().expect("P2pPipe poisoned");
@@ -181,7 +192,14 @@ pub struct MeshComm {
     pub ep_rank: usize,
     pub ep_world: usize,
     pub endpoints: BTreeMap<CommId, CommEndpoint>,
+    /// Stage `P-1` Rank 0 broadcast pipes for `ControlPlan::Overlay` (`ControlSource::CommRecv`).
+    pub control_overlay_sends: Vec<Arc<P2pPipe>>,
+    /// Receiving shard pipe for `ControlPlan::Overlay` (`ControlSource::CommRecv`).
+    pub control_overlay_recv: Option<Arc<P2pPipe>>,
 }
+
+/// Canonical communicator ID for `Stage P-1 -> Stage 0..P-1` `ControlPlan::Overlay` broadcast.
+pub const COMM_CONTROL_OVERLAY: CommId = CommId(200);
 
 impl MeshComm {
     /// Builds a complete `pp x tp x ep` mesh of wired [`MeshComm`] handles, indexed
@@ -212,6 +230,17 @@ impl MeshComm {
             for t in 0..tp {
                 for e in 0..ep {
                     pp_pipes.insert((s, t, e), P2pPipe::new());
+                }
+            }
+        }
+
+        let mut overlay_pipes: BTreeMap<(usize, usize, usize), Arc<P2pPipe>> = BTreeMap::new();
+        for s in 0..pp {
+            for t in 0..tp {
+                for e in 0..ep {
+                    if !(s + 1 == pp && t == 0) {
+                        overlay_pipes.insert((s, t, e), P2pPipe::new());
+                    }
                 }
             }
         }
@@ -247,6 +276,16 @@ impl MeshComm {
                         let pipe = Arc::clone(&pp_pipes[&(s, t, e)]);
                         endpoints.insert(CommId(100 + s as u32), CommEndpoint::P2pSend(pipe));
                     }
+                    let control_overlay_sends = if s + 1 == pp && t == 0 {
+                        overlay_pipes
+                            .iter()
+                            .filter(|((_, _, pe), _)| *pe == e)
+                            .map(|(_, pipe)| Arc::clone(pipe))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let control_overlay_recv = overlay_pipes.get(&(s, t, e)).cloned();
                     grid.insert(
                         (s, t, e),
                         MeshComm {
@@ -257,12 +296,40 @@ impl MeshComm {
                             ep_rank: e,
                             ep_world: ep,
                             endpoints,
+                            control_overlay_sends,
+                            control_overlay_recv,
                         },
                     );
                 }
             }
         }
         grid
+    }
+
+    /// Broadcasts `ControlPlan::Overlay` masked device-fed tokens from Stage `P-1` Rank 0
+    /// to all peer shards on `wave_slot`.
+    pub fn send_control_overlay(&self, wave_slot: u32, tokens: &[u32]) {
+        let payload = P2pPayload::Ints {
+            rows: tokens.len(),
+            width: 1,
+            v: tokens.iter().map(|&t| t as i32).collect(),
+        };
+        for pipe in &self.control_overlay_sends {
+            pipe.send(wave_slot, payload.clone());
+        }
+    }
+
+    /// Receives `ControlPlan::Overlay` masked device-fed tokens on a non-Eta peer shard.
+    pub fn recv_control_overlay(&self, wave_slot: u32) -> Result<Vec<u32>, String> {
+        let Some(pipe) = &self.control_overlay_recv else {
+            return Err("rank has no ControlPlan::Overlay receiver pipe".into());
+        };
+        match pipe.recv(wave_slot)? {
+            P2pPayload::Ints { v, .. } => Ok(v.into_iter().map(|t| t as u32).collect()),
+            other => Err(format!(
+                "unexpected ControlPlan::Overlay payload: {other:?}"
+            )),
+        }
     }
 
     /// Looks up a collective endpoint by `comm`.
@@ -304,6 +371,12 @@ impl MeshComm {
             if let CommEndpoint::P2pRecv(pipe) = ep {
                 pipe.discard_one();
             }
+        }
+        for pipe in &self.control_overlay_sends {
+            pipe.abort(reason);
+        }
+        if let Some(pipe) = &self.control_overlay_recv {
+            pipe.try_discard_one();
         }
     }
 }

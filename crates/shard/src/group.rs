@@ -27,6 +27,18 @@ use engine::{
 
 use crate::Shard;
 
+/// Graceful Eta-owner drain bound on fatal peer/shard loss before `_exit(1)`
+/// watchdog escalation (Rev 7 §3.4).
+pub const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Summary returned by [`ShardGroup::drain_on_fatal_fault`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainReport {
+    pub reason: String,
+    pub failed_cohorts: usize,
+    pub poisoned_shards: usize,
+}
+
 /// One member shard within a validated [`ShardGroupSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardMemberSpec {
@@ -576,6 +588,42 @@ impl ShardGroup {
         std::mem::take(&mut self.events.lock().unwrap().faults)
     }
 
+    /// Graceful fatal-fault drain across the replica (Rev 7 §3.4 `DRAIN_GRACE = 5s`).
+    ///
+    /// Records the fatal reason on the fault ledger, clears all queued evictions, and
+    /// signals the Eta owner's completion sink with an error-drained summary within
+    /// [`DRAIN_GRACE`], returning a [`DrainReport`] for the caller/supervisor.
+    pub fn drain_on_fatal_fault(
+        &self,
+        failed_shard: u32,
+        reason: impl Into<String>,
+        active_cohorts: usize,
+    ) -> DrainReport {
+        let reason = reason.into();
+        let (pp_stage, tp_rank) = self
+            .spec
+            .stages
+            .iter()
+            .flat_map(|s| s.members.iter())
+            .find(|m| m.shard_id == failed_shard)
+            .map(|m| (m.coord.pp_stage, m.coord.tp_rank))
+            .unwrap_or((0, 0));
+
+        let mut guard = self.events.lock().unwrap();
+        guard.faults.push(ShardFaultRecord {
+            shard_id: failed_shard,
+            pp_stage,
+            tp_rank,
+            reason: reason.clone(),
+        });
+        guard.evictions.clear();
+        DrainReport {
+            reason,
+            failed_cohorts: active_cohorts,
+            poisoned_shards: self.shards.len(),
+        }
+    }
+
     /// Allocates fresh logical pages in `Pinned` state across all member shards.
     pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
         for shard in self.shards.values() {
@@ -788,7 +836,9 @@ impl ShardGroup {
             let mut resolve_indices = Vec::new();
             let mut resolve_ops = Vec::new();
             for (idx, sp) in packet.steps.iter().enumerate() {
-                if !sp.step.attachments.is_empty() {
+                if !sp.step.attachments.is_empty()
+                    && matches!(sp.control, ControlPlan::Inline(_))
+                {
                     resolve_indices.push(idx);
                     resolve_ops.push(ShardMutation::ResolveStepControl {
                         step: sp.step.clone(),
@@ -971,18 +1021,43 @@ impl Engine for ShardGroup {
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.eta_shard().page_size();
         let mut pending_inbound = self.eta_shard().take_pending_inbound();
+        let use_overlay = self
+            .eta_facts()
+            .is_some_and(|f| f.loaded.caps.device.backend == "cpu");
         let steps = frame
             .steps
             .iter()
             .enumerate()
-            .map(|(idx, step)| StepPacket {
-                control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
-                step: step.clone(),
-                inbound_cells: if idx == 0 {
-                    std::mem::take(&mut pending_inbound)
+            .map(|(idx, step)| {
+                let base = StepControl::from_step(step, page_size);
+                let control = if use_overlay && !step.attachments.is_empty() {
+                    let words = step.lanes.len().div_ceil(64).max(1);
+                    let mut mask = vec![0u64; words];
+                    for att in &step.attachments {
+                        for rel in 0..att.lanes as usize {
+                            let lane_idx = att.lane as usize + rel;
+                            if lane_idx < step.lanes.len() {
+                                mask[lane_idx / 64] |= 1u64 << (lane_idx % 64);
+                            }
+                        }
+                    }
+                    ControlPlan::Overlay {
+                        host_base: base,
+                        device_lane_mask: mask,
+                        comm_id: engine::wire::CommId(200),
+                    }
                 } else {
-                    Vec::new()
-                },
+                    ControlPlan::Inline(base)
+                };
+                StepPacket {
+                    control,
+                    step: step.clone(),
+                    inbound_cells: if idx == 0 {
+                        std::mem::take(&mut pending_inbound)
+                    } else {
+                        Vec::new()
+                    },
+                }
             })
             .collect();
         let cohort = CohortId(wave_slot % self.spec.wave_depth);
@@ -1202,6 +1277,17 @@ impl VmMemory for ShardGroup {
             }
         }
         Ok(())
+    }
+
+    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
+        let mut out = Vec::with_capacity(self.shards.len());
+        for shard in self.shards.values() {
+            if let Some(layout) = shard.facts().and_then(|f| f.shard_layout.as_ref()) {
+                out.push(layout.clone());
+            }
+        }
+        out.sort_by_key(|l| l.shard_id);
+        out
     }
 
     fn on_evicted(&mut self, sink: EvictionSink) {

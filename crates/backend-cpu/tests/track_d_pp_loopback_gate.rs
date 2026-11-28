@@ -345,3 +345,184 @@ fn track_d_mid_stage_fault_isolation_reports_exact_stage_and_recovers() {
         "expected isolated fault record for interior Stage 1 (shard_id=1), got {faults:?}"
     );
 }
+
+#[test]
+fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
+    use engine::VmMemory;
+    use engine::wire::ControlPlan;
+    use engine_cpu::exchange::COMM_CONTROL_OVERLAY;
+
+    let whole = three_stage_trace();
+    let seed = 123u64;
+
+    // 1. 1-rank oracle for a mixed 2-lane batch:
+    //    Lane 0 (host prefill): tokens [3, 7]
+    //    Lane 1 (device decode): token [19]
+    let mut oracle = Shard::loopback(Box::new(CpuBackend::with_weights(deterministic_weights(
+        seed,
+    ))));
+    oracle
+        .open(ShardLoadPlan {
+            handshake: ShardHandshake::default(),
+            coord: ShardCoord::default(),
+            request: load_req(whole.clone()),
+            comm: Default::default(),
+            global_analysis: None,
+        })
+        .expect("open oracle");
+    let oracle_step = Step {
+        lanes: vec![
+            Lane {
+                slot: 0,
+                tokens: vec![3, 7],
+                positions: vec![0, 1],
+                kv: KvDelta {
+                    held: 0,
+                    ..KvDelta::default()
+                },
+                readout: Readout::Last,
+                ..Lane::default()
+            },
+            Lane {
+                slot: 1,
+                tokens: vec![19],
+                positions: vec![0],
+                kv: KvDelta {
+                    held: 0,
+                    ..KvDelta::default()
+                },
+                readout: Readout::Last,
+                ..Lane::default()
+            },
+        ],
+        ..Step::default()
+    };
+    let oracle_ack = oracle
+        .fire(FramePacket {
+            frame_id: FrameId(1),
+            wave_slot: WaveSlot(0),
+            steps: vec![StepPacket {
+                control: ControlPlan::Inline(StepControl::from_step(&oracle_step, 16)),
+                step: oracle_step.clone(),
+                inbound_cells: Vec::new(),
+            }],
+        })
+        .expect("oracle fire");
+    let oracle_bits: Vec<Vec<u32>> = oracle_ack.steps[0]
+        .readouts
+        .iter()
+        .map(|r| r.values.iter().map(|x| x.to_bits()).collect())
+        .collect();
+
+    // 2. PP=2 x TP=1 using ControlPlan::Overlay (ControlSource::CommRecv):
+    //    Stage 0 receives placeholder token [0] in Lane 1 while Stage 1 (owns_eta)
+    //    holds real token [19] in Lane 1 and broadcasts ONLY masked bit 1 (0b10)
+    //    over COMM_CONTROL_OVERLAY, leaving Lane 0's host prefill [3, 7] intact!
+    let projections = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project pp=2");
+    let grid = MeshComm::build_grid(2, 1, 1);
+    let weights = deterministic_weights(seed);
+    let mut stage0 = Shard::loopback(Box::new(CpuBackend::with_mesh(
+        Arc::clone(&weights),
+        grid[&(0, 0, 0)].clone(),
+    )));
+    let mut stage1 = Shard::loopback(Box::new(CpuBackend::with_mesh(
+        Arc::clone(&weights),
+        grid[&(1, 0, 0)].clone(),
+    )));
+    let mut plan0 = load_req(projections[0].trace.clone());
+    plan0.budgets.max_lanes = 4;
+    let mut plan1 = load_req(projections[1].trace.clone());
+    plan1.budgets.max_lanes = 4;
+    stage0
+        .open(ShardLoadPlan {
+            handshake: ShardHandshake::default(),
+            coord: ShardCoord {
+                dp_rank: 0,
+                ep_rank: 0,
+                ep_size: 1,
+                pp_stage: 0,
+                pp_size: 2,
+                tp_rank: 0,
+                tp_size: 1,
+            },
+            request: plan0,
+            comm: Default::default(),
+            global_analysis: None,
+        })
+        .expect("open stage 0");
+    stage1
+        .open(ShardLoadPlan {
+            handshake: ShardHandshake::default(),
+            coord: ShardCoord {
+                dp_rank: 0,
+                ep_rank: 0,
+                ep_size: 1,
+                pp_stage: 1,
+                pp_size: 2,
+                tp_rank: 0,
+                tp_size: 1,
+            },
+            request: plan1,
+            comm: Default::default(),
+            global_analysis: None,
+        })
+        .expect("open stage 1");
+
+    let mut stage0_step = oracle_step.clone();
+    stage0_step.lanes[1].tokens = vec![0]; // placeholder overwritten by CommRecv overlay!
+    let pkt0 = FramePacket {
+        frame_id: FrameId(1),
+        wave_slot: WaveSlot(0),
+        steps: vec![StepPacket {
+            control: ControlPlan::Overlay {
+                host_base: StepControl::from_step(&stage0_step, 16),
+                device_lane_mask: vec![0b10],
+                comm_id: COMM_CONTROL_OVERLAY,
+            },
+            step: stage0_step,
+            inbound_cells: Vec::new(),
+        }],
+    };
+    let pkt1 = FramePacket {
+        frame_id: FrameId(1),
+        wave_slot: WaveSlot(0),
+        steps: vec![StepPacket {
+            control: ControlPlan::Overlay {
+                host_base: StepControl::from_step(&oracle_step, 16),
+                device_lane_mask: vec![0b10],
+                comm_id: COMM_CONTROL_OVERLAY,
+            },
+            step: oracle_step,
+            inbound_cells: Vec::new(),
+        }],
+    };
+
+    let (res0, res1) = std::thread::scope(|s| {
+        let h0 = s.spawn(|| stage0.fire(pkt0));
+        let h1 = s.spawn(|| stage1.fire(pkt1));
+        (h0.join().unwrap(), h1.join().unwrap())
+    });
+    res0.expect("stage 0 overlay fire succeeds");
+    let tail_ack = res1.expect("stage 1 overlay fire succeeds");
+    let overlay_bits: Vec<Vec<u32>> = tail_ack.steps[0]
+        .readouts
+        .iter()
+        .map(|r| r.values.iter().map(|x| x.to_bits()).collect())
+        .collect();
+    assert_eq!(
+        overlay_bits, oracle_bits,
+        "PP=2 ControlPlan::Overlay mixed-batch logits must match 1-rank oracle bitwise"
+    );
+
+    // 3. Verify ShardGroup exposes live ShardLayouts for Hello & DRAIN_GRACE fatal drain.
+    let group = build_group(&whole, 2, 1, seed, None);
+    let layouts = group.shard_layouts();
+    assert_eq!(layouts.len(), 2, "PP=2 ShardGroup must report 2 ShardLayouts");
+    assert_eq!(shard::DRAIN_GRACE, std::time::Duration::from_secs(5));
+    let report = group.drain_on_fatal_fault(0, "peer socket closed", 2);
+    assert_eq!(report.failed_cohorts, 2);
+    assert_eq!(report.poisoned_shards, 2);
+    let recorded = group.drain_faults();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].shard_id, 0);
+}

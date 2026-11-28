@@ -38,6 +38,7 @@ use engine::{
 };
 
 pub use adapter::EngineBackendAdapter;
+pub use group::{DRAIN_GRACE, DrainReport};
 
 enum Transport {
     Local(Box<dyn Backend>),
@@ -1153,6 +1154,14 @@ impl VmMemory for Shard {
         }
         let _ = self.apply(mutations)?;
         Ok(())
+    }
+
+    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
+        self.facts
+            .as_ref()
+            .and_then(|f| f.shard_layout.clone())
+            .into_iter()
+            .collect()
     }
 
     fn on_evicted(&mut self, sink: EvictionSink) {

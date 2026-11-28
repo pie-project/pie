@@ -72,7 +72,10 @@ pub struct VmTracker {
     pin_ops: AtomicU64,
     free_ops: AtomicU64,
     ensure_ops: AtomicU64,
+    budget_ops: AtomicU64,
     flushed_batches: AtomicU64,
+    last_budget_gen: AtomicU64,
+    last_applied_budget: Mutex<Option<(Option<u64>, f32)>>,
     delta: Mutex<VmDelta>,
     eviction_handler: Mutex<Option<VmEvictionHandler>>,
     debt_handler: Mutex<Option<VmDebtHandler>>,
@@ -110,11 +113,20 @@ impl VmTracker {
             pin_ops: AtomicU64::new(0),
             free_ops: AtomicU64::new(0),
             ensure_ops: AtomicU64::new(0),
+            budget_ops: AtomicU64::new(0),
             flushed_batches: AtomicU64::new(0),
+            last_budget_gen: AtomicU64::new(0),
+            last_applied_budget: Mutex::new(None),
             delta: Mutex::new(VmDelta::default()),
             eviction_handler: Mutex::new(None),
             debt_handler: Mutex::new(None),
         }
+    }
+
+    /// Number of `ShardMutation::UpdateBudget` transitions enacted from `policy::budgets`.
+    #[must_use]
+    pub fn budget_updates(&self) -> u64 {
+        self.budget_ops.load(Ordering::Relaxed)
     }
 
     /// Registers a handler notified on every `EvictedDroppable` event (invalidates `KvStore` cache).
@@ -374,9 +386,11 @@ impl VmTracker {
         let need_ensure = max_step_rows > cur_max_tokens;
         let has_pending = self.has_pending.load(Ordering::Acquire);
         let has_idle = self.has_idle_unpinned.load(Ordering::Acquire);
+        let need_budget =
+            crate::policy::budgets::needs_poll(self.last_budget_gen.load(Ordering::Acquire));
 
         // Zero-cost steady-state decode fast path (no lock, no allocation, no RPC).
-        if !has_pending && !has_idle && !need_ensure {
+        if !has_pending && !has_idle && !need_ensure && !need_budget {
             return Ok(());
         }
 
@@ -421,6 +435,19 @@ impl VmTracker {
         if need_ensure {
             mutations.push(ShardMutation::EnsureFireTokens(max_step_rows));
             self.ensure_ops.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if need_budget {
+            let mut bgen = self.last_budget_gen.load(Ordering::Acquire);
+            let mut applied = self.last_applied_budget.lock().unwrap();
+            if let Some(eff) = crate::policy::budgets::poll_change(&mut bgen, &mut applied) {
+                mutations.push(ShardMutation::UpdateBudget {
+                    device_bytes: eff.device_bytes,
+                    yield_ratio: eff.yield_ratio,
+                });
+                self.budget_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            self.last_budget_gen.store(bgen, Ordering::Release);
         }
 
         if mutations.is_empty() {
@@ -742,5 +769,87 @@ mod tests {
             )),
             "failed PinPages must restore unpinned state so retry re-emits PinPages(99)"
         );
+    }
+
+    #[test]
+    fn vm_tracker_enacts_policy_budget_lease_and_fail_closed_reversion() {
+        use crate::policy::budgets;
+        use std::time::Duration;
+
+        budgets::withdraw();
+        budgets::set_worker_tag("rt:test-vm-budget".to_string());
+        budgets::set_static_floor(Some(16 * 1024 * 1024), 0.25);
+
+        let tracker = VmTracker::new(64);
+        let mut engine = RejectPinEngine {
+            reject_pin: false,
+            seen: Vec::new(),
+        };
+        let empty = FrameSubmission { steps: Vec::new() };
+
+        // 1. Grant a short-lived PLEX budget lease for this worker -> flush_before_fire emits UpdateBudget.
+        budgets::install(
+            999,
+            vec![(
+                budgets::BudgetTarget {
+                    worker: "rt:test-vm-budget".to_string(),
+                    scope: budgets::BudgetScope::All,
+                },
+                budgets::BudgetDirective {
+                    device_bytes: Some(8 * 1024 * 1024),
+                    yield_ratio: 0.75,
+                    lease_ms: 40,
+                },
+            )],
+            None,
+        );
+
+        tracker
+            .flush_before_fire(&mut engine, &empty)
+            .expect("flush active lease");
+        assert!(
+            engine.seen.iter().any(|op| matches!(
+                op,
+                ShardMutation::UpdateBudget {
+                    device_bytes: Some(bytes),
+                    yield_ratio,
+                } if *bytes == 8 * 1024 * 1024 && (*yield_ratio - 0.75).abs() < 1e-6
+            )),
+            "expected UpdateBudget(8 MiB, 0.75) from active lease, got {:?}",
+            engine.seen
+        );
+        let after_lease = tracker.budget_updates();
+        assert!(after_lease >= 1);
+
+        // 2. Repeated flush with unchanged lease is a zero-op (no duplicate UpdateBudget).
+        engine.seen.clear();
+        tracker
+            .flush_before_fire(&mut engine, &empty)
+            .expect("steady-state flush");
+        assert!(
+            engine.seen.is_empty(),
+            "unchanged lease must not re-emit UpdateBudget, got {:?}",
+            engine.seen
+        );
+
+        // 3. After TTL expiry, flush_before_fire fails closed and reverts to static floor (16 MiB, 0.25).
+        std::thread::sleep(Duration::from_millis(60));
+        tracker
+            .flush_before_fire(&mut engine, &empty)
+            .expect("flush expired lease");
+        assert!(
+            engine.seen.iter().any(|op| matches!(
+                op,
+                ShardMutation::UpdateBudget {
+                    device_bytes: Some(bytes),
+                    yield_ratio,
+                } if *bytes == 16 * 1024 * 1024 && (*yield_ratio - 0.25).abs() < 1e-6
+            )),
+            "expired lease must fail closed to static floor (16 MiB, 0.25), got {:?}",
+            engine.seen
+        );
+        assert_eq!(tracker.budget_updates(), after_lease + 1);
+
+        budgets::withdraw();
     }
 }

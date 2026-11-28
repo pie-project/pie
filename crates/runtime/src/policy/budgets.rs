@@ -14,6 +14,7 @@
 //! device capacity (`Some(0)`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -91,6 +92,65 @@ static STATIC_FLOOR: RwLock<StaticFloor> = RwLock::new(StaticFloor {
 });
 
 static CURRENT: RwLock<Option<Table>> = RwLock::new(None);
+static WORKER_TAG: RwLock<Option<String>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static HAS_ACTIVE_LEASE: AtomicBool = AtomicBool::new(false);
+
+/// Records this worker's typed PLEX worker tag (`"rt:<id>"` or `"pool:<id>"`).
+pub fn set_worker_tag(tag: String) {
+    *WORKER_TAG.write() = Some(tag);
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Returns this worker's typed PLEX worker tag (defaults to `"rt:0"` in standalone mode).
+pub fn worker_tag() -> String {
+    WORKER_TAG
+        .read()
+        .clone()
+        .unwrap_or_else(|| "rt:0".to_string())
+}
+
+/// Fast-path lock-free check used by `VmTracker::flush_before_fire` (~0.5ns):
+/// returns `true` only when a floor/lease update occurred or an active lease TTL
+/// could have expired.
+#[inline]
+pub fn needs_poll(last_gen: u64) -> bool {
+    GENERATION.load(Ordering::Acquire) != last_gen || HAS_ACTIVE_LEASE.load(Ordering::Acquire)
+}
+
+/// Evaluates whether the effective budget for this worker changed since
+/// `(last_gen, last_applied)` — including fail-closed reversion upon TTL expiry.
+pub fn poll_change_at(
+    last_gen: &mut u64,
+    last_applied: &mut Option<(Option<u64>, f32)>,
+    now: Instant,
+) -> Option<EffectiveBudget> {
+    let cur_gen = GENERATION.load(Ordering::Acquire);
+    let active_lease = HAS_ACTIVE_LEASE.load(Ordering::Acquire);
+    if cur_gen == *last_gen && !active_lease {
+        return None;
+    }
+    *last_gen = cur_gen;
+    let tag = worker_tag();
+    let eff = effective_at(&tag, None, None, now);
+    if !eff.leased && active_lease {
+        HAS_ACTIVE_LEASE.store(false, Ordering::Release);
+    }
+    let next = (eff.device_bytes, eff.yield_ratio);
+    if *last_applied == Some(next) {
+        return None;
+    }
+    *last_applied = Some(next);
+    Some(eff)
+}
+
+/// Convenience wrapper for [`poll_change_at`] using `Instant::now()`.
+pub fn poll_change(
+    last_gen: &mut u64,
+    last_applied: &mut Option<(Option<u64>, f32)>,
+) -> Option<EffectiveBudget> {
+    poll_change_at(last_gen, last_applied, Instant::now())
+}
 
 /// Configures this worker's static CLI floor (`--budget-device` / `--yield`).
 pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
@@ -104,6 +164,7 @@ pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
         device_bytes,
         yield_ratio,
     };
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Returns the worker's configured static CLI floor.
@@ -144,6 +205,8 @@ pub fn install_at(
         rows,
         default,
     });
+    HAS_ACTIVE_LEASE.store(true, Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::Release);
     tracing::debug!(version, "memory-budgets directives installed");
 }
 
@@ -159,7 +222,9 @@ pub fn install(
 /// Withdraws all active leases (e.g., gateway link lost / policy unloaded),
 /// failing closed to [`static_floor`].
 pub fn withdraw() {
+    HAS_ACTIVE_LEASE.store(false, Ordering::Release);
     if CURRENT.write().take().is_some() {
+        GENERATION.fetch_add(1, Ordering::Release);
         tracing::info!("memory-budgets withdrawn: failing closed to static CLI floor");
     }
 }

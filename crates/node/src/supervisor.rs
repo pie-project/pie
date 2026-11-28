@@ -21,6 +21,7 @@ use tarpc::serde_transport::tcp;
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
 use tarpc::tokio_serde::formats::Bincode;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -271,16 +272,34 @@ impl NodeSupervisor {
     }
 
     async fn set_memory_impl(&self, req: MemoryOverride) -> Result<(), String> {
-        let mut guard = self.inner.lock().await;
-        reap_exited_locked(&mut guard);
-        let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
-        let mem = read_host_memory(&pids);
-        guard
-            .share
-            .update(&req.name, req.device_bytes, req.yield_ratio, &mem)?;
-        if let Some(m) = guard.models.get_mut(&req.name) {
-            m.req.budget_device_bytes = req.device_bytes;
-            m.req.yield_ratio = req.yield_ratio.clamp(0.0, 1.0);
+        let listen_addr = {
+            let mut guard = self.inner.lock().await;
+            reap_exited_locked(&mut guard);
+            let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
+            let mem = read_host_memory(&pids);
+            guard
+                .share
+                .update(&req.name, req.device_bytes, req.yield_ratio, &mem)?;
+            let mut addr = None;
+            if let Some(m) = guard.models.get_mut(&req.name) {
+                m.req.budget_device_bytes = req.device_bytes;
+                m.req.yield_ratio = req.yield_ratio.clamp(0.0, 1.0);
+                addr = Some(m.listen_addr.clone());
+            }
+            addr
+        };
+        if let Some(addr) = listen_addr {
+            let shard = match req.scope {
+                fabric::control::BudgetScope::Shard(id) => Some(id),
+                _ => None,
+            };
+            let _ = push_live_memory_budget(
+                &addr,
+                shard,
+                req.device_bytes,
+                req.yield_ratio.clamp(0.0, 1.0),
+            )
+            .await;
         }
         Ok(())
     }
@@ -334,6 +353,35 @@ fn reap_exited_locked(guard: &mut SupervisorInner) {
 fn allocate_ephemeral_loopback_addr() -> io::Result<String> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     Ok(listener.local_addr()?.to_string())
+}
+
+/// Pushes a live `memory-budget` override to a running managed child `pie serve`
+/// gateway (`POST /v1/plex/memory-budget`), which forwards `WorkerControl::memory_budgets`
+/// to the live runtime's `VmTracker` (`ShardMutation::UpdateBudget`).
+async fn push_live_memory_budget(
+    listen_addr: &str,
+    shard: Option<u32>,
+    device_bytes: Option<u64>,
+    yield_ratio: f32,
+) -> io::Result<()> {
+    let device_json = match device_bytes {
+        Some(b) => b.to_string(),
+        None => "null".to_string(),
+    };
+    let shard_json = match shard {
+        Some(s) => s.to_string(),
+        None => "null".to_string(),
+    };
+    let body = format!(
+        "{{\"shard\":{shard_json},\"device_bytes\":{device_json},\"yield_ratio\":{yield_ratio},\"lease_ms\":60000}}"
+    );
+    let req = format!(
+        "POST /v1/plex/memory-budget HTTP/1.1\r\nHost: {listen_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(listen_addr).await?;
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await
 }
 
 async fn wait_for_ready(

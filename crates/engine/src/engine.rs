@@ -490,6 +490,12 @@ pub trait VmMemory: Engine {
     /// Applies a coalesced batch of VM mutations in a single transport round-trip.
     fn apply_vm_batch(&mut self, mutations: Vec<crate::wire::ShardMutation>) -> Result<()>;
 
+    /// Returns the immutable per-shard [`state::ShardLayout`] descriptors published
+    /// during `Open` for peer handshake & asymmetric `state::reshard::plan`.
+    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
+        Vec::new()
+    }
+
     fn on_evicted(&mut self, sink: EvictionSink);
 
     fn on_capacity(&mut self, sink: CapacitySink);

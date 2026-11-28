@@ -330,9 +330,6 @@ async fn serve(
     if dp == 0 || ep == 0 {
         bail!("`--dp` and `--ep` must be >= 1");
     }
-    if dp > 1 && ep > 1 {
-        bail!("specify either `--dp` (independent replicas) or `--ep` (coupled EpGroup), not both");
-    }
 
     // Install fail-closed static CLI memory floor before booting runtime.
     let floor_yield = args
@@ -345,9 +342,10 @@ async fn serve(
         global.clone(),
     )?;
 
-    // Multi-process `--dp D` or `--ep E` orchestrator: boots controller + gateway
-    // and spawns D independent or E coupled child `pie serve --controller ...` runtimes.
-    if (dp > 1 || ep > 1) && args.controller.is_none() {
+    // Multi-process `--dp G` / `--ep E` orchestrator (`G * E > 1`): boots controller +
+    // gateway and spawns `G` fault-isolated groups of `E` coupled child runtimes
+    // bound with Linux `PR_SET_PDEATHSIG(SIGTERM)` so parent exit/SIGKILL never orphans children.
+    if dp.saturating_mul(ep) > 1 && args.controller.is_none() {
         return serve_multi_process(ctx, global, args, dp, ep).await;
     }
 
@@ -480,69 +478,87 @@ async fn serve_multi_process(
     let gw = gateway::run(gw_cfg).await.context("start gateway")?;
     let gw_worker = gw.worker_addr.to_string();
 
-    let count = if ep > 1 { ep } else { dp };
+    let total = dp * ep;
     let exe = std::env::current_exe().context("resolve current pie binary")?;
-    let mut children = Vec::with_capacity(count as usize);
+    let mut children = Vec::with_capacity(total as usize);
 
-    for rank in 0..count {
-        let mut cmd = tokio::process::Command::new(&exe);
-        if let Some(cfg) = &global.config {
-            cmd.arg("--config").arg(cfg);
+    for dp_idx in 0..dp {
+        for ep_rank in 0..ep {
+            let slot = (dp_idx * ep + ep_rank) as usize;
+            let mut cmd = tokio::process::Command::new(&exe);
+            if let Some(cfg) = &global.config {
+                cmd.arg("--config").arg(cfg);
+            }
+            cmd.arg("--log-level").arg(&global.log_level);
+            cmd.arg("serve");
+            if let Some(model) = &args.model {
+                cmd.arg(model);
+            }
+            if let Some(engine) = &args.engine {
+                cmd.arg("--engine").arg(engine);
+            }
+            if !args.devices.is_empty() {
+                let dev = &args.devices[slot % args.devices.len()];
+                cmd.arg("--device").arg(dev);
+            }
+            if let Some(pp) = args.pp {
+                cmd.arg("--pp").arg(pp.to_string());
+            }
+            if let Some(tp) = args.tp {
+                cmd.arg("--tp").arg(tp.to_string());
+            }
+            if let Some(max_ctx) = args.max_context {
+                cmd.arg("--max-context").arg(max_ctx.to_string());
+            }
+            if args.no_measure {
+                cmd.arg("--no-measure");
+            }
+            if let Some(bytes) = args.budget_device {
+                cmd.arg("--budget-device").arg(bytes.to_string());
+            }
+            if let Some(y) = args.yield_ratio {
+                cmd.arg("--yield").arg(format!("{y:.4}"));
+            }
+            cmd.arg("--controller")
+                .arg(ctrl_addr.to_string())
+                .arg("--gateway")
+                .arg(&gw_worker)
+                .arg("--role")
+                .arg("decode");
+            if ep > 1 {
+                cmd.arg("--ep-group")
+                    .arg((dp_idx + 1).to_string())
+                    .arg("--ep-rank")
+                    .arg(ep_rank.to_string())
+                    .arg("--ep-size")
+                    .arg(ep.to_string());
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            #[cfg(target_os = "linux")]
+            #[allow(unsafe_code)]
+            // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and
+            // ensures child runtimes terminate automatically if the foreground parent dies.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+            children.push(
+                cmd.spawn()
+                    .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?,
+            );
         }
-        cmd.arg("--log-level").arg(&global.log_level);
-        cmd.arg("serve");
-        if let Some(model) = &args.model {
-            cmd.arg(model);
-        }
-        if let Some(engine) = &args.engine {
-            cmd.arg("--engine").arg(engine);
-        }
-        if !args.devices.is_empty() {
-            let dev = &args.devices[(rank as usize) % args.devices.len()];
-            cmd.arg("--device").arg(dev);
-        }
-        if let Some(pp) = args.pp {
-            cmd.arg("--pp").arg(pp.to_string());
-        }
-        if let Some(tp) = args.tp {
-            cmd.arg("--tp").arg(tp.to_string());
-        }
-        if let Some(max_ctx) = args.max_context {
-            cmd.arg("--max-context").arg(max_ctx.to_string());
-        }
-        if args.no_measure {
-            cmd.arg("--no-measure");
-        }
-        if let Some(bytes) = args.budget_device {
-            cmd.arg("--budget-device").arg(bytes.to_string());
-        }
-        if let Some(y) = args.yield_ratio {
-            cmd.arg("--yield").arg(format!("{y:.4}"));
-        }
-        cmd.arg("--controller")
-            .arg(ctrl_addr.to_string())
-            .arg("--gateway")
-            .arg(&gw_worker)
-            .arg("--role")
-            .arg("decode");
-        if ep > 1 {
-            cmd.arg("--ep-group")
-                .arg("1")
-                .arg("--ep-rank")
-                .arg(rank.to_string())
-                .arg("--ep-size")
-                .arg(ep.to_string());
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        children.push(cmd.spawn().with_context(|| format!("spawn rank {rank}"))?);
     }
 
     println!(
         "✓ Server ready at ws://{} ({})",
         gw.listen_addr,
-        if ep > 1 {
+        if dp > 1 && ep > 1 {
+            format!("dp={dp} x ep={ep} ({dp} isolated EpGroups)")
+        } else if ep > 1 {
             format!("ep={ep} coupled EpGroup")
         } else {
             format!("dp={dp} independent replicas")

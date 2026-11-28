@@ -46,7 +46,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
         }),
         identity,
         kv: super::kv::access(),
-        shard_layouts: Vec::new(),
+        shard_layouts: runtime::engine::backend::shard_layouts(),
     }
 }
 

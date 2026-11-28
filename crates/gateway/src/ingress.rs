@@ -23,7 +23,8 @@ pub fn router(state: GatewayState) -> Router {
         .route(
             "/v1/plex/sessions/{session}/close",
             post(plex::session_close),
-        );
+        )
+        .route("/v1/plex/memory-budget", post(plex::memory_budget));
     // The API-compatible routes: each a relay to one built-in inferlet.
     compat::ROUTES
         .iter()

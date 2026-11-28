@@ -111,6 +111,8 @@ struct EngineRegistration {
     /// ([`::engine::chunk::ChunkFacts::eager_rungs`]): read by the model
     /// status, and by nothing that cuts a pass.
     eager_rungs: Vec<u32>,
+    /// Per-shard KV/hybrid layouts published at `Open` for peer handshake & resharding.
+    shard_layouts: Vec<state::ShardLayout>,
 }
 
 fn registry() -> &'static Mutex<Vec<Option<EngineRegistration>>> {
@@ -120,7 +122,7 @@ fn registry() -> &'static Mutex<Vec<Option<EngineRegistration>>> {
 
 pub fn register_engine_backend(
     mut spec: EngineSpec,
-    backend: EngineBox,
+    mut backend: EngineBox,
     eager_rungs: Vec<u32>,
 ) -> usize {
     let mut engines = registry().lock().unwrap();
@@ -131,14 +133,31 @@ pub fn register_engine_backend(
     spec.kind = backend.kind();
     spec.codegen_backend = crate::engine::verbs::codegen_backend(&backend).map(str::to_owned);
     spec.pp_stages = backend.pp_stages().max(1);
+    let shard_layouts = backend
+        .vm_memory()
+        .map(|vm| vm.shard_layouts())
+        .unwrap_or_default();
     let live = backend.live();
     engines.push(Some(EngineRegistration {
         spec,
         backend: Some(backend),
         live,
         eager_rungs,
+        shard_layouts,
     }));
     id
+}
+
+/// Returns the live per-shard [`state::ShardLayout`] descriptors of all booted engines.
+#[must_use]
+pub fn shard_layouts() -> Vec<state::ShardLayout> {
+    registry()
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .flat_map(|r| r.shard_layouts.iter().cloned())
+        .collect()
 }
 
 /// The rungs each registered engine stated eager at load, in engine order:

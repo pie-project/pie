@@ -120,6 +120,7 @@ pub struct GatewayLinkManager {
 
 impl GatewayLinkManager {
     pub fn new(worker_id: WorkerId, pinned: Vec<String>) -> Self {
+        runtime::policy::budgets::set_worker_tag(format!("rt:{}", worker_id.0));
         Self {
             worker_id,
             pinned: pinned.iter().map(|a| canonical_addr(a)).collect(),
