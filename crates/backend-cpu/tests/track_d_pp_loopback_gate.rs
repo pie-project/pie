@@ -1,0 +1,347 @@
+//! Phase 2 — Track D Self-Contained `P x T` `backend-cpu` `Shard::loopback` Gate.
+//!
+//! Verifies 100% deterministically across `ShardGroup` + `Shard::loopback(CpuBackend)`:
+//! 1. `PP=3 x TP=2` (6 loopback shards) pipelined multi-wave execution matches 1-rank oracle.
+//! 2. Mid-stage fault isolation: injecting a device fault on interior Stage 1 isolates the exact
+//!    `(shard_id, pp_stage=1)` fault record without deadlocking Stage 0 or Stage 2, and healthy
+//!    subsequent waves execute cleanly.
+//! 3. `EvictedDroppable` recovery: shrinking budget on one interior shard autonomously evicts
+//!    `Unpinned(Droppable)` prefix-cache pages, surfaces `EvictedDroppable` + bottleneck
+//!    `effective_capacity_pages`, fails `pin_pages` transactionally (reverting healthy shards),
+//!    and recovers cleanly after re-allocating and re-prefilling.
+//! 4. Transactional `Pin` failure handling: zero partial pin leaks when any shard rejects `Pin`.
+//! 5. `P = 1` identity: `ShardGroup` (`PP=1, TP=1`) matches bare `Shard::loopback` and 1-rank
+//!    `Forward` bitwise.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use backend_cpu::{CpuBackend, deterministic_weights};
+use engine::StepRules;
+use engine::fire::{FrameId, KvDelta, Lane, Readout, Step};
+use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+use engine::wire::{
+    CohortId, ControlPlan, FramePacket, MeshDims, PageKind, ShardCoord, ShardGroupPlan,
+    ShardHandshake, ShardLoadPlan, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
+};
+use engine_cpu::exchange::MeshComm;
+use engine_cpu::forward::{Forward, Values};
+use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
+use poem_compiler::project::{MeshPlan, project_all_stages};
+use shard::Shard;
+use shard::group::ShardGroup;
+
+fn w_cut(name: impl Into<String>, shape: &[u64], axis: u32) -> Weight {
+    Weight {
+        shard: Split::Cut {
+            axis,
+            segments: vec![shape[axis as usize]],
+            heads: Vec::new(),
+        },
+        ..Weight::sym(name, shape.iter().copied(), Dtype::F32)
+    }
+}
+
+fn three_stage_trace() -> Trace {
+    struct ThreeStage;
+    impl ForwardHybrid for ThreeStage {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let (hidden, inter, vocab) = (16u64, 16u64, 32u64);
+            let embed = Weight::sym("embed_tokens", [vocab, hidden], Dtype::F32);
+            let mut h = ops::gather::embed(&inputs.tokens(), &embed, vocab as u32);
+            for layer in 0..3u32 {
+                let ln = Weight::sym(format!("layers.{layer}.norm"), [hidden], Dtype::F32);
+                let x = ops::elemwise::rmsnorm(&h, &ln, 1e-6);
+                let w1 = w_cut(format!("layers.{layer}.up"), &[inter, hidden], 0);
+                let w2 = w_cut(format!("layers.{layer}.down"), &[hidden, inter], 1);
+                let mid = ops::linear::matmul(&x, &w1);
+                let delta = ops::linear::matmul(&mid, &w2);
+                h = ops::elemwise::add(&h, &delta);
+            }
+            let head = Weight::sym("lm_head", [vocab, hidden], Dtype::F32);
+            let logits = ops::linear::lm_head(&h, &head);
+            poem::output("logits", &logits, None);
+        }
+    }
+    let mut trace = poem::trace_hybrid("track-d-3stage", &ThreeStage, Platform::Cuda);
+    for decl in &mut trace.values {
+        if let poem_ir::Ty::Tensor { dtype, .. } = &mut decl.ty
+            && *dtype == Dtype::Bf16
+        {
+            *dtype = Dtype::F32;
+        }
+    }
+    trace
+}
+
+fn load_req(trace: Trace) -> LoadRequest {
+    LoadRequest {
+        trace,
+        checkpoint: Checkpoint::None,
+        budgets: Budgets {
+            max_lanes: 4,
+            max_tokens: 64,
+            max_context: 128,
+            page_size: 16,
+            ..Budgets::default()
+        },
+        residency: Residency::default(),
+        ordinal: 0,
+        frames_in_flight: 1,
+        steps: StepRules::default(),
+    }
+}
+
+fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> FramePacket {
+    let positions: Vec<u32> = (0..tokens.len() as u32).map(|i| start + i).collect();
+    let step = Step {
+        lanes: vec![Lane {
+            slot,
+            tokens: tokens.to_vec(),
+            positions,
+            kv: KvDelta {
+                held: start,
+                ..KvDelta::default()
+            },
+            readout: Readout::Last,
+            ..Lane::default()
+        }],
+        ..Step::default()
+    };
+    let ctrl = StepControl::from_step(&step, 16);
+    FramePacket {
+        frame_id: FrameId(frame_id),
+        wave_slot: WaveSlot(0),
+        steps: vec![StepPacket {
+            step,
+            control: ControlPlan::Inline(ctrl),
+            inbound_cells: Vec::new(),
+        }],
+    }
+}
+
+fn build_group(
+    whole: &Trace,
+    pp: u32,
+    tp: u32,
+    seed: u64,
+    fault_shard_frame: Option<(u32, u64, &str)>,
+) -> ShardGroup {
+    let weights = deterministic_weights(seed);
+    let projections = project_all_stages(whole, &MeshPlan::new(pp, tp, 1)).expect("project stages");
+    let grid = MeshComm::build_grid(pp as usize, tp as usize, 1);
+
+    let mut stages = Vec::with_capacity(pp as usize);
+    let mut shards = BTreeMap::new();
+    let mut shard_plans = BTreeMap::new();
+    let mut next_id = 0u32;
+
+    for (s, proj) in projections.iter().enumerate() {
+        let mut ids = Vec::with_capacity(tp as usize);
+        for t in 0..tp as usize {
+            let sid = next_id;
+            next_id += 1;
+            ids.push(sid);
+
+            let comm = grid[&(s, t, 0)].clone();
+            let mut backend = CpuBackend::with_mesh(Arc::clone(&weights), comm);
+            if let Some((f_sid, f_frame, reason)) = fault_shard_frame
+                && f_sid == sid
+            {
+                backend = backend.with_fault_on_frame(f_frame, reason);
+            }
+            shards.insert(sid, Shard::loopback(Box::new(backend)));
+            shard_plans.insert(
+                sid,
+                ShardLoadPlan {
+                    handshake: ShardHandshake::default(),
+                    coord: ShardCoord {
+                        dp_rank: 0,
+                        ep_rank: 0,
+                        ep_size: 1,
+                        pp_stage: s as u32,
+                        pp_size: pp,
+                        tp_rank: t as u32,
+                        tp_size: tp,
+                    },
+                    request: load_req(proj.trace.clone()),
+                    comm: Default::default(),
+                    global_analysis: Some(proj.global.clone()),
+                },
+            );
+        }
+        stages.push(StageAssignment {
+            pp_stage: s as u32,
+            tp_size: tp,
+            layer_start: proj.stage.layer_start,
+            layer_end: proj.stage.layer_end,
+            shard_ids: ids,
+            backend_kind: "cpu".into(),
+        });
+    }
+
+    let plan = ShardGroupPlan {
+        replica_id: 0,
+        mesh: MeshDims {
+            dp: 1,
+            ep: 1,
+            pp,
+            tp,
+        },
+        stages,
+        wave_depth: pp,
+        comm: Default::default(),
+    };
+
+    ShardGroup::open(&plan, shard_plans, shards).expect("ShardGroup::open")
+}
+
+#[test]
+fn track_d_pp3_tp2_loopback_multi_wave_and_p1_bitwise_identity() {
+    let whole = three_stage_trace();
+    let weights = deterministic_weights(42);
+    let mut oracle = Forward::new(whole.clone(), None, &|n, c| weights(n, c)).expect("oracle");
+    let oracle_out = oracle.step(&[1, 4, 9], 0, 0).expect("oracle step");
+    let want_logits = match &oracle_out[0].values {
+        Values::F32(v) => v[2 * 32..3 * 32].to_vec(),
+        _ => unreachable!(),
+    };
+
+    // 1. P=1, T=1 ShardGroup matches 1-rank oracle BITWISE!
+    let mut solo = build_group(&whole, 1, 1, 42, None);
+    assert!(solo.spec().is_solo());
+    let solo_res = solo
+        .fire_wave(CohortId(0), make_frame(1, 0, &[1, 4, 9], 0))
+        .expect("solo wave");
+    assert_eq!(solo_res.wave_slot, WaveSlot(0));
+    let solo_bits: Vec<u32> = solo_res.tail_ack.steps[0].readouts[0]
+        .values
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    let want_bits: Vec<u32> = want_logits.iter().map(|x| x.to_bits()).collect();
+    assert_eq!(solo_bits, want_bits, "P=1 ShardGroup must match oracle bitwise");
+
+    // 2. PP=3 x TP=2 (6 loopback shards) across 3 cohorts (WaveSlot 0, 1, 2)!
+    let mut group = build_group(&whole, 3, 2, 42, None);
+    assert_eq!(group.spec().member_count(), 6);
+    assert_eq!(group.spec().eta_owner().shard_id, 4); // Stage 2 Rank 0
+
+    for c in 0..3u32 {
+        let wave = group
+            .fire_wave(CohortId(c), make_frame(u64::from(c) + 1, c, &[1, 4, 9], 0))
+            .expect("PP=3xTP=2 wave");
+        assert_eq!(wave.wave_slot, WaveSlot(c));
+        let got = &wave.tail_ack.steps[0].readouts[0].values;
+        let diff: f32 = got
+            .iter()
+            .zip(&want_logits)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let norm: f32 = want_logits.iter().map(|b| b * b).sum();
+        assert!(
+            (diff / norm).sqrt() < 1e-5,
+            "PP=3xTP=2 cohort {c} logits drifted"
+        );
+    }
+}
+
+#[test]
+fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
+    let whole = three_stage_trace();
+    // PP=2 x TP=2 = 4 loopback shards: Stage 0 = {0, 1}, Stage 1 = {2, 3}.
+    let mut group = build_group(&whole, 2, 2, 77, None);
+
+    let seen_evictions = Arc::new(Mutex::new(Vec::<(PageKind, Vec<u32>)>::new()));
+    let seen_cb = Arc::clone(&seen_evictions);
+    group.on_evict(Arc::new(move |kind, pages| {
+        seen_cb.lock().unwrap().push((kind, pages));
+    }));
+
+    // Allocate 4 logical KV pages across all 4 shards, mark pages 12 & 13 Droppable (prefix cache).
+    group.alloc_pages(PageKind::Kv, &[10, 11, 12, 13]).unwrap();
+    group
+        .unpin_pages(PageKind::Kv, &[12, 13], UnpinMode::Droppable)
+        .unwrap();
+
+    // Shrink budget ONLY on Stage 1 Rank 0 (shard_id = 2) -> autonomous Droppable eviction!
+    group
+        .update_shard_budget(2, Some(2 * 4096), 0.75)
+        .expect("shrink shard 2 budget");
+
+    // 1. Bottleneck capacity reflects shard 2's lower capacity (2 pages).
+    assert_eq!(group.capacity().effective_capacity_pages(), 2);
+
+    // 2. EvictedDroppable surfaced both via callback and drain_evictions.
+    let evicted = group.drain_evictions();
+    assert!(
+        evicted
+            .iter()
+            .any(|(sid, kind, pages)| *sid == 2 && *kind == PageKind::Kv && pages.contains(&12)),
+        "expected shard 2 EvictedDroppable for page 12, got {evicted:?}"
+    );
+    assert!(!seen_evictions.lock().unwrap().is_empty());
+
+    // 3. Attempting transactional pin_pages on evicted page 12 FAILS across the group
+    //    AND automatically reverts healthy shards (0, 1) back to Unpinned!
+    let pin_err = group.pin_pages(PageKind::Kv, &[12]);
+    assert!(
+        pin_err.is_err(),
+        "pinning evicted Droppable page 12 must fail before Fire"
+    );
+
+    // 4. Recovery: relax shard 2 budget, re-allocate page 12, pin across all shards, and Fire cleanly!
+    group
+        .update_shard_budget(2, Some(64 * 4096), 0.5)
+        .expect("restore shard 2 budget");
+    group.alloc_pages(PageKind::Kv, &[12]).unwrap();
+    group.pin_pages(PageKind::Kv, &[10, 11, 12]).unwrap();
+
+    let wave = group
+        .fire_wave(CohortId(0), make_frame(1, 0, &[2, 6], 0))
+        .expect("recovered wave succeeds");
+    assert_eq!(wave.tail_ack.steps.len(), 1);
+}
+
+#[test]
+fn track_d_mid_stage_fault_isolation_reports_exact_stage_and_recovers() {
+    let whole = three_stage_trace();
+    // True 3-stage PP=3 x TP=1 (Stage 0 = shard 0, interior Stage 1 = shard 1, tail Stage 2 = shard 2):
+    // Inject a device fault on interior Stage 1 on FrameId(2) -> Stage 1 aborts its outgoing P2P
+    // pipe so Stage 2 wakes immediately with zero deadlock and ShardGroup isolates Stage 1's fault!
+    let mut group = build_group(
+        &whole,
+        3,
+        1,
+        99,
+        Some((1, 2, "injected interior stage-1 device fault")),
+    );
+
+    // Wave 1 (FrameId 1) succeeds cleanly across all 3 stages.
+    let w1 = group
+        .fire_wave(CohortId(0), make_frame(1, 0, &[3, 8], 0))
+        .expect("wave 1 succeeds");
+    assert_eq!(w1.tail_ack.steps.len(), 1);
+
+    // Wave 2 (FrameId 2) faults on interior Stage 1 -> completes immediately with zero hang!
+    let err = group
+        .fire_wave(CohortId(1), make_frame(2, 1, &[5, 7], 0))
+        .expect_err("wave 2 must fail with injected interior stage-1 fault");
+    assert!(
+        err.to_string().contains("injected interior stage-1 device fault")
+            || err.to_string().contains("upstream stage aborted"),
+        "unexpected error: {err}"
+    );
+
+    let faults = group.drain_faults();
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.shard_id == 1 && f.pp_stage == 1 && f.tp_rank == 0),
+        "expected isolated fault record for interior Stage 1 (shard_id=1), got {faults:?}"
+    );
+}

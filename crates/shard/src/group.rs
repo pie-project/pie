@@ -1,16 +1,23 @@
-//! Frozen multi-shard `ShardGroup` contract for `1 Runtime Process = 1 Model Replica`
-//! across `PP x TP` topologies (Rev 7 §2.1, §2.3, §2.4).
+//! Frozen multi-shard `ShardGroup` contract and live coordinator for
+//! `1 Runtime Process = 1 Model Replica` across `PP x TP` topologies
+//! (Rev 7 §2.1, §2.3, §2.4, Phase 2 Track D).
 //!
 //! Pure `wasm32`-clean topology validation, sole Stage `P-1` Rank 0 Eta ownership
-//! enforcement, wave-slot/cohort mapping, and heterogeneous capacity aggregation
-//! (`effective_capacity_pages = min_i(target_capacity_pages_i)`).
+//! enforcement, wave-slot/cohort mapping, heterogeneous capacity aggregation
+//! (`effective_capacity_pages = min_i(target_capacity_pages_i)`), transactional
+//! `Pin`/`Unpin` across shards, and mid-pipeline fault isolation.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
+use engine::EvictionSink;
 use engine::error::{Error, Result};
 use engine::wire::{
-    CohortId, MeshDims, PipelineRole, ShardCoord, ShardGroupPlan, WaveSlot,
+    ApplyResult, CohortId, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole, ShardCoord,
+    ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation, UnpinMode, WaveSlot,
 };
+
+use crate::Shard;
 
 /// One member shard within a validated [`ShardGroupSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +252,391 @@ impl ShardGroupCapacity {
     pub fn free_logical_pages(&self) -> u32 {
         self.effective_capacity_pages()
             .saturating_sub(self.effective_pinned_pages())
+    }
+}
+
+/// Recorded fault isolated to a specific member shard and pipeline stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardFaultRecord {
+    pub shard_id: u32,
+    pub pp_stage: u32,
+    pub tp_rank: u32,
+    pub reason: String,
+}
+
+/// Result of firing one pipeline wave across all member shards of a [`ShardGroup`].
+#[derive(Debug, Clone)]
+pub struct WaveResult {
+    pub cohort: CohortId,
+    pub wave_slot: WaveSlot,
+    /// Acknowledgement from Stage `P-1` Rank 0 (the sole Eta/readout owner).
+    pub tail_ack: FrameAck,
+    /// Per-shard acknowledgements keyed by `shard_id`.
+    pub shard_acks: BTreeMap<u32, FrameAck>,
+}
+
+struct GroupEvents {
+    capacity: ShardGroupCapacity,
+    evictions: Vec<(u32, PageKind, Vec<u32>)>,
+    faults: Vec<ShardFaultRecord>,
+    eviction_sink: Option<EvictionSink>,
+}
+
+/// Live multi-shard coordinator owning all `PP x TP` [`Shard`] endpoints of one
+/// model replica (Rev 7 §2.1, §2.4, Phase 2 Track D).
+pub struct ShardGroup {
+    spec: ShardGroupSpec,
+    shards: BTreeMap<u32, Shard>,
+    facts: BTreeMap<u32, ShardFacts>,
+    events: Arc<Mutex<GroupEvents>>,
+}
+
+impl ShardGroup {
+    /// Validates `plan`, wires server-push event aggregators onto every shard,
+    /// and opens all `PP x TP` member shards with their projected [`ShardLoadPlan`]s.
+    pub fn open(
+        plan: &ShardGroupPlan,
+        mut shard_plans: BTreeMap<u32, ShardLoadPlan>,
+        mut shards: BTreeMap<u32, Shard>,
+    ) -> Result<Self> {
+        let spec = ShardGroupSpec::from_plan(plan)?;
+        if shards.len() != spec.member_count() {
+            return Err(Error::Invalid(format!(
+                "ShardGroup::open got {} shards, plan requires {}",
+                shards.len(),
+                spec.member_count()
+            )));
+        }
+
+        let events = Arc::new(Mutex::new(GroupEvents {
+            capacity: ShardGroupCapacity::new(spec.clone()),
+            evictions: Vec::new(),
+            faults: Vec::new(),
+            eviction_sink: None,
+        }));
+
+        // Wire each shard's event sink into the replica-wide capacity/eviction/fault aggregator.
+        for stage in &spec.stages {
+            for member in &stage.members {
+                let shard = shards.get_mut(&member.shard_id).ok_or_else(|| {
+                    Error::Invalid(format!("missing shard {}", member.shard_id))
+                })?;
+                let ev_ref = Arc::clone(&events);
+                let shard_id = member.shard_id;
+                let pp_stage = member.coord.pp_stage;
+                let tp_rank = member.coord.tp_rank;
+                shard.set_event_sink(Arc::new(move |ev| {
+                    let sink_cb = {
+                        let mut guard = ev_ref.lock().unwrap();
+                        match &ev {
+                            ShardEvent::CapacityChanged {
+                                target_capacity_pages,
+                                pinned_pages,
+                                max_fire_tokens,
+                                pressure,
+                                host_room,
+                            } => {
+                                let _ = guard.capacity.update(ShardCapacity {
+                                    shard_id,
+                                    target_capacity_pages: *target_capacity_pages,
+                                    pinned_pages: *pinned_pages,
+                                    max_fire_tokens: *max_fire_tokens,
+                                    pressure: *pressure,
+                                    host_room: *host_room,
+                                });
+                                None
+                            }
+                            ShardEvent::EvictedDroppable { kind, pages } => {
+                                guard.evictions.push((shard_id, *kind, pages.clone()));
+                                guard
+                                    .eviction_sink
+                                    .clone()
+                                    .map(|cb| (cb, *kind, pages.clone()))
+                            }
+                            ShardEvent::Fault(reason) => {
+                                guard.faults.push(ShardFaultRecord {
+                                    shard_id,
+                                    pp_stage,
+                                    tp_rank,
+                                    reason: reason.clone(),
+                                });
+                                None
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some((cb, kind, pages)) = sink_cb {
+                        cb(kind, pages);
+                    }
+                }));
+            }
+        }
+
+        // Open every shard (sequentially to keep borrow/ownership simple; Open is cold-path).
+        let mut facts = BTreeMap::new();
+        for (&shard_id, shard) in &mut shards {
+            let load_plan = shard_plans.remove(&shard_id).ok_or_else(|| {
+                Error::Invalid(format!("missing ShardLoadPlan for shard {shard_id}"))
+            })?;
+            let shard_facts = shard.open(load_plan)?;
+            facts.insert(shard_id, shard_facts);
+        }
+
+        Ok(Self {
+            spec,
+            shards,
+            facts,
+            events,
+        })
+    }
+
+    #[must_use]
+    pub fn spec(&self) -> &ShardGroupSpec {
+        &self.spec
+    }
+
+    #[must_use]
+    pub fn facts(&self, shard_id: u32) -> Option<&ShardFacts> {
+        self.facts.get(&shard_id)
+    }
+
+    /// Registers an eviction listener invoked whenever ANY member shard drops
+    /// `Unpinned(Droppable)` prefix-cache pages.
+    pub fn on_evict(&self, sink: EvictionSink) {
+        self.events.lock().unwrap().eviction_sink = Some(sink);
+    }
+
+    /// Snapshot of aggregated heterogeneous capacity across all shards.
+    #[must_use]
+    pub fn capacity(&self) -> ShardGroupCapacity {
+        self.events.lock().unwrap().capacity.clone()
+    }
+
+    /// Drains all recorded `(shard_id, PageKind, pages)` droppable eviction events.
+    pub fn drain_evictions(&self) -> Vec<(u32, PageKind, Vec<u32>)> {
+        std::mem::take(&mut self.events.lock().unwrap().evictions)
+    }
+
+    /// Drains all isolated mid-pipeline fault records.
+    pub fn drain_faults(&self) -> Vec<ShardFaultRecord> {
+        std::mem::take(&mut self.events.lock().unwrap().faults)
+    }
+
+    /// Allocates fresh logical pages in `Pinned` state across all member shards.
+    pub fn alloc_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::AllocPages {
+                kind,
+                pages: pages.to_vec(),
+            }])?;
+        }
+        Ok(())
+    }
+
+    /// Unpins logical pages across all member shards (`Preserve` or `Droppable`).
+    pub fn unpin_pages(&self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::UnpinPages {
+                kind,
+                pages: pages.to_vec(),
+                mode,
+            }])?;
+        }
+        Ok(())
+    }
+
+    /// Transactionally pins `pages` across every member shard before `Fire` (Rev 7 §2.4).
+    ///
+    /// If ANY shard fails (e.g. `Exhausted` after autonomous `EvictedDroppable`
+    /// reclamation), every shard that already succeeded is immediately reverted to
+    /// `UnpinPages { mode: UnpinMode::Preserve }` so zero partial pins leak.
+    pub fn pin_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        let mut pinned_shards = Vec::with_capacity(self.shards.len());
+        for (&shard_id, shard) in &self.shards {
+            match shard.apply(vec![ShardMutation::PinPages {
+                kind,
+                pages: pages.to_vec(),
+            }]) {
+                Ok(_) => pinned_shards.push(shard_id),
+                Err(err) => {
+                    for rollback_id in pinned_shards {
+                        if let Some(s) = self.shards.get(&rollback_id) {
+                            let _ = s.apply(vec![ShardMutation::UnpinPages {
+                                kind,
+                                pages: pages.to_vec(),
+                                mode: UnpinMode::Preserve,
+                            }]);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Frees logical pages across all member shards.
+    pub fn free_pages(&self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::FreePages {
+                kind,
+                pages: pages.to_vec(),
+            }])?;
+        }
+        Ok(())
+    }
+
+    /// Allocates a fixed-size recurrent/windowed record across all member shards.
+    pub fn alloc_record(&self, record: u32) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::AllocRecord(record)])?;
+        }
+        Ok(())
+    }
+
+    /// Transactionally pins records across all member shards (reverts already-pinned
+    /// shards to `UnpinRecords { mode: UnpinMode::Preserve }` on any failure).
+    pub fn pin_records(&self, records: &[u32]) -> Result<()> {
+        let mut pinned_shards = Vec::with_capacity(self.shards.len());
+        for (&shard_id, shard) in &self.shards {
+            match shard.apply(vec![ShardMutation::PinRecords(records.to_vec())]) {
+                Ok(_) => pinned_shards.push(shard_id),
+                Err(err) => {
+                    for rollback_id in pinned_shards {
+                        if let Some(s) = self.shards.get(&rollback_id) {
+                            let _ = s.apply(vec![ShardMutation::UnpinRecords {
+                                records: records.to_vec(),
+                                mode: UnpinMode::Preserve,
+                            }]);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unpins records across all member shards.
+    pub fn unpin_records(&self, records: &[u32], mode: UnpinMode) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::UnpinRecords {
+                records: records.to_vec(),
+                mode,
+            }])?;
+        }
+        Ok(())
+    }
+
+    /// Reserves at least `min_tokens` activation headroom across all shards,
+    /// returning the bottleneck `min_i(max_fire_tokens_i)`.
+    pub fn ensure_fire_tokens(&self, min_tokens: u32) -> Result<u32> {
+        let mut min_ceiling = u32::MAX;
+        for shard in self.shards.values() {
+            let ack = shard.apply(vec![ShardMutation::EnsureFireTokens(min_tokens)])?;
+            if let Some(ApplyResult::U32(n)) = ack.results.first() {
+                min_ceiling = min_ceiling.min(*n);
+            }
+        }
+        Ok(if min_ceiling == u32::MAX {
+            0
+        } else {
+            min_ceiling
+        })
+    }
+
+    /// Updates memory budget on a single target shard (for heterogeneous memory pressure).
+    pub fn update_shard_budget(
+        &self,
+        shard_id: u32,
+        device_bytes: Option<u64>,
+        yield_ratio: f32,
+    ) -> Result<()> {
+        let shard = self
+            .shards
+            .get(&shard_id)
+            .ok_or_else(|| Error::Invalid(format!("unknown shard_id {shard_id}")))?;
+        shard.apply(vec![ShardMutation::UpdateBudget {
+            device_bytes,
+            yield_ratio,
+        }])?;
+        Ok(())
+    }
+
+    /// Fires a pipeline wave for `cohort` concurrently across all `PP x TP` member shards.
+    ///
+    /// - Stamps `packet.wave_slot = self.spec.wave_slot_for(cohort)`.
+    /// - Isolates any mid-pipeline stage fault into [`ShardFaultRecord`]s so callers
+    ///   can identify the exact failing `(shard_id, pp_stage, tp_rank)` without panicking.
+    /// - Returns Stage `P-1` Rank 0's [`FrameAck`] (sole Eta owner) in `tail_ack`.
+    pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
+        let wave_slot = self.spec.wave_slot_for(cohort);
+        packet.wave_slot = wave_slot;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let outcomes: Vec<(u32, Result<FrameAck>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(self.shards.len());
+            for (&shard_id, shard) in &mut self.shards {
+                let pkt = packet.clone();
+                handles.push(scope.spawn(move || (shard_id, shard.fire(pkt))));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| (u32::MAX, Err(Error::Device("shard worker panicked".into()))))
+                })
+                .collect()
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        let outcomes: Vec<(u32, Result<FrameAck>)> = self
+            .shards
+            .iter_mut()
+            .map(|(&shard_id, shard)| (shard_id, shard.fire(packet.clone())))
+            .collect();
+
+        let mut shard_acks = BTreeMap::new();
+        let mut first_err: Option<Error> = None;
+
+        for (shard_id, res) in outcomes {
+            match res {
+                Ok(ack) => {
+                    shard_acks.insert(shard_id, ack);
+                }
+                Err(err) => {
+                    if let Some(member) = self.spec.member(shard_id) {
+                        self.events.lock().unwrap().faults.push(ShardFaultRecord {
+                            shard_id,
+                            pp_stage: member.coord.pp_stage,
+                            tp_rank: member.coord.tp_rank,
+                            reason: err.to_string(),
+                        });
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        let eta_id = self.spec.eta_owner().shard_id;
+        let tail_ack = shard_acks.get(&eta_id).cloned().ok_or_else(|| {
+            Error::Device(format!(
+                "missing FrameAck from Eta owner shard {eta_id}"
+            ))
+        })?;
+
+        Ok(WaveResult {
+            cohort,
+            wave_slot,
+            tail_ack,
+            shard_acks,
+        })
     }
 }
 

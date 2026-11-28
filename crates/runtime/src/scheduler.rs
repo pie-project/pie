@@ -1,4 +1,5 @@
 pub(crate) mod batch;
+pub mod cohort;
 pub(crate) mod dispatch;
 pub(crate) mod fire_plan;
 pub(crate) mod frame;

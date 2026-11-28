@@ -78,6 +78,8 @@ pub struct CpuBackend {
     /// Simulated device page capacity for budget/eviction testing.
     target_capacity_pages: u32,
     next_fire_id: u64,
+    /// Optional deterministic fault injected on a specific `FrameId` (for fault-isolation tests).
+    fault_on_frame: Option<(u64, String)>,
     sink: Option<EventSink>,
     events: Vec<ShardEvent>,
 }
@@ -99,6 +101,7 @@ impl CpuBackend {
             records: BTreeMap::new(),
             target_capacity_pages: 4096,
             next_fire_id: 1,
+            fault_on_frame: None,
             sink: None,
             events: Vec::new(),
         }
@@ -111,6 +114,13 @@ impl CpuBackend {
             mesh: Some(mesh),
             ..Self::with_weights(weights)
         }
+    }
+
+    /// Configures a deterministic fault returned when firing `frame_id` (testing helper).
+    #[must_use]
+    pub fn with_fault_on_frame(mut self, frame_id: u64, reason: impl Into<String>) -> Self {
+        self.fault_on_frame = Some((frame_id, reason.into()));
+        self
     }
 
     /// Creates a [`CpuBackend`] with deterministic pseudo-random weights.
@@ -270,6 +280,14 @@ impl Backend for CpuBackend {
         self.max_fire_tokens = max_tokens;
         self.slots.clear();
         self.wave_controls.clear();
+
+        self.emit(ShardEvent::CapacityChanged {
+            target_capacity_pages: self.target_capacity_pages,
+            pinned_pages: 0,
+            max_fire_tokens: self.max_fire_tokens,
+            pressure: 0.0,
+            host_room: None,
+        });
 
         let caps = Capabilities {
             device: DeviceFacts {
@@ -469,6 +487,16 @@ impl Backend for CpuBackend {
     }
 
     fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        if let Some((fault_frame, reason)) = &self.fault_on_frame
+            && packet.frame_id.0 == *fault_frame
+        {
+            let msg = reason.clone();
+            if let Some(mesh) = &self.mesh {
+                mesh.abort_outgoing(&msg);
+            }
+            self.emit(ShardEvent::Fault(msg.clone()));
+            return Err(Error::Device(msg));
+        }
         if packet.steps.is_empty() {
             return Err(Error::Invalid("FramePacket carries no steps".into()));
         }

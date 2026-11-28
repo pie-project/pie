@@ -1460,7 +1460,7 @@ impl Run<'_> {
                     .mesh
                     .and_then(|m| m.p2p_recv(comm))
                     .ok_or_else(|| format!("Collective::Recv on {comm:?} has no P2P recv pipe"))?;
-                match pipe.recv(tag) {
+                match pipe.recv(tag)? {
                     P2pPayload::Floats { rows, width: _, v } => self.put(y, rows, v),
                     P2pPayload::Ints { rows, width, v } => {
                         self.put_ints(y, rows, width, v);

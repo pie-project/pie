@@ -86,10 +86,17 @@ pub enum P2pPayload {
     },
 }
 
-/// Thread-safe FIFO tag-keyed point-to-point channel (`Collective::Send` -> `Collective::Recv`).
+#[derive(Default)]
+struct P2pState {
+    queues: BTreeMap<u32, VecDeque<P2pPayload>>,
+    aborted: Option<String>,
+}
+
+/// Thread-safe FIFO tag-keyed point-to-point channel (`Collective::Send` -> `Collective::Recv`)
+/// supporting abort propagation when an upstream pipeline stage faults.
 #[derive(Default)]
 pub struct P2pPipe {
-    state: Mutex<BTreeMap<u32, VecDeque<P2pPayload>>>,
+    state: Mutex<P2pState>,
     ready: Condvar,
 }
 
@@ -102,18 +109,28 @@ impl P2pPipe {
     /// Sends `payload` on `tag` (non-blocking).
     pub fn send(&self, tag: u32, payload: P2pPayload) {
         let mut guard = self.state.lock().expect("P2pPipe poisoned");
-        guard.entry(tag).or_default().push_back(payload);
+        guard.queues.entry(tag).or_default().push_back(payload);
         self.ready.notify_all();
     }
 
-    /// Receives the next FIFO payload on `tag`, blocking until sent.
-    pub fn recv(&self, tag: u32) -> P2pPayload {
+    /// Aborts this pipe on upstream stage fault, waking any blocked downstream `recv`.
+    pub fn abort(&self, reason: impl Into<String>) {
+        let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        guard.aborted = Some(reason.into());
+        self.ready.notify_all();
+    }
+
+    /// Receives the next FIFO payload on `tag`, blocking until sent or aborted.
+    pub fn recv(&self, tag: u32) -> Result<P2pPayload, String> {
         let mut guard = self.state.lock().expect("P2pPipe poisoned");
         loop {
-            if let Some(queue) = guard.get_mut(&tag)
+            if let Some(queue) = guard.queues.get_mut(&tag)
                 && let Some(item) = queue.pop_front()
             {
-                return item;
+                return Ok(item);
+            }
+            if let Some(reason) = &guard.aborted {
+                return Err(format!("upstream stage aborted P2P pipe: {reason}"));
             }
             guard = self.ready.wait(guard).expect("P2pPipe poisoned");
         }
@@ -249,6 +266,15 @@ impl MeshComm {
         match self.endpoints.get(&comm)? {
             CommEndpoint::P2pRecv(pipe) => Some(pipe),
             _ => None,
+        }
+    }
+
+    /// Aborts all outgoing P2P pipes owned by this rank when a mid-stage fault occurs.
+    pub fn abort_outgoing(&self, reason: &str) {
+        for ep in self.endpoints.values() {
+            if let CommEndpoint::P2pSend(pipe) = ep {
+                pipe.abort(reason);
+            }
         }
     }
 }
