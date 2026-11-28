@@ -1076,6 +1076,103 @@ fn corner_seeds() -> Vec<(u32, Value)> {
 // ------------------------------------------------------------------ tests
 
 #[test]
+fn the_dsl_gumbel_draw_matches_the_explicit_keyed_draw() {
+    use eta_compiler::eval::interp as raw;
+    use eta_dsl::prelude::*;
+
+    let dev = device();
+    let mut stages = Stages::default();
+    let vocabulary = 8;
+    for shape in [Shape::vector(vocabulary), Shape::matrix(8, vocabulary)] {
+        let logits = Channel::seeded(shape, dtype::f32);
+        let rng = Channel::seeded([2], dtype::u32);
+        let rows = shape.numel() as u32 / vocabulary;
+        let drawn = Channel::new([rows], dtype::i32);
+        let explicit = Channel::new([rows], dtype::i32);
+        let mut builder = Builder::new(vocabulary, 4);
+        builder.stage(Stage::Epilogue, || {
+            let scaled = logits.take() / 0.6f32;
+            let r = rng.take();
+            drawn.put(reshape(gumbel_max(&scaled, &r), [rows]));
+            explicit.put(reshape(reduce_argmax(&scaled + gumbel(&r, shape)), [rows]));
+        });
+        let container = builder
+            .build()
+            .expect("the pair traces")
+            .container()
+            .clone();
+        let ops = &container.stages[0].ops;
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, Op::GumbelArgmax { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, Op::RngKeyed { .. }))
+                .count(),
+            1
+        );
+        let bound_trace = eta_ir::validate::bind(
+            container.clone(),
+            Vec::new(),
+            EngineCaps {
+                lora: true,
+                attn_page_mask: true,
+            },
+        )
+        .expect("the pair validates");
+        let plan = plan_of(container, vocabulary);
+        let mut values = vec![0.0f32; shape.numel() as usize];
+        if rows > 1 {
+            values[8..16].fill(f32::NAN);
+            values[16..24].fill(f32::NEG_INFINITY);
+            values[25] = f32::INFINITY;
+            values[26] = f32::INFINITY;
+            values[32..40].copy_from_slice(&[f32::NAN, -0.0, 0.0, 1.0, 1.0, 2.0, -1.0, 2.0]);
+        }
+        for key in [0, 1, 42, u32::MAX] {
+            for counter in [0, 17, u32::MAX] {
+                let seeds = [
+                    (0, Value::F32(values.clone())),
+                    (1, Value::U32(vec![key, counter])),
+                ];
+                let mut interp = raw::Instance::new(&bound_trace, &seeds).expect("the seeds bind");
+                let step = interp
+                    .step(
+                        &bound_trace,
+                        &raw::PassInputs::default(),
+                        &mut raw::NoKernels,
+                    )
+                    .expect("the reference runs");
+                assert!(step.committed);
+                let reference =
+                    [2, 3].map(|id| interp.host_take(&bound_trace, id).expect("a draw"));
+                assert_eq!(
+                    reference[0], reference[1],
+                    "{shape:?}, key {key}, counter {counter}"
+                );
+                let actual = host(&plan, &seeds, &[], rows, &[2, 3]);
+                assert_eq!(actual, reference, "the host launch runner");
+                if let Some(dev) = &dev {
+                    let actual = on_device(
+                        &dev.device,
+                        &mut stages,
+                        &plan,
+                        &seeds,
+                        None,
+                        Vec::new(),
+                        &[2, 3],
+                    );
+                    assert_eq!(actual, reference, "the PJRT launch runner");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_epilogue_agrees_with_the_host_interpreter_every_case() {
     let Some(dev) = device() else {
         return;

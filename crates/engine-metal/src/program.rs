@@ -2341,6 +2341,188 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_eight_readout_sampled_verify_binds_in_eight_chunks() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_compiler::plan::compile_bound_with;
+        use eta_dsl::prelude::*;
+        use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
+
+        const READ: u32 = 8;
+        const VOCAB: u32 = 248_320;
+        const CHUNK_BYTES: u64 = 7_347_200;
+        const SEGMENT: u32 = 9;
+        const TOP_P: f32 = 0.95;
+        let Ok(context) = Context::bind() else {
+            eprintln!("no device: skipping");
+            return;
+        };
+        let pools =
+            Pools::guests_over(&context, CHUNK_BYTES, 3 * SEGMENT, SEGMENT).expect("a pool");
+        let mut plane = Plane::new();
+        plane.set_flight(1, 1, READ);
+        let mut register = |explicit_noise| {
+            let positions: Vec<_> = (0..READ).collect();
+            let ports = [
+                (
+                    Port::EmbedTokens,
+                    Channel::seeded([READ], dtype::i32),
+                    vec![1; READ as usize],
+                ),
+                (
+                    Port::EmbedIndptr,
+                    Channel::seeded([2], dtype::u32),
+                    vec![0, READ],
+                ),
+                (
+                    Port::Slots,
+                    Channel::seeded([READ], dtype::u32),
+                    positions.clone(),
+                ),
+                (
+                    Port::Readout,
+                    Channel::seeded([READ], dtype::u32),
+                    positions,
+                ),
+                (Port::Fold, Channel::seeded([1], dtype::u32), vec![0]),
+            ];
+            let rng = Channel::from([42u32, 1]);
+            let out = Channel::new([READ], dtype::i32);
+            let chances = Channel::new([2 * READ], dtype::f32);
+            let likeliest = Channel::new([2 * READ], dtype::u32);
+            let outputs = vec![vec![OutputDecl {
+                name: "logits".into(),
+                axis: Axis::Row,
+                width: VOCAB,
+                dtype: dtype::f32,
+                layers: 0,
+                readout: true,
+            }]];
+            let mut builder = Builder::new(VOCAB, 256);
+            builder.outputs(outputs.clone());
+            for (port, channel, _) in &ports {
+                builder.bind_port(*port, channel);
+            }
+            // The sampled verify epilogue, including its top-two telemetry.
+            builder.stage(Stage::Epilogue, || {
+                let r = rng.take();
+                let logits = reshape(intrinsics::output(0, "logits"), [READ, VOCAB]);
+                let (top, ids) = top_k(softmax(&logits), 2);
+                chances.put(reshape(top, [2 * READ]));
+                likeliest.put(reshape(ids, [2 * READ]));
+                let scaled = &logits / 0.6f32;
+                let probs = softmax(&scaled);
+                let draws = if explicit_noise {
+                    reduce_argmax(&scaled + gumbel(&r, [READ, VOCAB]))
+                } else {
+                    gumbel_max(&scaled, &r)
+                };
+                let chance = scalar_gather(&probs, cast(&draws, dtype::u32));
+                let likelier = gt(&probs, broadcast(&chance, [READ, VOCAB]));
+                let above = reduce_sum(select(&likelier, &probs, broadcast(0.0f32, [READ, VOCAB])));
+                let held = lt(&above, broadcast(TOP_P, [READ]));
+                let alone = ge(reduce_max(&probs), broadcast(TOP_P, [READ]));
+                let draws = select(&held, &draws, broadcast(-1i32, [READ]));
+                out.put(reshape(
+                    select(&alone, reduce_argmax(&scaled), &draws),
+                    [READ],
+                ));
+            });
+            let traced = builder.build().expect("the verifier traces");
+            let seeds = ports
+                .iter()
+                .map(|(_, channel, seed)| (channel, seed.as_slice()))
+                .chain([(&rng, [42u32, 1].as_slice())])
+                .map(|(channel, seed)| {
+                    let id = traced
+                        .channel_order()
+                        .iter()
+                        .position(|&gid| gid == channel.gid())
+                        .expect("the seed channel is in the trace");
+                    (
+                        id as u32,
+                        seed.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let bound = eta_ir::validate::bind(
+                traced.container().clone(),
+                outputs,
+                EngineCaps {
+                    lora: true,
+                    attn_page_mask: true,
+                },
+            )
+            .expect("the verifier validates");
+            let backend = Backend::parse("metal").expect("the Metal codegen");
+            let stages = compile_bound_with(&bound, backend.library_forms());
+            let registration = ProgramRegistration {
+                program_hash: bound.hash,
+                emitted_kernels: emit_program(backend, &stages, &bound),
+                emitter_version: backend.emitter_version(),
+                launch: eta_compiler::codegen::launch::build(&bound, &stages),
+                ..Default::default()
+            };
+            let program = plane
+                .register(&context, &registration)
+                .expect("the verifier registers");
+            (program, seeds, bound.container.channels.len())
+        };
+        let (explicit, _, _) = register(true);
+        let (program, seeds, channels) = register(false);
+        let extents = Extents {
+            sampled_rows: READ,
+            ..Extents::default()
+        };
+        let why = plane
+            .guest_state(&pools, explicit, &extents)
+            .expect_err("the explicit noise graph exceeds a segment")
+            .to_string();
+        assert!(
+            why.contains("run of 10 chunks") && why.contains("past a segment's 9"),
+            "{why}"
+        );
+
+        let state = plane
+            .guest_state(&pools, program, &extents)
+            .expect("the verifier fits");
+        assert!(state.run <= 8, "the verifier takes {} chunks", state.run);
+        let facts = plane.facts(program, &pools).expect("the verifier's facts");
+        let ids: Vec<_> = (1..=channels as u64).map(ChannelId).collect();
+        let (instance, rings) = slots_for(&pools, &facts, 0);
+        let place = |first, bytes| {
+            if bytes == 0 {
+                engine::ScratchPlace::None
+            } else {
+                assert!(bytes <= u64::from(state.run) * CHUNK_BYTES);
+                engine::ScratchPlace::Chunks {
+                    run: state.run,
+                    pieces: vec![first],
+                }
+            }
+        };
+        // Each run starts at a segment boundary, past the tables and rings.
+        plane
+            .bind(
+                &context,
+                program,
+                &seeds,
+                extents,
+                GeometryClass::Host,
+                PortMask::NONE,
+                &ids,
+                session::Pooled {
+                    pools: &pools,
+                    instance: &instance,
+                    rings: &rings,
+                },
+                &place(SEGMENT, state.instance_bytes()),
+                &place(2 * SEGMENT, state.per_pair),
+                0,
+            )
+            .expect("the eight-readout verifier binds");
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,

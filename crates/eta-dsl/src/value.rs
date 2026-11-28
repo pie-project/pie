@@ -1204,28 +1204,10 @@ pub fn gumbel_argmax(
     Tensor::node(result, result_type)
 }
 
-/// A Gumbel-max draw over the last axis: over a bf16 row it is
-/// [`gumbel_argmax`] (the perturbed lanes stay f32); over an f32 row the
-/// noise row, the sum and the argmax.
+/// A Gumbel-max draw over the last axis. [`gumbel_argmax`] computes the
+/// keyed f32 perturbations inside the reduction for both f32 and bf16 logits.
 pub fn gumbel_max(logits: impl AsTensor, state: impl AsTensor) -> Tensor {
-    let logits = Tensor::from_arg(logits.to_arg());
-    if logits.dtype() == Dtype::Bf16 {
-        return gumbel_argmax(&logits, true, 1.0f32, state);
-    }
-    let (logits, logits_type) = logits.to_arg().materialize();
-    let (state, _) = state.to_arg().materialize();
-    let result_type = ValueType::new(reduce_shape(logits_type.shape), Dtype::I32);
-    let noise = push(
-        Op::RngKeyed {
-            state,
-            shape: logits_type.shape,
-            kind: RngKind::Gumbel,
-        },
-        &[ValueType::new(logits_type.shape, Dtype::F32)],
-    );
-    let perturbed = push(Op::Add(logits, noise), &[logits_type]);
-    let result = push(Op::ReduceArgmax(perturbed), &[result_type]);
-    Tensor::node(result, result_type)
+    gumbel_argmax(logits, true, 1.0f32, state)
 }
 
 pub fn entropy(probabilities: impl AsTensor) -> Tensor {
