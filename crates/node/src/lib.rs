@@ -11,7 +11,11 @@
 pub mod host_share;
 pub mod pressure;
 pub mod supervisor;
+pub mod watchdog;
 
 pub use host_share::{HostShare, ModelReservation};
 pub use pressure::{read_host_memory, read_process_tree_rss_bytes};
 pub use supervisor::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp, serve_unix};
+pub use watchdog::{
+    WATCH_PARENT_PID_ENV, install_parent_death_watchdog, install_parent_death_watchdog_from_env,
+};

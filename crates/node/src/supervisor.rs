@@ -158,12 +158,26 @@ impl NodeSupervisor {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .env(
+                crate::watchdog::WATCH_PARENT_PID_ENV,
+                std::process::id().to_string(),
+            );
         #[cfg(unix)]
         {
             // Place the child in its own process group so `down` terminates the
             // entire `--dp`/`--ep` subtree cleanly with zero orphans.
             cmd.process_group(0);
+        }
+        #[cfg(target_os = "linux")]
+        #[allow(unsafe_code)]
+        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and
+        // ensures managed children terminate if the supervisor dies abruptly.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
         }
 
         let mut child = cmd

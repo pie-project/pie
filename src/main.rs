@@ -235,6 +235,7 @@ fn report(error: &anyhow::Error) {
 }
 
 fn main() -> ExitCode {
+    node::watchdog::install_parent_death_watchdog_from_env();
     #[cfg(feature = "rocm")]
     {
         if let Some(code) = worker::region_compiler::main_if_asked() {
@@ -600,7 +601,11 @@ async fn serve_multi_process(
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
+                .stderr(Stdio::inherit())
+                .env(
+                    node::watchdog::WATCH_PARENT_PID_ENV,
+                    std::process::id().to_string(),
+                );
             #[cfg(target_os = "linux")]
             #[allow(unsafe_code)]
             // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and
