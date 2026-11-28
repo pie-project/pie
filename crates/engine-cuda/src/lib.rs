@@ -66,6 +66,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
         vec![
             rules::qkv_fused_padded(),
             rules::residual_add_rmsnorm(),
+            rules::residual_add(),
             rules::moe_mega(),
             rules::moe_experts(),
             rules::moe_select_glu(),
@@ -119,6 +120,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::residual_add_rmsnorm_matmul(),
             rules::residual_add_rmsnorm_matmul_swiglu_matmul(),
             rules::residual_add_rmsnorm(),
+            rules::residual_add(),
             rules::matmul_glu(&[GluAct::GegluTanh]),
             rules::matmul_softcap(),
             rules::softcap(),

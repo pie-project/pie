@@ -146,14 +146,14 @@ fn an_op_that_overwrites_what_the_match_reads_keeps_it_in_place() {
     let t = trace(|p| {
         let act = p.rows("act", 64);
         let y = linear::matmul(&act, &p.weight("w", [64, 64]));
-        elemwise::residual_add(&p.rows("other", 64), &act);
+        elemwise::silu(&act);
         elemwise::add_bias(&p.weight("bias", [64]), &y);
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_bias"])),
         [
             "linear.matmul",
-            "elemwise.residual_add",
+            "elemwise.act",
             "elemwise.cast",
             "elemwise.binary",
             "elemwise.cast",

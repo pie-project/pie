@@ -1,7 +1,7 @@
 use kernels_cuda::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands, RopeForm};
-use poem_ir::{NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight};
 
 use crate::run::Run;
 
@@ -287,15 +287,6 @@ impl Run<'_> {
                 *eps,
                 &mut self.tensor(*y),
             ),
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.residual_add", *y, *y_out)?;
-                elemwise::pointwise::residual_add(self.ctx(), self.tensor(*x), &mut dst)
-            }
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -650,19 +641,6 @@ impl Run<'_> {
                 let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
                 elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
             }
-            Elemwise::ResidualAdd {
-                x: y,
-                gate: Some(ResidualGate { g, lane_of_row }),
-                y: r,
-                y_out,
-            } => elemwise::modulate::gated_residual_add(
-                self.ctx(),
-                self.tensor(*r),
-                self.tensor(*g),
-                self.tensor(*y),
-                lane_of_row.map(|lanes| self.tensor(lanes)),
-                &mut self.tensor(*y_out),
-            ),
             Elemwise::Sinusoid {
                 t,
                 dim,

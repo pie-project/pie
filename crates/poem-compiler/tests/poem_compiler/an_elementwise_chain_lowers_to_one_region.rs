@@ -64,7 +64,7 @@ fn a_residual_add_and_its_norm_form_one_region() {
     });
     let formed = chains(&t, SERVES);
     let chain = the_one(&formed);
-    assert_eq!(chain.nodes, [0, 1]);
+    assert_eq!(chain.nodes, [0, 1, 2, 3, 4]);
     let shared: Vec<bool> = chain.ins.iter().map(|input| input.shared).collect();
     assert_eq!(
         shared,
@@ -142,14 +142,14 @@ fn a_chain_runs_past_an_op_it_does_not_touch() {
         read_later(p, &side);
     });
     let formed = chains(&t, SERVES);
-    assert_eq!(the_one(&formed).nodes, [0, 2]);
+    assert_eq!(the_one(&formed).nodes, [0, 1, 2, 3, 5]);
     let (folded, _) = annotate_chains(t, SERVES);
     assert!(
         matches!(folded.nodes[0].op, Operation::Linear(_)),
         "the matmul runs first"
     );
     assert_eq!(folded.covers.len(), 1);
-    assert_eq!(folded.covers[0].span, 1..3);
+    assert_eq!(folded.covers[0].span, 1..6);
     assert!(matches!(
         folded.covers[0].candidates[0].binding,
         Binding::SynthRegion(_)
@@ -168,7 +168,7 @@ fn a_one_element_scale_is_a_scalar_parameter() {
     });
     let formed = chains(&t, SERVES);
     let chain = the_one(&formed);
-    assert_eq!(chain.nodes, [0, 1, 2]);
+    assert_eq!(chain.nodes, [0, 1, 2, 3, 4, 5]);
     let ones: Vec<bool> = chain.ins.iter().map(|input| input.one).collect();
     assert_eq!(ones, [false, false, false, true], "x, w, y and the scale");
     assert_eq!(
@@ -218,7 +218,7 @@ fn a_value_read_past_the_chain_leaves_it() {
     });
     let formed = chains(&t, SERVES);
     let chain = the_one(&formed);
-    assert_eq!(chain.nodes, [0, 1, 2], "the matmuls end the chain");
+    assert_eq!(chain.nodes, [0, 1, 2, 3, 4, 5], "the matmuls end the chain");
     let leaving: Vec<poem_ir::ValueId> = chain.outs.iter().map(|out| out.value).collect();
     // The stream (a matmul reads it) and the activation leave; the normed
     // row only the activation reads stays in the registers.
@@ -347,14 +347,10 @@ fn a_residual_add_and_the_next_layers_norm_form_one_region() {
     }
     let left = folded
         .nodes
-        .iter()
+        .windows(4)
         .enumerate()
-        .filter(|(i, node)| {
-            !covered[*i]
-                && matches!(
-                    node.op,
-                    Operation::Elemwise(poem_ir::Elemwise::ResidualAdd { .. })
-                )
+        .filter(|(i, w)| {
+            poem_ir::decode_residual_add(w).is_some() && !(0..4).all(|k| covered[i + k])
         })
         .count();
     assert_eq!(left, 0, "every residual add is covered with the norm after it");

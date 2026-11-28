@@ -178,7 +178,10 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         ops(&fused, &pack),
         [
             "fused.hc_fold",
-            "elemwise.residual_add",
+            "elemwise.cast",
+            "elemwise.cast",
+            "elemwise.binary",
+            "elemwise.cast",
             "fused.hc_pre",
             "elemwise.act",
             "fused.hc_fold"

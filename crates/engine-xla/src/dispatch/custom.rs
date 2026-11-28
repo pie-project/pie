@@ -883,6 +883,50 @@ impl DispatchFused for Run<'_> {
             self.ctx().scope("fused.matmul_glu");
             return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
         }
+        // ResidualAdd (4 nodes ungated; 6 or 7 nodes gated)
+        if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
+            self.ctx().scope("fused.residual_add");
+            let (x_t, y_t, out_t) = (self.tensor(x), self.tensor(y), self.tensor(y_out));
+            let (y_t, out_t) = if x_t.rows < y_t.rows {
+                (
+                    self.handles().cut(y_t, 0, x_t.rows),
+                    self.handles().cut(out_t, 0, x_t.rows),
+                )
+            } else {
+                (y_t, out_t)
+            };
+            crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(x_t)?;
+                let y_v = l.read(y_t)?;
+                let v = kernels_xla::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
+                l.land(out_t, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let Some(m) = poem_ir::decode_gated_residual_add(nodes) {
+            self.ctx().scope("fused.residual_add");
+            let r = self.tensor(m.y);
+            let o_r_out = self.tensor(m.y_out);
+            crate::lower::lower(self.ctx(), |l| {
+                let r_v = l.read(r)?;
+                let g_v = l.read(self.per_lane(m.g, m.lane_of_row))?;
+                let y_v = l.read(self.tensor(m.x))?;
+                let lane_of_row_v =
+                    l.read_opt(m.lane_of_row.map(|lanes| self.tensor(lanes)))?;
+                let v = kernels_xla::elemwise::act::gated_residual_add(
+                    l.f(),
+                    r_v,
+                    g_v,
+                    y_v,
+                    lane_of_row_v,
+                    o_r_out.landing(),
+                )?;
+                l.land(o_r_out, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // AddBias (3 nodes)
         if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
             self.ctx().scope("fused.add_bias");

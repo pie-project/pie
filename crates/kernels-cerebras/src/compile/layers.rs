@@ -36,7 +36,7 @@ fn residual(s: &Shape, width: u32, bias: Option<&str>) -> Phase {
     if s.norm.sandwich {
         ops.push(op("elemwise.rmsnorm", width));
     }
-    ops.push(op("elemwise.residual_add", width));
+    ops.push(op("elemwise.binary", width));
     Phase::Root {
         axis: Axis::Row,
         ops,

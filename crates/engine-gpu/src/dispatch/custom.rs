@@ -885,6 +885,38 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             r.map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // ResidualAdd (4 nodes ungated; 6 or 7 nodes gated)
+        if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
+            let src = self.tensor(y);
+            let dst = self.tensor(y_out);
+            if src.buf != dst.buf {
+                kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    .map_err(crate::error::kernel)?;
+            }
+            kernels_slang::elemwise::pointwise::residual_add(self.ctx, self.tensor(x), dst)
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let Some(m) = poem_ir::decode_gated_residual_add(nodes) {
+            let src = self.tensor(m.y);
+            let dst = self.tensor(m.y_out);
+            if src.buf != dst.buf {
+                kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    .map_err(crate::error::kernel)?;
+            }
+            kernels_slang::elemwise::modulate::gated_residual_add(
+                self.ctx,
+                dst,
+                match m.lane_of_row {
+                    Some(_) => self.uncut(m.g),
+                    None => self.tensor(m.g),
+                },
+                self.tensor(m.x),
+                m.lane_of_row.map(|lanes| self.tensor(lanes)),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // AddBias (3 nodes)
         if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
             let src = self.tensor(out);

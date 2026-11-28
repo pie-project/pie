@@ -488,21 +488,13 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
                 );
             }
         }
-        for node in &plan.nodes {
-            match &node.op {
-                Operation::Elemwise(Elemwise::ResidualAdd {
-                    gate: Some(_),
-                    y: r,
-                    y_out: r_out,
-                    ..
-                }) => {
-                    folds += 1;
-                    assert_eq!(
-                        plan.values[r.0 as usize].ty, plan.values[r_out.0 as usize].ty,
-                        "`{deployment}`: a gated fold answers its residual's own rectangle"
-                    );
-                }
-                _ => {}
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                folds += 1;
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
+                    "`{deployment}`: a gated fold answers its residual's own rectangle"
+                );
             }
         }
         assert_eq!(

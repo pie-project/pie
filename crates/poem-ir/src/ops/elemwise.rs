@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
-use crate::check::Expect;
 use crate::operands::{Part, Slot};
 use crate::value::ValueId;
 
@@ -63,27 +62,6 @@ pub enum NormAxis {
     Head(u32),
     /// Each `group`-wide run, the weight as wide as the row.
     Group(u32),
-}
-
-/// The gate an [`Elemwise::ResidualAdd`] scales its addend by: one row a
-/// row, or with `lane_of_row` one a request lane, each row reading its lane's.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ResidualGate {
-    pub g: ValueId,
-    pub lane_of_row: Option<ValueId>,
-}
-
-impl Part for ResidualGate {
-    fn inputs(&self, sink: &mut Vec<ValueId>) {
-        sink.push(self.g);
-        sink.extend(self.lane_of_row);
-    }
-    fn outputs(&self, _sink: &mut Vec<ValueId>) {}
-    fn ports(&self, sink: &mut Vec<(&'static str, ValueId, Expect)>) {
-        if let Some(lanes) = self.lane_of_row {
-            sink.push(("lane_of_row", lanes, Expect::I32));
-        }
-    }
 }
 
 impl Part for NormNext {
@@ -190,17 +168,6 @@ pub enum Elemwise {
         eps: f32,
         #[output]
         y: ValueId,
-    },
-    /// `y += x`, in place; under a `gate`, `y += gate ⊙ x`.
-    ResidualAdd {
-        #[input]
-        x: ValueId,
-        #[part]
-        gate: Option<ResidualGate>,
-        #[input]
-        y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
     },
     /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
     /// device scalar `s`, or 1.
@@ -384,6 +351,138 @@ pub fn decode_add_bias(nodes: &[crate::Node]) -> Option<(ValueId, ValueId, Value
     };
     if a0 == xf && c_in == sum {
         Some((*bias, *out, *out_out))
+    } else {
+        None
+    }
+}
+
+/// Decodes the 4-node pure-math ungated `residual_add` expansion
+/// (`Cast(x -> xf)`, `Cast(y -> yf)`, `Binary(Add, yf, xf -> sum)`,
+/// `Cast(sum -> y_out)`), returning `(x, y, y_out)`.
+#[must_use]
+pub fn decode_residual_add(nodes: &[crate::Node]) -> Option<(ValueId, ValueId, ValueId)> {
+    let [
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: y, y: yf }),
+            ..
+        },
+        crate::Node {
+            op:
+                crate::Operation::Elemwise(Elemwise::Binary {
+                    x: a0,
+                    y: a1,
+                    op: BinaryOp::Add,
+                    z: sum,
+                }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: c_in, y: y_out }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if a0 == yf && a1 == xf && c_in == sum {
+        Some((*x, *y, *y_out))
+    } else {
+        None
+    }
+}
+
+/// Decoded operands of the 6-node (per-row) or 7-node (per-lane) pure-math
+/// `gated_residual_add` expansion (`r_out = r_in + g_use * y`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatedResidualAddMatch {
+    /// Addend (`y` parameter of `gated_residual_add`).
+    pub x: ValueId,
+    /// Stream (`r_in` parameter of `gated_residual_add`).
+    pub y: ValueId,
+    /// Gate tensor (`[Rows, W]` or `[Lanes, W]`).
+    pub g: ValueId,
+    /// Optional lane map (`[Rows]` i32) when `g` is per-lane.
+    pub lane_of_row: Option<ValueId>,
+    /// Output stream (`r_out`).
+    pub y_out: ValueId,
+}
+
+/// Decodes the 6-node or 7-node pure-math `gated_residual_add` expansion.
+#[must_use]
+pub fn decode_gated_residual_add(nodes: &[crate::Node]) -> Option<GatedResidualAddMatch> {
+    let (g, lane_of_row, g_rows, rest) = match nodes {
+        [
+            crate::Node {
+                op:
+                    crate::Operation::Gather(crate::Gather::Rows {
+                        x: g,
+                        rows: lanes,
+                        y: gr,
+                    }),
+                ..
+            },
+            rest @ ..,
+        ] if rest.len() == 6 => (*g, Some(*lanes), Some(*gr), rest),
+        rest if rest.len() == 6 => (ValueId(0), None, None, rest),
+        _ => return None,
+    };
+    let [
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: r_in, y: rf }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: g_in, y: gf }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: addend, y: yf }),
+            ..
+        },
+        crate::Node {
+            op:
+                crate::Operation::Elemwise(Elemwise::Binary {
+                    x: m0,
+                    y: m1,
+                    op: BinaryOp::Mul,
+                    z: scaled,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                crate::Operation::Elemwise(Elemwise::Binary {
+                    x: a0,
+                    y: a1,
+                    op: BinaryOp::Add,
+                    z: sum,
+                }),
+            ..
+        },
+        crate::Node {
+            op: crate::Operation::Elemwise(Elemwise::Cast { x: c_in, y: r_out }),
+            ..
+        },
+    ] = rest
+    else {
+        return None;
+    };
+    let gate_ok = match g_rows {
+        Some(gr) => *g_in == gr,
+        None => true,
+    };
+    if gate_ok && m0 == gf && m1 == yf && a0 == rf && a1 == scaled && c_in == sum {
+        Some(GatedResidualAddMatch {
+            x: *addend,
+            y: *r_in,
+            g: if lane_of_row.is_some() { g } else { *g_in },
+            lane_of_row,
+            y_out: *r_out,
+        })
     } else {
         None
     }

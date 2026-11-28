@@ -604,17 +604,6 @@ impl Run<'_> {
         }
     }
 
-    /// The row of a per-lane (or per-row) operand `m` row `r` reads.
-    fn lane_row(&self, lane_of_row: Option<ValueId>, r: usize) -> Result<usize, String> {
-        match lane_of_row {
-            Some(l) => {
-                let l = self.ints(l)?;
-                usize::try_from(l.v[r]).map_err(|_| format!("row {r} of no lane"))
-            }
-            None => Ok(r),
-        }
-    }
-
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
             Elemwise::Layernorm {
@@ -889,23 +878,6 @@ impl Run<'_> {
                 let out = xs.v.iter().map(|&v| act(f, v * k)).collect();
                 let rows = xs.rows;
                 self.put(x_out, rows, out)
-            }
-            Elemwise::ResidualAdd {
-                x,
-                gate: Some(gate),
-                y,
-                y_out,
-            } => {
-                let (xs, gs, ys) = (self.floats(x)?, self.floats(gate.g)?, self.floats(y)?);
-                let mut out = Vec::with_capacity(ys.v.len());
-                for t in 0..ys.rows {
-                    let g = gs.row(self.lane_row(gate.lane_of_row, t)?);
-                    for (c, (&a, &b)) in xs.row(t).iter().zip(ys.row(t)).enumerate() {
-                        out.push(g[c].mul_add(a, b));
-                    }
-                }
-                let rows = ys.rows;
-                self.put(y_out, rows, out)
             }
             Elemwise::RopeAxes {
                 x,

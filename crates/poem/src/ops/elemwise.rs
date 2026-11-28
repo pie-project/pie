@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{NormAxis, NormWeight, ResidualGate, Turn};
+use poem_ir::{NormAxis, NormWeight, Turn};
 
 pub use poem_ir::ops::elemwise::Yarn;
 
@@ -192,18 +192,10 @@ pub fn rmsnorm_grouped_plus_one(x: &Value, weight: &Weight, group: u32, eps: f32
 }
 
 pub fn residual_add(x: &Value, y: &Value) -> Value {
-    let r = x.rec();
-    let y_out = r.fresh(y.ty().clone());
-    r.push(
-        Elemwise::ResidualAdd {
-            x: x.id(),
-            gate: None,
-            y: y.id(),
-            y_out: y_out.id(),
-        },
-        &[x, y],
-    );
-    y_out
+    let xf = cast(x, Dtype::F32);
+    let yf = cast(y, Dtype::F32);
+    let sum = add(&yf, &xf);
+    cast(&sum, y.dtype())
 }
 
 pub fn copy(x: &Value) -> Value {
@@ -733,7 +725,6 @@ pub fn gated_residual_add(
     y: &Value,
     lane_of_row: Option<&Value>,
 ) -> Value {
-    let r = r_in.rec();
     assert_eq!(
         r_in.ty(),
         y.ty(),
@@ -755,22 +746,16 @@ pub fn gated_residual_add(
             "a per-row gate shares the rows it gates"
         ),
     }
-    let r_out = r.fresh(r_in.ty().clone());
-    let mut ins = vec![r_in, g, y];
-    ins.extend(lane_of_row);
-    r.push(
-        Elemwise::ResidualAdd {
-            x: y.id(),
-            gate: Some(ResidualGate {
-                g: g.id(),
-                lane_of_row: lane_of_row.map(Value::id),
-            }),
-            y: r_in.id(),
-            y_out: r_out.id(),
-        },
-        &ins,
-    );
-    r_out
+    let g_rows = match lane_of_row {
+        Some(lanes) => crate::ops::gather::gather_rows(g, lanes),
+        None => g.clone(),
+    };
+    let rf = cast(r_in, Dtype::F32);
+    let gf = cast(&g_rows, Dtype::F32);
+    let yf = cast(y, Dtype::F32);
+    let scaled = mul(&gf, &yf);
+    let sum = add(&rf, &scaled);
+    cast(&sum, r_in.dtype())
 }
 
 pub fn sinusoid(t: &Value, dim: u32, max_period: f32, flip_sin_cos: bool, scale: f32) -> Value {
@@ -1060,6 +1045,12 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
             } else {
                 panic!("cannot broadcast widths {wx} and {wy} for {op:?}");
             }
+        }
+        // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
+        ([rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)], [Dim::Tokens | Dim::Readouts, Dim::Const(wy)])
+            if wx == wy =>
+        {
+            vec![*rx, Dim::Const(*wx)]
         }
         // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
         ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)])

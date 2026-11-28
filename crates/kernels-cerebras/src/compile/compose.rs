@@ -148,9 +148,10 @@ impl Needs {
                         }
                     }
                     let at = |op: &str| ops.iter().position(|o| o.op == op);
-                    if let (Some(norm), Some(add)) =
-                        (at("elemwise.rmsnorm"), at("elemwise.residual_add"))
-                    {
+                    let add = ops
+                        .iter()
+                        .position(|o| o.op == "elemwise.binary" && o.params.is_empty());
+                    if let (Some(norm), Some(add)) = (at("elemwise.rmsnorm"), add) {
                         n.deferred_norm |= norm < add;
                     }
                 }

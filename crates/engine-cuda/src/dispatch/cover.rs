@@ -152,32 +152,19 @@ impl Run<'_> {
         let sym = symbol.unwrap_or("");
         match sym {
             "fused.residual_add_rmsnorm" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::ResidualAdd {
-                                x,
-                                gate: None,
-                                y,
-                                y_out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: _,
-                                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: out,
-                            }),
-                        ..
-                    },
-                ] = nodes
+                if nodes.len() == 5
+                    && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
+                    && let Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: norm_in,
+                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: out,
+                    }) = &nodes[4].op
+                    && *norm_in == y_out
                 {
                     let plus_one = matches!(
-                        nodes[1].op,
+                        nodes[4].op,
                         Operation::Elemwise(Elemwise::Rmsnorm {
                             weight: NormWeight::PlusOne(_),
                             ..
@@ -185,10 +172,10 @@ impl Run<'_> {
                     );
                     let run_it = || {
                         let mut y_dst =
-                            self.inplace_target("fused.residual_add_rmsnorm", *y, *y_out)?;
+                            self.inplace_target("fused.residual_add_rmsnorm", y, y_out)?;
                         kernels_cuda::elemwise::norm::residual_rmsnorm(
                             self.ctx(),
-                            self.tensor(*x),
+                            self.tensor(x),
                             &mut y_dst,
                             self.tensor(*w),
                             plus_one,
@@ -631,32 +618,19 @@ impl Run<'_> {
         let sym = symbol.unwrap_or("");
         match sym {
             "fused.residual_add_rmsnorm" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::ResidualAdd {
-                                x,
-                                gate: None,
-                                y,
-                                y_out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: out,
-                                ..
-                            }),
-                        ..
-                    },
-                ] = nodes
+                if nodes.len() == 5
+                    && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
+                    && let Operation::Elemwise(Elemwise::Rmsnorm {
+                        x: norm_in,
+                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: out,
+                    }) = &nodes[4].op
+                    && *norm_in == y_out
                 {
                     let plus_one = matches!(
-                        nodes[1].op,
+                        nodes[4].op,
                         Operation::Elemwise(Elemwise::Rmsnorm {
                             weight: NormWeight::PlusOne(_),
                             ..
@@ -664,10 +638,10 @@ impl Run<'_> {
                     );
                     let run_it = || {
                         let mut y_dst =
-                            self.inplace_target("fused.residual_add_rmsnorm", *y, *y_out)?;
+                            self.inplace_target("fused.residual_add_rmsnorm", y, y_out)?;
                         kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm(
                             self.ctx(),
-                            self.tensor(*x),
+                            self.tensor(x),
                             &mut y_dst,
                             self.tensor(*w),
                             plus_one,
@@ -730,139 +704,121 @@ impl Run<'_> {
                 }
             }
             "fused.residual_add_rmsnorm_matmul" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::ResidualAdd {
-                                x,
-                                gate: None,
-                                y,
-                                y_out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: norm_in,
-                                weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act,
-                                w,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y: z,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && norm_in == y_out
+                if nodes.len() == 6
+                    && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
+                    && let [
+                        Node {
+                            op:
+                                Operation::Elemwise(Elemwise::Rmsnorm {
+                                    x: norm_in,
+                                    weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
+                                    axis: NormAxis::Row,
+                                    eps,
+                                    y: out,
+                                }),
+                            ..
+                        },
+                        Node {
+                            op:
+                                Operation::Linear(Linear::Matmul {
+                                    act,
+                                    w,
+                                    input_scales: None,
+                                    scales: None,
+                                    quant: None,
+                                    logits: false,
+                                    y: z,
+                                }),
+                            ..
+                        },
+                    ] = &nodes[4..6]
+                    && *norm_in == y_out
                     && act == out
                 {
                     let plus_one = matches!(
-                        nodes[1].op,
+                        nodes[4].op,
                         Operation::Elemwise(Elemwise::Rmsnorm {
                             weight: NormWeight::PlusOne(_),
                             ..
                         })
                     );
-                    self.norm_matmul_cover(
-                        *x, *y, *y_out, *weight, plus_one, *eps, *out, *w, *z,
-                    )
-                    .map_err(crate::error::kernel)?;
+                    self.norm_matmul_cover(x, y, y_out, *weight, plus_one, *eps, *out, *w, *z)
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
             "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::ResidualAdd {
-                                x,
-                                gate: None,
-                                y,
-                                y_out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: norm_in,
-                                weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: out,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act,
-                                w: gate_up,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y: packed,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Glu {
-                                packed: Some(p),
-                                gate: None,
-                                up: None,
-                                weights: None,
-                                intermediate,
-                                act: GluAct::Swiglu,
-                                limit: None,
-                                y: h,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Linear(Linear::Matmul {
-                                act: down_act,
-                                w: down,
-                                input_scales: None,
-                                scales: None,
-                                quant: None,
-                                logits: false,
-                                y: z,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && norm_in == y_out
+                if nodes.len() == 8
+                    && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
+                    && let [
+                        Node {
+                            op:
+                                Operation::Elemwise(Elemwise::Rmsnorm {
+                                    x: norm_in,
+                                    weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
+                                    axis: NormAxis::Row,
+                                    eps,
+                                    y: out,
+                                }),
+                            ..
+                        },
+                        Node {
+                            op:
+                                Operation::Linear(Linear::Matmul {
+                                    act,
+                                    w: gate_up,
+                                    input_scales: None,
+                                    scales: None,
+                                    quant: None,
+                                    logits: false,
+                                    y: packed,
+                                }),
+                            ..
+                        },
+                        Node {
+                            op:
+                                Operation::Linear(Linear::Glu {
+                                    packed: Some(p),
+                                    gate: None,
+                                    up: None,
+                                    weights: None,
+                                    intermediate,
+                                    act: GluAct::Swiglu,
+                                    limit: None,
+                                    y: h,
+                                }),
+                            ..
+                        },
+                        Node {
+                            op:
+                                Operation::Linear(Linear::Matmul {
+                                    act: down_act,
+                                    w: down,
+                                    input_scales: None,
+                                    scales: None,
+                                    quant: None,
+                                    logits: false,
+                                    y: z,
+                                }),
+                            ..
+                        },
+                    ] = &nodes[4..8]
+                    && *norm_in == y_out
                     && act == out
                     && p == packed
                     && down_act == h
                 {
                     let plus_one = matches!(
-                        nodes[1].op,
+                        nodes[4].op,
                         Operation::Elemwise(Elemwise::Rmsnorm {
                             weight: NormWeight::PlusOne(_),
                             ..
                         })
                     );
                     self.norm_mlp_cover(
-                        *x,
-                        *y,
-                        *y_out,
+                        x,
+                        y,
+                        y_out,
                         *weight,
                         plus_one,
                         *eps,
@@ -2133,6 +2089,44 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.residual_add" => {
+                if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
+                    let run_it = || {
+                        let mut dst = self.inplace_target("fused.residual_add", y, y_out)?;
+                        kernels_cuda::elemwise::pointwise::residual_add(
+                            self.ctx(),
+                            self.tensor(x),
+                            &mut dst,
+                        )
+                    };
+                    if self.lane_shaped(y_out) {
+                        self.unseated(run_it)
+                    } else {
+                        run_it()
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                if let Some(m) = poem_ir::decode_gated_residual_add(nodes) {
+                    let run_it = || {
+                        kernels_cuda::elemwise::modulate::gated_residual_add(
+                            self.ctx(),
+                            self.tensor(m.y),
+                            self.tensor(m.g),
+                            self.tensor(m.x),
+                            m.lane_of_row.map(|lanes| self.tensor(lanes)),
+                            &mut self.tensor(m.y_out),
+                        )
+                    };
+                    if self.lane_shaped(m.y_out) {
+                        self.unseated(run_it)
+                    } else {
+                        run_it()
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.add_bias" => {
                 if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
                     let src = self.tensor(out);
@@ -3061,37 +3055,25 @@ fn match_rmsnorm_residual_add(
     Option<(ValueId, ValueId)>,
     Option<(ValueId, bool, f32, ValueId)>,
 )> {
-    let [
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::Rmsnorm {
-                    x,
-                    weight: NormWeight::Scale(weight),
-                    axis: NormAxis::Row,
-                    eps,
-                    y: t,
-                }),
-            ..
-        },
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::ResidualAdd {
-                    x: add_x,
-                    gate: None,
-                    y,
-                    y_out,
-                }),
-            ..
-        },
-        rest @ ..,
-    ] = nodes
+    if nodes.len() < 5 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Rmsnorm {
+        x,
+        weight: NormWeight::Scale(weight),
+        axis: NormAxis::Row,
+        eps,
+        y: t,
+    }) = &nodes[0].op
     else {
         return None;
     };
-    if add_x != t {
+    let (add_x, y, y_out) = poem_ir::decode_residual_add(&nodes[1..5])?;
+    if add_x != *t {
         return None;
     }
-    let mut cur = *y_out;
+    let rest = &nodes[5..];
+    let mut cur = y_out;
     let mut scale = None;
     let mut post = None;
     let mut rem = rest;
@@ -3147,7 +3129,7 @@ fn match_rmsnorm_residual_add(
     if !rem.is_empty() {
         return None;
     }
-    Some((*x, *weight, *eps, *t, *y, *y_out, scale, post))
+    Some((*x, *weight, *eps, *t, y, y_out, scale, post))
 }
 
 #[cfg(feature = "rocm")]

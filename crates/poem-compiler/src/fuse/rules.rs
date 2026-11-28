@@ -86,6 +86,7 @@ pub fn all() -> Vec<Rule> {
         // before the residual norm alone takes the norm.
         residual_add_rmsnorm_matmul(),
         residual_add_rmsnorm(),
+        residual_add(),
         norm_rope(Rotated::First),
         hc_norm_project(),
         gdn_step(),
@@ -466,6 +467,40 @@ pub fn moe_bias_sum() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.moe_bias_sum", [pattern])
+}
+
+/// Standalone ungated (`y += x`) or gated (`r_out = r_in + g * y`, per-row
+/// or per-lane) residual add.
+#[must_use]
+pub fn residual_add() -> Rule {
+    let plain = template(|p| {
+        let x = p.rows("x", W);
+        let y = p.rows("y", W);
+        let y_out = elemwise::residual_add(&x, &y);
+        p.export("y_out", &y_out);
+    });
+    let gated_row = template(|p| {
+        let r_in = p.rows("y", W);
+        let g = p.rows("g", W);
+        let x = p.rows("x", W);
+        let r_out = elemwise::gated_residual_add(&r_in, &g, &x, None);
+        p.export("y_out", &r_out);
+    });
+    let gated_lane = template(|p| {
+        let r_in = p.rows("y", W);
+        let g = p.value(
+            "g",
+            Ty::Tensor {
+                shape: vec![Dim::Lanes, Dim::Const(W)],
+                dtype: Dtype::F32,
+            },
+        );
+        let x = p.rows("x", W);
+        let lanes = p.indices("lane_of_row");
+        let r_out = elemwise::gated_residual_add(&r_in, &g, &x, Some(&lanes));
+        p.export("y_out", &r_out);
+    });
+    Rule::new("fused.residual_add", [gated_lane, gated_row, plain])
 }
 
 #[must_use]

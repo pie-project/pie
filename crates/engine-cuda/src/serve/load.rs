@@ -224,7 +224,39 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     #[cfg(feature = "rocm")]
     let mut kernels = poem_compiler::fuse::flags::on(&chip, &crate::FUSIONS);
     if !boot.knobs.diagnostics.fuse_chains {
-        kernels.clear();
+        // Keep single-op M9 pure-math lowerings so `fuse-chains=off` with
+        // `synth_regions=false` still executes every model without multi-op
+        // fusion chains.
+        kernels.retain(|rule| {
+            matches!(
+                rule.kernel(),
+                "fused.residual_add"
+                    | "fused.add_bias"
+                    | "fused.gdn_gates"
+                    | "fused.modulate"
+                    | "fused.moe_bias_sum"
+                    | "fused.moe_sigmoid_gate_add"
+                    | "fused.relu2"
+                    | "fused.softcap"
+                    | "fused.mla_latents_rope"
+                    | "fused.mla_latents"
+                    | "fused.hc_mix"
+                    | "fused.hc_inject"
+                    | "fused.clamp"
+                    | "fused.standardize"
+                    | "fused.snake"
+                    | "fused.ple_gate"
+                    | "fused.hc_rmsnorm_f32"
+                    | "fused.hc_gates"
+                    | "fused.hc_collapse"
+                    | "fused.hc_fold"
+                    | "fused.merge_lse"
+                    | "fused.index_layernorm_rope"
+                    | "fused.index_rope"
+                    | "fused.gate_sigmoid_mul"
+                    | "fused.hadamard"
+            )
+        });
     }
     #[cfg(feature = "rocm")]
     {

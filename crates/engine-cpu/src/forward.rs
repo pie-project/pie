@@ -1220,17 +1220,6 @@ impl Run<'_> {
                 }
                 Ok(())
             }
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out,
-            } => {
-                let (xs, ys) = (self.floats(x)?, self.floats(y)?);
-                let out = xs.v.iter().zip(ys.v).map(|(x, y)| x + y).collect();
-                let rows = xs.rows;
-                self.put(y_out, rows, out)
-            }
             _ => self.elemwise_more(op),
         }
     }
@@ -1825,11 +1814,11 @@ mod tests {
         });
         let y = push_val(&mut trace, Def::Op(2), Dim::Tokens, w, Dtype::Bf16);
         trace.nodes.push(poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::ResidualAdd {
+            op: Operation::Elemwise(Elemwise::Binary {
                 x: a,
-                gate: None,
                 y: e,
-                y_out: y,
+                op: poem_ir::BinaryOp::Add,
+                z: y,
             }),
             guard: Guard::Always,
             layer: Some(0),

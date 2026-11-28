@@ -27,8 +27,8 @@ use poem_exec::sanitize::{
     POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output,
 };
 use poem_ir::{
-    Binding, BindingAbi, BucketRows, Cover, DeviceWindowPtr, Elemwise, ExecCapability,
-    HostLiveRows, Operation, PackError, ParamSource, Piepack, Realization, RealizeGuard,
+    Binding, BindingAbi, BucketRows, Cover, DeviceWindowPtr, ExecCapability,
+    HostLiveRows, PackError, ParamSource, Piepack, Realization, RealizeGuard,
     RowSource, Trace,
 };
 
@@ -211,11 +211,11 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     let mut uncond_eager_trace = base_trace.clone();
     let first_res = uncond_eager_trace
         .nodes
-        .iter()
-        .position(|n| matches!(n.op, Operation::Elemwise(Elemwise::ResidualAdd { .. })))
+        .windows(4)
+        .position(|w| poem_ir::decode_residual_add(w).is_some())
         .expect("residual add exists");
     uncond_eager_trace.covers.push(Cover {
-        span: (first_res as u32)..((first_res + 1) as u32),
+        span: (first_res as u32)..((first_res + 4) as u32),
         children: Vec::new(),
         ins: Vec::new(),
         outs: Vec::new(),

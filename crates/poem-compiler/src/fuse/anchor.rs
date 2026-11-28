@@ -104,7 +104,28 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
         let mut next = at + 1;
         while next < count && next <= at + chain::REACH && run.len() <= chain::MAX_CHAIN {
             if !taken[next as usize] && joins(trace, &run, next, &product) {
+                let mut ins = Vec::new();
+                trace.nodes[next as usize].op.inputs(&mut ins);
+                let first_guard = &trace.nodes[run[0] as usize].guard;
+                for v in ins {
+                    if let Def::Op(src) = trace.values[v.0 as usize].def
+                        && src > at
+                        && src < next
+                        && !taken[src as usize]
+                        && !run.contains(&src)
+                        && run.len() < chain::MAX_CHAIN
+                        && trace.nodes[src as usize].guard == *first_guard
+                        && chain::row_of(trace, src)
+                            == Some(chain::Rows {
+                                dim: product.dim,
+                                width: u64::from(product.rows),
+                            })
+                    {
+                        run.push(src);
+                    }
+                }
                 run.push(next);
+                run.sort_unstable();
             } else if chain::reads_from(trace, &run, next) {
                 break;
             }

@@ -69,7 +69,7 @@ struct Body {
 BINDINGS = [
     binding(
         symbol = "custom.star_residual_rmsnorm",
-        ops = ["elemwise.residual_add", "elemwise.rmsnorm"],
+        ops = ["elemwise.cast", "elemwise.cast", "elemwise.binary", "elemwise.cast", "elemwise.rmsnorm"],
         abi = [TENSOR_OR_SCALAR, BUCKET_ROWS, DEVICE_WINDOW_PTR],
         cost_us = 0.75,
         forbids_aliasing = True,
@@ -77,7 +77,7 @@ BINDINGS = [
         passes = 2,
         shares = False,
         stem = "star_residual_rmsnorm_v1",
-        specs = [spec_eps(1), spec_plus_one(1)],
+        specs = [spec_eps(4), spec_plus_one(4)],
         ins = 3,
         outs = 2,
         cuda_row_body = RESIDUAL_RMSNORM_BODY,

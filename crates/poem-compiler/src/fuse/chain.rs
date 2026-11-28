@@ -42,7 +42,7 @@ use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
     ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, NormAxis, NormWeight,
-    Operands, Operation, ReduceAxis, ReduceOp, ResidualGate, RopeForm, Trace, Turn, Ty, UnaryOp,
+    Operands, Operation, ReduceAxis, ReduceOp, RopeForm, Trace, Turn, Ty, UnaryOp,
     ValueId,
 };
 
@@ -126,7 +126,29 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
         let mut next = at + 1;
         while next < count && next <= at + REACH && run.len() < MAX_CHAIN {
             if !taken[next as usize] && joins(trace, &run, next, row) {
+                // Pull in any untaken same-row/same-guard producer of `next`
+                // sitting between `at` and `next` (e.g. the sibling `Cast(y)`
+                // beside `Cast(x)` feeding `Binary(Add)` in pure-math
+                // `residual_add`), so multi-input pointwise ops fuse into one
+                // region instead of stranding a 1-op sibling `Cast`.
+                let mut ins = Vec::new();
+                trace.nodes[next as usize].op.inputs(&mut ins);
+                let first_guard = &trace.nodes[run[0] as usize].guard;
+                for v in ins {
+                    if let Def::Op(src) = trace.values[v.0 as usize].def
+                        && src > at
+                        && src < next
+                        && !taken[src as usize]
+                        && !run.contains(&src)
+                        && run.len() + 1 < MAX_CHAIN
+                        && trace.nodes[src as usize].guard == *first_guard
+                        && (row_of(trace, src) == Some(row) || joins_narrow(trace, src, row))
+                    {
+                        run.push(src);
+                    }
+                }
                 run.push(next);
+                run.sort_unstable();
             } else if reads_from(trace, &run, next) {
                 break;
             }
@@ -419,20 +441,6 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
         elem: false,
     };
     match op {
-        Operation::Elemwise(Elemwise::ResidualAdd {
-            x,
-            gate: Some(ResidualGate { g, lane_of_row }),
-            y,
-            ..
-        }) => {
-            let mut reads = vec![
-                Read::plain(*y),
-                parted(*g, *lane_of_row, 0),
-                Read::plain(*x),
-            ];
-            reads.extend(lane_of_row.map(Read::plain));
-            reads
-        }
         Operation::Gather(Gather::Embed { ids, table, .. }) => {
             vec![parted(*table, Some(*ids), 0), Read::plain(*ids)]
         }
@@ -602,7 +610,6 @@ pub(super) fn dtype_of(trace: &Trace, v: ValueId) -> Dtype {
 fn lowers(op: &Operation) -> bool {
     match op {
         Operation::Elemwise(e) => match e {
-            Elemwise::ResidualAdd { .. } => true,
             Elemwise::Binary { .. } => true,
             Elemwise::Rmsnorm { axis, .. } => matches!(axis, NormAxis::Row | NormAxis::Head(_)),
             // a rotation of q alone at the frequencies it states (`Last`'s
@@ -1145,8 +1152,11 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
                 (*heads > 0 && width.is_multiple_of(*heads)).then(|| width / heads)
             }
             Operation::Elemwise(
-                Elemwise::ResidualAdd { gate: None, .. }
+                Elemwise::Cast { .. }
                 | Elemwise::Binary { .. }
+                | Elemwise::Unary { .. }
+                | Elemwise::Select { .. }
+                | Elemwise::Fill { .. }
                 | Elemwise::Act { .. },
             ) => None,
             _ => return None,
@@ -1377,25 +1387,6 @@ impl Builder {
 
     fn elemwise(&mut self, trace: &Trace, e: &Elemwise) -> Option<()> {
         match e {
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out,
-            } => {
-                let h = self.push(Op::Binary(Binary::Add, self.get(*y)?, self.get(*x)?));
-                self.set(*y_out, h);
-            }
-            // `y + g ⊙ x`, one rounding, as the gated add's `fmaf` lands it
-            Elemwise::ResidualAdd {
-                x,
-                gate: Some(ResidualGate { g, .. }),
-                y,
-                y_out,
-            } => {
-                let h = self.push(Op::Fma(self.part(*g, 0)?, self.get(*x)?, self.get(*y)?));
-                self.set(*y_out, h);
-            }
             Elemwise::Binary { x, y, op, z } => {
                 let (x, y) = (self.get(*x)?, self.get(*y)?);
                 let id = match op {

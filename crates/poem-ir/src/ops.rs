@@ -16,8 +16,9 @@ pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative};
 pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
-    ActFn, BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormNext, NormWeight,
-    ReduceAxis, ReduceOp, ResidualGate, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn, decode_add_bias,
+    ActFn, BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, MropeForm, NormAxis,
+    NormNext, NormWeight, ReduceAxis, ReduceOp, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
+    decode_add_bias, decode_gated_residual_add, decode_residual_add,
 };
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, Linear, RouteScore};
@@ -170,7 +171,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), Operation::vocabulary().count());
-        assert!(Operation::names_an_op("elemwise.residual_add"));
+        assert!(Operation::names_an_op("elemwise.binary"));
         assert!(!Operation::names_an_op("elemwise.gated_residual_add"));
     }
 }

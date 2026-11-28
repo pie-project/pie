@@ -679,7 +679,6 @@ impl Body<'_, '_> {
                         | "elemwise.iota"
                         | "elemwise.peer"
                         | "elemwise.reduce"
-                        | "elemwise.residual_add"
                         | "elemwise.rmsnorm"
                         | "elemwise.rmsnorm_gated"
                         | "elemwise.rmsnorm_gated_by"
@@ -906,7 +905,7 @@ mod tests {
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
             form(&p.bodies[0]),
-            "Rr1 Cr Mr1 Rc1 Cc X2 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr1 Cr Mr1 Rc1 Cc X2 Mc1 Rr5 Cr Mr1 Rc1 Cc Mc1 Rr4"
         );
         assert_eq!(
             p.bodies[0].mixers().next(),
@@ -927,12 +926,12 @@ mod tests {
         let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
-            "Rr1 Cr Mr2 Cc X21 Mc1 Rr2 Cr Mr1 Rc1 Cc Mc1 Rr1"
+            "Rr1 Cr Mr2 Cc X21 Mc1 Rr5 Cr Mr1 Rc1 Cc Mc1 Rr4"
         );
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
-            "Rr1 Cr Mr1 Rc4 Cc X3 Mc1 Rr5 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr3"
+            "Rr1 Cr Mr1 Rc4 Cc X3 Mc1 Rr8 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc1 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
         );
     }
 

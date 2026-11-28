@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::wan_2_dims::{self as model, Dims};
 use poem::generative::ScheduleKind;
 use poem::{
-    Attn, CacheRow, Def, Dim, Dtype, Elemwise, GeomKind, Operands, Operation, Platform, RaggedMask,
+    Attn, CacheRow, Def, Dim, Dtype, Elemwise, GeomKind, Operation, Platform, RaggedMask,
     Request, RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
 };
 use poem_ir::{Conv, InputAxis};
@@ -511,20 +511,14 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
         }
         assert_eq!(seen, 2 * d.layers as usize + 1, "{deployment}");
 
-        for node in &plan.nodes {
-            if !matches!(
-                &node.op,
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-            ) {
-                continue;
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty,
+                    plan.values[m.y_out.0 as usize].ty,
+                    "{deployment}: a gated fold preserves its residual's type"
+                );
             }
-            let mut pairs = Vec::new();
-            node.op.aliases(&mut pairs);
-            assert_eq!(
-                pairs.len(),
-                1,
-                "{deployment}: a gated fold is in place on its residual"
-            );
         }
         let f32_tables = plan
             .values

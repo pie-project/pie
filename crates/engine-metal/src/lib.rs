@@ -77,6 +77,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
         use poem_compiler::fuse::rules;
         vec![
             rules::residual_add_rmsnorm(),
+            rules::residual_add(),
             rules::matmul_swiglu_matmul(),
             rules::softcap(),
             rules::mla_latents_rope(),

@@ -373,6 +373,11 @@ impl Pass {
         id
     }
 
+    /// Whether `v` was already made whole by an earlier collective (`self.whole`).
+    fn already_whole(&self, v: ValueId) -> bool {
+        self.whole.contains_key(&v)
+    }
+
     /// `v` made whole on every rank: itself, or the output of the
     /// collective that follows the op that made it.
     fn whole(&mut self, v: ValueId) -> Result<ValueId, String> {

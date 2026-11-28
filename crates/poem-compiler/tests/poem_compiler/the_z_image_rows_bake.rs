@@ -551,17 +551,15 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
         );
 
         let mut folds = 0usize;
-        for node in &plan.nodes {
-            if !matches!(
-                &node.op,
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-            ) {
-                continue;
+        for w in plan.nodes.windows(7) {
+            if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+                assert_eq!(
+                    plan.values[m.y.0 as usize].ty,
+                    plan.values[m.y_out.0 as usize].ty,
+                    "a gated fold preserves its residual's type"
+                );
+                folds += 1;
             }
-            let mut pairs = Vec::new();
-            poem::Operands::aliases(&node.op, &mut pairs);
-            assert_eq!(pairs.len(), 1, "a gated fold is in place on its residual");
-            folds += 1;
         }
         assert_eq!(folds, 2 * modulated, "{deployment}");
     }

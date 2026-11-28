@@ -148,38 +148,19 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
 
     let fold = trace
         .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::ResidualAdd {
-                gate: Some(poem_ir::ResidualGate { g, lane_of_row }),
-                y,
-                y_out,
-                ..
-            }) => Some((*y, *g, *lane_of_row, *y_out)),
-            _ => None,
-        })
-        .expect("the gated fold is one node");
-    assert_eq!(fold.2, Some(lanes), "the gate broadcasts by the same map");
+        .windows(7)
+        .find_map(poem_ir::decode_gated_residual_add)
+        .expect("the gated fold is 7 nodes");
     assert_eq!(
-        ty(&trace, fold.1),
+        fold.lane_of_row,
+        Some(lanes),
+        "the gate broadcasts by the same map"
+    );
+    assert_eq!(
+        ty(&trace, fold.g),
         tensor(Dim::Lanes, u64::from(WIDTH), Dtype::F32)
     );
-    let mut pairs = Vec::new();
-    poem_ir::Operands::aliases(
-        &trace
-            .nodes
-            .iter()
-            .find(|n| {
-                matches!(
-                    n.op,
-                    Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-                )
-            })
-            .unwrap()
-            .op,
-        &mut pairs,
-    );
-    assert_eq!(pairs, vec![(fold.3, fold.0)], "in place on the stream");
+    assert_eq!(ty(&trace, fold.y_out), ty(&trace, fold.y));
 }
 
 fn a_per_token_vector_names_no_lane_map() {

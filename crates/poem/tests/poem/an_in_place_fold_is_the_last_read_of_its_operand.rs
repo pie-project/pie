@@ -121,7 +121,18 @@ fn the_same_stack_folding_onto_a_copy_traces() {
     let copies = plan
         .nodes
         .iter()
-        .filter(|n| matches!(&n.op, Operation::Elemwise(Elemwise::Cast { .. })))
+        .filter(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Cast { x, y }) => {
+                matches!(
+                    (&plan.values[x.0 as usize].ty, &plan.values[y.0 as usize].ty),
+                    (
+                        poem_ir::Ty::Tensor { shape: sx, dtype: dx },
+                        poem_ir::Ty::Tensor { shape: sy, dtype: dy },
+                    ) if sx == sy && dx == dy && sx.first() == Some(&poem_ir::Dim::Lanes)
+                )
+            }
+            _ => false,
+        })
         .count();
     assert_eq!(copies, BLOCKS, "one copy a block");
 }

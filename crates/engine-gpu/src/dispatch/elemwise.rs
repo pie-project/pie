@@ -1,7 +1,7 @@
 use kernels_slang::{Error, Tensor};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands};
-use poem_ir::{NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight};
 
 use crate::backend::Backend;
 use crate::run::Run;
@@ -140,21 +140,6 @@ impl<B: Backend> Run<'_, B> {
                 let ([x, y], window) = self.windowed([*x, *y]);
                 kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, *eps, y, window)
             }
-            Elemwise::ResidualAdd {
-                x: y,
-                gate: Some(ResidualGate { g, lane_of_row }),
-                y: r,
-                y_out: _,
-            } => kernels_slang::elemwise::modulate::gated_residual_add(
-                self.ctx,
-                self.tensor(*r),
-                match lane_of_row {
-                    Some(_) => self.uncut(*g),
-                    None => self.tensor(*g),
-                },
-                self.tensor(*y),
-                lane_of_row.map(|lanes| self.tensor(lanes)),
-            ),
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -346,17 +331,6 @@ impl<B: Backend> Run<'_, B> {
                 self.attended(*y),
                 self.row_span(),
             ),
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out: _,
-            } => kernels_slang::elemwise::pointwise::residual_add(
-                self.ctx,
-                self.tensor(*x),
-                self.tensor(*y),
-            ),
-
             Elemwise::Act {
                 scale: Some(s),
                 x,

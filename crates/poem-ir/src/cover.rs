@@ -681,13 +681,14 @@ mod tests {
                 },
             ],
             nodes: vec![
-                // Node 0: ResidualAdd aliases (v2, v1)
+                // Node 0: Act aliases (v2, v1)
                 Node {
-                    op: Elemwise::ResidualAdd {
-                        x: ValueId(0),
-                        y: ValueId(1),
-                        gate: None,
-                        y_out: ValueId(2),
+                    op: Elemwise::Act {
+                        s: None,
+                        x: ValueId(1),
+                        act: crate::ActFn::Silu,
+                        scale: None,
+                        x_out: ValueId(2),
                     }
                     .into(),
                     guard: Guard::Always,

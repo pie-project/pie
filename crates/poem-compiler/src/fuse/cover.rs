@@ -412,6 +412,35 @@ pub fn annotate_rules<'r>(
                                 aliases.push((out, root));
                             }
                         }
+                        // Pure-math ungated `residual_add` (`Cast, Cast, Add, Cast`)
+                        // has no primitive `op.aliases()`, so derive `(y_out, y)`
+                        // when `y` is a dead arena tensor consumed only inside
+                        // `matched`, keeping 0 B arena overhead and avoiding D2D
+                        // copies on residual streams.
+                        let ordered_m: Vec<usize> = matched.iter().copied().collect();
+                        for w in ordered_m.windows(4) {
+                            let slice = [
+                                trace.nodes[w[0]].clone(),
+                                trace.nodes[w[1]].clone(),
+                                trace.nodes[w[2]].clone(),
+                                trace.nodes[w[3]].clone(),
+                            ];
+                            if let Some((_, y, y_out)) = poem_ir::decode_residual_add(&slice)
+                                && !internal_defs.contains(&y)
+                                && matches!(
+                                    trace.values[y.0 as usize].def,
+                                    Def::Op(_) | Def::Merge(_)
+                                )
+                                && trace.values[y.0 as usize].ty == trace.values[y_out.0 as usize].ty
+                                && !uses.held[y.0 as usize]
+                                && uses.readers[y.0 as usize]
+                                    .iter()
+                                    .all(|&r| matched.contains(&(r as usize)))
+                                && !aliases.iter().any(|&(o, _)| o == y_out)
+                            {
+                                aliases.push((y_out, y));
+                            }
+                        }
                     }
                     let realization = Realization {
                         guard: if pack_binding.unconditional {
@@ -654,25 +683,39 @@ pub fn annotate_pack(mut trace: Trace, pack: &Piepack) -> Trace {
                 i += 1;
                 continue;
             }
-            // Verify convex dataflow connectedness for multi-op patterns.
+            // Verify dataflow connectedness for multi-op patterns (supports
+            // DAG diamonds/merges like `Cast(x), Cast(y) -> Add -> Cast -> Rmsnorm`).
             if pat_len > 1 {
-                let mut defined = BTreeSet::new();
+                let mut def_at: BTreeMap<ValueId, usize> = BTreeMap::new();
                 let mut buf = Vec::new();
-                let mut connected = true;
+                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); pat_len];
                 for j in 0..pat_len {
-                    if j > 0 {
-                        buf.clear();
-                        trace.nodes[i + j].op.inputs(&mut buf);
-                        if !buf.iter().any(|v| defined.contains(v)) {
-                            connected = false;
-                            break;
+                    buf.clear();
+                    trace.nodes[i + j].op.inputs(&mut buf);
+                    for v in &buf {
+                        if let Some(&src) = def_at.get(v) {
+                            adj[src].push(j);
+                            adj[j].push(src);
                         }
                     }
                     buf.clear();
                     trace.nodes[i + j].op.outputs(&mut buf);
-                    defined.extend(buf.iter().copied());
+                    for v in &buf {
+                        def_at.insert(*v, j);
+                    }
                 }
-                if !connected {
+                let mut seen = vec![false; pat_len];
+                let mut stack = vec![0usize];
+                seen[0] = true;
+                while let Some(u) = stack.pop() {
+                    for &w in &adj[u] {
+                        if !seen[w] {
+                            seen[w] = true;
+                            stack.push(w);
+                        }
+                    }
+                }
+                if !seen.into_iter().all(|s| s) {
                     i += 1;
                     continue;
                 }
@@ -791,7 +834,14 @@ mod tests {
         let orig_op_names: Vec<&str> = trace.nodes.iter().map(|n| n.op.name()).collect();
         assert_eq!(
             orig_op_names,
-            ["linear.matmul", "elemwise.residual_add", "elemwise.rmsnorm"]
+            [
+                "linear.matmul",
+                "elemwise.cast",
+                "elemwise.cast",
+                "elemwise.binary",
+                "elemwise.cast",
+                "elemwise.rmsnorm",
+            ]
         );
 
         let rule_list = vec![rules::residual_add_rmsnorm()];
@@ -802,9 +852,9 @@ mod tests {
         trace = annotate_rules(trace, &rule_list, &pack);
 
         // 1. Primitive mathematical ops are 100% preserved.
-        assert_eq!(trace.nodes.len(), 3);
+        assert_eq!(trace.nodes.len(), 6);
         assert_eq!(trace.covers.len(), 1);
-        assert_eq!(trace.covers[0].span, 1..3);
+        assert_eq!(trace.covers[0].span, 1..6);
         assert_eq!(
             trace.covers[0].candidates[0].binding,
             Binding::Pack(pack.bindings[0].id)
@@ -829,8 +879,8 @@ mod tests {
             &crate::DeviceProfile::default(),
         )
         .expect("compiles cleanly");
-        let h_val = match chain_trace.nodes[1].op {
-            poem_ir::Operation::Elemwise(poem_ir::Elemwise::ResidualAdd { y_out, .. }) => y_out,
+        let h_val = match chain_trace.nodes[4].op {
+            poem_ir::Operation::Elemwise(poem_ir::Elemwise::Cast { y, .. }) => y,
             _ => unreachable!(),
         };
         assert_eq!(

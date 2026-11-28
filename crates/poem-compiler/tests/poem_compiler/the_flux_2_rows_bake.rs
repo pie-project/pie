@@ -5,7 +5,7 @@ use crate::flux_2_dims;
 use flux_2_dims as forward;
 use flux_2_dims as model;
 use poem::{
-    Attn, Def, Dim, Dtype, Elemwise, GeomKind, Operands, Operation, Platform, Request, RopeForm,
+    Attn, Def, Dim, Dtype, Elemwise, GeomKind, Operation, Platform, Request, RopeForm,
     RuntimeInput, Trace, Ty, ValueId,
 };
 use poem_ir::{Conv, InputAxis};
@@ -503,15 +503,13 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         seen,
         (4 * dims.double_blocks + dims.single_blocks + 1) as usize
     );
-    for node in &plan.nodes {
-        if !matches!(
-            &node.op,
-            Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. })
-        ) {
-            continue;
+    for w in plan.nodes.windows(7) {
+        if let Some(m) = poem_ir::decode_gated_residual_add(w) {
+            assert_eq!(
+                plan.values[m.y.0 as usize].ty,
+                plan.values[m.y_out.0 as usize].ty,
+                "a gated fold preserves its residual's type"
+            );
         }
-        let mut pairs = Vec::new();
-        node.op.aliases(&mut pairs);
-        assert_eq!(pairs.len(), 1, "a gated fold is in place on its residual");
     }
 }

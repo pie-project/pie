@@ -115,7 +115,7 @@ fn a_residual_add_joins_and_the_norm_after_it_does_not() {
     });
     let formed = anchors(&t, &all);
     let first = formed.first().expect("an anchor");
-    assert_eq!(first.nodes, [0, 1], "a norm sums across the row");
+    assert_eq!(first.nodes, [0, 1, 2, 3, 4], "a norm sums across the row");
     let epi = first.anchored.epilogue.as_ref().expect("an epilogue");
     assert_eq!(epi.inputs, [Input::Tile], "the stream a tile of the rows");
     assert_eq!(first.outs.len(), 1, "the stream leaves");

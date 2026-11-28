@@ -198,6 +198,15 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
     {
         return Rule::Whole;
     }
+    if let Operation::Elemwise(Elemwise::Cast { x, y }) = op {
+        let dtype = |v: ValueId| match ty(v) {
+            Some(Ty::Tensor { dtype, .. }) => Some(*dtype),
+            _ => None,
+        };
+        if dtype(*x) != dtype(*y) {
+            return Rule::Heads(Heads::of(&["x"], &[]));
+        }
+    }
     if let Operation::Elemwise(Elemwise::Rmsnorm {
         x,
         axis: NormAxis::Head(d),
@@ -337,16 +346,6 @@ pub(super) fn rule(op: &Operation) -> Rule {
             (ReduceOp::Sum, ReduceAxis::Row) => Rule::ReduceSum,
             (_, ReduceAxis::Head(_)) => Rule::Heads(Heads::of(&["x"], &[])),
             _ => Rule::Whole,
-        };
-    }
-    // A residual add is linear in its two rows; one under a gate reads its
-    // operands whole.
-    if let Operation::Elemwise(Elemwise::ResidualAdd { gate, .. }) = op {
-        return match gate {
-            None => Rule::Linear {
-                follow: &["x", "y"],
-            },
-            Some(_) => Rule::Whole,
         };
     }
     // An expert product contracts with its bank's split, as a product does.
@@ -502,6 +501,11 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
         }
         Rule::Linear { follow } => {
             at.whole_except(pass, follow)?;
+            for v in at.all_of(follow) {
+                if pass.already_whole(v) {
+                    at.make_whole(pass, v)?;
+                }
+            }
             let followed = at.all_of(follow);
             let held: Vec<Dist> = followed
                 .iter()

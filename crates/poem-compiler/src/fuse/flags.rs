@@ -41,6 +41,7 @@ flags! {
     QkvFusedQknormRopeVnormWrite = "fuse.qkv_fused_qknorm_rope_vnorm_write" => "fused.qkv_fused_qknorm_rope_vnorm_write",
     RmsnormResidualAdd = "fuse.rmsnorm_residual_add" => "fused.rmsnorm_residual_add",
     ResidualAddRmsnorm = "fuse.residual_add_rmsnorm" => "fused.residual_add_rmsnorm",
+    ResidualAdd = "fuse.residual_add" => "fused.residual_add",
     ResidualAddRmsnormMatmul = "fuse.residual_add_rmsnorm_matmul" => "fused.residual_add_rmsnorm_matmul",
     ResidualAddRmsnormMatmulSwigluMatmul = "fuse.residual_add_rmsnorm_matmul_swiglu_matmul" => "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
     MatmulSwigluMatmul = "fuse.matmul_swiglu_matmul" => "fused.matmul_swiglu_matmul",

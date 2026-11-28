@@ -453,14 +453,14 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         assert_eq!(modulates, 12 * d.layers as usize + 2, "{deployment}");
 
         let mut gates = 0usize;
-        for (i, node) in plan.nodes.iter().enumerate() {
-            if let Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. }) = &node.op {
-                let mut pairs = Vec::new();
-                node.op.aliases(&mut pairs);
+        for (i, _node) in plan.nodes.iter().enumerate() {
+            if let Some(w) = plan.nodes.get(i..i + 7)
+                && let Some(m) = poem_ir::decode_gated_residual_add(w)
+            {
                 assert_eq!(
-                    pairs.len(),
-                    1,
-                    "{deployment}: a gated fold is in place on its residual"
+                    plan.values[m.y.0 as usize].ty,
+                    plan.values[m.y_out.0 as usize].ty,
+                    "{deployment}: a gated fold preserves its residual's type"
                 );
             }
             if let Some([

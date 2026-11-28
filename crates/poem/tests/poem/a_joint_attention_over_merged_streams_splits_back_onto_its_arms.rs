@@ -3,7 +3,7 @@ use poem::{
     Dtype, ForwardHybrid, Input, Platform, RaggedMask, Request, StateRows, Value, Weight, ops,
     trace_hybrid,
 };
-use poem_ir::{Attn, Def, Elemwise, GeomKind, Guard, Operation, RuntimeInput, Selection};
+use poem_ir::{Attn, Def, GeomKind, Guard, Operation, RuntimeInput, Selection};
 
 const WIDTH: u32 = 32;
 const HEAD_DIM: u32 = 8;
@@ -102,9 +102,9 @@ fn the_joint_attention_traces_and_its_answer_splits_back_onto_the_arms() {
 
     let folds: Vec<&Guard> = trace
         .nodes
-        .iter()
-        .filter(|node| matches!(node.op, Operation::Elemwise(Elemwise::ResidualAdd { .. })))
-        .map(|node| &node.guard)
+        .windows(4)
+        .filter(|w| poem_ir::decode_residual_add(w).is_some())
+        .map(|w| &w[3].guard)
         .collect();
     assert_eq!(
         folds,

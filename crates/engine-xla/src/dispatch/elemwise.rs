@@ -2,7 +2,7 @@ use crate::handle::Tensor;
 use kernels_xla::elemwise;
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, RopeForm, ValueId};
-use poem_ir::{NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight};
 
 use poem_ir::Operands;
 
@@ -314,30 +314,6 @@ impl Run<'_> {
                 let v = elemwise::norm::layernorm_no_scale(l.f(), x_v, *eps, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Elemwise::ResidualAdd {
-                x: y,
-                gate: Some(ResidualGate { g, lane_of_row }),
-                y: r,
-                y_out: _,
-            } => {
-                let r = self.tensor(*r);
-                crate::lower::lower(self.ctx(), |l| {
-                    let r_v = l.read(r)?;
-                    let g_v = l.read(self.per_lane(*g, *lane_of_row))?;
-                    let y_v = l.read(self.tensor(*y))?;
-                    let lane_of_row_v = l.read_opt(lane_of_row.map(|lanes| self.tensor(lanes)))?;
-                    let o_r_out = r;
-                    let v = elemwise::act::gated_residual_add(
-                        l.f(),
-                        r_v,
-                        g_v,
-                        y_v,
-                        lane_of_row_v,
-                        o_r_out.landing(),
-                    )?;
-                    l.land(o_r_out, v)
-                })
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -909,31 +885,6 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out: _,
-            } => {
-                // A readout-rowed `x` into a token-rowed `y` (an MTP head
-                // over the trunk's hidden rows): the GPU kernel adds row
-                // for row from the first, and only the readout rows mean
-                // anything past it.
-                let (x, y) = (self.tensor(*x), self.tensor(*y));
-                let y = if x.rows < y.rows {
-                    self.handles().cut(y, 0, x.rows)
-                } else {
-                    y
-                };
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(x)?;
-                    let y_v = l.read(y)?;
-                    let o_y = y;
-                    let v = elemwise::norm::residual_add(l.f(), x_v, y_v)?;
-                    l.land(o_y, v)
-                })
-            }
-
             Elemwise::Act {
                 scale: Some(s),
                 x,

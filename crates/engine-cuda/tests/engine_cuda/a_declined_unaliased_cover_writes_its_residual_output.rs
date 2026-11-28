@@ -20,7 +20,8 @@ use poem_ir::{
 };
 
 const CEILING: u32 = 256;
-const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n";
+const OPS_ONLY: &str =
+    "[compiler]\nsynth_regions = false\nsynth_anchors = false\n[fuse]\nresidual_add_rmsnorm = false\n";
 
 struct Scratch(PathBuf);
 
@@ -79,12 +80,11 @@ fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .expect("contract");
     drop(source);
-    let mut knobs = engine_cuda::Knobs {
+    let knobs = engine_cuda::Knobs {
         chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
         pin: Some((engine_cuda::Graphs::Off, None)),
         ..engine_cuda::Knobs::default()
     };
-    knobs.diagnostics.fuse_chains = false;
     let staged = Shell::stage(engine_cuda::Boot {
         knobs,
         ..crate::common::boot(
@@ -131,34 +131,27 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     // over every `[ResidualAdd, Rmsnorm]` pair in the trace.
     let mut unaliased_trace = base_trace.clone();
     let mut residual_pairs = Vec::new();
-    for i in 0..unaliased_trace.nodes.len().saturating_sub(1) {
-        if let (
-            Operation::Elemwise(Elemwise::ResidualAdd {
-                x,
-                gate: None,
-                y,
-                y_out,
-            }),
-            Operation::Elemwise(Elemwise::Rmsnorm {
+    for i in 0..unaliased_trace.nodes.len().saturating_sub(4) {
+        if let Some((x, y, y_out)) = poem_ir::decode_residual_add(&unaliased_trace.nodes[i..i + 4])
+            && let Operation::Elemwise(Elemwise::Rmsnorm {
                 x: norm_in,
                 weight: poem_ir::NormWeight::Scale(w) | poem_ir::NormWeight::PlusOne(w),
                 y: out,
                 ..
-            }),
-        ) = (&unaliased_trace.nodes[i].op, &unaliased_trace.nodes[i + 1].op)
-            && norm_in == y_out
+            }) = &unaliased_trace.nodes[i + 4].op
+            && *norm_in == y_out
         {
-            residual_pairs.push((*y, *y_out));
+            residual_pairs.push((y, y_out));
             unaliased_trace.covers.push(Cover {
-                span: (i as u32)..((i + 2) as u32),
+                span: (i as u32)..((i + 5) as u32),
                 children: Vec::new(),
-                ins: vec![*x, *y, *w],
-                outs: vec![*y_out, *out],
+                ins: vec![x, y, *w],
+                outs: vec![y_out, *out],
                 candidates: vec![Realization {
                     guard: RealizeGuard::Dynamic { batch_dep: false },
                     mode: ExecCapability::CaptureSafe,
                     // Unbound ID forces `try_pack_cover` to return `Ok(false)`
-                    // and descend to primitive `Elemwise::ResidualAdd` + `Rmsnorm`.
+                    // and descend to primitive ops.
                     binding: Binding::Pack(BindingId(u32::MAX - 1)),
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),

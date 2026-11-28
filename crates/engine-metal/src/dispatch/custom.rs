@@ -1067,6 +1067,43 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // ResidualAdd (4 nodes ungated; 6 or 7 nodes gated)
+        if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
+            let src = self.tensor(y).map_err(crate::error::kernel)?;
+            let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
+            let r = if src.buf != dst.buf {
+                kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| {
+                kernels_metal::elemwise::pointwise::residual_add(
+                    self.ctx(),
+                    self.tensor(x)?,
+                    dst,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let Some(m) = poem_ir::decode_gated_residual_add(nodes) {
+            let r = kernels_metal::elemwise::modulate::gated_residual_add(
+                self.ctx(),
+                self.tensor(m.y).map_err(crate::error::kernel)?,
+                match m.lane_of_row {
+                    Some(_) => self.uncut(m.g).map_err(crate::error::kernel)?,
+                    None => self.tensor(m.g).map_err(crate::error::kernel)?,
+                },
+                self.tensor(m.x).map_err(crate::error::kernel)?,
+                m.lane_of_row
+                    .map(|lanes| self.tensor(lanes))
+                    .transpose()
+                    .map_err(crate::error::kernel)?,
+                self.tensor(m.y_out).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // AddBias (3 nodes)
         if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
             let src = self.tensor(out).map_err(crate::error::kernel)?;
@@ -1137,40 +1174,32 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // ResidualAddRmsnorm: [ResidualAdd, Rmsnorm]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::ResidualAdd {
-                        x,
-                        gate: None,
-                        y,
-                        y_out,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rmsnorm {
-                        x: nx,
-                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                        axis: NormAxis::Row,
-                        eps,
-                        y: out,
-                    }),
-                ..
-            },
-        ] = nodes
-            && nx == y_out
+        // ResidualAddRmsnorm: [ResidualAdd (4 nodes), Rmsnorm]
+        if nodes.len() == 5
+            && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
+            && let Operation::Elemwise(Elemwise::Rmsnorm {
+                x: nx,
+                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                axis: NormAxis::Row,
+                eps,
+                y: out,
+            }) = &nodes[4].op
+            && *nx == y_out
         {
             let plus_one = matches!(
-                nodes[1].op,
+                nodes[4].op,
                 Operation::Elemwise(Elemwise::Rmsnorm {
                     weight: NormWeight::PlusOne(_),
                     ..
                 })
             );
-            let r = self.residual_add_rmsnorm(*x, *y, *w, plus_one, *eps, *out);
+            let src = self.tensor(y).map_err(crate::error::kernel)?;
+            let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
+            if src.buf != dst.buf {
+                let copy = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst);
+                self.settled(copy).map_err(crate::error::kernel)?;
+            }
+            let r = self.residual_add_rmsnorm(x, y_out, *w, plus_one, *eps, *out);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
