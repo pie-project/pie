@@ -243,35 +243,41 @@ const NKR: u16 = if (SH == 1) SEATS else 1; //+seats
 var kvr = @zeros([17 * NKR]f32); //+seats
 const kvr_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{17} -> kvr[i] }); //+seats
 const kvr1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kvr[@as(i16, 16) + i] }); //+seats
-var kv_n: u32 = 0; //+seats
-var kv_in: u32 = 0; //+seats
-var kv_at: u32 = 0; //+seats
-fn kv_mark(k: u32) mem1d_dsd { return @increment_dsd_offset(kvr1, @as(i16, @as(u16, k % NKR) * 17), f32); } //+seats
-// (the last receive in: the next over the free slots, to the ring's end) //+seats
+const kvm_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NKR} -> kvr[16 + 17 * i] });   // the slots' marks //+seats
+var kv_n: u16 = 0;   // the launch's passes, those received into, taken; the slots of the last two //+seats
+var kv_in: u16 = 0; //+seats
+var kv_at: u16 = 0; //+seats
+var kv_si: u16 = 0; //+seats
+var kv_sa: u16 = 0; //+seats
+fn kv_mark(k: u16) mem1d_dsd { return @increment_dsd_offset(kvr1, @as(i16, k * 17), f32); } //+seats
+// (the last receive in, or its passes taken: the next over the free slots, to the ring's end; a //+seats
+// slot's mark -1 till its words are in, set again as a pass takes it; u16 counts and slots, no //+seats
+// modulo: a u32 multiply or divide is a soft helper's code) //+seats
 fn kv_post() void { //+seats
   if (kv_in >= kv_n) { return; } //+seats
-  if (kv_in > 0) { //+seats
-    @fmovs(chk_d, kv_mark(kv_in - 1)); //+seats
+  if (kv_in > kv_at) { //+seats
+    @fmovs(chk_d, kv_mark(if (kv_si == 0) NKR - 1 else kv_si - 1)); //+seats
     if (chk[0] < 0.0) { return; } //+seats
   } //+seats
-  const slot = kv_in % NKR; //+seats
-  var len = NKR - slot; //+seats
+  var len = NKR - kv_si; //+seats
   if (kv_n - kv_in < len) { len = kv_n - kv_in; } //+seats
   if (kv_at + NKR - kv_in < len) { len = kv_at + NKR - kv_in; } //+seats
   if (len == 0) { return; } //+seats
-  var k: u32 = 0; //+seats
-  while (k < len) : (k += 1) { kvr[(slot + k) * 17 + 16] = -1.0; } //+seats
-  const d = @set_dsd_length(@increment_dsd_offset(kvr_d, @as(i16, @as(u16, slot) * 17), f32), @as(u16, len) * 17); //+seats
-  @fmovs(d, fab.fin(q_k0, @as(u16, len) * 17), .{ .async = true, .ut_id = ut_k0 }); //+seats
+  @fmovs(@set_dsd_length(@increment_dsd_offset(kvr_d, @as(i16, kv_si * 17), f32), len * 17), fab.fin(q_k0, len * 17), .{ .async = true, .ut_id = ut_k0 }); //+seats
   kv_in += len; //+seats
+  kv_si += len; //+seats
+  if (kv_si == NKR) { kv_si = 0; } //+seats
 } //+seats
 const tcfg = @import_module("<tile_config>"); //+seats
 const iqcfg = tcfg.input_queue_config; //+seats
 fn kv_launch(n: u32) void { //+seats
-  kv_n = n; //+seats
+  kv_n = @as(u16, n); //+seats
   kv_in = 0; //+seats
   kv_at = 0; //+seats
+  kv_si = 0; //+seats
+  kv_sa = 0; //+seats
   if (n == 0) { return; } //+seats
+  @fmovs(kvm_d, -1.0); //+seats
   // (the colour, the filter off: memcpy's H2D leaves iq0's on) //+seats
   const addr = iqcfg.get_input_queue_config_addr(0); //+seats
   const v: u16 = @get_config(addr, iqcfg.in_queue_addr_range); //+seats
@@ -287,12 +293,15 @@ fn kv_take(pos: u32, s: u32) void {
   const cd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> chk[i] });
   const sd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kvb[@as(i16, 16) + i] }); //-seats
   @fmovs(cd, sd); //-seats
-  const sd = kv_mark(kv_at); //+seats
+  const sd = kv_mark(kv_sa); //+seats
   @fmovs(cd, sd); //+seats
   while (chk[0] != want) { @fmovs(cd, sd); }   // (a DSD read each turn: the async receive writes kvb) //-seats
   while (chk[0] < 0.0) { @fmovs(cd, sd); }   // (seats: the words end in the pass's seat word + 1) //+seats
-  @fmovs(kvb_d, @increment_dsd_offset(kvr_d, @as(i16, @as(u16, kv_at % NKR) * 17), f32)); //+seats
+  @fmovs(kvb_d, @increment_dsd_offset(kvr_d, @as(i16, kv_sa * 17), f32)); //+seats
+  @fmovs(sd, -1.0); //+seats
   kv_at += 1; //+seats
+  kv_sa += 1; //+seats
+  if (kv_sa == NKR) { kv_sa = 0; } //+seats
   kv_post(); //+seats
   fab.iqc(7, pe.rcfg[pe.RQ + 5]); //-seats
   if (DIAG != 0 or PLOG == 1) {

@@ -9,6 +9,9 @@ use crate::compile::plan::{LayerKind, Plan, Shape};
 /// A PE's memory ([`crate::compile::check::PE_BYTES`]; the stack grows down from `0xC000`).
 pub const PE_BYTES: f64 = crate::compile::check::PE_BYTES as f64;
 
+/// The code of a ring's shared-KV unit's ring of the source's words (the e4b links: 548 B).
+const SEAT_RING_CODE: f64 = 560.0;
+
 /// The bytes of a plan that move with the partition: the weight PE's tiles and KV cache, the head
 /// PE's tiles and embeddings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,9 +77,9 @@ impl Moving {
                 if plan.seats > 1 {
                     let (gdn, nla) = seat_state(plan, unit);
                     att += f64::from(plan.seats - 1) * 4.0 * (gdn + nla * f64::from(qh));
-                    // a shared-KV unit's FIFO of the source's words, a pass's 17 a seat
+                    // a shared-KV unit's ring of the source's words, a pass's 17 a seat
                     if unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. })) {
-                        att += 68.0 * f64::from(plan.seats);
+                        att += 68.0 * f64::from(plan.seats) + SEAT_RING_CODE;
                     }
                 }
                 let mut w = if split {
