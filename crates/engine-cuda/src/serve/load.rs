@@ -2024,7 +2024,7 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
 /// power of two of tokens, the largest bucket at most that many tokens and
 /// its carve, where that carve is smaller than the arena for every fire.
 /// Smallest first.
-fn activation_rungs(
+pub(super) fn activation_rungs(
     trace: &poem_ir::Trace,
     budgets: &Budgets,
     compiled: &CompiledModel,

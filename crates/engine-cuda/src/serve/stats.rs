@@ -49,14 +49,37 @@ impl Shell {
         &self.budget
     }
 
+    #[must_use]
+    pub fn budgets(&self) -> &poem_compiler::Budgets {
+        &self.budgets
+    }
+
+    /// Currently loaded `.piepack` binding table.
+    #[must_use]
+    pub fn pack(&self) -> &poem_ir::Piepack {
+        &self.pack
+    }
+
+    /// Content digest of the currently loaded `.piepack`.
+    #[must_use]
+    pub fn pack_digest(&self) -> Option<poem_ir::PackDigest> {
+        self.pack.digest().ok()
+    }
+
+    /// Token buckets currently holding at least one armed CUDA Graph body.
+    #[must_use]
+    pub fn armed_buckets(&self) -> Vec<u32> {
+        self.cache.armed_buckets()
+    }
+
     /// What the runtime's host cover depends on in this load
     /// (`engine::Engine::cover_fingerprint`): the device and its kernel
     /// libraries' code ([`crate::stored::Keys`]; the device a part of its
     /// own, as `pie tune export` finds a device's covers by), the guest emitter's
-    /// version and the decode products' kernels as picked (their routes'
-    /// table). Not the lanes and tokens a fire spans: the cover is timed over
-    /// a lone lane's one-row decode frames, and both follow the memory a load
-    /// finds.
+    /// version, the decode products' kernels as picked (their routes' table),
+    /// and the active `.piepack` content digest (`pack`). Not the lanes and
+    /// tokens a fire spans: the cover is timed over a lone lane's one-row
+    /// decode frames, and both follow the memory a load finds.
     #[must_use]
     pub fn cover_fingerprint(&self) -> String {
         let routes = self
@@ -64,8 +87,12 @@ impl Shell {
             .ctx()
             .routes()
             .map_or(0, |routes| routes.fingerprint());
+        let pack = self
+            .pack
+            .digest()
+            .map_or_else(|_| "none".to_string(), |d| d.to_hex());
         format!(
-            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}",
+            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}|pack {pack}",
             profile::rates::Now::on(&self.keys),
             self.keys.codes_said(),
             eta_compiler::codegen::cuda::CUDA_GENERATED_EMITTER_VERSION,

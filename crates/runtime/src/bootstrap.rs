@@ -852,11 +852,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // debited before the next reads: N pools are granted the room once.
     // Where the host cover is kept between boots, keyed by every engine's
     // fingerprint (`host_cover`): none where an engine states none.
-    let cover_cache = engine_configs
+    let cover_prints = engine_configs
         .iter()
         .map(|d| d.engine_backend.cover_fingerprint())
         .collect::<Option<Vec<String>>>()
-        .filter(|prints| !prints.is_empty())
+        .filter(|prints| !prints.is_empty());
+    if let Some(prints) = &cover_prints {
+        crate::model::set_cover_fingerprint(prints.join(";"));
+    }
+    let cover_cache = cover_prints
         .zip(
             // The home's cache: where wasmtime's compile cache lies in it.
             config

@@ -19,6 +19,7 @@ pub fn export_bodies(
 pub use load::Staged;
 pub(crate) mod pages;
 mod prepare;
+mod reload;
 mod ring;
 #[doc(hidden)]
 pub mod ring_table;

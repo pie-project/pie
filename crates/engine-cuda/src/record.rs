@@ -879,6 +879,15 @@ impl Bodies {
         }
     }
 
+    /// Sorted, deduplicated token buckets currently holding at least one armed body.
+    #[must_use]
+    pub fn armed_buckets(&self) -> Vec<u32> {
+        let mut buckets: Vec<u32> = self.map.bodies.keys().map(|k| k.bucket).collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        buckets
+    }
+
     pub fn body_refuse(&mut self, key: BodyKey) {
         if self.map.refuse(key) {
             self.recorder.bstats.refusals += 1;

@@ -173,7 +173,7 @@ impl Regions {
     /// cache) and loaded on the current device, `regions` the compiler's.
     /// ROCm generates row kernels but holds no contraction skeleton yet: a
     /// trace with an anchored region is not served there.
-    pub(crate) fn load(
+    pub fn load(
         trace: &Trace,
         regions_of: &BTreeMap<u64, Region>,
         anchored_of: &BTreeMap<u64, Anchored>,

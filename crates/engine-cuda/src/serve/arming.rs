@@ -324,7 +324,7 @@ impl Shell {
 
     /// Bucket `bucket`'s bodies forgotten and armed again, the other
     /// buckets' kept: a re-arm allowed what the load's own arming took.
-    fn rearm_bucket(&mut self, bucket: u32) -> Result<()> {
+    pub(super) fn rearm_bucket(&mut self, bucket: u32) -> Result<()> {
         self.cache.forget_bodies_at(bucket);
         self.arm_only = Some(bucket);
         self.rearming = true;

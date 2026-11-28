@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 
 static MODEL: crate::slot::Slot<Arc<Model>> = crate::slot::Slot::new();
 static PAD: crate::slot::Slot<Option<u32>> = crate::slot::Slot::new();
+static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 
 #[derive(Clone, Debug)]
 pub struct ModelMetadata {
@@ -213,10 +214,22 @@ pub fn identity() -> Option<state::ModelIdentity> {
     MODEL.get().map(|m| m.identity.clone())
 }
 
+/// Records the active engine `.piepack` / `Cover` fingerprint for this worker
+/// so [`state::NumericsClass::cover_fingerprint`] reflects live kernel schedules.
+pub fn set_cover_fingerprint(fingerprint: String) {
+    let _ = COVER_FINGERPRINT.set(fingerprint);
+}
+
+/// Active `.piepack` / `Cover` fingerprint recorded at bootstrap (if any).
+pub fn cover_fingerprint() -> Option<String> {
+    COVER_FINGERPRINT.get()
+}
+
 /// Clears what [`register`] set, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     MODEL.clear();
     PAD.clear();
+    COVER_FINGERPRINT.clear();
     reload::reset();
 }
 

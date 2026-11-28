@@ -31,7 +31,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
             engine: engine.to_string(),
             weights: untensored(runtime::model::model().name()),
             kv: String::new(),
-            cover_fingerprint: None,
+            cover_fingerprint: runtime::model::cover_fingerprint(),
         }),
         format: page_tokens.map(|page_tokens| state::StateFormat {
             layers: 0,
@@ -403,9 +403,14 @@ async fn greet(addr: &str, ours: &Hello, listen: Option<String>) -> Result<Diale
     if theirs.identity.is_none() || theirs.identity != ours.identity {
         bail!("the peer at {addr} serves another model");
     }
-    if theirs.class != ours.class {
+    let wire_ok = match (&theirs.class, &ours.class) {
+        (Some(theirs_cls), Some(ours_cls)) => theirs_cls.wire_compatible(ours_cls),
+        (None, None) => true,
+        _ => false,
+    };
+    if !wire_ok {
         bail!(
-            "the peer at {addr} computes in another class ({:?}); this build moves pages only between workers of one class",
+            "the peer at {addr} computes in another class ({:?}); this build moves pages only between workers of one wire-compatible class",
             theirs.class
         );
     }

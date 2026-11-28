@@ -74,6 +74,20 @@ impl Arena {
         !self.rungs.is_empty()
     }
 
+    /// Total activation bytes reserved for this arena (including `top`).
+    #[must_use]
+    pub const fn reserved_bytes(&self) -> u64 {
+        self.reserved
+    }
+
+    /// Replaces the activation rung maps after a step-boundary `.piepack` reload
+    /// (keeping only rungs that fit within the existing reservation).
+    pub fn replace_rungs(&mut self, mut rungs: Vec<(u32, ArenaMap)>) {
+        rungs.retain(|(_, map)| map.bytes + self.top <= self.reserved);
+        rungs.sort_by_key(|&(tokens, _)| tokens);
+        self.rungs = rungs;
+    }
+
     /// Each rung's tokens and the bytes of the span under what a fire of
     /// it takes at the top (its carve, or `forked`'s where a fire that forks
     /// is wider) that state may take at that rung: no more than the prefix

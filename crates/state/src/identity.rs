@@ -54,6 +54,19 @@ pub struct NumericsClass {
     pub cover_fingerprint: Option<String>,
 }
 
+impl NumericsClass {
+    /// Whether two workers share the same physical KV wire class
+    /// (`engine`, `weights`, `kv`) regardless of their active `.piepack` /
+    /// `Cover` schedule (`cover_fingerprint`). Disaggregated Prefill/Decode
+    /// workers with different kernel schedules remain wire-compatible while
+    /// strict equality (`==`) still distinguishes `cover_fingerprint` for
+    /// bit-exact deterministic prefix lookups.
+    #[must_use]
+    pub fn wire_compatible(&self, other: &Self) -> bool {
+        self.engine == other.engine && self.weights == other.weights && self.kv == other.kv
+    }
+}
+
 impl std::fmt::Display for NumericsClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.cover_fingerprint {
@@ -82,5 +95,30 @@ mod tests {
         assert_ne!(base, identity("m2", "w").domain());
         // Length-prefixed: moving bytes between parts is a different seed.
         assert_ne!(identity("ab", "c").domain(), identity("a", "bc").domain());
+    }
+
+    #[test]
+    fn cover_fingerprint_splits_strict_class_but_preserves_wire_compatibility() {
+        let prefill = NumericsClass {
+            engine: "cuda".into(),
+            weights: "bf16".into(),
+            kv: "bf16".into(),
+            cover_fingerprint: Some("pack-v1".into()),
+        };
+        let decode = NumericsClass {
+            engine: "cuda".into(),
+            weights: "bf16".into(),
+            kv: "bf16".into(),
+            cover_fingerprint: Some("pack-v2".into()),
+        };
+        let other_kv = NumericsClass {
+            engine: "cuda".into(),
+            weights: "bf16".into(),
+            kv: "fp8-e4m3".into(),
+            cover_fingerprint: Some("pack-v1".into()),
+        };
+        assert_ne!(prefill, decode);
+        assert!(prefill.wire_compatible(&decode));
+        assert!(!prefill.wire_compatible(&other_kv));
     }
 }
