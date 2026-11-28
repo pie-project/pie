@@ -15,7 +15,6 @@ path = "src/lib.rs"
 
 [dependencies]
 engine = { path = "../engine" }
-runtime-sys = { path = "../runtime-sys" }
 state = { path = "../state" }
 profile = { package = "pie-profile", path = "../profile" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
@@ -93,6 +92,9 @@ wasmtime-wasi-http = { version = "49.0.2", default-features = false, features = 
     "default-send-request",
 ] }
 http-body-util = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"

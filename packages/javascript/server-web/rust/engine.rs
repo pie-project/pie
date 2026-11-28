@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 
-use worker::embedded::Settings;
+use pie_embed::Settings;
 
 /// A WebGPU device with the boot document the engine opens on it.
 pub struct Device {

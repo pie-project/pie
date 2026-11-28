@@ -15,7 +15,7 @@ path = "rust/lib.rs"
 
 [dependencies]
 runtime = { path = "../../../crates/runtime" }
-worker = { path = "../../../crates/worker", default-features = false, features = ["wgpu"] }
+pie-embed = { path = "../../../crates/pie-embed", default-features = false, features = ["wgpu"] }
 engine-wgpu = { path = "../../../crates/engine-wgpu", features = ["wgpu"] }
 ztensor = { workspace = true }
 web-std = { path = "../../../crates/web-std" }

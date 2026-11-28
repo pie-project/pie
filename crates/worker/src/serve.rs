@@ -7,7 +7,7 @@ use ids::WorkerId;
 use std::path::Path;
 
 use crate::config;
-use crate::embedded::{Embedded, Engine, Summary};
+use crate::boot::{Embedded, Engine, Summary};
 use crate::link::client;
 use crate::link::control::{self, ControlLink};
 use crate::link::{gateway, kv, peer, topology};

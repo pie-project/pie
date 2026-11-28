@@ -14,23 +14,23 @@ crate-type = ["staticlib", "cdylib"]
 path = "src/lib.rs"
 
 [features]
-cuda = ["worker/cuda"]
-metal = ["worker/metal"]
-vulkan = ["worker/vulkan"]
-wgpu = ["worker/wgpu"]
+cuda = ["pie-embed/cuda"]
+metal = ["pie-embed/metal"]
+vulkan = ["pie-embed/vulkan"]
+wgpu = ["pie-embed/wgpu"]
 
 [dependencies]
-worker = { path = "../../crates/worker", default-features = false, features = ["standalone"] }
+pie-embed = { path = "../../crates/pie-embed", default-features = false, features = ["standalone"] }
 serde_json = "1"
 anyhow = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Each platform's engine without a flag: Metal on Apple, Vulkan on Android.
 [target.'cfg(target_vendor = "apple")'.dependencies]
-worker = { path = "../../crates/worker", default-features = false, features = ["metal"] }
+pie-embed = { path = "../../crates/pie-embed", default-features = false, features = ["metal"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-worker = { path = "../../crates/worker", default-features = false, features = ["vulkan"] }
+pie-embed = { path = "../../crates/pie-embed", default-features = false, features = ["vulkan"] }
 
 [lints.rust]
 unsafe_code = "allow"

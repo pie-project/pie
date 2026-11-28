@@ -20,21 +20,15 @@ fn return_freed_heap() {
 }
 
 pub mod backend;
-mod boot;
+pub mod boot;
 pub mod config;
 pub mod disk;
-pub mod embedded;
 #[cfg(feature = "net")]
 pub mod serve;
 #[cfg(feature = "standalone")]
 pub mod standalone;
-mod translate;
+pub mod translate;
 pub mod weights;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod server;
-#[cfg(not(target_arch = "wasm32"))]
-pub use server::Server;
 
 #[cfg(feature = "net")]
 pub mod http;

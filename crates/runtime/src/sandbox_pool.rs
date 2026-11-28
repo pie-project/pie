@@ -554,7 +554,7 @@ const MAX_ADDRESS: u64 = 0x0000_7FFF_FFE0_0000;
 /// What this process maps: its task's virtual size.
 #[cfg(target_os = "macos")]
 fn mapped_now() -> Result<u64> {
-    runtime_sys::address::task_virtual_size()
+    crate::sys::address::task_virtual_size()
         .map_err(|error| anyhow::anyhow!("proc_pidinfo(PROC_PIDTASKINFO): {error}"))
 }
 
@@ -590,7 +590,7 @@ fn largest_gap() -> Result<u64> {
     const GIB: u64 = 1 << 30;
     let (mut cursor, mut largest) = (PAGE_ZERO, 0u64);
     while cursor < MAX_ADDRESS {
-        let mapping = runtime_sys::address::mapping_from(cursor)
+        let mapping = crate::sys::address::mapping_from(cursor)
             .map_err(|code| anyhow::anyhow!("mach_vm_region_recurse: {code}"))?;
         let Some(mapping) = mapping.filter(|mapping| mapping.size > 0) else {
             break;
@@ -618,14 +618,14 @@ pub(crate) fn read_address_space() -> Result<AddressSpace> {
         reserve: 0,
         limit: None,
         maps: None,
-        commit: runtime_sys::address::commit().map(|(available, used)| Commit {
+        commit: crate::sys::address::commit().map(|(available, used)| Commit {
             available,
             used,
             reserve: 0,
         }),
     };
     let mut address = 0usize;
-    while let Some(region) = runtime_sys::address::region(address) {
+    while let Some(region) = crate::sys::address::region(address) {
         let bytes = region.size as u64;
         if region.free {
             space.free += bytes;
@@ -657,7 +657,7 @@ pub(crate) fn read_address_space() -> Result<AddressSpace> {
 /// committed and nothing is held.
 #[cfg(windows)]
 fn largest_reservation(region: u64) -> u64 {
-    let reserves = runtime_sys::address::reserves;
+    let reserves = crate::sys::address::reserves;
     if reserves(region) {
         return region;
     }
@@ -686,12 +686,12 @@ pub(crate) fn read_address_space() -> Result<AddressSpace> {
 /// `RLIMIT_AS`, where the process is held to one.
 #[cfg(unix)]
 fn address_space_limit() -> Option<u64> {
-    runtime_sys::address::limit()
+    crate::sys::address::limit()
 }
 
 /// The host's page size.
 pub(crate) fn page_bytes() -> u64 {
-    runtime_sys::address::page_bytes()
+    crate::sys::address::page_bytes()
 }
 
 #[cfg(test)]
@@ -824,7 +824,7 @@ mod tests {
         let bytes = space.pool_bytes();
         assert!(bytes > 0);
         assert!(
-            runtime_sys::address::reserves(bytes),
+            crate::sys::address::reserves(bytes),
             "reserving the pool's {} failed: {}",
             show(bytes),
             std::io::Error::last_os_error()
@@ -836,7 +836,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_largest_gap_is_what_a_reservation_takes() {
-        let reserves = runtime_sys::address::reserves;
+        let reserves = crate::sys::address::reserves;
         let (mut fits, mut over) = (0u64, MAX_ADDRESS);
         while over - fits > GIB {
             let mid = (fits + (over - fits) / 2 / GIB * GIB).max(fits + GIB);

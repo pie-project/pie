@@ -10,8 +10,7 @@ use std::sync::RwLock;
 use anyhow::{Result, anyhow};
 use tokio::sync::watch;
 
-use crate::config::Config;
-use crate::embedded::{Embedded, Engine, Settings, Summary};
+use crate::{Config, Embedded, Engine, Settings, Summary};
 
 pub struct Server {
     summary: Summary,
@@ -28,7 +27,7 @@ struct Live {
 enum Serving {
     Embedded(Embedded),
     #[cfg(feature = "standalone")]
-    Standalone(Box<crate::standalone::StandaloneHandle>),
+    Standalone(Box<worker::standalone::StandaloneHandle>),
 }
 
 impl Server {
@@ -49,7 +48,7 @@ impl Server {
         let (serving, summary, listen_addr) = match listen {
             None => {
                 let embedded = runtime.block_on(
-                    Embedded::load(&config, home, engine, crate::translate::builtins())?.start(),
+                    Embedded::load(&config, home, engine, worker::translate::builtins())?.start(),
                 )?;
                 let summary = embedded.summary.clone();
                 (Serving::Embedded(embedded), summary, None)
@@ -64,7 +63,7 @@ impl Server {
                 config.server.listen = listen;
                 let controller = controller::Config::parse("")?;
                 let gateway = gateway::Config::parse("")?;
-                let handle = runtime.block_on(crate::standalone::run_standalone(
+                let handle = runtime.block_on(worker::standalone::run_standalone(
                     controller, gateway, config, home,
                 ))?;
                 let summary = handle.summary().clone();
@@ -73,7 +72,7 @@ impl Server {
             }
             #[cfg(not(feature = "standalone"))]
             Some(_) => {
-                anyhow::bail!("this build serves no gateway (the worker's `standalone` feature)")
+                anyhow::bail!("this build serves no gateway (the `standalone` feature)")
             }
         };
         Ok(Server {
@@ -166,7 +165,7 @@ impl Server {
     pub fn send_frame(&self, session: u32, frame: &[u8]) -> Result<()> {
         self.with(|live| {
             let _entered = live.runtime.enter();
-            crate::embedded::send_frame(session, frame)
+            crate::send_frame(session, frame)
         })
     }
 
@@ -177,7 +176,7 @@ impl Server {
         self.with(|live| {
             live.runtime.block_on(async {
                 tokio::select! {
-                    frames = crate::embedded::recv_frames(session, max_wait_ms, max.max(1)) => frames,
+                    frames = crate::recv_frames(session, max_wait_ms, max.max(1)) => frames,
                     _ = stop.wait_for(|stopping| *stopping) => Ok(Vec::new()),
                 }
             })

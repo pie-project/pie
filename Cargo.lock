@@ -1769,7 +1769,6 @@ name = "engine"
 version = "0.6.0"
 dependencies = [
  "comm",
- "eta-compiler",
  "libc",
  "pie-eta-ir",
  "pie-poem-ir",
@@ -4277,6 +4276,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "js-sys",
+ "pie-embed",
  "runtime",
  "serde_json",
  "toml",
@@ -4288,7 +4288,6 @@ dependencies = [
  "web-std",
  "web-sys",
  "wgpu",
- "worker",
  "ztensor",
 ]
 
@@ -4297,9 +4296,9 @@ name = "pie-c"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "pie-embed",
  "serde_json",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -4346,6 +4345,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-embed"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "controller",
+ "gateway",
+ "pie-client-api",
+ "rmp-serde",
+ "runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "worker",
+]
+
+[[package]]
 name = "pie-eta-dsl"
 version = "0.6.0"
 dependencies = [
@@ -4367,9 +4384,9 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "jni",
+ "pie-embed",
  "serde_json",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -4457,20 +4474,20 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "pie-embed",
  "serde_json",
  "toml",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
 name = "pie-server-py"
 version = "0.6.0"
 dependencies = [
+ "pie-embed",
  "pyo3",
  "toml",
  "tracing-subscriber",
- "worker",
 ]
 
 [[package]]
@@ -5221,6 +5238,7 @@ dependencies = [
  "http",
  "http-body-util",
  "ipnet",
+ "libc",
  "lru",
  "media",
  "opentelemetry 0.33.1",
@@ -5236,7 +5254,6 @@ dependencies = [
  "pie-profile",
  "plex-host",
  "rand 0.10.3",
- "runtime-sys",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -5261,15 +5278,6 @@ dependencies = [
  "web-std",
  "winapi-util",
  "ztensor",
-]
-
-[[package]]
-name = "runtime-sys"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "libc",
- "wasmtime",
 ]
 
 [[package]]

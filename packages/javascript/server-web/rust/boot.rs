@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 
-use worker::embedded::{Embedded, Engine, Settings, Summary};
+use pie_embed::{Embedded, Engine, Settings, Summary};
 
 pub const MODELS_DIR: &str = "/models";
 /// The OPFS directory of a tab's slot files. Its files are named per open, so
