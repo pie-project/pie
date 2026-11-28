@@ -363,15 +363,13 @@ impl Run<'_> {
             Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
                 self.linear_matmul(op)
             }
-            Linear::Glu { .. } | Linear::Relu2 { .. } => {
+            Linear::Glu { .. } => {
                 self.linear_activation(op)
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::MoeSelect { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),
-            Linear::MoeCombine { .. }
-            | Linear::MoeBiasSum { .. }
-            | Linear::MoeSigmoidGateAdd { .. } => self.linear_moe_combine(op),
+            Linear::MoeCombine { .. } | Linear::MoeBiasSum { .. } => self.linear_moe_combine(op),
         }
     }
 
@@ -717,10 +715,6 @@ impl Run<'_> {
                     fan,
                     &mut self.tensor(*y),
                 )
-            }
-            Linear::Relu2 { x, y } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::relu2(self.ctx(), self.tensor(*x), fan, &mut self.tensor(*y))
             }
             Linear::Glu {
                 packed: Some(packed),
@@ -1171,18 +1165,6 @@ impl Run<'_> {
                 // A bias the weight cache streams is a one-plane bank read
                 // through its table.
                 self.bank_table(*bias),
-            ),
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => linear::moe::sigmoid_gate_add(
-                self.ctx(),
-                self.tensor(*routed),
-                self.tensor(*shared),
-                self.tensor(*gate),
-                &mut self.tensor(*y),
             ),
             _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }

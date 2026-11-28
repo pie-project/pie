@@ -61,5 +61,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             poem_compiler::fuse::rules::index_layernorm_rope(),
             poem_compiler::fuse::rules::index_rope(),
             poem_compiler::fuse::rules::gate_sigmoid_mul(),
+            poem_compiler::fuse::rules::relu2(),
+            poem_compiler::fuse::rules::moe_sigmoid_gate_add(),
         ]
     });

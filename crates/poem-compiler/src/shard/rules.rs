@@ -127,7 +127,7 @@ const HEAD_PAIR: &str = "heads";
 fn heads(name: &str) -> Option<Heads> {
     Some(match name {
         "elemwise.act" | "elemwise.rope_axes" | "gather.rows" | "gather.pack_rows"
-        | "gather.unpack_rows" | "linear.relu2" => Heads::of(&["x"], &[]),
+        | "gather.unpack_rows" => Heads::of(&["x"], &[]),
         "elemwise.rmsnorm_gated" => Heads::of(&["x", "gate"], &[]),
         "elemwise.rmsnorm_gated_by" => Heads::of(&["x", "gate"], &["heads"]),
         // q, and k where the rotation turns one.
@@ -185,6 +185,33 @@ pub(super) fn rule_of(op: &Operation, width: impl Fn(ValueId) -> Option<u64>) ->
         && width(*x) == Some(u64::from(*d))
     {
         return Rule::Norm;
+    }
+    if let Operation::Elemwise(Elemwise::Binary { x, y, op: bin, .. }) = op {
+        let (wx, wy) = (width(*x), width(*y));
+        match bin {
+            BinaryOp::Mul => {
+                if wx == Some(1) && wy != Some(1) {
+                    return Rule::Linear { follow: &["y"] };
+                }
+                if wy == Some(1) && wx != Some(1) {
+                    return Rule::Linear { follow: &["x"] };
+                }
+            }
+            BinaryOp::Div => {
+                if wy == Some(1) && wx != Some(1) {
+                    return Rule::Linear { follow: &["x"] };
+                }
+            }
+            BinaryOp::Add | BinaryOp::Sub => {
+                if wx == Some(1) && wy != Some(1) {
+                    return Rule::Heads(Heads::of(&["y"], &[]));
+                }
+                if wy == Some(1) && wx != Some(1) {
+                    return Rule::Heads(Heads::of(&["x"], &[]));
+                }
+            }
+            _ => {}
+        }
     }
     rule(op)
 }
@@ -344,9 +371,6 @@ pub(super) fn rule(op: &Operation) -> Rule {
     match name {
         "collective.dispatch" => Rule::Whole,
         "collective.combine" => Rule::Linear { follow: &["y"] },
-        "linear.moe_sigmoid_gate_add" => Rule::Linear {
-            follow: &["routed", "shared"],
-        },
         "attn.plan_prefill" | "attn.plan_decode" => Rule::Plan {
             scale: &["q_heads", KV_HEADS],
         },

@@ -206,14 +206,17 @@ impl Run<'_> {
                 }
             }
             "fused.moe_mega" => {
-                if let Some((select, glu, down, sum, gate_add)) = match_moe_4_or_5(nodes) {
+                if let Some((select, GluOrRelu2::Glu(glu), down, sum, gate_add)) =
+                    match_moe_4_or_5(nodes)
+                {
                     #[cfg(feature = "cuda")]
                     if self
                         .moe_mega(select, glu, down, sum)
                         .map_err(crate::error::kernel)?
                     {
-                        if let Some(gate_add) = gate_add {
-                            self.linear(gate_add).map_err(crate::error::kernel)?;
+                        if let Some(ga) = gate_add {
+                            self.moe_sigmoid_gate_add_op(ga)
+                                .map_err(crate::error::kernel)?;
                         }
                         return Ok(true);
                     }
@@ -234,17 +237,7 @@ impl Run<'_> {
                 }
             }
             "fused.moe_select_glu" => {
-                if let [
-                    Node {
-                        op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                        ..
-                    },
-                    Node {
-                        op: Operation::Linear(glu @ Linear::Glu { .. }),
-                        ..
-                    },
-                ] = nodes
-                {
+                if let Some((select, glu)) = match_moe_select_glu(nodes) {
                     #[cfg(feature = "cuda")]
                     return self.select_glu(select, glu).map_err(crate::error::kernel);
                     #[cfg(not(feature = "cuda"))]
@@ -1352,13 +1345,23 @@ impl Run<'_> {
                 }
             }
             "fused.moe_experts" => {
-                if let Some((select, glu, down, sum, gate_add)) = match_moe_4_or_5(nodes)
+                if let Some((select, GluOrRelu2::Glu(glu), down, sum, gate_add)) =
+                    match_moe_4_or_5(nodes)
                     && let Some(folded_gate) = self
                         .moe_experts_ordered(select, glu, down, sum, gate_add)
                         .map_err(crate::error::kernel)?
                 {
-                    if !folded_gate && let Some(gate_add) = gate_add {
-                        poem_exec::DispatchLinear::dispatch(self, gate_add)?;
+                    if !folded_gate
+                        && let Some(ga) = gate_add
+                    {
+                        kernels_cuda::linear::moe::sigmoid_gate_add(
+                            self.ctx(),
+                            self.tensor(ga.routed),
+                            self.tensor(ga.shared),
+                            self.tensor(ga.gate),
+                            &mut self.tensor(ga.y),
+                        )
+                        .map_err(crate::error::kernel)?;
                     }
                     return Ok(true);
                 }
@@ -2057,6 +2060,32 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.relu2" => {
+                if let Some((x, y)) = decode_relu2(nodes) {
+                    let fan = self.plane_fan(y);
+                    kernels_cuda::linear::glu::relu2(
+                        self.ctx(),
+                        self.tensor(x),
+                        fan,
+                        &mut self.tensor(y),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.moe_sigmoid_gate_add" => {
+                if let Some(ga) = decode_moe_sigmoid_gate_add(nodes) {
+                    kernels_cuda::linear::moe::sigmoid_gate_add(
+                        self.ctx(),
+                        self.tensor(ga.routed),
+                        self.tensor(ga.shared),
+                        self.tensor(ga.gate),
+                        &mut self.tensor(ga.y),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.hc_fold" => {
                 if let Some(fold) = decode_hc_fold(nodes) {
                     kernels_cuda::elemwise::hc::fold(
@@ -2348,51 +2377,163 @@ impl Run<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "rocm", allow(dead_code))]
+pub(super) enum GluOrRelu2<'a> {
+    Glu(&'a Linear),
+    Relu2 { x: ValueId, y: ValueId },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MoeGateAddSpec {
+    pub(super) routed: ValueId,
+    pub(super) shared: ValueId,
+    pub(super) gate: ValueId,
+    pub(super) y: ValueId,
+}
+
+pub(super) fn decode_relu2(nodes: &[Node]) -> Option<(ValueId, ValueId)> {
+    let [
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: zero }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: poem_ir::BinaryOp::Max, z: r }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: sq }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if like == xf && *value == 0.0 && mx == xf && my == zero && m0 == r && m1 == r && c_in == sq {
+        Some((*x, *y))
+    } else {
+        None
+    }
+}
+
+pub(super) fn decode_moe_sigmoid_gate_add(nodes: &[Node]) -> Option<MoeGateAddSpec> {
+    let [
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Unary { x: sig_in, op: poem_ir::UnaryOp::Sigmoid, y: sig }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: gs }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if sig_in == gf && m0 == sig && m1 == sf && a0 == rf && a1 == gs && c_in == sum {
+        Some(MoeGateAddSpec {
+            routed: *routed,
+            shared: *shared,
+            gate: *gate,
+            y: *y,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "rocm"))]
+fn match_moe_select_glu(nodes: &[Node]) -> Option<(&Linear, GluOrRelu2<'_>)> {
+    let Node {
+        op: Operation::Linear(select @ Linear::MoeSelect { .. }),
+        ..
+    } = nodes.first()?
+    else {
+        return None;
+    };
+    let rest = &nodes[1..];
+    if let [Node {
+        op: Operation::Linear(glu @ Linear::Glu { .. }),
+        ..
+    }] = rest
+    {
+        return Some((select, GluOrRelu2::Glu(glu)));
+    }
+    if let Some((x, y)) = decode_relu2(rest) {
+        return Some((select, GluOrRelu2::Relu2 { x, y }));
+    }
+    None
+}
+
+#[allow(clippy::type_complexity)]
 fn match_moe_4_or_5(
     nodes: &[Node],
-) -> Option<(&Linear, &Linear, &Linear, &Linear, Option<&Linear>)> {
-    match nodes {
-        [
-            Node {
-                op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(glu @ Linear::Glu { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                ..
-            },
-        ] => Some((select, glu, down, sum, None)),
-        [
-            Node {
-                op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(glu @ Linear::Glu { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(gate_add @ Linear::MoeSigmoidGateAdd { .. }),
-                ..
-            },
-        ] => Some((select, glu, down, sum, Some(gate_add))),
-        _ => None,
+) -> Option<(&Linear, GluOrRelu2<'_>, &Linear, &Linear, Option<MoeGateAddSpec>)> {
+    let Node {
+        op: Operation::Linear(select @ Linear::MoeSelect { .. }),
+        ..
+    } = nodes.first()?
+    else {
+        return None;
+    };
+    let (glu, idx) = match nodes.get(1) {
+        Some(Node {
+            op: Operation::Linear(glu @ Linear::Glu { .. }),
+            ..
+        }) => (GluOrRelu2::Glu(glu), 2usize),
+        _ => {
+            let (x, y) = decode_relu2(nodes.get(1..6)?)?;
+            (GluOrRelu2::Relu2 { x, y }, 6usize)
+        }
+    };
+    let Node {
+        op: Operation::Linear(down @ Linear::MoeSelect { .. }),
+        ..
+    } = nodes.get(idx)?
+    else {
+        return None;
+    };
+    let Node {
+        op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
+        ..
+    } = nodes.get(idx + 1)?
+    else {
+        return None;
+    };
+    let rest = &nodes[idx + 2..];
+    if rest.is_empty() {
+        Some((select, glu, down, sum, None))
+    } else {
+        decode_moe_sigmoid_gate_add(rest).map(|ga| (select, glu, down, sum, Some(ga)))
     }
 }
 
@@ -2402,65 +2543,58 @@ fn match_moe_experts(
     nodes: &[Node],
 ) -> Option<(
     &Linear,
-    &Linear,
+    GluOrRelu2<'_>,
     &Linear,
     Option<&Elemwise>,
     &Linear,
-    Option<&Linear>,
+    Option<MoeGateAddSpec>,
 )> {
     if let Some((s, g, d, sum, ga)) = match_moe_4_or_5(nodes) {
         return Some((s, g, d, None, sum, ga));
     }
-    match nodes {
-        [
-            Node {
-                op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(glu @ Linear::Glu { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Elemwise(norm @ Elemwise::NormGate { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                ..
-            },
-        ] => Some((select, glu, down, Some(norm), sum, None)),
-        [
-            Node {
-                op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(glu @ Linear::Glu { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Elemwise(norm @ Elemwise::NormGate { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                ..
-            },
-            Node {
-                op: Operation::Linear(gate_add @ Linear::MoeSigmoidGateAdd { .. }),
-                ..
-            },
-        ] => Some((select, glu, down, Some(norm), sum, Some(gate_add))),
-        _ => None,
+    let Node {
+        op: Operation::Linear(select @ Linear::MoeSelect { .. }),
+        ..
+    } = nodes.first()?
+    else {
+        return None;
+    };
+    let (glu, idx) = match nodes.get(1) {
+        Some(Node {
+            op: Operation::Linear(glu @ Linear::Glu { .. }),
+            ..
+        }) => (GluOrRelu2::Glu(glu), 2usize),
+        _ => {
+            let (x, y) = decode_relu2(nodes.get(1..6)?)?;
+            (GluOrRelu2::Relu2 { x, y }, 6usize)
+        }
+    };
+    let Node {
+        op: Operation::Linear(down @ Linear::MoeSelect { .. }),
+        ..
+    } = nodes.get(idx)?
+    else {
+        return None;
+    };
+    let Node {
+        op: Operation::Elemwise(norm @ Elemwise::NormGate { .. }),
+        ..
+    } = nodes.get(idx + 1)?
+    else {
+        return None;
+    };
+    let Node {
+        op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
+        ..
+    } = nodes.get(idx + 2)?
+    else {
+        return None;
+    };
+    let rest = &nodes[idx + 3..];
+    if rest.is_empty() {
+        Some((select, glu, down, Some(norm), sum, None))
+    } else {
+        decode_moe_sigmoid_gate_add(rest).map(|ga| (select, glu, down, Some(norm), sum, Some(ga)))
     }
 }
 

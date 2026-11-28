@@ -177,10 +177,6 @@ impl Body<'_, '_> {
         outs: &[poem_ir::ValueId],
     ) -> R<()> {
         match node {
-            // a shared expert's gated add: a root op as an elementwise one is
-            Operation::Linear(Linear::MoeSigmoidGateAdd { .. }) => self.elementwise(op, acts, outs),
-            // a non-gated activation (relu²): a root op as an elementwise one is
-            Operation::Linear(Linear::Relu2 { .. }) => self.elementwise(op, acts, outs),
             // every elementwise op is a root op (whether it prints is the unit lowering's question)
             Operation::Elemwise(_) => self.elementwise(op, acts, outs),
             // the head's logits: a matvec as any other, over the vocabulary's rows

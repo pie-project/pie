@@ -1547,27 +1547,6 @@ impl Run<'_> {
                 let rows = w.rows;
                 self.put(y, rows, out)
             }
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => {
-                let (r, s, g) = (
-                    self.floats(routed)?,
-                    self.floats(shared)?,
-                    self.floats(gate)?,
-                );
-                let mut out = Vec::with_capacity(r.v.len());
-                for t in 0..r.rows {
-                    for c in 0..r.width {
-                        let gv = if g.width == 1 { g.v[t] } else { g.row(t)[c] };
-                        out.push(r.row(t)[c] + sigmoid(gv) * s.row(t)[c]);
-                    }
-                }
-                let rows = r.rows;
-                self.put(y, rows, out)
-            }
             _ => Err(format!("`{}` has no host forward", Operands::name(op))),
         }
     }

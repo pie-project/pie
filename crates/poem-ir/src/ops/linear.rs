@@ -116,13 +116,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    /// `relu(x)^2` (Nemotron-H's ungated experts).
-    Relu2 {
-        #[input]
-        x: ValueId,
-        #[output]
-        y: ValueId,
-    },
     RelBias {
         #[input]
         x: ValueId,
@@ -219,16 +212,6 @@ pub enum Linear {
         routes: ValueId,
         #[input(F32)]
         weights: ValueId,
-        #[output]
-        y: ValueId,
-    },
-    MoeSigmoidGateAdd {
-        #[input]
-        routed: ValueId,
-        #[input]
-        shared: ValueId,
-        #[input]
-        gate: ValueId,
         #[output]
         y: ValueId,
     },

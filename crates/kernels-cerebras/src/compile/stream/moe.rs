@@ -145,14 +145,39 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     };
     let (x, b1, y1) = select(s1);
     // the experts' activation over their gate | up rows (one bank, its halves), or over a gate
-    // and an up selected apart (a bank each), or a non-gated one over the up alone
-    let relu2 = after(&|op| matches!(op, Operation::Linear(Linear::Relu2 { x, .. }) if *x == y1));
-    let (act_node, a, mut i, gate_half, mut up_half, s_up, act) = if let Some(rn) = relu2 {
-        let Operation::Linear(Linear::Relu2 { y: a, .. }) = &trace.nodes[rn as usize].op else {
-            unreachable!()
+    // and an up selected apart (a bank each), or a non-gated relu^2 over the up alone
+    let relu2_seq = || -> Option<(Vec<u32>, ValueId)> {
+        let c0 = after(&|op| matches!(op, Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }) if *x == y1))?;
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { y: xf, .. }) = &trace.nodes[c0 as usize].op else {
+            return None;
         };
+        let fill = after(&|op| {
+            matches!(op, Operation::Elemwise(poem_ir::Elemwise::Fill { like, value, width: 1, .. }) if *like == *xf && *value == 0.0)
+        })?;
+        let Operation::Elemwise(poem_ir::Elemwise::Fill { y: zero, .. }) = &trace.nodes[fill as usize].op else {
+            return None;
+        };
+        let max_n = after(&|op| {
+            matches!(op, Operation::Elemwise(poem_ir::Elemwise::Binary { x, y, op: poem_ir::BinaryOp::Max, .. }) if *x == *xf && *y == *zero)
+        })?;
+        let Operation::Elemwise(poem_ir::Elemwise::Binary { z: r, .. }) = &trace.nodes[max_n as usize].op else {
+            return None;
+        };
+        let mul_n = after(&|op| {
+            matches!(op, Operation::Elemwise(poem_ir::Elemwise::Binary { x, y, op: poem_ir::BinaryOp::Mul, .. }) if *x == *r && *y == *r)
+        })?;
+        let Operation::Elemwise(poem_ir::Elemwise::Binary { z: sq, .. }) = &trace.nodes[mul_n as usize].op else {
+            return None;
+        };
+        let c1 = after(&|op| matches!(op, Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }) if *x == *sq))?;
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { y: a, .. }) = &trace.nodes[c1 as usize].op else {
+            return None;
+        };
+        Some((vec![c0, fill, max_n, mul_n, c1], *a))
+    };
+    let (act_nodes, a, mut i, gate_half, mut up_half, s_up, act) = if let Some((rnodes, a)) = relu2_seq() {
         // (its width the down bank's [E, H, I] last, below)
-        (rn, *a, 0, None, (b1, 0, 0), None, Act::Relu2)
+        (rnodes, a, 0, None, (b1, 0, 0), None, Act::Relu2)
     } else {
         let glu = after(&|op| {
             matches!(op, Operation::Linear(Linear::Glu { packed, gate, up, weights: None,
@@ -190,7 +215,7 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
             poem_ir::GluAct::GegluTanh => Act::GeluTanh,
             a => return Err(refuse(&format!("activates its experts by {a:?}"))),
         };
-        (glu, *a, i, Some(gate_half), up_half, s_up, act)
+        (vec![glu], *a, i, Some(gate_half), up_half, s_up, act)
     };
     let s2 = after(&|op| {
         plain(op, *routes)
@@ -217,7 +242,8 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     };
     let mut nodes = vec![node, s1];
     nodes.extend(s_up);
-    nodes.extend([act_node, s2, comb]);
+    nodes.extend(act_nodes);
+    nodes.extend([s2, comb]);
     Ok(Group {
         route: node,
         nodes,

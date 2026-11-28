@@ -539,10 +539,7 @@ impl Reader<'_> {
 fn rooted(op: &Operation) -> bool {
     matches!(
         op,
-        Operation::Elemwise(_)
-            | Operation::Linear(
-                Linear::Glu { .. } | Linear::MoeSigmoidGateAdd { .. } | Linear::Relu2 { .. }
-            )
+        Operation::Elemwise(_) | Operation::Linear(Linear::Glu { .. })
     )
 }
 

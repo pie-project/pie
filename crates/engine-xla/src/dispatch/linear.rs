@@ -21,12 +21,6 @@ impl DispatchLinear for Run<'_> {
 impl Run<'_> {
     fn linear(&mut self, op: &Linear) -> Result<(), kernels_xla::Error> {
         match op {
-            Linear::Relu2 { x, y } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
-                l.land(o_y, v)
-            }),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             Linear::Matmul {
@@ -869,25 +863,6 @@ impl Run<'_> {
                 let o_y = self.tensor(*y);
                 let v =
                     linear::moe::bias_sum(l.f(), x_v, bias_v, routes_v, weights_v, o_y.landing())?;
-                l.land(o_y, v)
-            }),
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let routed_v = l.read(self.tensor(*routed))?;
-                let shared_v = l.read(self.tensor(*shared))?;
-                let gate_v = l.read(self.tensor(*gate))?;
-                let o_y = self.tensor(*y);
-                let v = linear::moe::sigmoid_gate_add(
-                    l.f(),
-                    routed_v,
-                    shared_v,
-                    gate_v,
-                    o_y.landing(),
-                )?;
                 l.land(o_y, v)
             }),
         }

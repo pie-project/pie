@@ -109,6 +109,8 @@ pub fn all() -> Vec<Rule> {
         index_rope(),
         gate_sigmoid_mul(),
         hadamard(),
+        relu2(),
+        moe_sigmoid_gate_add(),
         res_blend_rmsnorm(),
         lse_sink(),
     ]
@@ -310,6 +312,35 @@ pub fn gate_sigmoid_mul() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.gate_sigmoid_mul", [plain, heads])
+}
+
+#[must_use]
+pub fn relu2() -> Rule {
+    let pattern = template(|p| {
+        let x = p.rows("x", W);
+        let y = linear::relu2(&x);
+        p.export("y", &y);
+    });
+    Rule::new("fused.relu2", [pattern])
+}
+
+#[must_use]
+pub fn moe_sigmoid_gate_add() -> Rule {
+    let scalar = template(|p| {
+        let routed = p.rows("routed", W);
+        let shared = p.rows("shared", W);
+        let gate = p.rows("gate", 1);
+        let y = linear::moe_sigmoid_gate_add(&routed, &shared, &gate);
+        p.export("y", &y);
+    });
+    let wide = template(|p| {
+        let routed = p.rows("routed", W);
+        let shared = p.rows("shared", W);
+        let gate = p.rows("gate", W);
+        let y = linear::moe_sigmoid_gate_add(&routed, &shared, &gate);
+        p.export("y", &y);
+    });
+    Rule::new("fused.moe_sigmoid_gate_add", [scalar, wide])
 }
 
 #[must_use]

@@ -1,6 +1,6 @@
 use kernels_xla::conv;
 use kernels_xla::linear::moe::ExpertGlu;
-use poem_exec::{DispatchConv, DispatchFused, DispatchLinear, DispatchProbe, KernelError};
+use poem_exec::{DispatchConv, DispatchFused, DispatchProbe, KernelError};
 use poem_ir::{Conv, GluAct, GridRule, Linear, Operands, TimePad};
 
 use crate::run::Run;
@@ -883,9 +883,70 @@ impl DispatchFused for Run<'_> {
             self.ctx().scope("fused.matmul_glu");
             return self.glu_gemm(*act, *w, *intermediate, *glu, *y);
         }
-        // MoeExperts: [MoeSelect, Glu, MoeSelect, MoeCombine] (+ optional MoeSigmoidGateAdd)
-        if let Some((select, glu, down, sum, gate_add)) = match nodes {
-            [
+        // Relu2 (5 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: zero }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: poem_ir::BinaryOp::Max, z: r }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: sq }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                ..
+            },
+        ] = nodes
+            && like == xf
+            && *value == 0.0
+            && mx == xf
+            && my == zero
+            && m0 == r
+            && m1 == r
+            && c_in == sq
+        {
+            self.ctx().scope("fused.relu2");
+            crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MoeSigmoidGateAdd (7 nodes)
+        if let Some((routed, shared, gate, y)) = decode_moe_sigmoid_gate_add(nodes) {
+            self.ctx().scope("fused.moe_sigmoid_gate_add");
+            crate::lower::lower(self.ctx(), |l| {
+                let routed_v = l.read(self.tensor(routed))?;
+                let shared_v = l.read(self.tensor(shared))?;
+                let gate_v = l.read(self.tensor(gate))?;
+                let o_y = self.tensor(y);
+                let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                    l.f(),
+                    routed_v,
+                    shared_v,
+                    gate_v,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MoeExperts: [MoeSelect, Glu, MoeSelect, MoeCombine] (+ optional 7-node MoeSigmoidGateAdd)
+        if let Some((select, glu, down, sum, gate_add)) = if nodes.len() == 4 || nodes.len() == 11 {
+            if let [
                 poem_ir::Node {
                     op: Operation::Linear(select @ Linear::MoeSelect { .. }),
                     ..
@@ -902,40 +963,87 @@ impl DispatchFused for Run<'_> {
                     op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
                     ..
                 },
-            ] => Some((select, glu, down, sum, None)),
-            [
-                poem_ir::Node {
-                    op: Operation::Linear(select @ Linear::MoeSelect { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(glu @ Linear::Glu { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(gate_add @ Linear::MoeSigmoidGateAdd { .. }),
-                    ..
-                },
-            ] => Some((select, glu, down, sum, Some(gate_add))),
-            _ => None,
+            ] = &nodes[0..4]
+            {
+                if nodes.len() == 4 {
+                    Some((select, glu, down, sum, None))
+                } else {
+                    decode_moe_sigmoid_gate_add(&nodes[4..11])
+                        .map(|ga| (select, glu, down, sum, Some(ga)))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         } {
             self.ctx().scope("fused.moe_experts");
             if self.moe_experts(select, glu, down, sum)? {
-                if let Some(gate_add) = gate_add {
-                    DispatchLinear::dispatch(self, gate_add)?;
+                if let Some((routed, shared, gate, y)) = gate_add {
+                    crate::lower::lower(self.ctx(), |l| {
+                        let routed_v = l.read(self.tensor(routed))?;
+                        let shared_v = l.read(self.tensor(shared))?;
+                        let gate_v = l.read(self.tensor(gate))?;
+                        let o_y = self.tensor(y);
+                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                            l.f(),
+                            routed_v,
+                            shared_v,
+                            gate_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
                 }
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+
+fn decode_moe_sigmoid_gate_add(
+    nodes: &[poem_ir::Node],
+) -> Option<(poem_ir::ValueId, poem_ir::ValueId, poem_ir::ValueId, poem_ir::ValueId)> {
+    use poem_ir::{BinaryOp, Elemwise, Operation, UnaryOp};
+    let [
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Unary { x: sig_in, op: UnaryOp::Sigmoid, y: sig }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: gs }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: sum }),
+            ..
+        },
+        poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+            ..
+        },
+    ] = nodes
+    else {
+        return None;
+    };
+    if sig_in == gf && m0 == sig && m1 == sf && a0 == rf && a1 == gs && c_in == sum {
+        Some((*routed, *shared, *gate, *y))
+    } else {
+        None
     }
 }
 

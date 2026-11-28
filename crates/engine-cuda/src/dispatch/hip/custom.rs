@@ -132,28 +132,23 @@ impl Run<'_> {
     /// into `y`, with what was held back for it.
     fn shared_gate(
         &self,
-        gate_add: Option<&poem_ir::Linear>,
+        gate_add: Option<crate::dispatch::cover::MoeGateAddSpec>,
         y: ValueId,
         banks: Option<HeldShared>,
         gate_w: Option<HeldGate>,
     ) -> Option<kernels_cuda::linear::moe::SharedGate> {
         match gate_add {
-            Some(&poem_ir::Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y: out,
-            }) if routed == y => Some(kernels_cuda::linear::moe::SharedGate {
-                shared: self.tensor(shared),
-                gate: self.tensor(gate),
-                y: self.tensor(out),
-                banks: banks.filter(|b| b.y == shared).map(|b| {
+            Some(ga) if ga.routed == y => Some(kernels_cuda::linear::moe::SharedGate {
+                shared: self.tensor(ga.shared),
+                gate: self.tensor(ga.gate),
+                y: self.tensor(ga.y),
+                banks: banks.filter(|b| b.y == ga.shared).map(|b| {
                     kernels_cuda::linear::moe::SharedBanks {
                         gate_up: self.tensor(b.gate_up),
                         down: self.tensor(b.down),
                     }
                 }),
-                gate_w: gate_w.filter(|g| g.gate == gate).map(|g| self.tensor(g.w)),
+                gate_w: gate_w.filter(|g| g.gate == ga.gate).map(|g| self.tensor(g.w)),
             }),
             _ => None,
         }
@@ -168,7 +163,7 @@ impl Run<'_> {
     ) -> Option<(
         kernels_cuda::linear::moe::RoutedMlp,
         ValueId,
-        poem_ir::Linear,
+        crate::dispatch::cover::MoeGateAddSpec,
     )> {
         use poem_ir::{Linear, Operands as _, Operation};
         let poem_ir::Def::Op(at) = self.values()[v.0 as usize].def else {
@@ -191,9 +186,18 @@ impl Run<'_> {
         if !self.one_region(at, reader_at as u32) {
             return None;
         }
-        // In non-destructive Cover traces, the MoeSigmoidGateAdd sits at `reader_at`
-        // immediately after `[MoeSelect, Glu, MoeSelect, MoeCombine]`.
-        if reader_at < 4 {
+        // In non-destructive Cover traces, the 7-node moe_sigmoid_gate_add
+        // begins at `ga_start` (`reader_at - 1` for `shared`, `reader_at - 2`
+        // for `gate`), immediately after `[MoeSelect, Glu, MoeSelect, MoeCombine]`.
+        let ga_start = [1usize, 2usize].into_iter().find_map(|off| {
+            let start = reader_at.checked_sub(off)?;
+            let slice = nodes.get(start..start + 7)?;
+            crate::dispatch::cover::decode_moe_sigmoid_gate_add(slice)
+                .filter(|ga| ga.shared == v || ga.gate == v)
+                .map(|ga| (start, ga))
+        })?;
+        let (ga_start, gate_add) = ga_start;
+        if ga_start < 4 {
             return None;
         }
         let [
@@ -219,11 +223,7 @@ impl Run<'_> {
                 op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
                 ..
             },
-            poem_ir::Node {
-                op: Operation::Linear(gate_add @ Linear::MoeSigmoidGateAdd { .. }),
-                ..
-            },
-        ] = &nodes[reader_at - 4..=reader_at]
+        ] = &nodes[ga_start - 4..ga_start]
         else {
             return None;
         };
@@ -231,7 +231,7 @@ impl Run<'_> {
             return None;
         }
         let (p, y) = self.routed_mlp(select, glu, down, sum)?;
-        Some((p, y, gate_add.clone()))
+        Some((p, y, gate_add))
     }
 
     /// Whether the shared expert MLP `act` → `held.y` is held back for the
@@ -245,7 +245,7 @@ impl Run<'_> {
         let Some((p, y, gate_add)) = self.routed_reader(held.y, act) else {
             return false;
         };
-        self.shared_gate(Some(&gate_add), y, Some(held), None)
+        self.shared_gate(Some(gate_add), y, Some(held), None)
             .filter(|s| s.banks.is_some())
             .is_some_and(|s| {
                 kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
@@ -261,7 +261,7 @@ impl Run<'_> {
         let Some((p, y, gate_add)) = self.routed_reader(held.gate, act) else {
             return false;
         };
-        self.shared_gate(Some(&gate_add), y, None, Some(held))
+        self.shared_gate(Some(gate_add), y, None, Some(held))
             .filter(|s| s.gate_w.is_some())
             .is_some_and(|s| {
                 kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
@@ -279,7 +279,7 @@ impl Run<'_> {
         glu: &poem_ir::Linear,
         down: &poem_ir::Linear,
         sum: &poem_ir::Linear,
-        gate_add: Option<&poem_ir::Linear>,
+        gate_add: Option<crate::dispatch::cover::MoeGateAddSpec>,
     ) -> Result<Option<bool>, kernels_cuda::Error> {
         let held = self.shared_mlp.take();
         let held_gate = self.shared_gate_w.take();

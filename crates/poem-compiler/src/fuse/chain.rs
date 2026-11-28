@@ -690,7 +690,7 @@ fn lowers_explicitly(op: &Operation) -> bool {
             }
         ) | Operation::Elemwise(
             Elemwise::RmsnormGated { .. } | Elemwise::RmsnormGatedBy { .. },
-        ) | Operation::Linear(Linear::MoeSigmoidGateAdd { .. } | Linear::Relu2 { .. })
+        )
     )
 }
 
@@ -1296,20 +1296,6 @@ impl Builder {
     pub(super) fn node(&mut self, trace: &Trace, op: &Operation) -> Option<()> {
         match op {
             Operation::Elemwise(e) => self.elemwise(trace, e),
-            // a shared expert gated in: `routed + sigmoid(gate) shared`, the gate a row's one
-            Operation::Linear(Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            }) => {
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let gs = self.push(Op::Binary(Binary::Mul, s, self.get(*shared)?));
-                let out = self.push(Op::Binary(Binary::Add, self.get(*routed)?, gs));
-                self.set(*y, out);
-                Some(())
-            }
             // the row an id picks of the table, a parameter read so
             Operation::Gather(Gather::Embed { table, y, .. }) => {
                 let row = self.part(*table, 0)?;
@@ -1402,12 +1388,6 @@ impl Builder {
                     _ => return None,
                 };
                 let out = self.push(Op::Binary(Binary::Mul, gated, up));
-                self.set(y, out);
-            }
-            Linear::Relu2 { x, y } => {
-                let zero = self.konst(0.0);
-                let r = self.push(Op::Binary(Binary::Max, self.get(x)?, zero));
-                let out = self.push(Op::Binary(Binary::Mul, r, r));
                 self.set(y, out);
             }
             _ => return None,

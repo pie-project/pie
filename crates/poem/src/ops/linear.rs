@@ -179,16 +179,12 @@ pub fn gelu_tanh(x: &Value) -> Value {
 }
 
 pub fn relu2(x: &Value) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Linear::Relu2 {
-            x: x.id(),
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    use crate::ops::elemwise;
+    let xf = elemwise::cast(x, Dtype::F32);
+    let zero = elemwise::fill(&xf, 0.0);
+    let r = elemwise::max(&xf, &zero);
+    let sq = elemwise::mul(&r, &r);
+    elemwise::cast(&sq, x.dtype())
 }
 
 /// A token's `top_k` of `experts`, scored of `logits` as `routing` says:
@@ -379,18 +375,14 @@ pub fn moe_bias_sum(x: &Value, bias: &Weight, routes: &Value, weights: &Value) -
 }
 
 pub fn moe_sigmoid_gate_add(routed: &Value, shared: &Value, gate: &Value) -> Value {
-    let r = routed.rec();
-    let y = r.fresh(routed.ty().clone());
-    r.push(
-        Linear::MoeSigmoidGateAdd {
-            routed: routed.id(),
-            shared: shared.id(),
-            gate: gate.id(),
-            y: y.id(),
-        },
-        &[routed, shared, gate],
-    );
-    y
+    use crate::ops::elemwise;
+    let rf = elemwise::cast(routed, Dtype::F32);
+    let sf = elemwise::cast(shared, Dtype::F32);
+    let gf = elemwise::cast(gate, Dtype::F32);
+    let sig = elemwise::sigmoid(&gf);
+    let gs = elemwise::mul(&sig, &sf);
+    let sum = elemwise::add(&rf, &gs);
+    elemwise::cast(&sum, routed.dtype())
 }
 
 pub fn lora_correct(

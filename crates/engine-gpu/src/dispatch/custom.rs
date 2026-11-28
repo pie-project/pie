@@ -772,6 +772,54 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // MoeSigmoidGateAdd (7 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary { x: sig_in, op: poem_ir::UnaryOp::Sigmoid, y: sig }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: gs }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                ..
+            },
+        ] = nodes
+            && sig_in == gf
+            && m0 == sig
+            && m1 == sf
+            && a0 == rf
+            && a1 == gs
+            && c_in == sum
+        {
+            kernels_slang::linear::moe::combine::sigmoid_gate_add(
+                self.ctx,
+                self.tensor(*routed),
+                self.tensor(*shared),
+                self.tensor(*gate),
+                self.tensor(*y),
+            )
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

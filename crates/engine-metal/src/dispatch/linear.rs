@@ -582,9 +582,6 @@ impl Run<'_> {
             return Ok(());
         }
         match op {
-            Linear::Relu2 { x, y } => {
-                linear::mlp::relu2(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
-            }
             Linear::Matmul {
                 act,
                 w,
@@ -1301,21 +1298,6 @@ impl Run<'_> {
                 self.tensor(*bias)?,
                 self.tensor(*routes)?,
                 self.tensor(*weights)?,
-                self.tensor(*y)?,
-            ),
-            // The register chain's rooms hold the routes' rows, the shared
-            // expert's and its gate.
-            Linear::MoeSigmoidGateAdd { y, .. } if self.tiles_gate_add(*y)? => Ok(()),
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => linear::moe::sigmoid_gate_add(
-                self.ctx(),
-                self.tensor(*routed)?,
-                self.tensor(*shared)?,
-                self.tensor(*gate)?,
                 self.tensor(*y)?,
             ),
         }

@@ -576,12 +576,7 @@ fn joins(trace: &Trace, run: &[u32], node: u32, product: &Product) -> bool {
         dim: product.dim,
         width: u64::from(width),
     };
-    match &trace.nodes[node as usize].op {
-        Operation::Linear(Linear::Relu2 { x, y }) => [x, y].iter().all(
-            |v| matches!(chain::form(trace, **v), Some(Form::Rows { dim, width }) if dim == rows.dim && width == rows.width),
-        ),
-        _ => chain::row_of(trace, node) == Some(rows),
-    }
+    chain::row_of(trace, node) == Some(rows)
 }
 
 /// The anchor `run` (the matmul, then its epilogue's ops) lowers to, or

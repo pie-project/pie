@@ -54,7 +54,6 @@ impl<B: Backend> Run<'_, B> {
 
     fn linear(&mut self, op: &Linear) -> Result<(), kernels_slang::Error> {
         match op {
-            Linear::Relu2 { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::Matmul {
                 act,
                 w,
@@ -706,18 +705,6 @@ impl<B: Backend> Run<'_, B> {
                     ),
                 }
             }
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => kernels_slang::linear::moe::combine::sigmoid_gate_add(
-                self.ctx,
-                self.tensor(*routed),
-                self.tensor(*shared),
-                self.tensor(*gate),
-                self.tensor(*y),
-            ),
         }
     }
 }

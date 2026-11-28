@@ -1014,25 +1014,72 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        let Operation::Linear(Linear::MoeSigmoidGateAdd {
-            routed,
-            shared,
-            gate: gated,
-            y: out,
+        let Operation::Elemwise(poem_ir::Elemwise::Cast {
+            x: routed, y: rf,
         }) = &at(next + 1)?.op
         else {
             return None;
         };
-        let add = fold_at + next + 1;
+        let Operation::Elemwise(poem_ir::Elemwise::Cast {
+            x: shared, y: sf,
+        }) = &at(next + 2)?.op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(poem_ir::Elemwise::Cast {
+            x: gated, y: gf,
+        }) = &at(next + 3)?.op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(poem_ir::Elemwise::Unary {
+            x: sig_in,
+            op: poem_ir::UnaryOp::Sigmoid,
+            y: sig,
+        }) = &at(next + 4)?.op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(poem_ir::Elemwise::Binary {
+            x: m0,
+            y: m1,
+            op: poem_ir::BinaryOp::Mul,
+            z: gs,
+        }) = &at(next + 5)?.op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(poem_ir::Elemwise::Binary {
+            x: a0,
+            y: a1,
+            op: poem_ir::BinaryOp::Add,
+            z: sum,
+        }) = &at(next + 6)?.op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(poem_ir::Elemwise::Cast {
+            x: c_in,
+            y: out,
+        }) = &at(next + 7)?.op
+        else {
+            return None;
+        };
+        if sig_in != gf || m0 != sig || m1 != sf || a0 != rf || a1 != gs || c_in != sum {
+            return None;
+        }
+        let add0 = fold_at + next + 1;
+        let add1 = fold_at + next + 2;
+        let add2 = fold_at + next + 3;
         if act != x
             || *gate_act != x
             || intermediate != inter
             || *routed != folded
             || *shared != y
             || gated != gate
-            || [folded, y, *gate]
-                .iter()
-                .any(|v| self.readers_of(*v) != [add])
+            || self.readers_of(folded) != [add0]
+            || self.readers_of(y) != [add1]
+            || self.readers_of(*gate) != [add2]
         {
             return None;
         }

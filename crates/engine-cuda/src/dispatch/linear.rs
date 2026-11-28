@@ -588,10 +588,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::Relu2 { x, y } => {
-                let fan = self.plane_fan(*y);
-                linear::glu::relu2(self.ctx(), self.tensor(*x), fan, &mut self.tensor(*y))
-            }
             Linear::Glu {
                 packed: Some(packed),
                 intermediate,
@@ -1144,26 +1140,41 @@ impl Run<'_> {
                 &mut self.tensor(*y_out),
                 self.segments(),
             ),
-            Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y,
-            } => linear::moe::sigmoid_gate_add(
-                self.ctx(),
-                self.tensor(*routed),
-                self.tensor(*shared),
-                self.tensor(*gate),
-                &mut self.tensor(*y),
-            ),
         }
+    }
+
+    pub(super) fn relu2_op(
+        &mut self,
+        x: ValueId,
+        y: ValueId,
+    ) -> Result<(), kernels_cuda::Error> {
+        let fan = self.plane_fan(y);
+        linear::glu::relu2(self.ctx(), self.tensor(x), fan, &mut self.tensor(y))
+    }
+
+    pub(super) fn moe_sigmoid_gate_add_op(
+        &mut self,
+        ga: super::cover::MoeGateAddSpec,
+    ) -> Result<(), kernels_cuda::Error> {
+        linear::moe::sigmoid_gate_add(
+            self.ctx(),
+            self.tensor(ga.routed),
+            self.tensor(ga.shared),
+            self.tensor(ga.gate),
+            &mut self.tensor(ga.y),
+        )
     }
 
     /// A gate-up select and its GLU as one grouped tcgen05 GEMM, the GLU in
     /// its epilogue (a bf16 bank, or an mxfp4 one, biased or not), when the
     /// fire takes it; `false` leaves the two to run apart.
     #[cfg(feature = "cuda")]
-    pub(super) fn select_glu(&mut self, select: &Linear, glu: &Linear) -> Result<bool, kernels_cuda::Error> {
+    pub(super) fn select_glu(
+        &mut self,
+        select: &Linear,
+        glu: super::cover::GluOrRelu2<'_>,
+    ) -> Result<bool, kernels_cuda::Error> {
+        use super::cover::GluOrRelu2;
         use linear::gemm_sm100::Glu;
         // A wide W8A8 fire on an MXFP4 bank's fp8b128 copy (`kernel.moe.mxfp4_fp8_from`)
         // off tcgen05: its SwiGLU in the select's epilogue.
@@ -1178,7 +1189,7 @@ impl Run<'_> {
                 quant: Some(ActQuant::E4m3 { gran: 32 | 128 }),
                 ..
             },
-            Linear::Glu {
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 gate: None,
@@ -1186,7 +1197,7 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            },
+            }),
         ) = (select, glu)
             && sy == packed
             && !linear::gemm_sm100::supported()
@@ -1210,7 +1221,7 @@ impl Run<'_> {
                 );
             }
         }
-        if let Linear::Relu2 { x: packed, y } = *glu {
+        if let GluOrRelu2::Relu2 { x: packed, y } = glu {
             let Some((x, routes, sy, linear::moe::GluBank::Bf16(bank), experts)) =
                 self.routed_bank(select)
             else {
@@ -1239,6 +1250,9 @@ impl Run<'_> {
                 experts,
             );
         }
+        let GluOrRelu2::Glu(glu) = glu else {
+            return Ok(false);
+        };
         // The profile first: a tcgen05 device with its grouped GEMM off resolves nothing.
         if linear::gemm_sm100::supported() && !self.ctx().tuning().moe_tc5() {
             return Ok(false);
@@ -1523,12 +1537,13 @@ impl Run<'_> {
     pub(super) fn moe_experts_or_fallback(
         &mut self,
         select: &Linear,
-        glu: &Linear,
+        glu: super::cover::GluOrRelu2<'_>,
         down: &Linear,
         norm: Option<&poem_ir::Elemwise>,
         sum: &Linear,
-        gate_add: Option<&Linear>,
+        gate_add: Option<super::cover::MoeGateAddSpec>,
     ) -> Result<(), kernels_cuda::Error> {
+        use super::cover::GluOrRelu2;
         if self.moe_experts(select, glu, down, norm, sum, gate_add)? {
             return Ok(());
         }
@@ -1538,7 +1553,7 @@ impl Run<'_> {
         );
         let read_back = match (glu, down) {
             (
-                Linear::Glu {
+                GluOrRelu2::Glu(Linear::Glu {
                     y: rows,
                     packed: Some(_),
                     gate: None,
@@ -1546,7 +1561,7 @@ impl Run<'_> {
                     limit: Some(_),
                     act: poem_ir::GluAct::Swiglu,
                     ..
-                },
+                }),
                 Linear::MoeSelect {
                     x,
                     quant: Some(ActQuant::E4m3 { gran: 128 }),
@@ -1561,7 +1576,10 @@ impl Run<'_> {
             let run_pair = |me: &mut Self| -> Result<(), kernels_cuda::Error> {
                 if !me.select_glu(select, glu)? {
                     me.linear(select)?;
-                    me.linear(glu)?;
+                    match glu {
+                        GluOrRelu2::Glu(op) => me.linear(op)?,
+                        GluOrRelu2::Relu2 { x, y } => me.relu2_op(x, y)?,
+                    }
                 }
                 Ok(())
             };
@@ -1581,20 +1599,22 @@ impl Run<'_> {
         }
         self.linear(sum)?;
         match gate_add {
-            Some(gate_add) => self.linear(gate_add),
+            Some(gate_add) => self.moe_sigmoid_gate_add_op(gate_add),
             None => Ok(()),
         }
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn moe_experts(
         &mut self,
         select: &Linear,
-        glu: &Linear,
+        glu: super::cover::GluOrRelu2<'_>,
         down: &Linear,
         norm: Option<&poem_ir::Elemwise>,
         sum: &Linear,
-        gate_add: Option<&Linear>,
+        gate_add: Option<super::cover::MoeGateAddSpec>,
     ) -> Result<bool, kernels_cuda::Error> {
+        use super::cover::GluOrRelu2;
         use linear::gemm_sm100::Glu;
         if !linear::gemm_sm100::supported() || !self.ctx().tuning().moe_tc5() {
             return Ok(false);
@@ -1618,7 +1638,7 @@ impl Run<'_> {
         // DeepSeek's form: the route weights scale the GLU's rows before the
         // down leg, and the routes sum plainly with the shared row added.
         if let (
-            Linear::Glu {
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 intermediate,
                 weights: Some(weights),
@@ -1627,7 +1647,7 @@ impl Run<'_> {
                 gate: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            },
+            }),
             Linear::MoeCombine {
                 routed: summed,
                 shared: Some(shared),
@@ -1664,8 +1684,8 @@ impl Run<'_> {
             let tables = [up_experts, down_experts];
             return linear::moe::experts_weighted_first(self.ctx(), m, shared, &mut out, tables);
         }
-        let (packed, hidden, intermediate, glu) = match *glu {
-            Linear::Glu {
+        let (packed, hidden, intermediate, glu) = match glu {
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1674,8 +1694,8 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => (packed, y, intermediate, Glu::Swiglu),
-            Linear::Glu {
+            }) => (*packed, *y, *intermediate, Glu::Swiglu),
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1684,8 +1704,8 @@ impl Run<'_> {
                 weights: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => (packed, y, intermediate, Glu::SwigluClamp { limit }),
-            Linear::Glu {
+            }) => (*packed, *y, *intermediate, Glu::SwigluClamp { limit: *limit }),
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1694,13 +1714,16 @@ impl Run<'_> {
                 weights: None,
                 act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
                 ..
-            } => (
-                packed,
-                y,
-                intermediate,
-                Glu::SwigluClampAlpha { limit, alpha },
+            }) => (
+                *packed,
+                *y,
+                *intermediate,
+                Glu::SwigluClampAlpha {
+                    limit: *limit,
+                    alpha: *alpha,
+                },
             ),
-            Linear::Glu {
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1709,8 +1732,8 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::GegluTanh,
                 ..
-            } => (packed, y, intermediate, Glu::GegluTanh),
-            Linear::Glu {
+            }) => (*packed, *y, *intermediate, Glu::GegluTanh),
+            GluOrRelu2::Glu(Linear::Glu {
                 packed: Some(packed),
                 y,
                 intermediate,
@@ -1719,16 +1742,16 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Situ { beta, up_cap, .. },
                 ..
-            } => (
-                packed,
-                y,
-                intermediate,
+            }) => (
+                *packed,
+                *y,
+                *intermediate,
                 Glu::Situ {
-                    beta,
+                    beta: *beta,
                     cap: up_cap.unwrap_or(0.0),
                 },
             ),
-            Linear::Relu2 { x, y } => (x, y, self.tensor(y).width, Glu::Relu2),
+            GluOrRelu2::Relu2 { x, y } => (x, y, self.tensor(y).width, Glu::Relu2),
             _ => return Ok(false),
         };
         let Linear::MoeCombine {
@@ -1761,12 +1784,9 @@ impl Run<'_> {
         // Under a gate, the gate-add's row lands, the shared row added.
         let (y, gate) = match gate_add {
             None => (y, None),
-            Some(&Linear::MoeSigmoidGateAdd {
-                routed,
-                shared,
-                gate,
-                y: gated,
-            }) if routed == y => (gated, Some((self.tensor(shared), self.tensor(gate)))),
+            Some(ga) if ga.routed == y => {
+                (ga.y, Some((self.tensor(ga.shared), self.tensor(ga.gate))))
+            }
             Some(_) => return Ok(false),
         };
         let x = self.tensor(x);

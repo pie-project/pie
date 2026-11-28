@@ -27,6 +27,8 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.index_rope"
             | "fused.gate_sigmoid_mul"
             | "fused.hadamard"
+            | "fused.relu2"
+            | "fused.moe_sigmoid_gate_add"
     )
 }
 
@@ -909,6 +911,96 @@ impl DispatchFused for Run<'_> {
                     *theta,
                 )
             });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Relu2 (5 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: zero }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: poem_ir::BinaryOp::Max, z: r }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: sq }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                ..
+            },
+        ] = nodes
+            && like == xf
+            && *value == 0.0
+            && mx == xf
+            && my == zero
+            && m0 == r
+            && m1 == r
+            && c_in == sq
+        {
+            let r = kernels_metal::linear::mlp::relu2(
+                self.ctx(),
+                self.tensor(*x).map_err(crate::error::kernel)?,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // MoeSigmoidGateAdd (7 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Unary { x: sig_in, op: poem_ir::UnaryOp::Sigmoid, y: sig }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: gs }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                ..
+            },
+        ] = nodes
+            && sig_in == gf
+            && m0 == sig
+            && m1 == sf
+            && a0 == rf
+            && a1 == gs
+            && c_in == sum
+        {
+            if self.tiles_gate_add(*y).map_err(crate::error::kernel)? {
+                return Ok(true);
+            }
+            let r = kernels_metal::linear::moe::sigmoid_gate_add(
+                self.ctx(),
+                self.tensor(*routed).map_err(crate::error::kernel)?,
+                self.tensor(*shared).map_err(crate::error::kernel)?,
+                self.tensor(*gate).map_err(crate::error::kernel)?,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
