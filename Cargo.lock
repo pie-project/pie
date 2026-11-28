@@ -290,12 +290,15 @@ dependencies = [
 name = "backend-cpu"
 version = "0.6.0"
 dependencies = [
+ "checkpoint",
  "engine",
  "engine-cpu",
  "pie-eta-ir",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-poem-ir",
  "shard",
+ "ztensor",
 ]
 
 [[package]]
@@ -752,7 +755,9 @@ dependencies = [
 name = "comm"
 version = "0.6.0"
 dependencies = [
+ "libc",
  "pie-poem-ir",
+ "rmp-serde",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

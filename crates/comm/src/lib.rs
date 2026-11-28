@@ -5,18 +5,28 @@
 //! and `thiserror`. Zero GPU SDK dependencies, `#![deny(unsafe_code)]`, and
 //! 100% `wasm32-unknown-unknown`-clean.
 
+pub mod handshake;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host;
 pub mod rebalance;
 pub mod rendezvous;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod watchdog;
 
 use std::collections::HashSet;
 
 use poem_ir::CommId;
 use serde::{Deserialize, Serialize};
 
+pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verify_handshake};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::{HostClient, HostCoordinator, TransportAddr};
 pub use rebalance::{ExpertExchanger, ExpertLoadSnapshot, ExpertMove, RebalancePlan};
 pub use rendezvous::{
     EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use watchdog::{AbortWatchdog, hard_exit};
 
 /// Errors returned by collective, P2P, rendezvous, and rebalance operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
