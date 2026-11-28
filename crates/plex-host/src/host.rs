@@ -127,6 +127,8 @@ pub struct Delta {
     pub replication_workers: ColumnDelta<Prefix, Vec<String>>,
     /// pie's extension: group -> tenants, sorted.
     pub share_groups: ColumnDelta<String, Vec<String>>,
+    /// pie's extension: Tier-1 cluster memory governance directives.
+    pub memory_budgets: ColumnDelta<tables::BudgetTarget, tables::BudgetDirective>,
     /// Processes to end, and why.
     pub terminate: Vec<(String, String)>,
     /// Notes written for the other scope: (writer, subject, name, value).
@@ -939,6 +941,10 @@ impl Host {
         let mut state = self.shared.state.lock().unwrap();
         if state.workers.remove(id).is_some() {
             state.hints.remove(&Subject::Worker(id.to_string()));
+            state.attrs.remove(&Subject::Worker(id.to_string()));
+            if self.shared.tables.lock().unwrap().reap_worker(id) {
+                self.shared.version.fetch_add(1, Ordering::Release);
+            }
             self.shared
                 .push(&mut state, wit::Event::WorkerChanged(id.to_string()));
         }
@@ -1167,6 +1173,26 @@ impl Host {
         column(&mut out, tables::SHARE_GROUPS, d.share_groups, id, |v| {
             json!(v)
         });
+        column(
+            &mut out,
+            tables::MEMORY_BUDGETS,
+            d.memory_budgets,
+            |k| {
+                let scope = match &k.scope {
+                    tables::BudgetScope::All => json!("all"),
+                    tables::BudgetScope::Shard(s) => json!({"shard": s}),
+                    tables::BudgetScope::Node(n) => json!({"node": n}),
+                };
+                json!({"worker": k.worker, "scope": scope})
+            },
+            |v| {
+                json!({
+                    "device_bytes": v.device_bytes,
+                    "yield_ratio": v.yield_ratio,
+                    "lease_ms": v.lease_ms,
+                })
+            },
+        );
         if !d.terminate.is_empty() {
             out.insert("terminate".into(), json!(d.terminate));
         }
@@ -1213,6 +1239,7 @@ impl Host {
             placement_helpers: take(&mut t.placement_helpers),
             replication_workers: take(&mut t.replication_workers),
             share_groups: take(&mut t.share_groups),
+            memory_budgets: take(&mut t.memory_budgets),
             terminate: std::mem::take(&mut t.terminate),
             notes: std::mem::take(&mut t.notes_out),
         }

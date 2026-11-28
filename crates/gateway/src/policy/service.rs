@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use client_api::{ClientMessage, Props};
 use fabric::control::{
-    GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder, ShareGrants,
+    BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder,
+    ShareGrants,
 };
 use ids::{GatewayId, ReqId, WorkerId};
 use tokio::sync::{Notify, mpsc, watch};
@@ -73,6 +74,7 @@ struct Shared {
     /// The cluster's share grants as last decided, and the version each
     /// linked worker was last sent.
     grants: Mutex<(ShareGrants, HashMap<WorkerId, u64>)>,
+    budgets: Mutex<(BudgetDirectives, HashMap<WorkerId, u64>)>,
 }
 
 #[derive(Default)]
@@ -156,6 +158,7 @@ impl Cluster {
             changed: Notify::new(),
             told: Mutex::default(),
             grants: Mutex::default(),
+            budgets: Mutex::default(),
         });
         let (events, mut rx) = mpsc::unbounded_channel::<ProcessEvent>();
         let workers = events.clone();
@@ -191,6 +194,7 @@ impl Cluster {
                         connected.borrow_and_update().iter().copied().collect();
                     told.told.lock().unwrap().workers = now.clone();
                     push_grants(&told, &linked_fleet);
+                    push_budgets(&told, &linked_fleet);
                     if workers.send(ProcessEvent::Workers(now)).is_err()
                         || connected.changed().await.is_err()
                     {
@@ -492,6 +496,8 @@ fn apply(shared: &Shared, view: GatewayDecisions, fleet: &crate::worker::WorkerR
     drop(acted);
     shared.grants.lock().unwrap().0 = view.share;
     push_grants(shared, fleet);
+    shared.budgets.lock().unwrap().0 = view.budgets;
+    push_budgets(shared, fleet);
     move_misplaced(shared);
     shared.heard.send_replace(view.heard);
     shared.changed.notify_waiters();
@@ -522,6 +528,36 @@ fn push_grants(shared: &Shared, fleet: &crate::worker::WorkerRegistry) {
             let version = table.version;
             if let Err(error) = client.share_groups(tarpc::context::current(), table).await {
                 tracing::warn!(%worker, version, %error, "share grants not delivered");
+            }
+        });
+    }
+}
+
+/// Pushes versioned `memory-budgets` directives to each linked worker.
+fn push_budgets(shared: &Shared, fleet: &crate::worker::WorkerRegistry) {
+    let linked = shared.told.lock().unwrap().workers.clone();
+    let mut budgets = shared.budgets.lock().unwrap();
+    let (table, sent) = &mut *budgets;
+    sent.retain(|worker, _| linked.contains(worker));
+    if table.version == 0 {
+        return;
+    }
+    for worker in linked {
+        if sent.get(&worker) == Some(&table.version) {
+            continue;
+        }
+        let Some(client) = fleet.client(worker) else {
+            continue;
+        };
+        sent.insert(worker, table.version);
+        let table = table.clone();
+        tokio::spawn(async move {
+            let version = table.version;
+            if let Err(error) = client
+                .memory_budgets(tarpc::context::current(), table)
+                .await
+            {
+                tracing::warn!(%worker, version, %error, "memory budgets not delivered");
             }
         });
     }

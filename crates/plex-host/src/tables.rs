@@ -254,6 +254,29 @@ pub enum Value {
     Text(String),
 }
 
+/// Scope of a `pie:plex-ext/memory-budgets` directive.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BudgetScope {
+    All,
+    Shard(u32),
+    Node(String),
+}
+
+/// Row key of `pie:plex-ext/memory-budgets`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BudgetTarget {
+    pub worker: String,
+    pub scope: BudgetScope,
+}
+
+/// Row value of `pie:plex-ext/memory-budgets`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudgetDirective {
+    pub device_bytes: Option<u64>,
+    pub yield_ratio: f32,
+    pub lease_ms: u64,
+}
+
 /// The names of the columns, as a policy imports them.
 pub const SCHEDULE_PRIORITY: &str = "plex:schedule/priority";
 pub const SCHEDULE_HOLD: &str = "plex:schedule/hold";
@@ -265,8 +288,10 @@ pub const REPLICATION_WORKERS: &str = "plex:replication/workers";
 pub const TERMINATE: &str = "plex:core/terminate";
 /// pie's extension (`wit-ext/`, `EXTENSION.md`): cross-tenant share grants.
 pub const SHARE_GROUPS: &str = "pie:plex-ext/share-groups";
+/// pie's extension (`wit-ext/budget.wit`): Tier-1 cluster memory governance.
+pub const MEMORY_BUDGETS: &str = "pie:plex-ext/memory-budgets";
 
-pub const COLUMNS: [&str; 8] = [
+pub const COLUMNS: [&str; 9] = [
     SCHEDULE_PRIORITY,
     SCHEDULE_HOLD,
     RETENTION_PRIORITY,
@@ -275,6 +300,7 @@ pub const COLUMNS: [&str; 8] = [
     PLACEMENT_HELPERS,
     REPLICATION_WORKERS,
     SHARE_GROUPS,
+    MEMORY_BUDGETS,
 ];
 
 /// Every column, and what policies have said beside them.
@@ -289,6 +315,8 @@ pub struct Tables {
     pub replication_workers: Column<Prefix, Vec<String>>,
     /// Group -> tenants, sorted (`pie:plex-ext/share-groups`).
     pub share_groups: Column<String, Vec<String>>,
+    /// `(worker, scope)` -> budget directive (`pie:plex-ext/memory-budgets`).
+    pub memory_budgets: Column<BudgetTarget, BudgetDirective>,
     /// Notes, by subject, then by (writer, name).
     pub notes: HashMap<Subject, HashMap<(String, String), Value>>,
     /// Processes to end, and why, until the port takes them.
@@ -309,6 +337,7 @@ pub struct Staged {
     pub placement_helpers: Stage<String, Vec<String>>,
     pub replication_workers: Stage<Prefix, Vec<String>>,
     pub share_groups: Stage<String, Vec<String>>,
+    pub memory_budgets: Stage<BudgetTarget, BudgetDirective>,
     /// A note set (some) or deleted (none), in order.
     pub notes: Vec<(Subject, String, Option<Value>)>,
     pub terminate: Vec<(String, String)>,
@@ -328,6 +357,7 @@ impl Tables {
         any |= self.placement_helpers.commit(staged.placement_helpers);
         any |= self.replication_workers.commit(staged.replication_workers);
         any |= self.share_groups.commit(staged.share_groups);
+        any |= self.memory_budgets.commit(staged.memory_budgets);
         for (subject, name, value) in staged.notes {
             let key = (writer.to_string(), name.clone());
             let changed = match &value {
@@ -369,6 +399,7 @@ impl Tables {
                 PLACEMENT_HELPERS => self.placement_helpers.withdraw(),
                 REPLICATION_WORKERS => self.replication_workers.withdraw(),
                 SHARE_GROUPS => self.share_groups.withdraw(),
+                MEMORY_BUDGETS => self.memory_budgets.withdraw(),
                 _ => false,
             };
         }
@@ -388,5 +419,73 @@ impl Tables {
         self.retention_priority.reap(|k| k.0 == id)
             | self.retention_tiers.reap(|k| k.0 == id)
             | self.replication_workers.reap(|k| k.0 == id)
+    }
+
+    /// Reaps all notes and `memory-budgets` rows targeting a departed worker.
+    pub fn reap_worker(&mut self, id: &str) -> bool {
+        self.notes.remove(&Subject::Worker(id.to_string()));
+        self.memory_budgets.reap(|k| k.worker == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_budgets_commit_reap_worker_and_withdraw_fail_closed() {
+        let mut tables = Tables::default();
+        let mut staged = Staged::default();
+        let t1_all = BudgetTarget {
+            worker: "rt:1".into(),
+            scope: BudgetScope::All,
+        };
+        let t1_shard = BudgetTarget {
+            worker: "rt:1".into(),
+            scope: BudgetScope::Shard(0),
+        };
+        let t2_all = BudgetTarget {
+            worker: "rt:2".into(),
+            scope: BudgetScope::All,
+        };
+        let d1 = BudgetDirective {
+            device_bytes: Some(12 << 30),
+            yield_ratio: 0.25,
+            lease_ms: 5_000,
+        };
+        let d2 = BudgetDirective {
+            device_bytes: Some(8 << 30),
+            yield_ratio: 0.5,
+            lease_ms: 5_000,
+        };
+        staged.memory_budgets.set(t1_all.clone(), d1);
+        staged.memory_budgets.set(t1_shard.clone(), d1);
+        staged.memory_budgets.set(t2_all.clone(), d2);
+        staged.memory_budgets.set_default(d2);
+        staged
+            .notes
+            .push((Subject::Worker("rt:1".into()), "k".into(), Some(Value::Int(1))));
+
+        assert!(tables.commit("gov", staged));
+        assert_eq!(tables.memory_budgets.rows.len(), 3);
+        assert_eq!(tables.memory_budgets.default, Some(d2));
+        tables.memory_budgets.changed.clear();
+        tables.memory_budgets.default_changed = false;
+
+        // Reaping departed worker rt:1 removes all its scopes and notes, leaving rt:2 intact.
+        assert!(tables.reap_worker("rt:1"));
+        assert!(!tables.memory_budgets.rows.contains_key(&t1_all));
+        assert!(!tables.memory_budgets.rows.contains_key(&t1_shard));
+        assert!(tables.memory_budgets.rows.contains_key(&t2_all));
+        assert_eq!(tables.memory_budgets.changed.get(&t1_all), Some(&None));
+        assert_eq!(tables.memory_budgets.changed.get(&t1_shard), Some(&None));
+        assert!(!tables.notes.contains_key(&Subject::Worker("rt:1".into())));
+
+        // Withdrawing MEMORY_BUDGETS (lease exhaustion / policy unload) clears remaining rows & default.
+        assert!(tables.withdraw(&[MEMORY_BUDGETS.to_string()]));
+        assert!(tables.memory_budgets.rows.is_empty());
+        assert_eq!(tables.memory_budgets.default, None);
+        assert!(tables.memory_budgets.default_changed);
+        assert_eq!(tables.memory_budgets.changed.get(&t2_all), Some(&None));
     }
 }

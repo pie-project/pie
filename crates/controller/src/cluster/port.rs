@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use client_api::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
-    DirectoryView, GatewayDecisions, Health, PlacementView, ProcessEvent, ReplicateOrder, Role,
-    RoutingTable, ShareGrants,
+    BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
+    Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
 };
 use ids::{GatewayId, WorkerId};
 use plex_host::host::{Config, Delta, Host as PlexHost};
@@ -38,6 +38,7 @@ const SUPPORTED: &[&str] = &[
     tables::PLACEMENT_HELPERS,
     tables::REPLICATION_WORKERS,
     tables::SHARE_GROUPS,
+    tables::MEMORY_BUDGETS,
 ];
 
 /// The time one call of a policy may take, and so what one that decides
@@ -129,6 +130,10 @@ struct Tables {
     /// Bumped by every change to the grants. A grant's id is the version
     /// it was made at, so a revoke or a re-grant is a new id everywhere.
     share_version: u64,
+    /// `pie:plex-ext/memory-budgets` rows and default, versioned.
+    budgets: BTreeMap<BudgetTarget, BudgetDirective>,
+    budgets_default: Option<BudgetDirective>,
+    budgets_version: u64,
 }
 
 struct Shared {
@@ -375,6 +380,15 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
             .collect(),
         default: tables.share_default.clone(),
     };
+    let budgets = BudgetDirectives {
+        version: tables.budgets_version,
+        rows: tables
+            .budgets
+            .iter()
+            .map(|(target, directive)| (target.clone(), *directive))
+            .collect(),
+        default: tables.budgets_default,
+    };
     drop(tables);
     let terminated = shared
         .terminated
@@ -403,7 +417,7 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         terminated,
         replicate: if courier { orders(shared) } else { Vec::new() },
         share,
-        budgets: Default::default(),
+        budgets,
     }
 }
 
@@ -944,6 +958,35 @@ impl Port {
             tables.share_version += 1;
             let id = tables.share_version;
             tables.share_default = default.map(|tenants| (tenants, id));
+        }
+        let to_wire_target = |t: tables::BudgetTarget| BudgetTarget {
+            worker: t.worker,
+            scope: match t.scope {
+                tables::BudgetScope::All => BudgetScope::All,
+                tables::BudgetScope::Shard(s) => BudgetScope::Shard(s),
+                tables::BudgetScope::Node(n) => BudgetScope::Node(n),
+            },
+        };
+        let to_wire_directive = |d: tables::BudgetDirective| BudgetDirective {
+            device_bytes: d.device_bytes,
+            yield_ratio: d.yield_ratio,
+            lease_ms: d.lease_ms,
+        };
+        for (target, row) in delta.memory_budgets.rows {
+            tables.budgets_version += 1;
+            let target = to_wire_target(target);
+            match row {
+                Some(directive) => {
+                    tables.budgets.insert(target, to_wire_directive(directive));
+                }
+                None => {
+                    tables.budgets.remove(&target);
+                }
+            }
+        }
+        if let Some(default) = delta.memory_budgets.default {
+            tables.budgets_version += 1;
+            tables.budgets_default = default.map(to_wire_directive);
         }
         for (writer, subject, name, value) in delta.notes {
             tracing::debug!(%writer, subject = %format!("{}/{}", subject.kind(), subject.id()), %name, ?value, "cluster policy note");

@@ -482,6 +482,146 @@ impl pie::plex_ext::share_groups::Host for Ctx {
         Vec::new()
     }
 }
+
+fn from_wit_budget_scope(s: pie::plex_ext::memory_budgets::BudgetScope) -> tables::BudgetScope {
+    match s {
+        pie::plex_ext::memory_budgets::BudgetScope::All => tables::BudgetScope::All,
+        pie::plex_ext::memory_budgets::BudgetScope::Shard(id) => tables::BudgetScope::Shard(id),
+        pie::plex_ext::memory_budgets::BudgetScope::Node(name) => tables::BudgetScope::Node(name),
+    }
+}
+
+fn to_wit_budget_scope(s: &tables::BudgetScope) -> pie::plex_ext::memory_budgets::BudgetScope {
+    match s {
+        tables::BudgetScope::All => pie::plex_ext::memory_budgets::BudgetScope::All,
+        tables::BudgetScope::Shard(id) => pie::plex_ext::memory_budgets::BudgetScope::Shard(*id),
+        tables::BudgetScope::Node(name) => {
+            pie::plex_ext::memory_budgets::BudgetScope::Node(name.clone())
+        }
+    }
+}
+
+fn from_wit_budget_target(
+    t: pie::plex_ext::memory_budgets::BudgetTarget,
+) -> Option<tables::BudgetTarget> {
+    if t.worker.trim().is_empty() {
+        return None;
+    }
+    Some(tables::BudgetTarget {
+        worker: t.worker,
+        scope: from_wit_budget_scope(t.scope),
+    })
+}
+
+fn to_wit_budget_target(t: &tables::BudgetTarget) -> pie::plex_ext::memory_budgets::BudgetTarget {
+    pie::plex_ext::memory_budgets::BudgetTarget {
+        worker: t.worker.clone(),
+        scope: to_wit_budget_scope(&t.scope),
+    }
+}
+
+fn from_wit_budget_directive(
+    d: pie::plex_ext::memory_budgets::BudgetDirective,
+) -> Option<tables::BudgetDirective> {
+    if !d.yield_ratio.is_finite() || !(0.0..=1.0).contains(&d.yield_ratio) {
+        return None;
+    }
+    Some(tables::BudgetDirective {
+        device_bytes: d.device_bytes,
+        yield_ratio: d.yield_ratio,
+        lease_ms: d.lease_ms,
+    })
+}
+
+fn to_wit_budget_directive(
+    d: tables::BudgetDirective,
+) -> pie::plex_ext::memory_budgets::BudgetDirective {
+    pie::plex_ext::memory_budgets::BudgetDirective {
+        device_bytes: d.device_bytes,
+        yield_ratio: d.yield_ratio,
+        lease_ms: d.lease_ms,
+    }
+}
+
+impl pie::plex_ext::memory_budgets::Host for Ctx {
+    fn get(
+        &mut self,
+        target: pie::plex_ext::memory_budgets::BudgetTarget,
+    ) -> Option<pie::plex_ext::memory_budgets::BudgetDirective> {
+        let target = from_wit_budget_target(target)?;
+        let call = self.call();
+        let tables = call.tables.lock().unwrap();
+        call.staged
+            .memory_budgets
+            .get(&tables.memory_budgets, &target)
+            .map(to_wit_budget_directive)
+    }
+
+    fn set(
+        &mut self,
+        target: pie::plex_ext::memory_budgets::BudgetTarget,
+        value: pie::plex_ext::memory_budgets::BudgetDirective,
+    ) -> Result<(), wit::ErrorCode> {
+        self.set_list(vec![(target, value)])
+    }
+
+    fn set_list(
+        &mut self,
+        entries: Vec<(
+            pie::plex_ext::memory_budgets::BudgetTarget,
+            pie::plex_ext::memory_budgets::BudgetDirective,
+        )>,
+    ) -> Result<(), wit::ErrorCode> {
+        let call = self.call();
+        let rows: Vec<(tables::BudgetTarget, tables::BudgetDirective)> = entries
+            .into_iter()
+            .map(|(t, d)| Some((from_wit_budget_target(t)?, from_wit_budget_directive(d)?)))
+            .collect::<Option<_>>()
+            .ok_or(wit::ErrorCode::InvalidArgument)?;
+        let committed = call.tables.lock().unwrap();
+        if call.staged.memory_budgets.len(&committed.memory_budgets) + rows.len() > MAX_ROWS {
+            return Err(wit::ErrorCode::LimitExceeded);
+        }
+        drop(committed);
+        for (target, directive) in rows {
+            call.staged.memory_budgets.set(target, directive);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, target: pie::plex_ext::memory_budgets::BudgetTarget) {
+        if let Some(target) = from_wit_budget_target(target) {
+            self.call().staged.memory_budgets.delete(target);
+        }
+    }
+
+    fn set_default(
+        &mut self,
+        value: pie::plex_ext::memory_budgets::BudgetDirective,
+    ) -> Result<(), wit::ErrorCode> {
+        let directive =
+            from_wit_budget_directive(value).ok_or(wit::ErrorCode::InvalidArgument)?;
+        self.call().staged.memory_budgets.set_default(directive);
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.call().staged.memory_budgets.clear();
+    }
+
+    fn get_refused(
+        &mut self,
+    ) -> Vec<(pie::plex_ext::memory_budgets::BudgetTarget, wit::ErrorCode)> {
+        let call = self.call();
+        let tables = call.tables.lock().unwrap();
+        tables
+            .memory_budgets
+            .refused
+            .iter()
+            .map(|(k, r)| (to_wit_budget_target(k), error(*r)))
+            .collect()
+    }
+}
 impl plex::schedule::types::Host for Ctx {}
 impl plex::retention::types::Host for Ctx {}
 

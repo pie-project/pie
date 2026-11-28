@@ -1,0 +1,346 @@
+//! Tier-1 cluster PLEX `memory-budgets` enactment with fail-closed lease
+//! semantics (Rev 7 §4.2, Phase 3).
+//!
+//! Cluster policies write `pie:plex-ext/memory-budgets` directives pushed via
+//! `WorkerControl::memory_budgets`. Each installed table carries per-row
+//! fail-closed TTL leases (`lease_ms`). Whenever:
+//! - no cluster budget table is installed,
+//! - the matching directive's lease has expired (`now >= expires_at`),
+//! - the policy unloads / withdraws rows (`reap_worker` / `withdraw`), or
+//! - all gateway links drop (`withdraw()`),
+//!
+//! [`effective_at`] reverts deterministically to the worker's static CLI floor
+//! (`--budget-device` / `--yield`, default yield `0.5`) and NEVER returns zero
+//! device capacity (`Some(0)`).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+
+/// Default shared-node static floor yield ratio when not specified via CLI.
+pub const DEFAULT_STATIC_YIELD_RATIO: f32 = 0.5;
+
+/// Default lease duration if a directive specifies `lease_ms == 0`.
+pub const DEFAULT_LEASE_MS: u64 = 15_000;
+
+/// Scope matching a cluster `memory-budgets` directive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BudgetScope {
+    All,
+    Shard(u32),
+    Node(String),
+}
+
+/// Target `(worker, scope)` of one directive row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BudgetTarget {
+    pub worker: String,
+    pub scope: BudgetScope,
+}
+
+/// One cluster `memory-budgets` directive installed from the controller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudgetDirective {
+    pub device_bytes: Option<u64>,
+    pub yield_ratio: f32,
+    pub lease_ms: u64,
+}
+
+/// Static CLI floor (`--budget-device`, `--yield`) that enactment falls back
+/// to fail-closed whenever a lease expires or is withdrawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticFloor {
+    pub device_bytes: Option<u64>,
+    pub yield_ratio: f32,
+}
+
+impl Default for StaticFloor {
+    fn default() -> Self {
+        Self {
+            device_bytes: None,
+            yield_ratio: DEFAULT_STATIC_YIELD_RATIO,
+        }
+    }
+}
+
+/// Resolved effective memory budget at a given instant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveBudget {
+    pub device_bytes: Option<u64>,
+    pub yield_ratio: f32,
+    /// `true` when governed by a live, unexpired cluster policy lease;
+    /// `false` when reverted fail-closed to the static CLI floor.
+    pub leased: bool,
+}
+
+struct LeasedRow {
+    directive: BudgetDirective,
+    expires_at: Instant,
+}
+
+struct Table {
+    version: u64,
+    rows: HashMap<BudgetTarget, LeasedRow>,
+    default: Option<LeasedRow>,
+}
+
+static STATIC_FLOOR: RwLock<StaticFloor> = RwLock::new(StaticFloor {
+    device_bytes: None,
+    yield_ratio: DEFAULT_STATIC_YIELD_RATIO,
+});
+
+static CURRENT: RwLock<Option<Table>> = RwLock::new(None);
+
+/// Configures this worker's static CLI floor (`--budget-device` / `--yield`).
+pub fn set_static_floor(device_bytes: Option<u64>, yield_ratio: f32) {
+    let device_bytes = device_bytes.filter(|&b| b > 0);
+    let yield_ratio = if yield_ratio.is_finite() {
+        yield_ratio.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_STATIC_YIELD_RATIO
+    };
+    *STATIC_FLOOR.write() = StaticFloor {
+        device_bytes,
+        yield_ratio,
+    };
+}
+
+/// Returns the worker's configured static CLI floor.
+pub fn static_floor() -> StaticFloor {
+    *STATIC_FLOOR.read()
+}
+
+fn make_leased_row(directive: BudgetDirective, now: Instant) -> LeasedRow {
+    let ttl_ms = if directive.lease_ms == 0 {
+        DEFAULT_LEASE_MS
+    } else {
+        directive.lease_ms
+    };
+    LeasedRow {
+        directive,
+        expires_at: now + Duration::from_millis(ttl_ms),
+    }
+}
+
+/// Installs a versioned snapshot of cluster `memory-budgets` directives at `now`.
+pub fn install_at(
+    version: u64,
+    rows: Vec<(BudgetTarget, BudgetDirective)>,
+    default: Option<BudgetDirective>,
+    now: Instant,
+) {
+    let mut current = CURRENT.write();
+    if version == 0 || current.as_ref().is_some_and(|t| t.version >= version) {
+        return;
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(target, directive)| (target, make_leased_row(directive, now)))
+        .collect();
+    let default = default.map(|d| make_leased_row(d, now));
+    *current = Some(Table {
+        version,
+        rows,
+        default,
+    });
+    tracing::debug!(version, "memory-budgets directives installed");
+}
+
+/// Installs a versioned snapshot of cluster `memory-budgets` directives at `Instant::now()`.
+pub fn install(
+    version: u64,
+    rows: Vec<(BudgetTarget, BudgetDirective)>,
+    default: Option<BudgetDirective>,
+) {
+    install_at(version, rows, default, Instant::now());
+}
+
+/// Withdraws all active leases (e.g., gateway link lost / policy unloaded),
+/// failing closed to [`static_floor`].
+pub fn withdraw() {
+    if CURRENT.write().take().is_some() {
+        tracing::info!("memory-budgets withdrawn: failing closed to static CLI floor");
+    }
+}
+
+/// Resolves the effective budget for `(worker, shard, node)` at `now`.
+///
+/// Precedence: `Shard(shard)` > `Node(node)` > `All` > `default` > `StaticFloor`.
+/// Fails closed to `StaticFloor` when no table is installed, when the matched
+/// lease has expired (`now >= expires_at`), or if a directive attempts to set
+/// `device_bytes == Some(0)`.
+pub fn effective_at(
+    worker: &str,
+    shard: Option<u32>,
+    node: Option<&str>,
+    now: Instant,
+) -> EffectiveBudget {
+    let floor = *STATIC_FLOOR.read();
+    let fallback = EffectiveBudget {
+        device_bytes: floor.device_bytes,
+        yield_ratio: floor.yield_ratio,
+        leased: false,
+    };
+
+    let current = CURRENT.read();
+    let Some(table) = current.as_ref() else {
+        return fallback;
+    };
+
+    let matched = shard
+        .and_then(|s| {
+            table.rows.get(&BudgetTarget {
+                worker: worker.to_string(),
+                scope: BudgetScope::Shard(s),
+            })
+        })
+        .or_else(|| {
+            node.and_then(|n| {
+                table.rows.get(&BudgetTarget {
+                    worker: worker.to_string(),
+                    scope: BudgetScope::Node(n.to_string()),
+                })
+            })
+        })
+        .or_else(|| {
+            table.rows.get(&BudgetTarget {
+                worker: worker.to_string(),
+                scope: BudgetScope::All,
+            })
+        })
+        .or(table.default.as_ref());
+
+    let Some(row) = matched else {
+        return fallback;
+    };
+    if now >= row.expires_at {
+        return fallback;
+    }
+
+    // Fail-closed safety invariant: never allow a policy lease to collapse capacity to 0.
+    let device_bytes = match row.directive.device_bytes {
+        Some(0) => floor.device_bytes,
+        other => other.or(floor.device_bytes),
+    };
+    let yield_ratio = if row.directive.yield_ratio.is_finite() {
+        row.directive.yield_ratio.clamp(0.0, 1.0)
+    } else {
+        floor.yield_ratio
+    };
+
+    EffectiveBudget {
+        device_bytes,
+        yield_ratio,
+        leased: true,
+    }
+}
+
+/// Resolves the effective budget at `Instant::now()`.
+pub fn effective(worker: &str, shard: Option<u32>, node: Option<&str>) -> EffectiveBudget {
+    effective_at(worker, shard, node, Instant::now())
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_budgets_lease_precedence_expiry_withdrawal_and_zero_guard() {
+        let _lock = TEST_LOCK.lock();
+        withdraw();
+        let floor_bytes = 8u64 << 30;
+        set_static_floor(Some(floor_bytes), 0.5);
+
+        let t0 = Instant::now();
+        // No lease installed -> reverts fail-closed to static CLI floor.
+        let eff = effective_at("rt:1", Some(0), Some("node-a"), t0);
+        assert_eq!(eff.device_bytes, Some(floor_bytes));
+        assert!((eff.yield_ratio - 0.5).abs() < 1e-6);
+        assert!(!eff.leased);
+
+        // Install Shard(0), All, and Default rows with distinct leases.
+        install_at(
+            1,
+            vec![
+                (
+                    BudgetTarget {
+                        worker: "rt:1".into(),
+                        scope: BudgetScope::All,
+                    },
+                    BudgetDirective {
+                        device_bytes: Some(12 << 30),
+                        yield_ratio: 0.25,
+                        lease_ms: 5_000,
+                    },
+                ),
+                (
+                    BudgetTarget {
+                        worker: "rt:1".into(),
+                        scope: BudgetScope::Shard(0),
+                    },
+                    BudgetDirective {
+                        device_bytes: Some(16 << 30),
+                        yield_ratio: 0.10,
+                        lease_ms: 2_000,
+                    },
+                ),
+                (
+                    BudgetTarget {
+                        worker: "rt:2".into(),
+                        scope: BudgetScope::All,
+                    },
+                    BudgetDirective {
+                        device_bytes: Some(0), // zero-capacity attack guarded!
+                        yield_ratio: 0.8,
+                        lease_ms: 5_000,
+                    },
+                ),
+            ],
+            Some(BudgetDirective {
+                device_bytes: Some(6 << 30),
+                yield_ratio: 0.6,
+                lease_ms: 5_000,
+            }),
+            t0,
+        );
+
+        // Shard(0) takes precedence over All.
+        let s0 = effective_at("rt:1", Some(0), None, t0 + Duration::from_millis(500));
+        assert!(s0.leased);
+        assert_eq!(s0.device_bytes, Some(16 << 30));
+        assert!((s0.yield_ratio - 0.10).abs() < 1e-6);
+
+        // Shard(1) falls back to All row for rt:1.
+        let s1 = effective_at("rt:1", Some(1), None, t0 + Duration::from_millis(500));
+        assert!(s1.leased);
+        assert_eq!(s1.device_bytes, Some(12 << 30));
+
+        // Unknown worker uses default row.
+        let other = effective_at("rt:99", None, None, t0 + Duration::from_millis(500));
+        assert!(other.leased);
+        assert_eq!(other.device_bytes, Some(6 << 30));
+
+        // Zero-capacity directive never collapses capacity to 0 (falls back to static floor bytes).
+        let guarded = effective_at("rt:2", None, None, t0 + Duration::from_millis(500));
+        assert_eq!(guarded.device_bytes, Some(floor_bytes));
+
+        // After Shard(0)'s 2000ms lease expires, fails closed cleanly to static CLI floor.
+        let expired = effective_at("rt:1", Some(0), None, t0 + Duration::from_millis(2_001));
+        assert!(!expired.leased);
+        assert_eq!(expired.device_bytes, Some(floor_bytes));
+        assert!((expired.yield_ratio - 0.5).abs() < 1e-6);
+
+        // Gateway link drop / policy unload -> withdraw() fails closed immediately.
+        withdraw();
+        let after_withdraw = effective_at("rt:1", Some(1), None, t0 + Duration::from_millis(500));
+        assert!(!after_withdraw.leased);
+        assert_eq!(after_withdraw.device_bytes, Some(floor_bytes));
+
+        // Restore default floor for test hygiene.
+        set_static_floor(None, DEFAULT_STATIC_YIELD_RATIO);
+    }
+}

@@ -68,11 +68,11 @@ pub mod replication {
     pub use crate::bindings::plex::replication::workers;
 }
 
-/// pie's extension of PLEX 1.1 (`pie:plex-ext`, not part of the 1.1
-/// contract): a cluster policy's cross-tenant share grants. A policy that
-/// imports it loads only on pie.
+/// pie's extensions of PLEX 1.1 (`pie:plex-ext`, not part of the 1.1
+/// contract): cross-tenant share grants and Tier-1 memory governance budgets.
+/// A policy that imports them loads only on pie.
 pub mod ext {
-    pub use crate::bindings::pie::plex_ext::share_groups;
+    pub use crate::bindings::pie::plex_ext::{memory_budgets, share_groups};
 }
 
 /// A length of time, in nanoseconds, as marks are.

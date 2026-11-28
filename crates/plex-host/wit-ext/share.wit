@@ -55,11 +55,14 @@ interface share-groups {
     get-refused: func() -> list<tuple<group, error-code>>;
 }
 
-/// The PLEX 1.1 cluster world and the grant column.
+/// The PLEX 1.1 cluster world and pie's extension columns.
 @since(version = 0.1.0)
 world cluster {
     include plex:policy/cluster@1.1.0;
 
     @since(version = 0.1.0)
     import share-groups;
+
+    @since(version = 0.1.0)
+    import memory-budgets;
 }

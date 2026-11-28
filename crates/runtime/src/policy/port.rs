@@ -123,6 +123,7 @@ pub(crate) fn reset() {
     super::schedule::install(None);
     super::retention::reset();
     super::grants::withdraw();
+    super::budgets::withdraw();
     super::withdraw_published();
 }
 
