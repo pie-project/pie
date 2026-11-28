@@ -327,7 +327,12 @@ impl Engine for Shard {
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::SettleFrame(ticket.id))?;
+        if let ApplyResult::SettledFrame(steps) =
+            self.apply_single(ShardMutation::SettleFrame(ticket.id))?
+            && !steps.is_empty()
+        {
+            ticket.steps = steps;
+        }
         Ok(())
     }
 
@@ -439,10 +444,9 @@ impl Programs for Shard {
     }
 
     fn finish(&mut self, prepared: Prepared) -> Result<ProgramId> {
-        let reg = prepared
-            .0
-            .downcast::<ProgramRegistration>()
-            .map_err(|_| Error::Program("Shard::finish received foreign Prepared payload".into()))?;
+        let reg = prepared.0.downcast::<ProgramRegistration>().map_err(|_| {
+            Error::Program("Shard::finish received foreign Prepared payload".into())
+        })?;
         self.register(&reg)
     }
 
@@ -1050,9 +1054,9 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages } if pages == &[2])));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, ShardEvent::StepSettled { done, .. } if done.frame == FrameId(7))));
+        assert!(events.iter().any(
+            |e| matches!(e, ShardEvent::StepSettled { done, .. } if done.frame == FrameId(7))
+        ));
     }
 
     #[test]

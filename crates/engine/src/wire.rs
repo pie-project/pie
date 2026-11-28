@@ -85,7 +85,7 @@ pub struct CommId(pub u32);
 pub struct WaveSlot(pub u32);
 
 /// Logical page pool kind in the VM `Pin`/`Unpin` contract (§2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PageKind {
     Kv,
     RsBuffer,
@@ -480,6 +480,7 @@ pub enum ApplyResult {
     ChunkTable(ChunkTable),
     WeightUses(WeightUses),
     Reloaded(Reloaded),
+    SettledFrame(Vec<FireTicket>),
 }
 
 /// Batched acknowledgement returned from `Apply(Vec<ShardMutation>)`.

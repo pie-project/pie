@@ -153,8 +153,7 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
     };
     // A check of the estimate is a test: it writes nothing.
     if req.check_estimate {
-        let checked = tune::check_estimate(&backend, &req, &mut say)
-            .map_err(|e| anyhow!(e))?;
+        let checked = tune::check_estimate(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
         let mut out = String::new();
         for c in &checked {
             out.push_str(&c.report);
@@ -166,8 +165,7 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
         return Ok(text(out));
     }
     if req.rates {
-        let rated =
-            tune::rates(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
+        let rated = tune::rates(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
         let head = format!(
             "{}: rates measured in {:.0} s\n{}",
             rated.device, rated.seconds, rated.block
@@ -282,8 +280,7 @@ fn export(engine: &str, device: Option<u32>, out: &std::path::Path) -> Result<St
     let cache = crate::paths::pie_home().join("cache");
     // The bodies records first: a home whose rates all came from a committed
     // profile stores none of its own, and still records its bodies.
-    let bodies =
-        tune::export_bodies(backend, &cache, out).map_err(|e| anyhow!(e))?;
+    let bodies = tune::export_bodies(backend, &cache, out).map_err(|e| anyhow!(e))?;
     let bodies = if bodies.is_empty() {
         String::new()
     } else {
@@ -295,8 +292,8 @@ fn export(engine: &str, device: Option<u32>, out: &std::path::Path) -> Result<St
         )
     };
     let dir = crate::paths::pie_home().join("profiles");
-    let exported = tune::export(backend, &dir, &cache, device.unwrap_or(0))
-        .map_err(|e| anyhow!(e))?;
+    let exported =
+        tune::export(backend, &dir, &cache, device.unwrap_or(0)).map_err(|e| anyhow!(e))?;
     let named = match &exported.unprobed {
         Some(why) => format!(
             "the {} engine was not probed ({why}): the device is `{}`, the one the home's stored \

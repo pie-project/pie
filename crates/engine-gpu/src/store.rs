@@ -15,7 +15,7 @@ use kernels_slang::{KvPool, Segments, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
-use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Memory, Pending as _};
+use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi, Memory, Pending as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::run::{CachePool, CacheTable};

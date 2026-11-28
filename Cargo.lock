@@ -287,6 +287,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-cpu"
+version = "0.6.0"
+dependencies = [
+ "engine",
+ "engine-cpu",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-ir",
+ "shard",
+]
+
+[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1831,6 +1843,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "shard",
  "state",
  "tempfile",
  "toml",
@@ -8283,6 +8296,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "shard",
  "state",
  "tarpc",
  "tempfile",

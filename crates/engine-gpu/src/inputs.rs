@@ -3,7 +3,7 @@ use kernels_slang::Tensor;
 use poem_compiler::Budget;
 use poem_ir::Dtype;
 
-use crate::backend::{GpuApi, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::store::TableSeat;
 use crate::store::kv::{Geometry, Paging};

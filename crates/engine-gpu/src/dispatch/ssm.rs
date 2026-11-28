@@ -1,4 +1,4 @@
-use crate::backend::{GpuApi, Buffer as _, Tactics as _};
+use crate::backend::{Buffer as _, GpuApi, Tactics as _};
 use crate::run::Run;
 use kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
 use poem_exec::{DispatchSsm, KernelError};

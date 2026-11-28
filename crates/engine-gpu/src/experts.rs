@@ -6,7 +6,7 @@ use checkpoint::plan::{LoadPlan, StorageInstr};
 use engine::load::Tiers;
 use poem_ir::{Def, Operation, Trace, ValueId};
 
-use crate::backend::{GpuApi, Buffer as _, Frame as _};
+use crate::backend::{Buffer as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use kernels_slang::Tensor;

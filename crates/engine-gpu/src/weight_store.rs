@@ -1,6 +1,6 @@
 use std::fs::File;
 
-use crate::backend::{GpuApi, Buffer as _, Memory};
+use crate::backend::{Buffer as _, GpuApi, Memory};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 

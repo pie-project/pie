@@ -51,7 +51,7 @@ pub mod weight_store;
 pub mod weights;
 pub mod window;
 
-pub use backend::{GpuApi, Buffer, Memory};
+pub use backend::{Buffer, GpuApi, Memory};
 pub use books::{Books, Owner};
 pub use error::{Fault, Result, kernel, storage_buffers, workgroups};
 pub use handles::{Binding, Handles, NIL};

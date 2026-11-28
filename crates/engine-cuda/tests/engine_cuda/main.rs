@@ -71,6 +71,7 @@ mod a_schedule_is_carved_where_it_is_launched;
 mod a_second_fire_reads_the_input_cells_it_was_handed;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_served_models_lanes_answer_as_each_lane_alone;
+mod a_shard_local_and_loopback_match_cuda;
 mod a_shared_adapter_is_one_slot_and_one_load;
 mod a_shifted_body_admits_the_split_that_moved;
 mod a_small_ring_table_copies_what_a_large_one_does;

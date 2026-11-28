@@ -435,6 +435,9 @@ mod tests {
 
     fn node_id_routes_either_kind() {
         assert_eq!(MemberId::from(WorkerId(1)), MemberId::Worker(WorkerId(1)));
-        assert_eq!(MemberId::from(GatewayId(2)), MemberId::Gateway(GatewayId(2)));
+        assert_eq!(
+            MemberId::from(GatewayId(2)),
+            MemberId::Gateway(GatewayId(2))
+        );
     }
 }

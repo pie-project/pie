@@ -31,7 +31,7 @@ use engine::program::ScratchPlace;
 use eta_compiler::codegen::launch::LaunchPackage;
 use kernels_slang::runtime::beam as kb;
 
-use crate::backend::{GpuApi, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::guest::state::{BeamLayout, Placed};
 use crate::inputs::BeamRoom;

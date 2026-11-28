@@ -89,6 +89,7 @@ ztensor = { workspace = true }
 ztensor-compat = { workspace = true }
 tempfile = "3"
 engine-cpu = { path = "../engine-cpu" }
+shard = { path = "../shard" }
 
 [lints]
 workspace = true

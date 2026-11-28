@@ -62,6 +62,7 @@ controller-api = { path = "../controller-api" }
 worker-api = { path = "../worker-api", optional = true }
 
 engine = { path = "../engine" }
+shard = { path = "../shard" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 transport = { path = "../transport", optional = true }
 ids = { path = "../ids" }

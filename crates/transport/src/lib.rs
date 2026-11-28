@@ -5,7 +5,7 @@ pub mod error;
 pub mod tcp;
 
 pub use crate::core::{
-    Transport, BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
+    BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
 };
 #[cfg(feature = "nixl")]
 pub use backends::nixl::{NixlBackend, objects::Objects};

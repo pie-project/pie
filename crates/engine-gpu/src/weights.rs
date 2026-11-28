@@ -14,7 +14,7 @@ use engine::load::Tiers;
 use kernels_slang::Tensor;
 use poem_ir::{Dtype, ParamSource, Trace};
 
-use crate::backend::{GpuApi, Buffer as _, Context as _, Memory};
+use crate::backend::{Buffer as _, Context as _, GpuApi, Memory};
 use crate::error::{Fault, Result};
 use crate::experts::{Gathered, HostPlane, HostTier, Layout, Mapping, Plan, Tier, identity_runs};
 use crate::handles::Handles;

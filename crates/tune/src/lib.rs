@@ -844,7 +844,6 @@ mod committed_tests {
     }
 }
 
-
 /// What the deployment `name` needs of this Mac's GPU to hold one sequence
 /// of `context` tokens, where the operator states no budget: the rule a boot
 /// admits by, run before any weight is read. Beside it, this Mac's physical

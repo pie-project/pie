@@ -366,7 +366,7 @@ mod imp {
     use anyhow::{Context, Result, anyhow, bail};
     use futures::future::BoxFuture;
     use transport::{
-        Transport, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
+        Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
     };
     use worker_api::peer::KvAccess;
 

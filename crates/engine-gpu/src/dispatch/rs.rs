@@ -1,7 +1,7 @@
 use kernels_slang::{Error, Tensor};
 use poem_ir::ValueId;
 
-use crate::backend::{GpuApi, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::rs::Seat;
 use crate::run::Run;
 

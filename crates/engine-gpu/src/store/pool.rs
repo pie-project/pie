@@ -22,7 +22,7 @@
 use engine::chunk::{ChunkTable, Evacuation, Growth};
 use kernels_slang::{SEGMENTS, Segments};
 
-use crate::backend::{GpuApi, Buffer as _, Frame as _};
+use crate::backend::{Buffer as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 

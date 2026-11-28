@@ -18,7 +18,7 @@ use poem_exec::fire::{
 use poem_ir::{Dtype, Gather, Operation, RuntimeInput, Trace, Ty, ValueId};
 
 use crate::arena::Span;
-use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Pending as _, Tactics as _};
+use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi, Pending as _, Tactics as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::inputs::Inputs;

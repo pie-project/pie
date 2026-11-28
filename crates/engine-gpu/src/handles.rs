@@ -1,6 +1,6 @@
 use std::cell::{Ref, RefCell};
 
-use crate::backend::{GpuApi, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 
 pub const NIL: u32 = u32::MAX;

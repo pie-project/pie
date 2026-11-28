@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use crate::core::{
-    Transport, BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, WorkerId,
+    BackendKind, Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
 };
 use crate::error::{Result, TransportError};
 use engine::{DeviceReach, KvHandle, MemoryDomain};

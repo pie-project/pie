@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::backend::{GpuApi, Buffer, Context, Frame, Memory, OnDone, Pending};
+use crate::backend::{Buffer, Context, Frame, GpuApi, Memory, OnDone, Pending};
 use crate::books::{Books, Owner};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;

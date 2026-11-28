@@ -26,7 +26,7 @@ use kernels_slang::Tensor;
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Gather, Operands, Operation, ParamSource, Trace};
 
-use crate::backend::{GpuApi, Buffer as _, Context as _, Frame as _, Pending as _};
+use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi, Pending as _};
 use crate::error::{Fault, Result};
 use crate::experts::{HostPlane, HostTier};
 use crate::handles::Handles;

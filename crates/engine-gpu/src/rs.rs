@@ -6,7 +6,7 @@ use engine::rs::{LanePlan, Run};
 use kernels_slang::{Segments, Tensor};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
-use crate::backend::{GpuApi, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 

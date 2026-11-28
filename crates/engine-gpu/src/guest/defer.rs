@@ -16,7 +16,7 @@ use eta_exec::{ChannelState, ExecPlan, InterpInstance, StepOutcome, Value};
 use eta_ir::container::{ChanDType, HostRole};
 use eta_ir::registry::{GeometryClass, Port, PortMask};
 
-use crate::backend::{GpuApi, Frame as _};
+use crate::backend::{Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::guest::held::{self, Held};
 use crate::program::{Refusal, numel_of};

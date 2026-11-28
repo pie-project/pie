@@ -17,6 +17,34 @@ fn ensure_nvenc_registered() {
     runtime::inferlet::register_h264_encoder(media::nvenc::encode_h264);
 }
 
+/// Optional transport wrapper placing an opened single-device engine behind
+/// `crates/shard` (`Shard::local` or serialized `Shard::loopback`) for Phase 0a
+/// validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardTransport {
+    Direct,
+    Local,
+    #[cfg(not(target_arch = "wasm32"))]
+    Loopback,
+}
+
+/// Wraps an opened [`engine::Engine`] inside `crates/shard` according to `mode`.
+pub fn wrap_shard(
+    engine: runtime::engine::EngineBox,
+    mode: ShardTransport,
+) -> runtime::engine::EngineBox {
+    match mode {
+        ShardTransport::Direct => engine,
+        ShardTransport::Local => Box::new(shard::Shard::local(Box::new(
+            shard::EngineBackendAdapter::from_box(engine),
+        ))),
+        #[cfg(not(target_arch = "wasm32"))]
+        ShardTransport::Loopback => Box::new(shard::Shard::loopback(Box::new(
+            shard::EngineBackendAdapter::from_box(engine),
+        ))),
+    }
+}
+
 use crate::backend::flavor::Flavor;
 use crate::config;
 #[cfg(feature = "cerebras")]
@@ -704,9 +732,11 @@ pub(crate) fn create_engine_backend(
             let mut doc = toml::Table::new();
             doc.insert("cerebras".into(), toml::Value::Table(cerebras));
             let boot_doc = toml::to_string(&doc)?;
-            let backend =
-                engine_cerebras::open_engine(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                    .map_err(::anyhow::Error::msg)?;
+            let backend = engine_cerebras::open_engine(
+                boot_doc.as_bytes(),
+                runtime::engine::load::contract_for,
+            )
+            .map_err(::anyhow::Error::msg)?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
             (backend, budgets, poem_ir::Platform::Cerebras)
         }

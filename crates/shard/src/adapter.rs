@@ -14,8 +14,8 @@ use engine::{Engine, StepDone, StepOutcome};
 
 /// Wraps an [`engine::Engine`] inside [`Backend`], capturing `StepControl` per
 /// `WaveSlot`, validating wire handshakes, and forwarding `ShardEvent` pushes.
-pub struct EngineBackendAdapter<E: Engine> {
-    inner: E,
+pub struct EngineBackendAdapter {
+    inner: Box<dyn Engine>,
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
     pending_tickets: BTreeMap<FrameId, FrameTicket>,
@@ -28,8 +28,12 @@ pub struct EngineBackendAdapter<E: Engine> {
     page_size: u32,
 }
 
-impl<E: Engine> EngineBackendAdapter<E> {
-    pub fn new(inner: E) -> Self {
+impl EngineBackendAdapter {
+    pub fn new<E: Engine + 'static>(inner: E) -> Self {
+        Self::from_box(Box::new(inner))
+    }
+
+    pub fn from_box(inner: Box<dyn Engine>) -> Self {
         Self {
             inner,
             sink: Arc::new(Mutex::new(None)),
@@ -41,16 +45,16 @@ impl<E: Engine> EngineBackendAdapter<E> {
         }
     }
 
-    pub fn into_inner(self) -> E {
+    pub fn into_inner(self) -> Box<dyn Engine> {
         self.inner
     }
 
-    pub fn inner(&self) -> &E {
-        &self.inner
+    pub fn inner(&self) -> &dyn Engine {
+        self.inner.as_ref()
     }
 
-    pub fn inner_mut(&mut self) -> &mut E {
-        &mut self.inner
+    pub fn inner_mut(&mut self) -> &mut dyn Engine {
+        self.inner.as_mut()
     }
 
     /// Returns the most recent [`StepControl`] staged on `wave_slot`.
@@ -427,8 +431,10 @@ impl<E: Engine> EngineBackendAdapter<E> {
             ShardMutation::SettleFrame(frame_id) => {
                 if let Some(mut ticket) = self.pending_tickets.remove(&frame_id) {
                     self.inner.settle_frame(&mut ticket)?;
+                    Ok(ApplyResult::SettledFrame(ticket.steps))
+                } else {
+                    Ok(ApplyResult::SettledFrame(Vec::new()))
                 }
-                Ok(ApplyResult::Unit)
             }
             // Phase 0b logical VM Pin/Unpin verbs: acknowledged cleanly when in Phase 0a adapter mode.
             ShardMutation::AllocPages { .. }
@@ -446,7 +452,7 @@ impl<E: Engine> EngineBackendAdapter<E> {
     }
 }
 
-impl<E: Engine> Backend for EngineBackendAdapter<E> {
+impl Backend for EngineBackendAdapter {
     fn kind(&self) -> &str {
         self.inner.kind()
     }
