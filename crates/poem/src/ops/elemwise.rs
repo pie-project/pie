@@ -87,36 +87,40 @@ pub fn rmsnorm_no_scale(x: &Value, head_dim: u32, eps: f32) -> Value {
     y
 }
 
+fn layernorm_inner(
+    x: &Value,
+    weight: Option<&Weight>,
+    bias: Option<&Weight>,
+    eps: f32,
+) -> Value {
+    let xf = cast(x, Dtype::F32);
+    let inv_w = fill(&xf, 1.0 / (x.width() as f32));
+    let sum = reduce(&xf, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Row);
+    let mean = mul(&sum, &inv_w);
+    let d = sub(&xf, &mean);
+    let sq = mul(&d, &d);
+    let var_sum = reduce(&sq, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Row);
+    let var = mul(&var_sum, &inv_w);
+    let eps_v = fill(&var, eps);
+    let r = rsqrt(&add(&var, &eps_v));
+    let mut out = mul(&d, &r);
+    if let Some(weight) = weight {
+        let wf = cast(&weight_val(x, weight), Dtype::F32);
+        out = mul(&out, &wf);
+    }
+    if let Some(bias) = bias {
+        let bf = cast(&weight_val(x, bias), Dtype::F32);
+        out = add(&out, &bf);
+    }
+    cast(&out, x.dtype())
+}
+
 pub fn layernorm_no_scale(x: &Value, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Layernorm {
-            x: x.id(),
-            eps,
-            y: y.id(),
-            weight: None,
-            bias: None,
-        },
-        &[x],
-    );
-    y
+    layernorm_inner(x, None, None, eps)
 }
 
 pub fn layernorm(x: &Value, weight: &Weight, bias: &Weight, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Layernorm {
-            x: x.id(),
-            weight: Some(r.weight(weight)),
-            bias: Some(r.weight(bias)),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    layernorm_inner(x, Some(weight), Some(bias), eps)
 }
 
 pub fn clamp_learned(x: &Value, lo: &Weight, hi: &Weight) -> Value {
@@ -284,23 +288,44 @@ pub fn res_blend(
     eps: f32,
     proj: &Weight,
 ) -> Value {
-    let r = prefix.rec();
-    let y = r.fresh(prefix.ty().clone());
-    let mut ins: Vec<&Value> = Vec::with_capacity(1 + blocks.len());
-    ins.push(prefix);
-    ins.extend(blocks);
-    r.push(
-        Elemwise::ResBlend {
-            prefix: prefix.id(),
-            blocks: blocks.iter().map(Value::id).collect(),
-            weight: r.weight(norm),
-            eps,
-            proj: r.weight(proj),
-            y: y.id(),
-        },
-        &ins,
-    );
-    y
+    let wf = cast(&weight_val(prefix, norm), Dtype::F32);
+    let pf = cast(&weight_val(prefix, proj), Dtype::F32);
+    let width = prefix.width() as f32;
+    let mut candidates: Vec<Value> = Vec::with_capacity(blocks.len() + 1);
+    for b in blocks {
+        candidates.push(cast(b, Dtype::F32));
+    }
+    candidates.push(cast(prefix, Dtype::F32));
+    let inv_w = fill(&candidates[0], 1.0 / width);
+    let eps_v = fill(&candidates[0], eps);
+    let mut logits: Vec<Value> = Vec::with_capacity(candidates.len());
+    for xf in &candidates {
+        let sq = mul(xf, xf);
+        let ss = reduce(&sq, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Row);
+        let ms = mul(&ss, &inv_w);
+        let r = rsqrt(&add(&ms, &eps_v));
+        let dot = reduce(
+            &mul(&mul(xf, &wf), &pf),
+            poem_ir::ReduceOp::Sum,
+            poem_ir::ReduceAxis::Row,
+        );
+        logits.push(mul(&dot, &r));
+    }
+    let most = logits[1..]
+        .iter()
+        .fold(logits[0].clone(), |m, l| max(&m, l));
+    let exps: Vec<Value> = logits.iter().map(|l| exp(&sub(l, &most))).collect();
+    let sum = exps[1..].iter().fold(exps[0].clone(), |a, e| add(&a, e));
+    let mut blend: Option<Value> = None;
+    for (xf, e) in candidates.iter().zip(&exps) {
+        let share = div(e, &sum);
+        let term = mul(&share, xf);
+        blend = Some(match blend {
+            None => term,
+            Some(acc) => add(&acc, &term),
+        });
+    }
+    cast(&blend.expect("at least prefix"), prefix.dtype())
 }
 
 /// `q`'s heads, and `k`'s where given, turned by their `positions` as
@@ -970,38 +995,52 @@ pub fn norm_gate(
     temperature: f32,
     next: Option<(&Weight, f32, bool)>,
 ) -> (Value, Option<Value>) {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    let z = next.map(|_| r.fresh(x.ty().clone()));
-    let mut ins = vec![x];
-    if let Some((stream, _)) = res {
-        assert_eq!(
-            stream.ty(),
-            x.ty(),
-            "the residual and the normed row share a type"
-        );
-        ins.push(stream);
-    }
-    r.push(
-        Elemwise::NormGate {
-            x: x.id(),
-            scale: scale.map(|s| r.weight(s)),
-            res: res.map(|(stream, _)| stream.id()),
-            gate: res.map(|(_, gate)| r.weight(gate)),
-            eps,
-            temperature,
-            next: next
-                .zip(z.as_ref())
-                .map(|((w, eps, plus_one), z)| poem_ir::NormNext {
-                    weight: r.weight(w),
-                    eps,
-                    plus_one,
-                    y: z.id(),
-                }),
-            y: y.id(),
-        },
-        &ins,
-    );
+    let u = match scale {
+        Some(s) => {
+            let xf = cast(x, Dtype::F32);
+            let sf = cast(&weight_val(x, s), Dtype::F32);
+            cast(&mul(&xf, &sf), x.dtype())
+        }
+        None => x.clone(),
+    };
+    let uf = cast(&u, Dtype::F32);
+    let sq = mul(&uf, &uf);
+    let ss = reduce(&sq, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Row);
+    let inv_w = fill(&ss, 1.0 / (x.width() as f32));
+    let ms = mul(&ss, &inv_w);
+    let eps_v = fill(&ms, eps);
+    let r = rsqrt(&add(&ms, &eps_v));
+    let n = cast(&mul(&uf, &r), x.dtype());
+    let y = match res {
+        None => n,
+        Some((stream, gate)) => {
+            assert_eq!(
+                stream.ty(),
+                x.ty(),
+                "the residual and the normed row share a type"
+            );
+            let nf = cast(&n, Dtype::F32);
+            let rf = cast(stream, Dtype::F32);
+            let g = weight_val(x, gate);
+            let t_v = fill(&nf, temperature);
+            let w = div(&g, &t_v);
+            let beta = sigmoid(&w);
+            let sig_neg = sigmoid(&neg(&w));
+            let one = fill(&beta, 1.0);
+            let a2_raw = mul(&sig_neg, &add(&one, &beta));
+            let floor = fill(&a2_raw, 1e-3);
+            let a2 = max(&a2_raw, &floor);
+            let alpha = mul(&a2, &rsqrt(&a2));
+            cast(&add(&mul(&alpha, &rf), &mul(&beta, &nf)), x.dtype())
+        }
+    };
+    let z = next.map(|(w, next_eps, plus_one)| {
+        if plus_one {
+            rmsnorm_plus_one(&y, w, next_eps)
+        } else {
+            rmsnorm(&y, w, next_eps)
+        }
+    });
     (y, z)
 }
 

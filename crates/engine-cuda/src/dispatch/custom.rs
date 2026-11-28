@@ -320,37 +320,27 @@ impl Run<'_> {
     /// else the two.
     pub(super) fn res_blend_rmsnorm(
         &mut self,
-        blend: &Elemwise,
+        blend: &poem_ir::ResBlendMatch,
         norm: &Elemwise,
     ) -> Result<(), kernels_cuda::Error> {
-        if let (
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight: blend_weight,
-                eps: blend_eps,
-                proj,
-                ..
-            },
-            Elemwise::Rmsnorm {
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-                ..
-            },
-        ) = (blend, norm)
+        if let Elemwise::Rmsnorm {
+            weight: NormWeight::Scale(weight),
+            eps,
+            y,
+            axis: NormAxis::Row,
+            ..
+        } = norm
             && self.ctx().tuning().attn_res_fused_norm()
         {
             let blocks: Vec<kernels_cuda::tensor::Tensor> =
-                blocks.iter().map(|b| self.tensor(*b)).collect();
+                blend.blocks.iter().map(|b| self.tensor(*b)).collect();
             if kernels_cuda::elemwise::modulate::res_blend_norm(
                 self.ctx(),
-                self.tensor(*prefix),
+                self.tensor(blend.prefix),
                 &blocks,
-                self.tensor(*blend_weight),
-                *blend_eps,
-                self.tensor(*proj),
+                self.tensor(blend.weight),
+                blend.eps,
+                self.tensor(blend.proj),
                 self.tensor(*weight),
                 *eps,
                 &mut self.tensor(*y),
@@ -358,7 +348,7 @@ impl Run<'_> {
                 return Ok(());
             }
         }
-        self.elemwise(blend)?;
+        self.res_blend_op(blend)?;
         self.elemwise(norm)
     }
 

@@ -840,20 +840,23 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // IndexLayernormRope (31 nodes)
-        if nodes.len() == 31
-            && let Operation::Elemwise(Elemwise::Layernorm {
-                x: k,
-                weight: Some(weight),
-                bias: Some(bias),
-                eps,
-                ..
-            }) = &nodes[0].op
-            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[1].op
-            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[10].op
-            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[12].op
+        // IndexLayernormRope (47 nodes: 17-node layernorm + 30-node index_rope)
+        if nodes.len() == 47
+            && let Some((
+                17,
+                poem_ir::LayernormMatch {
+                    x: k,
+                    weight: Some(weight),
+                    bias: Some(bias),
+                    eps,
+                    ..
+                },
+            )) = poem_ir::decode_layernorm_prefix(&nodes[0..17])
+            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[17].op
+            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[26].op
+            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[28].op
             && matches!(
-                nodes[14].op,
+                nodes[30].op,
                 Operation::Elemwise(Elemwise::Unary {
                     op: poem_ir::UnaryOp::Cos,
                     ..
@@ -861,19 +864,19 @@ impl DispatchFused for Run<'_> {
             )
             && let Operation::Elemwise(Elemwise::Fill {
                 value: rope_dim_f, ..
-            }) = &nodes[27].op
-            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[30].op
+            }) = &nodes[43].op
+            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[46].op
         {
-            let src = self.tensor(*k).map_err(crate::error::kernel)?;
+            let src = self.tensor(k).map_err(crate::error::kernel)?;
             let dst = self.tensor(*k_out).map_err(crate::error::kernel)?;
             let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
                 kernels_metal::attn::index::layernorm_rope(
                     self.ctx(),
                     dst,
                     self.tensor(*positions)?,
-                    self.tensor(*weight)?,
-                    self.tensor(*bias)?,
-                    *eps,
+                    self.tensor(weight)?,
+                    self.tensor(bias)?,
+                    eps,
                     *rope_dim_f as u32,
                     *theta,
                 )
@@ -1247,6 +1250,24 @@ impl DispatchFused for Run<'_> {
         // Standalone GLU
         if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
             let r = self.glu_op(&m);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standalone Layernorm
+        if let Some(m) = poem_ir::decode_layernorm(nodes) {
+            let r = self.layernorm_op(&m);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standalone NormGate
+        if let Some(m) = poem_ir::decode_norm_gate(nodes) {
+            let r = self.norm_gate_op(&m);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standalone ResBlend
+        if let Some(m) = poem_ir::decode_res_blend(nodes) {
+            let r = self.res_blend_op(&m);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }

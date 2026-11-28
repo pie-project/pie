@@ -195,7 +195,6 @@ fn extract_pack_specs(
                 })?;
                 let eps = match &node.op {
                     poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm { eps, .. })
-                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::Layernorm { eps, .. })
                     | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormGated { eps, .. })
                     | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormGatedBy { eps, .. })
                     | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormBy { eps, .. }) => *eps,

@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Op;
-use crate::operands::{Part, Slot};
 use crate::value::ValueId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -23,16 +22,6 @@ pub struct RopeFreqs {
     pub mscale: f32,
 }
 
-/// The norm a [`Elemwise::NormGate`] also lands over its output: `y =
-/// rmsnorm(out) * weight` (`1 + weight` where `plus_one`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct NormNext {
-    pub weight: ValueId,
-    pub eps: f32,
-    pub plus_one: bool,
-    pub y: ValueId,
-}
-
 /// What an [`Elemwise::Rmsnorm`] scales its normed rows by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NormWeight {
@@ -44,7 +33,7 @@ pub enum NormWeight {
     PlusOne(ValueId),
 }
 
-impl Slot for NormWeight {
+impl crate::operands::Slot for NormWeight {
     fn each(&self, f: &mut dyn FnMut(ValueId)) {
         match self {
             NormWeight::None => {}
@@ -62,15 +51,6 @@ pub enum NormAxis {
     Head(u32),
     /// Each `group`-wide run, the weight as wide as the row.
     Group(u32),
-}
-
-impl Part for NormNext {
-    fn inputs(&self, sink: &mut Vec<ValueId>) {
-        sink.push(self.weight);
-    }
-    fn outputs(&self, sink: &mut Vec<ValueId>) {
-        sink.push(self.y);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
@@ -106,40 +86,6 @@ pub enum Elemwise {
         #[input]
         weight: NormWeight,
         width: u32,
-        eps: f32,
-        #[output]
-        y: ValueId,
-    },
-    /// Muse Spark's post-norm and residual gate: `u = x * scale` rounded
-    /// (`x` where no scale), `n = rmsnorm(u)` unscaled and rounded, and with
-    /// a residual `y = alpha * res + beta * n`, `beta = sigmoid(w)` and
-    /// `alpha = sqrt(max(sigmoid(-w) * (1 + beta), 1e-3))` of the gate's
-    /// `w = gate / temperature` a column (f32); else `y = n`.
-    NormGate {
-        #[input]
-        x: ValueId,
-        #[input]
-        scale: Option<ValueId>,
-        #[input]
-        res: Option<ValueId>,
-        #[input]
-        gate: Option<ValueId>,
-        eps: f32,
-        temperature: f32,
-        #[output]
-        y: ValueId,
-        #[part]
-        next: Option<NormNext>,
-    },
-    /// `(x - mean) / std` over the row, times `weight` plus `bias` where
-    /// given.
-    Layernorm {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: Option<ValueId>,
-        #[input]
-        bias: Option<ValueId>,
         eps: f32,
         #[output]
         y: ValueId,
@@ -180,19 +126,6 @@ pub enum Elemwise {
         scale: Option<f32>,
         #[output(alias = x)]
         x_out: ValueId,
-    },
-    ResBlend {
-        #[input]
-        prefix: ValueId,
-        #[input]
-        blocks: Vec<ValueId>,
-        #[input]
-        weight: ValueId,
-        #[input]
-        proj: ValueId,
-        eps: f32,
-        #[output]
-        y: ValueId,
     },
     /// The rotary turn of each head's dims at its row's position, q and
     /// (where given) k in place. `turn` says which dims turn and how their
@@ -625,4 +558,543 @@ pub enum MropeForm {
     Interleaved,
     Blocked,
     Split,
+}
+
+/// Decoded pure-math `layernorm` / `layernorm_no_scale` span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayernormMatch {
+    pub x: ValueId,
+    pub weight: Option<ValueId>,
+    pub bias: Option<ValueId>,
+    pub eps: f32,
+    pub y: ValueId,
+}
+
+/// Decodes a pure-math `layernorm` prefix (13 nodes unscaled, 17 nodes weighted+biased).
+#[must_use]
+pub fn decode_layernorm_prefix(nodes: &[crate::Node]) -> Option<(usize, LayernormMatch)> {
+    use crate::Operation;
+    if nodes.len() < 13 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: sum }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: mean }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: s0x, y: s0y, op: BinaryOp::Sub, z: d }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r1, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: var_sum }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: var }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m2x, y: m2y, op: BinaryOp::Mul, z: normed }), .. },
+    ] = &nodes[0..12]
+    else {
+        return None;
+    };
+    if l0 != xf
+        || r0 != xf
+        || m0x != sum
+        || m0y != inv_w
+        || s0x != xf
+        || s0y != mean
+        || sqx != d
+        || sqy != d
+        || r1 != sq
+        || m1x != var_sum
+        || m1y != inv_w
+        || l1 != var
+        || a0x != var
+        || a0y != eps_v
+        || u0 != shifted
+        || m2x != d
+        || m2y != r
+    {
+        return None;
+    }
+    if let Operation::Elemwise(Elemwise::Cast { x: c_in, y }) = &nodes[12].op
+        && c_in == normed
+    {
+        return Some((
+            13,
+            LayernormMatch {
+                x: *x,
+                weight: None,
+                bias: None,
+                eps: *eps,
+                y: *y,
+            },
+        ));
+    }
+    if nodes.len() >= 17
+        && let [
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: weight, y: wf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: wmx, y: wmy, op: BinaryOp::Mul, z: scaled }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: bias, y: bf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: bax, y: bay, op: BinaryOp::Add, z: biased }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+        ] = &nodes[12..17]
+        && wmx == normed
+        && wmy == wf
+        && bax == scaled
+        && bay == bf
+        && c_in == biased
+    {
+        return Some((
+            17,
+            LayernormMatch {
+                x: *x,
+                weight: Some(*weight),
+                bias: Some(*bias),
+                eps: *eps,
+                y: *y,
+            },
+        ));
+    }
+    None
+}
+
+/// Decodes an exact pure-math `layernorm` span.
+#[must_use]
+pub fn decode_layernorm(nodes: &[crate::Node]) -> Option<LayernormMatch> {
+    let (len, m) = decode_layernorm_prefix(nodes)?;
+    (len == nodes.len()).then_some(m)
+}
+
+/// The trailing RMSNorm fused onto a pure-math `norm_gate` span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormGateNext {
+    pub weight: ValueId,
+    pub eps: f32,
+    pub plus_one: bool,
+    pub y: ValueId,
+}
+
+/// Decoded pure-math `norm_gate` span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormGateMatch {
+    pub x: ValueId,
+    pub scale: Option<ValueId>,
+    pub res: Option<ValueId>,
+    pub gate: Option<ValueId>,
+    pub eps: f32,
+    pub temperature: f32,
+    pub y: ValueId,
+    pub next: Option<NormGateNext>,
+}
+
+/// Decodes a pure-math `norm_gate` prefix (optional 4-node scale + 10-node unscaled
+/// RMSNorm + optional 18-node residual gate + optional 1-node trailing RMSNorm).
+/// Requires at least `scale` or `res` so plain unscaled RMSNorm is not misclassified.
+#[must_use]
+pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGateMatch)> {
+    use crate::Operation;
+    let mut i = 0usize;
+    let (x, scale, u) = if nodes.len() >= 14
+        && let [
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: s, y: sf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: BinaryOp::Mul, z: p }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y: u }), .. },
+        ] = &nodes[0..4]
+        && mx == xf
+        && my == sf
+        && c_in == p
+    {
+        i = 4;
+        (*x, Some(*s), *u)
+    } else if nodes.len() >= 10
+        && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
+    {
+        (*x, None, *x)
+    } else {
+        return None;
+    };
+
+    if nodes.len() < i + 10 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: u_in, y: uf }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: ss }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: n_raw }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: nc, y: n }), .. },
+    ] = &nodes[i..i + 10]
+    else {
+        return None;
+    };
+    if *u_in != u
+        || sqx != uf
+        || sqy != uf
+        || r0 != sq
+        || l0 != ss
+        || m0x != ss
+        || m0y != inv_w
+        || l1 != ms
+        || a0x != ms
+        || a0y != eps_v
+        || u0 != shifted
+        || m1x != uf
+        || m1y != r
+        || nc != n_raw
+    {
+        return None;
+    }
+    i += 10;
+
+    let (res, gate, temperature, y) = if nodes.len() >= i + 18
+        && let [
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: n_in, y: nf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: stream, y: rf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: lt, width: 1, value: temp, y: t_v }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: g, y: dt, op: BinaryOp::Div, z: w }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sb, op: UnaryOp::Sigmoid, y: beta }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: nw, op: UnaryOp::Neg, y: neg_w }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sn, op: UnaryOp::Sigmoid, y: sig_neg }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l_one, width: 1, value: v_one, y: one }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: obx, y: oby, op: BinaryOp::Add, z: one_plus_beta }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a2x, y: a2y, op: BinaryOp::Mul, z: a2_raw }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: lf, width: 1, value: v_floor, y: floor }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mxx, y: mxy, op: BinaryOp::Max, z: a2 }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ra, op: UnaryOp::Rsqrt, y: rsqrt_a2 }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: alx, y: aly, op: BinaryOp::Mul, z: alpha }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: arx, y: ary, op: BinaryOp::Mul, z: ar }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: bnx, y: bny, op: BinaryOp::Mul, z: bn }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sx, y: sy, op: BinaryOp::Add, z: sum }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: yc, y }), .. },
+        ] = &nodes[i..i + 18]
+        && n_in == n
+        && lt == nf
+        && dt == t_v
+        && sb == w
+        && nw == w
+        && sn == neg_w
+        && l_one == beta
+        && *v_one == 1.0
+        && obx == one
+        && oby == beta
+        && a2x == sig_neg
+        && a2y == one_plus_beta
+        && lf == a2_raw
+        && (*v_floor - 1e-3).abs() < 1e-9
+        && mxx == a2_raw
+        && mxy == floor
+        && ra == a2
+        && alx == a2
+        && aly == rsqrt_a2
+        && arx == alpha
+        && ary == rf
+        && bnx == beta
+        && bny == nf
+        && sx == ar
+        && sy == bn
+        && yc == sum
+    {
+        i += 18;
+        (Some(*stream), Some(*g), *temp, *y)
+    } else {
+        (None, None, 1.0, *n)
+    };
+
+    if scale.is_none() && res.is_none() {
+        return None;
+    }
+
+    let next = if let Some(crate::Node {
+        op:
+            Operation::Elemwise(Elemwise::Rmsnorm {
+                x: nx,
+                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                axis: NormAxis::Row,
+                eps: next_eps,
+                y: z,
+            }),
+        ..
+    }) = nodes.get(i)
+        && *nx == y
+    {
+        let plus_one = matches!(
+            nodes[i].op,
+            Operation::Elemwise(Elemwise::Rmsnorm {
+                weight: NormWeight::PlusOne(_),
+                ..
+            })
+        );
+        i += 1;
+        Some(NormGateNext {
+            weight: *w,
+            eps: *next_eps,
+            plus_one,
+            y: *z,
+        })
+    } else {
+        None
+    };
+
+    Some((
+        i,
+        NormGateMatch {
+            x,
+            scale,
+            res,
+            gate,
+            eps: *eps,
+            temperature,
+            y,
+            next,
+        },
+    ))
+}
+
+/// Decodes an exact pure-math `norm_gate` span.
+#[must_use]
+pub fn decode_norm_gate(nodes: &[crate::Node]) -> Option<NormGateMatch> {
+    let (len, m) = decode_norm_gate_prefix(nodes)?;
+    (len == nodes.len()).then_some(m)
+}
+
+/// Decoded pure-math `res_blend` (Kimi-K3 AttnRes) span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResBlendMatch {
+    pub prefix: ValueId,
+    pub blocks: Vec<ValueId>,
+    pub weight: ValueId,
+    pub proj: ValueId,
+    pub eps: f32,
+    pub y: ValueId,
+}
+
+/// Decodes a pure-math `res_blend` prefix for any candidate count `N = blocks.len() + 1 >= 1`.
+#[must_use]
+pub fn decode_res_blend_prefix(nodes: &[crate::Node]) -> Option<(usize, ResBlendMatch)> {
+    use crate::Operation;
+    if nodes.len() < 19 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Cast { x: weight, y: wf }) = nodes[0].op else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: proj, y: pf }) = nodes[1].op else {
+        return None;
+    };
+    let mut cand_in = Vec::new();
+    let mut cand_f = Vec::new();
+    let mut i = 2usize;
+    while let Some(crate::Node {
+        op: Operation::Elemwise(Elemwise::Cast { x, y }),
+        ..
+    }) = nodes.get(i)
+    {
+        cand_in.push(*x);
+        cand_f.push(*y);
+        i += 1;
+    }
+    let n = cand_in.len();
+    if n == 0 || nodes.len() < i + 2 + 9 * n + (n - 1) + 2 * n + (n - 1) + (3 * n - 1) + 1 {
+        return None;
+    }
+    let Operation::Elemwise(Elemwise::Fill {
+        like: l_inv,
+        width: 1,
+        y: inv_w,
+        ..
+    }) = nodes[i].op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Fill {
+        like: l_eps,
+        width: 1,
+        value: eps,
+        y: eps_v,
+    }) = nodes[i + 1].op
+    else {
+        return None;
+    };
+    if l_inv != cand_f[0] || l_eps != cand_f[0] {
+        return None;
+    }
+    i += 2;
+
+    let mut logits = Vec::with_capacity(n);
+    for &xf in &cand_f {
+        let [
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: rx, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: ss }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: msx, y: msy, op: BinaryOp::Mul, z: ms }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: ax, y: ay, op: BinaryOp::Add, z: shifted }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ux, op: UnaryOp::Rsqrt, y: r }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: xwx, y: xwy, op: BinaryOp::Mul, z: xw }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: xpx, y: xpy, op: BinaryOp::Mul, z: xwp }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: drx, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: dot }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: lx, y: ly, op: BinaryOp::Mul, z: logit }), .. },
+        ] = &nodes[i..i + 9]
+        else {
+            return None;
+        };
+        if *sqx != xf
+            || *sqy != xf
+            || rx != sq
+            || msx != ss
+            || *msy != inv_w
+            || ax != ms
+            || *ay != eps_v
+            || ux != shifted
+            || *xwx != xf
+            || *xwy != wf
+            || xpx != xw
+            || *xpy != pf
+            || drx != xwp
+            || lx != dot
+            || ly != r
+        {
+            return None;
+        }
+        logits.push(*logit);
+        i += 9;
+    }
+
+    let mut most = logits[0];
+    for &l in &logits[1..] {
+        let Operation::Elemwise(Elemwise::Binary {
+            x: mx,
+            y: my,
+            op: BinaryOp::Max,
+            z,
+        }) = nodes[i].op
+        else {
+            return None;
+        };
+        if mx != most || my != l {
+            return None;
+        }
+        most = z;
+        i += 1;
+    }
+
+    let mut exps = Vec::with_capacity(n);
+    for &l in &logits {
+        let Operation::Elemwise(Elemwise::Binary {
+            x: sx,
+            y: sy,
+            op: BinaryOp::Sub,
+            z: shifted,
+        }) = nodes[i].op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(Elemwise::Unary {
+            x: ex,
+            op: UnaryOp::Exp,
+            y: e,
+        }) = nodes[i + 1].op
+        else {
+            return None;
+        };
+        if sx != l || sy != most || ex != shifted {
+            return None;
+        }
+        exps.push(e);
+        i += 2;
+    }
+
+    let mut sum = exps[0];
+    for &e in &exps[1..] {
+        let Operation::Elemwise(Elemwise::Binary {
+            x: ax,
+            y: ay,
+            op: BinaryOp::Add,
+            z,
+        }) = nodes[i].op
+        else {
+            return None;
+        };
+        if ax != sum || ay != e {
+            return None;
+        }
+        sum = z;
+        i += 1;
+    }
+
+    let mut blend: Option<ValueId> = None;
+    for (&xf, &e) in cand_f.iter().zip(&exps) {
+        let Operation::Elemwise(Elemwise::Binary {
+            x: dx,
+            y: dy,
+            op: BinaryOp::Div,
+            z: share,
+        }) = nodes[i].op
+        else {
+            return None;
+        };
+        let Operation::Elemwise(Elemwise::Binary {
+            x: tx,
+            y: ty,
+            op: BinaryOp::Mul,
+            z: term,
+        }) = nodes[i + 1].op
+        else {
+            return None;
+        };
+        if dx != e || dy != sum || tx != share || ty != xf {
+            return None;
+        }
+        i += 2;
+        blend = Some(match blend {
+            None => term,
+            Some(acc) => {
+                let Operation::Elemwise(Elemwise::Binary {
+                    x: ax,
+                    y: ay,
+                    op: BinaryOp::Add,
+                    z,
+                }) = nodes[i].op
+                else {
+                    return None;
+                };
+                if ax != acc || ay != term {
+                    return None;
+                }
+                i += 1;
+                z
+            }
+        });
+    }
+
+    let Operation::Elemwise(Elemwise::Cast { x: c_in, y }) = nodes.get(i)?.op else {
+        return None;
+    };
+    if Some(c_in) != blend {
+        return None;
+    }
+    i += 1;
+
+    let prefix = *cand_in.last()?;
+    let blocks = cand_in[..n - 1].to_vec();
+    Some((
+        i,
+        ResBlendMatch {
+            prefix,
+            blocks,
+            weight,
+            proj,
+            eps,
+            y,
+        },
+    ))
+}
+
+/// Decodes an exact pure-math `res_blend` span.
+#[must_use]
+pub fn decode_res_blend(nodes: &[crate::Node]) -> Option<ResBlendMatch> {
+    let (len, m) = decode_res_blend_prefix(nodes)?;
+    (len == nodes.len()).then_some(m)
 }

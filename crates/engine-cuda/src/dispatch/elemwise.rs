@@ -201,58 +201,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Elemwise::NormGate {
-                x,
-                scale,
-                res,
-                gate,
-                eps,
-                temperature,
-                next,
-                y,
-            } => elemwise::modulate::norm_gate(
-                self.ctx(),
-                self.tensor(*x),
-                scale.map(|s| self.tensor(s)),
-                res.map(|r| self.tensor(r)),
-                gate.map(|g| self.tensor(g)),
-                *eps,
-                *temperature,
-                self.plane_fan(*y),
-                next.map(|n| elemwise::norm::Next {
-                    weight: self.tensor(n.weight),
-                    eps: n.eps,
-                    plus_one: n.plus_one,
-                    y: self.tensor(n.y),
-                }),
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Layernorm {
-                x,
-                eps,
-                y,
-                weight: None,
-                bias: None,
-            } => elemwise::norm::layernorm_no_scale(
-                self.ctx(),
-                self.tensor(*x),
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Layernorm {
-                x,
-                weight: Some(weight),
-                bias: Some(bias),
-                eps,
-                y,
-            } => elemwise::norm::layernorm(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                self.tensor(*bias),
-                *eps,
-                &mut self.tensor(*y),
-            ),
             Elemwise::RmsnormGated {
                 x,
                 gate,
@@ -308,25 +256,6 @@ impl Run<'_> {
             } => {
                 let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
                 elemwise::pointwise::scale(self.ctx(), self.tensor(*s), &mut dst)
-            }
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                eps,
-                proj,
-                y,
-            } => {
-                let blocks: Vec<Tensor> = blocks.iter().map(|b| self.tensor(*b)).collect();
-                elemwise::modulate::res_blend(
-                    self.ctx(),
-                    self.tensor(*prefix),
-                    &blocks,
-                    self.tensor(*weight),
-                    *eps,
-                    self.tensor(*proj),
-                    &mut self.tensor(*y),
-                )
             }
             Elemwise::Rope {
                 q,
@@ -789,9 +718,73 @@ impl Run<'_> {
                 &mut self.tensor(*x_out),
             ),
             // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
+            Elemwise::Rmsnorm { .. } => {
                 Err(kernels_cuda::Error::Unsupported { op: op.name() })
             }
         }
+    }
+
+    pub(super) fn layernorm_op(
+        &self,
+        m: &poem_ir::LayernormMatch,
+    ) -> Result<(), kernels_cuda::Error> {
+        match (m.weight, m.bias) {
+            (None, None) => elemwise::norm::layernorm_no_scale(
+                self.ctx(),
+                self.tensor(m.x),
+                m.eps,
+                &mut self.tensor(m.y),
+            ),
+            (Some(weight), Some(bias)) => elemwise::norm::layernorm(
+                self.ctx(),
+                self.tensor(m.x),
+                self.tensor(weight),
+                self.tensor(bias),
+                m.eps,
+                &mut self.tensor(m.y),
+            ),
+            _ => Err(kernels_cuda::Error::Unsupported {
+                op: "elemwise.layernorm",
+            }),
+        }
+    }
+
+    pub(super) fn norm_gate_op(
+        &self,
+        m: &poem_ir::NormGateMatch,
+    ) -> Result<(), kernels_cuda::Error> {
+        elemwise::modulate::norm_gate(
+            self.ctx(),
+            self.tensor(m.x),
+            m.scale.map(|s| self.tensor(s)),
+            m.res.map(|r| self.tensor(r)),
+            m.gate.map(|g| self.tensor(g)),
+            m.eps,
+            m.temperature,
+            self.plane_fan(m.y),
+            m.next.map(|n| elemwise::norm::Next {
+                weight: self.tensor(n.weight),
+                eps: n.eps,
+                plus_one: n.plus_one,
+                y: self.tensor(n.y),
+            }),
+            &mut self.tensor(m.y),
+        )
+    }
+
+    pub(super) fn res_blend_op(
+        &self,
+        m: &poem_ir::ResBlendMatch,
+    ) -> Result<(), kernels_cuda::Error> {
+        let blocks: Vec<Tensor> = m.blocks.iter().map(|b| self.tensor(*b)).collect();
+        elemwise::modulate::res_blend(
+            self.ctx(),
+            self.tensor(m.prefix),
+            &blocks,
+            self.tensor(m.weight),
+            m.eps,
+            self.tensor(m.proj),
+            &mut self.tensor(m.y),
+        )
     }
 }

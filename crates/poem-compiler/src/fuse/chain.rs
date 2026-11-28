@@ -616,10 +616,7 @@ fn lowers(op: &Operation) -> bool {
                 turn,
                 ..
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
-            Elemwise::Layernorm { .. } => true,
             Elemwise::Act { .. } => true,
-            // AttnRes's blend of a row's closed blocks and its prefix
-            Elemwise::ResBlend { .. } => true,
             Elemwise::Unary { .. }
             | Elemwise::Select { .. }
             | Elemwise::Fill { .. }
@@ -1239,13 +1236,6 @@ impl Builder {
         self.push(Op::Binary(Binary::Mul, ht, up))
     }
 
-    /// The row's mean: its sum over the width.
-    fn mean(&mut self, x: u32) -> u32 {
-        let sum = self.push(Op::Reduce(Reduce::Sum, x));
-        let n = self.konst(self.width as f32);
-        self.push(Op::Binary(Binary::Div, sum, n))
-    }
-
     /// `x · rsqrt(mean(x²) + eps)`, as the hand kernels compute it.
     fn rms_normed(&mut self, x: u32, eps: f32) -> u32 {
         self.b.rms_normed(x, self.width, eps)
@@ -1672,94 +1662,6 @@ impl Builder {
                     self.b
                         .rotate_axes_halves(self.get(*x)?, *head_dim, &axes, split, *rotary_dim);
                 self.set(*x_out, out);
-            }
-            // AttnRes's blend: each candidate (the closed blocks, then the
-            // prefix) scaled by the norm's weight and the projection and
-            // summed, times its RMS norm's scale, a logit a candidate (as
-            // the hand kernels compute it); their softmax; and the
-            // candidates summed under it.
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                proj,
-                eps,
-                y,
-            } => {
-                let candidates = blocks
-                    .iter()
-                    .chain(core::iter::once(prefix))
-                    .map(|v| self.get(*v))
-                    .collect::<Option<Vec<u32>>>()?;
-                let (w, p) = (self.get(*weight)?, self.get(*proj)?);
-                let logits: Vec<u32> = candidates
-                    .iter()
-                    .map(|&x| {
-                        // the norm a scale of the row's sum, so a candidate's
-                        // square sum and its dot are one pass's
-                        let sq = self.push(Op::Binary(Binary::Mul, x, x));
-                        let ss = self.push(Op::Reduce(Reduce::Sum, sq));
-                        let n = self.konst(self.width as f32);
-                        let ms = self.push(Op::Binary(Binary::Div, ss, n));
-                        let e = self.konst(*eps);
-                        let shifted = self.push(Op::Binary(Binary::Add, ms, e));
-                        let r = self.push(Op::Unary(Unary::Rsqrt, shifted));
-                        let xw = self.push(Op::Binary(Binary::Mul, x, w));
-                        let d = self.push(Op::Binary(Binary::Mul, xw, p));
-                        let dot = self.push(Op::Reduce(Reduce::Sum, d));
-                        self.push(Op::Binary(Binary::Mul, dot, r))
-                    })
-                    .collect();
-                let most = logits[1..]
-                    .iter()
-                    .fold(logits[0], |m, &l| self.push(Op::Binary(Binary::Max, m, l)));
-                let exps: Vec<u32> = logits
-                    .iter()
-                    .map(|&l| {
-                        let shifted = self.push(Op::Binary(Binary::Sub, l, most));
-                        self.push(Op::Unary(Unary::Exp, shifted))
-                    })
-                    .collect();
-                let sum = exps[1..]
-                    .iter()
-                    .fold(exps[0], |a, &e| self.push(Op::Binary(Binary::Add, a, e)));
-                let mut blend = None;
-                for (&x, &e) in candidates.iter().zip(&exps) {
-                    let share = self.push(Op::Binary(Binary::Div, e, sum));
-                    let term = self.push(Op::Binary(Binary::Mul, share, x));
-                    blend = Some(match blend {
-                        None => term,
-                        Some(acc) => self.push(Op::Binary(Binary::Add, acc, term)),
-                    });
-                }
-                self.set(*y, blend?);
-            }
-            Elemwise::Layernorm {
-                x,
-                weight,
-                bias,
-                eps,
-                y,
-            } => {
-                let x = self.get(*x)?;
-                let mean = self.mean(x);
-                let d = self.push(Op::Binary(Binary::Sub, x, mean));
-                let sq = self.push(Op::Binary(Binary::Mul, d, d));
-                let var = self.mean(sq);
-                let eps = self.konst(*eps);
-                let shifted = self.push(Op::Binary(Binary::Add, var, eps));
-                let r = self.push(Op::Unary(Unary::Rsqrt, shifted));
-                let mut out = self.push(Op::Binary(Binary::Mul, d, r));
-                // weight and bias in one rounding, as the kernels' `fmaf`
-                match (weight, bias) {
-                    (Some(w), Some(b)) => {
-                        out = self.push(Op::Fma(out, self.get(*w)?, self.get(*b)?));
-                    }
-                    (Some(w), None) => out = self.push(Op::Binary(Binary::Mul, out, self.get(*w)?)),
-                    (None, Some(b)) => out = self.push(Op::Binary(Binary::Add, out, self.get(*b)?)),
-                    (None, None) => {}
-                }
-                self.set(*y, out);
             }
             Elemwise::Act {
                 s,

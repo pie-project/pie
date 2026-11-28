@@ -170,35 +170,6 @@ impl Run<'_> {
             Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
-            // Muse Spark's post-norm gate.
-            Elemwise::NormGate {
-                x,
-                scale,
-                res,
-                gate,
-                eps,
-                temperature,
-                next,
-                y,
-            } => elemwise::norm::norm_gate(
-                self.ctx(),
-                self.tensor(*x)?,
-                scale.map(|s| self.tensor(s)).transpose()?,
-                res.map(|r| self.tensor(r)).transpose()?,
-                gate.map(|g| self.tensor(g)).transpose()?,
-                *eps,
-                *temperature,
-                next.map(|n| -> crate::run::Ran<_> {
-                    Ok(elemwise::norm::Next {
-                        weight: self.tensor(n.weight)?,
-                        eps: n.eps,
-                        plus_one: n.plus_one,
-                        y: self.tensor(n.y)?,
-                    })
-                })
-                .transpose()?,
-                self.tensor(*y)?,
-            ),
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
@@ -214,32 +185,6 @@ impl Run<'_> {
                 self.ctx(),
                 self.tensor(*x)?,
                 *head_dim,
-                *eps,
-                self.tensor(*y)?,
-            ),
-            Elemwise::Layernorm {
-                x,
-                weight: Some(weight),
-                bias: Some(bias),
-                eps,
-                y,
-            } => elemwise::norm::layernorm(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*weight)?,
-                self.tensor(*bias)?,
-                *eps,
-                self.tensor(*y)?,
-            ),
-            Elemwise::Layernorm {
-                x,
-                eps,
-                y,
-                weight: None,
-                bias: None,
-            } => elemwise::norm::layernorm_no_scale(
-                self.ctx(),
-                self.tensor(*x)?,
                 *eps,
                 self.tensor(*y)?,
             ),
@@ -497,63 +442,6 @@ impl Run<'_> {
             } => elemwise::pointwise::scale(self.ctx(), self.tensor(*s)?, self.tensor(*x)?),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                eps,
-                proj,
-                y,
-            } => {
-                let planes = blocks
-                    .iter()
-                    .map(|b| self.tensor(*b))
-                    .collect::<crate::run::Ran<Vec<Tensor>>>()?;
-                let Some(first) = planes.first().copied() else {
-                    return Err(kernels_metal::Error::Backend {
-                        op: "elemwise.res_blend",
-                        detail: "a blend of no candidate blocks".to_string(),
-                    });
-                };
-                let elem = u64::from(first.width)
-                    * poem_compiler::arena::elem_bytes(first.dtype).unwrap_or(2);
-                let plane_bytes = u64::from(first.rows) * elem;
-                let mut want = self.handles().get(first.buf).map(|row| row.offset());
-                for plane in &planes {
-                    let at = self.handles().get(plane.buf).map(|row| row.offset());
-                    if at != want || plane.rows != first.rows || plane.width != first.width {
-                        // Blocks that lie apart are each bound where they lie.
-                        return elemwise::norm::res_blend_scattered(
-                            self.ctx(),
-                            self.tensor(*prefix)?,
-                            &planes,
-                            self.tensor(*weight)?,
-                            *eps,
-                            self.tensor(*proj)?,
-                            self.tensor(*y)?,
-                        );
-                    }
-                    want = want.map(|at| at + plane_bytes);
-                }
-                let stacked = Tensor::new(
-                    first.buf,
-                    first
-                        .rows
-                        .saturating_mul(u32::try_from(planes.len()).unwrap_or(u32::MAX)),
-                    first.width,
-                    first.dtype,
-                );
-                elemwise::norm::res_blend(
-                    self.ctx(),
-                    self.tensor(*prefix)?,
-                    stacked,
-                    u32::try_from(planes.len()).unwrap_or(u32::MAX),
-                    self.tensor(*weight)?,
-                    *eps,
-                    self.tensor(*proj)?,
-                    self.tensor(*y)?,
-                )
-            }
 
             Elemwise::Rope {
                 q,
@@ -776,9 +664,114 @@ impl Run<'_> {
             Elemwise::Rope { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
 
             // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
+            Elemwise::Rmsnorm { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
         }
+    }
+
+    pub(super) fn layernorm_op(
+        &self,
+        m: &poem_ir::LayernormMatch,
+    ) -> Result<(), kernels_metal::Error> {
+        match (m.weight, m.bias) {
+            (Some(weight), Some(bias)) => elemwise::norm::layernorm(
+                self.ctx(),
+                self.tensor(m.x)?,
+                self.tensor(weight)?,
+                self.tensor(bias)?,
+                m.eps,
+                self.tensor(m.y)?,
+            ),
+            (None, None) => elemwise::norm::layernorm_no_scale(
+                self.ctx(),
+                self.tensor(m.x)?,
+                m.eps,
+                self.tensor(m.y)?,
+            ),
+            _ => Err(kernels_metal::Error::Unsupported {
+                op: "elemwise.layernorm",
+            }),
+        }
+    }
+
+    pub(super) fn norm_gate_op(
+        &self,
+        m: &poem_ir::NormGateMatch,
+    ) -> Result<(), kernels_metal::Error> {
+        elemwise::norm::norm_gate(
+            self.ctx(),
+            self.tensor(m.x)?,
+            m.scale.map(|s| self.tensor(s)).transpose()?,
+            m.res.map(|r| self.tensor(r)).transpose()?,
+            m.gate.map(|g| self.tensor(g)).transpose()?,
+            m.eps,
+            m.temperature,
+            m.next
+                .map(|n| -> crate::run::Ran<_> {
+                    Ok(elemwise::norm::Next {
+                        weight: self.tensor(n.weight)?,
+                        eps: n.eps,
+                        plus_one: n.plus_one,
+                        y: self.tensor(n.y)?,
+                    })
+                })
+                .transpose()?,
+            self.tensor(m.y)?,
+        )
+    }
+
+    pub(super) fn res_blend_op(
+        &self,
+        m: &poem_ir::ResBlendMatch,
+    ) -> Result<(), kernels_metal::Error> {
+        let planes = m
+            .blocks
+            .iter()
+            .map(|b| self.tensor(*b))
+            .collect::<crate::run::Ran<Vec<Tensor>>>()?;
+        let Some(first) = planes.first().copied() else {
+            return Err(kernels_metal::Error::Backend {
+                op: "elemwise.res_blend",
+                detail: "a blend of no candidate blocks".to_string(),
+            });
+        };
+        let elem = u64::from(first.width)
+            * poem_compiler::arena::elem_bytes(first.dtype).unwrap_or(2);
+        let plane_bytes = u64::from(first.rows) * elem;
+        let mut want = self.handles().get(first.buf).map(|row| row.offset());
+        for plane in &planes {
+            let at = self.handles().get(plane.buf).map(|row| row.offset());
+            if at != want || plane.rows != first.rows || plane.width != first.width {
+                return elemwise::norm::res_blend_scattered(
+                    self.ctx(),
+                    self.tensor(m.prefix)?,
+                    &planes,
+                    self.tensor(m.weight)?,
+                    m.eps,
+                    self.tensor(m.proj)?,
+                    self.tensor(m.y)?,
+                );
+            }
+            want = want.map(|at| at + plane_bytes);
+        }
+        let stacked = Tensor::new(
+            first.buf,
+            first
+                .rows
+                .saturating_mul(u32::try_from(planes.len()).unwrap_or(u32::MAX)),
+            first.width,
+            first.dtype,
+        );
+        elemwise::norm::res_blend(
+            self.ctx(),
+            self.tensor(m.prefix)?,
+            stacked,
+            u32::try_from(planes.len()).unwrap_or(u32::MAX),
+            self.tensor(m.weight)?,
+            m.eps,
+            self.tensor(m.proj)?,
+            self.tensor(m.y)?,
+        )
     }
 }

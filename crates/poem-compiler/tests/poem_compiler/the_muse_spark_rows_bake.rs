@@ -2,7 +2,7 @@
 //! the post-norm gate op, its first layer's experts stay bf16 in the FP4
 //! rows, and the routed rest are NVFP4 or MXFP4.
 
-use poem::{Elemwise, Operation, Platform};
+use poem::Platform;
 
 #[test]
 fn the_muse_spark_rows_bake() {
@@ -17,11 +17,16 @@ fn the_muse_spark_rows_bake() {
     );
     for row in rows {
         let trace = row.trace(Platform::Cuda);
-        let gates = trace
-            .nodes
-            .iter()
-            .filter(|node| matches!(node.op, Operation::Elemwise(Elemwise::NormGate { .. })))
-            .count();
+        let mut gates = 0usize;
+        let mut i = 0usize;
+        while i < trace.nodes.len() {
+            if let Some((len, _)) = poem_ir::decode_norm_gate_prefix(&trace.nodes[i..]) {
+                gates += 1;
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
         // Two residual gates and one expert norm a layer.
         let layers = trace
             .params

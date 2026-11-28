@@ -111,6 +111,8 @@ pub fn all() -> Vec<Rule> {
         hc_fold(),
         merge_lse(),
         index_layernorm_rope(),
+        layernorm(),
+        norm_gate(),
         index_rope(),
         gate_sigmoid_mul(),
         hadamard(),
@@ -119,6 +121,7 @@ pub fn all() -> Vec<Rule> {
         modulate(),
         moe_bias_sum(),
         res_blend_rmsnorm(),
+        res_blend(),
         lse_sink(),
     ]
 }
@@ -293,23 +296,109 @@ pub fn hc_gates() -> Rule {
 
 /// AttnRes's blend whose row only an RMS norm reads (Kimi-K3's sublayer
 /// inputs), over however many closed blocks.
+const RES_BLEND_BLOCKS: [&str; 12] = [
+    "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11",
+];
+
 #[must_use]
 pub fn res_blend_rmsnorm() -> Rule {
-    let pattern = template(|p| {
-        let prefix = p.rows("prefix", W);
-        p.free("blocks");
-        let h = elemwise::res_blend(
-            &prefix,
-            &[],
-            &p.weight("norm", [W]),
-            p.f32("eps"),
-            &p.weight("proj", [W]),
+    let alts = (0..=RES_BLEND_BLOCKS.len()).map(|k| {
+        template(move |p| {
+            p.free("value");
+            let prefix = p.rows("prefix", W);
+            let blocks: Vec<poem::Value> = RES_BLEND_BLOCKS[..k]
+                .iter()
+                .map(|name| p.rows(name, W))
+                .collect();
+            let h = elemwise::res_blend(
+                &prefix,
+                &blocks,
+                &p.weight("norm", [W]),
+                1e-5,
+                &p.weight("proj", [W]),
+            );
+            p.name("h", &h);
+            let y = elemwise::rmsnorm(&h, &p.weight("weight", [W]), p.f32("norm_eps"));
+            p.export("y", &y);
+        })
+    });
+    Rule::new("fused.res_blend_rmsnorm", alts)
+}
+
+#[must_use]
+pub fn res_blend() -> Rule {
+    let alts = (0..=RES_BLEND_BLOCKS.len()).map(|k| {
+        template(move |p| {
+            p.free("value");
+            let prefix = p.rows("prefix", W);
+            let blocks: Vec<poem::Value> = RES_BLEND_BLOCKS[..k]
+                .iter()
+                .map(|name| p.rows(name, W))
+                .collect();
+            let y = elemwise::res_blend(
+                &prefix,
+                &blocks,
+                &p.weight("norm", [W]),
+                1e-5,
+                &p.weight("proj", [W]),
+            );
+            p.export("y", &y);
+        })
+    });
+    Rule::new("fused.res_blend", alts)
+}
+
+#[must_use]
+pub fn layernorm() -> Rule {
+    let weighted = template(|p| {
+        p.free("value");
+        let y = elemwise::layernorm(
+            &p.rows("x", W),
+            &p.weight("weight", [W]),
+            &p.weight("bias", [W]),
+            1e-5,
         );
-        p.name("h", &h);
-        let y = elemwise::rmsnorm(&h, &p.weight("weight", [W]), p.f32("norm_eps"));
         p.export("y", &y);
     });
-    Rule::new("fused.res_blend_rmsnorm", [pattern])
+    let bare = template(|p| {
+        p.free("value");
+        let y = elemwise::layernorm_no_scale(&p.rows("x", W), 1e-5);
+        p.export("y", &y);
+    });
+    Rule::new("fused.layernorm", [weighted, bare])
+}
+
+#[must_use]
+pub fn norm_gate() -> Rule {
+    let forms = [
+        (true, true, Some(false)),
+        (true, true, Some(true)),
+        (false, true, Some(false)),
+        (false, true, Some(true)),
+        (true, true, None),
+        (false, true, None),
+        (true, false, None),
+    ];
+    let alts = forms.into_iter().map(|(scaled, gated, next)| {
+        template(move |p| {
+            p.free("value");
+            let x = p.rows("x", W);
+            let scale = scaled.then(|| p.weight("scale", [W]));
+            let res_v = gated.then(|| p.rows("res", W));
+            let gate_w = gated.then(|| p.weight_at("gate", [W], Precision::of(Dtype::F32)));
+            let next_w = next.map(|_| p.weight("next_weight", [W]));
+            let res = res_v.as_ref().zip(gate_w.as_ref());
+            let next_arg = next
+                .zip(next_w.as_ref())
+                .map(|(plus_one, w)| (w, p.f32("next_eps"), plus_one));
+            let (y, z) = elemwise::norm_gate(&x, scale.as_ref(), res, 1e-5, 1.0, next_arg);
+            p.export("y", &y);
+            if let Some(z) = z {
+                p.export("z", &z);
+            }
+        })
+    });
+    Rule::new("fused.norm_gate", alts)
 }
 
 /// A hyper-connection stream norm read only by the mix projection over it.
@@ -653,7 +742,7 @@ pub fn index_layernorm_rope() -> Rule {
             &k,
             &positions,
             &p.weight("weight", [W]),
-            p.f32("eps"),
+            1e-5,
             &p.weight("bias", [W]),
             32,
             10_000.0,
@@ -1404,9 +1493,8 @@ pub fn moe_experts() -> Rule {
                     p.name("routed", &routed);
                     if normed {
                         let scale = p.weight("route_scale", [W]);
-                        let eps = p.f32("route_eps");
                         (routed, _) =
-                            elemwise::norm_gate(&routed, Some(&scale), None, eps, 1.0, None);
+                            elemwise::norm_gate(&routed, Some(&scale), None, 1e-5, 1.0, None);
                         p.name("normed", &routed);
                     }
                     let weights = p.value(

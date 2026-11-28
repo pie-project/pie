@@ -89,10 +89,6 @@ impl<B: Backend> Run<'_, B> {
             Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
-            // Muse Spark's post-norm gate is served on CUDA.
-            Elemwise::NormGate { .. } => Err(kernels_slang::Error::Unsupported {
-                op: "elemwise.norm_gate",
-            }),
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
@@ -109,36 +105,6 @@ impl<B: Backend> Run<'_, B> {
                 kernels_slang::elemwise::norm::rmsnorm_no_scale(
                     self.ctx, x, *head_dim, *eps, y, window,
                 )
-            }
-
-            Elemwise::Layernorm {
-                x,
-                weight: Some(weight),
-                bias: Some(bias),
-                eps,
-                y,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::layernorm(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    self.tensor(*bias),
-                    *eps,
-                    y,
-                    window,
-                )
-            }
-
-            Elemwise::Layernorm {
-                x,
-                eps,
-                y,
-                weight: None,
-                bias: None,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, *eps, y, window)
             }
             Elemwise::Sinusoid {
                 t,
@@ -353,26 +319,6 @@ impl<B: Backend> Run<'_, B> {
             ),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                eps,
-                proj,
-                y,
-            } => {
-                let y = self.tensor(*y);
-                let blocks: Vec<_> = self.stacked_blocks(blocks, y)?;
-                kernels_slang::elemwise::norm::res_blend(
-                    self.ctx,
-                    self.tensor(*prefix),
-                    &blocks,
-                    self.tensor(*weight),
-                    *eps,
-                    self.tensor(*proj),
-                    y,
-                )
-            }
 
             Elemwise::Rope {
                 q,
@@ -645,10 +591,51 @@ impl<B: Backend> Run<'_, B> {
             Elemwise::Rope { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
 
             // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
+            Elemwise::Rmsnorm { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
         }
+    }
+
+    pub(super) fn layernorm_op(
+        &self,
+        m: &poem_ir::LayernormMatch,
+    ) -> Result<(), kernels_slang::Error> {
+        let ([x, y], window) = self.windowed([m.x, m.y]);
+        match (m.weight, m.bias) {
+            (Some(weight), Some(bias)) => kernels_slang::elemwise::norm::layernorm(
+                self.ctx,
+                x,
+                self.tensor(weight),
+                self.tensor(bias),
+                m.eps,
+                y,
+                window,
+            ),
+            (None, None) => {
+                kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, m.eps, y, window)
+            }
+            _ => Err(kernels_slang::Error::Unsupported {
+                op: "elemwise.layernorm",
+            }),
+        }
+    }
+
+    pub(super) fn res_blend_op(
+        &self,
+        m: &poem_ir::ResBlendMatch,
+    ) -> Result<(), kernels_slang::Error> {
+        let y = self.tensor(m.y);
+        let blocks: Vec<_> = self.stacked_blocks(&m.blocks, y)?;
+        kernels_slang::elemwise::norm::res_blend(
+            self.ctx,
+            self.tensor(m.prefix),
+            &blocks,
+            self.tensor(m.weight),
+            m.eps,
+            self.tensor(m.proj),
+            y,
+        )
     }
 }
 

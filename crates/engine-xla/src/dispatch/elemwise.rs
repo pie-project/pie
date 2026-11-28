@@ -213,56 +213,6 @@ impl Run<'_> {
             Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })
             }
-            // Muse Spark's post-norm gate.
-            Elemwise::NormGate {
-                x,
-                scale,
-                res,
-                gate,
-                eps,
-                temperature,
-                y,
-                next,
-            } => {
-                if res.is_some() != gate.is_some() {
-                    return Err(kernels_xla::Error::Unsupported {
-                        op: "elemwise.norm_gate",
-                    });
-                }
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(self.tensor(*x))?;
-                    let scale_v = match scale {
-                        Some(s) => Some(l.read(self.tensor(*s))?),
-                        None => None,
-                    };
-                    let res_v = match (res, gate) {
-                        (Some(r), Some(g)) => {
-                            Some((l.read(self.tensor(*r))?, l.read(self.tensor(*g))?))
-                        }
-                        _ => None,
-                    };
-                    let next_v = match next {
-                        Some(n) => Some((l.read(self.tensor(n.weight))?, n.eps, n.plus_one)),
-                        None => None,
-                    };
-                    let o_y = self.tensor(*y);
-                    let (v, z) = elemwise::norm::norm_gate(
-                        l.f(),
-                        x_v,
-                        scale_v,
-                        res_v,
-                        *eps,
-                        *temperature,
-                        next_v,
-                        o_y.landing(),
-                    )?;
-                    l.land(o_y, v)?;
-                    if let (Some(n), Some(z)) = (next, z) {
-                        l.land(self.tensor(n.y), z)?;
-                    }
-                    Ok(())
-                })
-            }
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
@@ -284,34 +234,6 @@ impl Run<'_> {
                     }
                     None => elemwise::norm::rmsnorm_no_scale(l.f(), x_v, *head_dim, *eps)?,
                 };
-                l.land(o_y, v)
-            }),
-
-            Elemwise::Layernorm {
-                x,
-                weight: Some(weight),
-                bias: Some(bias),
-                eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let bias_v = l.read(self.tensor(*bias))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::layernorm(l.f(), x_v, weight_v, bias_v, *eps)?;
-                l.land(o_y, v)
-            }),
-
-            Elemwise::Layernorm {
-                x,
-                eps,
-                y,
-                weight: None,
-                bias: None,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::layernorm_no_scale(l.f(), x_v, *eps, o_y.landing())?;
                 l.land(o_y, v)
             }),
             Elemwise::Sinusoid {
@@ -914,37 +836,6 @@ impl Run<'_> {
             }),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
-            Elemwise::ResBlend {
-                prefix,
-                blocks,
-                weight,
-                eps,
-                proj,
-                y,
-            } => {
-                let y = self.tensor(*y);
-                let blocks = self.stacked_blocks(blocks, y)?;
-                crate::lower::lower(self.ctx(), |l| {
-                    let blocks_v = blocks
-                        .iter()
-                        .map(|t| l.read(*t))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let prefix_v = l.read(self.tensor(*prefix))?;
-                    let weight_v = l.read(self.tensor(*weight))?;
-                    let proj_v = l.read(self.tensor(*proj))?;
-                    let o_y = y;
-                    let v = elemwise::norm::res_blend(
-                        l.f(),
-                        prefix_v,
-                        &blocks_v,
-                        weight_v,
-                        *eps,
-                        proj_v,
-                        o_y.landing(),
-                    )?;
-                    l.land(o_y, v)
-                })
-            }
 
             Elemwise::Rope {
                 q,
@@ -1269,10 +1160,104 @@ impl Run<'_> {
             Elemwise::Rope { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
 
             // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
+            Elemwise::Rmsnorm { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })
             }
         }
+    }
+
+    pub(super) fn layernorm_op(
+        &self,
+        m: &poem_ir::LayernormMatch,
+    ) -> Result<(), kernels_xla::Error> {
+        match (m.weight, m.bias) {
+            (Some(weight), Some(bias)) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let weight_v = l.read(self.tensor(weight))?;
+                let bias_v = l.read(self.tensor(bias))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::layernorm(l.f(), x_v, weight_v, bias_v, m.eps)?;
+                l.land(o_y, v)
+            }),
+            (None, None) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::layernorm_no_scale(l.f(), x_v, m.eps, o_y.landing())?;
+                l.land(o_y, v)
+            }),
+            _ => Err(kernels_xla::Error::Unsupported {
+                op: "elemwise.layernorm",
+            }),
+        }
+    }
+
+    pub(super) fn norm_gate_op(
+        &self,
+        m: &poem_ir::NormGateMatch,
+    ) -> Result<(), kernels_xla::Error> {
+        if m.res.is_some() != m.gate.is_some() {
+            return Err(kernels_xla::Error::Unsupported {
+                op: "elemwise.norm_gate",
+            });
+        }
+        crate::lower::lower(self.ctx(), |l| {
+            let x_v = l.read(self.tensor(m.x))?;
+            let scale_v = match m.scale {
+                Some(s) => Some(l.read(self.tensor(s))?),
+                None => None,
+            };
+            let res_v = match (m.res, m.gate) {
+                (Some(r), Some(g)) => Some((l.read(self.tensor(r))?, l.read(self.tensor(g))?)),
+                _ => None,
+            };
+            let next_v = match m.next {
+                Some(n) => Some((l.read(self.tensor(n.weight))?, n.eps, n.plus_one)),
+                None => None,
+            };
+            let o_y = self.tensor(m.y);
+            let (v, z) = elemwise::norm::norm_gate(
+                l.f(),
+                x_v,
+                scale_v,
+                res_v,
+                m.eps,
+                m.temperature,
+                next_v,
+                o_y.landing(),
+            )?;
+            l.land(o_y, v)?;
+            if let (Some(n), Some(z)) = (m.next, z) {
+                l.land(self.tensor(n.y), z)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn res_blend_op(
+        &self,
+        m: &poem_ir::ResBlendMatch,
+    ) -> Result<(), kernels_xla::Error> {
+        let y = self.tensor(m.y);
+        let blocks = self.stacked_blocks(&m.blocks, y)?;
+        crate::lower::lower(self.ctx(), |l| {
+            let blocks_v = blocks
+                .iter()
+                .map(|t| l.read(*t))
+                .collect::<Result<Vec<_>, _>>()?;
+            let prefix_v = l.read(self.tensor(m.prefix))?;
+            let weight_v = l.read(self.tensor(m.weight))?;
+            let proj_v = l.read(self.tensor(m.proj))?;
+            let v = elemwise::norm::res_blend(
+                l.f(),
+                prefix_v,
+                &blocks_v,
+                weight_v,
+                m.eps,
+                proj_v,
+                y.landing(),
+            )?;
+            l.land(y, v)
+        })
     }
 }
 

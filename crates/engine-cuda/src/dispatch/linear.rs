@@ -1519,7 +1519,7 @@ impl Run<'_> {
         select: &Linear,
         glu: super::cover::GluOrRelu2,
         down: &Linear,
-        norm: Option<&poem_ir::Elemwise>,
+        norm: Option<poem_ir::NormGateMatch>,
         sum: &Linear,
         gate_add: Option<super::cover::MoeGateAddSpec>,
     ) -> Result<(), kernels_cuda::Error> {
@@ -1575,7 +1575,7 @@ impl Run<'_> {
             None => apart(self)?,
         }
         if let Some(norm) = norm {
-            self.elemwise(norm)?;
+            self.norm_gate_op(&norm)?;
         }
         self.linear(sum)?;
         match gate_add {
@@ -1590,7 +1590,7 @@ impl Run<'_> {
         select: &Linear,
         glu: super::cover::GluOrRelu2,
         down: &Linear,
-        norm: Option<&poem_ir::Elemwise>,
+        norm: Option<poem_ir::NormGateMatch>,
         sum: &Linear,
         gate_add: Option<super::cover::MoeGateAddSpec>,
     ) -> Result<bool, kernels_cuda::Error> {
@@ -1603,7 +1603,7 @@ impl Run<'_> {
         // rows out.
         let normed = match norm {
             None => None,
-            Some(&poem_ir::Elemwise::NormGate {
+            Some(poem_ir::NormGateMatch {
                 x,
                 scale: Some(scale),
                 res: None,

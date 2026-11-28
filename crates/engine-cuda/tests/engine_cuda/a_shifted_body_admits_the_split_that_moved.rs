@@ -67,14 +67,7 @@ impl Build {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act());
         self.trace.nodes.push(Node {
-            op: Elemwise::Layernorm {
-                x,
-                eps: 1e-6,
-                y,
-                weight: None,
-                bias: None,
-            }
-            .into(),
+            op: Elemwise::Cast { x, y }.into(),
             guard,
             layer: None,
         });

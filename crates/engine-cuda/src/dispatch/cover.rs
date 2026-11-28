@@ -513,18 +513,14 @@ impl Run<'_> {
                 }
             }
             "fused.res_blend_rmsnorm" => {
-                if let [
-                    Node {
-                        op: Operation::Elemwise(blend @ Elemwise::ResBlend { .. }),
-                        ..
-                    },
-                    Node {
+                if let Some((len, blend)) = poem_ir::decode_res_blend_prefix(nodes)
+                    && len + 1 == nodes.len()
+                    && let Node {
                         op: Operation::Elemwise(norm @ Elemwise::Rmsnorm { .. }),
                         ..
-                    },
-                ] = nodes
+                    } = &nodes[len]
                 {
-                    self.res_blend_rmsnorm(blend, norm)
+                    self.res_blend_rmsnorm(&blend, norm)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -2183,22 +2179,21 @@ impl Run<'_> {
                 }
             }
             "fused.index_layernorm_rope" => {
-                if nodes.len() == 31
-                    && let Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Layernorm {
-                                x: k,
-                                weight: Some(weight),
-                                bias: Some(bias),
-                                eps,
-                                ..
-                            }),
-                        ..
-                    } = &nodes[0]
+                if nodes.len() == 47
+                    && let Some((
+                        17,
+                        poem_ir::LayernormMatch {
+                            x: k,
+                            weight: Some(weight),
+                            bias: Some(bias),
+                            eps,
+                            ..
+                        },
+                    )) = poem_ir::decode_layernorm_prefix(&nodes[0..17])
                     && let Some((_, positions, _, rope_dim, theta, k_out)) =
-                        decode_index_rope(&nodes[1..31])
+                        decode_index_rope(&nodes[17..47])
                 {
-                    let src = self.tensor(*k);
+                    let src = self.tensor(k);
                     let mut dst = self.tensor(k_out);
                     if dst.ptr != src.ptr {
                         kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
@@ -2208,12 +2203,45 @@ impl Run<'_> {
                         self.ctx(),
                         &mut dst,
                         self.tensor(positions),
-                        self.tensor(*weight),
-                        self.tensor(*bias),
-                        *eps,
+                        self.tensor(weight),
+                        self.tensor(bias),
+                        eps,
                         rope_dim,
                         theta,
                     )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.layernorm" => {
+                if let Some(m) = poem_ir::decode_layernorm(nodes) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.layernorm_op(&m))
+                    } else {
+                        self.layernorm_op(&m)
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.norm_gate" => {
+                if let Some(m) = poem_ir::decode_norm_gate(nodes) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.norm_gate_op(&m))
+                    } else {
+                        self.norm_gate_op(&m)
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.res_blend" => {
+                if let Some(m) = poem_ir::decode_res_blend(nodes) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.res_blend_op(&m))
+                    } else {
+                        self.res_blend_op(&m)
+                    }
                     .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -2835,7 +2863,7 @@ fn match_moe_experts<'a>(
     &'a Linear,
     GluOrRelu2,
     &'a Linear,
-    Option<&'a Elemwise>,
+    Option<poem_ir::NormGateMatch>,
     &'a Linear,
     Option<MoeGateAddSpec>,
 )> {
@@ -2862,21 +2890,16 @@ fn match_moe_experts<'a>(
     else {
         return None;
     };
-    let Node {
-        op: Operation::Elemwise(norm @ Elemwise::NormGate { .. }),
-        ..
-    } = nodes.get(idx + 1)?
-    else {
-        return None;
-    };
+    let (norm_len, norm) = poem_ir::decode_norm_gate_prefix(nodes.get(idx + 1..)?)?;
+    let sum_idx = idx + 1 + norm_len;
     let Node {
         op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
         ..
-    } = nodes.get(idx + 2)?
+    } = nodes.get(sum_idx)?
     else {
         return None;
     };
-    let rest = &nodes[idx + 3..];
+    let rest = &nodes[sum_idx + 1..];
     if rest.is_empty() {
         Some((select, glu, down, Some(norm), sum, None))
     } else {

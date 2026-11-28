@@ -195,8 +195,13 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                 eps.get_or_insert(*e);
                 qk_norm |= matches!(axis, NormAxis::Head(_));
             }
-            Operation::Elemwise(Elemwise::Layernorm { eps: e, .. }) => {
-                eps.get_or_insert(*e);
+            Operation::Elemwise(Elemwise::Cast { .. })
+                if eps.is_none() =>
+            {
+                // Pure-math layernorm carries its eps inside the 13/17-node span.
+                if let Some((_, m)) = poem_ir::decode_layernorm_prefix(&trace.nodes[at..]) {
+                    eps.get_or_insert(m.eps);
+                }
             }
             Operation::Linear(Linear::Matmul {
                 input_scales,

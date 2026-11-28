@@ -606,32 +606,6 @@ impl Run<'_> {
 
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
-            Elemwise::Layernorm {
-                x,
-                weight,
-                bias,
-                eps,
-                y,
-            } => {
-                let xs = self.floats(x)?;
-                let w = self.opt_floats(weight)?.map(|w| w.v.to_vec());
-                let b = self.opt_floats(bias)?.map(|b| b.v.to_vec());
-                let mut out = Vec::with_capacity(xs.v.len());
-                for t in 0..xs.rows {
-                    let row = xs.row(t);
-                    let n = row.len() as f32;
-                    let mean = row.iter().sum::<f32>() / n;
-                    let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
-                    let inv = 1.0 / (var + eps).sqrt();
-                    for (i, v) in row.iter().enumerate() {
-                        let g = w.as_ref().map_or(1.0, |w| w[i]);
-                        let b = b.as_ref().map_or(0.0, |b| b[i]);
-                        out.push((v - mean) * inv * g + b);
-                    }
-                }
-                let rows = xs.rows;
-                self.put(y, rows, out)
-            }
             Elemwise::Sinusoid {
                 t,
                 dim,

@@ -5,7 +5,7 @@
 use kernels_ir::Shape;
 use kernels_ir::interp::{Arg, eval};
 use poem_compiler::fuse::chain::{chains, lower_run};
-use poem_ir::{Elemwise, Linear, Operation, Platform, Trace};
+use poem_ir::{Elemwise, Operation, Platform, Trace};
 
 fn flux2_mini() -> Trace {
     poem_compiler::catalog::repository()
