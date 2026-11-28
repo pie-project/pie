@@ -35,6 +35,29 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
             })
             .collect();
 
+        // A vocab-banded head may apply elementwise logit post-ops (e.g.
+        // pure-math softcap: Act(1/cap) -> Act(Tanh) -> Act(cap)) locally on
+        // each rank's vocab band before the AllGather.
+        let reaches_gather = |start: ValueId| -> bool {
+            let mut cur = start;
+            for _ in 0..8 {
+                if gathered.contains(&cur) {
+                    return true;
+                }
+                let next = trace.nodes.iter().find_map(|node| match &node.op {
+                    Operation::Elemwise(poem::Elemwise::Act { x, x_out, .. }) if *x == cur => {
+                        Some(*x_out)
+                    }
+                    _ => None,
+                });
+                let Some(n) = next else {
+                    break;
+                };
+                cur = n;
+            }
+            false
+        };
+
         for node in &trace.nodes {
             let Operation::Linear(Linear::Matmul {
                 act,
@@ -50,7 +73,7 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
             if !banded(&trace, *w) {
                 continue;
             }
-            if !gathered.contains(y) {
+            if !reaches_gather(*y) {
                 faults.push(format!(
                     "`{}` reads out through a vocab-banded head and nothing gathers \
                      the result: this rank lands only its columns of the logits, so \

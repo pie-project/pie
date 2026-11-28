@@ -433,9 +433,14 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
         let fused = fuse(layer(selected, true), &kernels);
         assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
         let slice = fused.first_cover_nodes();
+        assert_eq!(slice.len(), 34);
         assert_eq!(
-            (slice[0].op.name(), slice[1].op.name(), slice[2].op.name(), slice[3].op.name()),
-            ("attn.prefill", "attn.pool_lse", "attn.merge_lse", "attn.sink")
+            (
+                slice[0].op.name(),
+                slice[1].op.name(),
+                slice[33].op.name(),
+            ),
+            ("attn.prefill", "attn.pool_lse", "attn.sink")
         );
         assert!(
             matches!(slice[1].op, poem_ir::Operation::Attn(poem_ir::Attn::PoolLse { selection, .. }) if selection.is_some() == selected),
@@ -756,10 +761,12 @@ fn a_hyper_connection_pre_mix_lands_as_one_op() {
         "fused.hc_pre",
         "fused.hc_prenorm_project",
         "fused.hc_gates_norm",
+        "fused.hc_rmsnorm_f32",
+        "fused.hc_fold",
     ];
     assert_eq!(
         ops(&fuse(sublayer(false), &all)),
-        ["fused.hc_pre", "elemwise.act", "elemwise.hc_fold"]
+        ["fused.hc_pre", "elemwise.act", "fused.hc_fold"]
     );
     assert_eq!(
         ops(&fuse(sublayer(false), &all[1..])),
@@ -767,12 +774,12 @@ fn a_hyper_connection_pre_mix_lands_as_one_op() {
             "fused.hc_prenorm_project",
             "fused.hc_gates_norm",
             "elemwise.act",
-            "elemwise.hc_fold"
+            "fused.hc_fold"
         ]
     );
     let kept = ops(&fuse(sublayer(true), &all));
     assert!(
-        kept.iter().any(|s| s == "elemwise.hc_rmsnorm_f32")
+        kept.iter().any(|s| s == "fused.hc_rmsnorm_f32")
             && kept.iter().any(|s| s == "fused.hc_gates_norm"),
         "{kept:?}"
     );
@@ -942,10 +949,10 @@ fn deepseeks_attention_lands_its_output_turned_back() {
     let fused = fuse(layer, &["fused.pool_attention"]);
     assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
     let slice = fused.first_cover_nodes();
-    assert_eq!(slice.len(), 5);
+    assert_eq!(slice.len(), 35);
     assert!(
         matches!(
-            slice[4].op,
+            slice[34].op,
             poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope {
                 k: None,
                 turn: poem_ir::Turn::Last { inverse: true, .. },

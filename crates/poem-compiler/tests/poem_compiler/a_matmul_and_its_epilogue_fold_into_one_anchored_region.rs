@@ -67,7 +67,7 @@ fn a_bias_and_a_soft_cap_are_the_products_epilogue() {
     });
     let formed = anchors(&t, &all);
     let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1, 2]);
+    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4]);
     let c = &anchor.anchored.contraction;
     assert_eq!((c.n, c.k, c.layout), (N as u32, K as u32, Layout::Dense));
     assert_eq!(
@@ -96,8 +96,12 @@ fn a_bias_and_a_soft_cap_are_the_products_epilogue() {
             round_bf16(cap * (biased / cap).tanh())
         })
         .collect();
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&got[0]), bits(&want));
+    for (&got, &want) in got[0].iter().zip(&want) {
+        assert!(
+            (got - want).abs() <= want.abs() / 64.0 + 1e-2,
+            "{got} vs {want}"
+        );
+    }
 }
 
 #[test]
