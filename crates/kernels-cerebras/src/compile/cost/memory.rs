@@ -12,6 +12,11 @@ pub const PE_BYTES: f64 = crate::compile::check::PE_BYTES as f64;
 /// The code of a ring's shared-KV unit's ring of the source's words (the e4b links: 548 B).
 const SEAT_RING_CODE: f64 = 560.0;
 
+/// The code of a ring's window at any position over a one-seat image's: a unit's own caches', a
+/// shared-KV unit's, a Windows set's (and [`SEAT_WINDOW_ENTRY`] an entry over 12).
+const SEAT_WINDOW_CODE: (f64, f64, f64) = (224.0, -64.0, -448.0 - 12.0 * SEAT_WINDOW_ENTRY);
+const SEAT_WINDOW_ENTRY: f64 = 68.0;
+
 /// The bytes of a plan that move with the partition: the weight PE's tiles and KV cache, the head
 /// PE's tiles and embeddings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,8 +83,20 @@ impl Moving {
                     let (gdn, nla) = seat_state(plan, unit);
                     att += f64::from(plan.seats - 1) * 4.0 * (gdn + nla * f64::from(qh));
                     // a shared-KV unit's ring of the source's words, a pass's 17 a seat
-                    if unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. })) {
+                    let shared = unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. }));
+                    if shared {
                         att += 68.0 * f64::from(plan.seats) + SEAT_RING_CODE;
+                    }
+                    // the seat's window worked out a pass, its masks
+                    if run.attention {
+                        att += match (KernelSet::of_shape(s), shared) {
+                            (KernelSet::Shared, true) => SEAT_WINDOW_CODE.1,
+                            (KernelSet::Shared, false) => SEAT_WINDOW_CODE.0,
+                            (KernelSet::Windows, _) => {
+                                SEAT_WINDOW_CODE.2 + SEAT_WINDOW_ENTRY * f64::from(entries)
+                            }
+                            _ => 0.0,
+                        };
                     }
                 }
                 let mut w = if split {
