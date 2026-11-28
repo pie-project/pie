@@ -12,7 +12,7 @@
 //!   function (a send still in it would leave on the new colour).
 //! - **Late inputs** ([`late_inputs`]): a ring's input queue re-coloured during a launch to a
 //!   colour another unit (or the head) sends on, a link's or a line's of turns: nothing holds the
-//!   next pass's words back, unless a line back to the sender credits each pass's.
+//!   next pass's words back (such a flow holds a queue bound for good).
 //! - **Seats** ([`seats`]): a ring of more seats than the units' hand-offs hold; ([`seat_pool`]) a
 //!   KV pool of more positions than CY's word to the attention carries; ([`seat_bus`]) a launch's
 //!   per-layer-input words past what one receive of CY's takes.
@@ -229,8 +229,7 @@ fn late_links(prog: &Program) -> Result<Vec<(Coord, Colour, Late)>, String> {
             }
         }
     }
-    // a line laid by turns: its ramps' sends to its ramps' receives, unless a line back from a
-    // receive's unit to the send's credits each word (the sender waits for it)
+    // a line laid by turns: its ramps' sends to its ramps' receives
     let mut lines: BTreeMap<_, (Vec<Coord>, Vec<Coord>)> = BTreeMap::new();
     for l in &prog.wiring.links {
         if let Link::Turn(t) = l {
@@ -245,13 +244,7 @@ fn late_links(prog: &Program) -> Result<Vec<(Coord, Colour, Late)>, String> {
     }
     let units = |cs: &[Coord]| cs.iter().filter_map(|&c| unit(c)).collect::<BTreeSet<_>>();
     for (class, (srcs, to)) in &lines {
-        let (su, tu) = (units(srcs), units(to));
-        let credited = lines.iter().any(|(k, (s2, t2))| {
-            k != class && !units(s2).is_disjoint(&tu) && !units(t2).is_disjoint(&su)
-        });
-        if credited {
-            continue;
-        }
+        let su = units(srcs);
         let colour = prog.palette.get(*class)?;
         for &c in to {
             if unit(c).is_some_and(|u| !su.contains(&u)) {
@@ -1384,6 +1377,35 @@ mod tests {
             let h = late_inputs(&prog, &kinds, &own).unwrap();
             assert!(h.iter().any(|h| h.contains(found)), "{from}: {h:?}");
         }
+    }
+
+    /// A ring's shared-KV line sits on a queue bound for good (the sharers' column level-2
+    /// input): re-coloured to it during a launch, the next pass's words could be at the queue.
+    #[test]
+    fn a_shared_kv_line_rebound_in_a_ring_is_found() {
+        let mut plan = crate::compile::target::searched("gemma4-e2b-bf16-kv-bf16").plan;
+        plan.seats = 4;
+        let levers = crate::compile::emit::params::Levers::of(&plan.levers, "").unwrap();
+        let prog = Program::of(plan).unwrap();
+        let kinds = crate::compile::emit::params::kernels(&prog, &levers).unwrap();
+        let mut own: Vec<(String, String)> = kinds
+            .iter()
+            .filter(|(_, kb)| !kb.source.is_empty())
+            .map(|(k, kb)| {
+                let text = prog.source(kb.source, crate::sources::get(kb.source).unwrap());
+                (format!("{}.csl", k.stem), text.unwrap())
+            })
+            .collect();
+        for (n, s) in crate::sources::OPS {
+            own.extend(prog.source(n, s).map(|s| (format!("ops/{n}"), s)));
+        }
+        assert_eq!(late_inputs(&prog, &kinds, &own), Ok(Vec::new()));
+        let take = "kv_left -= 1;";
+        for (_, s) in &mut own {
+            *s = s.replace(take, &format!("fab.iqc(7, pe.rcfg[pe.RQ + 12]); {take}"));
+        }
+        let h = late_inputs(&prog, &kinds, &own).unwrap();
+        assert!(!h.is_empty(), "{h:?}");
     }
 
     /// klein's tiled decode at a 4 x 4 latent, first 19 ops: with the sends blocking, its

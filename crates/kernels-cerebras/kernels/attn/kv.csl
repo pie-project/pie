@@ -123,7 +123,7 @@ fn init() void {
     fPL = @set_dsd_length(@set_dsd_stride(@set_dsd_base_addr(fK, @ptrcast([*]u16, &pe.y)), 2), NFR);
     fPH = @increment_dsd_offset(fPL, 1, u16);
   }
-  if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); }
+  if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); } //-seats
 }
 // exp_v(fS) then the f16 copy into xh (the same ops as the runtime path)
 fn exp_fr() void {
@@ -228,11 +228,21 @@ const ut_k = @get_ut_id(7);          // the KVS receive (iq7's microthread)
 var kvb = @zeros([if (SH == 1) 17 else 1]f32);
 const kvb_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{if (SH == 1) 17 else 1} -> kvb[i] });
 var kvlog = @zeros([if (SH == 1 and (DIAG != 0 or PLOG == 1)) 2 * 64 else 1]f32);   // KVS log
-fn kv_post() void {
-  kvb[16] = -1.0;
-  fab.iqc(7, pe.rcfg[pe.RQ + 12]);
-  @fmovs(kvb_d, fab.fin(pe.q_ym, 17), .{ .async = true, .ut_id = ut_k });
-}
+fn kv_post() void { //-seats
+  kvb[16] = -1.0; //-seats
+  fab.iqc(7, pe.rcfg[pe.RQ + 12]); //-seats
+  @fmovs(kvb_d, fab.fin(pe.q_ym, 17), .{ .async = true, .ut_id = ut_k }); //-seats
+} //-seats
+// (seats) the KVS colour holds the column's level-2 input (iq5) for good, the column reduction //+seats
+// one level: a pass's words come through a receive posted a pass ahead (at the launch's start, //+seats
+// then at each pass's end), the line held back by the fabric till then (no queue re-coloured, no //+seats
+// credit) //+seats
+var kv_left: u32 = 0; //+seats
+fn kv_arm() void { //+seats
+  kvb[16] = -1.0; //+seats
+  @fmovs(kvb_d, fab.fin(pe.q_yb, 17), .{ .async = true, .ut_id = ut_k }); //+seats
+} //+seats
+fn kv_launch(n: u32) void { kv_left = n; if (n > 0) { kv_arm(); } } //+seats
 var chk = @zeros([1]f32);
 fn kv_take(pos: u32, s: u32) void {
   posq(pos); //-seats
@@ -242,7 +252,8 @@ fn kv_take(pos: u32, s: u32) void {
   @fmovs(cd, sd);
   while (chk[0] != want) { @fmovs(cd, sd); }   // (a DSD read each turn: the async receive writes kvb) //-seats
   while (chk[0] < 0.0) { @fmovs(cd, sd); }   // (seats: the words end in the pass's seat word + 1) //+seats
-  fab.iqc(7, pe.rcfg[pe.RQ + 5]);
+  fab.iqc(7, pe.rcfg[pe.RQ + 5]); //-seats
+  kv_left -= 1; //+seats
   if (DIAG != 0 or PLOG == 1) {
     var t: f32 = 0.0;
     var i: u16 = 0;
@@ -272,7 +283,9 @@ fn kv_take(pos: u32, s: u32) void {
 }
 // a pass's start and end (a KVS consumer)
 fn pass_start(pos: u32, s: u32) void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_take(pos, s); } }
-fn pass_end() void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); } }
+fn pass_end() void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); } } //-seats
+fn pass_end() void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0 and kv_left > 0) { kv_arm(); } } //+seats
+fn launch(n: u32) void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_launch(n); } } //+seats
 
 // ---------------------------------------------------------------- attention
 // CY's multicast: q QD | k Dc | v Dc | position | |q_h|^2 partials (Qh) | |k|^2 | |v|^2 | the

@@ -5,7 +5,7 @@
 //! and its forced tokens (the head's `nforce`); the head marks
 //! the last `m` passes' tokens as taken by none. Seats ride every kernel set
 //! ([`crate::compile::kernels::KernelSet`]; the shared caches': the shared-KV line carries the
-//! pass's seat word, each pass's credited back before the next; the per-layer inputs of a
+//! pass's seat word, each sharer's receive posted a pass ahead; the per-layer inputs of a
 //! launch's first lap the host's (CY's `pls`), the bus's one token a pass after; the routed experts': a unit's halves one
 //! stage) and the token loop, at most `units - 1` of them
 //! ([`crate::compile::check::hazard::seats`]). A sliding cache holds a ring a seat, or each

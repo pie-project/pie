@@ -315,6 +315,7 @@ var pos0: u32 = 0;
 const pass_id: local_task_id = @get_local_task_id(8);
 task pass_task() void {
   var i: u32 = 0;
+  if (MIXK == 1 and SH == 1) { kv.launch(n_steps); } //+seats
   while (i < n_steps) : (i += 1) {
     var l: u16 = 0;
     // (RCW 26, flags bit 0: the pass-start relay is the token loop's embedding: none before step 1)

@@ -11,6 +11,7 @@ use crate::compile::block::head::{
     HEAD_COL_CAST, HEAD_RELAY, HEAD_ROW_REDUCE, HEAD_ROW_WORD, ROLE_RELAY, ROLE_SOURCE,
 };
 use crate::compile::block::segments::{SCORE_CAST, SEGMENT};
+use crate::compile::block::shared_kv;
 use crate::compile::block::token_loop::{
     EMB_DOWN, EMB_SPLIT, EMB_UP, EMB_WEST, LOOP_CAST, LOOP_REDUCE, TURN_EVEN, TURN_ODD, TURN_TOP,
 };
@@ -118,6 +119,25 @@ pub fn weight(
 ) -> R<Vec<u32>> {
     let mut rx = pe.member(ROW_REDUCE)?;
     let mut ry = pe.member(COL_REDUCE)?;
+    // (a ring: the shared-KV line into this PE bound for good, on the column's level-2 input,
+    // which its one-level chain leaves idle)
+    let line = pe.c(shared_kv::LINE).ok().filter(|&c| {
+        pe.prog.plan.seats > 1
+            && pe
+                .prog
+                .fabric
+                .route(pe.at, Colour(c as u8))
+                .is_some_and(|r| r.to_ramp())
+    });
+    if let Some(c) = line {
+        if ry.recv2.is_some() {
+            return Err(format!(
+                "{:?}: a ring's shared-KV line on a PE heading a column group",
+                pe.at
+            ));
+        }
+        ry.recv2 = Some(Colour(u8::try_from(c).map_err(|e| e.to_string())?));
+    }
     // (a ring: the pass-start turn's colour bound for good, on a level-2 input no role reads)
     if let Some((from, _)) = relays[0].filter(|_| pe.prog.plan.seats > 1) {
         let idle = match (rx.recv2, ry.recv2) {

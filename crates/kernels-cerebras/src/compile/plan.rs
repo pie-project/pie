@@ -370,6 +370,23 @@ fn is_one(v: &u32) -> bool {
 }
 
 impl Plan {
+    /// The units' column chains' level-2 groups: one level (0) in a ring whose layers read another
+    /// layer's KV, the column's level-2 input (iq5) then free on every weight PE for the shared-KV
+    /// line, bound for good.
+    #[must_use]
+    pub fn col_group(&self) -> u32 {
+        let shared = self
+            .shape
+            .layers
+            .iter()
+            .any(|l| matches!(l, LayerKind::SharedKv { .. }));
+        if self.seats > 1 && shared {
+            0
+        } else {
+            self.partition.reduce.col
+        }
+    }
+
     /// Checks the plan is self-consistent before any physical work: divisibility, `layers_per_unit
     /// * units == layers.len()`, `kv_rows <= rows`, a head holding the vocabulary, positions
     /// within the RoPE reach. A layout's own rules stay in its constructor ([`super::floorplan`]).
