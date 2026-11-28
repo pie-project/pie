@@ -1402,6 +1402,11 @@ impl Walk<'_, '_> {
                     )));
                 }
                 let band = TILED_BAND as usize;
+                if target_rows == rows.div_ceil(band) * band
+                    && cols.is_multiple_of(TILED_STEP as usize)
+                {
+                    return crate::recipe::pack_u4g64_tiled(bytes, rows, cols);
+                }
                 let quad = (TILED_STEP / TILED_BAND) as usize;
                 let bands = target_rows / band;
                 let k_tiles = cols / band;

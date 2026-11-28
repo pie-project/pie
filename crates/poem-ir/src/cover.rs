@@ -167,8 +167,10 @@ impl ExecCapability {
 /// tensor types (Axiom 2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LayoutReq {
-    /// Natural contiguous row-major layout.
+    /// Natural contiguous row-major layout (`[N, K]`).
     Natural,
+    /// Column-major / transposed layout (`[K, N]`, e.g. XLA TPU GEMM weights).
+    ColMajor,
     /// Block-tiled U4g64 weight layout (`TILED_BAND x TILED_STEP`).
     U4g64Tiled,
     /// Requires device-resident memory (forbids host-streaming a table such as

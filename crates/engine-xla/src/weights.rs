@@ -150,13 +150,6 @@ impl Weights {
     ) -> Result<Weights> {
         let streamed_params = streamed.as_ref().map(|s| s.params()).unwrap_or_default();
         let streams = |at: usize| streamed_params.contains(&at);
-        if let Some(param) = trace.params.iter().find(|p| p.dtype == Dtype::U4g64tiled) {
-            return Err(Fault::Param {
-                name: param.name.clone(),
-                why: "is declared U4g64tiled, the CUDA fragment order; convert the \
-                      artifact for this backend",
-            });
-        }
         serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
 
         let (metadata, snapshot) = if path.is_dir() {
@@ -873,40 +866,15 @@ fn gather_only(
 }
 
 /// A row-major `[rows, cols]` array of 2-byte elements as `[cols, rows]`,
-/// in cache-sized blocks over a few threads.
+/// delegating to [`checkpoint::recipe::transpose_elems`].
 fn transpose_2byte(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    transpose_elems(bytes, rows, cols, 2)
+    checkpoint::recipe::transpose_elems(bytes, rows, cols, 2)
 }
 
-/// `transpose_2byte` for elements `e` bytes wide (block-FP8 codes: one).
+/// `transpose_2byte` for elements `e` bytes wide (block-FP8 codes: one),
+/// delegating to [`checkpoint::recipe::transpose_elems`].
 fn transpose_elems(bytes: &[u8], rows: usize, cols: usize, e: usize) -> Vec<u8> {
-    const B: usize = 64;
-    let mut dst = vec![0u8; bytes.len()];
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16);
-    // Each thread fills whole output rows (input columns) `c0..c1`.
-    let per = cols.div_ceil(threads).div_ceil(B) * B;
-    std::thread::scope(|scope| {
-        for (t, out) in dst.chunks_mut((e * per * rows).max(e)).enumerate() {
-            scope.spawn(move || {
-                let c0 = t * per;
-                let c1 = (c0 + per).min(cols);
-                for rb in (0..rows).step_by(B) {
-                    for cb in (c0..c1).step_by(B) {
-                        for c in cb..(cb + B).min(c1) {
-                            let o = &mut out[e * (c - c0) * rows..e * (c - c0 + 1) * rows];
-                            for r in rb..(rb + B).min(rows) {
-                                let at = e * (r * cols + c);
-                                o[e * r..e * r + e].copy_from_slice(&bytes[at..at + e]);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    dst
+    checkpoint::recipe::transpose_elems(bytes, rows, cols, e)
 }
 
 struct Landing<'a> {
@@ -957,8 +925,20 @@ impl Landing<'_> {
     /// Lands a param as declared; a bank's codes one code per byte; a
     /// gemm-only weight as `[width, rows]`.
     fn plain(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
-        let dtype = self.trace.params[at].dtype;
+        let mut dtype = self.trace.params[at].dtype;
         let (rows, width) = (self.shape_of)(at);
+        // Orthogonal layout resolution (Axiom 2.2): if a CUDA-tiled U4g64
+        // plane arrives on XLA, untile it on arrival via `checkpoint::recipe`
+        // rather than hard-refusing the checkpoint format.
+        let untiled;
+        let bytes = if dtype == Dtype::U4g64tiled {
+            untiled = checkpoint::recipe::untile_u4g64(bytes, rows as usize, width as usize)
+                .map_err(|why| Fault::Recipe(why.to_string()))?;
+            dtype = Dtype::U4g64;
+            untiled.as_slice()
+        } else {
+            bytes
+        };
         if dtype == Dtype::I64 {
             // An i64 table lands as its u32 words: a TPU splits every s64
             // array a program reads into its halves, the whole table every

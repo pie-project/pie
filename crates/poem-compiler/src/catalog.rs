@@ -191,9 +191,10 @@ pub fn whole(tp: u32) -> Result<(), poem::import::Error> {
 
 /// The trace each rank of `deploy` runs, from the one the package records:
 /// the cuts it leaves to the compiler inferred ([`crate::shard::infer`]),
-/// its products of one activation joined ([`crate::pack`]), its u4
-/// projections tiled where the platform reads them so ([`crate::tile`]),
-/// split across its tensor ranks, its experts across its expert ranks.
+/// its products of one activation joined ([`crate::pack`]), split across its
+/// tensor ranks ([`crate::shard`]), its u4 projections tiled orthogonally
+/// after sharding where the platform reads them so ([`crate::tile`]), and its
+/// experts across its expert ranks.
 pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
     lowered_with(trace, deploy, 0)
 }
@@ -203,8 +204,9 @@ pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
 pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<Trace, String> {
     let shape = crate::pack::shape(&trace);
     crate::shard::infer::resolve(&mut trace, deploy.tp);
-    let trace = crate::tile::tile(crate::pack::pack_as(trace, &shape));
+    let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard(trace, deploy.tp).map_err(|why| why.to_string())?;
+    let trace = crate::tile::tile(trace);
     crate::expert::lower(trace, deploy.ep, replicas).map_err(|why| why.to_string())
 }
 
@@ -216,8 +218,12 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     let shape = crate::pack::shape(&trace);
     let cuts = crate::shard::infer::resolve(&mut trace, tp);
     let joins = crate::pack::joins_as(&trace, &shape);
-    let lowered = crate::tile::tile(crate::pack::pack_as(trace.clone(), &shape));
-    let mut tiled = crate::tile::tiled(&crate::pack::pack_as(trace, &shape));
+    let packed = crate::pack::pack_as(trace, &shape);
+    // Resolve tiling orthogonally AFTER sharding (Axiom 2.2) so only weights
+    // whose per-rank local geometry aligns to `TILED_BAND x TILED_STEP` tile.
+    let sharded = crate::shard::shard(packed.clone(), tp).unwrap_or(packed);
+    let mut tiled = crate::tile::tiled(&sharded);
+    let lowered = crate::tile::tile(sharded);
     // A tiled join's legs are read tiled too, each leg's scales beside its codes.
     for join in &joins {
         if tiled.contains(&join.name) {

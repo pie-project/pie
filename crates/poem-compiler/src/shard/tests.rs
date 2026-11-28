@@ -510,10 +510,11 @@ fn the_distribution_names_the_collectives_the_rewrite_lands() {
         .expect("traces");
     let shape = crate::pack::shape(&trace);
     super::infer::resolve(&mut trace, 2);
-    let trace = crate::tile::tile(crate::pack::pack_as(trace, &shape));
+    let trace = crate::pack::pack_as(trace, &shape);
 
     let dist = super::distribution(trace.clone(), 2).expect("distributes");
     let sharded = super::shard(trace.clone(), 2).expect("shards");
+    let _tiled = crate::tile::tile(sharded.clone());
     let landed = sharded
         .nodes
         .iter()
