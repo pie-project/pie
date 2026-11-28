@@ -88,6 +88,9 @@ pub struct Metal {
     poison: Option<engine::chunk::PoisonQueue>,
     /// A reload that failed part way: the weights are torn until one lands.
     torn: bool,
+    /// Optional host-bridged `comm` channel configured via `Engine::configure_shard`
+    /// for cross-process / heterogeneous PP.
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
 }
 
 impl Metal {
@@ -123,6 +126,7 @@ impl Metal {
             #[cfg(feature = "test-slot-fill")]
             poison: None,
             torn: false,
+            host_comm: None,
         }
     }
 
@@ -589,6 +593,47 @@ impl Engine for Metal {
         }
     }
 
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let _ = coord;
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        if !bridge.is_empty() {
+            let hc = std::sync::Arc::new(bridge);
+            if let Some(shell) = self.shell.as_mut() {
+                shell.set_host_comm(Some(std::sync::Arc::clone(&hc)));
+            }
+            self.host_comm = Some(hc);
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        if step.attachments.is_empty() {
+            return Ok(control);
+        }
+        let attached: Vec<Attached> = step
+            .attachments
+            .iter()
+            .map(|attachment| Attached {
+                lane: attachment.lane,
+                lanes: attachment.lanes,
+                instance: attachment.instance,
+                adapter_only: attachment.adapter_only,
+            })
+            .collect();
+        self.loaded_mut()?
+            .resolve_step_control(&attached, control)
+            .map_err(fault)
+    }
+
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
         if self.shell.is_some() {
             return Err(Error::Load(
@@ -766,6 +811,9 @@ impl Engine for Metal {
         }
 
         told_within(&mut budgets, shell.budget());
+        if let Some(hc) = self.host_comm.as_ref() {
+            shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+        }
         shell
             .seat_disk_kv(
                 residency.disk_kv_budget,
@@ -1139,9 +1187,11 @@ impl Engine for Metal {
 
 impl engine::Completion for Metal {
     fn asynchronous(&self) -> bool {
-        self.shell
-            .as_ref()
-            .is_some_and(|shell| shell.frames_in_flight() > 1)
+        self.host_comm.is_none()
+            && self
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.frames_in_flight() > 1)
     }
 
     fn on_complete(&mut self, sink: engine::CompletionSink) {

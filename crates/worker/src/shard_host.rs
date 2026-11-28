@@ -1,6 +1,6 @@
 //! Headless remote `Shard` daemon host (`pie shard --listen --auth-token-file`).
 //!
-//! Exposes a single backend (`cpu`, `cuda`, `vulkan`, `wgpu`) over authenticated
+//! Exposes a single backend (`cpu`, `cuda`, `metal`, `vulkan`, `wgpu`) over authenticated
 //! TLS 1.3 via [`shard::remote::ShardServer`], enforcing bearer token + ABI/IR
 //! schema handshakes and bounded `ABORT_GRACE` (`_exit(2)`) teardown on fatal
 //! coordinator loss.
@@ -45,6 +45,8 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
         "cpu" => {}
         #[cfg(feature = "engine-cuda")]
         "cuda" => {}
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        "metal" => {}
         #[cfg(feature = "vulkan")]
         "vulkan" => {}
         #[cfg(feature = "wgpu")]
@@ -81,6 +83,24 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 };
                 let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
                     .map_err(|e| engine::error::Error::Load(e.to_string()))?;
+                let mut adapter = shard::EngineBackendAdapter::new(eng)
+                    .with_auth_token(token_for_backend.clone());
+                if let Some(ckpt) = &checkpoint_override {
+                    adapter = adapter.with_checkpoint_override(ckpt.clone());
+                }
+                Ok(Box::new(adapter))
+            }
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            "metal" => {
+                let cache_dir = crate::disk::engine_cache_dir(&home);
+                let boot_doc = format!(
+                    "[metal]\nprofiles = {}\ncache = {}\nmeasure = false\n",
+                    toml::Value::String(home.join("profiles").display().to_string()),
+                    toml::Value::String(cache_dir.display().to_string()),
+                );
+                let eng =
+                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 let mut adapter = shard::EngineBackendAdapter::new(eng)
                     .with_auth_token(token_for_backend.clone());
                 if let Some(ckpt) = &checkpoint_override {

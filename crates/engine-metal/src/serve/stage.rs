@@ -2282,6 +2282,252 @@ impl Shell {
         Ok(())
     }
 
+    /// Ensures a reusable shared staging buffer holds at least `need` bytes.
+    fn ensure_comm_staging(
+        &self,
+        slot: &std::cell::RefCell<Option<Buffer>>,
+        need: u64,
+    ) -> Result<()> {
+        let mut guard = slot.borrow_mut();
+        let alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
+        if alloc {
+            *guard = Some(Buffer::zeroed(&self.device, need.max(64))?);
+        }
+        Ok(())
+    }
+
+    /// Executes incoming host-bridged `Collective::Recv` transfers and blits them
+    /// into the fire's activation arena at the start of `frame`.
+    pub(super) fn encode_host_comm_pre(&self, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        let live_rows: u32 = p
+            .lanes
+            .iter()
+            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
+            .sum();
+        let mut recvs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
+            let poem_ir::Operation::Collective(poem_ir::Collective::Recv {
+                y,
+                comm,
+                tag,
+                ..
+            }) = &node.op
+            else {
+                continue;
+            };
+            if matches!(
+                self.trace.values.get(y.0 as usize).map(|d| &d.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first() == Some(&poem_ir::Dim::Capturing)
+            ) {
+                continue;
+            }
+            let active = self
+                .compiled
+                .classes
+                .node_mask
+                .get(node_idx)
+                .is_none_or(|mask| {
+                    p.descriptor
+                        .classes
+                        .present_in_order()
+                        .any(|c| mask.contains(c as usize))
+                });
+            if !active {
+                continue;
+            }
+            let Some(slot) = p.slots.0.get(y.0 as usize).copied().flatten() else {
+                return Err(Fault::Unbound {
+                    what: format!("value {} for Collective::Recv has no arena slot", y.0),
+                });
+            };
+            let elem_bytes: usize = match slot.dtype {
+                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
+                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
+                other => {
+                    return Err(Fault::Unbound {
+                        what: format!("unsupported dtype {other:?} for Collective::Recv"),
+                    });
+                }
+            };
+            let expected = (live_rows as usize)
+                .saturating_mul(slot.width as usize)
+                .saturating_mul(elem_bytes);
+            let raw = hc
+                .recv_bytes(*comm, *tag)
+                .map_err(|e| Fault::Device {
+                    call: "collective.recv",
+                    why: e.to_string(),
+                })?;
+            if raw.len() != expected {
+                return Err(Fault::Device {
+                    call: "collective.recv",
+                    why: format!(
+                        "P2P recv byte size mismatch on {comm:?}: expected {expected} \
+                         ({live_rows}x{} {:?}), got {}",
+                        slot.width,
+                        slot.dtype,
+                        raw.len()
+                    ),
+                });
+            }
+            total_bytes = total_bytes.saturating_add(raw.len() as u64);
+            recvs.push((slot.buf, raw));
+        }
+        if recvs.is_empty() {
+            return Ok(());
+        }
+        self.ensure_comm_staging(&self.comm_recv_staging, total_bytes)?;
+        let mut staging_guard = self.comm_recv_staging.borrow_mut();
+        let staging = staging_guard
+            .as_mut()
+            .expect("ensure_comm_staging allocated buffer");
+        let mut off: u64 = 0;
+        for (handle, raw) in &recvs {
+            staging.write(off, raw)?;
+            let binding = self.handles.get(*handle).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {handle} for Collective::Recv"),
+            })?;
+            frame.copy(
+                staging.slab(),
+                off,
+                binding.slab(),
+                binding.offset(),
+                raw.len() as u64,
+            )?;
+            off = off.saturating_add(raw.len() as u64);
+        }
+        #[cfg(target_vendor = "apple")]
+        frame.next_pass()?;
+        Ok(())
+    }
+
+    /// Encodes blits from active `Collective::Send` arena slots into the shared
+    /// send staging buffer at the end of `frame`, returning `(comm, tag, offset, len)`
+    /// descriptors to flush once `frame` lands.
+    pub(super) fn encode_host_comm_post(
+        &self,
+        frame: &mut Frame,
+        p: &Prepared<'_>,
+    ) -> Result<Vec<(poem_ir::CommId, u32, u64, usize)>> {
+        if self.host_comm.is_none() {
+            return Ok(Vec::new());
+        }
+        let live_rows: u32 = p
+            .lanes
+            .iter()
+            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
+            .sum();
+        let mut sends: Vec<(poem_ir::CommId, u32, u32, usize)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
+            let poem_ir::Operation::Collective(poem_ir::Collective::Send {
+                x,
+                comm,
+                tag,
+                ..
+            }) = &node.op
+            else {
+                continue;
+            };
+            if matches!(
+                self.trace.values.get(x.0 as usize).map(|d| &d.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first() == Some(&poem_ir::Dim::Capturing)
+            ) {
+                continue;
+            }
+            let active = self
+                .compiled
+                .classes
+                .node_mask
+                .get(node_idx)
+                .is_none_or(|mask| {
+                    p.descriptor
+                        .classes
+                        .present_in_order()
+                        .any(|c| mask.contains(c as usize))
+                });
+            if !active {
+                continue;
+            }
+            let Some(slot) = p.slots.0.get(x.0 as usize).copied().flatten() else {
+                return Err(Fault::Unbound {
+                    what: format!("value {} for Collective::Send has no arena slot", x.0),
+                });
+            };
+            let elem_bytes: usize = match slot.dtype {
+                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
+                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
+                other => {
+                    return Err(Fault::Unbound {
+                        what: format!("unsupported dtype {other:?} for Collective::Send"),
+                    });
+                }
+            };
+            let nbytes = (live_rows as usize)
+                .saturating_mul(slot.width as usize)
+                .saturating_mul(elem_bytes);
+            total_bytes = total_bytes.saturating_add(nbytes as u64);
+            sends.push((*comm, *tag, slot.buf, nbytes));
+        }
+        if sends.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_comm_staging(&self.comm_send_staging, total_bytes)?;
+        let staging_guard = self.comm_send_staging.borrow();
+        let staging = staging_guard
+            .as_ref()
+            .expect("ensure_comm_staging allocated buffer");
+        let mut out = Vec::with_capacity(sends.len());
+        let mut off: u64 = 0;
+        for (comm, tag, handle, nbytes) in sends {
+            let binding = self.handles.get(handle).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {handle} for Collective::Send"),
+            })?;
+            frame.copy(
+                binding.slab(),
+                binding.offset(),
+                staging.slab(),
+                off,
+                nbytes as u64,
+            )?;
+            out.push((comm, tag, off, nbytes));
+            off = off.saturating_add(nbytes as u64);
+        }
+        Ok(out)
+    }
+
+    /// Reads landed `Collective::Send` slices from the shared send staging buffer
+    /// and transmits them over `HostBridge`.
+    pub(super) fn flush_host_comm_post(
+        &self,
+        sends: &[(poem_ir::CommId, u32, u64, usize)],
+    ) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        let staging_guard = self.comm_send_staging.borrow();
+        let staging = staging_guard.as_ref().ok_or_else(|| Fault::Unbound {
+            what: "missing comm send staging buffer".to_string(),
+        })?;
+        for &(comm, tag, off, nbytes) in sends {
+            let mut raw = vec![0u8; nbytes];
+            staging.read(off, &mut raw)?;
+            hc.send_bytes(comm, tag, &raw).map_err(|e| Fault::Device {
+                call: "collective.send",
+                why: e.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn walk_once(&self, p: &Prepared<'_>) -> Result<Walked> {
         self.walk(p, Form::Fire)
     }
@@ -2320,6 +2566,9 @@ impl Shell {
         self.feed_tokens(&mut frame, p)?;
         self.feed_positions(&mut frame, p)?;
         self.land_merges(&mut frame, p)?;
+        if !dry && self.host_comm.is_some() {
+            self.encode_host_comm_pre(&mut frame, p)?;
+        }
         if !dry && let Some(beam) = p.beam {
             // The beam groups' head step: reorder and
             // resolve, then the forks' tail copies, ahead of every append
@@ -2394,6 +2643,7 @@ impl Shell {
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
+            .with_host_comm(self.host_comm.is_some())
             .with_regions(self.compiled.template());
             walk(
                 &self.trace,

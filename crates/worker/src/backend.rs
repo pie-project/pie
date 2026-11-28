@@ -1034,6 +1034,14 @@ pub(crate) fn create_gpu_pp_shard_group(
     }
 
     // Bind one authenticated TCP HostCoordinator per PP edge `(s -> s + 1)`.
+    // Optional `PIE_PP_COMM_BIND` / `PIE_PP_COMM_ADVERTISE` allow cross-host PP
+    // over tunnels (e.g. SOCKS5 + SSH `-R`) while keeping loopback ephemeral default.
+    let pp_comm_bind_base: Option<SocketAddr> = std::env::var("PIE_PP_COMM_BIND")
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    let pp_comm_adv_base: Option<SocketAddr> = std::env::var("PIE_PP_COMM_ADVERTISE")
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
     let mut edge_coords: Vec<HostCoordinator> = Vec::with_capacity((pp - 1) as usize);
     let mut edge_addrs: Vec<String> = Vec::with_capacity((pp - 1) as usize);
     for edge_idx in 0..(pp - 1) {
@@ -1041,16 +1049,26 @@ pub(crate) fn create_gpu_pp_shard_group(
         if let Some(tok) = &auth_token {
             policy = policy.with_shared_secret("shard-auth", tok.clone());
         }
-        let coord = HostCoordinator::bind_tcp(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            policy,
-            None,
-        )
-        .map_err(|e| anyhow!("bind GPU PP edge comm coordinator: {e}"))?;
+        let bind_addr = match pp_comm_bind_base {
+            Some(base) if base.port() != 0 => {
+                SocketAddr::new(base.ip(), base.port().saturating_add(edge_idx as u16))
+            }
+            Some(base) => base,
+            None => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        };
+        let coord = HostCoordinator::bind_tcp(bind_addr, policy, None)
+            .map_err(|e| anyhow!("bind GPU PP edge comm coordinator on {bind_addr}: {e}"))?;
         let TransportAddr::Tcp(bound) = coord.addr() else {
             unreachable!("bind_tcp always returns TransportAddr::Tcp");
         };
-        edge_addrs.push(bound.to_string());
+        let advertised = match pp_comm_adv_base {
+            Some(base) if base.port() != 0 => {
+                SocketAddr::new(base.ip(), base.port().saturating_add(edge_idx as u16))
+            }
+            Some(base) => SocketAddr::new(base.ip(), bound.port()),
+            None => *bound,
+        };
+        edge_addrs.push(advertised.to_string());
         edge_coords.push(coord);
     }
 
@@ -1120,7 +1138,28 @@ pub(crate) fn create_gpu_pp_shard_group(
                 let b = ceiling_budgets(eng.as_ref(), max_context)?;
                 Ok((eng, b, "wgpu".to_string()))
             }
-            _ => anyhow::bail!("--pp-shards local GPU stage requires cuda, vulkan, or wgpu"),
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            EngineOptions::Metal(opts) => {
+                let mut boot_doc = "[metal]\n".to_string();
+                if let Some(words) = opts.diagnostics.as_deref() {
+                    boot_doc.push_str(&format!(
+                        "diagnostics = {}\n",
+                        toml::Value::String(words.to_string())
+                    ));
+                }
+                boot_doc.push_str(&format!(
+                    "profiles = {}\ncache = {}\nmeasure = {measure}\n",
+                    toml::Value::String(home.join("profiles").display().to_string()),
+                    toml::Value::String(cache_dir.display().to_string()),
+                ));
+                let eng =
+                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map(|e| Box::new(e) as runtime::engine::EngineBox)
+                        .map_err(::anyhow::Error::msg)?;
+                let b = ceiling_budgets(eng.as_ref(), max_context)?;
+                Ok((eng, b, "metal".to_string()))
+            }
+            _ => anyhow::bail!("--pp-shards local GPU stage requires cuda, metal, vulkan, or wgpu"),
         }
     };
 
@@ -1231,6 +1270,11 @@ pub(crate) fn create_gpu_pp_shard_group(
         };
         let mut stage_res = residency.clone();
         stage_res.disk_kv_budget = Some(0);
+        if kind == "metal" {
+            // Apple Silicon unified memory has no separate host KV tier;
+            // engine-metal explicitly refuses non-zero `host_kv_budget`.
+            stage_res.host_kv_budget = None;
+        }
         let base_req = load_request(
             snapshot_dir,
             cache_dir,

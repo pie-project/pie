@@ -425,6 +425,17 @@ pub struct Shell {
     /// ahead of what the runtime states until they settle
     /// (`engine::extent`).
     written: engine::extent::Written,
+    /// Optional host-bridged `comm` channel for cross-process / heterogeneous PP.
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Reusable shared staging buffer for `Collective::Recv` blits into the arena
+    /// (`None` on `P=1` loads so zero extra bytes are allocated).
+    comm_recv_staging: std::cell::RefCell<Option<Buffer>>,
+    /// Reusable shared staging buffer for `Collective::Send` blits out of the arena
+    /// (`None` on `P=1` loads so zero extra bytes are allocated).
+    comm_send_staging: std::cell::RefCell<Option<Buffer>>,
+    /// True when `resolve_step_control` already ran guest prologues for the next
+    /// submitted step so `FrameShell::prepare` does not fire them twice.
+    pre_resolved_prologues: bool,
 }
 
 /// The longest a load waits for the Neural Engine's programs.
@@ -2004,6 +2015,10 @@ impl PreparedLoad<'_> {
                 plane
             },
             written: engine::extent::Written::default(),
+            host_comm: None,
+            comm_recv_staging: std::cell::RefCell::new(None),
+            comm_send_staging: std::cell::RefCell::new(None),
+            pre_resolved_prologues: false,
         };
         shell.settle_ane()?;
         if let Some(&(tokens, bytes)) = shell.arena.rs_rooms().last() {
@@ -2018,6 +2033,66 @@ impl PreparedLoad<'_> {
 }
 
 impl Shell {
+    /// Attaches a host-bridged `comm` channel for cross-process / heterogeneous PP.
+    pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        self.host_comm = host_comm;
+    }
+
+    /// True when this shell has a live host-bridged `comm` channel attached.
+    #[must_use]
+    pub fn has_host_comm(&self) -> bool {
+        self.host_comm.is_some()
+    }
+
+    /// Resolves guest-driven tokens for `StepControl` broadcast across PP stages
+    /// (Stage `P-1` runs guest prologues once and reads the resolved token cells
+    /// from unified shared memory before forwarding `StepControl` to Stages `0..P-2`).
+    pub fn resolve_step_control(
+        &mut self,
+        attachments: &[Attached],
+        mut control: engine::wire::StepControl,
+    ) -> Result<engine::wire::StepControl> {
+        if attachments.is_empty() {
+            return Ok(control);
+        }
+        self.drain()?;
+        self.fire_prologues(attachments)?;
+        self.pre_resolved_prologues = true;
+        for attached in attachments {
+            if attached.adapter_only {
+                continue;
+            }
+            let first = attached.lane as usize;
+            let count = attached.lanes.max(1) as usize;
+            let token_cell = self.programs.token_cell(attached.instance)?;
+            let envelope = self.programs.envelope(attached.instance)?;
+            for local in 0..count {
+                let lane_idx = first + local;
+                if lane_idx + 1 >= control.qo_indptr.len() {
+                    break;
+                }
+                let start = control.qo_indptr[lane_idx] as usize;
+                let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
+                if start >= end {
+                    continue;
+                }
+                if let Some((buf, cell)) = token_cell.as_ref() {
+                    let mut raw = [0u8; 4];
+                    buf.read(*cell + 4 * local as u64, &mut raw)?;
+                    control.tokens[start] = u32::from_le_bytes(raw);
+                } else if let Some(env) = envelope.as_ref()
+                    && let Ok(ports) = env.lane(local, lane_idx)
+                    && let Ok(toks) = ports.tokens_for(end - start)
+                {
+                    for (dst, &tok) in control.tokens[start..end].iter_mut().zip(toks) {
+                        *dst = tok;
+                    }
+                }
+            }
+        }
+        Ok(control)
+    }
+
     /// The null record's refs (ref 0 a piece), where the load holds state:
     /// what a lane that carries no state reads and writes.
     #[must_use]
@@ -3012,7 +3087,11 @@ impl engine::frame::Shell for Shell {
         let _ = prev;
         self.pools.weights_ready()?;
         self.admit_attachments(step.lanes, step.attachments)?;
-        self.fire_prologues(step.attachments)?;
+        if std::mem::take(&mut self.pre_resolved_prologues) {
+            // Prologues were already run in `resolve_step_control` for this step.
+        } else {
+            self.fire_prologues(step.attachments)?;
+        }
         // A step refused here carries no set's written end.
         let written = self.written.clone();
         let staged = self.stage(step);
@@ -3191,6 +3270,7 @@ impl engine::frame::Shell for Shell {
         if self.own_used > 0 {
             self.own_arm = (self.own_arm + 1) % self.own_arms;
         }
+        let post_sends = self.encode_host_comm_post(&mut frame, &prepared)?;
         let pending = frame.commit_async(Some(Box::new(move |refused: Option<String>| {
             counts.leave();
             if let Some((tell, checks)) = in_handler.as_ref() {
@@ -3228,6 +3308,14 @@ impl engine::frame::Shell for Shell {
                 return Err(fault);
             }
         };
+        if !post_sends.is_empty()
+            && let Err(fault) = pending
+                .wait()
+                .and_then(|()| self.flush_host_comm_post(&post_sends))
+        {
+            self.handles.rewind();
+            return Err(fault);
+        }
 
         self.handles.rewind();
 
