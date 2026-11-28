@@ -683,14 +683,17 @@ impl Run<'_> {
                 lse,
                 sink,
                 head_dim,
-                o_out: _,
-            } => attn::merge::sink(
-                self.ctx(),
-                &mut self.tensor(*o),
-                self.tensor(*lse),
-                self.tensor(*sink),
-                *head_dim,
-            ),
+                o_out,
+            } => {
+                let mut dst = self.inplace_target("attn.sink", *o, *o_out)?;
+                attn::merge::sink(
+                    self.ctx(),
+                    &mut dst,
+                    self.tensor(*lse),
+                    self.tensor(*sink),
+                    *head_dim,
+                )
+            }
             Attn::MergeLse {
                 o1,
                 lse1,

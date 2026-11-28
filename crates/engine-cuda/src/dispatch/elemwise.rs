@@ -20,6 +20,39 @@ impl DispatchElemwise for Run<'_> {
 }
 
 impl Run<'_> {
+    /// Resolves the target tensor for an in-place primitive op (`src -> dst`).
+    ///
+    /// When the arena aliased `dst` onto `src` (`src.ptr == dst.ptr`), returns
+    /// `dst` with zero overhead. When a laminar `Cover` realization forbade
+    /// aliasing (e.g., `fused.residual_add_rmsnorm_matmul` keeping `y_out`
+    /// distinct from `y`) and later declined to primitive fallback, copies
+    /// `src` into `dst` on the stream first so the in-place primitive writes
+    /// into `dst` without clobbering `src` or leaving `dst` unwritten.
+    pub(crate) fn inplace_target(
+        &self,
+        op: &'static str,
+        src: poem_ir::ValueId,
+        dst: poem_ir::ValueId,
+    ) -> Result<Tensor, kernels_cuda::Error> {
+        let s = self.tensor(src);
+        let d = self.tensor(dst);
+        if s.ptr != d.ptr {
+            let row_bytes = s
+                .dtype
+                .row_bytes(s.width)
+                .ok_or(kernels_cuda::Error::Unsupported { op })?
+                as usize;
+            let bytes = (s.rows as usize) * row_bytes;
+            crate::device::alloc::copy_d2d(self.ctx().stream(), d.ptr, s.ptr, bytes).map_err(
+                |e| kernels_cuda::Error::Backend {
+                    op,
+                    detail: format!("inplace copy_d2d failed: {e}"),
+                },
+            )?;
+        }
+        Ok(d)
+    }
+
     fn modulate(
         &self,
         form: ModulateForm,
@@ -46,18 +79,18 @@ impl Run<'_> {
     fn rope_table(
         &self,
         op: &'static str,
-        q: poem_ir::ValueId,
-        k: Option<poem_ir::ValueId>,
+        q: (poem_ir::ValueId, poem_ir::ValueId),
+        k: Option<(poem_ir::ValueId, poem_ir::ValueId)>,
         positions: poem_ir::ValueId,
         pairs: (u32, u32, bool, Option<[u32; 3]>),
         freqs: &poem_ir::RopeFreqs,
     ) -> Result<(), kernels_cuda::Error> {
         let (head_dim, span, interleaved, sections) = pairs;
-        let mut q = self.tensor(q);
-        let mut k = k.map_or_else(
-            || Tensor::new(q.ptr, q.rows, 0, q.dtype),
-            |k| self.tensor(k),
-        );
+        let mut q = self.inplace_target(op, q.0, q.1)?;
+        let mut k = match k {
+            Some((k_in, k_out)) => self.inplace_target(op, k_in, k_out)?,
+            None => Tensor::new(q.ptr, q.rows, 0, q.dtype),
+        };
         elemwise::rope::rope(
             self.ctx(),
             op,
@@ -82,8 +115,8 @@ impl Run<'_> {
     fn rope_table(
         &self,
         op: &'static str,
-        _q: poem_ir::ValueId,
-        _k: Option<poem_ir::ValueId>,
+        _q: (poem_ir::ValueId, poem_ir::ValueId),
+        _k: Option<(poem_ir::ValueId, poem_ir::ValueId)>,
         _positions: poem_ir::ValueId,
         _pairs: (u32, u32, bool, Option<[u32; 3]>),
         _freqs: &poem_ir::RopeFreqs,
@@ -241,25 +274,31 @@ impl Run<'_> {
             ),
             Elemwise::Clamp {
                 x,
-                x_out: _,
+                x_out,
                 lo: None,
                 hi: None,
                 bounds: poem_ir::Bounds::Fixed { lo, hi, .. },
                 ..
-            } => elemwise::pointwise::clamp(self.ctx(), *lo, *hi, &mut self.tensor(*x)),
+            } => {
+                let mut dst = self.inplace_target("elemwise.clamp", *x, *x_out)?;
+                elemwise::pointwise::clamp(self.ctx(), *lo, *hi, &mut dst)
+            }
             Elemwise::Clamp {
                 x,
                 lo: Some(lo),
                 hi: Some(hi),
-                x_out: _,
+                x_out,
                 bounds: poem_ir::Bounds::Learned,
                 ..
-            } => elemwise::pointwise::clamp_learned(
-                self.ctx(),
-                self.tensor(*lo),
-                self.tensor(*hi),
-                &mut self.tensor(*x),
-            ),
+            } => {
+                let mut dst = self.inplace_target("elemwise.clamp", *x, *x_out)?;
+                elemwise::pointwise::clamp_learned(
+                    self.ctx(),
+                    self.tensor(*lo),
+                    self.tensor(*hi),
+                    &mut dst,
+                )
+            }
             // The forms no builder makes.
             Elemwise::Clamp { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RmsnormGated {
@@ -300,46 +339,55 @@ impl Run<'_> {
                 x,
                 gate: None,
                 y,
-                y_out: _,
+                y_out,
             } => {
-                elemwise::pointwise::residual_add(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
+                let mut dst = self.inplace_target("elemwise.residual_add", *y, *y_out)?;
+                elemwise::pointwise::residual_add(self.ctx(), self.tensor(*x), &mut dst)
             }
             Elemwise::AddBias {
                 bias,
                 out,
-                out_out: _,
-            } => elemwise::pointwise::add_bias(
-                self.ctx(),
-                self.tensor(*bias),
-                &mut self.tensor(*out),
-            ),
+                out_out,
+            } => {
+                let mut dst = self.inplace_target("elemwise.add_bias", *out, *out_out)?;
+                elemwise::pointwise::add_bias(self.ctx(), self.tensor(*bias), &mut dst)
+            }
             Elemwise::Standardize {
                 x,
                 bias,
                 scale,
-                x_out: _,
-            } => elemwise::norm::standardize(
-                self.ctx(),
-                self.tensor(*bias),
-                self.tensor(*scale),
-                &mut self.tensor(*x),
-            ),
+                x_out,
+            } => {
+                let mut dst = self.inplace_target("elemwise.standardize", *x, *x_out)?;
+                elemwise::norm::standardize(
+                    self.ctx(),
+                    self.tensor(*bias),
+                    self.tensor(*scale),
+                    &mut dst,
+                )
+            }
             Elemwise::Act {
                 scale: Some(s),
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 act: poem_ir::ActFn::Identity,
                 ..
-            } => elemwise::pointwise::mul_scalar(self.ctx(), *s, &mut self.tensor(*x)),
+            } => {
+                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
+                elemwise::pointwise::mul_scalar(self.ctx(), *s, &mut dst)
+            }
             Elemwise::Act {
                 s: Some(s),
                 x,
-                x_out: _,
+                x_out,
                 scale: None,
                 act: poem_ir::ActFn::Identity,
                 ..
-            } => elemwise::pointwise::scale(self.ctx(), self.tensor(*s), &mut self.tensor(*x)),
+            } => {
+                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
+                elemwise::pointwise::scale(self.ctx(), self.tensor(*s), &mut dst)
+            }
             Elemwise::ResBlend {
                 prefix,
                 blocks,
@@ -365,12 +413,14 @@ impl Run<'_> {
                 positions,
                 head_dim,
                 freqs: Some(freqs),
+                q_out,
+                k_out,
                 turn: poem_ir::Turn::Full { interleaved, .. },
                 ..
             } => self.rope_table(
                 "elemwise.rope",
-                *q,
-                Some(*k),
+                (*q, *q_out),
+                Some((*k, k_out.unwrap_or(*k))),
                 *positions,
                 (*head_dim, *head_dim / 2, *interleaved, None),
                 freqs,
@@ -381,12 +431,14 @@ impl Run<'_> {
                 positions,
                 head_dim,
                 freqs: Some(freqs),
+                q_out,
+                k_out,
                 turn: poem_ir::Turn::Partial { span, .. },
                 ..
             } => self.rope_table(
                 "elemwise.rope",
-                *q,
-                Some(*k),
+                (*q, *q_out),
+                Some((*k, k_out.unwrap_or(*k))),
                 *positions,
                 (*head_dim, *span, false, None),
                 freqs,
@@ -396,12 +448,13 @@ impl Run<'_> {
                 positions,
                 head_dim,
                 freqs: Some(freqs),
+                q_out,
                 k: None,
                 turn: poem_ir::Turn::Partial { span, .. },
                 ..
             } => self.rope_table(
                 "elemwise.rope",
-                *q,
+                (*q, *q_out),
                 None,
                 *positions,
                 (*head_dim, *span, false, None),
@@ -413,6 +466,8 @@ impl Run<'_> {
                 positions,
                 head_dim,
                 freqs: Some(freqs),
+                q_out,
+                k_out,
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
@@ -423,8 +478,8 @@ impl Run<'_> {
                 ..
             } => self.rope_table(
                 "elemwise.rope",
-                *q,
-                Some(*k),
+                (*q, *q_out),
+                Some((*k, k_out.unwrap_or(*k))),
                 *positions,
                 (*head_dim, *rotary_dim / 2, false, Some(*sections)),
                 freqs,
@@ -444,19 +499,24 @@ impl Run<'_> {
                 head_dim,
                 theta,
                 freqs: None,
-                q_out: _,
-                k_out: _,
+                q_out,
+                k_out,
                 turn: poem_ir::Turn::Full { interleaved, .. },
                 ..
-            } => elemwise::rope::full(
-                self.ctx(),
-                &mut self.tensor(*q),
-                &mut self.tensor(*k),
-                self.tensor(*positions),
-                *head_dim,
-                *theta,
-                *interleaved,
-            ),
+            } => {
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                let mut k_dst =
+                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                elemwise::rope::full(
+                    self.ctx(),
+                    &mut q_dst,
+                    &mut k_dst,
+                    self.tensor(*positions),
+                    *head_dim,
+                    *theta,
+                    *interleaved,
+                )
+            }
             Elemwise::Rope {
                 q,
                 k: Some(k),
@@ -464,23 +524,28 @@ impl Run<'_> {
                 head_dim,
                 theta,
                 freqs: None,
-                q_out: _,
-                k_out: _,
+                q_out,
+                k_out,
                 turn:
                     poem_ir::Turn::Partial {
                         rotary_dim, span, ..
                     },
                 ..
-            } => elemwise::rope::partial(
-                self.ctx(),
-                &mut self.tensor(*q),
-                &mut self.tensor(*k),
-                self.tensor(*positions),
-                *rotary_dim,
-                *head_dim,
-                *theta,
-                *span,
-            ),
+            } => {
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                let mut k_dst =
+                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                elemwise::rope::partial(
+                    self.ctx(),
+                    &mut q_dst,
+                    &mut k_dst,
+                    self.tensor(*positions),
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                    *span,
+                )
+            }
             Elemwise::Rope {
                 q,
                 k: Some(k),
@@ -488,8 +553,8 @@ impl Run<'_> {
                 head_dim,
                 theta,
                 freqs: None,
-                q_out: _,
-                k_out: _,
+                q_out,
+                k_out,
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
@@ -498,55 +563,64 @@ impl Run<'_> {
                         ..
                     },
                 ..
-            } => (match form {
-                MropeForm::Interleaved => elemwise::rope::interleaved,
-                MropeForm::Blocked => elemwise::rope::blocked,
-                #[cfg(feature = "rocm")]
-                MropeForm::Split => elemwise::rope::split,
-                #[cfg(not(feature = "rocm"))]
-                MropeForm::Split => {
-                    return Err(kernels_cuda::Error::Unsupported {
-                        op: "elemwise.rope",
-                    });
-                }
-            })(
-                self.ctx(),
-                &mut self.tensor(*q),
-                &mut self.tensor(*k),
-                self.tensor(*positions),
-                *sections,
-                *rotary_dim,
-                *head_dim,
-                *theta,
-            ),
+            } => {
+                let f = match form {
+                    MropeForm::Interleaved => elemwise::rope::interleaved,
+                    MropeForm::Blocked => elemwise::rope::blocked,
+                    #[cfg(feature = "rocm")]
+                    MropeForm::Split => elemwise::rope::split,
+                    #[cfg(not(feature = "rocm"))]
+                    MropeForm::Split => {
+                        return Err(kernels_cuda::Error::Unsupported {
+                            op: "elemwise.rope",
+                        });
+                    }
+                };
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                let mut k_dst =
+                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                f(
+                    self.ctx(),
+                    &mut q_dst,
+                    &mut k_dst,
+                    self.tensor(*positions),
+                    *sections,
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                )
+            }
             Elemwise::Rope {
                 q,
                 positions,
                 head_dim,
                 theta,
                 freqs: None,
-                q_out: _,
+                q_out,
                 k: None,
                 turn:
                     poem_ir::Turn::Partial {
                         rotary_dim, span, ..
                     },
                 ..
-            } => elemwise::rope::partial_q(
-                self.ctx(),
-                &mut self.tensor(*q),
-                self.tensor(*positions),
-                *rotary_dim,
-                *head_dim,
-                *theta,
-                *span,
-            ),
+            } => {
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                elemwise::rope::partial_q(
+                    self.ctx(),
+                    &mut q_dst,
+                    self.tensor(*positions),
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                    *span,
+                )
+            }
             Elemwise::Rope {
                 q,
                 positions,
                 head_dim,
                 theta,
-                q_out: _,
+                q_out,
                 k: None,
                 turn:
                     poem_ir::Turn::Last {
@@ -557,30 +631,33 @@ impl Run<'_> {
                         ..
                     },
                 ..
-            } => elemwise::rope::partial_last(
-                self.ctx(),
-                &mut self.tensor(*q),
-                self.tensor(*positions),
-                *rotary_dim,
-                *head_dim,
-                *theta,
-                *interleaved,
-                *inverse,
-                yarn.map(|y| elemwise::rope::Yarn {
-                    factor: y.factor,
-                    beta_fast: y.beta_fast,
-                    beta_slow: y.beta_slow,
-                    original_max_position: y.original_max_position,
-                }),
-            ),
+            } => {
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                elemwise::rope::partial_last(
+                    self.ctx(),
+                    &mut q_dst,
+                    self.tensor(*positions),
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                    *interleaved,
+                    *inverse,
+                    yarn.map(|y| elemwise::rope::Yarn {
+                        factor: y.factor,
+                        beta_fast: y.beta_fast,
+                        beta_slow: y.beta_slow,
+                        original_max_position: y.original_max_position,
+                    }),
+                )
+            }
             Elemwise::Rope {
                 q,
                 k: Some(k),
                 positions,
                 head_dim,
                 theta,
-                q_out: _,
-                k_out: _,
+                q_out,
+                k_out,
                 turn:
                     poem_ir::Turn::Yarn {
                         yarn:
@@ -611,13 +688,10 @@ impl Run<'_> {
                     interleaved: *interleaved,
                 };
                 let positions = self.tensor(*positions);
-                rope::yarn(
-                    self.ctx(),
-                    &mut self.tensor(*q),
-                    &mut self.tensor(*k),
-                    positions,
-                    r,
-                )
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                let mut k_dst =
+                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
             }
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
@@ -625,28 +699,27 @@ impl Run<'_> {
                 x,
                 gate,
                 heads: None,
-                x_out: _,
+                x_out,
             } => {
                 let fan = self.plane_fan(*x);
-                elemwise::gate::sigmoid_mul(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    fan,
-                    &mut self.tensor(*x),
-                )
+                let mut dst = self.inplace_target("elemwise.gate_sigmoid_mul", *x, *x_out)?;
+                elemwise::gate::sigmoid_mul(self.ctx(), self.tensor(*gate), fan, &mut dst)
             }
             Elemwise::GateSigmoidMul {
                 x,
                 gate,
                 heads: Some(GateHeads { head_dim, scale }),
-                x_out: _,
-            } => elemwise::gate::sigmoid_mul_heads(
-                self.ctx(),
-                self.tensor(*gate),
-                *head_dim,
-                *scale,
-                &mut self.tensor(*x),
-            ),
+                x_out,
+            } => {
+                let mut dst = self.inplace_target("elemwise.gate_sigmoid_mul", *x, *x_out)?;
+                elemwise::gate::sigmoid_mul_heads(
+                    self.ctx(),
+                    self.tensor(*gate),
+                    *head_dim,
+                    *scale,
+                    &mut dst,
+                )
+            }
             Elemwise::Rmsnorm {
                 x,
                 weight: NormWeight::PlusOne(weight),
@@ -664,11 +737,14 @@ impl Run<'_> {
             Elemwise::Act {
                 scale: Some(s),
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 act: poem_ir::ActFn::Silu,
                 ..
-            } => elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut self.tensor(*x)),
+            } => {
+                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
+                elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
+            }
             Elemwise::HcMix {
                 gates,
                 normed,
@@ -686,14 +762,17 @@ impl Run<'_> {
                 gates,
                 streams,
                 hyper,
-                hyper_out: _,
-            } => elemwise::hc::inject(
-                self.ctx(),
-                self.tensor(*o),
-                self.tensor(*gates),
-                *streams,
-                &mut self.tensor(*hyper),
-            ),
+                hyper_out,
+            } => {
+                let mut dst = self.inplace_target("elemwise.hc_inject", *hyper, *hyper_out)?;
+                elemwise::hc::inject(
+                    self.ctx(),
+                    self.tensor(*o),
+                    self.tensor(*gates),
+                    *streams,
+                    &mut dst,
+                )
+            }
             Elemwise::Modulate {
                 x,
                 m,
@@ -711,17 +790,18 @@ impl Run<'_> {
                 x: y,
                 gate: Some(ResidualGate { g, lane_of_row }),
                 y: r,
-                y_out: _,
+                y_out,
             } => elemwise::modulate::gated_residual_add(
                 self.ctx(),
                 self.tensor(*r),
                 self.tensor(*g),
                 self.tensor(*y),
                 lane_of_row.map(|lanes| self.tensor(lanes)),
-                &mut self.tensor(*r),
+                &mut self.tensor(*y_out),
             ),
-            Elemwise::Softcap { x, cap, x_out: _ } => {
-                kernels_cuda::attn::merge::logit_softcap(self.ctx(), &mut self.tensor(*x), *cap)
+            Elemwise::Softcap { x, cap, x_out } => {
+                let mut dst = self.inplace_target("elemwise.softcap", *x, *x_out)?;
+                kernels_cuda::attn::merge::logit_softcap(self.ctx(), &mut dst, *cap)
             }
             Elemwise::Sinusoid {
                 t,
@@ -757,59 +837,64 @@ impl Run<'_> {
             ),
             Elemwise::Act {
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 scale: None,
                 act: poem_ir::ActFn::Silu,
                 ..
-            } => elemwise::pointwise::silu(self.ctx(), self.tensor(*x), &mut self.tensor(*x)),
+            } => elemwise::pointwise::silu(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             Elemwise::Act {
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 scale: None,
                 act: poem_ir::ActFn::Gelu { tanh, .. },
                 ..
-            } if *tanh => {
-                elemwise::pointwise::gelu_tanh(self.ctx(), self.tensor(*x), &mut self.tensor(*x))
-            }
+            } if *tanh => elemwise::pointwise::gelu_tanh(
+                self.ctx(),
+                self.tensor(*x),
+                &mut self.tensor(*x_out),
+            ),
             #[cfg(not(feature = "rocm"))]
             Elemwise::Act {
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 scale: None,
                 act: poem_ir::ActFn::Gelu { .. },
                 ..
-            } => elemwise::pointwise::gelu(self.ctx(), self.tensor(*x), &mut self.tensor(*x)),
+            } => elemwise::pointwise::gelu(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             #[cfg(not(feature = "rocm"))]
             Elemwise::Snake {
                 x,
                 alpha,
                 beta,
-                x_out: _,
-            } => elemwise::pointwise::snake(
-                self.ctx(),
-                self.tensor(*alpha),
-                self.tensor(*beta),
-                &mut self.tensor(*x),
-            ),
+                x_out,
+            } => {
+                let mut dst = self.inplace_target("elemwise.snake", *x, *x_out)?;
+                elemwise::pointwise::snake(
+                    self.ctx(),
+                    self.tensor(*alpha),
+                    self.tensor(*beta),
+                    &mut dst,
+                )
+            }
             Elemwise::Act {
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 scale: None,
                 act: poem_ir::ActFn::Tanh,
                 ..
-            } => elemwise::pointwise::tanh(self.ctx(), self.tensor(*x), &mut self.tensor(*x)),
+            } => elemwise::pointwise::tanh(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             Elemwise::Act {
                 x,
-                x_out: _,
+                x_out,
                 s: None,
                 scale: None,
                 act: poem_ir::ActFn::Sqrt,
                 ..
-            } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x)),
+            } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             #[cfg(feature = "rocm")]
@@ -842,7 +927,7 @@ impl Run<'_> {
                 form,
                 rotary_dim,
                 head_dim,
-                x_out: _,
+                x_out,
             } => elemwise::rope::rope_axes(
                 self.ctx(),
                 self.tensor(*x),
@@ -857,7 +942,7 @@ impl Run<'_> {
                 },
                 *rotary_dim,
                 *head_dim,
-                &mut self.tensor(*x),
+                &mut self.tensor(*x_out),
             ),
             Elemwise::PleGate {
                 key,

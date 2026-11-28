@@ -13,7 +13,7 @@
 
 use poem_exec::KernelError;
 #[cfg(feature = "rocm")]
-use poem_ir::GluAct;
+use poem_ir::{GluAct, Ssm};
 use poem_ir::{
     ActFn, Attn, Binding, Cover, Elemwise, Gather, Linear, Node, NormAxis, NormWeight, Operation,
     Trace, Turn, ValueId,
@@ -111,7 +111,7 @@ impl Run<'_> {
                                 x,
                                 gate: None,
                                 y,
-                                y_out: _,
+                                y_out,
                             }),
                         ..
                     },
@@ -136,10 +136,12 @@ impl Run<'_> {
                         })
                     );
                     let run_it = || {
+                        let mut y_dst =
+                            self.inplace_target("fused.residual_add_rmsnorm", *y, *y_out)?;
                         kernels_cuda::elemwise::norm::residual_rmsnorm(
                             self.ctx(),
                             self.tensor(*x),
-                            &mut self.tensor(*y),
+                            &mut y_dst,
                             self.tensor(*w),
                             plus_one,
                             *eps,
@@ -617,7 +619,7 @@ impl Run<'_> {
                                 x,
                                 gate: None,
                                 y,
-                                y_out: _,
+                                y_out,
                             }),
                         ..
                     },
@@ -642,10 +644,12 @@ impl Run<'_> {
                         })
                     );
                     let run_it = || {
+                        let mut y_dst =
+                            self.inplace_target("fused.residual_add_rmsnorm", *y, *y_out)?;
                         kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm(
                             self.ctx(),
                             self.tensor(*x),
-                            &mut self.tensor(*y),
+                            &mut y_dst,
                             self.tensor(*w),
                             plus_one,
                             *eps,
@@ -659,6 +663,482 @@ impl Run<'_> {
                     };
                     ran.map_err(crate::error::kernel)?;
                     return Ok(true);
+                }
+            }
+            "fused.rmsnorm_residual_add" => {
+                if let Some((x, weight, eps, t, y, y_out, scale, post)) =
+                    match_rmsnorm_residual_add(nodes)
+                {
+                    let run_it = || {
+                        let mut t_tensor = self.tensor(t);
+                        let mut y_tensor =
+                            self.inplace_target("fused.rmsnorm_residual_add", y, y_out)?;
+                        let mut scaled_tensor = scale.map(|(_, s_out)| self.tensor(s_out));
+                        let mut post_tensor = post.map(|(_, _, _, p_out)| self.tensor(p_out));
+                        let scale_arg = match (scale, scaled_tensor.as_mut()) {
+                            (Some((by, _)), Some(out_t)) => Some((self.tensor(by), out_t)),
+                            _ => None,
+                        };
+                        let post_arg = match (post, post_tensor.as_mut()) {
+                            (Some((pw, plus_one, peps, _)), Some(out_t)) => {
+                                Some(kernels_cuda::elemwise::norm_residual::PostNorm {
+                                    weight: self.tensor(pw),
+                                    plus_one,
+                                    eps: peps,
+                                    out: out_t,
+                                })
+                            }
+                            _ => None,
+                        };
+                        kernels_cuda::elemwise::norm_residual::rmsnorm_residual_add(
+                            self.ctx(),
+                            self.tensor(x),
+                            self.tensor(weight),
+                            eps,
+                            &mut t_tensor,
+                            &mut y_tensor,
+                            scale_arg,
+                            post_arg,
+                        )
+                    };
+                    let ran = if self.lane_shaped(t) {
+                        self.unseated(run_it)
+                    } else {
+                        run_it()
+                    };
+                    ran.map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.residual_add_rmsnorm_matmul" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::ResidualAdd {
+                                x,
+                                gate: None,
+                                y,
+                                y_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: norm_in,
+                                weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
+                                axis: NormAxis::Row,
+                                eps,
+                                y: out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Linear(Linear::Matmul {
+                                act,
+                                w,
+                                input_scales: None,
+                                scales: None,
+                                quant: None,
+                                logits: false,
+                                y: z,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && norm_in == y_out
+                    && act == out
+                {
+                    let plus_one = matches!(
+                        nodes[1].op,
+                        Operation::Elemwise(Elemwise::Rmsnorm {
+                            weight: NormWeight::PlusOne(_),
+                            ..
+                        })
+                    );
+                    self.norm_matmul_cover(
+                        *x, *y, *y_out, *weight, plus_one, *eps, *out, *w, *z,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::ResidualAdd {
+                                x,
+                                gate: None,
+                                y,
+                                y_out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: norm_in,
+                                weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
+                                axis: NormAxis::Row,
+                                eps,
+                                y: out,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Linear(Linear::Matmul {
+                                act,
+                                w: gate_up,
+                                input_scales: None,
+                                scales: None,
+                                quant: None,
+                                logits: false,
+                                y: packed,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Linear(Linear::Glu {
+                                packed: Some(p),
+                                gate: None,
+                                up: None,
+                                weights: None,
+                                intermediate,
+                                act: GluAct::Swiglu,
+                                limit: None,
+                                y: h,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Linear(Linear::Matmul {
+                                act: down_act,
+                                w: down,
+                                input_scales: None,
+                                scales: None,
+                                quant: None,
+                                logits: false,
+                                y: z,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && norm_in == y_out
+                    && act == out
+                    && p == packed
+                    && down_act == h
+                {
+                    let plus_one = matches!(
+                        nodes[1].op,
+                        Operation::Elemwise(Elemwise::Rmsnorm {
+                            weight: NormWeight::PlusOne(_),
+                            ..
+                        })
+                    );
+                    self.norm_mlp_cover(
+                        *x,
+                        *y,
+                        *y_out,
+                        *weight,
+                        plus_one,
+                        *eps,
+                        *out,
+                        *gate_up,
+                        *down,
+                        *intermediate,
+                        *packed,
+                        *h,
+                        *z,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.norm_rope" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x,
+                                weight: NormWeight::Scale(weight),
+                                axis: NormAxis::Head(head_dim),
+                                eps,
+                                y,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rope {
+                                q,
+                                k: None,
+                                positions,
+                                head_dim: rope_hd,
+                                theta,
+                                freqs: None,
+                                turn: Turn::Partial { rotary_dim, span },
+                                q_out,
+                                k_out: None,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && q == y
+                    && rope_hd == head_dim
+                {
+                    let run_it = || {
+                        kernels_cuda::elemwise::norm_rope::rmsnorm_rope_partial_q(
+                            self.ctx(),
+                            self.tensor(*x),
+                            self.tensor(*weight),
+                            *head_dim,
+                            *eps,
+                            self.tensor(*positions),
+                            *rotary_dim,
+                            *theta,
+                            *span,
+                            &mut self.tensor(*q_out),
+                        )
+                    };
+                    let ran = if self.lane_shaped(*q_out) {
+                        self.unseated(run_it)
+                    } else {
+                        run_it()
+                    };
+                    ran.map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.gdn_step" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Gather(Gather::SplitRows {
+                                x: qkvz,
+                                left: qkv,
+                                right: z,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Ssm(Ssm::CausalConv1d {
+                                x: conv_x,
+                                weight: conv_weight,
+                                bias: None,
+                                state: conv_state,
+                                conv_width,
+                                dilation,
+                                y: conv,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Ssm(Ssm::GdnGates {
+                                ba,
+                                dt_bias,
+                                a_log,
+                                gates,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Ssm(Ssm::GatedDelta {
+                                qkv: gd_qkv,
+                                z: gd_z,
+                                gates: gd_gates,
+                                state,
+                                k_heads,
+                                v_heads,
+                                k_dim,
+                                v_dim,
+                                y,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && conv_x == qkv
+                    && gd_qkv == conv
+                    && gd_z == z
+                    && gd_gates == gates
+                {
+                    if !self.rs_extended() && self.rs_buffered(*qkv) {
+                        const OP: &str = "fused.gdn_step";
+                        let conv_pool = self.recurrent_absolute(*conv_state);
+                        let pool = self.recurrent_absolute(*state);
+                        let x_plane = self.rs_plane(OP, *qkv).map_err(crate::error::kernel)?;
+                        let k_plane = self
+                            .rs_planes()
+                            .and_then(|planes| planes.keys_of(*conv))
+                            .map(|(plane, _, _)| plane);
+                        if let Some(k_plane) = k_plane {
+                            let conv_carry = self
+                                .rs_carry(OP, &[x_plane, k_plane], &conv_pool)
+                                .map_err(crate::error::kernel)?;
+                            let step_planes = self
+                                .gdn_planes(OP, *ba, *y)
+                                .map_err(crate::error::kernel)?;
+                            let step_carry = self
+                                .rs_carry(OP, &step_planes, &pool)
+                                .map_err(crate::error::kernel)?;
+                            let done = kernels_cuda::ssm::gdn_step_fused_carried(
+                                self.ctx(),
+                                self.tensor(*qkvz),
+                                self.tensor(*conv_weight),
+                                &crate::run::one_token(conv_pool),
+                                *conv_width,
+                                *dilation,
+                                self.tensor(*ba),
+                                self.tensor(*dt_bias),
+                                self.tensor(*a_log),
+                                &crate::run::one_token(pool),
+                                *k_heads,
+                                *v_heads,
+                                *k_dim,
+                                *v_dim,
+                                &mut self.tensor(*qkv),
+                                &mut self.tensor(*z),
+                                &mut self.tensor(*y),
+                                &conv_carry,
+                                &step_carry,
+                            )
+                            .map_err(crate::error::kernel)?;
+                            if done {
+                                return Ok(true);
+                            }
+                        }
+                    } else if !self.rs_extended() && !self.rs_buffered(*qkv) {
+                        let done = kernels_cuda::ssm::gdn_step_fused(
+                            self.ctx(),
+                            self.tensor(*qkvz),
+                            self.tensor(*conv_weight),
+                            &crate::run::one_token(self.recurrent_absolute(*conv_state)),
+                            *conv_width,
+                            *dilation,
+                            self.tensor(*ba),
+                            self.tensor(*dt_bias),
+                            self.tensor(*a_log),
+                            &crate::run::one_token(self.recurrent_absolute(*state)),
+                            *k_heads,
+                            *v_heads,
+                            *k_dim,
+                            *v_dim,
+                            &mut self.tensor(*qkv),
+                            &mut self.tensor(*z),
+                            &mut self.tensor(*y),
+                        )
+                        .map_err(crate::error::kernel)?;
+                        if done {
+                            self.rs_move("ssm.causal_conv1d", *qkv, self.tensor(*qkv))
+                                .map_err(crate::error::kernel)?;
+                            self.rs_move("ssm.gdn_gates", *ba, self.tensor(*ba))
+                                .map_err(crate::error::kernel)?;
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+            }
+            "fused.q_gate_norm_rope_append" => {
+                if let [
+                    Node {
+                        op:
+                            Operation::Gather(Gather::SplitQGate {
+                                packed: qg,
+                                head_dim,
+                                q,
+                                gate,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: q_in,
+                                weight: NormWeight::PlusOne(q_norm),
+                                axis: NormAxis::Head(q_hd),
+                                eps: q_eps,
+                                y: qn,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rmsnorm {
+                                x: k,
+                                weight: NormWeight::PlusOne(k_norm),
+                                axis: NormAxis::Head(k_hd),
+                                eps: k_eps,
+                                y: kn,
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Rope {
+                                q: rq,
+                                k: Some(rk),
+                                positions,
+                                head_dim: r_hd,
+                                theta,
+                                freqs: None,
+                                turn: Turn::Partial { rotary_dim, span },
+                                q_out,
+                                k_out: Some(k_out),
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Attn(Attn::KvAppend {
+                                k: ak,
+                                v: Some(v),
+                                cache,
+                                write_page,
+                                write_offset,
+                            }),
+                        ..
+                    },
+                ] = nodes
+                    && q_in == q
+                    && q_hd == head_dim
+                    && k_hd == head_dim
+                    && r_hd == head_dim
+                    && rq == qn
+                    && rk == kn
+                    && ak == k_out
+                {
+                    let done = kernels_cuda::attn::qkv_append::q_gate_k_norm_rope_append(
+                        self.ctx(),
+                        self.tensor(*qg),
+                        self.tensor(*k),
+                        self.tensor(*v),
+                        self.tensor(*q_norm),
+                        self.tensor(*k_norm),
+                        self.tensor(*positions),
+                        *q_eps,
+                        *k_eps,
+                        &self.pool(*cache),
+                        self.tensor(*write_page),
+                        self.tensor(*write_offset),
+                        *head_dim,
+                        *rotary_dim,
+                        *span,
+                        *theta,
+                        &mut self.tensor(*q_out),
+                        &mut self.tensor(*gate),
+                        &mut self.tensor(*q),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(done);
                 }
             }
             "fused.matmul_glu" => {
@@ -1303,4 +1783,107 @@ fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<NormRopeLastAppendSpec
         write_page: *write_page,
         write_offset: *write_offset,
     })
+}
+
+#[cfg(feature = "rocm")]
+#[allow(clippy::type_complexity)]
+fn match_rmsnorm_residual_add(
+    nodes: &[Node],
+) -> Option<(
+    ValueId,
+    ValueId,
+    f32,
+    ValueId,
+    ValueId,
+    ValueId,
+    Option<(ValueId, ValueId)>,
+    Option<(ValueId, bool, f32, ValueId)>,
+)> {
+    let [
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Rmsnorm {
+                    x,
+                    weight: NormWeight::Scale(weight),
+                    axis: NormAxis::Row,
+                    eps,
+                    y: t,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::ResidualAdd {
+                    x: add_x,
+                    gate: None,
+                    y,
+                    y_out,
+                }),
+            ..
+        },
+        rest @ ..,
+    ] = nodes
+    else {
+        return None;
+    };
+    if add_x != t {
+        return None;
+    }
+    let mut cur = *y_out;
+    let mut scale = None;
+    let mut post = None;
+    let mut rem = rest;
+    if let [
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Act {
+                    x: sx,
+                    s: Some(by),
+                    scale: None,
+                    act: ActFn::Identity,
+                    x_out: s_out,
+                }),
+            ..
+        },
+        tail @ ..,
+    ] = rem
+    {
+        if *sx != cur {
+            return None;
+        }
+        scale = Some((*by, *s_out));
+        cur = *s_out;
+        rem = tail;
+    }
+    if let [
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Rmsnorm {
+                    x: px,
+                    weight: NormWeight::Scale(pw) | NormWeight::PlusOne(pw),
+                    axis: NormAxis::Row,
+                    eps: peps,
+                    y: p_out,
+                }),
+            ..
+        },
+    ] = rem
+    {
+        if *px != cur {
+            return None;
+        }
+        let plus_one = matches!(
+            rem[0].op,
+            Operation::Elemwise(Elemwise::Rmsnorm {
+                weight: NormWeight::PlusOne(_),
+                ..
+            })
+        );
+        post = Some((*pw, plus_one, *peps, *p_out));
+        rem = &[];
+    }
+    if !rem.is_empty() {
+        return None;
+    }
+    Some((*x, *weight, *eps, *t, *y, *y_out, scale, post))
 }

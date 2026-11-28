@@ -52,6 +52,7 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
         let forbids_aliasing = matches!(
             rule.kernel,
             "fused.residual_add_rmsnorm_matmul"
+                | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
                 | "fused.lse_sink"
                 | "fused.region"
                 | "fused.anchored"
