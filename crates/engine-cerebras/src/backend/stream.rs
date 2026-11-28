@@ -833,6 +833,7 @@ impl CerebrasEngine {
             },
             has_lora: false,
             pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: 0,
             draft_mask_token: 0,

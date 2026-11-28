@@ -884,6 +884,7 @@ impl Engine for Cuda {
             },
             has_lora: true,
             pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: drafter.map_or(0, |d| d.rows),
             draft_mask_token: drafter.map_or(0, |d| d.mask_token),

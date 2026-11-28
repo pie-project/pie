@@ -615,6 +615,16 @@ impl FramePolicy {
                 }
             }
             self.join_hold = None;
+            if !executing
+                && self.have_seal_candidate()
+                && let Some(until) = self.arrivals_until(now)
+            {
+                return FramePlan::Hold(
+                    until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_micros(GATHER_POLL_US)),
+                );
+            }
             match self.seal() {
                 Some(FramePlan::Dispatch(_)) => continue,
                 Some(plan) => return plan,

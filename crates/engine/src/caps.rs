@@ -117,6 +117,13 @@ pub struct Capabilities {
     #[serde(default)]
     pub pages_per_lane: bool,
 
+    /// A frame runs long and a lane that misses it waits it out (a ring's
+    /// launch): with the device idle, the runtime holds a frame briefly for
+    /// processes just admitted that have not fired yet, so lanes arriving
+    /// together start in one frame.
+    #[serde(default)]
+    pub hold_for_arrivals: bool,
+
     #[serde(default)]
     pub draft_block: u32,
     #[serde(default)]

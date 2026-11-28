@@ -168,6 +168,7 @@ fn build_model(
                 draft_proposals_from: g.caps.draft_proposals_from,
                 has_attn_page_mask: g.caps.has_attn_page_mask,
                 pages_per_lane: g.caps.pages_per_lane,
+                hold_for_arrivals: g.caps.hold_for_arrivals,
                 has_lora: g.caps.has_lora,
                 adapter_attachments: g.caps.adapter_attachments,
                 rs_snapshots: g.caps.rs_snapshots,

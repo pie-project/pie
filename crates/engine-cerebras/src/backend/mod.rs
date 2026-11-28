@@ -499,6 +499,8 @@ impl Engine for CerebrasEngine {
             has_lora: false,
             // (a ring's seats each hold a lane's every row in their own window)
             pages_per_lane: self.ring.is_some(),
+            // (a lane missing a ring's launch waits it out)
+            hold_for_arrivals: self.ring.is_some(),
             has_attn_page_mask: false,
             draft_block: 0,
             draft_mask_token: 0,

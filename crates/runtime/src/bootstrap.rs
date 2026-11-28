@@ -216,6 +216,8 @@ pub struct EngineConfig {
     pub has_attn_page_mask: bool,
     /// [`::engine::Capabilities::pages_per_lane`].
     pub pages_per_lane: bool,
+    /// [`::engine::Capabilities::hold_for_arrivals`].
+    pub hold_for_arrivals: bool,
     pub has_lora: bool,
     /// The engine takes an attachment for an adapter alone
     /// ([`::engine::fire::Attachment::adapter_only`]): an adapted pass can be cut.
@@ -603,6 +605,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         draft_proposals_from: engine_configs.first().map_or(1, |d| d.draft_proposals_from),
         has_attn_page_mask: all(|d| d.has_attn_page_mask),
         pages_per_lane: engine_configs.iter().any(|d| d.pages_per_lane),
+        hold_for_arrivals: all(|d| d.hold_for_arrivals),
         adapter_attachments: all(|d| d.adapter_attachments),
         rs_snapshots: engine_configs
             .iter()

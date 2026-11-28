@@ -296,6 +296,10 @@ pub struct EtaCaps {
     /// Some engine's lanes take a shared page's room each: no cached page is
     /// mapped into a set ([`::engine::Capabilities::pages_per_lane`]).
     pub pages_per_lane: bool,
+    /// Every engine's frames run long: a frame with the device idle waits
+    /// briefly for processes just admitted
+    /// ([`::engine::Capabilities::hold_for_arrivals`]).
+    pub hold_for_arrivals: bool,
     pub has_lora: bool,
     pub adapter_attachments: bool,
     /// [`::engine::Capabilities::rs_snapshots`], the least of the engines'.
