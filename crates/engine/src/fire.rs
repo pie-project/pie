@@ -589,6 +589,7 @@ impl Lane {
             && matches!(self.record, LaneRecord::Unstated)
             && self.slot_copies.is_empty()
             && self.window.is_none()
+            && self.rs_snapshots.is_empty()
         {
             return Ok(());
         }
@@ -624,6 +625,67 @@ impl Lane {
         Ok(())
     }
 
+    /// Checks that each snapshot names a distinct piece for every position
+    /// of every fixed shape of a record, within the shape's device pool.
+    fn validate_snapshot_chunks(&self, facts: &ChunkFacts) -> Result<()> {
+        if self.rs_snapshots.is_empty() {
+            return Ok(());
+        }
+        let shapes = || {
+            facts.shapes.iter().filter_map(|shape| match shape.kind {
+                SlotKind::Fixed { pieces } if shape.role.replayable() => Some((shape, pieces)),
+                _ => None,
+            })
+        };
+        let count = shapes().count();
+        for snap in &self.rs_snapshots {
+            let invalid = |why: String| {
+                Error::Invalid(format!(
+                    "lane in slot {} snapshots at row {} into a record that {why}",
+                    self.slot, snap.row
+                ))
+            };
+            if count == 0 || snap.fixed.len() != count {
+                return Err(invalid(format!(
+                    "names {} fixed shapes, where the load's record has {count}",
+                    snap.fixed.len()
+                )));
+            }
+            for (shape, pieces) in shapes() {
+                let Some((_, refs)) = snap.fixed.iter().find(|(id, _)| *id == shape.id) else {
+                    return Err(invalid(format!("names no fixed shape {}", shape.id)));
+                };
+                if refs.len() != pieces as usize {
+                    return Err(invalid(format!(
+                        "names {} pieces of shape {}, which has {pieces}",
+                        refs.len(),
+                        shape.id
+                    )));
+                }
+                let pool = shape.pinned.map_or(
+                    crate::chunk::ChunkRun {
+                        first: 0,
+                        chunks: facts.total_chunks,
+                    },
+                    |pinned| pinned.device,
+                );
+                for (at, &slot) in refs.iter().enumerate() {
+                    let chunk = shape.chunk_of(slot);
+                    if !pool.contains(chunk)
+                        || facts.is_reserved(chunk)
+                        || refs[..at].contains(&slot)
+                    {
+                        return Err(invalid(format!(
+                            "names an unavailable or repeated slot {slot} of shape {}",
+                            shape.id
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the lane's slot refs against the engine's chunks: each shape
     /// stated, of the kind its table says, each piece of a fixed shape
     /// named, every ref inside the pool (or the shape's pinned run) and off
@@ -631,6 +693,7 @@ impl Lane {
     /// lane's windowed layers stated exactly where the engine states them,
     /// its window buffer's base on a slot's first row.
     pub fn validate_chunks(&self, facts: &ChunkFacts) -> Result<()> {
+        self.validate_snapshot_chunks(facts)?;
         match (&self.window, facts.window_buffer()) {
             (Some(_), None) => {
                 return Err(Error::Invalid(format!(
@@ -780,19 +843,10 @@ impl Serves {
 }
 
 /// The state after the lane's first `row` rows, landed in a record of its
-/// own: state slot `slot`, or, to an engine that states chunks, the fixed
-/// shape's slot ref of the record's first piece. `pieces` names every piece
-/// of that record, in piece order, where it takes more than one; empty, the
-/// record is `slot` alone. `fixed` names the record as [`Lane::fixed`]
-/// names a lane's, every fixed shape's slot refs, a piece each (an engine
-/// whose record spans two fixed shapes reads it; CONTRACT-BC 16).
+/// own. Each fixed shape names its slot refs in piece order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsSnapshot {
     pub row: u32,
-    pub slot: u32,
-    #[serde(default)]
-    pub pieces: Vec<u32>,
-    #[serde(default)]
     pub fixed: Vec<(ShapeId, Vec<u32>)>,
 }
 
@@ -1567,6 +1621,14 @@ impl FrameSubmission {
         Ok(())
     }
 
+    /// Checks the snapshot destinations against the load's record shapes.
+    pub fn validate_snapshots(&self, facts: &ChunkFacts) -> Result<()> {
+        for lane in self.steps.iter().flat_map(|step| &step.lanes) {
+            lane.validate_snapshot_chunks(facts)?;
+        }
+        Ok(())
+    }
+
     /// Debug builds: each step's carried shape is the one the load's stated
     /// set (`stated`) holds its lanes in ([`crate::StepShapes::agrees`]), an
     /// engine's cheap cross-check of the runtime's stamp; a step carrying
@@ -1646,6 +1708,55 @@ mod tests {
             *runs.last_mut().unwrap() += 1;
         }
         Mask::new(runs, kept.len() as u64)
+    }
+
+    #[test]
+    fn a_snapshot_names_every_fixed_shape_and_piece() {
+        use crate::chunk::{Reserved, ReservedRun, SlotRole, SlotShape};
+
+        let ring = ShapeId(4);
+        let state = ShapeId(1);
+        let shape = |id, role, pieces| SlotShape {
+            id,
+            kind: SlotKind::Fixed { pieces },
+            slot_bytes: 4096,
+            slots_per_chunk: 1,
+            sets_per_working_set: 1,
+            pinned: None,
+            rows: Vec::new(),
+            role,
+        };
+        let facts = ChunkFacts {
+            total_chunks: 10,
+            reserved: vec![ReservedRun {
+                first: 0,
+                chunks: 1,
+                what: Reserved::Null,
+            }],
+            shapes: vec![
+                shape(ring, SlotRole::Ring, 1),
+                shape(state, SlotRole::State, 2),
+            ],
+            ..ChunkFacts::default()
+        };
+        let mut lane = Lane::decode(0, 0, 0, 0);
+        lane.rs_snapshots.push(RsSnapshot {
+            row: 1,
+            fixed: vec![(state, vec![2, 3]), (ring, vec![1])],
+        });
+        assert!(lane.validate_snapshot_chunks(&facts).is_ok());
+
+        for malformed in [
+            vec![(state, vec![2, 3])],
+            vec![(state, vec![2, 3]), (state, vec![4, 5])],
+            vec![(state, vec![2]), (ring, vec![1, 3])],
+            vec![(state, vec![2, 2]), (ring, vec![1])],
+            vec![(state, vec![2, 3]), (ring, vec![0])],
+            vec![(state, vec![2, 3]), (ring, vec![10])],
+        ] {
+            lane.rs_snapshots[0].fixed = malformed;
+            assert!(lane.validate_snapshot_chunks(&facts).is_err(), "{lane:?}");
+        }
     }
 
     #[test]

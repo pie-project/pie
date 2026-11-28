@@ -239,6 +239,7 @@ impl Cuda {
         // The runtime's stamp of each step's stated shape, cross-checked
         // against this load's stated set in debug builds.
         if let Some(caps) = self.caps.as_ref() {
+            frame.validate_snapshots(&caps.chunks)?;
             frame.debug_check_shapes(&caps.steps);
         }
         self.validate_captures(frame)?;
@@ -1744,6 +1745,7 @@ impl Cuda {
         // The runtime's stamp of each step's stated shape, cross-checked
         // against this load's stated set in debug builds.
         if let Some(caps) = self.caps.as_ref() {
+            frame.validate_snapshots(&caps.chunks)?;
             frame.debug_check_shapes(&caps.steps);
         }
         self.validate_captures(frame)?;
@@ -1900,6 +1902,7 @@ impl Cuda {
         // record.
         let mut nulls: Vec<bool> = Vec::with_capacity(submission.lanes.len());
         let mut forked: Vec<(u32, u32)> = Vec::new();
+        let mut snapshots = Vec::with_capacity(submission.lanes.len());
         for lane in &submission.lanes {
             let pieces = match &lane.record {
                 engine::fire::LaneRecord::Pieces(pieces) => pieces.as_slice(),
@@ -1948,32 +1951,16 @@ impl Cuda {
                     )));
                 }
             };
-            for snap in lane
-                .rs_snapshots
-                .iter()
-                .filter(|snap| !snap.pieces.is_empty() || !snap.fixed.is_empty())
-            {
-                // A record of rings and state names its pieces a shape at a
-                // time: the rings' first.
-                let pieces: Vec<u32> = if snap.fixed.is_empty() {
-                    snap.pieces.clone()
-                } else {
-                    snap.fixed
-                        .iter()
-                        .filter(|(shape, _)| *shape == RING)
-                        .chain(snap.fixed.iter().filter(|(shape, _)| *shape == FIXED))
-                        .flat_map(|(_, pieces)| pieces.iter().copied())
-                        .collect()
-                };
-                let named = shell.name_record(&pieces).map_err(fault)?;
-                if named != snap.slot {
-                    return Err(Error::Invalid(format!(
-                        "lane in slot {} snapshots into the record at slot ref {}, whose \
-                         first piece it names {named}",
-                        lane.slot, snap.slot
-                    )));
-                }
+            let mut named = Vec::with_capacity(lane.rs_snapshots.len());
+            for snap in &lane.rs_snapshots {
+                let pieces: Vec<u32> = [RING, FIXED]
+                    .into_iter()
+                    .filter_map(|id| snap.fixed.iter().find(|(shape, _)| *shape == id))
+                    .flat_map(|(_, pieces)| pieces.iter().copied())
+                    .collect();
+                named.push((snap.row, shell.name_record(&pieces).map_err(fault)?));
             }
+            snapshots.push(named);
             records.push(record);
         }
         // The lane's refs of `shape`: the kv list's, or a window list's.
@@ -2031,7 +2018,7 @@ impl Cuda {
                         .map(|(_, written)| written)
                         .or(nulls[at].then_some(0)),
                     rs_read: records[at].map(|(run, _)| run),
-                    rs_snapshots: &lane.rs_snapshots,
+                    rs_snapshots: &snapshots[at],
                     replay_stated: lane.replay_stated,
                     readout: match &lane.readout {
                         Readout::Rows(rows) => Some(rows.as_slice()),

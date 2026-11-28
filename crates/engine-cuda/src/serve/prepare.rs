@@ -1322,9 +1322,9 @@ impl Shell {
             // A load of rings alone lands them itself (`super::ring`): no
             // kernel reads the table, and its length bounds no fire.
             let in_table = self.lands_snapshots();
-            for snap in seated.rs_snapshots.iter().filter(|_| in_table) {
-                snapshots.rows.push(narrow(u64::from(snap.row)));
-                snapshots.slots.push(narrow(u64::from(snap.slot)));
+            for &(row, slot) in seated.rs_snapshots.iter().filter(|_| in_table) {
+                snapshots.rows.push(narrow(u64::from(row)));
+                snapshots.slots.push(narrow(u64::from(slot)));
             }
             snapshots.indptr.push(narrow(snapshots.rows.len() as u64));
             let fire_lane = rs_moves.len();
@@ -1787,7 +1787,7 @@ impl Shell {
                 let snap_rings = seated
                     .rs_snapshots
                     .iter()
-                    .map(|snap| Ok((snap.row, self.pools.ring_pages(snap.slot)?)))
+                    .map(|&(row, slot)| Ok((row, self.pools.ring_pages(slot)?)))
                     .collect::<Result<Vec<_>>>()?;
                 let snapshots: Vec<(u32, &[(i32, u64)])> = snap_rings
                     .iter()

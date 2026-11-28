@@ -274,18 +274,6 @@ impl PreparedRs {
                 };
             }
         }
-        if let [lane] = request.lanes.as_mut_slice() {
-            lane.rs_snapshots = self
-                .snapshots
-                .iter()
-                .map(|snap| engine::fire::RsSnapshot {
-                    row: snap.row,
-                    slot: snap.slot.0,
-                    pieces: Vec::new(),
-                    fixed: Vec::new(),
-                })
-                .collect();
-        }
     }
 }
 
@@ -295,10 +283,8 @@ impl PreparedRs {
 /// writes buffered rows into a slot it shares); nothing where `shared` is
 /// `None`. The lane's other fields stay as they are. A lane's list table is its
 /// translation where one is stated, else its pages (the list shape's slot
-/// refs either way); its fixed records the
-/// `[run, cow]` [`PreparedRs::run_cow`] names, a snapshot the slot ref of its
-/// record's first piece and, where the record takes more than one, every
-/// piece.
+/// refs either way). Its fixed records the `[run, cow]`
+/// [`PreparedRs::run_cow`] names, each snapshot its destination's full record.
 pub fn apply_shared(
     req: &mut crate::engine::FireRequest,
     shared: Option<&crate::store::shared::Shared>,
@@ -359,17 +345,20 @@ pub fn apply_shared(
                     .filter(|(_, pairs)| !pairs.is_empty()),
             )
             .collect();
-        if records.is_some() {
-            for snap in &mut lane.rs_snapshots {
-                snap.pieces = pool.snapshot_pieces(snap.slot);
-                snap.fixed = pool.record_refs(snap.slot);
-                snap.slot = pool.snapshot_ref(snap.slot);
-            }
-        }
         if let Some(buffer) = pool.window_buffer() {
             let table = rs.and_then(|rs| rs.window_tables.get(row).cloned().flatten());
             lower_window(&mut lane.lane, buffer, table, pool.rs_list().is_some());
         }
+    }
+    if let (Some(rs), [lane]) = (rs, req.lanes.as_mut_slice()) {
+        lane.rs_snapshots = rs
+            .snapshots
+            .iter()
+            .map(|snap| engine::fire::RsSnapshot {
+                row: snap.row,
+                fixed: pool.record_refs(snap.slot.0),
+            })
+            .collect();
     }
 }
 

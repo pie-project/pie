@@ -1319,7 +1319,10 @@ impl Pools {
 
     /// Where window table `k`'s slot ref `slot` lies, in bytes of the range.
     pub fn window_slot_offset(&self, k: usize, slot: u32) -> Result<u64> {
-        self.slot_offset(WINDOWS[k.min(MAX_WINDOWS - 1)], slot)
+        let window = self.shape(WINDOWS[k.min(MAX_WINDOWS - 1)])?;
+        let (chunk, index) = self.place(window, slot)?;
+        self.pool.admit(chunk)?;
+        Ok(u64::from(chunk) * self.layout.chunk_bytes + u64::from(index) * window.slot_bytes)
     }
 
     /// Where window slot `index` of physical chunk `chunk` lies (a page the
@@ -1436,8 +1439,8 @@ impl Pools {
     }
 
     /// A lane's record as kernels address it, one physical id a piece:
-    /// `refs` (slot refs of the fixed shape, a piece each), or a lone ref of
-    /// a one-piece record, or seat `seat`'s record.
+    /// `refs` (slot refs of the fixed shape, a piece each), or seat
+    /// `seat`'s record.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
@@ -1463,26 +1466,6 @@ impl Pools {
                     .collect()
             }
         }
-    }
-
-    /// The physical fixed slot a one-piece record's slot ref (or, seated,
-    /// its seat) names.
-    pub fn state_slot(&self, id: u32, seated: bool) -> Result<u32> {
-        if !self.has_state() {
-            return Ok(id);
-        }
-        if seated {
-            return Ok(self.record(None, id)?[0]);
-        }
-        if self.layout.pieces != 1 {
-            return Err(Fault::Unbound {
-                what: format!(
-                    "a record named by one slot ref, where this pool's records are {} pieces",
-                    self.layout.pieces
-                ),
-            });
-        }
-        self.physical(FIXED, id)
     }
 
     #[must_use]

@@ -102,31 +102,9 @@ pub fn pieces(
         for snap in &lane.rs_snapshots {
             let mut piece = cut(lane, from, snap.row, bits);
             piece.readout = Readout::None;
-            // The snapshot's record: every fixed shape's pieces where the
-            // runtime names them (`RsSnapshot::fixed`), else the first
-            // shape's alone, the load's only one.
-            let named: Vec<(engine::chunk::ShapeId, Vec<u32>)> = if snap.fixed.is_empty() {
-                if records.len() != 1 {
-                    return Err(refuse(
-                        at,
-                        &format!(
-                            "names its snapshot's record in the first of {} fixed shapes only",
-                            records.len()
-                        ),
-                    ));
-                }
-                let pieces = if snap.pieces.is_empty() {
-                    vec![snap.slot]
-                } else {
-                    snap.pieces.clone()
-                };
-                vec![(records[0], pieces)]
-            } else {
-                snap.fixed.clone()
-            };
             let mut copies = Vec::new();
             for (shape, cows) in &own {
-                let Some((_, dst)) = named.iter().find(|(id, _)| id == shape) else {
+                let Some((_, dst)) = snap.fixed.iter().find(|(id, _)| id == shape) else {
                     return Err(refuse(
                         at,
                         &format!("names no snapshot record of fixed shape {shape}"),

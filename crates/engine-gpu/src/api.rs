@@ -1190,7 +1190,7 @@ where
             windowed_state: shell.pools().rings().is_some(),
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
-            rs_snapshots: crate::rs::snapshots(shell.trace()),
+            rs_snapshots: shell.rs_snapshots(),
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -1957,6 +1957,7 @@ where
         // The runtime's stamp of each step's stated shape, cross-checked
         // against this load's stated set in debug builds (CONTRACT-BC 24).
         if let Some(caps) = self.caps.as_ref() {
+            frame.validate_snapshots(&caps.chunks)?;
             frame.debug_check_shapes(&caps.steps);
         }
         if let Some(shell) = self.shell.as_ref() {
