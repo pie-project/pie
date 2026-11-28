@@ -1729,6 +1729,9 @@ impl Cuda {
         let Some(shell) = self.shell.as_ref() else {
             return Ok(());
         };
+        if shell.capture_is_intermediate() {
+            return Ok(());
+        }
         let facts = &shell.trace().facts;
         for step in &frame.steps {
             step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;

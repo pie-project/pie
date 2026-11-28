@@ -431,6 +431,10 @@ pub struct FireBindings {
     /// Where the fire's capturing lanes write their readers' rows; `None`
     /// where the load captures none.
     pub score_rows: Option<kernels_cuda::attn::score::CaptureRows>,
+
+    /// Contiguous `[lanes, context]` `f32` cross-PP score staging buffer pointer
+    /// and whether this stage is an intermediate (non-Eta) PP stage.
+    pub score_staged: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]

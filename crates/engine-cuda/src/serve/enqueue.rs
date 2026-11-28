@@ -420,6 +420,10 @@ impl FireCtx<'_> {
             if self.arming || !layout.captures(row.class as usize) {
                 continue;
             }
+            if layout.is_intermediate() {
+                keys_at[at] = layout.stage_lane_ptr(at);
+                continue;
+            }
             let source = row.source;
             let attached = p
                 .attachments
@@ -901,6 +905,11 @@ impl FireCtx<'_> {
                 .capture
                 .as_deref()
                 .map(crate::scores::CaptureLayout::seat),
+            score_staged: self
+                .capture
+                .as_deref()
+                .filter(|layout| layout.staged_ptr() != 0)
+                .map(|layout| (layout.staged_ptr(), layout.is_intermediate())),
         };
         let place = At::new();
         let stream = Cell::new(0u32);
@@ -1125,11 +1134,14 @@ impl FireCtx<'_> {
                     self.live.tally(engine::live::Tally::Eager, 1);
                 } else {
                     self.live.tally(engine::live::Tally::Unrecorded, 1);
-                    self.cache.eager_unbodied(
-                        p.unbodied
-                            .as_deref()
-                            .unwrap_or("its composition is one a body does not carry"),
-                    );
+                    let why = p
+                        .unbodied
+                        .as_deref()
+                        .unwrap_or("its composition is one a body does not carry");
+                    if super::diag::on().arm_trace {
+                        eprintln!("[arm-trace] unrecorded fire: {why}");
+                    }
+                    self.cache.eager_unbodied(why);
                 }
                 let mut cursor = Cursor::new(&place);
                 lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {

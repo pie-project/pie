@@ -195,3 +195,59 @@ pub fn pages(ctx: &Ctx, rows: CaptureRows, lane_offset: u32, lanes: u32) -> Resu
         ],
     )
 }
+
+/// Packs capturing lanes `[lane_offset .. lane_offset + lanes)` from their
+/// `keys_at` pointers into the contiguous `[lanes, context]` `staged` buffer.
+pub fn gather(
+    ctx: &Ctx,
+    rows: CaptureRows,
+    staged: u64,
+    lane_offset: u32,
+    lanes: u32,
+) -> Result<(), Error> {
+    const OP: &str = "attn.score_gather";
+    rows.holds(OP, lane_offset, lanes)?;
+    if lanes == 0 {
+        return Ok(());
+    }
+    let context = count(OP, "the load's context", rows.context)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(SCORE, "::pie::attn::score_gather"))
+            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ArgValue::Ptr(rows.keys),
+            ArgValue::Ptr(staged),
+            stated(OP, lane_offset)?.arg(),
+            context.arg(),
+        ],
+    )
+}
+
+/// Scatters capturing lanes `[lane_offset .. lane_offset + lanes)` from the
+/// contiguous `[lanes, context]` `staged` buffer into their `keys_at` pointers.
+pub fn scatter(
+    ctx: &Ctx,
+    rows: CaptureRows,
+    staged: u64,
+    lane_offset: u32,
+    lanes: u32,
+) -> Result<(), Error> {
+    const OP: &str = "attn.score_scatter";
+    rows.holds(OP, lane_offset, lanes)?;
+    if lanes == 0 {
+        return Ok(());
+    }
+    let context = count(OP, "the load's context", rows.context)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(SCORE, "::pie::attn::score_scatter"))
+            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ArgValue::Ptr(staged),
+            ArgValue::Ptr(rows.keys),
+            stated(OP, lane_offset)?.arg(),
+            context.arg(),
+        ],
+    )
+}

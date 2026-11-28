@@ -1367,11 +1367,15 @@ impl Shell {
         // their addresses, one a lane of the widest window it lays.
         let capture = crate::scores::CaptureLayout::of(
             &exports,
+            &boot.trace,
+            &compiled,
             boot.context,
             boot.page_size,
             crate::window::lane_capacity(boot.budget.max_lanes),
-        );
-        if let Some(layout) = &capture {
+        )?;
+        if let Some(layout) = &capture
+            && !layout.is_intermediate()
+        {
             programs.set_score_bytes(layout.row_bytes());
         }
         // A beam group's page lists count in kv pages to its bind's depth,

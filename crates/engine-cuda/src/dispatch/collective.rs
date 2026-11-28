@@ -215,20 +215,70 @@ impl Run<'_> {
                 }
                 collective::reduce_scatter(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
-            Collective::Send { x, .. } if self.capture_row(*x) => {
-                // `Dim::Capturing` score rows live in the guest score room rather than
-                // the arena; skip when no lane captures scores, and reject cross-PP capture.
-                if crate::sizing::active()
-                    || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
-                    || matches!(self.gpu_comm(), crate::run::GpuCommMode::CaptureOnly(_))
-                    || self.capture_rows("collective.send").is_err()
-                {
+            Collective::Send { x, comm, tag, .. } if self.capture_row(*x) => {
+                if crate::sizing::active() {
                     return Ok(());
                 }
-                Err(backend(
-                    "collective.send",
-                    "cross-stage score capture over PP is not yet supported",
-                ))
+                let Ok(rows) = self.capture_rows("collective.send") else {
+                    return Ok(());
+                };
+                let Some((staged, intermediate)) = self.bindings().score_staged else {
+                    return Err(backend(
+                        "collective.send",
+                        "cross-PP score capture send requires a staged score buffer",
+                    ));
+                };
+                let span = self.window().span();
+                if span.lanes == 0 || rows.context == 0 {
+                    return Ok(());
+                }
+                let row_bytes = (rows.context as usize).saturating_mul(size_of::<f32>());
+                let byte_off = (span.lane_offset as u64).saturating_mul(row_bytes as u64);
+                let nbytes = (span.lanes as usize).saturating_mul(row_bytes);
+                let stage_ptr = staged + byte_off;
+                if !intermediate {
+                    #[cfg(not(feature = "rocm"))]
+                    kernels_cuda::attn::score::gather(
+                        self.ctx(),
+                        rows,
+                        staged,
+                        span.lane_offset,
+                        span.lanes,
+                    )?;
+                    #[cfg(feature = "rocm")]
+                    return Err(backend(
+                        "collective.send",
+                        "cross-PP score gather is not implemented on ROCm",
+                    ));
+                }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    let Some(gc) = maybe_gc else {
+                        return Ok(());
+                    };
+                    return gc
+                        .send_pp(
+                            *comm,
+                            *tag,
+                            stage_ptr,
+                            nbytes,
+                            self.ctx().stream() as usize as u64,
+                        )
+                        .map_err(|e| backend("collective.send", e));
+                }
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => Ok(()),
+                    crate::run::HostCommMode::Disabled => Err(backend(
+                        "collective.send",
+                        "cross-PP score capture send requires a configured GPU or host comm channel",
+                    )),
+                    crate::run::HostCommMode::Live(hc) => {
+                        let mut raw = vec![0u8; nbytes];
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), stage_ptr, &mut raw)
+                            .map_err(|e| backend("collective.send", e))?;
+                        hc.send_bytes(*comm, *tag, &raw)
+                            .map_err(|e| backend("collective.send", e))
+                    }
+                }
             }
             Collective::Send { x, comm, tag, .. } => {
                 if crate::sizing::active() {
@@ -263,18 +313,96 @@ impl Run<'_> {
                     }
                 }
             }
-            Collective::Recv { y, .. } if self.capture_row(*y) => {
-                if crate::sizing::active()
-                    || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
-                    || matches!(self.gpu_comm(), crate::run::GpuCommMode::CaptureOnly(_))
-                    || self.capture_rows("collective.recv").is_err()
-                {
+            Collective::Recv { y, comm, tag, .. } if self.capture_row(*y) => {
+                if crate::sizing::active() {
                     return Ok(());
                 }
-                Err(backend(
-                    "collective.recv",
-                    "cross-stage score capture over PP is not yet supported",
-                ))
+                let Ok(rows) = self.capture_rows("collective.recv") else {
+                    return Ok(());
+                };
+                let Some((staged, intermediate)) = self.bindings().score_staged else {
+                    return Err(backend(
+                        "collective.recv",
+                        "cross-PP score capture recv requires a staged score buffer",
+                    ));
+                };
+                let span = self.window().span();
+                if span.lanes == 0 || rows.context == 0 {
+                    return Ok(());
+                }
+                let row_bytes = (rows.context as usize).saturating_mul(size_of::<f32>());
+                let byte_off = (span.lane_offset as u64).saturating_mul(row_bytes as u64);
+                let nbytes = (span.lanes as usize).saturating_mul(row_bytes);
+                let stage_ptr = staged + byte_off;
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    if let Some(gc) = maybe_gc {
+                        gc.recv_pp(
+                            *comm,
+                            *tag,
+                            stage_ptr,
+                            nbytes,
+                            self.ctx().stream() as usize as u64,
+                        )
+                        .map_err(|e| backend("collective.recv", e))?;
+                    }
+                    // Run scatter even on CaptureOnly warmup (keys_at is 0 -> no-op) so
+                    // the CUfunction is pre-loaded before CUDA Graph capture begins.
+                    if !intermediate {
+                        #[cfg(not(feature = "rocm"))]
+                        kernels_cuda::attn::score::scatter(
+                            self.ctx(),
+                            rows,
+                            staged,
+                            span.lane_offset,
+                            span.lanes,
+                        )?;
+                        #[cfg(feature = "rocm")]
+                        return Err(backend(
+                            "collective.recv",
+                            "cross-PP score scatter is not implemented on ROCm",
+                        ));
+                    }
+                    return Ok(());
+                }
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => Ok(()),
+                    crate::run::HostCommMode::Disabled => Err(backend(
+                        "collective.recv",
+                        "cross-PP score capture recv requires a configured GPU or host comm channel",
+                    )),
+                    crate::run::HostCommMode::Live(hc) => {
+                        let raw = hc
+                            .recv_bytes(*comm, *tag)
+                            .map_err(|e| backend("collective.recv", e))?;
+                        if raw.len() != nbytes {
+                            return Err(backend(
+                                "collective.recv",
+                                format!(
+                                    "cross-PP score recv byte size mismatch on {comm:?}: expected {nbytes}, got {}",
+                                    raw.len()
+                                ),
+                            ));
+                        }
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), stage_ptr, &raw)
+                            .map_err(|e| backend("collective.recv", e))?;
+                        if !intermediate {
+                            #[cfg(not(feature = "rocm"))]
+                            kernels_cuda::attn::score::scatter(
+                                self.ctx(),
+                                rows,
+                                staged,
+                                span.lane_offset,
+                                span.lanes,
+                            )?;
+                            #[cfg(feature = "rocm")]
+                            return Err(backend(
+                                "collective.recv",
+                                "cross-PP score scatter is not implemented on ROCm",
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
             }
             Collective::Recv { y, comm, tag, .. } => {
                 if crate::sizing::active() {

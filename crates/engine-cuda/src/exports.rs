@@ -284,9 +284,7 @@ pub(crate) fn plain_of(
             .iter()
             .any(|out| out.classes.contains(class) && !plain_names.contains(out.decl.name.as_str()))
     };
-    poem_ir::ClassSet::of((0..landing.len()).filter(|&class| {
-        plain(class) || (landing[class].iter().any(drafts_only) && drafter(class))
-    }))
+    engine::load::armed::lattice_classes(landing, drafter)
 }
 
 /// The classes only adapted requests land in: their lanes run the
@@ -297,13 +295,6 @@ pub(crate) fn adapted_of(landing: &[Vec<poem_ir::Request>]) -> poem_ir::ClassSet
     poem_ir::ClassSet::of((0..landing.len()).filter(|&class| {
         !landing[class].is_empty() && landing[class].iter().all(poem_ir::Request::has_adapter)
     }))
-}
-
-/// Whether only its query length and its reading the pass's drafts set
-/// this request apart.
-#[must_use]
-pub(crate) fn drafts_only(request: &poem_ir::Request) -> bool {
-    request.drafts() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
 #[must_use]

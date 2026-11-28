@@ -1230,6 +1230,15 @@ impl Shell {
         self.programs.score_rows(instance)
     }
 
+    /// True when this shell is an intermediate (non-Eta) PP stage that
+    /// accumulates partial attention scores without a local guest reader.
+    #[must_use]
+    pub fn capture_is_intermediate(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(crate::scores::CaptureLayout::is_intermediate)
+    }
+
     /// The address of a guest item of `bytes` in `refs`, where they lie now.
     pub fn guest_span(
         &self,
