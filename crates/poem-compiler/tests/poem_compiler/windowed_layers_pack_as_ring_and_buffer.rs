@@ -152,6 +152,45 @@ fn windowed_rows(trace: &Trace) -> Vec<(u32, u32)> {
 }
 
 #[test]
+fn every_windowed_deployment_plans_on_cuda_and_metal() {
+    let budgets = Budgets::of(Budget::default());
+    let mut failures = Vec::new();
+    let mut planned = 0;
+    for deployment in catalog::deployments().chain(catalog::splits()) {
+        for (platform, preset) in [
+            (Platform::Cuda, ChunkProfile::SERVER_CUDA),
+            (Platform::Metal, ChunkProfile::ON_DEVICE_METAL),
+        ] {
+            let trace = deployment.trace(platform);
+            let rows = windowed_rows(&trace);
+            if rows.is_empty() {
+                continue;
+            }
+            match chunk::plan_windowed(&trace, &budgets, &on(preset), &Paged) {
+                Ok(recipe) => {
+                    facts_hold(&recipe);
+                    let ring = recipe.windowed.as_ref().unwrap();
+                    for (at, _) in rows {
+                        assert!(
+                            ring.layers
+                                .iter()
+                                .any(|layer| layer.rows.contains(&RowId::Cache(at))),
+                            "{} on {platform:?}: cache row {at} has no ring",
+                            deployment.name
+                        );
+                    }
+                    planned += 1;
+                }
+                Err(why) => failures.push(format!("{} on {platform:?}: {why}", deployment.name)),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    println!("{planned} windowed deployment/platform pairs planned");
+    assert!(planned > 0);
+}
+
+#[test]
 fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
     let trace = trace("gemma4-e4b-mini-l6-bf16-kv-bf16");
     let windowed = windowed_rows(&trace);
