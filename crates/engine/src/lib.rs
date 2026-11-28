@@ -37,6 +37,7 @@ pub mod rs;
 pub mod runahead;
 pub mod shapes;
 pub mod transfer;
+pub mod wire;
 
 pub use adapter::{AdapterPlane, AdapterRegistration};
 pub use caps::{

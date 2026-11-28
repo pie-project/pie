@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 WASM_CRATES=(pie-browser runtime engine-wgpu engine-gpu kernels-slang web-std wasmtime-web
   checkpoint ztensor ztensor-compat tokenizer grammar chat-template
-  pie-poem-ir pie-poem pie-poem-compiler engine pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
+  pie-poem-ir pie-poem pie-poem-compiler engine shard pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
   eta-exec waker ids pie-dtype pie-client-api)
 NATIVE_CRATES=(pie-browser runtime engine-wgpu kernels-slang web-std wasmtime-web)
 

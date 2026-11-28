@@ -25,6 +25,7 @@ members = [
     "crates/controller-api",
     "crates/worker-api",
     "crates/engine",
+    "crates/shard",
 
     "crates/poem-exec",
     "crates/eta-exec",
@@ -94,6 +95,7 @@ default-members = [
     "crates/controller-api",
     "crates/worker-api",
     "crates/engine",
+    "crates/shard",
     "crates/poem-exec",
     "crates/eta-exec",
     "crates/poem-ir",

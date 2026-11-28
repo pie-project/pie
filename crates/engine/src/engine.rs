@@ -31,7 +31,7 @@ pub struct StepDone {
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepOutcome {
     /// What the step's lanes wrote to the KV cache, where they report it.
     pub wrote: Vec<KvWrites>,
@@ -118,7 +118,7 @@ fn every_lane(lanes: u32, reason: String) -> Vec<LaneFault> {
 /// What one lane wrote to the KV cache in a step, row by row: the token it
 /// embedded at its position, into the slot at `offsets[i]` of pool page
 /// `pages[i]`. Rows are empty where the engine cannot place them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvWrites {
     pub tag: u64,
     pub tokens: Vec<u32>,
@@ -150,7 +150,7 @@ pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + 
 
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Landing {
     /// The copy read every source slot and wrote every destination.
     Landed,
@@ -169,7 +169,7 @@ pub type LandingSink = std::sync::Arc<dyn Fn(u64, Landing) + Send + Sync>;
 /// A group of a tapped lane's pages, read out: each page's spans of group
 /// `group` (of [`Taps::groups`]), page after page; or why not. A tap
 /// that fails says so once, for its first group not told.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tapped {
     pub tag: u64,
     pub group: u32,

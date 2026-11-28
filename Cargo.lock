@@ -5664,6 +5664,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shard"
+version = "0.6.0"
+dependencies = [
+ "engine",
+ "pie-eta-ir",
+ "pie-poem-ir",
+ "rmp-serde",
+ "state",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

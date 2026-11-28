@@ -33,7 +33,7 @@ pub const CUDA_PAGE_SIZE: u32 = 16;
 /// The fire a shell with no planner to derive its rungs from the device
 /// serves at most, stated before its load ([`crate::Engine::fire_ceiling`]):
 /// the worker asks the load for these budgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireCeiling {
     /// The most lanes one fire carries.
     pub lanes: u32,
