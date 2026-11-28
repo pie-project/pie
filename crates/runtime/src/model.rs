@@ -214,10 +214,11 @@ pub fn identity() -> Option<state::ModelIdentity> {
     MODEL.get().map(|m| m.identity.clone())
 }
 
-/// Records the active engine `.piepack` / `Cover` fingerprint for this worker
-/// so [`state::NumericsClass::cover_fingerprint`] reflects live kernel schedules.
+/// Records or updates the active engine `.piepack` / `Cover` fingerprint for
+/// this worker so [`state::NumericsClass::cover_fingerprint`] reflects live
+/// kernel schedules across bootstrap and step-boundary hot-swaps.
 pub fn set_cover_fingerprint(fingerprint: String) {
-    let _ = COVER_FINGERPRINT.set(fingerprint);
+    COVER_FINGERPRINT.replace(fingerprint);
 }
 
 /// Active `.piepack` / `Cover` fingerprint recorded at bootstrap (if any).
@@ -599,5 +600,24 @@ impl Model {
 
     pub fn eta_caps(&self) -> EtaCaps {
         self.eta_caps
+    }
+}
+
+#[cfg(test)]
+mod cover_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn set_cover_fingerprint_updates_after_hot_swap() {
+        COVER_FINGERPRINT.clear();
+        set_cover_fingerprint("fp-v1".to_string());
+        assert_eq!(cover_fingerprint().as_deref(), Some("fp-v1"));
+        set_cover_fingerprint("fp-v2".to_string());
+        assert_eq!(
+            cover_fingerprint().as_deref(),
+            Some("fp-v2"),
+            "hot-swap must overwrite COVER_FINGERPRINT"
+        );
+        COVER_FINGERPRINT.clear();
     }
 }

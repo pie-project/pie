@@ -20,6 +20,11 @@ impl<T: Clone> Slot<T> {
         Ok(())
     }
 
+    /// Installs or overwrites the current value (e.g., on step-boundary hot-swap).
+    pub fn replace(&self, value: T) {
+        *self.0.write().unwrap() = Some(value);
+    }
+
     pub fn get(&self) -> Option<T> {
         self.0.read().unwrap().clone()
     }

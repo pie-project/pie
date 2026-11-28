@@ -193,13 +193,25 @@ async fn connect(addr: &str) -> Result<PeerClient> {
     Ok(PeerClient::new(tarpc::client::Config::default(), transport).spawn())
 }
 
+/// Refreshes a cached [`Hello`] snapshot with the worker's latest live
+/// `cover_fingerprint` so step-boundary `.piepack` hot-swaps propagate to
+/// peer greetings and exported KV pages immediately.
+fn with_live_cover_fingerprint(mut hello: Hello) -> Hello {
+    if let Some(class) = hello.class.as_mut()
+        && let Some(fp) = runtime::model::cover_fingerprint()
+    {
+        class.cover_fingerprint = Some(fp);
+    }
+    hello
+}
+
 impl Peer for PeerServer {
     async fn hello(self, _: tarpc::context::Context, _: Hello) -> Result<Hello, String> {
-        Ok((*self.hello).clone())
+        Ok(with_live_cover_fingerprint((*self.hello).clone()))
     }
 
     async fn prefill(self, _: tarpc::context::Context, request: Prefill) -> Result<Pages, String> {
-        let Some(class) = self.hello.class.clone() else {
+        let Some(class) = with_live_cover_fingerprint((*self.hello).clone()).class else {
             return Err("this worker serves no model".into());
         };
         let format = self
@@ -511,7 +523,8 @@ impl runtime::offload::executors::Dialer for ControlDialer {
             let hello = HELLO
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("this worker greets no peer"))?;
-            let dialed = Arc::new(greet(&addr, hello, listen()).await?);
+            let live_hello = with_live_cover_fingerprint(hello.clone());
+            let dialed = Arc::new(greet(&addr, &live_hello, listen()).await?);
             cache
                 .lock()
                 .unwrap()
