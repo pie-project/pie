@@ -13,8 +13,11 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 
 engine = { path = "../engine", default-features = false }
+state = { path = "../state" }
 dtype = { package = "pie-dtype", path = "../dtype" }
 ids = { path = "../ids" }
+blake3 = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 tokio = { version = "1.53", features = ["net", "io-util", "rt", "macros", "sync"], optional = true }
 socket2 = { version = "0.6", optional = true }
 bytes = { version = "1", optional = true }
@@ -23,7 +26,7 @@ tracing = { version = "0.1", optional = true }
 [features]
 nixl = ["dep:bindgen"]
 # Pages' bytes over a plain TCP stream.
-tcp = ["dep:tokio", "dep:socket2", "dep:tracing", "dep:bytes"]
+tcp = ["dep:tokio", "dep:socket2", "dep:tracing", "dep:bytes", "dep:blake3", "dep:serde_json"]
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["net", "io-util", "rt", "macros", "rt-multi-thread"] }

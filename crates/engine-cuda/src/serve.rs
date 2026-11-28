@@ -822,6 +822,21 @@ impl Shell {
         self.pools.write_host_kv(slots, bytes)
     }
 
+    /// Direct device-KV page read in canonical `ShardLayout` order for shard-side
+    /// `Shard -> Pool -> Shard` P/D export (zero host-tier dependency).
+    pub fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
+        crate::device::ctx::sync(self.device.stream())?;
+        self.pools.read_device_kv_bytes(self.device.stream(), pages)
+    }
+
+    /// Direct device-KV page write in canonical `ShardLayout` order for shard-side
+    /// `Shard -> Pool -> Shard` P/D import (zero host-tier dependency).
+    pub fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> Result<()> {
+        crate::device::ctx::sync(self.device.stream())?;
+        self.pools
+            .write_device_kv_bytes(self.device.stream(), pages, bytes)
+    }
+
     pub fn swap_kv(&mut self, to_host: bool, device: &[u32], host: &[u32]) -> Result<()> {
         self.pools.swap_kv(
             self.device.stream(),

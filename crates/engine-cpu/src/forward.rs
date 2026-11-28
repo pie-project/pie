@@ -225,6 +225,212 @@ fn width(ty: &Ty) -> usize {
 }
 
 impl Forward {
+    /// Returns the number of contiguous cached token positions held in the first KV cache.
+    #[must_use]
+    pub fn kv_len(&self) -> usize {
+        self.lanes
+            .iter()
+            .find(|l| !l.k.is_empty())
+            .map_or(0, |l| l.k.len())
+    }
+
+    /// Exports one logical KV (+ hybrid recurrent) page at `page_idx` (`page_idx * page_size ..`)
+    /// in the canonical [`state::ShardLayout`] byte format used by `Shard -> Pool -> Shard`
+    /// resharding (`PageAxisOrder::Nhd`/`Hnd`, dense f32 or bf16, plus recurrent `hist`).
+    #[must_use]
+    pub fn export_kv_page(
+        &self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+    ) -> Vec<u8> {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut out = Vec::new();
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let push_val = |dst: &mut Vec<u8>, val: f32| match dtype_bits {
+                32 => dst.extend_from_slice(&val.to_le_bytes()),
+                _ => {
+                    let b = (bf16(val).to_bits() >> 16) as u16;
+                    dst.extend_from_slice(&b.to_le_bytes());
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let elem_bytes = (dtype_bits / 8).max(1) as usize;
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start_len = out.len();
+                    for i in 0..want_elems {
+                        let v = lane.hist.get(i).copied().unwrap_or(0.0);
+                        push_val(&mut out, v);
+                    }
+                    let written = out.len() - start_len;
+                    if written < state_bytes as usize {
+                        out.resize(start_len + state_bytes as usize, 0);
+                    }
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    for plane in 0..planes {
+                        let src_plane = if plane == 0 { &lane.k } else { &lane.v };
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row = src_plane
+                                        .get(base_pos + tok)
+                                        .and_then(Option::as_deref);
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = src_plane
+                                            .get(base_pos + tok)
+                                            .and_then(Option::as_deref);
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Imports one canonical [`state::ShardLayout`] KV (+ hybrid recurrent) page into
+    /// `self.lanes` at token positions `page_idx * page_size .. (page_idx + 1) * page_size`.
+    pub fn import_kv_page(
+        &mut self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+        bytes: &[u8],
+    ) {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut cursor = 0usize;
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get_mut(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let elem_bytes = (dtype_bits / 8).max(1) as usize;
+            let read_val = |cur: &mut usize| -> f32 {
+                if *cur + elem_bytes > bytes.len() {
+                    return 0.0;
+                }
+                let slice = &bytes[*cur..*cur + elem_bytes];
+                *cur += elem_bytes;
+                match dtype_bits {
+                    32 => f32::from_le_bytes(slice.try_into().unwrap_or([0; 4])),
+                    _ => {
+                        let bits = u16::from_le_bytes(slice.try_into().unwrap_or([0; 2]));
+                        f32::from_bits(u32::from(bits) << 16)
+                    }
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start = cursor;
+                    lane.hist.clear();
+                    lane.hist.reserve(want_elems);
+                    for _ in 0..want_elems {
+                        lane.hist.push(read_val(&mut cursor));
+                    }
+                    cursor = start + state_bytes as usize;
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    let row_width = heads * hd;
+                    let end_pos = base_pos + page_tokens;
+                    if lane.k.len() < end_pos {
+                        lane.k.resize(end_pos, None);
+                    }
+                    if planes > 1 && lane.v.len() < end_pos {
+                        lane.v.resize(end_pos, None);
+                    }
+                    for plane in 0..planes {
+                        let dst_plane = if plane == 0 {
+                            &mut lane.k
+                        } else {
+                            &mut lane.v
+                        };
+                        for tok in 0..page_tokens {
+                            let slot = &mut dst_plane[base_pos + tok];
+                            if slot.as_ref().is_none_or(|v| v.len() != row_width) {
+                                *slot = Some(vec![0.0f32; row_width]);
+                            }
+                        }
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `trace` as rank `group.rank` runs it, or alone without a group.
     /// `plane(name, elements)` is a checkpoint plane's values, whole: a
     /// rank keeps the experts its slots hold of a bank the group spreads.

@@ -139,6 +139,8 @@ pub struct EngineBackendAdapter {
     /// Per-shard stated step shapes returned by `inner.load` (used to map
     /// `step.shape = None` to this shard's smallest covering recorded rung).
     stated_steps: engine::StatedSteps,
+    /// Canonical per-shard layout computed at `Open` for direct `Shard -> Pool -> Shard` P/D.
+    shard_layout: Option<state::ShardLayout>,
     asynchronous: bool,
     page_size: u32,
 }
@@ -164,6 +166,7 @@ impl EngineBackendAdapter {
             checkpoint_override: None,
             multi_shard: false,
             stated_steps: engine::StatedSteps::default(),
+            shard_layout: None,
             asynchronous: false,
             page_size: 16,
         }
@@ -626,6 +629,88 @@ impl EngineBackendAdapter {
                 peers.write(&slots, &bytes)?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::ExportKvToPool {
+                pool_addr,
+                logical_keys,
+                pages,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let layout = self.shard_layout.clone().ok_or_else(|| {
+                        Error::Invalid("ExportKvToPool before Open (missing shard_layout)".into())
+                    })?;
+                    let phys_pages: Vec<u32> = if self.vm_pool.is_active() {
+                        pages
+                            .iter()
+                            .map(|&p| self.vm_pool.translate_kv_page(p))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        pages
+                    };
+                    let peers = self
+                        .inner
+                        .peers()
+                        .ok_or_else(|| Error::unsupported(kind, "export_kv_to_pool"))?;
+                    let data = peers.read_device_kv_bytes(&phys_pages)?;
+                    let transferred = transport::reshard::push_shard_to_pool_sync(
+                        &pool_addr,
+                        &layout,
+                        &logical_keys,
+                        data,
+                    )
+                    .map_err(Error::Device)?;
+                    Ok(ApplyResult::KvExported {
+                        bytes_transferred: transferred,
+                        layout: Box::new(layout),
+                    })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (pool_addr, logical_keys, pages);
+                    Err(Error::unsupported(kind, "export_kv_to_pool"))
+                }
+            }
+            ShardMutation::ImportKvFromPool {
+                pool_addr,
+                src_layouts,
+                logical_keys,
+                local_pages,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let layout = self.shard_layout.clone().ok_or_else(|| {
+                        Error::Invalid("ImportKvFromPool before Open (missing shard_layout)".into())
+                    })?;
+                    let phys_pages: Vec<u32> = if self.vm_pool.is_active() {
+                        local_pages
+                            .iter()
+                            .map(|&p| self.vm_pool.translate_kv_page(p))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        local_pages
+                    };
+                    let (buf, transferred) = transport::reshard::fetch_resharded_from_pool_sync(
+                        &pool_addr,
+                        &src_layouts,
+                        &layout,
+                        &logical_keys,
+                    )
+                    .map_err(Error::Device)?;
+                    let peers = self
+                        .inner
+                        .peers()
+                        .ok_or_else(|| Error::unsupported(kind, "import_kv_from_pool"))?;
+                    peers.write_device_kv_bytes(&phys_pages, &buf)?;
+                    Ok(ApplyResult::KvImported {
+                        bytes_transferred: transferred,
+                    })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                    Err(Error::unsupported(kind, "import_kv_from_pool"))
+                }
+            }
             ShardMutation::ExpectFire(step) => {
                 if let Some(completion) = self.inner.completion() {
                     completion.expect_fire(&step);
@@ -802,6 +887,7 @@ impl Backend for EngineBackendAdapter {
             plan.coord,
             page_size,
         ));
+        self.shard_layout = shard_layout.clone();
         let mut loaded = self.inner.load(plan.request)?;
         self.page_size = page_size;
         self.stated_steps = loaded.caps.steps.clone();

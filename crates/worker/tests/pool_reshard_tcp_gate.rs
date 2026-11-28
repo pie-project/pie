@@ -339,6 +339,8 @@ async fn hybrid_pd_recurrent_and_windowed_boundary_snapshot_attaches_over_peer_l
                 bulk: "127.0.0.1:0".into(),
                 held: None,
                 hybrid,
+                pool: None,
+                shard_layouts: Vec::new(),
             })
         }
 
@@ -377,6 +379,7 @@ async fn hybrid_pd_recurrent_and_windowed_boundary_snapshot_attaches_over_peer_l
                 from_page: 0,
                 home: None,
                 delivery: Delivery::Fetched,
+                pool: None,
             },
         )
         .await

@@ -1005,7 +1005,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     if pp < 2 {
         anyhow::bail!("--pp-shards requires at least 2 stages, got {pp}");
     }
-    let _ = (group_id, measure);
+    let _ = (group_id, measure, max_context);
     let has_remote = pp_shards.iter().any(|s| s != "local");
     let auth_token = if has_remote {
         let token_path = auth_token_file.ok_or_else(|| {
@@ -1376,7 +1376,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     if tp < 2 {
         anyhow::bail!("--tp-shards requires at least 2 ranks, got {tp}");
     }
-    let _ = (group_id, measure);
+    let _ = (group_id, measure, max_context);
     let has_remote = tp_shards.iter().any(|s| s != "local");
     let auth_token = if has_remote {
         let token_path = auth_token_file.ok_or_else(|| {

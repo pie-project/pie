@@ -279,6 +279,44 @@ pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<
         .map(drop)
 }
 
+/// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie pool`
+/// without routing raw KV bytes through the Runtime process.
+pub(crate) async fn export_kv_to_pool(
+    engine_id: usize,
+    pool_addr: String,
+    logical_keys: Vec<[u8; 32]>,
+    pages: Vec<u32>,
+) -> Result<(u64, Vec<state::ShardLayout>)> {
+    let answer = scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::ExportKvToPool {
+            pool_addr,
+            logical_keys,
+            pages,
+        })
+        .await?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into the
+/// shard(s) without routing raw KV bytes through the Runtime process.
+pub(crate) async fn import_kv_from_pool(
+    engine_id: usize,
+    pool_addr: String,
+    src_layouts: Vec<state::ShardLayout>,
+    logical_keys: Vec<[u8; 32]>,
+    local_pages: Vec<u32>,
+) -> Result<u64> {
+    let answer = scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::ImportKvFromPool {
+            pool_addr,
+            src_layouts,
+            logical_keys,
+            local_pages,
+        })
+        .await?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
 pub(crate) fn schedulers() -> Vec<SchedulerHandle> {
     handle_registry()
         .read()
@@ -301,6 +339,12 @@ pub(crate) async fn reload_weights(
 
 pub(crate) async fn pool(engine_id: usize, op: worker::PoolOp) -> Result<()> {
     scheduler_handle(engine_id)?.pool(op).await
+}
+
+/// Synchronously flushes pending `VmTracker` mutations (`AllocPages`/`PinPages`/etc.)
+/// on `engine_id`'s lane before shard-side data-plane operations reference those pages.
+pub(crate) async fn flush_vm(engine_id: usize) -> Result<()> {
+    pool(engine_id, worker::PoolOp::FlushVm).await
 }
 
 /// Queues a non-blocking `PoolOp::FlushVm` on `engine_id`'s lane so pending

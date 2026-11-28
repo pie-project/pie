@@ -33,7 +33,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Serve a model (single replica, `--dp` independent replicas, or `--ep` coupled group).
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
 
     /// Run the bare-metal Node supervisor (`pie up`/`ps`/`memory`/`down`).
     Node(ops::node::NodeArgs),
@@ -147,6 +147,10 @@ struct ServeArgs {
     #[arg(long, value_name = "BYTES")]
     budget_device: Option<u64>,
 
+    /// Optional pinned host KV budget in bytes (`0` disables the host KV tier).
+    #[arg(long, value_name = "BYTES")]
+    budget_host: Option<u64>,
+
     /// Static CLI yield ratio floor (`0.0..=1.0`, default `0.5`).
     #[arg(long = "yield", value_name = "RATIO")]
     yield_ratio: Option<f32>,
@@ -174,6 +178,18 @@ struct ServeArgs {
     /// Coupled EP group size (`E`).
     #[arg(long, value_name = "SIZE")]
     ep_size: Option<u32>,
+
+    /// Peer-prefill RPC listen address (`host:port`) for disaggregated P/D workers.
+    #[arg(long, value_name = "ADDR")]
+    offload_listen: Option<String>,
+
+    /// TCP `pie pool` address (`host:port`) for direct `Shard -> Pool -> Shard` P/D KV transfer.
+    #[arg(long, value_name = "ADDR")]
+    offload_pool: Option<String>,
+
+    /// Minimum uncached prompt suffix tokens to offload to a `Role::Prefill` worker.
+    #[arg(long, value_name = "TOKENS")]
+    offload_min_tokens: Option<usize>,
 }
 
 #[cfg(unix)]
@@ -333,6 +349,16 @@ fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
     if let Some(max_ctx) = args.max_context {
         toml.push_str(&format!("max_context = {max_ctx}\n"));
     }
+    if args.budget_device.is_some() || args.budget_host.is_some() {
+        toml.push_str("\n[engine.memory]\n");
+        if let Some(bytes) = args.budget_device {
+            toml.push_str(&format!("budget_device = \"{bytes}B\"\n"));
+        }
+        if let Some(bytes) = args.budget_host {
+            toml.push_str(&format!("budget_host = \"{bytes}B\"\n"));
+            toml.push_str("budget_disk = \"0B\"\n");
+        }
+    }
     Ok(toml)
 }
 
@@ -389,6 +415,7 @@ async fn serve(
         cfg.validate()?;
         let handle = worker::run(cfg, &pie::paths::pie_home()).await?;
         tracing::info!(url = %handle.url(), "pie cluster runtime serving");
+        println!("✓ Cluster runtime ready at {}", handle.url());
         return Ok(ctx
             .run_until_signal(async move {
                 handle.drain(std::time::Duration::from_secs(15)).await;
@@ -475,6 +502,15 @@ fn apply_serve_overrides(
     }
     if let Some(max_ctx) = args.max_context {
         worker.engine.max_context = Some(max_ctx);
+    }
+    if let Some(listen) = &args.offload_listen {
+        worker.offload.listen = Some(listen.clone());
+    }
+    if let Some(pool) = &args.offload_pool {
+        worker.offload.pool = Some(pool.clone());
+    }
+    if let Some(min_tokens) = args.offload_min_tokens {
+        worker.offload.prefill_min_suffix_tokens = Some(min_tokens);
     }
     worker.validate()
 }

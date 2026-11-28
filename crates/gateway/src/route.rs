@@ -95,6 +95,30 @@ impl RoutingHandle {
         )
     }
 
+    /// Healthy `Role::Prefill` executors matching `want_model` (using untensored
+    /// deployment names so asymmetric `TP=2` prefill pairs with `TP=1` decode).
+    pub fn select_prefill_executors(&self, want_model: Option<&str>) -> Vec<WorkerId> {
+        fn untensor(name: &str) -> &str {
+            match name.rsplit_once("-tp") {
+                Some((base, ranks))
+                    if !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    base
+                }
+                _ => name,
+            }
+        }
+        let want = want_model.map(untensor);
+        self.routing
+            .borrow()
+            .workers
+            .iter()
+            .filter(|w| w.health == Health::Healthy && w.role == Role::Prefill)
+            .filter(|w| want.is_none_or(|m| untensor(&w.model) == m))
+            .map(|w| w.id)
+            .collect()
+    }
+
     /// Tries the eligible workers in order, `preferred` first when it is
     /// one, and only `pinned` when set, until one accepts.
     pub async fn dispatch_with_retry<W: WorkerDispatch>(

@@ -1352,7 +1352,11 @@ impl Engine for ShardGroup {
     }
 
     fn peers(&mut self) -> Option<&mut dyn Peers> {
-        self.eta_shard_mut().peers()
+        if self.spec.is_solo() {
+            self.eta_shard_mut().peers()
+        } else {
+            Some(self)
+        }
     }
 
     fn taps(&mut self) -> Option<&mut dyn Taps> {
@@ -1540,6 +1544,88 @@ impl VmMemory for ShardGroup {
 
     fn on_capacity(&mut self, sink: CapacitySink) {
         self.on_capacity_change(sink);
+    }
+}
+
+impl Peers for ShardGroup {
+    fn export(&self) -> Option<engine::KvHandle> {
+        self.eta_shard().export()
+    }
+
+    fn layout(&self) -> Option<state::PageLayout> {
+        self.eta_shard().layout()
+    }
+
+    fn read(&mut self, slots: &[u32]) -> Result<Vec<u8>> {
+        Peers::read(self.eta_shard_mut(), slots)
+    }
+
+    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()> {
+        Peers::write(self.eta_shard_mut(), slots, bytes)
+    }
+
+    fn export_kv_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: &[u32],
+    ) -> Result<(u64, Vec<state::ShardLayout>)> {
+        let mut total_bytes = 0u64;
+        let mut layouts = Vec::with_capacity(self.shards.len());
+        let mutation = ShardMutation::ExportKvToPool {
+            pool_addr: pool_addr.to_string(),
+            logical_keys: logical_keys.to_vec(),
+            pages: pages.to_vec(),
+        };
+        for shard in self.shards.values() {
+            let ack = shard.apply(vec![mutation.clone()])?;
+            match ack.results.into_iter().next() {
+                Some(ApplyResult::KvExported {
+                    bytes_transferred,
+                    layout,
+                }) => {
+                    total_bytes = total_bytes.saturating_add(bytes_transferred);
+                    layouts.push(*layout);
+                }
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unexpected ApplyResult for ShardGroup ExportKvToPool: {other:?}"
+                    )));
+                }
+            }
+        }
+        layouts.sort_by_key(|l| l.shard_id);
+        Ok((total_bytes, layouts))
+    }
+
+    fn import_kv_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        local_pages: &[u32],
+    ) -> Result<u64> {
+        let mut total_bytes = 0u64;
+        let mutation = ShardMutation::ImportKvFromPool {
+            pool_addr: pool_addr.to_string(),
+            src_layouts: src_layouts.to_vec(),
+            logical_keys: logical_keys.to_vec(),
+            local_pages: local_pages.to_vec(),
+        };
+        for shard in self.shards.values() {
+            let ack = shard.apply(vec![mutation.clone()])?;
+            match ack.results.into_iter().next() {
+                Some(ApplyResult::KvImported { bytes_transferred }) => {
+                    total_bytes = total_bytes.saturating_add(bytes_transferred);
+                }
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unexpected ApplyResult for ShardGroup ImportKvFromPool: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(total_bytes)
     }
 }
 

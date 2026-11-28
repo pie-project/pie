@@ -2274,6 +2274,24 @@ impl VmPool {
     // Logical -> Physical Step Translation on `Fire`
     // -------------------------------------------------------------------------
 
+    /// Translates a single resident logical KV page ID (`Pinned` or `UnpinnedResident`)
+    /// to its live physical device page ID for shard-side KV export/import.
+    pub fn translate_kv_page(&self, logical: u32) -> Result<u32> {
+        if !self.is_active() {
+            return Ok(logical);
+        }
+        match self.pages.get(&(PageKind::Kv, logical)) {
+            Some(PageState::Pinned { device_slot })
+            | Some(PageState::UnpinnedResident { device_slot, .. }) => Ok(*device_slot),
+            Some(PageState::Swapped { .. }) => Err(Error::Invalid(format!(
+                "KV data-plane referenced swapped Kv page {logical}"
+            ))),
+            None => Err(Error::Invalid(format!(
+                "KV data-plane referenced unallocated Kv page {logical}"
+            ))),
+        }
+    }
+
     /// Translates logical page IDs (`tables`, `reserve`) and logical record IDs
     /// (`record`) in `step` to live physical device slot refs, verifying every
     /// referenced page/record is currently `Pinned`.

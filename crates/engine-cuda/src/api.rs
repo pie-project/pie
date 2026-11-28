@@ -1658,6 +1658,18 @@ impl Peers for Cuda {
             .write_host_kv(slots, bytes)
             .map_err(fault)
     }
+
+    fn read_device_kv_bytes(&mut self, pages: &[u32]) -> EngineResult<Vec<u8>> {
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.read_device_kv_bytes(pages).map_err(fault)
+    }
+
+    fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> EngineResult<()> {
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.write_device_kv_bytes(pages, bytes).map_err(fault)
+    }
 }
 
 impl Taps for Cuda {

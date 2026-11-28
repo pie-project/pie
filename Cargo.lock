@@ -301,7 +301,9 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "shard",
+ "state",
  "tracing",
+ "transport",
  "ztensor",
 ]
 
@@ -1821,6 +1823,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "state",
 ]
 
 [[package]]
@@ -4250,6 +4253,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-profile",
+ "pool",
  "reqwest",
  "runtime",
  "rustls",
@@ -4259,6 +4263,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.0",
  "shard",
+ "state",
  "tar",
  "tempfile",
  "tokenizer",
@@ -4267,6 +4272,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "transport",
  "tune",
  "worker",
  "ztensor",
@@ -5763,6 +5769,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "transport",
 ]
 
 [[package]]
@@ -6779,12 +6786,15 @@ name = "transport"
 version = "0.6.0"
 dependencies = [
  "bindgen",
+ "blake3",
  "bytes",
  "engine",
  "ids",
  "pie-dtype",
  "serde",
+ "serde_json",
  "socket2",
+ "state",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

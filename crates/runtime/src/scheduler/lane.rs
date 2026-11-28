@@ -2389,6 +2389,30 @@ impl Lane {
                             .map(|written| serde_json::to_vec(&written).unwrap_or_default())
                             .map_err(Into::into)
                     }
+                    HostKvOp::ExportKvToPool {
+                        pool_addr,
+                        logical_keys,
+                        pages,
+                    } => serve(engine, Engine::peers, "export_kv_to_pool")
+                        .and_then(|peers| peers.export_kv_to_pool(&pool_addr, &logical_keys, &pages))
+                        .map(|meta| serde_json::to_vec(&meta).unwrap_or_default())
+                        .map_err(Into::into),
+                    HostKvOp::ImportKvFromPool {
+                        pool_addr,
+                        src_layouts,
+                        logical_keys,
+                        local_pages,
+                    } => serve(engine, Engine::peers, "import_kv_from_pool")
+                        .and_then(|peers| {
+                            peers.import_kv_from_pool(
+                                &pool_addr,
+                                &src_layouts,
+                                &logical_keys,
+                                &local_pages,
+                            )
+                        })
+                        .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
+                        .map_err(Into::into),
                     HostKvOp::Layout => Ok(engine
                         .peers()
                         .and_then(|peers| peers.layout())

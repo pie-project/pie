@@ -452,6 +452,21 @@ pub(crate) enum HostKvOp {
     /// Overwrites the model's weights in place from a checkpoint
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),
+    /// Direct `Shard -> Pool` KV (+ hybrid) export (returns JSON `(u64, Vec<ShardLayout>)`,
+    /// zero raw KV bytes returned to Runtime).
+    ExportKvToPool {
+        pool_addr: String,
+        logical_keys: Vec<[u8; 32]>,
+        pages: Vec<u32>,
+    },
+    /// Direct `Pool -> Shard` asymmetric KV (+ hybrid) import (returns JSON `u64` bytes
+    /// transferred, zero raw KV bytes routed through Runtime).
+    ImportKvFromPool {
+        pool_addr: String,
+        src_layouts: Vec<state::ShardLayout>,
+        logical_keys: Vec<[u8; 32]>,
+        local_pages: Vec<u32>,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]

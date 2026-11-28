@@ -229,6 +229,7 @@ async fn boot_decode(
     let kv_handle = loaded.kv_handle.take();
     let booted = loaded.start().await?;
     runtime::offload::configure(user_cfg.offload.prefill_min_suffix_tokens);
+    runtime::offload::set_pool_addr(user_cfg.offload.pool.clone());
     if let Some(handle) = kv_handle {
         runtime::offload::set_home_kv_handle(handle);
     }

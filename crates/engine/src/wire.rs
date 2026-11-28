@@ -917,6 +917,22 @@ pub enum ShardMutation {
         slots: Vec<u32>,
         bytes: Vec<u8>,
     },
+    /// Export local KV (+ hybrid) pages directly from this shard to a TCP `pie pool`
+    /// (Rev 7 §4.1, zero KV bytes returned to the Runtime process).
+    ExportKvToPool {
+        pool_addr: String,
+        logical_keys: Vec<[u8; 32]>,
+        pages: Vec<u32>,
+    },
+    /// Import and reshard KV (+ hybrid) pages directly from a TCP `pie pool` into
+    /// this shard's local pages using `state::reshard::plan` (Rev 7 §4.1, zero KV bytes
+    /// routed through the Runtime process).
+    ImportKvFromPool {
+        pool_addr: String,
+        src_layouts: Vec<state::ShardLayout>,
+        logical_keys: Vec<[u8; 32]>,
+        local_pages: Vec<u32>,
+    },
 
     // --- Execution / Settlement Control ---
     ExpectFire(Step),
@@ -992,6 +1008,15 @@ pub enum ApplyResult {
     SettledFrame(Vec<FireTicket>),
     StepControl(Box<StepControl>),
     LiveTallies(Vec<(String, u64)>),
+    /// Metadata-only ack for [`ShardMutation::ExportKvToPool`] (zero raw KV bytes).
+    KvExported {
+        bytes_transferred: u64,
+        layout: Box<state::ShardLayout>,
+    },
+    /// Metadata-only ack for [`ShardMutation::ImportKvFromPool`] (zero raw KV bytes).
+    KvImported {
+        bytes_transferred: u64,
+    },
 }
 
 /// Batched acknowledgement returned from `Apply(Vec<ShardMutation>)`.

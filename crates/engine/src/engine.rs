@@ -938,6 +938,45 @@ pub trait Peers: Engine {
     /// Writes `bytes`, laid out as [`Peers::read`] returns them, into
     /// host kv slots `slots`.
     fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()>;
+
+    /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
+    /// byte order for shard-side data-plane export (called inside the Shard process/actor).
+    fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
+        let _ = pages;
+        Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
+    }
+
+    /// Writes canonical `ShardLayout` bytes directly into resident device KV pages
+    /// `pages` for shard-side data-plane import (called inside the Shard process/actor).
+    fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> Result<()> {
+        let _ = (pages, bytes);
+        Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
+    }
+
+    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie pool`
+    /// without routing raw KV bytes through the Runtime process.
+    fn export_kv_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: &[u32],
+    ) -> Result<(u64, Vec<state::ShardLayout>)> {
+        let _ = (pool_addr, logical_keys, pages);
+        Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
+    }
+
+    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into
+    /// shard(s) without routing raw KV bytes through the Runtime process.
+    fn import_kv_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        local_pages: &[u32],
+    ) -> Result<u64> {
+        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+        Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
+    }
 }
 
 pub trait Taps: Engine {

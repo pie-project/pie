@@ -2,7 +2,7 @@
 //! (`prefill`, streamed as it is computed by `stream`), and pages another
 //! worker's cache holds (`directory`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 pub mod directory;
@@ -15,6 +15,50 @@ static PREFILL_MIN_SUFFIX_TOKENS: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 static HOME_KV_HANDLE: LazyLock<RwLock<Option<engine::KvHandle>>> =
     LazyLock::new(|| RwLock::new(None));
+
+/// Optional TCP `pie pool` address for direct `Shard -> Pool -> Shard` P/D KV transfer.
+static POOL_ADDR: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Total KV bytes proxied through the Runtime process (must remain `0` on the
+/// direct `Shard -> Pool -> Shard` data plane).
+static RUNTIME_KV_BYTES_PROXIED: AtomicU64 = AtomicU64::new(0);
+
+/// Total KV (+ hybrid) bytes transferred directly on the `Shard -> Pool -> Shard`
+/// data plane without traversing the Runtime process.
+static SHARD_DATA_PLANE_KV_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Configures the TCP `pie pool` endpoint for direct `Shard -> Pool -> Shard` P/D.
+pub fn set_pool_addr(addr: Option<String>) {
+    *POOL_ADDR.write().unwrap() = addr;
+}
+
+/// Returns the configured TCP `pie pool` endpoint, if any.
+#[must_use]
+pub fn pool_addr() -> Option<String> {
+    POOL_ADDR.read().unwrap().clone()
+}
+
+/// Records `bytes` of KV data that traversed the Runtime process proxy path.
+pub fn record_runtime_kv_proxied(bytes: u64) {
+    RUNTIME_KV_BYTES_PROXIED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Records `bytes` of KV (+ hybrid) data transferred directly on the shard data plane.
+pub fn record_shard_data_plane_kv(bytes: u64) {
+    SHARD_DATA_PLANE_KV_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Returns total KV bytes proxied through the Runtime process.
+#[must_use]
+pub fn runtime_kv_bytes_proxied() -> u64 {
+    RUNTIME_KV_BYTES_PROXIED.load(Ordering::Relaxed)
+}
+
+/// Returns total KV (+ hybrid) bytes transferred directly on the shard data plane.
+#[must_use]
+pub fn shard_data_plane_kv_bytes() -> u64 {
+    SHARD_DATA_PLANE_KV_BYTES.load(Ordering::Relaxed)
+}
 
 /// The configuration's shortest suffix worth a helper's prefill. Unset,
 /// this worker's passes stay home.
@@ -62,6 +106,9 @@ static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub(crate) fn reset() {
     PREFILL_MIN_SUFFIX_TOKENS.store(usize::MAX, Ordering::Release);
     *HOME_KV_HANDLE.write().unwrap() = None;
+    *POOL_ADDR.write().unwrap() = None;
+    RUNTIME_KV_BYTES_PROXIED.store(0, Ordering::Relaxed);
+    SHARD_DATA_PLANE_KV_BYTES.store(0, Ordering::Relaxed);
     SWEEPING.store(false, Ordering::Release);
     prefill::reset();
     directory::reset();

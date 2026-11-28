@@ -46,6 +46,10 @@ pub struct Prefill {
     /// How the asker takes the pages.
     #[serde(default)]
     pub delivery: Delivery,
+    /// Optional TCP `pie pool` endpoint for direct `Shard -> Pool -> Shard` KV transfer
+    /// (bypasses the Runtime process completely).
+    #[serde(default)]
+    pub pool: Option<String>,
 }
 
 /// How an asker takes a prefill's pages.
@@ -76,6 +80,13 @@ pub struct Pages {
     /// Optional hybrid recurrent/windowed boundary snapshot at `start + count * page_size`.
     #[serde(default)]
     pub hybrid: Option<HybridBoundarySnapshot>,
+    /// When set, the prefill shard(s) pushed KV (+ hybrid) pages directly to this
+    /// TCP `pie pool` endpoint via `ShardMutation::ExportKvToPool`.
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// Per-shard layouts pushed to `pool` for asymmetric `state::reshard::plan` import.
+    #[serde(default)]
+    pub shard_layouts: Vec<ShardLayout>,
 }
 
 /// An executor's pages held for one in-place read until [`Peer::release`].

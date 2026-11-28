@@ -1070,6 +1070,47 @@ impl Peers for Shard {
         })?;
         Ok(())
     }
+
+    fn export_kv_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: &[u32],
+    ) -> Result<(u64, Vec<state::ShardLayout>)> {
+        match self.apply_single(ShardMutation::ExportKvToPool {
+            pool_addr: pool_addr.to_string(),
+            logical_keys: logical_keys.to_vec(),
+            pages: pages.to_vec(),
+        })? {
+            ApplyResult::KvExported {
+                bytes_transferred,
+                layout,
+            } => Ok((bytes_transferred, vec![*layout])),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for ExportKvToPool: {other:?}"
+            ))),
+        }
+    }
+
+    fn import_kv_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        local_pages: &[u32],
+    ) -> Result<u64> {
+        match self.apply_single(ShardMutation::ImportKvFromPool {
+            pool_addr: pool_addr.to_string(),
+            src_layouts: src_layouts.to_vec(),
+            logical_keys: logical_keys.to_vec(),
+            local_pages: local_pages.to_vec(),
+        })? {
+            ApplyResult::KvImported { bytes_transferred } => Ok(bytes_transferred),
+            other => Err(Error::Invalid(format!(
+                "unexpected ApplyResult for ImportKvFromPool: {other:?}"
+            ))),
+        }
+    }
 }
 
 impl Taps for Shard {

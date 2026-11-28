@@ -84,12 +84,24 @@ impl runtime::offload::directory::Remote for Clients {
                 .await
                 .and_then(transport::tcp::Stream::paged)
                 .map_err(|why| anyhow::anyhow!("fetching pages: {why}"))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let mut inner = stream.chunks;
+            tokio::spawn(async move {
+                while let Some(item) = inner.recv().await {
+                    if let Ok(ref buf) = item {
+                        runtime::offload::record_runtime_kv_proxied(buf.len() as u64);
+                    }
+                    if tx.send(item).await.is_err() {
+                        return;
+                    }
+                }
+            });
             Ok(runtime::offload::prefill::PageStream {
                 count: stream.count,
                 page_bytes: stream.page_bytes,
                 layout: serde_json::from_slice(&stream.meta).ok(),
                 slots: stream.slots,
-                body: runtime::offload::prefill::Body::Pages(stream.chunks),
+                body: runtime::offload::prefill::Body::Pages(rx),
             })
         })
     }
@@ -124,11 +136,27 @@ fn wire(pages: runtime::offload::prefill::PageStream) -> transport::tcp::Stream 
         .and_then(|layout| serde_json::to_vec(layout).ok())
         .unwrap_or_default();
     let (groups, chunks) = match pages.body {
-        Body::Pages(chunks) => (Vec::new(), chunks),
+        Body::Pages(mut inner) => {
+            let (tx, chunks) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                while let Some(item) = inner.recv().await {
+                    if let Ok(ref buf) = item {
+                        runtime::offload::record_runtime_kv_proxied(buf.len() as u64);
+                    }
+                    if tx.send(item).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            (Vec::new(), chunks)
+        }
         Body::Parts { groups, mut parts } => {
             let (tx, chunks) = tokio::sync::mpsc::channel(4);
             tokio::spawn(async move {
                 while let Some(part) = parts.recv().await {
+                    if let Ok(ref p) = part {
+                        runtime::offload::record_runtime_kv_proxied(p.bytes.len() as u64);
+                    }
                     let chunk = part.map(|part| {
                         transport::tcp::part(part.group, part.first, part.pages, &part.bytes)
                     });
@@ -208,13 +236,14 @@ impl Peer for PeerServer {
             .clone()
             .ok_or("this worker has no kv store")?;
         let started = Instant::now();
-        let bulk = listen().ok_or("this worker serves no bulk link")?;
+        let bulk = listen().unwrap_or_default();
         let pages = runtime::offload::prefill::serve(
             request.domain,
             request.tokens,
             request.from_page,
             request.home,
             from_wire(request.delivery),
+            request.pool,
         )
         .await
         .map_err(|e| format!("{e:#}"))?;
@@ -235,6 +264,8 @@ impl Peer for PeerServer {
                 pages: held.pages,
             }),
             hybrid: pages.hybrid,
+            pool: pages.pool,
+            shard_layouts: pages.shard_layouts,
         })
     }
 
@@ -371,6 +402,7 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
                         from_page,
                         home,
                         delivery: to_wire(delivery),
+                        pool: runtime::offload::pool_addr(),
                     },
                 )
                 .await
@@ -388,6 +420,8 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
                     pages: held.pages,
                 }),
                 hybrid: pages.hybrid,
+                pool: pages.pool,
+                shard_layouts: pages.shard_layouts,
             })
         })
     }

@@ -239,6 +239,13 @@ pub struct CpuBackend {
     max_fire_tokens: u32,
     /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
     slots: BTreeMap<u32, Forward>,
+    /// Physical page IDs currently hydrated in `slots[slot]`.
+    slot_pages: BTreeMap<u32, Vec<u32>>,
+    /// Per-page serialized KV (+ hybrid recurrent) bytes keyed by physical `page_id`
+    /// in canonical [`state::ShardLayout`] order for `Shard -> Pool -> Shard` P/D.
+    kv_page_store: BTreeMap<u32, Vec<u8>>,
+    /// Canonical per-shard layout populated at `Open`.
+    shard_layout: Option<state::ShardLayout>,
     /// Per-`WaveSlot` last staged [`StepControl`].
     wave_controls: BTreeMap<u32, StepControl>,
     /// Logical pages tracked per [`PageKind`].
@@ -274,6 +281,9 @@ impl CpuBackend {
             max_context: 4096,
             max_fire_tokens: 2048,
             slots: BTreeMap::new(),
+            slot_pages: BTreeMap::new(),
+            kv_page_store: BTreeMap::new(),
+            shard_layout: None,
             wave_controls: BTreeMap::new(),
             pages: BTreeMap::new(),
             records: BTreeMap::new(),
@@ -674,6 +684,7 @@ impl Backend for CpuBackend {
         ));
 
         self.trace = Some(plan.request.trace);
+        self.shard_layout = shard_layout.clone();
         self.owns_eta = owns_eta;
         self.pp_stage = plan.coord.pp_stage;
         self.bulk_output_ports.clear();
@@ -690,6 +701,8 @@ impl Backend for CpuBackend {
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
         self.slots.clear();
+        self.slot_pages.clear();
+        self.kv_page_store.clear();
         self.wave_controls.clear();
 
         self.emit(ShardEvent::CapacityChanged {
@@ -796,7 +809,7 @@ impl Backend for CpuBackend {
             supports_pool: false,
             supports_tiers: false,
             supports_weights: false,
-            supports_peers: false,
+            supports_peers: true,
             supports_taps: true,
             supports_vm_memory: true,
             shard_layout,
@@ -986,6 +999,107 @@ impl Backend for CpuBackend {
                 ShardMutation::ResolveStepControl { control, .. } => {
                     results.push(ApplyResult::StepControl(Box::new(control)));
                 }
+                ShardMutation::ExportKvToPool {
+                    pool_addr,
+                    logical_keys,
+                    pages,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let layout = self.shard_layout.clone().ok_or_else(|| {
+                            Error::Invalid("ExportKvToPool before Open (missing shard_layout)".into())
+                        })?;
+                        if logical_keys.len() != pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "ExportKvToPool: {} keys != {} pages",
+                                logical_keys.len(),
+                                pages.len()
+                            )));
+                        }
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
+                        let mut data = Vec::with_capacity(page_bytes * pages.len());
+                        for &p in &pages {
+                            let bytes = self.kv_page_store.get(&p).ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "CpuBackend ExportKvToPool: page {p} not present in shard KV store"
+                                ))
+                            })?;
+                            if bytes.len() != page_bytes {
+                                return Err(Error::Invalid(format!(
+                                    "CpuBackend ExportKvToPool: page {p} has {} B, expected {page_bytes} B",
+                                    bytes.len()
+                                )));
+                            }
+                            data.extend_from_slice(bytes);
+                        }
+                        let transferred = transport::reshard::push_shard_to_pool_sync(
+                            &pool_addr,
+                            &layout,
+                            &logical_keys,
+                            data,
+                        )
+                        .map_err(Error::Device)?;
+                        results.push(ApplyResult::KvExported {
+                            bytes_transferred: transferred,
+                            layout: Box::new(layout),
+                        });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (pool_addr, logical_keys, pages);
+                        return Err(Error::unsupported("cpu", "export_kv_to_pool"));
+                    }
+                }
+                ShardMutation::ImportKvFromPool {
+                    pool_addr,
+                    src_layouts,
+                    logical_keys,
+                    local_pages,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let layout = self.shard_layout.clone().ok_or_else(|| {
+                            Error::Invalid(
+                                "ImportKvFromPool before Open (missing shard_layout)".into(),
+                            )
+                        })?;
+                        if logical_keys.len() != local_pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "ImportKvFromPool: {} keys != {} local_pages",
+                                logical_keys.len(),
+                                local_pages.len()
+                            )));
+                        }
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
+                        let (buf, transferred) =
+                            transport::reshard::fetch_resharded_from_pool_sync(
+                                &pool_addr,
+                                &src_layouts,
+                                &layout,
+                                &logical_keys,
+                            )
+                            .map_err(Error::Device)?;
+                        if buf.len() != page_bytes * local_pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "CpuBackend ImportKvFromPool: resharded {} B != expected {} B",
+                                buf.len(),
+                                page_bytes * local_pages.len()
+                            )));
+                        }
+                        for (idx, &page_id) in local_pages.iter().enumerate() {
+                            let slice = buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec();
+                            self.kv_page_store.insert(page_id, slice);
+                        }
+                        results.push(ApplyResult::KvImported {
+                            bytes_transferred: transferred,
+                        });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                        return Err(Error::unsupported("cpu", "import_kv_from_pool"));
+                    }
+                }
                 _ => {
                     return Err(Error::unsupported("cpu", "apply_mutation"));
                 }
@@ -1107,8 +1221,44 @@ impl Backend for CpuBackend {
                 // Fresh sequence starting at position 0 resets the slot's Forward KV state.
                 if start_pos == 0 && lane.kv.held == 0 {
                     self.slots.remove(&lane.slot);
+                    self.slot_pages.remove(&lane.slot);
                 }
 
+                let lane_pages: &[u32] = lane
+                    .tables
+                    .first()
+                    .map(|(_, ids)| ids.as_slice())
+                    .unwrap_or(&[]);
+                let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
+                let needs_hydrate = start_pos > 0
+                    && !lane_pages.is_empty()
+                    && prefix_pages <= lane_pages.len()
+                    && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
+                        loaded.len() < prefix_pages || loaded[..prefix_pages] != lane_pages[..prefix_pages]
+                    });
+                if needs_hydrate
+                    && let Some(layout) = self.shard_layout.clone()
+                {
+                    let all_present = lane_pages[..prefix_pages]
+                        .iter()
+                        .all(|p| self.kv_page_store.contains_key(p));
+                    if all_present {
+                        self.slots.remove(&lane.slot);
+                        let page_size = self.page_size;
+                        let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
+                            .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
+                            .collect();
+                        let fwd = self.ensure_slot(lane.slot)?;
+                        for (p_idx, bytes) in imported {
+                            fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
+                        }
+                        self.slot_pages
+                            .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
+                    }
+                }
+
+                let page_size = self.page_size.max(1);
+                let layout_opt = self.shard_layout.clone();
                 let fwd = self.ensure_slot(lane.slot)?;
                 tracing::debug!(
                     slot = lane.slot,
@@ -1122,6 +1272,26 @@ impl Backend for CpuBackend {
                 let outs = fwd
                     .step(tokens, start_pos, lane.word)
                     .map_err(Error::Device)?;
+                if !lane_pages.is_empty()
+                    && let Some(layout) = layout_opt
+                {
+                    let end_pos = start_pos.saturating_add(tokens.len() as u32);
+                    let first_p = (start_pos / page_size) as usize;
+                    let last_p = end_pos.div_ceil(page_size) as usize;
+                    let mut exported = Vec::new();
+                    for (p_idx, &page_id) in lane_pages
+                        .iter()
+                        .enumerate()
+                        .skip(first_p)
+                        .take(last_p.saturating_sub(first_p))
+                    {
+                        exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
+                    }
+                    for (page_id, bytes) in exported {
+                        self.kv_page_store.insert(page_id, bytes);
+                    }
+                    self.slot_pages.insert(lane.slot, lane_pages.to_vec());
+                }
                 let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
                     if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {

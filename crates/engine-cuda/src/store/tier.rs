@@ -1129,6 +1129,66 @@ impl Pools {
         )
     }
 
+    /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
+    /// byte order (`NHD`, layers sorted, K plane then V plane per layer).
+    pub fn read_device_kv_bytes(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        pages: &[u32],
+    ) -> Result<Vec<u8>> {
+        self.ensure_kv_pages(pages)?;
+        let all = self.paged_planes();
+        let page_bytes: usize = all
+            .iter()
+            .map(|&(_, b)| usize::try_from(b).unwrap_or(0))
+            .sum();
+        let mut out = vec![0u8; page_bytes * pages.len()];
+        let mut cursor = 0usize;
+        for &d in pages {
+            for &(at, bytes) in &all {
+                let len = usize::try_from(bytes).unwrap_or(0);
+                let on_device = self.plane_span(at, d, bytes)?;
+                crate::device::alloc::copy_d2h_on(stream, on_device, &mut out[cursor..cursor + len])?;
+                cursor += len;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes canonical `ShardLayout` bytes directly into resident device KV pages
+    /// `pages` (`NHD`, layers sorted, K plane then V plane per layer).
+    pub fn write_device_kv_bytes(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        pages: &[u32],
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.ensure_kv_pages(pages)?;
+        let all = self.paged_planes();
+        let page_bytes: usize = all
+            .iter()
+            .map(|&(_, b)| usize::try_from(b).unwrap_or(0))
+            .sum();
+        let expected = page_bytes * pages.len();
+        if bytes.len() != expected {
+            return Err(Fault::Residency(format!(
+                "write_device_kv_bytes: got {} bytes, expected {expected} ({} pages × {page_bytes} B)",
+                bytes.len(),
+                pages.len()
+            )));
+        }
+        let mut cursor = 0usize;
+        for &d in pages {
+            for &(at, plane_bytes) in &all {
+                let len = usize::try_from(plane_bytes).unwrap_or(0);
+                let on_device = self.plane_span(at, d, plane_bytes)?;
+                crate::device::alloc::copy_h2d_on(stream, on_device, &bytes[cursor..cursor + len])?;
+                cursor += len;
+            }
+        }
+        Ok(())
+    }
+
     /// The host kv shelf, with the chunks holding `slots` pinned.
     pub(super) fn host_shelf(&mut self, slots: &[u32]) -> Result<&Shelf> {
         let what = "host kv pages";

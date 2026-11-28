@@ -128,9 +128,15 @@ impl TurnRouter for RouteBackend {
     ) -> std::result::Result<WorkerId, DispatchFail> {
         let router = self.router_for(req);
         let placed: Request;
+        let is_launch = matches!(req.message, client_api::ClientMessage::LaunchProcess { .. });
         let (req, preferred) = match router {
             Some(router) => {
-                let (workers, cluster_props, executors) = router.placement(req);
+                let (workers, cluster_props, mut executors) = router.placement(req);
+                if is_launch && executors.is_empty() {
+                    executors = self
+                        .routing
+                        .select_prefill_executors(req.want_model.as_deref());
+                }
                 placed = Request {
                     cluster_props,
                     executors,
@@ -141,7 +147,18 @@ impl TurnRouter for RouteBackend {
             None => {
                 let located = &self.located.lock().unwrap().workers;
                 let preferred = addressed(req).and_then(|process| located.get(process).copied());
-                (req, preferred.map(Placed::Located))
+                if is_launch && req.executors.is_empty() {
+                    let executors = self
+                        .routing
+                        .select_prefill_executors(req.want_model.as_deref());
+                    placed = Request {
+                        executors,
+                        ..req.clone()
+                    };
+                    (&placed, preferred.map(Placed::Located))
+                } else {
+                    (req, preferred.map(Placed::Located))
+                }
             }
         };
         let worker = match preferred {
