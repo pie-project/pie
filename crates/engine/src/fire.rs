@@ -361,6 +361,13 @@ pub struct Lane {
     /// token loop past its rows stops where the frame does.
     #[serde(default)]
     pub fires_after: Option<u32>,
+    /// The most rows the lane's sequence runs past this fire's: what its
+    /// request may still generate, less what it has read out, this fire's
+    /// included (`None`: not known). A hint: an engine that runs a device
+    /// token loop past a lane's rows runs it no further; the lane may still
+    /// fire more, served as any other.
+    #[serde(default)]
+    pub rows_left: Option<u32>,
     #[serde(default)]
     pub inputs: Vec<InputFeed>,
     /// The lane takes no seat; the state it carries, if any, is the record its fixed table names.

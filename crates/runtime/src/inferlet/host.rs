@@ -32,6 +32,12 @@ impl crate::pipeline::fire::FireContext for ProcessCtx {
         self.add_cached_tokens(rows);
     }
 
+    fn max_tokens(&self) -> Option<u64> {
+        self.props()
+            .get(client_api::props::MAX_TOKENS)
+            .and_then(serde_json::Value::as_u64)
+    }
+
     async fn settle_pipeline_tail(&mut self) -> anyhow::Result<()> {
         crate::inferlet::process::gate::drain_pending_fires(self).await
     }
