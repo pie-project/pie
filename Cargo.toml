@@ -8,6 +8,7 @@ members = [
     "crates/controller",
     "crates/units",
     "crates/gateway",
+    "crates/node",
     "crates/worker",
     "crates/client",
     "crates/transport",
@@ -80,6 +81,7 @@ default-members = [
     "crates/controller",
     "crates/units",
     "crates/gateway",
+    "crates/node",
     "crates/worker",
     "crates/client",
     "crates/transport",
@@ -190,6 +192,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 controller = { path = "crates/controller" }
 gateway = { path = "crates/gateway" }
+node = { path = "crates/node" }
 builtins = { path = "crates/builtins" }
 tar = "0.4"
 flate2 = "1"

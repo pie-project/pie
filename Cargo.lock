@@ -1818,6 +1818,7 @@ name = "engine-cpu"
 version = "0.6.0"
 dependencies = [
  "engine",
+ "libc",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
@@ -3720,6 +3721,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "node"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "fabric",
+ "futures",
+ "ids",
+ "libc",
+ "serde",
+ "tarpc",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4222,6 +4240,7 @@ dependencies = [
  "gateway",
  "ids",
  "libc",
+ "node",
  "pie-client",
  "pie-poem",
  "pie-profile",

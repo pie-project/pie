@@ -1,0 +1,35 @@
+[package]
+name = "node"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Bare-metal Pie Node supervisor: multi-model lifecycle (pie up/ps/memory/down), HostShare accounting, and Linux cgroup v2 pressure reader."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[dependencies]
+anyhow = "1.0"
+fabric = { path = "../fabric", features = ["client", "links"] }
+futures = "0.3.33"
+ids = { path = "../ids" }
+serde = { version = "1.0", features = ["derive"] }
+tarpc = { version = "0.38", features = [
+    "serde-transport",
+    "serde-transport-bincode",
+    "tcp",
+    "unix",
+    "tokio1",
+] }
+tokio = { version = "1.53", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

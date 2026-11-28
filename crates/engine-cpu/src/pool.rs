@@ -15,8 +15,73 @@ use crate::store::Store;
 
 use transport::tcp::{Answer, Key, Pages, Source, Stream, Taken};
 
+/// Host-DRAM page buffer with optional Unix `mlock` page pinning (best-effort
+/// fallback to regular DRAM when `RLIMIT_MEMLOCK` refuses locking).
+struct PinnedBuf {
+    data: Vec<u8>,
+    locked: bool,
+}
+
+impl PinnedBuf {
+    fn from_slice(src: &[u8], pin: bool) -> Self {
+        let data = src.to_vec();
+        let locked = if pin && !data.is_empty() {
+            mlock_slice(&data)
+        } else {
+            false
+        };
+        Self { data, locked }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if self.locked && !self.data.is_empty() {
+            munlock_slice(&self.data);
+            self.locked = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn mlock_slice(data: &[u8]) -> bool {
+    // SAFETY: `data.as_ptr()` and `data.len()` describe a valid live allocation
+    // owned by `PinnedBuf`; `Drop` calls `munlock` before deallocation.
+    unsafe { libc::mlock(data.as_ptr().cast(), data.len()) == 0 }
+}
+
+#[cfg(not(unix))]
+fn mlock_slice(_data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn munlock_slice(data: &[u8]) {
+    // SAFETY: Matches the prior successful `mlock` on the same live buffer.
+    unsafe {
+        let _ = libc::munlock(data.as_ptr().cast(), data.len());
+    }
+}
+
+#[cfg(not(unix))]
+fn munlock_slice(_data: &[u8]) {}
+
 struct Page {
-    bytes: Vec<u8>,
+    bytes: PinnedBuf,
     meta: Arc<Vec<u8>>,
     /// The page's tokens' hashes; empty when it came without them.
     slots: Vec<Key>,
@@ -39,6 +104,7 @@ struct Inner {
     runs: HashMap<Key, Vec<Key>>,
     clock: u64,
     bytes: usize,
+    pinned_bytes: usize,
 }
 
 impl Inner {
@@ -56,6 +122,9 @@ impl Inner {
         if let Some(page) = self.pages.remove(key) {
             self.order.remove(&page.used);
             self.bytes -= page.bytes.len();
+            if page.bytes.is_locked() {
+                self.pinned_bytes -= page.bytes.len();
+            }
         }
     }
 }
@@ -88,6 +157,7 @@ fn decode_runs(mut all: &[u8]) -> Option<Vec<Vec<Key>>> {
 pub struct Pool {
     inner: Arc<Mutex<Inner>>,
     capacity: usize,
+    pinned: bool,
     store: Option<Arc<dyn Store>>,
 }
 
@@ -128,9 +198,20 @@ fn decode(all: &[u8]) -> Option<(Vec<u8>, Vec<Key>, Vec<u8>)> {
 
 impl Pool {
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_pin(capacity, false)
+    }
+
+    /// Creates a host-DRAM pool backed by `mlock`-pinned pages (best-effort
+    /// fallback if OS `RLIMIT_MEMLOCK` rejects locking).
+    pub fn new_pinned(capacity: usize) -> Self {
+        Self::new_with_pin(capacity, true)
+    }
+
+    fn new_with_pin(capacity: usize, pinned: bool) -> Self {
         Self {
             inner: Arc::default(),
             capacity,
+            pinned,
             store: None,
         }
     }
@@ -138,6 +219,15 @@ impl Pool {
     /// A pool that also keeps every page it is sent in `store`, and holds
     /// what the store held, its runs among it.
     pub fn with_store(capacity: usize, store: Arc<dyn Store>) -> Self {
+        Self::with_store_pin(capacity, store, false)
+    }
+
+    /// Pinned-DRAM variant of [`Self::with_store`].
+    pub fn with_store_pinned(capacity: usize, store: Arc<dyn Store>) -> Self {
+        Self::with_store_pin(capacity, store, true)
+    }
+
+    fn with_store_pin(capacity: usize, store: Arc<dyn Store>, pinned: bool) -> Self {
         let runs = match store.get(&[RUNS]).remove(0) {
             Some(blob) => decode_runs(&blob).unwrap_or_else(|| {
                 tracing::warn!("the pool's kept runs do not read; it keeps none");
@@ -155,14 +245,21 @@ impl Pool {
         let pool = Self {
             inner: Arc::new(Mutex::new(inner)),
             capacity,
+            pinned,
             store: Some(store),
         };
         tracing::info!(
             pages = pool.keys().len(),
             runs = pool.runs().len(),
+            pinned,
             "pool opened its store"
         );
         pool
+    }
+
+    /// Bytes currently page-locked (`mlock`) in host DRAM.
+    pub fn pinned_bytes(&self) -> usize {
+        self.inner.lock().unwrap().pinned_bytes
     }
 
     /// Keeps `pages`, those of `keys[from..]`, as [`Self::put`],
@@ -254,12 +351,16 @@ impl Pool {
             }
             inner.clock += 1;
             let used = inner.clock;
-            inner.bytes += bytes.len();
+            let buf = PinnedBuf::from_slice(bytes, self.pinned);
+            inner.bytes += buf.len();
+            if buf.is_locked() {
+                inner.pinned_bytes += buf.len();
+            }
             inner.order.insert(used, *key);
             inner.pages.insert(
                 *key,
                 Page {
-                    bytes: bytes.to_vec(),
+                    bytes: buf,
                     meta: meta.clone(),
                     slots: slots_of(at).to_vec(),
                     used,
@@ -299,7 +400,11 @@ impl Pool {
                 .pages
                 .get(key)
             {
-                Some(page) => (page.meta.clone(), page.slots.clone(), page.bytes.clone()),
+                Some(page) => (
+                    page.meta.clone(),
+                    page.slots.clone(),
+                    page.bytes.as_slice().to_vec(),
+                ),
                 None => {
                     let (meta, slots, bytes) = stored
                         .remove(key)

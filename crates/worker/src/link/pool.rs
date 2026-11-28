@@ -84,7 +84,7 @@ pub enum PoolStore {
 impl PoolStore {
     fn open(self, capacity: usize, agent: &str) -> Result<engine_cpu::Pool> {
         let store: Arc<dyn engine_cpu::Store> = match self {
-            PoolStore::Memory => return Ok(engine_cpu::Pool::new(capacity)),
+            PoolStore::Memory => return Ok(engine_cpu::Pool::new_pinned(capacity)),
             PoolStore::Dir(dir) => Arc::new(
                 engine_cpu::Dir::open(dir.clone())
                     .with_context(|| format!("open the pool's directory {}", dir.display()))?,
@@ -95,7 +95,7 @@ impl PoolStore {
                 prefix,
             } => objects(agent, &plugin, &params, prefix)?,
         };
-        Ok(engine_cpu::Pool::with_store(capacity, store))
+        Ok(engine_cpu::Pool::with_store_pinned(capacity, store))
     }
 }
 

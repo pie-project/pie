@@ -57,6 +57,7 @@ TIERS = {
     # Tier 4: single-model replica runtime
     "runtime": 4,
     # Tier 5: role hosts & CLI binary
+    "node": 5,
     "worker": 5,
     "pie": 5,
 }
