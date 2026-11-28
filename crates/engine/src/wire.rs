@@ -634,7 +634,9 @@ impl StepControl {
             }
             positions.extend_from_slice(&lane.positions);
             if lane.positions.len() < rows as usize {
-                positions.resize(positions.len() + (rows as usize - lane.positions.len()), 0);
+                for i in lane.positions.len()..rows as usize {
+                    positions.push(lane.kv.held.saturating_add(i as u32));
+                }
             }
 
             let held = lane.kv.held;
@@ -870,6 +872,13 @@ pub enum ShardMutation {
     ExpectFire(Step),
     PublishLanded,
     SettleFrame(FrameId),
+    /// Resolve `Stage::Prologue` + `DecodeEnvelope` ports (`Port::EmbedTokens`)
+    /// on the Eta owner (Stage `P-1` Rank 0) ahead of broadcasting a concrete
+    /// [`StepControl`] across `PP x TP` shards.
+    ResolveStepControl {
+        step: Step,
+        control: StepControl,
+    },
 
     // --- Phase 0b Logical VM Pin/Unpin & Budget Contract (§2.4) ---
     AllocPages {
@@ -929,6 +938,7 @@ pub enum ApplyResult {
     WeightUses(WeightUses),
     Reloaded(Reloaded),
     SettledFrame(Vec<FireTicket>),
+    StepControl(Box<StepControl>),
 }
 
 /// Batched acknowledgement returned from `Apply(Vec<ShardMutation>)`.

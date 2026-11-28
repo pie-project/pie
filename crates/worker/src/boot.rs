@@ -59,13 +59,22 @@ pub(crate) fn load_model_engines(
         } else {
             e.tensor_parallel_size as usize
         };
+        let pp_degree = e.pipeline_parallel_size.max(1) as usize;
         let ep_degree = e.expert_parallel_size as usize;
-        let topology = crate::backend::calculate_topology(
-            world_size,
-            if ep_degree > 1 { 1 } else { tp_degree },
-            ep_degree,
-        )
-        .with_context(|| format!("model {:?} topology", m.name))?;
+        #[cfg(feature = "net")]
+        let is_cpu = flavor == Flavor::Cpu;
+        #[cfg(not(feature = "net"))]
+        let is_cpu = false;
+        let topology = if is_cpu {
+            vec![vec![0]]
+        } else {
+            crate::backend::calculate_topology(
+                world_size,
+                if ep_degree > 1 { 1 } else { tp_degree },
+                ep_degree,
+            )
+            .with_context(|| format!("model {:?} topology", m.name))?
+        };
         #[allow(unreachable_patterns)]
         if ep_degree > 1 {
             match flavor {
@@ -83,9 +92,23 @@ pub(crate) fn load_model_engines(
             match flavor {
                 #[cfg(feature = "engine-cuda")]
                 Flavor::Cuda => {}
+                #[cfg(feature = "net")]
+                Flavor::Cpu => {}
                 _ => anyhow::bail!(
                     "model {:?}: tensor_parallel_size={tp_degree} is only \
-                     supported for cuda",
+                     supported for cuda or cpu",
+                    m.name,
+                ),
+            }
+        }
+        #[allow(unreachable_patterns)]
+        if pp_degree > 1 {
+            match flavor {
+                #[cfg(feature = "net")]
+                Flavor::Cpu => {}
+                _ => anyhow::bail!(
+                    "model {:?}: pipeline_parallel_size={pp_degree} is currently \
+                     wired for cpu shards (multi-GPU PP hardware pending)",
                     m.name,
                 ),
             }
@@ -96,7 +119,7 @@ pub(crate) fn load_model_engines(
         let resolved_model = weights::resolve(
             &m.source,
             weights::Want {
-                backend: Some(flavor.as_str()),
+                backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
                 overrides: Some(&m.overrides()?),
             },
             home,
@@ -150,6 +173,22 @@ pub(crate) fn load_model_engines(
             // Other workers read this one's kv in place where the
             // configuration asks for NIXL (a build without it refuses that).
             residency.kv_export = user_cfg.offload.transfer == crate::config::OffloadTransfer::Nixl;
+            #[cfg(feature = "net")]
+            #[allow(irrefutable_let_patterns)]
+            if let EngineOptions::Cpu(opts) = &embedded_base_opts {
+                group_engines.push(crate::backend::create_cpu_shard_group(
+                    opts,
+                    &snapshot_dir,
+                    home,
+                    pp_degree,
+                    tp_degree,
+                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
+                    residency,
+                    e.max_context,
+                    &m.overrides()?,
+                )?);
+                continue;
+            }
             group_engines.push(create_engine_group(
                 user_cfg,
                 residency,

@@ -29,6 +29,8 @@ net = [
     "dep:transport",
     "transport/tcp",
     "dep:engine-cpu",
+    "dep:backend-cpu",
+    "dep:poem-compiler",
     "tokio/full",
 ]
 # `pie serve` in one process: the controller and the gateway beside this worker.
@@ -68,6 +70,8 @@ transport = { path = "../transport", optional = true }
 ids = { path = "../ids" }
 state = { path = "../state" }
 engine-cpu = { path = "../engine-cpu", optional = true }
+backend-cpu = { path = "../backend-cpu", optional = true }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", optional = true }
 client-api = { package = "pie-client-api", path = "../client-api" }
 anyhow = "1.0"
 controller = { path = "../controller", optional = true }

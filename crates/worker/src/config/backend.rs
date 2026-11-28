@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use units::ByteSize;
 
+/// Reference CPU shard engine (`backend-cpu`), supporting `PP x TP` serving
+/// over loopback shards without a GPU.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CpuEngineOptions {
+    /// Optional deterministic seed when serving without a checkpoint weight file.
+    pub seed: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CudaEngineOptions {

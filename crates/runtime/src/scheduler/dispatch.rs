@@ -465,6 +465,7 @@ mod tests {
             host_ops,
             kind: "",
             codegen_backend: None,
+            pp_stages: 1,
         }
     }
 

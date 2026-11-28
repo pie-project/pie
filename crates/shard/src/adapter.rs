@@ -616,6 +616,9 @@ impl EngineBackendAdapter {
                     Ok(ApplyResult::SettledFrame(Vec::new()))
                 }
             }
+            ShardMutation::ResolveStepControl { control, .. } => {
+                Ok(ApplyResult::StepControl(Box::new(control)))
+            }
             ShardMutation::AllocPages { kind, pages } => {
                 let mut vm_events = Vec::new();
                 let res = self

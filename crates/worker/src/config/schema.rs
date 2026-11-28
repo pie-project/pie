@@ -117,6 +117,7 @@ fn options_struct(engine: EngineKind) -> Option<&'static str> {
         EngineKind::Wgpu => Some("WgpuEngineOptions"),
         EngineKind::Xla => Some("XlaEngineOptions"),
         EngineKind::Cerebras => Some("CerebrasEngineOptions"),
+        EngineKind::Cpu => Some("CpuEngineOptions"),
     }
 }
 
@@ -222,6 +223,7 @@ fn default_values(engine: EngineKind) -> toml::Value {
         EngineKind::Wgpu => defaults_of::<crate::config::WgpuEngineOptions>(&empty),
         EngineKind::Xla => defaults_of::<crate::config::XlaEngineOptions>(&empty),
         EngineKind::Cerebras => defaults_of::<crate::config::CerebrasEngineOptions>(&empty),
+        EngineKind::Cpu => defaults_of::<crate::config::CpuEngineOptions>(&empty),
     };
     if let (Some(options), Some(engine_table)) = (
         options,

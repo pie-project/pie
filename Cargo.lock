@@ -293,11 +293,15 @@ dependencies = [
  "checkpoint",
  "engine",
  "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
+ "pie-poem-exec",
  "pie-poem-ir",
  "shard",
+ "tracing",
  "ztensor",
 ]
 
@@ -8286,6 +8290,7 @@ name = "worker"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-cpu",
  "blake3",
  "builtins",
  "checkpoint",
@@ -8308,6 +8313,7 @@ dependencies = [
  "pie-client",
  "pie-client-api",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-poem-ir",
  "reqwest",
  "rmp-serde",

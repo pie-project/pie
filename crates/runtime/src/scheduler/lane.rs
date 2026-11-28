@@ -1829,7 +1829,7 @@ impl Lane {
                 return Err(format!("vm memory flush: {error}"));
             }
             SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
-            let submit_result = engine.submit(&submitted);
+            let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
             // A served step's time, for the grace behind work waits: the
             // submit itself where the engine settles inside it, else from
             // here to its first step's landing.
@@ -2330,6 +2330,10 @@ impl Lane {
                                 Pump::Out => channels.pump_out(engine, instance),
                             },
                         ),
+                        PoolOp::FlushVm => {
+                            crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                                .map(|_| ())
+                        }
                     }
                     .map_err(anyhow::Error::from)
                 });

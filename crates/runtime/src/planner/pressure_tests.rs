@@ -177,3 +177,170 @@ fn a_parked_process_alone_holds_no_launch() {
     assert_eq!(b, 224);
     assert!(b < SATURATED);
 }
+
+#[test]
+fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
+    use crate::inferlet::process::residency::{
+        ProcessResidency, register_residency, unregister_residency,
+    };
+    use crate::store::kv::write::PageCommit;
+    use crate::store::kv::working_set::KvSuspendHandle;
+    use crate::store::vm::{VmTracker, register_tracker};
+
+    let model = crate::store::registry::register_model(16, &[32], &[0]);
+    let engine = 0usize;
+    let stores = crate::store::registry::get(model, engine);
+
+    let tracker = Arc::new(VmTracker::new(64));
+    register_tracker(engine, Arc::clone(&tracker));
+
+    struct LocatedPool {
+        locus: (usize, usize),
+    }
+    impl PoolPort for LocatedPool {
+        fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn> {
+            None
+        }
+        fn drop_disallowed(&self) -> usize {
+            0
+        }
+        fn chunk_stats(&self) -> ChunkStats {
+            ChunkStats {
+                pages: (4, 32),
+                rs: Default::default(),
+            }
+        }
+        fn host_stats(&self) -> (u32, u32) {
+            (32, 32)
+        }
+        fn disk_stats(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn rs_host_stats(&self) -> (RsUnits, RsUnits) {
+            Default::default()
+        }
+        fn reclaim_idle(&self, _: super::pool::IdleShort) -> super::pool::IdleReclaim {
+            Default::default()
+        }
+        fn reclaimable_idle(&self) -> u32 {
+            0
+        }
+        fn idle_below_device(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn suspend_capable(&self) -> bool {
+            true
+        }
+        fn locus(&self) -> (usize, usize) {
+            self.locus
+        }
+        fn reserve_device(&self, _count: u32) -> Option<Vec<PhysicalKvPageId>> {
+            None
+        }
+        fn reserve_device_up_to(&self, _count: u32) -> Vec<PhysicalKvPageId> {
+            Vec::new()
+        }
+        fn release_device(&self, _pages: Vec<PhysicalKvPageId>) {}
+        fn reserve_rs(&self, _need: RsUnits) -> Option<crate::store::rs::RsGrant> {
+            None
+        }
+        fn release_rs(&self, _grant: crate::store::rs::RsGrant) {}
+        fn reclaim_sharing(&self, _working_sets: &[crate::store::rs::RsWorkingSetId]) -> usize {
+            0
+        }
+        fn prepare_sweep(
+            &self,
+            _keep: &HashSet<crate::store::kv::page_table::WorkingSetId>,
+            _room: usize,
+            _order: &[(crate::store::kv::page_table::WorkingSetId, u64)],
+            _wanted: usize,
+        ) -> Option<crate::store::kv::KvResidencyTxn> {
+            None
+        }
+        fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
+            None
+        }
+    }
+
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(LocatedPool {
+        locus: (model, engine),
+    }) as Arc<dyn PoolPort>));
+
+    let alloc_proc = |pid: ProcessId, seq: u64, n_pages: u64| -> (
+        Arc<std::sync::Mutex<ProcessResidency>>,
+        Vec<u32>,
+    ) {
+        let (ws, page_ids) = {
+            let mut kv = stores.kv.lock();
+            let ws = kv.create_working_set();
+            kv.reserve(ws, n_pages).unwrap();
+            let indexes: Vec<u64> = (0..n_pages).collect();
+            let need = kv.write_demand(ws, &indexes).unwrap();
+            let mut granted = kv.reserve_device_pages(need).unwrap();
+            let prepared = kv.prepare_write_reserved(ws, &indexes, &mut granted).unwrap();
+            let ids: Vec<u32> = prepared.targets().iter().map(|t| t.dst().0).collect();
+            let commits: Vec<PageCommit> = (0..n_pages)
+                .map(|_| PageCommit {
+                    token_hashes: Vec::new(),
+                    page_hash: None,
+                })
+                .collect();
+            let s = kv.publish_prepared(prepared, &commits).unwrap();
+            kv.settle(s);
+            (ws, ids)
+        };
+        let mut res = ProcessResidency::default();
+        res.kv_working_sets
+            .insert((model, engine, ws), KvSuspendHandle::detached());
+        let res = Arc::new(std::sync::Mutex::new(res));
+        register_residency(pid, Arc::downgrade(&res));
+        planner.register_with_seq(pid, seq);
+        planner.note_admitted(pid);
+        (res, page_ids)
+    };
+
+    let pid_older = ProcessId::from_u128(1001);
+    let pid_newer = ProcessId::from_u128(1002);
+    let (_hold_old, _old_pages) = alloc_proc(pid_older, 1, 2);
+    let (_hold_new, new_pages) = alloc_proc(pid_newer, 2, 4);
+
+    type PreemptedLog = Arc<std::sync::Mutex<Vec<(ProcessId, Vec<u32>)>>>;
+    let preempted: PreemptedLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&preempted);
+    let p_cb = Arc::clone(&planner);
+    tracker.set_debt_handler(Arc::new(move |debt, _update| {
+        let victims = p_cb.preempt_for_pin_debt(debt);
+        seen.lock().unwrap().extend(victims);
+    }));
+
+    // Active-pin debt: pinned=6 > target=2 -> debt=4 pages -> must preempt pid_newer (4 pages)
+    // and enqueue UnpinPages { mode: Preserve } for all 4 of pid_newer's KV pages!
+    tracker.on_capacity(::engine::CapacityUpdate {
+        target_capacity_pages: 2,
+        pinned_pages: 6,
+        max_fire_tokens: 64,
+        pressure: 0.95,
+        host_room: None,
+    });
+
+    assert_eq!(tracker.active_pin_debt(), 4);
+    let picked = preempted.lock().unwrap().clone();
+    assert_eq!(picked.len(), 1, "exactly one victim covers debt=4");
+    assert_eq!(
+        picked[0].0, pid_newer,
+        "Worker PLEX must preempt lower-priority (newer) process before older process"
+    );
+    let mut got_pages = picked[0].1.clone();
+    got_pages.sort_unstable();
+    let mut exp_pages = new_pages;
+    exp_pages.sort_unstable();
+    assert_eq!(got_pages, exp_pages);
+    assert_eq!(
+        tracker.unpin_preserve_count(),
+        4,
+        "Worker PLEX preemption must queue UnpinPages(Preserve) for all 4 victim pages"
+    );
+
+    unregister_residency(pid_older);
+    unregister_residency(pid_newer);
+}

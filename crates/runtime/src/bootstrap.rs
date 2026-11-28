@@ -938,6 +938,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     host_ops: d.host_ops,
                     kind: "",
                     codegen_backend: None,
+                    pp_stages: 1,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,
@@ -956,12 +957,20 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let _ = engine_count;
     let arena_model_idx =
         crate::store::registry::register_model_with_chunks(kv_page_size as u32, &arena_stores);
-    for (d, tracker) in vm_trackers.into_iter().enumerate() {
+    for (d, tracker) in vm_trackers.iter().enumerate() {
         if let Some(tracker) = tracker {
             let stores = crate::store::registry::get(arena_model_idx, d);
             crate::store::registry::with_kv_lock(&stores.kv, "attach-vm", |kv| {
-                kv.attach_vm_tracker(tracker);
+                kv.attach_vm_tracker(std::sync::Arc::clone(tracker));
             });
+            let kv_ref = std::sync::Arc::clone(&stores.kv);
+            tracker.set_eviction_handler(std::sync::Arc::new(move |kind, pages| {
+                if kind == ::engine::wire::PageKind::Kv {
+                    crate::store::registry::with_kv_lock(&kv_ref, "vm-evict", |kv| {
+                        let _ = kv.on_vm_evicted_pages(pages);
+                    });
+                }
+            }));
         }
     }
     // The worker policy reads tier bytes off the stores' slot pools.
@@ -1007,6 +1016,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             crate::planner::ResidencyPlanner::new(std::sync::Arc::new(pool))
                 .weight_shed(steered.shed_hook()),
         );
+        if let Some(Some(tracker)) = vm_trackers.get(engine)
+            && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
+        {
+            tracker.set_debt_handler(std::sync::Arc::new(move |debt, _update| {
+                let _ = planner.preempt_for_pin_debt(debt);
+            }));
+        }
         governed.push(steered);
     }
     // After the gates and the planner it orders exist.

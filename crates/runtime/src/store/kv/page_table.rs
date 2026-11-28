@@ -1668,6 +1668,32 @@ impl KvPageTable {
         self.device_pages_freed(&self.unused_cache_roots())
     }
 
+    /// Returns true if any owned resident page along `terminal`'s trie path
+    /// matches a shard-evicted page ID in `evicted`.
+    pub fn path_holds_any_device_page(
+        &self,
+        terminal: NodeId,
+        evicted: &HashSet<u32>,
+    ) -> bool {
+        let mut cursor = Some(terminal);
+        while let Some(node_id) = cursor {
+            let Some(node) = self.nodes.get(node_id) else {
+                break;
+            };
+            if let Pages::Owned { backings, .. } = &node.pages {
+                for b in backings {
+                    if let KvPageBacking::Resident(pid) = b
+                        && evicted.contains(&pid.0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            cursor = node.parent;
+        }
+        false
+    }
+
     /// Resident device page IDs held exclusively by idle cache roots (zero live
     /// working sets), used by Phase 0b VM `Pin`/`Unpin` to lazily mark cached
     /// prefix pages `Unpinned(Droppable)`.

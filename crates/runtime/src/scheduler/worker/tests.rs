@@ -190,7 +190,7 @@ fn a_refused_control_tells_its_tracked_completion() {
         },
         &mut controls,
         &mut HashMap::new(),
-        &mut FramePolicy::new(1, 1, 1, None),
+        &mut CohortScheduler::new(1, 1, 1, 1),
         &rollback,
         0,
     );
@@ -272,6 +272,8 @@ fn refused_frame(requests: Vec<Box<PendingRequest>>, chunks: &[u32]) -> PendingL
         rung_rows: fires,
         placement: chunks.to_vec(),
         unfired: frame.steps,
+        wave_slot: ::engine::wire::WaveSlot(0),
+        step_lanes: Vec::new(),
     }
 }
 
@@ -292,7 +294,7 @@ fn refused_batch(fires: &[u64], chunks: &[u32]) -> PendingLaunchBatch {
 fn a_frame_refused_for_placement_goes_again_with_every_lane_it_was_built_with() {
     let engine = 9_998;
     let stats = Arc::new(SchedulerStats::default());
-    let mut policy = FramePolicy::new(1, 64, 4096, None);
+    let mut policy = CohortScheduler::new(1, 1, 64, 4096);
     let (mut held, mut refused_once) = (Vec::new(), HashSet::new());
     let built: Vec<_> = [7, 8, 9].map(refused_request).into_iter().collect();
     // What the build stamps (the fires after it in its frame) aside.
@@ -398,7 +400,7 @@ fn a_frame_refused_for_placement_goes_again_with_every_lane_it_was_built_with() 
     let mut posted = VecDeque::new();
     let (progress, fired) = BatchScheduler::post_frame(
         &mut SlotBuffer::new(),
-        &mut FramePolicy::new(1, 64, 4096, None),
+        &mut CohortScheduler::new(1, 1, 64, 4096),
         &lane,
         &mut replies,
         &mut instances,
@@ -407,6 +409,7 @@ fn a_frame_refused_for_placement_goes_again_with_every_lane_it_was_built_with() 
         16,
         refused_limits(),
         &stats,
+        ::engine::wire::WaveSlot(0),
         &[vec![11, 12]],
     );
     assert!(progress && fired);
@@ -433,7 +436,7 @@ fn a_frame_refused_for_placement_goes_again_with_every_lane_it_was_built_with() 
 fn a_launch_refused_for_placement_is_fired_again_after_the_move_failing_none() {
     let engine = 9_999;
     let stats = Arc::new(SchedulerStats::default());
-    let mut policy = FramePolicy::new(1, 64, 4096, None);
+    let mut policy = CohortScheduler::new(1, 1, 64, 4096);
     let (mut held, mut refused_once) = (Vec::new(), HashSet::new());
     let mut pending = PendingQueue::default();
     let mut flight = VecDeque::from([refused_batch(&[1, 2, 3], &[2057])]);
@@ -563,7 +566,7 @@ fn a_pass_that_only_reorders_lets_the_worker_park() {
             shapes: None,
         },
         &stats,
-        &mut FramePolicy::new(1, 64, 4096, None),
+        &mut CohortScheduler::new(1, 1, 64, 4096),
         &mut ScanCache::default(),
         &mut SlotBuffer::new(),
         false,
@@ -703,6 +706,7 @@ fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
     for token in [7_u64, 8] {
         let answer_rx = lane.fire(
             crate::engine::FrameFire {
+                wave_slot: 0,
                 steps: vec![crate::engine::StepFire {
                     fire_stamps: Vec::new(),
                     lane_sets: Vec::new(),
@@ -926,6 +930,7 @@ fn a_retryable_refusal_past_admission_fails_by_name_instead_of_replaying() {
 
     let answer_rx = lane.fire(
         crate::engine::FrameFire {
+            wave_slot: 0,
             steps: vec![crate::engine::StepFire {
                 fire_stamps: Vec::new(),
                 lane_sets: Vec::new(),
@@ -1203,6 +1208,7 @@ fn step_of(
         .collect();
     let instance = |lane: u32| ::engine::InstanceId(instances[lane as usize]);
     let fire = crate::engine::FrameFire {
+        wave_slot: 0,
         steps: vec![crate::engine::StepFire {
             fire_stamps: Vec::new(),
             lane_sets: Vec::new(),

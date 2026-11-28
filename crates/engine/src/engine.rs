@@ -304,6 +304,13 @@ pub trait Engine: Send {
         crate::live::Live::armed()
     }
 
+    /// Pipeline-parallel stage count (`P >= 1`; `1` for non-pipelined replicas).
+    /// Tells the runtime scheduler how many `W = pp_stages` wait-all cohorts
+    /// and `WaveSlot`s to schedule concurrently.
+    fn pp_stages(&self) -> u32 {
+        1
+    }
+
     fn bind_thread(&mut self) -> Result<()> {
         Ok(())
     }
@@ -342,6 +349,12 @@ pub trait Engine: Send {
     /// [`FrameTicket::refused`]. The runtime fails those lanes' fires alone
     /// and submits what is left again.
     fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket>;
+
+    /// Submits a frame stamped with its scheduled pipeline `wave_slot` (`0` for `P = 1`).
+    fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
+        let _ = wave_slot;
+        self.submit(frame)
+    }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()>;
 

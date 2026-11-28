@@ -3,7 +3,7 @@ pub mod flavor;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(any(feature = "engine-cuda", feature = "net"))]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
 
@@ -21,6 +21,8 @@ use crate::backend::flavor::Flavor;
 use crate::config;
 #[cfg(feature = "cerebras")]
 use crate::config::CerebrasEngineOptions;
+#[cfg(feature = "net")]
+use crate::config::CpuEngineOptions;
 #[cfg(feature = "engine-cuda")]
 use crate::config::CudaEngineOptions;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
@@ -46,6 +48,8 @@ pub enum EngineOptions {
     Xla(XlaEngineOptions),
     #[cfg(feature = "cerebras")]
     Cerebras(CerebrasEngineOptions),
+    #[cfg(feature = "net")]
+    Cpu(CpuEngineOptions),
 }
 
 pub use engine::Capabilities as EngineCapabilities;
@@ -531,6 +535,7 @@ pub(crate) fn create_engine_backend(
             feature = "wgpu",
             feature = "xla",
             feature = "cerebras",
+            feature = "net",
             all(feature = "metal", target_vendor = "apple")
         )))]
         _ => unreachable!("`EngineOptions` has no variants in this build"),
@@ -712,6 +717,20 @@ pub(crate) fn create_engine_backend(
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
             (backend, budgets, poem_ir::Platform::Cerebras)
         }
+        #[cfg(feature = "net")]
+        EngineOptions::Cpu(opts) => {
+            return create_cpu_shard_group(
+                opts,
+                snapshot_dir,
+                home,
+                1,
+                1,
+                frames_in_flight,
+                residency,
+                max_context,
+                overrides,
+            );
+        }
     };
     #[cfg_attr(
         not(feature = "engine-cuda"),
@@ -731,8 +750,8 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    backend = Box::new(shard::Shard::local(Box::new(
-        shard::EngineBackendAdapter::from_box(backend),
+    backend = Box::new(shard::group::ShardGroup::solo(shard::Shard::local(
+        Box::new(shard::EngineBackendAdapter::from_box(backend)),
     )));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
@@ -752,6 +771,202 @@ pub(crate) fn create_engine_backend(
         snapshot_dir: snapshot_dir.to_path_buf(),
         disk_kv_dir,
         backend,
+    })
+}
+
+/// Opens a `PP x TP` CPU [`shard::group::ShardGroup`] over `backend-cpu` loopback
+/// shards for real end-to-end serving (Phase 2 Track D).
+#[cfg(feature = "net")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_cpu_shard_group(
+    opts: &CpuEngineOptions,
+    snapshot_dir: &Path,
+    home: &Path,
+    pp_degree: usize,
+    tp_degree: usize,
+    frames_in_flight: u8,
+    residency: engine::Residency,
+    max_context: Option<u32>,
+    overrides: &runtime::engine::load::Overrides,
+) -> Result<GroupEngine> {
+    use std::collections::BTreeMap;
+
+    use engine::wire::{
+        MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
+    };
+    use engine_cpu::exchange::MeshComm;
+    use poem_compiler::project::{MeshPlan, project_all_stages};
+
+    let cache_dir = &crate::disk::engine_cache_dir(home);
+    validate_snapshot_dir(snapshot_dir)?;
+
+    let pp = u32::try_from(pp_degree.max(1)).context("pp_degree fits u32")?;
+    let tp = u32::try_from(tp_degree.max(1)).context("tp_degree fits u32")?;
+    let defaults = engine::Budgets::default();
+    let page_size = defaults.page_size;
+    let budgets = engine::Budgets {
+        max_lanes: 16,
+        max_tokens: 512,
+        buckets: vec![1, 16, 64, 256, 512],
+        max_adapters: 0,
+        page_size,
+        max_context: max_context
+            .filter(|&len| len > 0)
+            .unwrap_or(2048)
+            .max(page_size),
+        context_declared: false,
+        slots: 16,
+        max_patches: None,
+        max_images: None,
+        max_voxels: None,
+        max_clips: None,
+    };
+
+    let base_request = load_request(
+        snapshot_dir,
+        cache_dir,
+        budgets,
+        residency,
+        poem_ir::Platform::Cuda,
+        frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+        overrides,
+    )?;
+    let deployment = base_request.trace.name.clone();
+    let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
+    let (whole_classes, whole_inputs) =
+        backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets);
+    let whole_facts = base_request.trace.facts.clone();
+
+    let (stage_traces, stages_plan) = if pp == 1 && tp == 1 {
+        let mut traces = BTreeMap::new();
+        traces.insert((0u32, 0u32), base_request.trace.clone());
+        let stages = vec![StageAssignment {
+            pp_stage: 0,
+            tp_size: 1,
+            layer_start: 0,
+            layer_end: 1,
+            shard_ids: vec![0],
+            backend_kind: "cpu".into(),
+        }];
+        (traces, stages)
+    } else {
+        let mesh_plan = MeshPlan::new(pp, tp, 1);
+        let projected = project_all_stages(&base_request.trace, &mesh_plan)
+            .map_err(|e| anyhow!("project_all_stages(pp={pp}, tp={tp}): {e}"))?;
+        let mut traces = BTreeMap::new();
+        let mut stages = Vec::with_capacity(pp as usize);
+        for s in 0..pp {
+            let shard_ids: Vec<u32> = (0..tp).map(|t| s * tp + t).collect();
+            let ps = projected
+                .iter()
+                .find(|p| p.stage.pp_stage == s)
+                .ok_or_else(|| anyhow!("missing projected trace for stage {s}"))?;
+            let layer_start = ps.stage.layer_start;
+            let layer_end = ps.stage.layer_end;
+            for t in 0..tp {
+                traces.insert((s, t), ps.trace.clone());
+            }
+            stages.push(StageAssignment {
+                pp_stage: s,
+                tp_size: tp,
+                layer_start,
+                layer_end,
+                shard_ids,
+                backend_kind: "cpu".into(),
+            });
+        }
+        (traces, stages)
+    };
+
+    let grid = (pp > 1 || tp > 1).then(|| MeshComm::build_grid(pp as usize, tp as usize, 1));
+    let mut shards = BTreeMap::new();
+    let mut shard_plans = BTreeMap::new();
+
+    for s in 0..pp {
+        for t in 0..tp {
+            let shard_id = s * tp + t;
+            let trace = stage_traces
+                .get(&(s, t))
+                .expect("stage trace present")
+                .clone();
+            let coord = ShardCoord {
+                dp_rank: 0,
+                ep_rank: 0,
+                ep_size: 1,
+                pp_stage: s,
+                pp_size: pp,
+                tp_rank: t,
+                tp_size: tp,
+            };
+            let mut req = base_request.clone();
+            req.trace = trace;
+            shard_plans.insert(
+                shard_id,
+                ShardLoadPlan {
+                    handshake: ShardHandshake::default(),
+                    coord,
+                    request: req,
+                    comm: Default::default(),
+                    global_analysis: global_analysis.clone(),
+                },
+            );
+            let cpu = match (&opts.seed, &grid) {
+                (Some(seed), Some(g)) => backend_cpu::CpuBackend::with_mesh(
+                    backend_cpu::deterministic_weights(*seed),
+                    g[&(s as usize, t as usize, 0)].clone(),
+                ),
+                (Some(seed), None) => backend_cpu::CpuBackend::deterministic(*seed),
+                (None, Some(g)) => backend_cpu::CpuBackend::from_checkpoint_with_mesh(
+                    g[&(s as usize, t as usize, 0)].clone(),
+                ),
+                (None, None) => backend_cpu::CpuBackend::from_checkpoint(),
+            };
+            shards.insert(shard_id, shard::Shard::loopback(Box::new(cpu)));
+        }
+    }
+
+    let plan = ShardGroupPlan {
+        replica_id: 0,
+        mesh: MeshDims {
+            dp: 1,
+            ep: 1,
+            pp,
+            tp,
+        },
+        stages: stages_plan,
+        wave_depth: pp,
+        comm: Default::default(),
+    };
+    let group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+        .map_err(|e| anyhow!("ShardGroup::open(cpu pp={pp} tp={tp}): {e}"))?;
+    let mut loaded = group
+        .loaded()
+        .ok_or_else(|| anyhow!("ShardGroup::open(cpu) produced no Loaded facts"))?;
+    // Preserve whole-model deployment identity and classification/input metadata
+    // across PP stages so `runtime` admits identical requests regardless of `P x T`.
+    loaded.facts.trace_name = deployment.clone();
+    loaded.caps.facts = whole_facts;
+    loaded.caps.classes = whole_classes;
+    loaded.caps.inputs = whole_inputs;
+    let step_facts = engine::StepFacts::of(
+        &loaded.caps.chunks,
+        loaded.caps.limits.max_lanes,
+        loaded.caps.limits.max_tokens,
+        0,
+        engine::Attachments::served(false, !loaded.caps.inputs.is_empty(), false),
+    );
+    loaded.caps.steps = engine::StatedSteps {
+        shapes: engine::StepShapes::of(&base_request.steps, &step_facts),
+        eager: Vec::new(),
+    };
+
+    Ok(GroupEngine {
+        deployment,
+        caps: loaded.caps,
+        facts: loaded.facts,
+        snapshot_dir: snapshot_dir.to_path_buf(),
+        disk_kv_dir: None,
+        backend: Box::new(group),
     })
 }
 
@@ -970,6 +1185,11 @@ pub(crate) fn build_options(e: &config::EngineConfig, flavor: Flavor) -> Result<
         Flavor::Cerebras => {
             let c: CerebrasEngineOptions = e.options_as()?;
             Ok(EngineOptions::Cerebras(c))
+        }
+        #[cfg(feature = "net")]
+        Flavor::Cpu => {
+            let c: CpuEngineOptions = e.options_as()?;
+            Ok(EngineOptions::Cpu(c))
         }
     }
 }

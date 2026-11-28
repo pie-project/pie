@@ -285,11 +285,15 @@ impl Shard {
             .ok_or_else(|| Error::Invalid("empty ApplyAck from shard".into()))
     }
 
-    fn page_size(&self) -> u32 {
+    pub(crate) fn page_size(&self) -> u32 {
         self.facts
             .as_ref()
             .map(|f| f.page_size.max(1))
             .unwrap_or(16)
+    }
+
+    pub(crate) fn take_pending_inbound(&self) -> Vec<(InstanceId, u32, Vec<u8>)> {
+        std::mem::take(&mut *self.pending_inbound.lock().unwrap())
     }
 }
 

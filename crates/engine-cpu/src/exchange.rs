@@ -106,9 +106,10 @@ impl P2pPipe {
         Arc::new(Self::default())
     }
 
-    /// Sends `payload` on `tag` (non-blocking).
+    /// Sends `payload` on `tag` (non-blocking), clearing any prior wave abort latch.
     pub fn send(&self, tag: u32, payload: P2pPayload) {
         let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        guard.aborted = None;
         guard.queues.entry(tag).or_default().push_back(payload);
         self.ready.notify_all();
     }
@@ -118,6 +119,25 @@ impl P2pPipe {
         let mut guard = self.state.lock().expect("P2pPipe poisoned");
         guard.aborted = Some(reason.into());
         self.ready.notify_all();
+    }
+
+    /// Consumes and discards one stale activation from an upstream stage whose wave
+    /// faulted on this stage before `recv`, preventing subsequent healthy waves from
+    /// reading the faulted wave's payload.
+    pub fn discard_one(&self) {
+        let mut guard = self.state.lock().expect("P2pPipe poisoned");
+        loop {
+            for queue in guard.queues.values_mut() {
+                if queue.pop_front().is_some() {
+                    return;
+                }
+            }
+            if guard.aborted.is_some() {
+                guard.aborted = None;
+                return;
+            }
+            guard = self.ready.wait(guard).expect("P2pPipe poisoned");
+        }
     }
 
     /// Receives the next FIFO payload on `tag`, blocking until sent or aborted.
@@ -269,11 +289,17 @@ impl MeshComm {
         }
     }
 
-    /// Aborts all outgoing P2P pipes owned by this rank when a mid-stage fault occurs.
+    /// Aborts all outgoing P2P pipes owned by this rank when a mid-stage fault occurs,
+    /// and discards any stale activation from the faulted wave on incoming P2P pipes.
     pub fn abort_outgoing(&self, reason: &str) {
         for ep in self.endpoints.values() {
             if let CommEndpoint::P2pSend(pipe) = ep {
                 pipe.abort(reason);
+            }
+        }
+        for ep in self.endpoints.values() {
+            if let CommEndpoint::P2pRecv(pipe) = ep {
+                pipe.discard_one();
             }
         }
     }

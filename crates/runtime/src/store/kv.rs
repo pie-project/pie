@@ -3017,6 +3017,31 @@ impl KvStore {
         );
     }
 
+    /// Invalidates any idle prefix-cache entries holding pages autonomously
+    /// evicted by a shard (`ShardEvent::EvictedDroppable`), so future requests
+    /// see a clean miss and re-prefill instead of hitting stale shard pages.
+    pub fn on_vm_evicted_pages(&mut self, pages: &[u32]) -> usize {
+        if pages.is_empty() || self.cache.is_empty() {
+            return 0;
+        }
+        let evicted: HashSet<u32> = pages.iter().copied().collect();
+        let keys: Vec<u64> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| {
+                self.table
+                    .path_holds_any_device_page(entry.path.terminal, &evicted)
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return 0;
+        }
+        let freed = self.drop_entries(keys, By::Host);
+        self.retire_idle();
+        freed
+    }
+
     pub fn release_working_set(&mut self, ws: WorkingSetId, epoch: u64) {
         // Its fires through `epoch` may still read what its path holds,
         // whatever stays cached of it.

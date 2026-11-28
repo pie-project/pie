@@ -73,6 +73,14 @@ struct ServeArgs {
     /// is stored. Vulkan, wgpu, and a one-device cuda engine (CUDA or ROCm).
     #[arg(long)]
     no_measure: bool,
+
+    /// Pipeline-parallel stage count (`P >= 1`), overriding `[engine] pipeline_parallel_size`.
+    #[arg(long, value_name = "P")]
+    pp: Option<u32>,
+
+    /// Tensor-parallel rank count (`T >= 1`), overriding `[engine] tensor_parallel_size`.
+    #[arg(long, value_name = "T")]
+    tp: Option<u32>,
 }
 
 #[cfg(unix)]
@@ -146,7 +154,7 @@ async fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
 
     if let Command::Serve(args) = &cli.command {
-        return serve(cli.global, cli.diag.as_deref(), args.no_measure).await;
+        return serve(cli.global, cli.diag.as_deref(), args).await;
     }
 
     pie::daemon::init_command(&cli.global);
@@ -187,7 +195,7 @@ async fn run() -> anyhow::Result<ExitCode> {
 async fn serve(
     global: pie::args::GlobalArgs,
     diag: Option<&str>,
-    no_measure: bool,
+    args: &ServeArgs,
 ) -> anyhow::Result<ExitCode> {
     let ctx = pie::daemon::init(
         pie::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
@@ -198,8 +206,17 @@ async fn serve(
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
-    if no_measure {
+    if args.no_measure {
         worker.skip_measuring()?;
+    }
+    if let Some(pp) = args.pp {
+        worker.engine.pipeline_parallel_size = pp;
+    }
+    if let Some(tp) = args.tp {
+        worker.engine.tensor_parallel_size = tp;
+    }
+    if args.pp.is_some() || args.tp.is_some() {
+        worker.validate()?;
     }
     let handle =
         worker::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())

@@ -16,7 +16,8 @@ use anyhow::{Result, anyhow};
 
 use super::ControlCompletion;
 use super::batch::{self, AdmissionLimits};
-use super::frame::{self, FramePlan, FramePolicy, FrameStamp};
+use super::cohort::{CohortScheduler, StepKind};
+use super::frame::{self, FramePlan, FrameStamp};
 use super::stats::{self, SchedulerStats};
 
 use super::lane::{ControlReplyRx, Lane, LaneCommit, LaunchReplyRx, LaunchResult};
@@ -384,6 +385,10 @@ pub(crate) enum PoolOp {
     /// the first chunk they place apart. What a refused evacuation is
     /// checked by, the engine's word that nothing moved not taken on trust.
     CheckTable(Vec<u32>),
+    /// Flush queued logical VM mutations (`VmTracker::flush_pending_ops`),
+    /// e.g. `UnpinPages { mode: Preserve }` queued by Worker PLEX active-pin
+    /// debt preemption when no immediate `Fire` is pending.
+    FlushVm,
 }
 
 impl PoolOp {
@@ -399,6 +404,7 @@ impl PoolOp {
             Self::Rebind(_) => "rebind",
             Self::SettleCopies => "settle copies (waits every copy landed)",
             Self::CheckTable(_) => "check chunk table",
+            Self::FlushVm => "flush vm ops",
         }
     }
 }
@@ -808,6 +814,10 @@ struct PendingLaunchBatch {
     /// Refused so, its steps as the engine was handed them: the lanes its
     /// requests go again by (`batch::restore_lanes`).
     unfired: Vec<crate::engine::StepFire>,
+    /// Pipeline wave slot (`WaveSlot(0)` when `P = 1`, `0..W` when `P > 1`).
+    wave_slot: ::engine::wire::WaveSlot,
+    /// Per-lane step classification carried for `CohortScheduler` settlement/fault tracking.
+    step_lanes: Vec<(ProcessId, StepKind)>,
 }
 
 /// Fires of a batch the engine refused for where state lies, held until
@@ -1173,6 +1183,17 @@ impl BatchScheduler {
         limits: SchedulerLimits,
         frame_size: usize,
     ) -> Self {
+        Self::new_with_pp(engine_id, engine_idx, page_size, limits, frame_size, 1)
+    }
+
+    pub fn new_with_pp(
+        engine_id: EngineId,
+        engine_idx: usize,
+        page_size: u32,
+        limits: SchedulerLimits,
+        frame_size: usize,
+        pp_stages: u32,
+    ) -> Self {
         let (tx, rx) = sched_channel();
         let stats = Arc::new(SchedulerStats::default());
         let handle = SchedulerHandle {
@@ -1204,6 +1225,7 @@ impl BatchScheduler {
                     limits,
                     stats_for_loop,
                     frame_size,
+                    pp_stages,
                 ));
             })
             .expect("spawn pie-sched thread");
@@ -1228,6 +1250,7 @@ impl BatchScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         engine_id: EngineId,
         mut rx: SchedRx,
@@ -1236,6 +1259,7 @@ impl BatchScheduler {
         limits: SchedulerLimits,
         stats: Arc<SchedulerStats>,
         frame_size: usize,
+        pp_stages: u32,
     ) {
         let engine = crate::engine::take_engine_backend(engine_id).ok();
         let mut lane = Lane::spawn(engine_id, engine, Arc::clone(&stats));
@@ -1252,13 +1276,14 @@ impl BatchScheduler {
         let mut row_count = RowCount::default();
         let mut in_flight_control = InFlightControls::default();
         let mut stopping = false;
-        let mut frame_policy = FramePolicy::new(
+        let mut frame_policy = CohortScheduler::with_stats(
+            pp_stages,
             frame_size,
             limits.max_forward_requests,
             limits.max_forward_tokens,
+            limits.max_readouts,
             Some(Arc::clone(&stats)),
-        )
-        .with_max_wave_readouts(limits.max_readouts);
+        );
         frame_policy
             .preload_free_slots(crate::inferlet::process::execution_slot_capacity().unwrap_or(0));
         let mut stall_since: Option<crate::rt::Instant> = None;

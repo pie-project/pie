@@ -449,6 +449,12 @@ impl SchedulerHandle {
             .await?
     }
 
+    /// Fire-and-forget control op on the engine lane (used for async VM debt flushes).
+    pub(crate) fn pool_nonblocking(&self, op: PoolOp) {
+        let (response, _receiver) = tokio::sync::oneshot::channel();
+        let _ = self.send(SchedulerItem::Pool { op, response });
+    }
+
     pub fn close_instance(&self, id: ::engine::InstanceId, pacing_wait_id: u64) -> Result<()> {
         self.send(SchedulerItem::CloseInstance { id, pacing_wait_id })
     }

@@ -1658,6 +1658,7 @@ fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
         EngineKind::Wgpu => Platform::Wgpu,
         EngineKind::Xla => Platform::Xla,
         EngineKind::Cerebras => Platform::Cerebras,
+        EngineKind::Cpu => Platform::Cuda,
     }))
 }
 

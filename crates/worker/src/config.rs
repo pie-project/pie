@@ -11,8 +11,8 @@ pub mod backend;
 pub mod schema;
 
 pub use backend::{
-    CerebrasEngineOptions, CudaEngineOptions, MetalEngineOptions, VulkanEngineOptions,
-    WgpuEngineOptions, XlaEngineOptions,
+    CerebrasEngineOptions, CpuEngineOptions, CudaEngineOptions, MetalEngineOptions,
+    VulkanEngineOptions, WgpuEngineOptions, XlaEngineOptions,
 };
 pub use units::{ByteSize, Duration};
 
@@ -817,6 +817,9 @@ pub struct EngineConfig {
     /// Ranks the model is sharded across. Must divide the device list.
     #[serde(default = "default_tp_size")]
     pub tensor_parallel_size: u32,
+    /// Pipeline stages the model is partitioned across (`P >= 1`).
+    #[serde(default = "default_pp_size")]
+    pub pipeline_parallel_size: u32,
     /// Ranks a MoE model's routed experts spread across, each rank one
     /// device running its own requests (attention data-parallel, experts
     /// expert-parallel). Must equal the device list; tensor parallelism
@@ -1021,12 +1024,20 @@ impl EngineConfig {
             self.max_context != Some(0),
             "engine.max_context = 0 holds no sequence; omit it for the model's own context"
         );
+        ensure!(
+            self.pipeline_parallel_size >= 1,
+            "engine.pipeline_parallel_size must be >= 1"
+        );
         self.memory.validate()?;
         ensure!(
             self.measure
                 || matches!(
                     self.kind,
-                    EngineKind::Vulkan | EngineKind::Wgpu | EngineKind::Metal | EngineKind::Xla
+                    EngineKind::Vulkan
+                        | EngineKind::Wgpu
+                        | EngineKind::Metal
+                        | EngineKind::Xla
+                        | EngineKind::Cpu
                 )
                 || (self.kind == EngineKind::Cuda && self.device.len() == 1),
             "engine.measure = false skips the measurements a load takes on the vulkan, wgpu, \
@@ -1060,6 +1071,9 @@ impl EngineConfig {
                 self.options_as::<XlaEngineOptions>()?;
             }
             EngineKind::Cerebras => self.options_as::<CerebrasEngineOptions>()?.validate()?,
+            EngineKind::Cpu => {
+                self.options_as::<CpuEngineOptions>()?;
+            }
         }
         Ok(())
     }
@@ -1086,6 +1100,8 @@ pub enum EngineKind {
     Xla,
     /// The Cerebras shell: the fabric simulator or a CS system reached by cmaddr.
     Cerebras,
+    /// Reference CPU shard engine (`backend-cpu`) supporting `PP x TP` serving.
+    Cpu,
 }
 
 impl EngineKind {
@@ -1097,11 +1113,15 @@ impl EngineKind {
             EngineKind::Wgpu => "wgpu",
             EngineKind::Xla => "xla",
             EngineKind::Cerebras => "cerebras",
+            EngineKind::Cpu => "cpu",
         }
     }
 }
 
 fn default_tp_size() -> u32 {
+    1
+}
+fn default_pp_size() -> u32 {
     1
 }
 fn default_measure() -> bool {

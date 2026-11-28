@@ -1,13 +1,22 @@
-//! Runtime-side logical VM `Pin`/`Unpin` tracker (Phase 0b / Rev 7 §2.4).
+//! Runtime-side logical VM `Pin`/`Unpin` tracker & active-pin debt bridge
+//! (Phase 0b / Phase 2 Track D / Rev 7 §2.4).
 //!
 //! When an engine exposes [`engine::VmMemory`], `VmTracker` records logical page
 //! and record allocations, lazy `Unpin(Droppable)` idle prefix transitions,
-//! on-demand `Pin` hits, and frees from [`crate::store::chunks::ShapePool`] and
-//! [`crate::store::kv::KvStore`] in **exact chronological order**, then flushes
-//! them in **one coalesced `apply_vm_batch`** right before `Engine::submit`.
+//! preemption `Unpin(Preserve)` transitions, on-demand `Pin` hits, and frees
+//! from [`crate::store::chunks::ShapePool`] and [`crate::store::kv::KvStore`]
+//! in **exact chronological order**, then flushes them in **one coalesced
+//! `apply_vm_batch`** right before `Engine::submit`.
 //!
-//! Steady-state decode steps with no page deltas take a single relaxed atomic
-//! check (~2 ns, zero mutex locks, zero RPCs).
+//! - `ShardEvent::EvictedDroppable` invokes the registered eviction handler
+//!   (`KvStore::on_vm_evicted_pages`) so stale prefix-cache entries are
+//!   immediately invalidated and subsequent hits re-prefill cleanly.
+//! - `ShardEvent::CapacityChanged` with `pinned_pages > target_capacity_pages`
+//!   (active-pin debt) invokes the registered debt handler
+//!   (`ResidencyPlanner::preempt_for_pin_debt`), selecting Worker PLEX victims
+//!   and issuing `UnpinPages { mode: UnpinMode::Preserve }` / `UnpinRecords`.
+//! - Steady-state decode steps with no page deltas take a single relaxed atomic
+//!   check (~2 ns, zero mutex locks, zero RPCs).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,6 +24,12 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use engine::wire::{PageKind, ShardMutation, UnpinMode};
 use engine::{CapacityUpdate, Engine, FrameSubmission, Result};
+
+/// Callback invoked whenever a shard autonomously drops `Unpinned(Droppable)` pages.
+pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
+
+/// Callback invoked whenever `pinned_pages > target_capacity_pages` (active-pin debt).
+pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
 /// Logical resource kind tracked by a [`crate::store::chunks::ShapePool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +42,7 @@ pub enum VmKind {
 struct VmDelta {
     /// Causally ordered, adjacently coalesced mutations waiting for flush.
     ops: Vec<ShardMutation>,
-    /// Logical KV pages currently unpinned (`Droppable`) in the shard's `VmPool`.
+    /// Logical KV pages currently unpinned (`Droppable` or `Preserve`) in the shard's `VmPool`.
     idle_unpinned_kv: HashSet<u32>,
     /// Logical KV pages autonomously evicted by the shard (`EvictedDroppable`).
     evicted_kv: Vec<u32>,
@@ -43,8 +58,8 @@ impl std::fmt::Debug for VmDelta {
     }
 }
 
-/// Per-engine logical VM tracker bridging `KvStore`/`ShapePool` with `Engine::vm_memory()`.
-#[derive(Debug)]
+/// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
+/// with `Engine::vm_memory()`.
 pub struct VmTracker {
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
@@ -53,11 +68,25 @@ pub struct VmTracker {
     pinned_pages: AtomicU32,
     alloc_ops: AtomicU64,
     unpin_ops: AtomicU64,
+    unpin_preserve_ops: AtomicU64,
     pin_ops: AtomicU64,
     free_ops: AtomicU64,
     ensure_ops: AtomicU64,
     flushed_batches: AtomicU64,
     delta: Mutex<VmDelta>,
+    eviction_handler: Mutex<Option<VmEvictionHandler>>,
+    debt_handler: Mutex<Option<VmDebtHandler>>,
+}
+
+impl std::fmt::Debug for VmTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmTracker")
+            .field("target_capacity_pages", &self.target_capacity_pages.load(Ordering::Relaxed))
+            .field("pinned_pages", &self.pinned_pages.load(Ordering::Relaxed))
+            .field("max_fire_tokens", &self.max_fire_tokens.load(Ordering::Relaxed))
+            .field("flushed_batches", &self.flushed_batches.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl Default for VmTracker {
@@ -77,12 +106,43 @@ impl VmTracker {
             pinned_pages: AtomicU32::new(0),
             alloc_ops: AtomicU64::new(0),
             unpin_ops: AtomicU64::new(0),
+            unpin_preserve_ops: AtomicU64::new(0),
             pin_ops: AtomicU64::new(0),
             free_ops: AtomicU64::new(0),
             ensure_ops: AtomicU64::new(0),
             flushed_batches: AtomicU64::new(0),
             delta: Mutex::new(VmDelta::default()),
+            eviction_handler: Mutex::new(None),
+            debt_handler: Mutex::new(None),
         }
+    }
+
+    /// Registers a handler notified on every `EvictedDroppable` event (invalidates `KvStore` cache).
+    pub fn set_eviction_handler(&self, handler: VmEvictionHandler) {
+        *self.eviction_handler.lock().unwrap() = Some(handler);
+    }
+
+    /// Registers a handler notified when `pinned_pages > target_capacity_pages` (Worker PLEX preemption).
+    pub fn set_debt_handler(&self, handler: VmDebtHandler) {
+        *self.debt_handler.lock().unwrap() = Some(handler);
+    }
+
+    /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
+    #[must_use]
+    pub fn active_pin_debt(&self) -> u32 {
+        let target = self.target_capacity_pages.load(Ordering::Acquire);
+        if target == 0 {
+            return 0;
+        }
+        self.pinned_pages
+            .load(Ordering::Acquire)
+            .saturating_sub(target)
+    }
+
+    /// Count of logical pages queued/flushed with `UnpinMode::Preserve`.
+    #[must_use]
+    pub fn unpin_preserve_count(&self) -> u64 {
+        self.unpin_preserve_ops.load(Ordering::Relaxed)
     }
 
     pub fn note_alloc(&self, kind: VmKind, ids: &[u32]) {
@@ -170,12 +230,20 @@ impl VmTracker {
         let mut d = self.delta.lock().unwrap();
         let mut newly_unpinned = Vec::new();
         for &id in ids {
-            if kind == PageKind::Kv && !d.idle_unpinned_kv.insert(id) {
-                continue;
+            if kind == PageKind::Kv {
+                // `Preserve` must always emit even if previously tracked, so swap-out runs.
+                let inserted = d.idle_unpinned_kv.insert(id);
+                if !inserted && mode == UnpinMode::Droppable {
+                    continue;
+                }
             }
             newly_unpinned.push(id);
         }
         if !newly_unpinned.is_empty() {
+            if mode == UnpinMode::Preserve {
+                self.unpin_preserve_ops
+                    .fetch_add(newly_unpinned.len() as u64, Ordering::Relaxed);
+            }
             if let Some(ShardMutation::UnpinPages {
                 kind: last_kind,
                 pages,
@@ -199,6 +267,27 @@ impl VmTracker {
         }
     }
 
+    pub fn note_unpin_records(&self, records: &[u32], mode: UnpinMode) {
+        if records.is_empty() {
+            return;
+        }
+        let mut d = self.delta.lock().unwrap();
+        if let Some(ShardMutation::UnpinRecords {
+            records: last_recs,
+            mode: last_mode,
+        }) = d.ops.last_mut()
+            && *last_mode == mode
+        {
+            last_recs.extend_from_slice(records);
+        } else {
+            d.ops.push(ShardMutation::UnpinRecords {
+                records: records.to_vec(),
+                mode,
+            });
+        }
+        self.has_pending.store(true, Ordering::Release);
+    }
+
     pub fn on_evicted(&self, kind: PageKind, pages: Vec<u32>) {
         if pages.is_empty() {
             return;
@@ -211,8 +300,16 @@ impl VmTracker {
             if d.idle_unpinned_kv.is_empty() {
                 self.has_idle_unpinned.store(false, Ordering::Release);
             }
-            d.evicted_kv.extend(pages);
+            d.evicted_kv.extend(pages.iter().copied());
         }
+        let handler = self.eviction_handler.lock().unwrap().clone();
+        if let Some(cb) = handler {
+            cb(kind, &pages);
+        }
+    }
+
+    pub fn drain_evicted_kv(&self) -> Vec<u32> {
+        std::mem::take(&mut self.delta.lock().unwrap().evicted_kv)
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
@@ -223,6 +320,19 @@ impl VmTracker {
         if update.max_fire_tokens > 0 {
             self.max_fire_tokens
                 .store(update.max_fire_tokens, Ordering::Release);
+        }
+        let debt = if update.target_capacity_pages > 0 {
+            update
+                .pinned_pages
+                .saturating_sub(update.target_capacity_pages)
+        } else {
+            0
+        };
+        if debt > 0 {
+            let handler = self.debt_handler.lock().unwrap().clone();
+            if let Some(cb) = handler {
+                cb(debt, update);
+            }
         }
     }
 
@@ -241,6 +351,10 @@ impl VmTracker {
     /// Flushes all pending logical VM mutations in exact causal order and ensures
     /// every page referenced by `submission` is `Pinned` and every step fits
     /// `max_fire_tokens`, in a single coalesced `apply_vm_batch` round-trip.
+    ///
+    /// If `PinPages` fails (e.g. `Exhausted` after transactional rollback across
+    /// a `ShardGroup`), unpinned tracking state is restored cleanly so no phantom
+    /// pin leaks.
     pub fn flush_before_fire(
         &self,
         engine: &mut dyn Engine,
@@ -266,15 +380,15 @@ impl VmTracker {
             return Ok(());
         }
 
-        let mut mutations = {
+        let (mut mutations, re_pinned) = {
             let mut d = self.delta.lock().unwrap();
             self.has_pending.store(false, Ordering::Release);
             let mut ops = std::mem::take(&mut d.ops);
+            let mut re_pin: Vec<u32> = Vec::new();
 
-            // Detect prefix-cache hits: any page in `submission` currently in
-            // `idle_unpinned_kv` must be re-pinned ahead of `Fire`.
+            // Detect prefix-cache hits or resumed preserved pages: any page in
+            // `submission` currently in `idle_unpinned_kv` must be re-pinned ahead of `Fire`.
             if !d.idle_unpinned_kv.is_empty() {
-                let mut re_pin: Vec<u32> = Vec::new();
                 for step in &submission.steps {
                     for lane in &step.lanes {
                         for (_, pages) in &lane.tables {
@@ -297,11 +411,11 @@ impl VmTracker {
                 if !re_pin.is_empty() {
                     ops.push(ShardMutation::PinPages {
                         kind: PageKind::Kv,
-                        pages: re_pin,
+                        pages: re_pin.clone(),
                     });
                 }
             }
-            ops
+            (ops, re_pin)
         };
 
         if need_ensure {
@@ -324,7 +438,19 @@ impl VmTracker {
             }
         }
 
-        vm.apply_vm_batch(mutations)?;
+        if let Err(err) = vm.apply_vm_batch(mutations) {
+            // Restore unpinned tracking on transactional Pin rollback so future
+            // retries know those pages still require `PinPages`.
+            if !re_pinned.is_empty() {
+                let mut d = self.delta.lock().unwrap();
+                for page in re_pinned {
+                    d.idle_unpinned_kv.insert(page);
+                }
+                self.has_idle_unpinned.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
+
         if need_ensure {
             self.max_fire_tokens
                 .fetch_max(max_step_rows, Ordering::AcqRel);
@@ -348,6 +474,7 @@ impl VmTracker {
                 batches = batch_n,
                 alloc_pages = self.alloc_ops.load(Ordering::Relaxed),
                 unpin_pages = self.unpin_ops.load(Ordering::Relaxed),
+                unpin_preserve = self.unpin_preserve_ops.load(Ordering::Relaxed),
                 pin_pages = self.pin_ops.load(Ordering::Relaxed),
                 free_pages = self.free_ops.load(Ordering::Relaxed),
                 ensure_calls = self.ensure_ops.load(Ordering::Relaxed),
@@ -355,6 +482,28 @@ impl VmTracker {
             );
         }
         Ok(())
+    }
+
+    /// Flushes any queued mutations immediately (without a `FrameSubmission`), e.g.
+    /// after active-pin debt preemption enqueues `UnpinPages { mode: Preserve }`.
+    pub fn flush_pending_ops(&self, engine: &mut dyn Engine) -> Result<usize> {
+        let Some(vm) = engine.vm_memory() else {
+            return Ok(0);
+        };
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let ops = {
+            let mut d = self.delta.lock().unwrap();
+            self.has_pending.store(false, Ordering::Release);
+            std::mem::take(&mut d.ops)
+        };
+        let count = ops.len();
+        if count > 0 {
+            vm.apply_vm_batch(ops)?;
+            self.flushed_batches.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(count)
     }
 }
 
@@ -383,6 +532,215 @@ pub fn flush_before_fire(
     t.flush_before_fire(engine, submission)
 }
 
+pub fn flush_pending_ops(engine_idx: usize, engine: &mut dyn Engine) -> Result<usize> {
+    let Some(t) = tracker(engine_idx) else {
+        return Ok(0);
+    };
+    t.flush_pending_ops(engine)
+}
+
 pub(crate) fn reset() {
     trackers().write().unwrap().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::kv::KvStore;
+    use crate::store::kv::write::PageCommit;
+    use engine::fire::{FrameSubmission, FrameTicket, Lane, Step};
+    use engine::load::{LoadRequest, Loaded};
+    use engine::{Engine, Error, VmMemory};
+
+    struct RejectPinEngine {
+        reject_pin: bool,
+        seen: Vec<ShardMutation>,
+    }
+
+    impl Engine for RejectPinEngine {
+        fn committed_covers(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn measured_at_load(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn skips_measuring(&self) -> bool {
+            true
+        }
+        fn kind(&self) -> &'static str {
+            "mock-vm"
+        }
+        fn load(&mut self, _req: LoadRequest) -> Result<Loaded> {
+            Err(Error::unsupported("mock-vm", "load"))
+        }
+        fn submit(&mut self, _frame: &FrameSubmission) -> Result<FrameTicket> {
+            Ok(FrameTicket {
+                id: engine::fire::FrameId(1),
+                steps: Vec::new(),
+                refused: Vec::new(),
+            })
+        }
+        fn settle_frame(&mut self, _ticket: &mut FrameTicket) -> Result<()> {
+            Ok(())
+        }
+        fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
+            Some(self)
+        }
+    }
+
+    impl VmMemory for RejectPinEngine {
+        fn alloc_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
+            Ok(())
+        }
+        fn unpin_pages(&mut self, _: PageKind, _: &[u32], _: UnpinMode) -> Result<()> {
+            Ok(())
+        }
+        fn pin_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
+            Ok(())
+        }
+        fn free_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
+            Ok(())
+        }
+        fn alloc_record(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn fork_record(&mut self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn unpin_records(&mut self, _: &[u32], _: UnpinMode) -> Result<()> {
+            Ok(())
+        }
+        fn pin_records(&mut self, _: &[u32]) -> Result<()> {
+            Ok(())
+        }
+        fn free_records(&mut self, _: &[u32]) -> Result<()> {
+            Ok(())
+        }
+        fn ensure_fire_tokens(&mut self, n: u32) -> Result<u32> {
+            Ok(n)
+        }
+        fn update_budget(&mut self, _: Option<u64>, _: f32) -> Result<()> {
+            Ok(())
+        }
+        fn apply_vm_batch(&mut self, ops: Vec<ShardMutation>) -> Result<()> {
+            for op in &ops {
+                if self.reject_pin && matches!(op, ShardMutation::PinPages { .. }) {
+                    return Err(Error::Exhausted {
+                        resource: "kv_pages",
+                        wanted: 1,
+                        available: 0,
+                    });
+                }
+            }
+            self.seen.extend(ops);
+            Ok(())
+        }
+        fn on_evicted(&mut self, _sink: engine::EvictionSink) {}
+        fn on_capacity(&mut self, _sink: engine::CapacitySink) {}
+    }
+
+    #[test]
+    fn evicted_droppable_invalidates_kv_store_prefix_cache_and_pin_failure_restores_state() {
+        let kv = Arc::new(Mutex::new(KvStore::new(16, [7u8; 32])));
+        let tracker = Arc::new(VmTracker::new(64));
+
+        // Wire `VmTracker` eviction handler directly to `KvStore::on_vm_evicted_pages`
+        // (same wiring as `runtime::bootstrap`).
+        let kv_cb = Arc::clone(&kv);
+        tracker.set_eviction_handler(Arc::new(move |kind, pages| {
+            if kind == PageKind::Kv {
+                kv_cb.lock().unwrap().on_vm_evicted_pages(pages);
+            }
+        }));
+
+        // Populate and seal a shared working set, then release it into the idle prefix cache.
+        let (page_id, page_keys) = {
+            let mut store = kv.lock().unwrap();
+            let ws = store.create_shared_working_set();
+            store.reserve(ws, 1).expect("reserve 1 page");
+            let need = store.write_demand(ws, &[0]).expect("write demand");
+            let mut granted = store.reserve_device_pages(need).expect("reserve device page");
+            let prepared = store
+                .prepare_write_reserved(ws, &[0], &mut granted)
+                .expect("prepare write");
+            let pid = prepared.targets()[0].dst();
+            let seq = store
+                .publish_prepared(
+                    prepared,
+                    &[PageCommit {
+                        token_hashes: Vec::new(),
+                        page_hash: None,
+                    }],
+                )
+                .expect("publish prepared");
+            store.settle(seq);
+            let tokens: Vec<u32> = (100..116).collect();
+            let slots = store
+                .slot_hashes(ws, 0, &tokens, 16)
+                .expect("slot_hashes")
+                .expect("slots");
+            let keys = store
+                .page_keys(ws, 0, &slots, 16)
+                .expect("page_keys")
+                .expect("keys");
+            store.seal_rows(ws, 0, &slots, 16).expect("seal_rows");
+            store.keep_checkpoint(ws, 1, None);
+            store.release_working_set(ws, 1);
+            store.retire_idle();
+            assert_eq!(
+                store.cached_run(&keys).len(),
+                1,
+                "sealed prefix must be cached before EvictedDroppable"
+            );
+            (pid.0, keys)
+        };
+
+        // Track page in `VmTracker`, unpin as Droppable, then simulate `EvictedDroppable`.
+        tracker.note_alloc(VmKind::Page(PageKind::Kv), &[page_id]);
+        tracker.note_unpin(PageKind::Kv, &[page_id], UnpinMode::Droppable);
+        tracker.on_evicted(PageKind::Kv, vec![page_id]);
+
+        // Verify `KvStore::on_vm_evicted_pages` invalidated the stale prefix entry!
+        assert!(
+            kv.lock().unwrap().cached_run(&page_keys).is_empty(),
+            "EvictedDroppable must invalidate cached prefix entry in KvStore"
+        );
+
+        // Verify transactional `PinPages` failure restores `idle_unpinned_kv` cleanly so a
+        // subsequent retry still issues `PinPages` instead of silently dropping it.
+        tracker.note_alloc(VmKind::Page(PageKind::Kv), &[99]);
+        tracker.note_unpin(PageKind::Kv, &[99], UnpinMode::Preserve);
+        let mut engine = RejectPinEngine {
+            reject_pin: true,
+            seen: Vec::new(),
+        };
+        let mut lane = Lane::default();
+        lane.tables.push((::engine::chunk::ShapeId(0), vec![99]));
+        let sub = FrameSubmission {
+            steps: vec![Step {
+                lanes: vec![lane],
+                ..Step::default()
+            }],
+        };
+        let err = tracker
+            .flush_before_fire(&mut engine, &sub)
+            .expect_err("mock engine must reject PinPages");
+        assert!(matches!(err, Error::Exhausted { .. }));
+
+        // Once capacity recovers, retrying `flush_before_fire` must re-issue `PinPages(99)`.
+        engine.reject_pin = false;
+        tracker
+            .flush_before_fire(&mut engine, &sub)
+            .expect("retry after rollback succeeds");
+        assert!(
+            engine.seen.iter().any(|op| matches!(
+                op,
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages
+                } if pages == &[99]
+            )),
+            "failed PinPages must restore unpinned state so retry re-emits PinPages(99)"
+        );
+    }
 }

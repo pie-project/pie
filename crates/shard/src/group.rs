@@ -10,11 +10,19 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use engine::{CompletionSink, EvictionSink};
+use engine::caps::DeviceFacts;
 use engine::error::{Error, Result};
+use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
+use engine::load::{FireCeiling, LoadRequest, Loaded};
+use engine::program::ReadoutFacts;
 use engine::wire::{
-    ApplyResult, CohortId, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole, ShardCoord,
-    ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation, UnpinMode, WaveSlot,
+    ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
+    ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation,
+    StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
+};
+use engine::{
+    CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
+    Peers, Pool, Programs, Taps, Tiers, VmMemory, WeightCache,
 };
 
 use crate::Shard;
@@ -281,6 +289,8 @@ struct GroupEvents {
     faults: Vec<ShardFaultRecord>,
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
+    capacity_sink: Option<CapacitySink>,
+    step_offset: u32,
 }
 
 /// Live multi-shard coordinator owning all `PP x TP` [`Shard`] endpoints of one
@@ -290,9 +300,54 @@ pub struct ShardGroup {
     shards: BTreeMap<u32, Shard>,
     facts: BTreeMap<u32, ShardFacts>,
     events: Arc<Mutex<GroupEvents>>,
+    next_frame_id: u64,
 }
 
 impl ShardGroup {
+    /// Wraps a single `Shard` (before or after `load`/`open`) as a canonical
+    /// `P = 1, T = 1` [`ShardGroup`] with zero extra thread hops on the hot path.
+    #[must_use]
+    pub fn solo(shard: Shard) -> Self {
+        let backend_kind = shard.kind().to_string();
+        let plan = ShardGroupPlan {
+            replica_id: 0,
+            mesh: MeshDims::single(),
+            stages: vec![StageAssignment {
+                pp_stage: 0,
+                tp_size: 1,
+                layer_start: 0,
+                layer_end: 1,
+                shard_ids: vec![0],
+                backend_kind,
+            }],
+            wave_depth: 1,
+            comm: comm::CommConfig::default(),
+        };
+        let spec = ShardGroupSpec::from_plan(&plan).expect("solo ShardGroupPlan is always valid");
+        let events = Arc::new(Mutex::new(GroupEvents {
+            capacity: ShardGroupCapacity::new(spec.clone()),
+            evictions: Vec::new(),
+            faults: Vec::new(),
+            eviction_sink: None,
+            completion_sink: None,
+            capacity_sink: None,
+            step_offset: 0,
+        }));
+        let mut facts = BTreeMap::new();
+        if let Some(f) = shard.facts().cloned() {
+            facts.insert(0, f);
+        }
+        let mut shards = BTreeMap::new();
+        shards.insert(0, shard);
+        Self {
+            spec,
+            shards,
+            facts,
+            events,
+            next_frame_id: 1,
+        }
+    }
+
     /// Validates `plan`, wires server-push event aggregators onto every shard,
     /// and opens all `PP x TP` member shards with their projected [`ShardLoadPlan`]s.
     pub fn open(
@@ -315,6 +370,8 @@ impl ShardGroup {
             faults: Vec::new(),
             eviction_sink: None,
             completion_sink: None,
+            capacity_sink: None,
+            step_offset: 0,
         }));
 
         // Wire each shard's event sink into the replica-wide capacity/eviction/fault aggregator.
@@ -329,7 +386,7 @@ impl ShardGroup {
                 let tp_rank = member.coord.tp_rank;
                 let owns_eta = member.owns_eta;
                 shard.set_event_sink(Arc::new(move |ev| {
-                    let (evict_cb, comp_cb) = {
+                    let (evict_cb, comp_cb, cap_cb) = {
                         let mut guard = ev_ref.lock().unwrap();
                         match &ev {
                             ShardEvent::CapacityChanged {
@@ -347,7 +404,16 @@ impl ShardGroup {
                                     pressure: *pressure,
                                     host_room: *host_room,
                                 });
-                                (None, None)
+                                let agg = CapacityUpdate {
+                                    target_capacity_pages: guard
+                                        .capacity
+                                        .effective_capacity_pages(),
+                                    pinned_pages: guard.capacity.effective_pinned_pages(),
+                                    max_fire_tokens: guard.capacity.effective_max_fire_tokens(),
+                                    pressure: guard.capacity.max_pressure(),
+                                    host_room: *host_room,
+                                };
+                                (None, None, guard.capacity_sink.clone().map(|cb| (cb, agg)))
                             }
                             ShardEvent::EvictedDroppable { kind, pages } => {
                                 guard.evictions.push((shard_id, *kind, pages.clone()));
@@ -356,6 +422,7 @@ impl ShardGroup {
                                         .eviction_sink
                                         .clone()
                                         .map(|cb| (cb, *kind, pages.clone())),
+                                    None,
                                     None,
                                 )
                             }
@@ -366,16 +433,23 @@ impl ShardGroup {
                                     tp_rank,
                                     reason: reason.clone(),
                                 });
-                                (None, None)
+                                (None, None, None)
                             }
-                            ShardEvent::StepSettled { done, outcome, .. } if owns_eta => (
-                                None,
-                                guard
-                                    .completion_sink
-                                    .clone()
-                                    .map(|cb| (cb, *done, outcome.clone())),
-                            ),
-                            _ => (None, None),
+                            ShardEvent::StepSettled { done, outcome, .. } if owns_eta => {
+                                let adjusted = engine::StepDone {
+                                    frame: done.frame,
+                                    step: done.step.saturating_add(guard.step_offset),
+                                };
+                                (
+                                    None,
+                                    guard
+                                        .completion_sink
+                                        .clone()
+                                        .map(|cb| (cb, adjusted, outcome.clone())),
+                                    None,
+                                )
+                            }
+                            _ => (None, None, None),
                         }
                     };
                     if let Some((cb, kind, pages)) = evict_cb {
@@ -383,6 +457,9 @@ impl ShardGroup {
                     }
                     if let Some((cb, done, outcome)) = comp_cb {
                         cb(done, outcome);
+                    }
+                    if let Some((cb, agg)) = cap_cb {
+                        cb(agg);
                     }
                 }));
             }
@@ -403,7 +480,48 @@ impl ShardGroup {
             shards,
             facts,
             events,
+            next_frame_id: 1,
         })
+    }
+
+    /// Replica-level [`Loaded`] facts derived from Stage `P-1` Rank 0 (the sole Eta
+    /// owner) with `frames_in_flight` and `dispatch_depth` reflecting `wave_depth`.
+    #[must_use]
+    pub fn loaded(&self) -> Option<Loaded> {
+        let eta_id = self.spec.eta_owner().shard_id;
+        let mut loaded = self.facts.get(&eta_id)?.loaded.clone();
+        if self.spec.wave_depth > 1 {
+            loaded.caps.frames_in_flight =
+                loaded.caps.frames_in_flight.max(self.spec.wave_depth);
+            loaded.caps.limits.dispatch_depth =
+                loaded.caps.limits.dispatch_depth.max(self.spec.wave_depth);
+        }
+        Some(loaded)
+    }
+
+    fn eta_shard(&self) -> &Shard {
+        let eta_id = self.spec.eta_owner().shard_id;
+        self.shards
+            .get(&eta_id)
+            .expect("validated ShardGroup always holds eta_owner shard")
+    }
+
+    fn eta_shard_mut(&mut self) -> &mut Shard {
+        let eta_id = self.spec.eta_owner().shard_id;
+        self.shards
+            .get_mut(&eta_id)
+            .expect("validated ShardGroup always holds eta_owner shard")
+    }
+
+    fn eta_facts(&self) -> Option<&ShardFacts> {
+        let eta_id = self.spec.eta_owner().shard_id;
+        self.facts.get(&eta_id)
+    }
+
+    /// Registers a capacity listener invoked with replica-wide aggregated
+    /// [`CapacityUpdate`]s (`min_i(target_capacity_pages_i)`, `max_i(pinned_pages_i)`).
+    pub fn on_capacity_change(&self, sink: CapacitySink) {
+        self.events.lock().unwrap().capacity_sink = Some(sink);
     }
 
     #[must_use]
@@ -609,11 +727,98 @@ impl ShardGroup {
         let wave_slot = self.spec.wave_slot_for(cohort);
         packet.wave_slot = wave_slot;
 
+        // When a multi-shard group receives a multi-step frame with Eta attachments,
+        // execute step-by-step so each step's `Stage::Epilogue` on Stage `P-1` Rank 0
+        // writes the next sampled token into `embed_tokens` before the following step's
+        // `ResolveStepControl` broadcasts concrete tokens to Stage 0.
+        if self.shards.len() > 1
+            && packet.steps.len() > 1
+            && packet.steps.iter().any(|sp| !sp.step.attachments.is_empty())
+        {
+            let frame_id = packet.frame_id;
+            let mut merged_tail = FrameAck {
+                frame_id,
+                steps: Vec::with_capacity(packet.steps.len()),
+                refused: Vec::new(),
+            };
+            let mut merged_shards: BTreeMap<u32, FrameAck> = BTreeMap::new();
+            for (step_idx, sp) in packet.steps.into_iter().enumerate() {
+                self.events.lock().unwrap().step_offset =
+                    u32::try_from(step_idx).unwrap_or(u32::MAX);
+                let single = FramePacket {
+                    frame_id,
+                    wave_slot,
+                    steps: vec![sp],
+                };
+                let step_res = self.fire_wave_single(cohort, single);
+                self.events.lock().unwrap().step_offset = 0;
+                let res = step_res?;
+                merged_tail.steps.extend(res.tail_ack.steps);
+                merged_tail.refused.extend(res.tail_ack.refused);
+                for (sid, ack) in res.shard_acks {
+                    let entry = merged_shards.entry(sid).or_insert_with(|| FrameAck {
+                        frame_id,
+                        steps: Vec::new(),
+                        refused: Vec::new(),
+                    });
+                    entry.steps.extend(ack.steps);
+                    entry.refused.extend(ack.refused);
+                }
+            }
+            return Ok(WaveResult {
+                cohort,
+                wave_slot,
+                tail_ack: merged_tail,
+                shard_acks: merged_shards,
+            });
+        }
+
+        self.fire_wave_single(cohort, packet)
+    }
+
+    fn fire_wave_single(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
+        let wave_slot = packet.wave_slot;
+        let eta_id = self.spec.eta_owner().shard_id;
+
+        // Multi-shard `DecodeEnvelope` resolution (Rev 7 §2.2 ControlSource):
+        // resolve `Stage::Prologue` + `Port::EmbedTokens` on the sole Eta owner
+        // (Stage `P-1` Rank 0) so every upstream stage (especially Stage 0 `Embed`)
+        // receives the concrete sampled tokens in `StepControl`.
+        if self.shards.len() > 1 {
+            let mut resolve_indices = Vec::new();
+            let mut resolve_ops = Vec::new();
+            for (idx, sp) in packet.steps.iter().enumerate() {
+                if !sp.step.attachments.is_empty() {
+                    resolve_indices.push(idx);
+                    resolve_ops.push(ShardMutation::ResolveStepControl {
+                        step: sp.step.clone(),
+                        control: sp.control.base().clone(),
+                    });
+                }
+            }
+            if !resolve_ops.is_empty()
+                && let Some(eta_shard) = self.shards.get(&eta_id)
+            {
+                let ack = eta_shard.apply(resolve_ops)?;
+                for (idx, res) in resolve_indices.into_iter().zip(ack.results) {
+                    if let ApplyResult::StepControl(resolved) = res {
+                        packet.steps[idx].control = ControlPlan::Inline(*resolved);
+                    }
+                }
+            }
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         let outcomes: Vec<(u32, Result<FrameAck>)> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.shards.len());
             for (&shard_id, shard) in &mut self.shards {
-                let pkt = packet.clone();
+                let mut pkt = packet.clone();
+                if shard_id != eta_id {
+                    for sp in &mut pkt.steps {
+                        sp.step.attachments.clear();
+                        sp.inbound_cells.clear();
+                    }
+                }
                 handles.push(scope.spawn(move || (shard_id, shard.fire(pkt))));
             }
             handles
@@ -629,7 +834,16 @@ impl ShardGroup {
         let outcomes: Vec<(u32, Result<FrameAck>)> = self
             .shards
             .iter_mut()
-            .map(|(&shard_id, shard)| (shard_id, shard.fire(packet.clone())))
+            .map(|(&shard_id, shard)| {
+                let mut pkt = packet.clone();
+                if shard_id != eta_id {
+                    for sp in &mut pkt.steps {
+                        sp.step.attachments.clear();
+                        sp.inbound_cells.clear();
+                    }
+                }
+                (shard_id, shard.fire(pkt))
+            })
             .collect();
 
         let mut shard_acks = BTreeMap::new();
@@ -673,6 +887,329 @@ impl ShardGroup {
             tail_ack,
             shard_acks,
         })
+    }
+}
+
+impl Engine for ShardGroup {
+    fn kind(&self) -> &'static str {
+        self.eta_shard().kind()
+    }
+
+    fn device_facts(&self) -> Option<&DeviceFacts> {
+        self.eta_shard().device_facts()
+    }
+
+    fn disk_kv_tier(&self) -> bool {
+        self.eta_shard().disk_kv_tier()
+    }
+
+    fn fire_ceiling(&self) -> Option<FireCeiling> {
+        self.eta_shard().fire_ceiling()
+    }
+
+    fn cover_fingerprint(&self) -> Option<String> {
+        self.eta_shard().cover_fingerprint()
+    }
+
+    fn committed_covers(&self) -> &'static [&'static str] {
+        self.eta_shard().committed_covers()
+    }
+
+    fn skips_measuring(&self) -> bool {
+        self.eta_shard().skips_measuring()
+    }
+
+    fn measured_at_load(&self) -> Vec<String> {
+        self.eta_shard().measured_at_load()
+    }
+
+    fn host_room(&self) -> Option<engine::HostRoom> {
+        self.eta_shard().host_room()
+    }
+
+    fn live(&self) -> engine::live::Live {
+        self.eta_shard().live()
+    }
+
+    fn pp_stages(&self) -> u32 {
+        self.spec.mesh.pp.max(1)
+    }
+
+    fn bind_thread(&mut self) -> Result<()> {
+        for shard in self.shards.values_mut() {
+            shard.bind_thread()?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, request: LoadRequest) -> Result<Loaded> {
+        if self.spec.is_solo() {
+            let loaded = self.eta_shard_mut().load(request)?;
+            if let Some(f) = self.eta_shard().facts().cloned() {
+                self.facts.insert(0, f);
+            }
+            return Ok(loaded);
+        }
+        self.loaded().ok_or_else(|| {
+            Error::Load("multi-shard ShardGroup must be opened via ShardGroup::open".into())
+        })
+    }
+
+    fn readout_facts(&self) -> Result<ReadoutFacts> {
+        self.eta_shard().readout_facts()
+    }
+
+    fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> {
+        self.submit_wave(0, frame)
+    }
+
+    fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
+        if self.spec.is_solo() {
+            return self.eta_shard_mut().submit(frame);
+        }
+        let frame_id = FrameId(self.next_frame_id);
+        self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        let page_size = self.eta_shard().page_size();
+        let mut pending_inbound = self.eta_shard().take_pending_inbound();
+        let steps = frame
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(idx, step)| StepPacket {
+                control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
+                step: step.clone(),
+                inbound_cells: if idx == 0 {
+                    std::mem::take(&mut pending_inbound)
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        let cohort = CohortId(wave_slot % self.spec.wave_depth);
+        let packet = FramePacket {
+            frame_id,
+            wave_slot: self.spec.wave_slot_for(cohort),
+            steps,
+        };
+        let wave = self.fire_wave(cohort, packet)?;
+        Ok(FrameTicket {
+            id: wave.tail_ack.frame_id,
+            steps: wave.tail_ack.steps,
+            refused: wave.tail_ack.refused,
+        })
+    }
+
+    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
+        self.eta_shard_mut().settle_frame(ticket)
+    }
+
+    fn completion(&mut self) -> Option<&mut dyn Completion> {
+        if self.spec.is_solo() {
+            self.eta_shard_mut().completion()
+        } else {
+            Some(self)
+        }
+    }
+
+    fn programs(&mut self) -> Option<&mut dyn Programs> {
+        self.eta_shard_mut().programs()
+    }
+
+    fn channels(&mut self) -> Option<&mut dyn Channels> {
+        self.eta_shard_mut().channels()
+    }
+
+    fn programs_ref(&self) -> Option<&dyn Programs> {
+        self.eta_shard().programs_ref()
+    }
+
+    fn channels_ref(&self) -> Option<&dyn Channels> {
+        self.eta_shard().channels_ref()
+    }
+
+    fn pool(&mut self) -> Option<&mut dyn Pool> {
+        self.eta_shard_mut().pool()
+    }
+
+    fn weights(&mut self) -> Option<&mut dyn WeightCache> {
+        self.eta_shard_mut().weights()
+    }
+
+    fn tiers(&mut self) -> Option<&mut dyn Tiers> {
+        self.eta_shard_mut().tiers()
+    }
+
+    fn peers(&mut self) -> Option<&mut dyn Peers> {
+        self.eta_shard_mut().peers()
+    }
+
+    fn taps(&mut self) -> Option<&mut dyn Taps> {
+        self.eta_shard_mut().taps()
+    }
+
+    fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
+        if self.spec.is_solo() {
+            self.eta_shard_mut().vm_memory()
+        } else {
+            self.facts
+                .values()
+                .all(|f| f.supports_vm_memory)
+                .then_some(self as &mut dyn VmMemory)
+        }
+    }
+}
+
+impl Completion for ShardGroup {
+    fn on_complete(&mut self, sink: CompletionSink) {
+        self.on_completion(sink);
+    }
+
+    fn asynchronous(&self) -> bool {
+        self.eta_facts().is_some_and(|f| f.asynchronous)
+    }
+
+    fn publish_landed(&mut self) -> Result<()> {
+        let eta_id = self.spec.eta_owner().shard_id;
+        if let Some(shard) = self.shards.get(&eta_id) {
+            let _ = shard.apply(vec![ShardMutation::PublishLanded])?;
+        }
+        Ok(())
+    }
+
+    fn expect_fire(&mut self, submission: &Step) {
+        let eta_id = self.spec.eta_owner().shard_id;
+        if let Some(shard) = self.shards.get(&eta_id) {
+            let _ = shard.apply(vec![ShardMutation::ExpectFire(submission.clone())]);
+        }
+    }
+}
+
+impl VmMemory for ShardGroup {
+    fn alloc_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::alloc_pages(self, kind, pages)
+    }
+
+    fn unpin_pages(&mut self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::unpin_pages(self, kind, pages, mode)
+    }
+
+    fn pin_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::pin_pages(self, kind, pages)
+    }
+
+    fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::free_pages(self, kind, pages)
+    }
+
+    fn alloc_record(&mut self, id: u32) -> Result<()> {
+        ShardGroup::alloc_record(self, id)
+    }
+
+    fn fork_record(&mut self, src: u32, dst: u32) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::ForkRecord { src, dst }])?;
+        }
+        Ok(())
+    }
+
+    fn unpin_records(&mut self, records: &[u32], mode: UnpinMode) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::unpin_records(self, records, mode)
+    }
+
+    fn pin_records(&mut self, records: &[u32]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        ShardGroup::pin_records(self, records)
+    }
+
+    fn free_records(&mut self, records: &[u32]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::FreeRecords(records.to_vec())])?;
+        }
+        Ok(())
+    }
+
+    fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> {
+        ShardGroup::ensure_fire_tokens(self, min_tokens)
+    }
+
+    fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
+        for shard in self.shards.values() {
+            shard.apply(vec![ShardMutation::UpdateBudget {
+                device_bytes,
+                yield_ratio,
+            }])?;
+        }
+        Ok(())
+    }
+
+    fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        if self.spec.is_solo() {
+            let _ = self.eta_shard().apply(mutations)?;
+            return Ok(());
+        }
+        // Apply mutations in exact causal order; transactional Pin mutations roll back
+        // already-pinned shards to Unpin(Preserve) if any member shard fails.
+        let mut non_pin_batch: Vec<ShardMutation> = Vec::new();
+        for m in mutations {
+            match m {
+                ShardMutation::PinPages { kind, pages } => {
+                    if !non_pin_batch.is_empty() {
+                        let batch = std::mem::take(&mut non_pin_batch);
+                        for shard in self.shards.values() {
+                            shard.apply(batch.clone())?;
+                        }
+                    }
+                    ShardGroup::pin_pages(self, kind, &pages)?;
+                }
+                ShardMutation::PinRecords(records) => {
+                    if !non_pin_batch.is_empty() {
+                        let batch = std::mem::take(&mut non_pin_batch);
+                        for shard in self.shards.values() {
+                            shard.apply(batch.clone())?;
+                        }
+                    }
+                    ShardGroup::pin_records(self, &records)?;
+                }
+                other => non_pin_batch.push(other),
+            }
+        }
+        if !non_pin_batch.is_empty() {
+            for shard in self.shards.values() {
+                shard.apply(non_pin_batch.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn on_evicted(&mut self, sink: EvictionSink) {
+        self.on_evict(sink);
+    }
+
+    fn on_capacity(&mut self, sink: CapacitySink) {
+        self.on_capacity_change(sink);
     }
 }
 

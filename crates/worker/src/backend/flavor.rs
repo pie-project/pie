@@ -14,6 +14,8 @@ pub enum Flavor {
     Xla,
     #[cfg(feature = "cerebras")]
     Cerebras,
+    #[cfg(feature = "net")]
+    Cpu,
 }
 
 impl Flavor {
@@ -31,6 +33,8 @@ impl Flavor {
             Flavor::Xla => "xla",
             #[cfg(feature = "cerebras")]
             Flavor::Cerebras => "cerebras",
+            #[cfg(feature = "net")]
+            Flavor::Cpu => "cpu",
         }
     }
 
@@ -98,6 +102,16 @@ impl Flavor {
                 #[cfg(not(feature = "cerebras"))]
                 {
                     Err(missing_feature_msg("cerebras", "cerebras"))
+                }
+            }
+            EngineKind::Cpu => {
+                #[cfg(feature = "net")]
+                {
+                    Ok(Flavor::Cpu)
+                }
+                #[cfg(not(feature = "net"))]
+                {
+                    Err(missing_feature_msg("cpu", "net"))
                 }
             }
         }

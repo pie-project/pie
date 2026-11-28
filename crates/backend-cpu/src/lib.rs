@@ -1,18 +1,24 @@
 //! Reference CPU backend implementing [`engine::wire::Backend`] over
-//! [`engine_cpu::Forward`] for deterministic GPU-less CI verification across
-//! `Shard::local` and `Shard::loopback` (Rev 7 §2.2 & Phase 0a).
+//! [`engine_cpu::Forward`] and [`eta_exec`] for deterministic GPU-less CI
+//! verification and real end-to-end CPU `PP x TP` serving (Rev 7 §2.2).
+
+mod guest;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use engine::caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts,
 };
-use engine::chunk::ChunkFacts;
+use engine::chunk::{
+    ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
+    SlotShape,
+};
 use engine::error::{Error, Result};
 use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
-use engine::load::{LoadFacts, Loaded};
-use engine::program::ReadoutFacts;
+use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
+use engine::program::{FireFacts, GuestState, ReadoutFacts};
 use engine::transfer::MemoryDomain;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, PageKind, ShardEvent,
@@ -21,8 +27,11 @@ use engine::wire::{
 use engine::{StatedSteps, StepDone, StepOutcome};
 use engine_cpu::exchange::MeshComm;
 use engine_cpu::forward::{Forward, Values};
-use eta_ir::registry::{GeometryClass, PortMask};
+use eta_exec::Value as EtaValue;
+use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use poem_ir::Trace;
+
+use guest::GuestPlane;
 
 /// Weight source supplying dense f32 planes for a [`Trace`].
 pub type WeightFn = Arc<dyn Fn(&str, usize) -> Vec<f32> + Send + Sync>;
@@ -51,6 +60,160 @@ pub fn deterministic_weights(seed: u64) -> WeightFn {
     })
 }
 
+/// Decodes an IEEE-754 binary16 (f16) bit pattern into f32.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let fbits = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                // Subnormal
+                let mut m = mant;
+                let mut e = 127i32 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                sign | ((e as u32) << 23) | (m << 13)
+            }
+        }
+        31 => sign | (0xff << 23) | (mant << 13),
+        _ => sign | ((exp + (127 - 15)) << 23) | (mant << 13),
+    };
+    f32::from_bits(fbits)
+}
+
+/// Decodes raw little-endian tensor bytes from a `.zt` file into dense `Vec<f32>`.
+fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Result<Vec<f32>> {
+    match leaf {
+        ztensor::Leaf::F32 => {
+            if bytes.len() < expected * 4 {
+                return Err(Error::Load(format!(
+                    "ztensor F32 plane short: {} bytes for {expected} elements",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes[..expected * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect())
+        }
+        ztensor::Leaf::BF16 => {
+            if bytes.len() < expected * 2 {
+                return Err(Error::Load(format!(
+                    "ztensor BF16 plane short: {} bytes for {expected} elements",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes[..expected * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+                .collect())
+        }
+        ztensor::Leaf::F16 => {
+            if bytes.len() < expected * 2 {
+                return Err(Error::Load(format!(
+                    "ztensor F16 plane short: {} bytes for {expected} elements",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes[..expected * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+                .collect())
+        }
+        ztensor::Leaf::F64 => {
+            if bytes.len() < expected * 8 {
+                return Err(Error::Load(format!(
+                    "ztensor F64 plane short: {} bytes for {expected} elements",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes[..expected * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c) as f32)
+                .collect())
+        }
+        other => Err(Error::Load(format!(
+            "cpu backend does not yet decode ztensor leaf {other:?}"
+        ))),
+    }
+}
+
+/// Loads all checkpoint parameters referenced by `trace` directly from a canonical
+/// `.zt` file into a shared `WeightFn` (zero extra disk cache bytes).
+///
+/// Always decodes the full unsharded checkpoint plane (`tensor.entry().shape`) via
+/// `ztensor::Tensor::bytes()` so `engine_cpu::Forward::with_mesh` can apply exact
+/// per-rank `Split::Cut` slicing for any `TP >= 1`.
+pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
+    let src = ztensor::Source::open(path)
+        .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
+
+    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut weight_bytes = 0u64;
+
+    for param in &trace.params {
+        if param.source != poem_ir::ParamSource::Checkpoint || decoded.contains_key(&param.name) {
+            continue;
+        }
+        let tensor = src.tensor(&param.name).map_err(|e| {
+            Error::Load(format!(
+                "checkpoint {} missing parameter `{}`: {e}",
+                path.display(),
+                param.name
+            ))
+        })?;
+        let slice = tensor.bytes().map_err(|e| {
+            Error::Load(format!(
+                "checkpoint {} cannot decode `{}`: {e}",
+                path.display(),
+                param.name
+            ))
+        })?;
+        let expected: usize = tensor
+            .entry()
+            .shape
+            .iter()
+            .copied()
+            .product::<u64>() as usize;
+        let leaf = match tensor.term() {
+            Some(ztensor::Term::Leaf(l)) => *l,
+            other => {
+                return Err(Error::Load(format!(
+                    "cpu backend expects dense leaf tensor for `{}`, got {other:?}",
+                    param.name
+                )));
+            }
+        };
+        let vals = decode_zt_leaf_f32(leaf, &slice, expected)?;
+        weight_bytes = weight_bytes.saturating_add(slice.len() as u64);
+        decoded.insert(param.name.clone(), Arc::new(vals));
+    }
+
+    let decoded = Arc::new(decoded);
+    let weight_fn: WeightFn = Arc::new(move |name: &str, count: usize| {
+        if let Some(v) = decoded.get(name) {
+            debug_assert_eq!(v.len(), count);
+            return (**v).clone();
+        }
+        vec![0.0f32; count]
+    });
+    Ok((weight_fn, weight_bytes))
+}
+
 /// Logical page residency state tracked for Phase 0b Pin/Unpin verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
@@ -58,12 +221,15 @@ enum PageState {
     Unpinned(UnpinMode),
 }
 
-/// Reference CPU [`Backend`] wrapping per-slot [`engine_cpu::Forward`] runners
-/// and logical VM `Pin`/`Unpin` state tracking.
+/// Reference CPU [`Backend`] wrapping per-slot [`engine_cpu::Forward`] runners,
+/// host-interpreted [`GuestPlane`] (solely on Stage `P-1` Rank 0), and logical
+/// VM `Pin`/`Unpin` state tracking.
 pub struct CpuBackend {
-    weights: WeightFn,
+    weights: Option<WeightFn>,
     mesh: Option<MeshComm>,
     trace: Option<Trace>,
+    owns_eta: bool,
+    guest: GuestPlane,
     page_size: u32,
     max_context: u32,
     max_fire_tokens: u32,
@@ -80,18 +246,23 @@ pub struct CpuBackend {
     next_fire_id: u64,
     /// Optional deterministic fault injected on a specific `FrameId` (for fault-isolation tests).
     fault_on_frame: Option<(u64, String)>,
+    /// Instances whose `Stage::Prologue` already ran during `ResolveStepControl` for the upcoming fire.
+    resolved_prologues: BTreeSet<engine::program::InstanceId>,
     sink: Option<EventSink>,
     events: Vec<ShardEvent>,
 }
 
 impl CpuBackend {
-    /// Creates a [`CpuBackend`] backed by a custom weight generator.
+    /// Creates a [`CpuBackend`] that loads its weights from the canonical `.zt`
+    /// checkpoint path supplied in `ShardLoadPlan::request.checkpoint`.
     #[must_use]
-    pub fn with_weights(weights: WeightFn) -> Self {
+    pub fn from_checkpoint() -> Self {
         Self {
-            weights,
+            weights: None,
             mesh: None,
             trace: None,
+            owns_eta: true,
+            guest: GuestPlane::default(),
             page_size: 16,
             max_context: 4096,
             max_fire_tokens: 2048,
@@ -102,8 +273,27 @@ impl CpuBackend {
             target_capacity_pages: 4096,
             next_fire_id: 1,
             fault_on_frame: None,
+            resolved_prologues: BTreeSet::new(),
             sink: None,
             events: Vec::new(),
+        }
+    }
+
+    /// Creates a checkpoint-backed [`CpuBackend`] wired into a `PP x TP x EP` [`MeshComm`] grid.
+    #[must_use]
+    pub fn from_checkpoint_with_mesh(mesh: MeshComm) -> Self {
+        Self {
+            mesh: Some(mesh),
+            ..Self::from_checkpoint()
+        }
+    }
+
+    /// Creates a [`CpuBackend`] backed by a custom weight generator.
+    #[must_use]
+    pub fn with_weights(weights: WeightFn) -> Self {
+        Self {
+            weights: Some(weights),
+            ..Self::from_checkpoint()
         }
     }
 
@@ -111,8 +301,9 @@ impl CpuBackend {
     #[must_use]
     pub fn with_mesh(weights: WeightFn, mesh: MeshComm) -> Self {
         Self {
+            weights: Some(weights),
             mesh: Some(mesh),
-            ..Self::with_weights(weights)
+            ..Self::from_checkpoint()
         }
     }
 
@@ -144,7 +335,11 @@ impl CpuBackend {
     }
 
     fn build_forward(&self, trace: Trace) -> Result<Forward> {
-        let weights = Arc::clone(&self.weights);
+        let weights = self
+            .weights
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::Load("CpuBackend has no weights loaded".into()))?;
         let fwd = if let Some(mesh) = &self.mesh {
             Forward::with_mesh(trace, mesh.clone(), &move |name, n| weights(name, n))
         } else {
@@ -201,6 +396,89 @@ impl CpuBackend {
         )
         .unwrap_or(u32::MAX)
     }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &engine::fire::Step,
+        ctrl: &mut StepControl,
+        pre_fire: bool,
+    ) -> Result<()> {
+        for att in &step.attachments {
+            let already_resolved = self.resolved_prologues.remove(&att.instance);
+            if !already_resolved && self.guest.prologue_runs(att.instance) {
+                self.guest
+                    .fire_interpreted(att.instance, &[], Stage::Prologue)?;
+            }
+            if pre_fire {
+                self.resolved_prologues.insert(att.instance);
+            }
+            if already_resolved {
+                continue;
+            }
+            for rel_lane in 0..att.lanes as usize {
+                let abs_lane = att.lane as usize + rel_lane;
+                if abs_lane + 1 >= ctrl.qo_indptr.len() {
+                    continue;
+                }
+                let start_row = ctrl.qo_indptr[abs_lane] as usize;
+                let end_row = ctrl.qo_indptr[abs_lane + 1] as usize;
+                let rows = end_row.saturating_sub(start_row);
+                if rows == 0 {
+                    continue;
+                }
+                if let Some(tokens) = self.guest.envelope_tokens(att.instance, rows, rel_lane)? {
+                    ctrl.tokens[start_row..end_row].copy_from_slice(&tokens);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_chunk_facts(&self, page_size: u32) -> ChunkFacts {
+        let page_bytes = u64::from(page_size) * 4;
+        // 2 MiB chunks (matching GPU pool granularity) so guest Eta samplers
+        // over large vocabularies (e.g. 152K+ logits) always fit in state room.
+        let chunk_bytes = page_bytes.max(2 * 1024 * 1024);
+        let slots_per_chunk = u32::try_from(chunk_bytes / page_bytes.max(1))
+            .unwrap_or(1)
+            .max(1);
+        let kv_chunks = self
+            .target_capacity_pages
+            .div_ceil(slots_per_chunk)
+            .max(32);
+        let total_chunks = 1u32.saturating_add(kv_chunks);
+        let kv_shape = SlotShape {
+            id: ShapeId(0),
+            kind: SlotKind::List {
+                tokens: page_size,
+                rate: 1,
+                window: None,
+            },
+            slot_bytes: page_bytes,
+            slots_per_chunk,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::State,
+        };
+        ChunkFacts {
+            chunk_bytes,
+            total_chunks,
+            segment_chunks: total_chunks,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![kv_shape],
+            ..ChunkFacts::default()
+        }
+    }
 }
 
 fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Option<LaneReadout> {
@@ -248,6 +526,66 @@ fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Optio
     })
 }
 
+fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
+    let width = out.width;
+    let last_start = out.rows.saturating_sub(1).saturating_mul(width);
+    match &out.values {
+        Values::F32(v) => {
+            if last_start + width <= v.len() && width > 0 {
+                EtaValue::F32(v[last_start..last_start + width].to_vec())
+            } else {
+                EtaValue::F32(v.clone())
+            }
+        }
+        Values::I32(v) => {
+            if last_start + width <= v.len() && width > 0 {
+                EtaValue::I32(v[last_start..last_start + width].to_vec())
+            } else {
+                EtaValue::I32(v.clone())
+            }
+        }
+    }
+}
+
+/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+pub fn compile_trace_metadata(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+) -> (poem_ir::LaneClasses, Vec<poem_ir::InputDecl>) {
+    let max_lanes = budgets.max_lanes.max(1);
+    let max_tokens = budgets.max_tokens.max(1);
+    let mut b = poem_compiler::Budget {
+        max_lanes,
+        max_tokens,
+        buckets: budgets.buckets.clone(),
+        max_adapters: budgets.max_adapters,
+        readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+    };
+    if b.buckets.is_empty() {
+        b.buckets = std::iter::successors(Some(1u32), |r| r.checked_mul(2))
+            .take_while(|&r| r < max_tokens)
+            .chain(std::iter::once(max_tokens))
+            .collect();
+    }
+    let axes = poem_compiler::Budgets::of(b);
+    let Ok(compiled) =
+        poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
+    else {
+        return (poem_ir::LaneClasses::default(), Vec::new());
+    };
+    let Ok(exports) = poem_exec::feeds::class_outputs(
+        trace,
+        &compiled,
+        budgets.max_context.max(budgets.page_size.max(1)),
+        budgets.page_size.max(1),
+    ) else {
+        return (poem_ir::LaneClasses::default(), Vec::new());
+    };
+    let classes = poem_exec::feeds::lane_classes(trace, &compiled, &exports);
+    let inputs = poem_exec::feeds::Feeds::of(trace, &compiled).decls(trace, &compiled);
+    (classes, inputs)
+}
+
 impl Backend for CpuBackend {
     fn kind(&self) -> &str {
         "cpu"
@@ -264,15 +602,30 @@ impl Backend for CpuBackend {
         let max_context = plan.request.budgets.max_context.max(page_size);
         let max_lanes = plan.request.budgets.max_lanes.max(1);
         let max_tokens = plan.request.budgets.max_tokens.max(1);
+        let trace_name = plan.request.trace.name.clone();
+
+        let mut weight_bytes = 0u64;
+        if self.weights.is_none() {
+            match &plan.request.checkpoint {
+                Checkpoint::Path(path) => {
+                    let (wfn, bytes) = weights_from_zt(path, &plan.request.trace)?;
+                    self.weights = Some(wfn);
+                    weight_bytes = bytes;
+                }
+                Checkpoint::None => {
+                    self.weights = Some(deterministic_weights(1));
+                }
+            }
+        }
 
         // Validate that the trace constructs cleanly with our weights at Open time.
         let _probe = self
             .build_forward(plan.request.trace.clone())
             .map_err(|e| Error::Load(e.to_string()))?;
 
-        let classes = poem_ir::LaneClasses::default();
-        let inputs = Vec::new();
+        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets);
         let facts = plan.request.trace.facts.clone();
+        let owns_eta = plan.coord.owns_eta();
 
         let shard_layout = Some(engine::wire::shard_layout_from_trace(
             &plan.request.trace,
@@ -281,6 +634,7 @@ impl Backend for CpuBackend {
         ));
 
         self.trace = Some(plan.request.trace);
+        self.owns_eta = owns_eta;
         self.page_size = page_size;
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
@@ -295,21 +649,36 @@ impl Backend for CpuBackend {
             host_room: None,
         });
 
+        let chunks = self.build_chunk_facts(page_size);
+        let device = DeviceFacts {
+            backend: "cpu".into(),
+            domain: MemoryDomain::HostPinned,
+            sms: 1,
+            unified_memory: true,
+            fp8_native: false,
+            native_mxfp4_moe: false,
+            storage_alignment: 64,
+            storage_max_tile_bytes: u64::MAX,
+            codegen_backend: None,
+            library_forms: LibraryForms::ALL,
+        };
+        let step_facts = engine::StepFacts::of(
+            &chunks,
+            max_lanes,
+            max_tokens,
+            0,
+            engine::Attachments::served(false, !inputs.is_empty(), false),
+        );
+        let steps = StatedSteps {
+            shapes: engine::StepShapes::of(&plan.request.steps, &step_facts),
+            eager: Vec::new(),
+        };
+        let frames_in_flight = u32::from(plan.request.frames_in_flight.max(1));
+
         let caps = Capabilities {
-            device: DeviceFacts {
-                backend: "cpu".into(),
-                domain: MemoryDomain::HostPinned,
-                sms: 1,
-                unified_memory: true,
-                fp8_native: false,
-                native_mxfp4_moe: false,
-                storage_alignment: 64,
-                storage_max_tile_bytes: 0,
-                codegen_backend: None,
-                library_forms: LibraryForms::default(),
-            },
+            device: device.clone(),
             pools: PoolFacts::default(),
-            chunks: ChunkFacts::default(),
+            chunks,
             limits: FireLimits {
                 max_lanes,
                 max_tokens,
@@ -319,10 +688,10 @@ impl Backend for CpuBackend {
                 prefill_lanes: 0,
                 max_readouts: 0,
                 replayed_rows: 0,
-                dispatch_depth: 1,
+                dispatch_depth: frames_in_flight,
             },
-            ports: PortMask::NONE,
-            geometry: GeometryClass::Host,
+            ports: PortMask::DECODE_ENVELOPE,
+            geometry: GeometryClass::DecodeEnvelope,
             kv_handle: None,
             media_encode: false,
             rs_verbs: false,
@@ -339,22 +708,31 @@ impl Backend for CpuBackend {
             inputs,
             classes,
             guest_cost: GuestCost::default(),
-            frames_in_flight: 1,
+            frames_in_flight,
             mixed_lanes: MixedLanes::default(),
             host_ops: HostOps::default(),
-            steps: StatedSteps::default(),
+            steps,
         };
 
         Ok(ShardFacts {
             kind: "cpu".into(),
             page_size,
             loaded: Loaded {
-                facts: LoadFacts::default(),
+                facts: LoadFacts {
+                    trace_name,
+                    weight_bytes,
+                    ..LoadFacts::default()
+                },
                 caps,
             },
-            device_facts: None,
+            device_facts: Some(device),
             readout_facts: ReadoutFacts::default(),
-            fire_ceiling: None,
+            fire_ceiling: Some(FireCeiling {
+                lanes: max_lanes,
+                tokens: max_tokens,
+                page_size: Some(page_size),
+                context_binds: false,
+            }),
             tap_groups: None,
             cover_fingerprint: None,
             committed_covers: Vec::new(),
@@ -362,8 +740,8 @@ impl Backend for CpuBackend {
             measured_at_load: Vec::new(),
             asynchronous: false,
             disk_kv_tier: false,
-            supports_programs: false,
-            supports_channels: false,
+            supports_programs: owns_eta,
+            supports_channels: owns_eta,
             supports_pool: false,
             supports_tiers: false,
             supports_weights: false,
@@ -479,10 +857,83 @@ impl Backend for CpuBackend {
                     self.emit(ev);
                     results.push(ApplyResult::Unit);
                 }
+                // Host-interpreted Eta Programs & Channels (Stage P-1 Rank 0 only).
+                ShardMutation::RegisterProgram(reg) if self.owns_eta => {
+                    let id = self.guest.register(&reg)?;
+                    results.push(ApplyResult::ProgramId(id));
+                }
+                ShardMutation::PrewarmPrograms(regs) if self.owns_eta => {
+                    self.guest.prewarm(&regs)?;
+                    results.push(ApplyResult::Unit);
+                }
+                ShardMutation::CloseProgram(id) if self.owns_eta => {
+                    self.guest.close_program(id)?;
+                    results.push(ApplyResult::Unit);
+                }
+                ShardMutation::ProgramFacts(id) if self.owns_eta => {
+                    let facts = self.guest.program_facts(id)?;
+                    results.push(ApplyResult::ProgramFacts(facts));
+                }
+                ShardMutation::AdapterKey(_) if self.owns_eta => {
+                    results.push(ApplyResult::OptU128(None));
+                }
+                ShardMutation::FireFacts { .. } if self.owns_eta => {
+                    results.push(ApplyResult::FireFacts(FireFacts::default()));
+                }
+                ShardMutation::GuestState { .. } if self.owns_eta => {
+                    results.push(ApplyResult::GuestState(GuestState::default()));
+                }
+                ShardMutation::StandingAfter(_) if self.owns_eta => {
+                    results.push(ApplyResult::U64(0));
+                }
+                ShardMutation::RebindSlots(_) if self.owns_eta => {
+                    results.push(ApplyResult::Unit);
+                }
+                ShardMutation::BindInstance(binding) if self.owns_eta => {
+                    let bound = self.guest.bind(&binding)?;
+                    results.push(ApplyResult::BoundInstance(bound));
+                }
+                ShardMutation::CloseInstance(id) if self.owns_eta => {
+                    let freed = self.guest.close_instance(id)?;
+                    results.push(ApplyResult::U64(freed));
+                }
+                ShardMutation::ChannelHolds(_) if self.owns_eta => {
+                    results.push(ApplyResult::Bool(true));
+                }
+                ShardMutation::RingFacts(_) if self.owns_eta => {
+                    results.push(ApplyResult::RingFacts(None));
+                }
+                ShardMutation::OpenChannel(reg) if self.owns_eta => {
+                    let ch = self.guest.open_channel(&reg)?;
+                    results.push(ApplyResult::RegisteredChannel(ch));
+                }
+                ShardMutation::CloseChannel(id) if self.owns_eta => {
+                    self.guest.close_channel(id)?;
+                    results.push(ApplyResult::Unit);
+                }
+                ShardMutation::PublishChannel {
+                    instance,
+                    channel,
+                    cell,
+                } if self.owns_eta => {
+                    let ok = self.guest.publish(instance, channel, &cell)?;
+                    results.push(ApplyResult::Bool(ok));
+                }
+                ShardMutation::TakeChannel { instance, channel } if self.owns_eta => {
+                    let bytes = self.guest.take(instance, channel)?;
+                    results.push(ApplyResult::OptBytes(bytes));
+                }
                 ShardMutation::SettleFrame(_)
                 | ShardMutation::ExpectFire(_)
                 | ShardMutation::PublishLanded => {
                     results.push(ApplyResult::Unit);
+                }
+                ShardMutation::ResolveStepControl { step, mut control } if self.owns_eta => {
+                    self.resolve_step_control(&step, &mut control, true)?;
+                    results.push(ApplyResult::StepControl(Box::new(control)));
+                }
+                ShardMutation::ResolveStepControl { control, .. } => {
+                    results.push(ApplyResult::StepControl(Box::new(control)));
                 }
                 _ => {
                     return Err(Error::unsupported("cpu", "apply_mutation"));
@@ -509,7 +960,7 @@ impl Backend for CpuBackend {
         let mut tickets = Vec::with_capacity(packet.steps.len());
 
         for (step_idx, step_pkt) in packet.steps.into_iter().enumerate() {
-            let ctrl = step_pkt.control.base().clone();
+            let mut ctrl = step_pkt.control.base().clone();
             if ctrl.lanes() != step_pkt.step.lanes.len() {
                 return Err(Error::Invalid(format!(
                     "StepControl lane count ({}) != Step lane count ({})",
@@ -526,8 +977,17 @@ impl Backend for CpuBackend {
                 });
             }
 
+            if self.owns_eta {
+                for (instance, channel, cell) in &step_pkt.inbound_cells {
+                    let _ = self.guest.publish(*instance, *channel, cell)?;
+                }
+                self.resolve_step_control(&step_pkt.step, &mut ctrl, false)?;
+            }
+
             let mut seen_slots = BTreeSet::new();
             let mut step_readouts = Vec::new();
+            let mut lane_outputs: Vec<Vec<engine_cpu::forward::Output>> =
+                Vec::with_capacity(step_pkt.step.lanes.len());
             for (lane_idx, lane) in step_pkt.step.lanes.iter().enumerate() {
                 if !lane.kv_less && !seen_slots.insert(lane.slot) {
                     return Err(Error::Invalid(format!(
@@ -544,13 +1004,55 @@ impl Backend for CpuBackend {
                     .copied()
                     .unwrap_or(lane.kv.held);
 
+                // Fresh sequence starting at position 0 resets the slot's Forward KV state.
+                if start_pos == 0 && lane.kv.held == 0 {
+                    self.slots.remove(&lane.slot);
+                }
+
                 let fwd = self.ensure_slot(lane.slot)?;
+                tracing::debug!(
+                    slot = lane.slot,
+                    start_pos,
+                    kv_held = lane.kv.held,
+                    word = lane.word,
+                    n_tokens = tokens.len(),
+                    first_tokens = ?&tokens[..tokens.len().min(6)],
+                    "cpu forward step"
+                );
                 let outs = fwd
                     .step(tokens, start_pos, lane.word)
                     .map_err(Error::Device)?;
                 for out in &outs {
                     if let Some(ro) = select_readout(out, &lane.readout) {
                         step_readouts.push(ro);
+                    }
+                }
+                lane_outputs.push(outs);
+            }
+
+            let mut outcome = StepOutcome::committed();
+            if self.owns_eta {
+                for att in &step_pkt.step.attachments {
+                    let wanted = self.guest.outputs_of(att.instance);
+                    let mut pass_outputs: Vec<(String, u32, EtaValue)> = Vec::new();
+                    for (name, rel_lane) in wanted {
+                        let abs_lane = (att.lane + rel_lane) as usize;
+                        if let Some(outs) = lane_outputs.get(abs_lane)
+                            && let Some(out) = outs.iter().find(|o| o.name == name)
+                        {
+                            pass_outputs.push((name, rel_lane, last_row_eta_value(out)));
+                        }
+                    }
+                    if let Err(err) = self.guest.fire_interpreted(
+                        att.instance,
+                        &pass_outputs,
+                        Stage::Epilogue,
+                    ) {
+                        outcome.fault_lanes(
+                            att.lane..att.lane + att.lanes,
+                            Some(att.instance),
+                            &err.to_string(),
+                        );
                     }
                 }
             }
@@ -568,7 +1070,7 @@ impl Backend for CpuBackend {
                     frame: packet.frame_id,
                     step: u32::try_from(step_idx).unwrap_or(u32::MAX),
                 },
-                outcome: StepOutcome::committed(),
+                outcome,
                 outbound_cells: Vec::new(),
                 outbound_drained: false,
             });
@@ -588,6 +1090,10 @@ impl Backend for CpuBackend {
     fn set_event_sink(&mut self, sink: EventSink) {
         self.sink = Some(sink);
     }
+
+    fn live(&self) -> engine::live::Live {
+        self.guest.live()
+    }
 }
 
 #[cfg(test)]
@@ -598,73 +1104,68 @@ mod tests {
     use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
     use engine::wire::{ControlPlan, ShardCoord, ShardHandshake, StepPacket, WaveSlot};
     use engine::{FrameId, StepRules};
-    use poem_ir::{Dtype, Platform};
+    use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
     use shard::Shard;
 
-    fn tiny_trace() -> Trace {
-        use poem::{ForwardHybrid, Input, StateRows, Weight, ops};
+    const VOCAB: u32 = 32;
+    const WIDTH: u64 = 32;
+    const HEAD_DIM: u32 = 16;
+    const HEADS: u32 = 2;
+    const PAGE: u32 = 16;
 
-        struct Micro;
+    struct TinyCausal;
 
-        impl ForwardHybrid for Micro {
-            fn states(&self) -> StateRows {
-                let mut spec = StateRows::new();
-                spec.kv("kv", Dtype::Bf16, [16, 16], 8);
-                spec
-            }
-
-            fn forward(&self, inputs: Input) {
-                let w =
-                    |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
-                let table = w("embed", 32, 16);
-                let x = ops::gather::embed(&inputs.tokens(), &table, 32);
-                let q = ops::linear::matmul(&x, &w("q", 16, 16));
-                let k = ops::linear::matmul(&x, &w("k", 16, 16));
-                let v = ops::linear::matmul(&x, &w("v", 16, 16));
-                ops::attn::kv_append(
-                    &k,
-                    Some(&v),
-                    inputs.kv("kv"),
-                    &inputs.write_page("kv"),
-                    &inputs.write_offset("kv"),
-                );
-                let a = ops::attn::attend(
-                    &q,
-                    &inputs,
-                    "kv",
-                    2,
-                    2,
-                    8,
-                    0.353_553_4,
-                    None,
-                    None,
-                    None,
-                    true,
-                    None,
-                    None,
-                    false,
-                    false,
-                );
-                let h = ops::linear::matmul(&a, &w("o", 16, 16));
-                let y = ops::elemwise::add(&x, &h);
-                let logits = ops::linear::lm_head(&y, &table);
-                poem::output("logits", &logits, None);
-            }
+    impl ForwardHybrid for TinyCausal {
+        fn states(&self) -> StateRows {
+            let mut spec = StateRows::new();
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            spec.kv("kv", Dtype::F32, [plane, plane], HEAD_DIM);
+            spec
         }
 
-        poem::trace_hybrid("cpu-tiny", &Micro, Platform::Cuda)
+        fn forward(&self, inputs: Input) {
+            let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::F32);
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            let table = w("embed", u64::from(VOCAB), WIDTH);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
+            let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
+            let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
+            ops::attn::kv_append(
+                &k,
+                Some(&v),
+                inputs.kv("kv"),
+                &inputs.write_page("kv"),
+                &inputs.write_offset("kv"),
+            );
+            let a = ops::attn::attend(
+                &q, &inputs, "kv", HEADS, HEADS, HEAD_DIM, 0.25, None, None, None, true, None,
+                None, false, false,
+            );
+            let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+            let y = ops::elemwise::residual_add(&x, &h);
+            let logits = ops::linear::lm_head(&y, &table);
+            poem::output("logits", &logits, None);
+        }
     }
 
-    fn load_req(trace: Trace) -> LoadRequest {
+    fn load_request(trace: Trace) -> LoadRequest {
         LoadRequest {
             trace,
             checkpoint: Checkpoint::None,
             budgets: Budgets {
-                max_lanes: 8,
-                max_tokens: 256,
-                page_size: 16,
-                max_context: 256,
-                ..Budgets::default()
+                max_lanes: 4,
+                max_tokens: 64,
+                buckets: vec![1, 16, 64],
+                max_adapters: 0,
+                page_size: PAGE,
+                max_context: 128,
+                context_declared: false,
+                slots: 4,
+                max_patches: None,
+                max_images: None,
+                max_voxels: None,
+                max_clips: None,
             },
             residency: Residency::default(),
             ordinal: 0,
@@ -673,163 +1174,153 @@ mod tests {
         }
     }
 
-    fn run_sequence_through_shard(mut shard: Shard, trace: Trace) -> (Vec<f32>, Vec<f32>) {
-        let _loaded = shard.load(load_req(trace)).expect("load on shard");
-
-        // Step 1: 3-token prefill
-        let prefill = Step {
+    fn step_for(slot: u32, tokens: Vec<u32>, positions: Vec<u32>, held: u32) -> Step {
+        Step {
             lanes: vec![Lane {
-                slot: 0,
-                tokens: vec![3, 7, 11],
-                positions: vec![0, 1, 2],
+                slot,
+                tokens,
+                positions,
                 kv: KvDelta {
-                    held: 0,
-                    ..KvDelta::default()
+                    held,
+                    ..Default::default()
                 },
                 readout: Readout::Last,
                 ..Lane::default()
             }],
             ..Step::default()
-        };
-        let t1 = shard
-            .submit(&FrameSubmission::of(prefill))
-            .expect("prefill submit");
-        let r1 = t1.steps[0].readouts[0].values.clone();
-
-        // Step 2: 1-token decode
-        let decode = Step {
-            lanes: vec![Lane {
-                slot: 0,
-                tokens: vec![19],
-                positions: vec![3],
-                kv: KvDelta {
-                    held: 3,
-                    ..KvDelta::default()
-                },
-                readout: Readout::Last,
-                ..Lane::default()
-            }],
-            ..Step::default()
-        };
-        let t2 = shard
-            .submit(&FrameSubmission::of(decode))
-            .expect("decode submit");
-        let r2 = t2.steps[0].readouts[0].values.clone();
-        (r1, r2)
+        }
     }
 
     #[test]
-    fn cpu_backend_local_and_loopback_match_forward_bitwise() {
-        let trace = tiny_trace();
-        let seed = 0x51a2_d00d_u64;
+    fn cpu_backend_local_and_loopback_match_reference_forward_bitwise() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let weights = deterministic_weights(42);
 
-        // Oracle: direct engine_cpu::Forward
-        let weights = deterministic_weights(seed);
-        let mut oracle =
-            Forward::new(trace.clone(), None, &move |n, c| weights(n, c)).expect("oracle forward");
-        let o1 = oracle.step(&[3, 7, 11], 0, 0).expect("oracle prefill");
-        let o2 = oracle.step(&[19], 3, 0).expect("oracle decode");
-        let oracle_r1 = select_readout(&o1[0], &Readout::Last).unwrap().values;
-        let oracle_r2 = select_readout(&o2[0], &Readout::Last).unwrap().values;
+        // Reference direct `engine_cpu::Forward`.
+        let mut reference =
+            Forward::new(trace.clone(), None, &|n, c| weights(n, c)).expect("reference forward");
+        reference = reference.at_context(128, PAGE);
+        let prompt = vec![1u32, 4, 9, 12];
+        let ref_prefill = reference.step(&prompt, 0, 0).expect("ref prefill");
+        let Values::F32(ref_p_vals) = &ref_prefill[0].values else {
+            panic!("expected f32 logits");
+        };
+        let ref_p_last = &ref_p_vals[(prompt.len() - 1) * VOCAB as usize..];
+        let ref_decode = reference.step(&[7], 4, 0).expect("ref decode");
+        let Values::F32(ref_d_vals) = &ref_decode[0].values else {
+            panic!("expected f32 logits");
+        };
 
-        // Shard::local
-        let (local_r1, local_r2) = run_sequence_through_shard(
-            Shard::local(Box::new(CpuBackend::deterministic(seed))),
-            trace.clone(),
-        );
-        // Shard::loopback (full binary rmp-serde round-trip)
-        let (loop_r1, loop_r2) = run_sequence_through_shard(
-            Shard::loopback(Box::new(CpuBackend::deterministic(seed))),
-            trace,
-        );
+        // Shard::local over CpuBackend.
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        local
+            .load(load_request(trace.clone()))
+            .expect("local load");
+        let t1 = local
+            .submit(&FrameSubmission::of(step_for(
+                0,
+                prompt.clone(),
+                vec![0, 1, 2, 3],
+                0,
+            )))
+            .expect("local prefill");
+        assert_eq!(t1.steps[0].readouts[0].values.as_slice(), ref_p_last);
+        let t2 = local
+            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .expect("local decode");
+        assert_eq!(t2.steps[0].readouts[0].values.as_slice(), ref_d_vals.as_slice());
 
-        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-        assert_eq!(bits(&local_r1), bits(&oracle_r1), "local prefill bitwise");
-        assert_eq!(bits(&local_r2), bits(&oracle_r2), "local decode bitwise");
-        assert_eq!(bits(&loop_r1), bits(&oracle_r1), "loopback prefill bitwise");
-        assert_eq!(bits(&loop_r2), bits(&oracle_r2), "loopback decode bitwise");
+        // Shard::loopback over CpuBackend (dedicated thread + compact binary wire framing).
+        let mut loopback =
+            Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        loopback
+            .load(load_request(trace))
+            .expect("loopback load");
+        let l1 = loopback
+            .submit(&FrameSubmission::of(step_for(0, prompt, vec![0, 1, 2, 3], 0)))
+            .expect("loopback prefill");
+        assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
+        let l2 = loopback
+            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .expect("loopback decode");
+        assert_eq!(l2.steps[0].readouts[0].values.as_slice(), ref_d_vals.as_slice());
     }
 
     #[test]
-    fn cpu_backend_loopback_multi_lane_and_pin_unpin_eviction() {
-        let trace = tiny_trace();
-        let mut shard = Shard::loopback(Box::new(CpuBackend::deterministic(7)));
-        let _facts = shard
+    fn cpu_backend_vm_pin_unpin_eviction_and_budget_events() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let mut backend = CpuBackend::deterministic(7);
+        backend
             .open(ShardLoadPlan {
                 handshake: ShardHandshake::default(),
                 coord: ShardCoord::default(),
-                request: load_req(trace),
+                request: load_request(trace),
                 comm: Default::default(),
                 global_analysis: None,
             })
             .expect("open");
+        let _ = backend.drain_events();
 
-        // Allocate 4 pages, mark 2 droppable, then shrink budget to 2 pages -> autonomous eviction.
-        shard
+        // Allocate 6 KV pages, mark 4 as Droppable, shrink budget to 3 pages -> 3 evicted!
+        backend
             .apply(vec![
                 ShardMutation::AllocPages {
                     kind: PageKind::Kv,
-                    pages: vec![10, 11, 12, 13],
+                    pages: vec![10, 11, 12, 13, 14, 15],
                 },
                 ShardMutation::UnpinPages {
                     kind: PageKind::Kv,
-                    pages: vec![12, 13],
+                    pages: vec![12, 13, 14, 15],
                     mode: UnpinMode::Droppable,
                 },
                 ShardMutation::UpdateBudget {
-                    device_bytes: Some(2 * 4096),
+                    device_bytes: Some(3 * 4096),
                     yield_ratio: 0.75,
                 },
             ])
             .expect("apply budget shrink");
 
-        // Trying to Pin an evicted Droppable page fails cleanly with Exhausted.
-        let pin_err = shard
+        let events = backend.drain_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShardEvent::EvictedDroppable {
+                kind: PageKind::Kv,
+                pages
+            } if pages.len() == 3
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShardEvent::CapacityChanged {
+                target_capacity_pages: 3,
+                pinned_pages: 2,
+                ..
+            }
+        )));
+
+        // Re-pinning an evicted page fails cleanly with Error::Exhausted.
+        let err = backend
             .apply(vec![ShardMutation::PinPages {
                 kind: PageKind::Kv,
                 pages: vec![12],
             }])
-            .expect_err("evicted droppable page must fail pin");
-        assert!(matches!(pin_err, Error::Exhausted { .. }));
+            .expect_err("evicted page must fail PinPages");
+        assert!(matches!(err, Error::Exhausted { .. }));
 
-        // Multi-lane fire executes both lanes independently on one WaveSlot.
-        let step = Step {
-            lanes: vec![
-                Lane {
-                    slot: 0,
-                    tokens: vec![1, 2],
-                    positions: vec![0, 1],
-                    kv: KvDelta::default(),
-                    readout: Readout::Last,
-                    ..Lane::default()
-                },
-                Lane {
-                    slot: 1,
-                    tokens: vec![5, 6, 7],
-                    positions: vec![0, 1, 2],
-                    kv: KvDelta::default(),
-                    readout: Readout::Last,
-                    ..Lane::default()
-                },
-            ],
-            ..Step::default()
-        };
-        let ctrl = StepControl::from_step(&step, 16);
-        let ack = shard
+        // Fire with explicit StepControl on WaveSlot(2) records control cleanly.
+        let step = step_for(0, vec![1, 2], vec![0, 1], 0);
+        let ctrl = StepControl::from_step(&step, PAGE);
+        let ack = backend
             .fire(FramePacket {
-                frame_id: FrameId(1),
-                wave_slot: WaveSlot(0),
+                frame_id: FrameId(9),
+                wave_slot: WaveSlot(2),
                 steps: vec![StepPacket {
                     step,
-                    control: ControlPlan::Inline(ctrl),
+                    control: ControlPlan::Inline(ctrl.clone()),
                     inbound_cells: Vec::new(),
                 }],
             })
-            .expect("multi-lane fire");
-        assert_eq!(ack.steps[0].readouts.len(), 2);
-        assert_ne!(
-            ack.steps[0].readouts[0].values,
-            ack.steps[0].readouts[1].values
-        );
+            .expect("fire");
+        assert_eq!(ack.frame_id, FrameId(9));
+        assert_eq!(backend.last_control(2), Some(&ctrl));
     }
 }

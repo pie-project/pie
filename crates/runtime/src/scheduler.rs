@@ -303,6 +303,15 @@ pub(crate) async fn pool(engine_id: usize, op: worker::PoolOp) -> Result<()> {
     scheduler_handle(engine_id)?.pool(op).await
 }
 
+/// Queues a non-blocking `PoolOp::FlushVm` on `engine_id`'s lane so pending
+/// `VmTracker` mutations (e.g. `UnpinPages { mode: Preserve }` from Worker PLEX
+/// active-pin debt preemption) flush promptly even without an incoming `Fire`.
+pub(crate) fn flush_vm_nonblocking(engine_id: usize) {
+    if let Ok(handle) = scheduler_handle(engine_id) {
+        handle.pool_nonblocking(worker::PoolOp::FlushVm);
+    }
+}
+
 /// Waits until every copy engine `engine_id` was handed has landed: what an
 /// aborted move waits for before it gives back slots a copy may still write.
 pub(crate) async fn settle_copies(engine_id: usize) -> Result<()> {
@@ -527,13 +536,15 @@ pub struct SchedulerShutdownHandle {
 }
 
 fn build_engine_scheduler(engine_id: EngineId, page_size: u32) -> Result<BatchScheduler> {
-    let limits = crate::engine::get_spec(engine_id)?.scheduler_limits();
-    Ok(BatchScheduler::new(
+    let spec = crate::engine::get_spec(engine_id)?;
+    let limits = spec.scheduler_limits();
+    Ok(BatchScheduler::new_with_pp(
         engine_id,
         engine_id,
         page_size,
         limits,
         configured_frame_size(),
+        spec.pp_stages,
     ))
 }
 

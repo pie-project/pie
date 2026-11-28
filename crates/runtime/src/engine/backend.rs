@@ -92,6 +92,8 @@ pub struct EngineSpec {
     /// takes host-emitted kernels: a registration's codegen runs off the
     /// engine's thread with it.
     pub codegen_backend: Option<String>,
+    /// Pipeline-parallel stage count (`P >= 1`) advertised by the loaded engine.
+    pub pp_stages: u32,
 }
 
 impl EngineSpec {
@@ -128,6 +130,7 @@ pub fn register_engine_backend(
         .map_or(MemoryDomain::HostPinned, |facts| facts.domain);
     spec.kind = backend.kind();
     spec.codegen_backend = crate::engine::verbs::codegen_backend(&backend).map(str::to_owned);
+    spec.pp_stages = backend.pp_stages().max(1);
     let live = backend.live();
     engines.push(Some(EngineRegistration {
         spec,
