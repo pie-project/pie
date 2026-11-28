@@ -1,7 +1,6 @@
 //! A program's ring of seats: Pie's lanes over the sequences it holds at once. A launch passes
-//! every seat, so a seat is never paused: one whose lane asks nothing runs on over its own argmax
-//! (rows the lane takes later), one with no lane runs a sequence nothing reads. A seat can't go
-//! back: a lane whose rows leave what its seat ran restarts it from position 0, its history forced.
+//! every seat; a seat can't go back, so a lane whose rows leave what its seat ran restarts it from
+//! position 0, its history forced.
 
 use std::collections::HashMap;
 
@@ -55,8 +54,7 @@ struct Seat {
 }
 
 /// The seats' shared KV pool: its positions and rows, and each seat's window in it (first
-/// position, positions); `sent` once the wafer was told them. A seat with no lane has no window
-/// (none of its positions: its idle passes write no KV).
+/// position, positions); `sent` once the wafer was told them.
 struct Pool {
     size: usize,
     rows: usize,
@@ -65,7 +63,7 @@ struct Pool {
 }
 
 /// A seat's window when it has no lane: no positions (the wafer writes none of its KV).
-pub(super) const IDLE: (usize, usize) = (0, 0);
+const IDLE: (usize, usize) = (0, 0);
 
 /// The pool's free stretches (from, to) past the windows of the seats `of` takes.
 fn gaps(wins: &[(usize, usize)], size: usize, of: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
@@ -86,10 +84,9 @@ fn gaps(wins: &[(usize, usize)], size: usize, of: impl Fn(usize) -> bool) -> Vec
 /// Each seat's window: (first position, positions).
 type Windows = Vec<(usize, usize)>;
 
-/// Seat `j`'s window grown to at least `floor` positions (as much of `want` as fits): from `at`
-/// (in place), else from the start of the widest stretch, the seats `movable` takes put where
-/// room is left wherever they are in its way, each at its size (one holding nothing at `least`).
-/// The windows, the rows the moved seats held, and the stretch it grows in.
+/// Seat `j`'s window grown to at least `floor` positions (as much of `want` as fits), from `at`
+/// or the widest free stretch, the `movable` seats in its way moved: the windows, the rows the
+/// moved seats held, and the stretch it grows in.
 #[allow(clippy::too_many_arguments)]
 fn make_room(
     wins: &[(usize, usize)],
@@ -115,7 +112,6 @@ fn make_room(
             .filter(|&(a, b)| a < b)
             .max_by_key(|&(a, b)| b - a)?,
     };
-    // (as much of `want` as leaves the seats in its way room)
     let fit = |n: usize| {
         let mut placed = wins.to_vec();
         placed[j] = (a, n);
@@ -155,8 +151,7 @@ pub(super) struct Ring {
     /// The laps a launch may run, and those past a lane's rows it runs at most.
     most: usize,
     ahead: usize,
-    /// The next launch's laps past its rows: short after a lane joins or leaves (another may
-    /// join behind it, waiting on the launch out), the most otherwise.
+    /// The next launch's laps past its rows: short after a lane joins or leaves.
     next: usize,
     seats: Vec<Seat>,
     lanes: HashMap<u32, Lane>,
@@ -182,7 +177,6 @@ impl Ring {
             wins: vec![IDLE; seats],
             sent: false,
         });
-        // (a seat holds at most the pool)
         let positions = pool.as_ref().map_or(positions, |p| positions.min(p.size));
         Ring {
             positions,
@@ -207,9 +201,7 @@ impl Ring {
         u32::try_from(self.seats.len()).unwrap_or(u32::MAX)
     }
 
-    /// Pie's pages on a shared pool: (a page's positions, pages). A page is a pool row, the
-    /// unit a window takes, so the rows Pie's lanes hold are their windows' rows (no rounding
-    /// slack, and a seat with no lane holds none).
+    /// Pie's pages on a shared pool: (a page's positions, pages), a page a pool row.
     pub(super) fn pool_pages(&self) -> Option<(u32, u32)> {
         let p = self.pool.as_ref()?;
         Some((
@@ -230,13 +222,9 @@ impl Ring {
         self.most.div_ceil(rows) * rows
     }
 
-    /// The pool's windows for the `wants`' seats: a seat whose window can't hold its lane's rows
-    /// takes a larger one (twice the rows, at least an even share): in place where the stretch
-    /// past it is free, else in the widest free stretch, else every window is laid out again from
-    /// the start, each at what its lane holds, the asking seat last; a moved window's seat starts
-    /// again from position 0.
-    /// `needs`: the positions each lane's seat is to run to, and whether it must (else its
-    /// window grows only where room is left, none laid out again for it).
+    /// The pool's windows for `needs` (a lane, the positions its seat runs to, whether it must):
+    /// a window too small grows in place, else moves to a free stretch, else (`must`) every
+    /// window is laid out again; a moved window's seat starts again from position 0.
     fn place(&mut self, needs: &[(u32, usize, bool)]) -> Result<(), String> {
         let Some(pool) = self.pool.as_ref() else {
             return Ok(());
@@ -244,13 +232,10 @@ impl Ring {
         let (size, rows) = (pool.size, pool.rows);
         let m = self.seats.len();
         let up = |n: usize| n.div_ceil(rows) * rows;
-        // (a window whole rows)
         let cap = up(self.positions).min(size);
         let even = size / m / rows * rows;
-        // (a window an even share at least: a lane joining beside held windows outgrows less)
         let least = self.least(rows).max(even).min(cap);
         let mut wins = pool.wins.clone();
-        // (a seat that holds nothing and asks for nothing: no window)
         let idle = |k: usize, wins: &Windows| {
             let s = self.seats[k];
             let asks = s.lane.is_some_and(|l| needs.iter().any(|w| w.0 == l));
@@ -277,21 +262,16 @@ impl Ring {
                     "slot {slot} holds {need} positions, a seat at most {cap}"
                 ));
             }
-            // (a launch's laps past its rows where room is left: Pie's pages hold the rows alone)
             let floor = up(need).min(cap);
             let want = up(2 * need).max(even).max(least).max(floor).min(cap);
-            // the rows a seat runs again where its window moves (none for one holding nothing)
             let held = |k: usize| {
                 let s = self.seats[k];
                 s.lane.filter(|_| s.holds).map_or(0, |l| self.lane(l).len())
             };
             let mine = held(j);
-            // windows that may move out of its way: those holding nothing, or fewer rows than it
             let free = |k: usize| held(k) == 0;
             let cheap = |k: usize| held(k) < mine;
-            // the least rows run again of: in place (the free, else the cheap, out of its way),
-            // or moved to the widest stretch; one in a stretch short of a sequence's most counted
-            // as moving again at its end, and of the same, the widest stretch to grow in
+            // the fewest rows run again: grown in place, else moved
             let tries: [(&dyn Fn(usize) -> bool, bool); 3] =
                 [(&free, true), (&cheap, true), (&free, false)];
             let best = tries
@@ -319,8 +299,7 @@ impl Ring {
             if !must {
                 continue;
             }
-            // every window again from the start: each at the rows its lane asks, an idle lane's
-            // at what it holds while they fit, each at the least while they fit
+            // every window again from the start, the asking seat last
             let held = |k: usize, (idle, low): (bool, bool)| {
                 let n = match self.seats[k].lane {
                     _ if k == j => floor,
@@ -330,7 +309,6 @@ impl Ring {
                         .map_or(if idle { self.lane(l).len() } else { 0 }, |w| w.1),
                     None => 0,
                 };
-                // (none: no window)
                 let low = if low { least } else { rows };
                 if n == 0 { 0 } else { up(n).max(low).min(cap) }
             };
@@ -339,7 +317,6 @@ impl Ring {
                 .into_iter()
                 .find(|&t| fits(t))
                 .unwrap_or((false, false));
-            // (the seat that asked last, the pool's end past it to grow into in place)
             let mut at = 0;
             for k in (0..m).filter(|&k| k != j).chain([j]) {
                 let n = held(k, idle);
@@ -362,7 +339,6 @@ impl Ring {
         }
         let pool = self.pool.as_mut().expect("a pool");
         for (k, (w, was)) in wins.iter().zip(&pool.wins).enumerate() {
-            // (one grown in place keeps its rows; moved or cut short, its seat starts again)
             if w.0 != was.0 || w.1 < was.1 {
                 self.seats[k].holds = false;
             }
@@ -410,8 +386,7 @@ impl Ring {
         }
     }
 
-    /// Seats the lanes `slots` (no more than the seats): those unseated take the first free seat,
-    /// else the seat whose lane fired longest ago.
+    /// Seats the lanes `slots`: each unseated one takes the seat whose lane fired longest ago.
     fn seat(&mut self, slots: &[u32]) {
         for &slot in slots {
             if self.seat_of(slot).is_some() {
@@ -433,16 +408,13 @@ impl Ring {
         }
     }
 
-    /// The next launch, running `wants`' rows (lanes told apart, each with rows to run) and
-    /// every other seat on: to the end of the first want that reads logits where one launch
-    /// reaches it, else past the rows.
+    /// The next launch, running `wants`' rows and every other seat on: to the first want that
+    /// reads logits where one launch reaches it, else past the rows.
     fn launch(&mut self, wants: &[(u32, &[u32], bool)]) -> Result<wafer::Launch, String> {
         let m = self.seats.len();
         let wants = &wants[..wants.len().min(m)];
         let slots: Vec<u32> = wants.iter().map(|w| w.0).collect();
         self.seat(&slots);
-        // the windows to hold the wants' rows, and to let a seat running on over its own argmax
-        // run its next laps (its window full, it would be let go)
         let laps = self.next.max(1).min(self.ahead);
         let mut needs: Vec<(u32, usize, bool)> =
             wants.iter().map(|w| (w.0, w.1.len(), true)).collect();
@@ -450,7 +422,6 @@ impl Ring {
             if let (Some(slot), true) = (s.lane, s.holds)
                 && !slots.contains(&slot)
             {
-                // (no further than it runs past the rows it asked)
                 let on = self.lane(slot).len() + laps;
                 let asked = self.lanes.get(&slot).map_or(0, |l| l.asked);
                 if on <= self.positions && on <= asked + self.ahead + laps {
@@ -465,9 +436,7 @@ impl Ring {
                 .find(|w| w.0 == slot)
                 .map(|w| (w.1, s.from(slot, w.1)))
         };
-        // laps: the rows' and some past them, no seat past its positions
         let need = wants.iter().map(|w| w.1.len() - self.from(w.0, w.1)).max();
-        // (a lane joining or restarting: the others' rows wait on its launch, kept short)
         let joins = wants.iter().any(|w| self.from(w.0, w.1) == 0);
         if joins {
             self.next = FIRST_LOOP;
@@ -485,7 +454,6 @@ impl Ring {
         let mut reads = false;
         if let Some((j, laps)) = read {
             let most = self.most.min(room.unwrap_or(self.positions));
-            // (a forced stretch before it stops short of the rows read)
             reads = laps <= most;
             passes = if reads {
                 (laps - 1) * m + j + 1
@@ -500,7 +468,6 @@ impl Ring {
                 if let (Some(slot), true) = (s.lane, s.holds)
                     && !slots.contains(&slot)
                 {
-                    // (one at its last position has no more rows: its seat is let go)
                     match self.room(j).saturating_sub(self.lane(slot).len()) {
                         0 => {}
                         left => laps = laps.min(left),
@@ -541,33 +508,15 @@ impl Ring {
                     force: Vec::new(),
                 })
             });
-            // (a seat of no pass stays as it is)
             self.seats[j].holds = if laps > 0 { run.is_some() } else { seat.holds };
             if let Some(run) = &run {
                 launch.first[j] = run.first;
                 launch.pos[j] = run.pos;
                 launch.force[j].clone_from(&run.force);
                 let known = &mut self.lanes.entry(run.slot).or_default().known;
-                // (rows it ran before, run again)
-                let again = wants.iter().find(|w| w.0 == run.slot).map_or(0, |w| {
-                    known
-                        .tokens
-                        .iter()
-                        .zip(w.1)
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                });
-                if run.pos == 0 && again > 0 {
-                    tracing::info!(
-                        slot = run.slot,
-                        seat = j,
-                        again,
-                        "ring: a lane's seat starts again from 0, its rows forced"
-                    );
-                }
                 known.truncate(run.pos);
             }
-            // (a seat running no lane's rows writes no cells: it has no window)
+            // (a seat running no lane's rows has no window)
             if let Some(p) = self.pool.as_mut().filter(|_| laps > 0 && run.is_none()) {
                 p.sent &= p.wins[j] == IDLE;
                 p.wins[j] = IDLE;
@@ -616,7 +565,7 @@ impl Ring {
     pub(super) fn close(&mut self, instance: InstanceId) {
         self.next = FIRST_LOOP;
         let done = |l: &Lane| l.instance == Some(instance);
-        // (a free seat's window gives back all past an even share, as the ring started)
+        // (a freed seat's window shrinks to an even share)
         let m = self.seats.len();
         let keep = self.pool.as_ref().map(|p| {
             (p.size / m / p.rows * p.rows)
@@ -647,8 +596,7 @@ impl Ring {
         })
     }
 
-    /// Runs a fire's `wants` on `dev`, the seats running on after it where `ahead`; each one's
-    /// answer.
+    /// Runs a fire's `wants` on `dev`: each one's answer.
     #[cfg(test)]
     pub(super) fn rows(
         &mut self,
@@ -695,7 +643,6 @@ impl Ring {
             self.take(dev, false)?;
         }
         loop {
-            // (a launch of these rows out: its answer first)
             if self.out.is_some() && self.reading.is_some() {
                 if !self.landed(dev, got, wait)? {
                     return Ok(false);
@@ -755,8 +702,7 @@ impl Ring {
         Ok(true)
     }
 
-    /// A fire's rows answered: the wafer runs on while they are (a lane that samples must not
-    /// run on).
+    /// A fire's rows answered: the wafer runs on past them where `ahead` and no lane samples.
     pub(super) fn end(
         &mut self,
         dev: &mut dyn Dev,

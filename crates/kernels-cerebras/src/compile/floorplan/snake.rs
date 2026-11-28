@@ -68,8 +68,7 @@ pub fn plan(s: &Shape, pr: &Preset) -> R<Plan> {
     }
     let g2 = pr.int("G2").unwrap_or(0);
     let ne = pr.need("NE")?;
-    // a ring of seats shares the KV pool, NE PY: a sequence holds what the others' least
-    // windows (a launch's laps, whole rows) leave
+    // a ring of seats shares the KV pool: a sequence holds what the others' least windows leave
     let seats = pr.int("SEATS").unwrap_or(1).max(1);
     let cap = pr.int("CAP").unwrap_or(256);
     let least = (cap / seats).max(1).div_ceil(py) * py;

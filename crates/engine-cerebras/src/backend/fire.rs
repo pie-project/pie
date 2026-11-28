@@ -456,8 +456,7 @@ impl CerebrasEngine {
         }
     }
 
-    /// A step's fire up to its ring's launch: on to its end where the launch need not be waited
-    /// for (`wait`) or lands meanwhile, else the rest of it ([`Self::fire_on`]).
+    /// A step's fire up to its ring's launch, then [`Self::fire_on`].
     pub(super) fn fire_begin(
         &mut self,
         step: &engine::fire::Step,
@@ -629,8 +628,7 @@ impl CerebrasEngine {
             let Some(ring) = self.ring.as_mut() else {
                 return Err(Error::Load("the wafer program has no ring".into()));
             };
-            // (no launch run on past the rows while a seat is free for an instance just bound:
-            // its first fire would wait out the launch)
+            // (no run-ahead while a seat is free for an instance just bound)
             self.coming
                 .retain(|&i, t| !ring.holds(i) && t.elapsed() < COMING);
             let ahead = lookahead > 0 && !(ring.free() && !self.coming.is_empty());
@@ -657,8 +655,7 @@ impl CerebrasEngine {
         self.fire_on(step, rest, wait)
     }
 
-    /// The rest of a step's fire: its ring's launch out (`wait`: waited for) and on to its end,
-    /// else it again.
+    /// The rest of a step's fire once its ring's launch lands (`wait`: waited for), else it again.
     pub(super) fn fire_on(
         &mut self,
         step: &engine::fire::Step,
@@ -686,12 +683,11 @@ impl CerebrasEngine {
             read_rows,
             mut known,
             paged,
-            wants: _,
             seated,
             got,
-            ahead: _,
             name,
             width,
+            ..
         } = *rest;
         let lanes = &step.lanes;
         for ((at, history), got) in seated.into_iter().zip(got) {

@@ -157,12 +157,8 @@ pub fn unit_chains(plan: &Plan, floor: &Floor, w: &mut Wiring) -> R<()> {
 }
 
 /// The weight column each row's handoff turns in on arriving at `u`: column r, but over a ring a
-/// turn takes a level-2 input its reduction roles leave idle ([`common::weight`]), so a row whose
-/// column heads a group of both reductions swaps columns with the nearest row it can; and a unit
-/// of halves turns in its MoE half (an attention PE's last read of a pass, the MoE half's x it
-/// drops, has no partial after it to order the turn's re-colour by).
-///
-/// [`common::weight`]: crate::compile::kernels::common::weight
+/// turn takes a level-2 input its reduction roles leave idle, so a column heading a group of both
+/// reductions swaps with the nearest row it can; a unit of halves turns in its MoE half.
 pub fn turns(plan: &Plan, u: &Unit) -> Vec<u32> {
     let half = match plan.partition.attn_cols {
         Some(ax) if plan.seats > 1 => ax,

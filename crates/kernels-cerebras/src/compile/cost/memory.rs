@@ -96,9 +96,8 @@ impl Moving {
     }
 }
 
-/// The bytes a weight kind's `TSTAMP:1` phase stamps take (`tdbg` and each stamp's code), as
-/// the links measure them: a layer's, by kernel set, and the rest. A `<kind>.TSTAMP` lever
-/// stands over `TSTAMP`.
+/// The bytes a weight kind's `TSTAMP:1` phase stamps take (a `<kind>.TSTAMP` lever over
+/// `TSTAMP`).
 fn stamps(plan: &Plan, kind: &str) -> f64 {
     let Ok(levers) = crate::compile::emit::params::Levers::parse(&plan.levers) else {
         return 0.0;
@@ -215,8 +214,8 @@ pub struct Anchor {
     pub head_moves: bool,
     /// The weight image's code paths that move with the plan.
     pub code: &'static [Code],
-    /// The attention rows' moving bytes, where the weight image measured is an attention row's
-    /// beside plain rows that move more (0: none): a ring's pool grows the attention rows'.
+    /// The attention rows' moving bytes where the weight image measured is an attention row's
+    /// (0: none).
     pub attention: f64,
 }
 

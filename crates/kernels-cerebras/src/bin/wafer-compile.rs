@@ -22,10 +22,8 @@
 //! `--model` names a catalog deployment (`qwen35-d9b-bf16-kv-bf16`); `--set` pins the search's
 //! keys; `--positions` the positions the program must serve. The plan carries the kernel levers
 //! its program ships with; `build --levers` sets more over them. `--seats N` is `--set SEATS=N`;
-//! `--seats auto` takes the plan (searched, or `--plan`'s) to the ring the memory model fits with
-//! the most seats, of those the largest KV pool ([`kernels_cerebras::compile::search::seats`]):
-//! each sequence at least `--min-positions`, a stream of `--stream-len` positions a seat at once;
-//! `--link` links the picks in turn into `<dir>/build` until one leaves the stack room.
+//! `--seats auto` picks the ring with the most seats the memory model fits
+//! ([`kernels_cerebras::compile::search::seats`]); `--link` links the picks in turn until one does.
 //!
 //! `build` writes everything the plan builds into `<dir>` (the sources, the artifact), its
 //! kernels the embedded ones unless `--kernels` names a directory. `link` compiles a build

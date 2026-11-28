@@ -55,9 +55,8 @@ pub struct HostLayout {
     pub token_in: Option<Rect>,
     /// The final logit softcap the host applies (monotone: the wafer's argmax stands).
     pub softcap: Option<f32>,
-    /// A token loop whose embedding is the tied head's own weight tiles (f16, `hw<half>`, at a
-    /// stride of the vocabulary rows) rounded to bf16: each head column's dims. The host reads a
-    /// launch's first pass's there too, so every pass sees the same bits.
+    /// A token loop whose embedding is the tied head's own weight tiles (`hw<half>`): each head
+    /// column's dims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tied: Vec<u32>,
     /// A ring of seats ([`crate::compile::block::seats`]); `None`: one sequence.
@@ -65,31 +64,25 @@ pub struct HostLayout {
     pub seats: Option<SeatsHost>,
 }
 
-/// Where a ring's host words go: its seats, and every unit's CY row (`spos`) as rectangles (the
-/// CX corner left out). Each seat's first x goes to unit 0's CX column (`xs`, `[seat][dims]` a
-/// PE), its forced laps to the root (`nforce`, a seat's laps; `force` by pass).
+/// Where a ring's host words go: its seats, and every unit's CY row (`spos`, `sbase`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeatsHost {
     pub m: u32,
     pub cy: Vec<Rect>,
-    /// The positions the seats' shared KV pool holds (its entries a row by the rows); each seat's
-    /// window starts at a position the host states (`sbase`), a multiple of the rows. 0: a
-    /// program of fixed windows (`NE / m` entries a row each), no `sbase`.
+    /// The positions the seats' shared KV pool holds (0: fixed windows, no `sbase`).
     #[serde(default)]
     pub pool: u32,
     /// The pool's KV rows (a window's first position their multiple); 0: the unit's rows.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rows: u32,
-    /// The per-layer-input storage columns: a launch's first lap's words go to their units' CY
-    /// rows from the host (`pls`), never down the bus.
+    /// The per-layer-input storage columns, a launch's first lap's words the host's (`pls`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ple: Vec<PleHost>,
 }
 
 /// A storage column's words for a ring's first lap: token `t`'s are storage row `t / tokens`'s,
-/// staged in `pt<store>_<row / per>` (`[row % per][column][tokens][words]`, f16), at weight column
-/// `c`; each of its units' CY row PEs (a rectangle and its first weight column) takes a seat's
-/// `words` values (f32) and a word past them, a seat after another.
+/// staged in `pt<store>_<row / per>` (`[row % per][column][tokens][words]`, f16); its units' CY
+/// row PEs (a rectangle and its first weight column) take a seat's `words` and one more each.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PleHost {
     pub store: u32,

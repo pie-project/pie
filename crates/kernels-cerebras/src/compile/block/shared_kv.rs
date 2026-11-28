@@ -2,9 +2,7 @@
 //! it from the source unit (the unit of the layer they read), whose CY row sends it north up each
 //! weight column through the sharers above it in its unit column ([`LINE`]; the sharers' weight
 //! PEs take a copy, the source's weight PEs and the sharers' CY PEs pass it). The sharers' kernels
-//! skip their own KV (`SH 1`) and run their own MLP width (`Ic`). In a ring of seats a sharer's
-//! weight PEs take the line on iq0 (memcpy's between launches) for a launch, each pass's words
-//! through a receive posted a pass ahead, the fabric holding the source back till then.
+//! skip their own KV (`SH 1`) and run their own MLP width (`Ic`).
 
 use crate::compile::abi::{Overrides, Param};
 use crate::compile::floor::{Coord, Dir, Floor};

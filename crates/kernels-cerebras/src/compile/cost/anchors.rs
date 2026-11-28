@@ -61,10 +61,8 @@ pub const ANCHORS: &[Anchor] = &[
 /// The shared kernels' weight image (`kv.csl`): positions over KV rows not a power of two take
 /// software multiplies and divides; a sliding ring that is not the window exactly masks its
 /// entries; sliding entries not a power of two index by multiplies (the e2b links: 692, 268 and
-/// 224 B over the e4b anchor's 128 rows, exact ring and 4 entries); a ring of seats' code past
-/// what its caches and references give, and its sliding rings a seat's where those take fewer
-/// than the pool's entries (the e4b links at 2 to 6 seats: 880 with a seat of no window's, and
-/// 120 B).
+/// 224 B over the e4b anchor's 128 rows, exact ring and 4 entries); a ring of seats' code, and
+/// its sliding rings a seat's (the e4b links: 880 and 120 B).
 const SHARED: &[Code] = &[
     Code {
         what: "KV rows not a power of two",
@@ -112,9 +110,8 @@ fn fixed_rings(p: &Plan) -> bool {
             .is_some_and(|n| n * p.seats < e.global.unwrap_or(e.per_row))
 }
 
-/// The windowed rows' weight image (`kv.csl`): a ring of seats' code past what its attention
-/// rows' moving bytes give (the 12B links at 2 seats and 13 entries a row: 168 B), and its
-/// sliding rings a seat's (the shared kernels' measure).
+/// The windowed rows' weight image (`kv.csl`): a ring of seats' code (the 12B links: 168 B), and
+/// its sliding rings a seat's.
 const WINDOWS: &[Code] = &[
     Code {
         what: "a ring of seats",
@@ -130,8 +127,8 @@ const WINDOWS: &[Code] = &[
     },
 ];
 
-/// The routed experts' weight image (the MoE half's): a ring of seats' code (the gpt-oss links at
-/// 2 to 11 seats: 304 B).
+/// The routed experts' weight image (the MoE half's): a ring of seats' code (the gpt-oss links:
+/// 304 B).
 const EXPERTS: &[Code] = &[Code {
     what: "a ring of seats",
     on: |p: &Plan| p.seats > 1,

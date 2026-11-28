@@ -89,13 +89,12 @@ pub struct ArtifactModel {
     eps: f32,
     /// `lgt`'s prescale (the plan's: the band head's 2^15 logits; 1 without one).
     lgt_scale: f32,
-    /// A ring's seats' KV windows in its shared pool: (first position, positions), the pool split
-    /// evenly until [`ArtifactModel::windows`] states others (empty: fixed windows or one seat).
+    /// A ring's seats' KV windows in its shared pool: (first position, positions); empty: fixed
+    /// windows or one seat.
     wins: Vec<(usize, usize)>,
-    /// The wafer holds `wins`' first positions (`sbase`): put again only once they change.
+    /// The wafer holds `wins`' first positions (`sbase`).
     wins_put: bool,
-    /// A ring's per-layer-input files, a storage column's (`pt<store>_<n>`, [`HostLayout`]'s
-    /// `ple`): a launch's first lap's words are the host's.
+    /// A ring's per-layer-input files by storage column (`pt<store>_<n>`).
     ple: Vec<Vec<Rows>>,
 }
 
@@ -252,8 +251,7 @@ impl ArtifactModel {
         r
     }
 
-    /// A ring's first lap's per-layer inputs, each seat's first token's (`pls`, a seat after
-    /// another in every CY row PE of a storage column's units): the bus carries one token a pass.
+    /// A ring's first lap's per-layer inputs, each seat's first token's (`pls`).
     fn put_ple(&mut self, s: &SeatsHost, first: &[u32]) -> R<()> {
         let t0 = Instant::now();
         for (st, files) in s.ple.iter().zip(&self.ple) {
@@ -444,9 +442,7 @@ impl ArtifactModel {
     }
 
     /// The seats' KV windows from here on, (first position, positions) a seat: each within the
-    /// pool, from a multiple of the rows, none over another; one of no positions a seat with no
-    /// sequence (its passes write no KV). A seat's window changes only as it
-    /// starts again at position 0 (the attention learns a window's first entry there).
+    /// pool, from a multiple of the rows, none over another; no positions: a seat with no sequence.
     pub fn windows(&mut self, wins: &[(usize, usize)]) -> R<()> {
         let pool = self.hl.seats.as_ref().map_or(0, |s| s.pool as usize);
         let rows = self.hl.pool_rows() as usize;
@@ -457,7 +453,6 @@ impl ArtifactModel {
                 self.seats()
             ));
         }
-        // (a window of no positions: a seat with no sequence, its KV unwritten)
         let mut by: Vec<(usize, usize)> = wins.iter().copied().filter(|w| w.1 > 0).collect();
         by.sort_unstable();
         let fits = by
@@ -491,10 +486,9 @@ impl ArtifactModel {
         self.hl.seats.as_ref().map_or(1, |s| s.m as usize)
     }
 
-    /// One launch of `n` passes round the seats (pass `s` seat `s % seats`'s): seat `j` starts at position `pos[j]` with token
-    /// `first[j]`, its first `force[j].len()` laps take `force[j]` as their next token (then its
-    /// own argmax). Every pass's winner (forced passes too). A program of
-    /// one seat runs one sequence so (its x and its launch's position).
+    /// One launch of `n` passes round the seats (pass `s` seat `s % seats`'s): seat `j` starts at
+    /// position `pos[j]` with token `first[j]`, its first laps taking `force[j]` as their next
+    /// token (then its own argmax). Every pass's winner.
     pub fn ring_launch(
         &mut self,
         first: &[u32],

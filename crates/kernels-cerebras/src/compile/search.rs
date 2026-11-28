@@ -350,8 +350,7 @@ impl Search<'_> {
 }
 
 /// What a ring is chosen for: each sequence's positions at least, and `stream` positions a
-/// sequence for as many seats at once (the pool holding each a window of them, whole rows; none
-/// asked, a launch's positions: a pool too small for every seat's stream restarts lanes).
+/// sequence for every seat at once (none: a launch's).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Want {
     pub positions: Option<u32>,
@@ -365,10 +364,9 @@ pub struct Seated {
     pub room: f64,
 }
 
-/// The rings of `plan`'s partition that plan, build, serve `want` and fit (the memory model's room
-/// at least [`STACK_ROOM`]), the most seats first and of those the largest pool: seats from 1 to
-/// the units' bound (or `seats` alone) over KV entries a row from the seats to those a sequence of
-/// [`POSITIONS`] takes (or the plan's). A pick is confirmed by its link.
+/// The rings of `plan`'s partition that build, serve `want` and fit (the memory model's room at
+/// least [`STACK_ROOM`]), the most seats first and of those the largest pool (`seats`: those
+/// alone).
 pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
     let p = &plan.partition;
     let anchor = memory::anchor(&plan.shape);
@@ -409,9 +407,8 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
     Ok(out)
 }
 
-/// `plan` as a ring of `m` seats over `ne` KV entries a row (its global cache's too): a sequence
-/// holds what the others' least windows (a launch's laps, whole rows) leave, within the RoPE
-/// tables' reach and the positions the plan serves or [`POSITIONS`].
+/// `plan` as a ring of `m` seats over `ne` KV entries a row: a sequence holds what the others'
+/// least windows leave, within the RoPE tables' reach.
 fn ring(plan: &Plan, m: u32, ne: u32) -> Option<Plan> {
     let mut q = plan.clone();
     let rows = q.partition.kv_rows.max(1);

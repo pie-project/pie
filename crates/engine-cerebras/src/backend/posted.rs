@@ -39,8 +39,8 @@ impl CerebrasEngine {
         self.asynchronous() && self.sink.is_some()
     }
 
-    /// Runs the posted steps in order, reporting each landed: a step whose ring launch is out
-    /// waits, and the steps after it, till the launch lands ([`CerebrasEngine::wake_on_posted`]).
+    /// Runs the posted steps in order, reporting each landed; a step whose ring launch is out
+    /// parks, and the steps after it, till the launch lands.
     pub(super) fn pump(&mut self) {
         self.settle(false);
     }
@@ -81,8 +81,7 @@ impl CerebrasEngine {
         }
     }
 
-    /// The wafer's posted answers wake the lane to settle what waits on them: a step lands
-    /// when its launch does, not at the lane's next request.
+    /// The wafer's posted answers wake the lane, so a parked step lands when its launch does.
     pub(super) fn wake_on_posted(&self) {
         if let (true, Some(sink), Some(model)) = (self.settling(), &self.sink, &self.model) {
             let sink = std::sync::Arc::clone(sink);

@@ -8,14 +8,10 @@
 //! - **Line windows** ([`lines`]): a GEMM-regime queue rebound among a line's colours: H1-H4.
 //! - **Hub loops** ([`hub_loops`]): a tiled-regime blocking send of more words than the hub's
 //!   loop holds before its receive is posted.
-//! - **Re-binds**: an output queue re-coloured during a launch with no drain wait in the
-//!   function (a send still in it would leave on the new colour).
+//! - **Re-binds**: an output queue re-coloured during a launch with no drain wait.
 //! - **Late inputs** ([`late_inputs`]): a ring's input queue re-coloured during a launch to a
-//!   colour another unit (or the head) sends on, a link's or a line's of turns: nothing holds the
-//!   next pass's words back (such a flow holds a queue bound for good).
-//! - **Seats** ([`seats`]): a ring of more seats than the units' hand-offs hold; ([`seat_pool`]) a
-//!   KV pool of more positions than CY's word to the attention carries; ([`seat_bus`]) a launch's
-//!   per-layer-input words past what one receive of CY's takes.
+//!   colour another unit sends on.
+//! - **Seats** ([`seats`], [`seat_pool`], [`seat_bus`], [`seat_turns`]): a ring's limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,9 +39,7 @@ pub fn hazards(
     out.into_iter().collect()
 }
 
-/// A ring of `m` seats over `units` units: every hand-off is synchronous, so a pass waits for the
-/// next unit to take the one before; `m` passes in flight over `units` units and the head close
-/// the loop only while one unit is free (`m <= units - 1`), else they deadlock.
+/// A ring of `m` seats over `units` units: the synchronous hand-offs deadlock past `units - 1`.
 #[must_use]
 pub fn seats(m: u32, units: u32) -> Option<String> {
     (m > 1 && m >= units).then(|| {
@@ -56,8 +50,7 @@ pub fn seats(m: u32, units: u32) -> Option<String> {
     })
 }
 
-/// A ring's KV pool of `pool` positions: CY's word to the attention carries a window's position
-/// in its low 16 bits (2 seat + its reset above), so a position past them reads as another seat's.
+/// A ring's KV pool of `pool` positions: CY's word to the attention carries 16 bits of it.
 #[must_use]
 pub fn seat_pool(pool: u32) -> Option<String> {
     (pool > 1 << 16).then(|| {
@@ -65,9 +58,8 @@ pub fn seat_pool(pool: u32) -> Option<String> {
     })
 }
 
-/// A ring's per-layer-input bus of `words` words a pass (and its sequence word) over launches of
-/// up to `cap` passes: each CY takes a launch's passes past its first lap in one receive, whose
-/// extent (u16) holds no more than 65535 words.
+/// A ring's per-layer-input bus of `words` words a pass (and one more) over launches of `cap`
+/// passes: one CY receive (a u16 extent) takes them all.
 #[must_use]
 pub fn seat_bus(cap: u32, words: u32) -> Option<String> {
     let n = u64::from(cap) * u64::from(words + 1);
@@ -76,12 +68,8 @@ pub fn seat_bus(cap: u32, words: u32) -> Option<String> {
     })
 }
 
-/// A ring's head control source (`text`, as the ring writes it): its token words feed PEs that
-/// turn a route to send (the PLE stores on TB, the token loop's winner row on its row word), each
-/// turning back only at the next word, after a fixed wait. One word a pass leaves a pass between
-/// owners; words back to back (a lap of seats' in a loop) turn the next owner's route while the
-/// last one's words are still on it. A send on those queues in a loop inside the pass loop (or
-/// any loop of a function, which runs once a pass) is that burst.
+/// A ring's head control source (`text`): its token words feed PEs that turn a route to send, so
+/// they go one a pass; a send of them in a loop within the pass loop is refused.
 #[must_use]
 pub fn seat_turns(text: &str) -> Option<String> {
     const FEEDS: [&str; 2] = ["fout(q_tb", "fout(q_ww"];
@@ -126,12 +114,8 @@ pub fn seat_turns(text: &str) -> Option<String> {
 }
 
 /// The input queues of a ring of seats re-coloured during a launch to a colour whose words come
-/// from outside the PE's unit, one line a kernel's host word. A pass ahead sends on that colour
-/// whenever its own unit is done (the hand-offs carry no credit), so its words may be at the
-/// queue when it is re-coloured; an input from within the unit waits for the PE's own pass.
-/// Such an input holds a queue bound at the start. A colour the unit's own CX sends on after the
-/// PE's last partial ([`Late::Posted`]) may be bound once no later word of the queue's own colour
-/// can come, which is before that partial is sent: bound after it, the order is only timing's.
+/// from outside the PE's unit (a pass ahead may already be sending on it), or to one the unit's
+/// CX sends on after the PE's last partial ([`Late::Posted`]) where bound after that partial.
 pub fn late_inputs(
     prog: &Program,
     kinds: &Kernels,

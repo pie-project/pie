@@ -179,10 +179,10 @@ impl Model {
     }
 }
 
-/// A [`Model`] on its own thread.
 /// What a posted answer landing tells.
 type Wake = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>>;
 
+/// A [`Model`] on its own thread.
 pub struct Wafer {
     jobs: Option<mpsc::Sender<Job>>,
     answers: mpsc::Receiver<Answer>,
@@ -435,13 +435,12 @@ impl Wafer {
             .map(|got| got.map(|(argmax, _)| argmax))
     }
 
-    /// Posts a launch of the ring's seats: every pass's argmax, and the logits it reads, come from
-    /// [`Wafer::take_answer`].
     /// `wake` told each posted answer as it lands.
     pub fn on_posted(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         *self.wake.lock().unwrap() = Some(wake);
     }
 
+    /// Posts a launch of the ring's seats, answered by [`Wafer::take_answer`].
     pub fn post_ring(&mut self, launch: Launch) -> R<()> {
         self.send(Job::Ring(launch))
     }

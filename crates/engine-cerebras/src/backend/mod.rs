@@ -187,7 +187,6 @@ impl Engine for CerebrasEngine {
     /// The fire the wafer program is built for; a stated context is its
     /// positions, built into the program.
     fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
-        // (lanes past a ring's seats or a unit program's lanes the load cuts to them)
         Some(engine::load::FireCeiling {
             lanes: 16,
             tokens: 64,
@@ -270,8 +269,7 @@ impl Engine for CerebrasEngine {
         }
         let width = readout.map(|(_, width)| width);
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
-        // a stream reading's program (its host.json), or a directory of them, one a reading (a
-        // linked decode program's own artifact is not one)
+        // a stream reading's program (its host.json), or a directory of them, one a reading
         if let Some(programs) = self
             .debug
             .program
@@ -472,10 +470,8 @@ impl Engine for CerebrasEngine {
             pools,
             chunks,
             limits: FireLimits {
-                // One a sequence the program holds, the lanes past them waiting in the runtime
-                // (lanes taking turns on one sequence's cache would replay its history each turn).
+                // One a sequence the program holds.
                 max_lanes: budgets.max_lanes.max(1).min(seats),
-                // (a ring's step runs each lane's rows on its own seat: a seat's tokens each)
                 max_tokens: self.ring.as_ref().map_or(budgets.max_tokens, |r| {
                     budgets.max_tokens.saturating_mul(r.seats())
                 }),
@@ -767,9 +763,7 @@ impl Programs for CerebrasEngine {
 }
 
 impl Channels for CerebrasEngine {
-    /// The host plane takes every registration, its ring a host one.
-    fn holds(&self, registration: &ChannelRegistration) -> bool {
-        let _ = registration;
+    fn holds(&self, _registration: &ChannelRegistration) -> bool {
         true
     }
 

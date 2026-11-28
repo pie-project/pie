@@ -29,9 +29,8 @@ pub struct StepDone {
 }
 
 impl StepDone {
-    /// No step: told the sink, it only turns the lane to publish what landed
-    /// ([`Completion::publish_landed`]), an engine whose device answers with no thread of its
-    /// own waking it so.
+    /// No step: told the sink, the lane only publishes what landed
+    /// ([`Completion::publish_landed`]).
     pub const WAKE: StepDone = StepDone {
         frame: FrameId(u64::MAX),
         step: u32::MAX,

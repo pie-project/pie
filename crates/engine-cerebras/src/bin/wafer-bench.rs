@@ -133,11 +133,9 @@ fn mean(rows: &[Vec<f64>]) -> Vec<f64> {
     m.iter().map(|v| v.round()).collect()
 }
 
-/// `--seats M`: M sequences, seat `j` the prompt and the golden's first `j` tokens, each greedy
-/// for the golden's next `n - (M - 1)`: on a ring of M seats at once, on a program of one seat
-/// one after another, `laps` laps a launch (0: as many as the ring holds). Each seat's tokens
-/// against the golden's; the ring's ms a lap (wall, and its `compute` alone) over the launches
-/// after the first; a hash of the last pass's logits (seat M - 1's), as read.
+/// `--seats M`: M greedy sequences, seat `j` the prompt and the golden's first `j` tokens, on a
+/// ring of M seats (one after another on a program of one seat), `laps` laps a launch (0: as many
+/// as the ring holds). Each seat's tokens against the golden's, and the ms a lap.
 fn ring(
     m: &mut ArtifactModel,
     prompt: &[u32],
@@ -155,8 +153,7 @@ fn ring(
         return Err(format!("--seats {seats} of {n} golden tokens"));
     }
     let made = n - (seats - 1);
-    // (a seat makes what its window holds; one done runs its own tokens again from 0; one of no
-    // window, (0, 0), idles as Pie's free seats do: token 0 at position 0, nothing forced)
+    // (a seat of no window idles: token 0 at position 0)
     let room: Vec<usize> = (0..seats)
         .map(|j| if ring > 1 { m.room(j) } else { m.positions })
         .collect();
@@ -192,7 +189,6 @@ fn ring(
                     }
                 })
                 .collect();
-            // (no more laps than a seat still making tokens has room for)
             let fits = (g.iter().zip(&at).zip(&done))
                 .filter(|(_, d)| !**d)
                 .map(|((&j, &a), _)| room[j] - a)
@@ -327,11 +323,7 @@ fn times(
     last_extra: usize,
     steps: usize,
 ) -> Result<Value, String> {
-    let decode = if reads.len() > 1 {
-        &reads[1..]
-    } else {
-        &reads[..]
-    };
+    let decode = if reads.len() > 1 { &reads[1..] } else { reads };
     let (mut layers, mut units, mut send) = (Vec::new(), Vec::new(), Vec::new());
     let mut phases = serde_json::Map::new();
     let mut lp = Value::Null;
@@ -926,14 +918,6 @@ fn run() -> Result<bool, String> {
             }
             _ => return Err(USAGE.into()),
         }
-    }
-    // (a flag the usage doesn't name is refused: ignored, it would run something else)
-    let known: Vec<&str> = USAGE
-        .split(|c: char| c.is_whitespace() || "[]()|".contains(c))
-        .filter_map(|w| w.strip_prefix("--"))
-        .collect();
-    if let Some(k) = get.keys().find(|k| !known.contains(&k.as_str())) {
-        return Err(format!("wafer-bench: no flag --{k}\n{USAGE}"));
     }
     if get.contains_key("decode") && (get.contains_key("reading") || get.contains_key("cache")) {
         return decode(&get);
