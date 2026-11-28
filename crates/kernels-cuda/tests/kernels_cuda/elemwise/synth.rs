@@ -79,9 +79,18 @@ fn hand_body() -> Body {
 }};
 "
     );
+    let hash = fnv1a64(source.as_bytes());
     Body {
-        hash: fnv1a64(source.as_bytes()),
+        hash,
         source,
+        stem: kernels_ir::ShapeStem {
+            stem_hash: hash,
+            width: 0,
+            param_count: 3,
+            result_count: 2,
+            spec_count: 0,
+        },
+        specs: Vec::new(),
         passes: 2,
         shares: false,
         table: 0,

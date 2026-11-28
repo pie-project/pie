@@ -130,6 +130,11 @@ pub fn emit_region(
                 Literal::Bool(b) => f.const_i(Elem::Pred, i64::from(b), &[rows, 1]),
                 Literal::U32(u) => f.const_i(Elem::U32, i64::from(u), &[rows, 1]),
             },
+            Op::Spec(_, elem) => match elem {
+                kernels_ir::Elem::F32 => f.const_f(Elem::F32, 0.0, &[rows, 1]),
+                kernels_ir::Elem::Bool => f.const_i(Elem::Pred, 0, &[rows, 1]),
+                kernels_ir::Elem::U32 => f.const_i(Elem::U32, 0, &[rows, 1]),
+            },
             Op::Column => f.iota(Elem::U32, &[rows, width], 1),
             Op::Broadcast(a) => promote(f, vals[a as usize], types[a as usize].0, Shape::Row, rows, width)?,
             Op::Unary(u, a) => {

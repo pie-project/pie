@@ -49,6 +49,8 @@ pub enum Operand {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Expr {
     Literal(Literal),
+    /// Tier 2 specialization/launch scalar slot (`SpecScalar`, Axiom 3.2).
+    Spec(u32, Elem),
     /// The operand as it is (a scalar across the row).
     Copy(Operand),
     Unary(Unary, Operand),

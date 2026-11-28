@@ -454,6 +454,7 @@ impl Pointwise {
             // only once it is named here.
             let pointwise = match op {
                 Op::Const(_)
+                | Op::Spec(..)
                 | Op::Unary(..)
                 | Op::Binary(..)
                 | Op::Select(..)

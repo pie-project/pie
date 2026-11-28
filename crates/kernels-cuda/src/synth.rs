@@ -30,13 +30,20 @@ pub use crate::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
 pub use kernels_ir::Region;
 use kernels_ir::{Op, Shape};
 
+/// Maximum Tier 2 `SpecScalar` values carried in `struct Body`.
+const MAX_SPECS: usize = 16;
+
 /// A region's body printed in the row skeleton's hook form ([`print`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Body {
-    /// The struct's C++ source.
+    /// The struct's C++ source (Tier 1 `ShapeStem`, invariant to `specs`).
     pub source: String,
     /// FNV-1a over `source`: the body's part of a generated kernel's key.
     pub hash: u64,
+    /// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2).
+    pub stem: kernels_ir::ShapeStem,
+    /// Tier 2 launch-time specialization scalars (`SpecScalar`, Axiom 3.2).
+    pub specs: Vec<kernels_ir::SpecScalar>,
     /// The passes the body makes over the row.
     pub passes: u32,
     /// The floats it tables what a column alone computes in.
@@ -53,21 +60,27 @@ pub struct Body {
 }
 
 impl Body {
-    /// `region` scheduled and printed, or why the row core or the printer
-    /// does not take it.
+    /// `region` scheduled and printed (hoisting Tier 2 [`kernels_ir::SpecScalar`]s
+    /// out of the compiled source into `struct Body`), or why the row core or
+    /// the printer does not take it.
     pub fn of(region: &Region) -> Result<Body, Refusal> {
-        let kernel = kernels_ir::schedule(region)
+        let (stem_region, stem, specs) = region.hoist_spec_scalars();
+        let kernel = kernels_ir::schedule(&stem_region)
             .map_err(|why| refusal(format!("the row core does not schedule the region: {why}")))?;
+        let spec_count = specs.len();
         let printed = |packing: Option<&print::Packing>| {
-            let source =
-                print::body_with(&kernel, packing).map_err(|print::Unprinted(dtype)| {
+            let source = print::body_with_specs(&kernel, packing, spec_count).map_err(
+                |print::Unprinted(dtype)| {
                     refusal(format!(
                         "a value rounds to {dtype:?}, which no hook rounds to"
                     ))
-                })?;
+                },
+            )?;
             Ok::<Body, Refusal>(Body {
                 hash: kernels_ir::fnv1a64(source.as_bytes()),
                 source,
+                stem: stem.clone(),
+                specs: specs.clone(),
                 passes: kernel.passes(),
                 table: kernel.table,
                 shares: kernel.shares,
@@ -75,7 +88,7 @@ impl Body {
                 packed: None,
             })
         };
-        let packed = print::packing(&kernel, region.width)
+        let packed = print::packing(&kernel, stem_region.width)
             .map(|packing| printed(Some(&packing)).map(Box::new))
             .transpose()?;
         Ok(Body {
@@ -302,6 +315,10 @@ pub struct Synthesized {
     universal: bool,
     /// Whether inputs are read through `__ldg` (forbids in-place input/output aliasing).
     read_only: bool,
+    /// Number of Tier 2 `SpecScalar` values carried in `struct Body`.
+    spec_count: usize,
+    /// Canonical 32-bit wire bits of Tier 2 `SpecScalar` values passed at launch.
+    spec_bits: [u32; MAX_SPECS],
 }
 
 /// The most parameters (or results) one generated kernel reads/writes.
@@ -390,6 +407,17 @@ pub fn synth_body_typed(
         })?;
     }
     let read_only = !allow_alias;
+    let spec_count = body.specs.len();
+    if spec_count > MAX_SPECS {
+        return Err(refuse(
+            OP,
+            format!("region requires {spec_count} SpecScalars (max {MAX_SPECS})"),
+        ));
+    }
+    let mut spec_bits = [0u32; MAX_SPECS];
+    for (i, s) in body.specs.iter().enumerate() {
+        spec_bits[i] = s.to_bits();
+    }
     let root = unit(body)?;
     let per = match skeleton::per(OP, width) {
         Ok(per) => per,
@@ -417,6 +445,8 @@ pub fn synth_body_typed(
                     shared: Shared::default(),
                     universal: true,
                     read_only,
+                    spec_count,
+                    spec_bits,
                 });
             }
             return Err(why);
@@ -499,6 +529,8 @@ pub fn synth_body_typed(
         },
         universal: false,
         read_only,
+        spec_count,
+        spec_bits,
     })
 }
 
@@ -660,12 +692,17 @@ impl Synthesized {
                 ),
             ));
         }
+        let body_arg = if self.spec_count == 0 {
+            ArgValue::of(&NO_FIELDS)
+        } else {
+            ArgValue::of_slice(&self.spec_bits[..self.spec_count])
+        };
         if self.universal {
             return skeleton::fire_universal(
                 ctx,
                 OP,
                 kernel,
-                ArgValue::of(&NO_FIELDS),
+                body_arg,
                 ins,
                 outs,
                 (rows, parts),
@@ -676,7 +713,7 @@ impl Synthesized {
             ctx,
             OP,
             kernel,
-            ArgValue::of(&NO_FIELDS),
+            body_arg,
             (ins, &self.stored[..self.ins]),
             (outs, &self.out_stored[..self.outs]),
             (rows, parts),
@@ -845,5 +882,71 @@ mod tests {
     fn planes_that_are_not_the_regions_are_refused() {
         let why = refused(&residual_norm(64), &INS[..2], &OUTS);
         assert!(why.contains("3 parameter(s) and 2 result(s)"), "{why}");
+    }
+
+    /// M6 ShapeStem + SpecScalar gate:
+    /// Two regions differing only in floating-point hyperparameters (`eps`,
+    /// `theta`) hoist them to Tier 2 `SpecScalar`s, yielding the exact same
+    /// `ShapeStem`, generated CUDA body, and interned `Kernel` handle (0 extra
+    /// JIT compiles) while carrying distinct per-launch `spec_bits`.
+    #[test]
+    fn shape_stem_consolidates_spec_scalars_with_zero_extra_compiles() {
+        let r_eps6 = residual_norm(4096);
+        let mut r_eps5 = r_eps6.clone();
+        r_eps5.ops[5] = Op::Const(Literal::F32(1e-5));
+
+        let b6 = Body::of(&r_eps6).expect("body eps=1e-6");
+        let b5 = Body::of(&r_eps5).expect("body eps=1e-5");
+        assert_eq!(b6.stem, b5.stem);
+        assert_eq!(b6.hash, b5.hash);
+        assert_eq!(b6.source, b5.source);
+        assert_ne!(b6.specs, b5.specs);
+        assert!(
+            b6.source.contains("__uint_as_float(this->spec["),
+            "{}",
+            b6.source
+        );
+
+        let s6 = synth_typed(&r_eps6, &INS, &OUTS).expect("synth eps=1e-6");
+        let s5 = synth_typed(&r_eps5, &INS, &OUTS).expect("synth eps=1e-5");
+        assert!(
+            std::ptr::eq(s6.kernel(), s5.kernel()),
+            "different eps must share the same interned Kernel (0 extra compiles)"
+        );
+        assert_eq!(s6.spec_count, s5.spec_count);
+        assert!(s6.spec_count >= 1);
+        assert_ne!(
+            &s6.spec_bits[..s6.spec_count],
+            &s5.spec_bits[..s5.spec_count]
+        );
+
+        // Also check RoPE norm+turn with two different eps values.
+        let nt_a = norm_turn(256, 256, 128);
+        let mut nt_b = norm_turn(256, 256, 128);
+        // Flip the first F32 const != 0/1/2/0.5 (width or eps)
+        let mut changed = false;
+        for op in &mut nt_b.ops {
+            if let Op::Const(Literal::F32(v)) = op
+                && (*v - 1e-6).abs() < 1e-9
+            {
+                *v = 1e-5;
+                changed = true;
+                break;
+            }
+        }
+        assert!(changed, "expected eps=1e-6 const in norm_turn");
+        let ins_nt = [
+            In::Rows(Dtype::Bf16),
+            In::Shared(Dtype::Bf16),
+            In::Each(Dtype::I32),
+        ];
+        let k_a = synth_typed(&nt_a, &ins_nt, &OUTS[..1]).expect("synth nt_a");
+        let k_b = synth_typed(&nt_b, &ins_nt, &OUTS[..1]).expect("synth nt_b");
+        assert!(
+            std::ptr::eq(k_a.kernel(), k_b.kernel()),
+            "norm_turn with different eps must share Kernel"
+        );
+        // Ensure nt_a wasn't mutated
+        assert_ne!(nt_a.ops, nt_b.ops);
     }
 }

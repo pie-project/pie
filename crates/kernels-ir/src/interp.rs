@@ -330,6 +330,11 @@ pub fn eval(region: &Region, args: &[Arg]) -> Result<Vec<Vec<f32>>, InterpError>
             _ => (0..n)
                 .map(|e| match *op {
                     Op::Const(l) => literal(l),
+                    Op::Spec(_, elem) => match elem {
+                        Elem::F32 => V::F(0.0),
+                        Elem::Bool => V::B(false),
+                        Elem::U32 => V::U(0),
+                    },
                     Op::Unary(u, a) => unary(u, at(&vals, a, e)),
                     Op::Binary(b, x, y) => binary(b, at(&vals, x, e), at(&vals, y, e)),
                     Op::Select(c, a, b) => {
@@ -615,6 +620,11 @@ fn entry_expr(expr: &Expr, st: &State, entries: &BTreeMap<ValueId, V>, c: u32) -
 fn apply(expr: &Expr, o: impl Fn(Operand) -> V) -> V {
     match *expr {
         Expr::Literal(l) => literal(l),
+        Expr::Spec(_, elem) => match elem {
+            Elem::F32 => V::F(0.0),
+            Elem::Bool => V::B(false),
+            Elem::U32 => V::U(0),
+        },
         Expr::Copy(a) => o(a),
         Expr::Unary(u, a) => unary(u, o(a)),
         Expr::Binary(b, x, y) => binary(b, o(x), o(y)),

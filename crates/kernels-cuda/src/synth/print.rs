@@ -115,7 +115,7 @@ fn first_reads(kernel: &Kernel) -> Vec<Option<usize>> {
 /// The operands `e` reads.
 fn operands(e: &Expr) -> Vec<Operand> {
     match *e {
-        Expr::Literal(_) | Expr::Column => Vec::new(),
+        Expr::Literal(_) | Expr::Spec(..) | Expr::Column => Vec::new(),
         Expr::Copy(a) | Expr::Unary(_, a) | Expr::Cast { value: a, .. } | Expr::Peer(a) => {
             vec![a]
         }
@@ -293,6 +293,7 @@ fn column_only(v: u32, col: u32, pass: &Loop, uniforms: &[(u32, Expr)]) -> Optio
             Expr::Literal(Literal::U32(n)) => X::U(n),
             Expr::Literal(Literal::Bool(b)) => X::B(b),
             Expr::Literal(Literal::F32(x)) => X::F(x),
+            Expr::Spec(..) => return None,
             Expr::Column => X::U(col),
             Expr::Copy(a) => o(a)?,
             Expr::Unary(Unary::Not, a) => match o(a)? {
@@ -582,6 +583,17 @@ fn elements(
 /// [`body`], its vectors laid out and its turn computed where taken as
 /// `packing` says.
 pub fn body_with(kernel: &Kernel, packing: Option<&Packing>) -> Result<String, Unprinted> {
+    body_with_specs(kernel, packing, 0)
+}
+
+/// [`body_with`], declaring `spec_count` Tier 2 [`kernels_ir::SpecScalar`]
+/// fields (`unsigned spec[spec_count];`) inside `struct Body` so two regions
+/// differing only in `eps`/`scale`/`softcap` share one compiled CUDA unit.
+pub fn body_with_specs(
+    kernel: &Kernel,
+    packing: Option<&Packing>,
+    spec_count: usize,
+) -> Result<String, Unprinted> {
     let first = first_reads(kernel);
     let mut pass_at = 0usize;
     let mut s = String::new();
@@ -771,6 +783,9 @@ pub fn body_with(kernel: &Kernel, packing: Option<&Packing>) -> Result<String, U
         kernel.passes()
     );
     source.push_str("struct Body {\n");
+    if spec_count > 0 {
+        let _ = writeln!(source, "  unsigned spec[{spec_count}];");
+    }
     if let Some(packing) = packing {
         source.push_str(&packing.source());
     }
@@ -843,6 +858,9 @@ fn expr(e: &Expr, at: At, elem: Elem) -> String {
         Expr::Literal(Literal::F32(x)) => float(x),
         Expr::Literal(Literal::Bool(b)) => if b { "true" } else { "false" }.into(),
         Expr::Literal(Literal::U32(n)) => format!("{n}u"),
+        Expr::Spec(slot, Elem::F32) => format!("__uint_as_float(this->spec[{slot}])"),
+        Expr::Spec(slot, Elem::U32) => format!("this->spec[{slot}]"),
+        Expr::Spec(slot, Elem::Bool) => format!("(this->spec[{slot}] != 0u)"),
         Expr::Column if at == At::Column => "c".into(),
         Expr::Column => "f.col(e)".into(),
         Expr::Peer(c) => format!("f.peer({})", o(c)),

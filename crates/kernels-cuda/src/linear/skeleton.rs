@@ -212,6 +212,8 @@ pub struct Epilogue {
     stored: Vec<Dtype>,
     /// Each result's cache, where it lands in one ([`Paged`]).
     paged: Vec<Option<Paged>>,
+    /// Tier 2 `SpecScalar` raw 32-bit words passed by value in `struct Body`.
+    spec_bits: Vec<u32>,
     /// What [`PartialEq`] compares, hashed once: the key the row leg's
     /// table finds this epilogue's leg by ([`RowLeg::of`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -427,9 +429,10 @@ impl Epilogue {
         let results = region.results.len();
         let stored = stored.to_vec();
         let paged = anchored.paged.clone();
+        let spec_bits: Vec<u32> = body.specs.iter().map(|s| s.to_bits()).collect();
         let key = kernels_ir::fnv1a64(
             format!(
-                "{:016x}{parts}{inputs:?}{results}{round}{windows:?}{fixed:?}{stored:?}{paged:?}",
+                "{:016x}{parts}{inputs:?}{results}{round}{windows:?}{fixed:?}{stored:?}{paged:?}{spec_bits:?}",
                 body.hash
             )
             .as_bytes(),
@@ -449,6 +452,7 @@ impl Epilogue {
             fixed,
             stored,
             paged,
+            spec_bits,
             key,
         })
     }
@@ -580,6 +584,18 @@ impl Epilogue {
     #[must_use]
     pub const fn table(&self) -> u32 {
         self.body.table
+    }
+
+    /// The `struct Body` by-value kernel launch argument: either the empty
+    /// 1-byte C++ struct placeholder or the packed Tier 2 `SpecScalar` words.
+    #[must_use]
+    pub(crate) fn body_arg(&self) -> crate::jit::ArgValue<'_> {
+        static NO_FIELDS: u8 = 0;
+        if self.spec_bits.is_empty() {
+            crate::jit::ArgValue::of(&NO_FIELDS)
+        } else {
+            crate::jit::ArgValue::of_slice(&self.spec_bits)
+        }
     }
 
     /// The kernel of skeleton template `template` (`::pie::linear::<template>`)
@@ -1046,6 +1062,7 @@ fn shifted(region: &Region, from: u32, width: u32, results: Vec<u32>) -> Region 
                 push(&mut ops, Op::Peer(m(src), local))
             }
             Op::Const(l) => push(&mut ops, Op::Const(l)),
+            Op::Spec(s, e) => push(&mut ops, Op::Spec(s, e)),
             Op::Unary(u, a) => push(&mut ops, Op::Unary(u, m(a))),
             Op::Binary(b, x, y) => push(&mut ops, Op::Binary(b, m(x), m(y))),
             Op::Select(c, x, y) => push(&mut ops, Op::Select(m(c), m(x), m(y))),

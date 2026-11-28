@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use dtype::Dtype;
-use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, Unary, ValueId};
+use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId};
 
 use crate::encode::refuse;
 use crate::error::Error;
@@ -32,13 +32,17 @@ pub enum Out {
 }
 
 /// Generated Metal shader source + launch metadata for a [`Region`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MetalKernel {
     pub entry: String,
     pub source: String,
     pub threadgroup_size: u32,
     pub width: u32,
     pub allow_alias: bool,
+    /// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2).
+    pub stem: ShapeStem,
+    /// Tier 2 specialization scalars (`[[function_constant(k)]]`).
+    pub specs: Vec<SpecScalar>,
 }
 
 fn msl_storage(dt: Dtype) -> Result<&'static str, Error> {
@@ -72,13 +76,18 @@ fn format_f32(v: f32) -> String {
     }
 }
 
-/// Emits a self-contained MSL compute kernel implementing `region`.
+/// Emits a self-contained MSL compute kernel implementing `region`, hoisting
+/// Tier 2 [`SpecScalar`]s into `[[function_constant(k)]]` so differing
+/// `eps`/`scale`/`softcap` values share one compiled Metal library (zero
+/// recompiles) and never size any `threadgroup` array.
 pub fn emit_msl(
     region: &Region,
     ins: &[In],
     outs: &[Out],
     allow_alias: bool,
 ) -> Result<MetalKernel, Error> {
+    let (canonical, stem, specs) = region.hoist_spec_scalars();
+    let region = &canonical;
     let types = region
         .types()
         .map_err(|e| refuse(OP, format!("invalid region: {e}")))?;
@@ -105,9 +114,16 @@ pub fn emit_msl(
         matches!(op, Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..))
     });
 
-    let entry = format!("pie_synth_{:016x}", region.key());
+    let entry = format!("pie_synth_{:016x}", stem.stem_hash);
     let mut s = String::with_capacity(2048);
     s.push_str("#include <metal_stdlib>\n#include <metal_simdgroup>\nusing namespace metal;\n\n");
+    for (k, spec) in specs.iter().enumerate() {
+        let ty = msl_elem(spec.elem());
+        let _ = writeln!(s, "constant {ty} spec_{k} [[function_constant({k})]];");
+    }
+    if !specs.is_empty() {
+        s.push('\n');
+    }
     s.push_str(
         "inline float pie_erf(float x) {\n\
          \x20 const float t = 1.0f / (1.0f + 0.3275911f * fabs(x));\n\
@@ -189,6 +205,8 @@ pub fn emit_msl(
         threadgroup_size: TG_SIZE,
         width: region.width,
         allow_alias,
+        stem,
+        specs,
     })
 }
 
@@ -222,6 +240,7 @@ fn emit_op_msl(
         Op::Const(Literal::F32(x)) => format_f32(x),
         Op::Const(Literal::Bool(b)) => if b { "true" } else { "false" }.to_string(),
         Op::Const(Literal::U32(u)) => format!("{u}u"),
+        Op::Spec(slot, _) => format!("spec_{slot}"),
         Op::Column => "col".to_string(),
         Op::Broadcast(a) => format!("v{a}"),
         Op::Unary(u, a) => match u {
@@ -505,5 +524,28 @@ mod tests {
         assert!(k3.source.contains("simd_sum"));
         assert!(k3.source.contains("precise::rsqrt"));
         assert!(k3.source.contains("static_cast<bfloat>"));
+        assert!(
+            k3.source.contains("constant float spec_0 [[function_constant(0)]];"),
+            "MSL emitter must hoist SpecScalars to function_constant:\n{}",
+            k3.source
+        );
+
+        // M6 ShapeStem + SpecScalar gate: two regions differing only in `eps`
+        // (1e-6 vs 1e-5) produce identical MSL source & entry (0 extra compiles)
+        // and no function_constant sizes any threadgroup array.
+        let mut res_norm_eps5 = res_norm.clone();
+        res_norm_eps5.ops[5] = Op::Const(Literal::F32(1e-5));
+        let k3_b = emit_msl(
+            &res_norm_eps5,
+            &[In::Rows(Dtype::Bf16), In::Rows(Dtype::Bf16), In::Shared(Dtype::Bf16)],
+            &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
+            false,
+        )
+        .expect("emits residual norm eps=1e-5");
+        assert_eq!(k3.stem, k3_b.stem);
+        assert_eq!(k3.entry, k3_b.entry);
+        assert_eq!(k3.source, k3_b.source);
+        assert_ne!(k3.specs, k3_b.specs);
+        assert!(!k3.source.contains("[spec_"));
     }
 }

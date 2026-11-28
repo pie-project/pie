@@ -73,15 +73,12 @@ pub fn gemv(
             ArgValue::Ptr(weight),
             ArgValue::Ptr(act),
             ArgValue::of_slice(&planes),
-            ArgValue::of(&NO_FIELDS),
+            epi.body_arg(),
             ArgValue::I32(n),
             ArgValue::I32(k),
         ],
     )
 }
-
-/// A generated body holds no fields; C++ gives the empty struct one byte.
-const NO_FIELDS: u8 = 0;
 
 /// The warps a row of the few-rows kernel splits K over: the most (of
 /// eight) that divide K's eight-element vectors and still give each of a
@@ -234,7 +231,7 @@ pub fn gemm_rows(
             ArgValue::Ptr(weight),
             ArgValue::Ptr(act),
             ArgValue::of_slice(&planes),
-            ArgValue::of(&NO_FIELDS),
+            epi.body_arg(),
             ArgValue::I32(n),
             ArgValue::I32(k),
         ],

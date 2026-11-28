@@ -345,6 +345,7 @@ pub fn schedule(region: &Region) -> Result<Kernel, Unscheduled> {
     let expr_with = |op: &Op, out: ValueId, operand: &dyn Fn(ValueId) -> Operand| -> Expr {
         match *op {
             Op::Const(literal) => Expr::Literal(literal),
+            Op::Spec(slot, elem) => Expr::Spec(slot, elem),
             Op::Broadcast(a) => Expr::Copy(operand(a)),
             Op::Unary(unary, a) => Expr::Unary(unary, operand(a)),
             Op::Binary(binary, a, b) => Expr::Binary(binary, operand(a), operand(b)),
@@ -377,7 +378,7 @@ pub fn schedule(region: &Region) -> Result<Kernel, Unscheduled> {
             let cone = cone(region, params, &op_of, value);
             let entries = (params..)
                 .zip(&region.ops)
-                .filter(|(v, op)| cone[*v as usize] && !matches!(op, Op::Const(_)))
+                .filter(|(v, op)| cone[*v as usize] && !matches!(op, Op::Const(_) | Op::Spec(..)))
                 .filter(|(v, _)| {
                     values[*v as usize].is_none_or(|h| h.held != Held::Uniform) || *v == value
                 })
@@ -543,7 +544,7 @@ fn column_values<'r>(
     for (v, op) in (params..).zip(&region.ops) {
         let of = |a: ValueId| column[a as usize];
         column[v as usize] = match *op {
-            Op::Const(_) => Some(Column::Alike),
+            Op::Const(_) | Op::Spec(..) => Some(Column::Alike),
             Op::Column => Some(Column::Each),
             Op::Binary(Binary::Rem, a, b) => match (of(a), op_of(b)) {
                 (Some(Column::Alike), _) => Some(Column::Alike),

@@ -32,13 +32,20 @@ pub use crate::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
 pub use kernels_ir::Region;
 use kernels_ir::{Op, Shape};
 
+/// Maximum Tier 2 `SpecScalar` values carried in `struct Body`.
+const MAX_SPECS: usize = 16;
+
 /// A region's body printed in the row skeleton's hook form ([`print`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Body {
-    /// The struct's C++ source.
+    /// The struct's C++ source (Tier 1 `ShapeStem`, invariant to `specs`).
     pub source: String,
     /// FNV-1a over `source`: the body's part of a generated kernel's key.
     pub hash: u64,
+    /// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2).
+    pub stem: kernels_ir::ShapeStem,
+    /// Tier 2 launch-time specialization scalars (`SpecScalar`, Axiom 3.2).
+    pub specs: Vec<kernels_ir::SpecScalar>,
     /// The passes the body makes over the row.
     pub passes: u32,
     /// The floats it tables what a column alone computes in.
@@ -55,21 +62,26 @@ pub struct Body {
 }
 
 impl Body {
-    /// `region` scheduled and printed, or why the row core or the printer
-    /// does not take it.
+    /// `region` scheduled and printed (hoisting Tier 2 `SpecScalar`s into
+    /// `struct Body`), or why the row core or the printer does not take it.
     pub fn of(region: &Region) -> Result<Body, Refusal> {
-        let kernel = kernels_ir::schedule(region)
+        let (stem_region, stem, specs) = region.hoist_spec_scalars();
+        let kernel = kernels_ir::schedule(&stem_region)
             .map_err(|why| refusal(format!("the row core does not schedule the region: {why}")))?;
+        let spec_count = specs.len();
         let printed = |packing: Option<&print::Packing>| {
-            let source =
-                print::body_with(&kernel, packing).map_err(|print::Unprinted(dtype)| {
+            let source = print::body_with_specs(&kernel, packing, spec_count).map_err(
+                |print::Unprinted(dtype)| {
                     refusal(format!(
                         "a value rounds to {dtype:?}, which no hook rounds to"
                     ))
-                })?;
+                },
+            )?;
             Ok::<Body, Refusal>(Body {
                 hash: kernels_ir::fnv1a64(source.as_bytes()),
                 source,
+                stem: stem.clone(),
+                specs: specs.clone(),
                 passes: kernel.passes(),
                 table: kernel.table,
                 shares: kernel.shares,
@@ -77,7 +89,7 @@ impl Body {
                 packed: None,
             })
         };
-        let packed = print::packing(&kernel, region.width)
+        let packed = print::packing(&kernel, stem_region.width)
             .map(|packing| printed(Some(&packing)).map(Box::new))
             .transpose()?;
         Ok(Body {
@@ -301,6 +313,10 @@ pub struct Synthesized {
     universal: bool,
     /// Whether in-place aliasing is forbidden.
     read_only: bool,
+    /// Number of Tier 2 `SpecScalar` values carried in `struct Body`.
+    spec_count: usize,
+    /// Canonical 32-bit wire bits of Tier 2 `SpecScalar` values passed at launch.
+    spec_bits: [u32; MAX_SPECS],
 }
 
 /// The most parameters (or results) one generated kernel reads/writes.
@@ -387,6 +403,17 @@ pub fn synth_body_typed(
         })?;
     }
     let read_only = !allow_alias;
+    let spec_count = body.specs.len();
+    if spec_count > MAX_SPECS {
+        return Err(refuse(
+            OP,
+            format!("region requires {spec_count} SpecScalars (max {MAX_SPECS})"),
+        ));
+    }
+    let mut spec_bits = [0u32; MAX_SPECS];
+    for (i, s) in body.specs.iter().enumerate() {
+        spec_bits[i] = s.to_bits();
+    }
     let root = unit(body)?;
     let per = match skeleton::per(OP, width) {
         Ok(per) => per,
@@ -414,6 +441,8 @@ pub fn synth_body_typed(
                     shared: Shared::default(),
                     universal: true,
                     read_only,
+                    spec_count,
+                    spec_bits,
                 });
             }
             return Err(why);
@@ -491,6 +520,8 @@ pub fn synth_body_typed(
         },
         universal: false,
         read_only,
+        spec_count,
+        spec_bits,
     })
 }
 
@@ -642,12 +673,17 @@ impl Synthesized {
                 ),
             ));
         }
+        let body_arg = if self.spec_count == 0 {
+            ArgValue::of(&NO_FIELDS)
+        } else {
+            ArgValue::of_slice(&self.spec_bits[..self.spec_count])
+        };
         if self.universal {
             return skeleton::fire_universal(
                 ctx,
                 OP,
                 kernel,
-                ArgValue::of(&NO_FIELDS),
+                body_arg,
                 ins,
                 outs,
                 (rows, parts),
@@ -658,7 +694,7 @@ impl Synthesized {
             ctx,
             OP,
             kernel,
-            ArgValue::of(&NO_FIELDS),
+            body_arg,
             (ins, &self.stored[..self.ins]),
             (outs, &self.out_stored[..self.outs]),
             (rows, parts),

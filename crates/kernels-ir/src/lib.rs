@@ -41,7 +41,10 @@ pub use anchor::{
 pub use kernel::{
     Expr, HeadAssign, Kernel, Loop, Operand, Partial, Phase, RowAssign, Table, Total, Uniform,
 };
-pub use region::{Binary, Elem, Literal, Op, Reduce, Region, RegionError, Shape, Unary, ValueId};
+pub use region::{
+    Binary, Elem, Literal, Op, Reduce, Region, RegionError, Shape, ShapeStem, SpecScalar, Unary,
+    ValueId,
+};
 pub use schedule::{Unscheduled, schedule};
 
 /// FNV-1a over `bytes`: the hash a region's key and a printed body's unit

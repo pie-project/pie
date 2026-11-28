@@ -71,9 +71,6 @@ pub(crate) fn kernel(epi: &Epilogue) -> &'static Kernel {
     )
 }
 
-/// A generated body holds no fields; C++ gives the empty struct one byte.
-const NO_FIELDS: u8 = 0;
-
 /// `outs = epi(act . w^T)` over `m` rows (1..=64) on the skinny skeleton: `w`
 /// the weight (`parts · n x k`), `ins` the epilogue's inputs and `outs` its
 /// results, each `m x n`, every plane 16-byte aligned.
@@ -133,7 +130,7 @@ pub fn skinny(
             ArgValue::Ptr(weight),
             ArgValue::Ptr(act),
             ArgValue::of_slice(&planes),
-            ArgValue::of(&NO_FIELDS),
+            epi.body_arg(),
             ArgValue::I32(m),
             ArgValue::I32(n),
             ArgValue::I32(k),

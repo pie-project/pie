@@ -15,13 +15,15 @@
 use std::fmt::Write as _;
 
 use dtype::Dtype;
-use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, Unary, ValueId};
+use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId};
 
 use crate::encode::refuse;
 use crate::error::Error;
 
 const OP: &str = "elemwise.synth";
 const TG_SIZE: u32 = 256;
+/// WebGPU per-stage storage-buffer limit (WGSL / WebGPU baseline spec).
+pub const WEBGPU_MAX_STORAGE_BUFFERS: usize = 8;
 
 /// How a synthesized Slang kernel reads one parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,12 +40,16 @@ pub enum Out {
 }
 
 /// Generated Slang compute shader source + dispatch metadata for a [`Region`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SlangKernel {
     pub entry: String,
     pub source: String,
     pub workgroup_size: u32,
     pub width: u32,
+    /// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2).
+    pub stem: ShapeStem,
+    /// Tier 2 specialization scalars (`[SpecializationConstant]` / WGSL `override`).
+    pub specs: Vec<SpecScalar>,
 }
 
 fn slang_buf_ty(dt: Dtype) -> Result<&'static str, Error> {
@@ -66,8 +72,34 @@ fn format_f32(v: f32) -> String {
     format!("asfloat({:#010x}u)", v.to_bits())
 }
 
-/// Emits a portable Slang compute shader implementing `region`.
+/// Emits a portable Slang compute shader implementing `region`, hoisting
+/// Tier 2 [`SpecScalar`]s into `[SpecializationConstant]` (SPIR-V
+/// `OpSpecConstant` / WGSL `override`) so differing `eps`/`scale`/`softcap`
+/// values share one compiled shader module with zero recompiles and never
+/// size any `groupshared` array (WGSL §7.3.2).
 pub fn emit_slang(region: &Region, ins: &[In], outs: &[Out]) -> Result<SlangKernel, Error> {
+    emit_slang_for(region, ins, outs, false)
+}
+
+/// [`emit_slang`] with optional WebGPU browser-target storage buffer budget
+/// enforcement (`ins.len() + outs.len() <= WEBGPU_MAX_STORAGE_BUFFERS`).
+pub fn emit_slang_for(
+    region: &Region,
+    ins: &[In],
+    outs: &[Out],
+    webgpu_limits: bool,
+) -> Result<SlangKernel, Error> {
+    if webgpu_limits && ins.len() + outs.len() > WEBGPU_MAX_STORAGE_BUFFERS {
+        return Err(refuse(
+            OP,
+            format!(
+                "WebGPU stage limit exceeded: {} storage buffers (max {WEBGPU_MAX_STORAGE_BUFFERS})",
+                ins.len() + outs.len()
+            ),
+        ));
+    }
+    let (canonical, stem, specs) = region.hoist_spec_scalars();
+    let region = &canonical;
     let types = region
         .types()
         .map_err(|e| refuse(OP, format!("invalid region: {e}")))?;
@@ -102,9 +134,27 @@ pub fn emit_slang(region: &Region, ins: &[In], outs: &[Out]) -> Result<SlangKern
         .iter()
         .any(|op| matches!(op, Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..)));
 
-    let entry = format!("pie_synth_{:016x}", region.key());
+    let entry = format!("pie_synth_{:016x}", stem.stem_hash);
     let mut s = String::with_capacity(2048);
     s.push_str("#include \"prim/bf16.slang\"\n#include \"prim/params.slang\"\n\n");
+    // Tier 2 SpecScalars as specialization constants (SPIR-V OpSpecConstant / WGSL override).
+    // Default initializers are zero so the emitted source is invariant to scalar values.
+    for (k, spec) in specs.iter().enumerate() {
+        match spec {
+            SpecScalar::F32(_) => {
+                let _ = writeln!(s, "[SpecializationConstant] const float spec_{k} = 0.0f;");
+            }
+            SpecScalar::U32(_) => {
+                let _ = writeln!(s, "[SpecializationConstant] const uint spec_{k} = 0u;");
+            }
+            SpecScalar::Bool(_) => {
+                let _ = writeln!(s, "[SpecializationConstant] const bool spec_{k} = false;");
+            }
+        }
+    }
+    if !specs.is_empty() {
+        s.push('\n');
+    }
     s.push_str(
         "float pie_erf(float x) {\n\
          \x20   float t = 1.0 / (1.0 + 0.3275911 * abs(x));\n\
@@ -337,6 +387,8 @@ pub fn emit_slang(region: &Region, ins: &[In], outs: &[Out]) -> Result<SlangKern
         source: s,
         workgroup_size: TG_SIZE,
         width: region.width,
+        stem,
+        specs,
     })
 }
 
@@ -369,6 +421,7 @@ fn emit_op_slang(
         Op::Const(Literal::F32(x)) => format_f32(x),
         Op::Const(Literal::Bool(b)) => if b { "true" } else { "false" }.to_string(),
         Op::Const(Literal::U32(u)) => format!("{u}u"),
+        Op::Spec(slot, _) => format!("spec_{slot}"),
         Op::Column => "col".to_string(),
         Op::Broadcast(a) => format!("v{a}"),
         Op::Unary(u, a) => match u {
@@ -499,5 +552,82 @@ mod tests {
         assert!(k3.source.contains("groupshared float wg_red"));
         assert!(k3.source.contains("GroupMemoryBarrierWithGroupSync"));
         assert!(k3.source.contains("rsqrt(v9)"));
+        assert!(k3.source.contains("[SpecializationConstant] const float spec_0"));
+
+        // 4. M6 ShapeStem + SpecScalar gate:
+        //    - Two regions differing only in `eps` (1e-6 vs 1e-5) produce
+        //      IDENTICAL Slang source & entry name (0 extra shader compiles).
+        //    - No specialization constant sizes any groupshared array (WGSL §7.3.2).
+        //    - WebGPU 8-storage-buffer stage limit is enforced when requested.
+        let mut res_norm_eps5 = res_norm.clone();
+        res_norm_eps5.ops[5] = Op::Const(Literal::F32(1e-5));
+        let k3_b = emit_slang_for(
+            &res_norm_eps5,
+            &[In::Rows(Dtype::Bf16), In::Rows(Dtype::Bf16), In::Shared(Dtype::Bf16)],
+            &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
+            true,
+        )
+        .expect("emits under WebGPU 8-buffer limit (5 <= 8)");
+        assert_eq!(k3.stem, k3_b.stem);
+        assert_eq!(k3.entry, k3_b.entry);
+        assert_eq!(k3.source, k3_b.source);
+        assert_ne!(k3.specs, k3_b.specs);
+        assert!(
+            !k3.source.contains("[spec_"),
+            "no specialization constant may size an array (WGSL §7.3.2)"
+        );
+
+        // Exceeding 8 storage buffers on WebGPU target is rejected.
+        let too_many_ins = vec![In::Rows(Dtype::F32); 8];
+        let mut big_region = Region {
+            width: 64,
+            params: vec![Shape::Row; 8],
+            ops: vec![Op::Binary(Binary::Add, 0, 1)],
+            results: vec![8],
+            rounds: vec![],
+        };
+        assert!(emit_slang_for(&big_region, &too_many_ins, &[Out::Rows(Dtype::F32)], true).is_err());
+        big_region.params.truncate(7);
+        big_region.results = vec![7];
+        assert!(emit_slang_for(&big_region, &too_many_ins[..7], &[Out::Rows(Dtype::F32)], true).is_ok());
+
+        // 5. Real `slangc` compile check to BOTH SPIR-V and WGSL when PIE_SLANGC is set.
+        if let Ok(slangc) = std::env::var("PIE_SLANGC") {
+            let slang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+            let tmp = std::env::temp_dir().join(format!("pie-m6-slang-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            for (name, kernel) in [("softcap", &k2), ("res_norm", &k3)] {
+                let src_path = tmp.join(format!("{name}.slang"));
+                std::fs::write(&src_path, &kernel.source).expect("write slang source");
+                for (target, ext) in [("spirv", "spv"), ("wgsl", "wgsl")] {
+                    let out_path = tmp.join(format!("{name}.{ext}"));
+                    let status = std::process::Command::new(&slangc)
+                        .arg(&src_path)
+                        .arg("-I")
+                        .arg(&slang_dir)
+                        .arg("-target")
+                        .arg(target)
+                        .arg("-entry")
+                        .arg(&kernel.entry)
+                        .arg("-o")
+                        .arg(&out_path)
+                        .output()
+                        .expect("spawn slangc");
+                    assert!(
+                        status.status.success(),
+                        "slangc failed for {name} ({target}): {}",
+                        String::from_utf8_lossy(&status.stderr)
+                    );
+                    if target == "wgsl" {
+                        let wgsl = std::fs::read_to_string(&out_path).expect("read wgsl");
+                        assert!(
+                            wgsl.contains("override "),
+                            "WGSL output for {name} must contain override specialization constants:\n{wgsl}"
+                        );
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

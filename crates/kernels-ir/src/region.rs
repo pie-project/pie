@@ -44,6 +44,55 @@ pub enum Literal {
     U32(u32),
 }
 
+/// Tier 2 specialization/launch scalar (`SpecScalar`, Axiom 3.2):
+/// `eps`, `sm_scale`, `softcap`, activation enum, bool flags — passed as
+/// launch-time scalars (CUDA/ROCm `Body` fields), MSL `[[function_constant(k)]]`,
+/// or Slang `[SpecializationConstant]` (SPIR-V `OpSpecConstant` / WGSL `override`),
+/// never triggering a recompile and never sizing an array (WGSL §7.3.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpecScalar {
+    F32(f32),
+    U32(u32),
+    Bool(bool),
+}
+
+impl SpecScalar {
+    /// Canonical 32-bit wire/ABI bits (IEEE-754 f32 bits, u32, or 0/1).
+    #[must_use]
+    pub const fn to_bits(self) -> u32 {
+        match self {
+            SpecScalar::F32(x) => x.to_bits(),
+            SpecScalar::U32(u) => u,
+            SpecScalar::Bool(b) => b as u32,
+        }
+    }
+
+    #[must_use]
+    pub const fn elem(self) -> Elem {
+        match self {
+            SpecScalar::F32(_) => Elem::F32,
+            SpecScalar::U32(_) => Elem::U32,
+            SpecScalar::Bool(_) => Elem::Bool,
+        }
+    }
+}
+
+/// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2):
+/// array/register/workgroup sizes, unroll bounds, binding masks, dtypes, and
+/// the region's op topology with Tier 2 scalar literals hoisted into positional
+/// [`Op::Spec`] slots. Two regions differing only in `eps`, `sm_scale`,
+/// `softcap`, or other hoisted scalars share the exact same [`ShapeStem`] and
+/// compile cache key (0 extra compiles).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShapeStem {
+    /// Deterministic hash of the canonicalized stem region.
+    pub stem_hash: u64,
+    pub width: u32,
+    pub param_count: u32,
+    pub result_count: u32,
+    pub spec_count: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unary {
     Exp,
@@ -115,6 +164,8 @@ pub enum Reduce {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     Const(Literal),
+    /// Tier 2 specialization/launch scalar slot (`SpecScalar`, Axiom 3.2).
+    Spec(u32, Elem),
     Unary(Unary, ValueId),
     Binary(Binary, ValueId, ValueId),
     /// `cond ? a : b`.
@@ -142,7 +193,7 @@ impl Op {
     #[must_use]
     pub fn args(&self) -> Vec<ValueId> {
         match *self {
-            Op::Const(_) | Op::Column => Vec::new(),
+            Op::Const(_) | Op::Spec(..) | Op::Column => Vec::new(),
             Op::Unary(_, a)
             | Op::Cast(a, _)
             | Op::Broadcast(a)
@@ -249,6 +300,7 @@ impl Region {
                 Op::Const(Literal::F32(_)) => (Shape::Scalar, Elem::F32),
                 Op::Const(Literal::Bool(_)) => (Shape::Scalar, Elem::Bool),
                 Op::Const(Literal::U32(_)) => (Shape::Scalar, Elem::U32),
+                Op::Spec(_, elem) => (Shape::Scalar, elem),
                 Op::Unary(unary, a) => {
                     let (shape, elem) = get(a)?;
                     let fits = match unary {
@@ -364,5 +416,72 @@ impl Region {
             .iter()
             .find(|(v, _)| *v == value)
             .map(|(_, dtype)| *dtype)
+    }
+
+    /// Splits this region's constants into a Tier 1 compile-time [`ShapeStem`]
+    /// (structural topology + array/workgroup/head sizes + algebraic identities)
+    /// and Tier 2 [`SpecScalar`]s (e.g. `eps`, `sm_scale`, `softcap`, `theta`),
+    /// returning `(canonical_region, stem, specs)`.
+    ///
+    /// Two regions that differ only in hoisted float scalars produce identical
+    /// `canonical_region` and `stem.stem_hash` — zero extra compiles.
+    /// Integer/array-sizing constants (`U32`, `width`, `ReduceHeads` head_dim)
+    /// remain in Tier 1 so no specialization constant ever sizes an array
+    /// (WGSL §7.3.2).
+    #[must_use]
+    pub fn hoist_spec_scalars(&self) -> (Region, ShapeStem, Vec<SpecScalar>) {
+        /// Maximum Tier 2 scalar slots hoisted into a single kernel stem.
+        const MAX_HOISTED: usize = 16;
+
+        let is_algebraic_identity = |x: f32| -> bool {
+            x == 0.0 || x == 1.0 || x == -1.0 || x == 2.0 || x == -2.0 || x == 0.5 || x == -0.5
+        };
+
+        let mut specs: Vec<SpecScalar> = Vec::new();
+        let mut ops = self.ops.clone();
+        // Preserve any already-explicit `Op::Spec` slots by counting them first.
+        let explicit_max = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Spec(slot, _) => Some(slot as usize + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        if explicit_max == 0 {
+            for op in &mut ops {
+                if let Op::Const(Literal::F32(x)) = *op
+                    && x.is_finite()
+                    && !is_algebraic_identity(x)
+                {
+                    let bits = x.to_bits();
+                    if let Some(existing) = specs
+                        .iter()
+                        .position(|s| matches!(s, SpecScalar::F32(v) if v.to_bits() == bits))
+                    {
+                        *op = Op::Spec(existing as u32, Elem::F32);
+                    } else if specs.len() < MAX_HOISTED {
+                        let slot = specs.len() as u32;
+                        specs.push(SpecScalar::F32(x));
+                        *op = Op::Spec(slot, Elem::F32);
+                    }
+                }
+            }
+        }
+        let canonical = Region {
+            width: self.width,
+            params: self.params.clone(),
+            ops,
+            results: self.results.clone(),
+            rounds: self.rounds.clone(),
+        };
+        let stem = ShapeStem {
+            stem_hash: canonical.key(),
+            width: canonical.width,
+            param_count: canonical.params.len() as u32,
+            result_count: canonical.results.len() as u32,
+            spec_count: specs.len().max(explicit_max) as u32,
+        };
+        (canonical, stem, specs)
     }
 }
