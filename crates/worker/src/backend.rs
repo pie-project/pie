@@ -963,6 +963,378 @@ pub(crate) fn create_cpu_shard_group(
     })
 }
 
+/// Opens a heterogeneous GPU/mixed `PP` [`shard::group::ShardGroup`] over local
+/// and/or remote TLS 1.3 [`shard::Shard::connect`] shards (`--pp-shards`).
+///
+/// Each stage projects the model trace for its own backend platform (`cuda`,
+/// `vulkan`, `wgpu`, or `cpu`) and communicates inter-stage activations over an
+/// authenticated TCP [`comm::HostCoordinator`] (`CommId(100 + stage)`).
+#[cfg(feature = "net")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_gpu_pp_shard_group(
+    options: &EngineOptions,
+    snapshot_dir: &Path,
+    home: &Path,
+    group_id: usize,
+    pp_shards: &[String],
+    auth_token_file: Option<&Path>,
+    frames_in_flight: u8,
+    mut residency: engine::Residency,
+    max_context: Option<u32>,
+    measure: bool,
+    overrides: &runtime::engine::load::Overrides,
+) -> Result<GroupEngine> {
+    use std::collections::BTreeMap;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use comm::{
+        CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, HandshakePolicy,
+        HostCoordinator, PeerEndpoint, TransportAddr,
+    };
+    use engine::Engine as _;
+    use engine::wire::{
+        CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan,
+        StageAssignment,
+    };
+    use poem_compiler::project::{MeshPlan, project_all_stages};
+    use shard::remote::{RemoteConnectConfig, load_auth_token_file};
+
+    let cache_dir = &crate::disk::engine_cache_dir(home);
+    validate_snapshot_dir(snapshot_dir)?;
+    let pp = u32::try_from(pp_shards.len()).context("pp_shards fits u32")?;
+    if pp < 2 {
+        anyhow::bail!("--pp-shards requires at least 2 stages, got {pp}");
+    }
+    let _ = (group_id, measure);
+    let has_remote = pp_shards.iter().any(|s| s != "local");
+    let auth_token = if has_remote {
+        let token_path = auth_token_file.ok_or_else(|| {
+            anyhow!("--auth-token-file is required when --pp-shards names remote endpoints")
+        })?;
+        Some(load_auth_token_file(token_path).map_err(anyhow::Error::from)?)
+    } else {
+        None
+    };
+
+    // When all stages run on localhost without an explicit `--budget-device`,
+    // cap each GPU stage so co-located stages (e.g. CUDA + Vulkan on one GPU)
+    // do not starve each other of VRAM during sequential `Open`.
+    let all_loopback = pp_shards.iter().all(|s| {
+        s == "local"
+            || s.starts_with("127.0.0.1:")
+            || s.starts_with("[::1]:")
+            || s.starts_with("localhost:")
+    });
+    if all_loopback
+        && residency.device.budget.is_none()
+        && residency.device_kv_budget.is_none()
+        && residency.device_kv_tokens.is_none()
+    {
+        residency.device.budget = Some(8u64 << 30);
+    }
+
+    // Bind one authenticated TCP HostCoordinator per PP edge `(s -> s + 1)`.
+    let mut edge_coords: Vec<HostCoordinator> = Vec::with_capacity((pp - 1) as usize);
+    let mut edge_addrs: Vec<String> = Vec::with_capacity((pp - 1) as usize);
+    for edge_idx in 0..(pp - 1) {
+        let mut policy = HandshakePolicy::open_loopback(CommId(100 + edge_idx), 2);
+        if let Some(tok) = &auth_token {
+            policy = policy.with_shared_secret("shard-auth", tok.clone());
+        }
+        let coord = HostCoordinator::bind_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            policy,
+            None,
+        )
+        .map_err(|e| anyhow!("bind GPU PP edge comm coordinator: {e}"))?;
+        let TransportAddr::Tcp(bound) = coord.addr() else {
+            unreachable!("bind_tcp always returns TransportAddr::Tcp");
+        };
+        edge_addrs.push(bound.to_string());
+        edge_coords.push(coord);
+    }
+
+    let open_local_engine = || -> Result<(runtime::engine::EngineBox, engine::Budgets, String)> {
+        match options {
+            #[cfg(feature = "engine-cuda")]
+            EngineOptions::Cuda(opts) => {
+                #[cfg(feature = "cuda")]
+                ensure_nvenc_registered();
+                let boot = device_boot(opts, home, cache_dir, measure)?;
+                if opts.verbose {
+                    dump_device_boot(home, &boot, group_id, None);
+                }
+                let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
+                    .map(|e| Box::new(e) as runtime::engine::EngineBox)
+                    .map_err(::anyhow::Error::msg)?;
+                let b = cuda_budgets(max_context, declared_context(snapshot_dir, overrides));
+                Ok((eng, b, "cuda".to_string()))
+            }
+            #[cfg(feature = "vulkan")]
+            EngineOptions::Vulkan(opts) => {
+                let mut boot_doc = format!(
+                    "[vulkan]\ndevice_index = {}\nvalidation = {}\n",
+                    opts.device_index, opts.validation
+                );
+                let cache = opts
+                    .pipeline_cache
+                    .clone()
+                    .unwrap_or_else(|| cache_dir.join("vulkan-pipelines.bin"));
+                boot_doc.push_str(&format!(
+                    "pipeline_cache = {}\nprofiles = {}\nmeasure = {measure}\n",
+                    toml::Value::String(cache.display().to_string()),
+                    toml::Value::String(home.join("profiles").display().to_string())
+                ));
+                let eng = engine_vulkan::open(
+                    boot_doc.as_bytes(),
+                    runtime::engine::load::contract_for,
+                )
+                .map(|e| Box::new(e) as runtime::engine::EngineBox)
+                .map_err(::anyhow::Error::msg)?;
+                let b = ceiling_budgets(eng.as_ref(), max_context)?;
+                Ok((eng, b, "vulkan".to_string()))
+            }
+            #[cfg(feature = "wgpu")]
+            EngineOptions::Wgpu(opts) => {
+                let mut boot_doc = format!(
+                    "[wgpu]\nadapter_index = {}\npower_preference = {}\n",
+                    opts.adapter_index,
+                    toml::Value::String(opts.power_preference.clone()),
+                );
+                if let Some(backends) = &opts.backends {
+                    boot_doc.push_str(&format!(
+                        "backends = {}\n",
+                        toml::Value::String(backends.clone())
+                    ));
+                }
+                boot_doc.push_str(&format!(
+                    "profiles = {}\nmeasure = {measure}\n",
+                    toml::Value::String(home.join("profiles").display().to_string())
+                ));
+                let eng = engine_wgpu::open(
+                    boot_doc.as_bytes(),
+                    runtime::engine::load::contract_for,
+                )
+                .map(|e| Box::new(e) as runtime::engine::EngineBox)
+                .map_err(::anyhow::Error::msg)?;
+                let b = ceiling_budgets(eng.as_ref(), max_context)?;
+                Ok((eng, b, "wgpu".to_string()))
+            }
+            _ => anyhow::bail!("--pp-shards local GPU stage requires cuda, vulkan, or wgpu"),
+        }
+    };
+
+    let mut shards = BTreeMap::new();
+    let mut stage_kinds: Vec<String> = Vec::with_capacity(pp as usize);
+    let mut stage_budgets: Vec<engine::Budgets> = Vec::with_capacity(pp as usize);
+
+    for (s_idx, endpoint) in pp_shards.iter().enumerate() {
+        let shard_id = s_idx as u32;
+        if endpoint == "local" {
+            let (eng, b, kind) = open_local_engine()?;
+            let mut adapter = shard::EngineBackendAdapter::from_box(eng);
+            if let Some(tok) = &auth_token {
+                adapter = adapter.with_auth_token(tok.clone());
+            }
+            shards.insert(shard_id, shard::Shard::local(Box::new(adapter)));
+            stage_kinds.push(kind);
+            stage_budgets.push(b);
+        } else {
+            let tok = auth_token.as_ref().expect("validated auth token");
+            let shard = shard::Shard::connect(endpoint, RemoteConnectConfig::new(tok.clone()))
+                .map_err(|e| anyhow!("Shard::connect({endpoint}) for stage {s_idx}: {e}"))?;
+            let kind = shard.kind().to_string();
+            let b = match kind.as_str() {
+                #[cfg(feature = "engine-cuda")]
+                "cuda" => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
+                _ => {
+                    let defaults = engine::Budgets::default();
+                    let page_size = engine::load::CUDA_PAGE_SIZE;
+                    let stated = max_context.filter(|&len| len > 0);
+                    engine::Budgets {
+                        max_lanes: 64,
+                        max_tokens: 512,
+                        buckets: Vec::new(),
+                        max_adapters: 0,
+                        page_size,
+                        max_context: stated.unwrap_or(defaults.max_context).max(page_size),
+                        context_declared: false,
+                        slots: 0,
+                        max_patches: None,
+                        max_images: None,
+                        max_voxels: None,
+                        max_clips: None,
+                    }
+                }
+            };
+            shards.insert(shard_id, shard);
+            stage_kinds.push(kind);
+            stage_budgets.push(b);
+        }
+    }
+
+    // Build projected stage plans tailored to each stage's actual backend platform.
+    let mesh_plan = MeshPlan::new(pp, 1, 1);
+    let mut stages_plan = Vec::with_capacity(pp as usize);
+    let mut shard_plans = BTreeMap::new();
+    let mut deployment = String::new();
+    let mut whole_facts = None;
+
+    for s in 0..pp {
+        let kind = &stage_kinds[s as usize];
+        let platform = match kind.as_str() {
+            "vulkan" => poem_ir::Platform::Vulkan,
+            "wgpu" => poem_ir::Platform::Wgpu,
+            "metal" => poem_ir::Platform::Metal,
+            _ => poem_ir::Platform::Cuda,
+        };
+        let mut stage_res = residency.clone();
+        stage_res.disk_kv_budget = Some(0);
+        let base_req = load_request(
+            snapshot_dir,
+            cache_dir,
+            stage_budgets[s as usize].clone(),
+            stage_res,
+            platform,
+            frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+            overrides,
+        )?;
+        if s + 1 == pp {
+            deployment = base_req.trace.name.clone();
+            whole_facts = Some(base_req.trace.facts.clone());
+        }
+        let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
+        let projected = project_all_stages(&base_req.trace, &mesh_plan)
+            .map_err(|e| anyhow!("project_all_stages(pp={pp}, stage={s}, {kind}): {e}"))?;
+        let ps = projected
+            .iter()
+            .find(|p| p.stage.pp_stage == s)
+            .ok_or_else(|| anyhow!("missing projected trace for stage {s}"))?;
+        stages_plan.push(StageAssignment {
+            pp_stage: s,
+            tp_size: 1,
+            layer_start: ps.stage.layer_start,
+            layer_end: ps.stage.layer_end,
+            shard_ids: vec![s],
+            backend_kind: kind.clone(),
+        });
+
+        let auth = if auth_token.is_some() {
+            CommAuth::SharedSecret {
+                token_id: "shard-auth".into(),
+            }
+        } else {
+            CommAuth::None
+        };
+        let mut comm_cfg = CommConfig::default();
+        if s > 0 {
+            let prev = s - 1;
+            comm_cfg.channels.push(CommChannelConfig {
+                id: CommId(100 + prev),
+                kind: CommGroupKind::PpEdge {
+                    src_stage: prev,
+                    dst_stage: s,
+                },
+                transport: CommTransportKind::Tcp,
+                world_size: 2,
+                local_rank: 1,
+                peers: vec![PeerEndpoint {
+                    rank: 0,
+                    node_id: "coord".into(),
+                    address: edge_addrs[prev as usize].clone(),
+                    device_ordinal: None,
+                }],
+                auth: auth.clone(),
+            });
+        }
+        if s + 1 < pp {
+            comm_cfg.channels.push(CommChannelConfig {
+                id: CommId(100 + s),
+                kind: CommGroupKind::PpEdge {
+                    src_stage: s,
+                    dst_stage: s + 1,
+                },
+                transport: CommTransportKind::Tcp,
+                world_size: 2,
+                local_rank: 0,
+                peers: vec![PeerEndpoint {
+                    rank: 1,
+                    node_id: "coord".into(),
+                    address: edge_addrs[s as usize].clone(),
+                    device_ordinal: None,
+                }],
+                auth,
+            });
+        }
+        let mut req = base_req;
+        req.trace = ps.trace.clone();
+        shard_plans.insert(
+            s,
+            ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord {
+                    dp_rank: 0,
+                    ep_rank: 0,
+                    ep_size: 1,
+                    pp_stage: s,
+                    pp_size: pp,
+                    tp_rank: 0,
+                    tp_size: 1,
+                },
+                request: req,
+                comm: comm_cfg,
+                global_analysis,
+            },
+        );
+    }
+
+    let plan = ShardGroupPlan {
+        replica_id: 0,
+        mesh: MeshDims {
+            dp: 1,
+            ep: 1,
+            pp,
+            tp: 1,
+        },
+        stages: stages_plan,
+        wave_depth: pp,
+        comm: Default::default(),
+    };
+    let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+        .map_err(|e| anyhow!("ShardGroup::open(gpu pp={pp}): {e}"))?;
+    group.attach_comm_coordinators(edge_coords);
+
+    let mut loaded = group
+        .loaded()
+        .ok_or_else(|| anyhow!("ShardGroup::open(gpu pp={pp}) produced no Loaded facts"))?;
+    // Clamp replica fire/context limits to the tightest stage across the pipeline.
+    for s in 0..pp {
+        if let Some(f) = group.facts(s) {
+            let lim = &f.loaded.caps.limits;
+            loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(lim.max_lanes);
+            loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(lim.max_tokens);
+            loaded.caps.limits.max_context = loaded.caps.limits.max_context.min(lim.max_context);
+            if lim.max_page_refs > 0 {
+                loaded.caps.limits.max_page_refs =
+                    loaded.caps.limits.max_page_refs.min(lim.max_page_refs);
+            }
+        }
+    }
+    loaded.facts.trace_name = deployment.clone();
+    if let Some(facts) = whole_facts {
+        loaded.caps.facts = facts;
+    }
+
+    Ok(GroupEngine {
+        deployment,
+        caps: loaded.caps,
+        facts: loaded.facts,
+        snapshot_dir: snapshot_dir.to_path_buf(),
+        disk_kv_dir: None,
+        backend: Box::new(group),
+    })
+}
+
 /// `overrides` with the checkpoint's vision part left off, where its deployment carries one and
 /// the config does not already leave it off; else `overrides` as they are.
 #[cfg(feature = "cerebras")]

@@ -349,7 +349,9 @@ impl Shell {
         }
         super::btrace::mark("reap");
         // A prologue that moves a channel runs before the ports resolve.
-        self.prologue(attachments)?;
+        if !std::mem::take(&mut self.skip_next_prologues) {
+            self.prologue(attachments)?;
+        }
         super::btrace::mark("prologue");
         let mut resolved: Vec<engine::ports::Envelope> = Vec::new();
         let mut token_src_of: Vec<Option<(u64, u32)>> = vec![None; lanes.len()];

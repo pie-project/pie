@@ -473,6 +473,7 @@ fn writes_cache(op: &Operation) -> bool {
             _ => false,
         },
         Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. }) => true,
+        Operation::Collective(crate::Collective::Send { .. }) => true,
         Operation::Linear(_)
         | Operation::Elemwise(_)
         | Operation::Gather(_)

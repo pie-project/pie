@@ -622,6 +622,15 @@ pub(crate) struct Fp8Rows {
     pub scales: Tensor,
 }
 
+/// Execution mode for host-bridged `comm` collectives (`Send`/`Recv` and
+/// UDS+SHM/TCP TP collectives) inside [`Run`].
+#[derive(Clone, Copy)]
+pub enum HostCommMode<'c> {
+    Disabled,
+    DryNoOp,
+    Live(&'c comm::HostBridge),
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx,
 
@@ -676,6 +685,9 @@ pub struct Run<'c> {
 
     /// This rank's expert-parallel group, where the trace dispatches.
     ep: Option<&'c crate::ep::EpRank>,
+
+    /// Optional host-bridged `comm` mode.
+    host_comm: HostCommMode<'c>,
 
     /// The node launching works on the received rows (an expert region's,
     /// past its dispatch): its kernels see no window of this rank's.
@@ -779,6 +791,7 @@ impl<'c> Run<'c> {
             expert: &[],
             regions: &crate::synth::NONE,
             ep: None,
+            host_comm: HostCommMode::Disabled,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
             fp8_rows: Vec::new(),
@@ -883,6 +896,17 @@ impl<'c> Run<'c> {
     pub fn ep(mut self, ep: Option<&'c crate::ep::EpRank>) -> Self {
         self.ep = ep;
         self
+    }
+
+    #[must_use]
+    pub fn with_host_comm(mut self, host_comm: HostCommMode<'c>) -> Self {
+        self.host_comm = host_comm;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> HostCommMode<'c> {
+        self.host_comm
     }
 
     /// Notes whether `node` works on the received rows: it makes an expert

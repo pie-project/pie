@@ -129,6 +129,16 @@ pub struct EngineBackendAdapter {
     wave_controls: BTreeMap<u32, StepControl>,
     /// Autonomous Phase 0b physical pool controller (`VmPool`).
     vm_pool: crate::vm_pool::VmPool,
+    /// Optional local shared secret passed to host-bridged `comm` channels.
+    auth_token: Option<String>,
+    /// Optional local checkpoint path override (used when a heterogeneous remote
+    /// shard loads a backend-specific `.zt` artifact matching its own device).
+    checkpoint_override: Option<std::path::PathBuf>,
+    /// True when opened as part of a multi-shard `PP x TP` replica.
+    multi_shard: bool,
+    /// Per-shard stated step shapes returned by `inner.load` (used to map
+    /// `step.shape = None` to this shard's smallest covering recorded rung).
+    stated_steps: engine::StatedSteps,
     asynchronous: bool,
     page_size: u32,
 }
@@ -150,9 +160,29 @@ impl EngineBackendAdapter {
             pending_tickets: VecDeque::new(),
             wave_controls: BTreeMap::new(),
             vm_pool: crate::vm_pool::VmPool::new(),
+            auth_token: None,
+            checkpoint_override: None,
+            multi_shard: false,
+            stated_steps: engine::StatedSteps::default(),
             asynchronous: false,
             page_size: 16,
         }
+    }
+
+    /// Supplies the local shared secret used to authenticate host-bridged `comm`
+    /// channels (secret material never rides wire JSON).
+    #[must_use]
+    pub fn with_auth_token(mut self, token: String) -> Self {
+        self.auth_token = Some(token);
+        self
+    }
+
+    /// Overrides the checkpoint path in [`ShardLoadPlan::request`] with a local
+    /// artifact path tailored to this shard's backend.
+    #[must_use]
+    pub fn with_checkpoint_override(mut self, path: std::path::PathBuf) -> Self {
+        self.checkpoint_override = Some(path);
+        self
     }
 
     pub fn into_inner(self) -> Box<dyn Engine> {
@@ -616,8 +646,16 @@ impl EngineBackendAdapter {
                     Ok(ApplyResult::SettledFrame(Vec::new()))
                 }
             }
-            ShardMutation::ResolveStepControl { control, .. } => {
-                Ok(ApplyResult::StepControl(Box::new(control)))
+            ShardMutation::ResolveStepControl { step, control } => {
+                let mut translated = step;
+                if self.vm_pool.is_active() {
+                    self.vm_pool.translate_step(&mut translated)?;
+                }
+                let resolved = self.inner.resolve_step_control(&translated, control)?;
+                Ok(ApplyResult::StepControl(Box::new(resolved)))
+            }
+            ShardMutation::LiveTallies => {
+                Ok(ApplyResult::LiveTallies(self.inner.live().snapshot()))
             }
             ShardMutation::AllocPages { kind, pages } => {
                 let mut vm_events = Vec::new();
@@ -749,9 +787,15 @@ impl Backend for EngineBackendAdapter {
         self.inner.kind()
     }
 
-    fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
+    fn open(&mut self, mut plan: ShardLoadPlan) -> Result<ShardFacts> {
         plan.handshake.verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
+        self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
+        if let Some(ckpt) = &self.checkpoint_override {
+            plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
+        }
+        self.inner
+            .configure_shard(plan.coord, &plan.comm, self.auth_token.as_deref())?;
         let page_size = plan.request.budgets.page_size.max(1);
         let shard_layout = Some(engine::wire::shard_layout_from_trace(
             &plan.request.trace,
@@ -760,6 +804,7 @@ impl Backend for EngineBackendAdapter {
         ));
         let mut loaded = self.inner.load(plan.request)?;
         self.page_size = page_size;
+        self.stated_steps = loaded.caps.steps.clone();
         let readout_facts = self.inner.readout_facts()?;
         let device_facts = self.inner.device_facts().cloned();
         let device_domain = device_facts
@@ -853,8 +898,43 @@ impl Backend for EngineBackendAdapter {
                     step_pkt.step.lanes.len()
                 )));
             }
+            if self.multi_shard
+                && step_pkt.step.attachments.is_empty()
+                && !ctrl.tokens.is_empty()
+                && ctrl.qo_indptr.len() == step_pkt.step.lanes.len() + 1
+            {
+                for (lane_idx, lane) in step_pkt.step.lanes.iter_mut().enumerate() {
+                    let start = ctrl.qo_indptr[lane_idx] as usize;
+                    let end = ctrl.qo_indptr[lane_idx + 1] as usize;
+                    if end <= ctrl.tokens.len() && end >= start {
+                        lane.tokens.clear();
+                        lane.tokens.extend_from_slice(&ctrl.tokens[start..end]);
+                    }
+                }
+            }
             if self.vm_pool.is_active() {
                 self.vm_pool.translate_step(&mut step_pkt.step)?;
+            }
+            if step_pkt.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                let comp = engine::StepComposition::of(&step_pkt.step.lanes);
+                let local_shape = self
+                    .stated_steps
+                    .shapes
+                    .fire_shape(&comp)
+                    .map_err(|gap| {
+                        Error::Invalid(format!(
+                            "shard {} has no covering recorded rung for step: {gap}",
+                            self.inner.kind()
+                        ))
+                    })?;
+                if self.stated_steps.eager.contains(&local_shape.id) {
+                    return Err(Error::Invalid(format!(
+                        "shard {} matched eager rung {} for step {comp}; serving eager fires are disallowed",
+                        self.inner.kind(),
+                        local_shape.id
+                    )));
+                }
+                step_pkt.step.shape = Some(local_shape);
             }
             let kind = self.inner.kind();
             for (instance, channel, cell) in step_pkt.inbound_cells {
@@ -877,9 +957,22 @@ impl Backend for EngineBackendAdapter {
                 .push_back((client_frame_id, step_count));
         }
 
+        let step_shapes: Vec<Option<engine::FireShape>> = if self.multi_shard {
+            steps.iter().map(|s| s.shape).collect()
+        } else {
+            Vec::new()
+        };
         let submission = FrameSubmission { steps };
         let ticket = match self.inner.submit(&submission) {
-            Ok(ticket) => ticket,
+            Ok(ticket) => {
+                if self.multi_shard {
+                    let live = self.inner.live();
+                    for shape in step_shapes {
+                        live.fired(shape);
+                    }
+                }
+                ticket
+            }
             Err(err) => {
                 if self.asynchronous {
                     self.frame_map.lock().unwrap().pending_submit.pop_back();

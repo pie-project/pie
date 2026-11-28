@@ -76,6 +76,8 @@ pub struct Cuda {
     /// This rank's place in its expert-parallel group (`size` 1 outside
     /// one): which experts' planes its banks load.
     expert: World,
+    /// Optional host-bridged `comm` client table configured by `configure_shard`.
+    host_comm: Option<Arc<comm::HostBridge>>,
     /// A weight reload failed partway: the weights are part old, part new,
     /// and nothing fires until a reload lands whole.
     torn: bool,
@@ -102,6 +104,7 @@ impl Cuda {
             adapters: BTreeMap::new(),
             replay: None,
             expert: World::default(),
+            host_comm: None,
             torn: false,
         }
     }
@@ -562,6 +565,46 @@ impl Engine for Cuda {
         }
     }
 
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        self.boot.world = World {
+            rank: coord.tp_rank,
+            size: coord.tp_size.max(1),
+        };
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        if !bridge.is_empty() {
+            self.host_comm = Some(Arc::new(bridge));
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        let Some(shell) = self.shell.as_mut() else {
+            return Ok(control);
+        };
+        let attachments: Vec<Attached> = step
+            .attachments
+            .iter()
+            .map(|a| Attached {
+                lane: a.lane,
+                lanes: a.lanes.max(1),
+                instance: a.instance,
+                adapter_only: self.adapters.contains_key(&a.instance),
+            })
+            .collect();
+        shell
+            .resolve_step_control(&step.lanes, &attachments, control)
+            .map_err(fault)
+    }
+
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
         if self.shell.is_some() {
             return Err(Error::Load(
@@ -700,6 +743,11 @@ impl Engine for Cuda {
         // in one run from its base.
         if residency.kv_export {
             staged.shell.keep_contiguous();
+        }
+        // Install host-bridged comm BEFORE `finish()` so arming admits host-comm
+        // collective regions as `Admit::Island` inside captured CUDA graphs.
+        if let Some(hc) = &self.host_comm {
+            staged.shell.set_host_comm(Some(Arc::clone(hc)));
         }
         let mut shell = staged.finish().map_err(fault)?;
         // The context the load serves, a declared one as the load's room cut it.
@@ -2272,12 +2320,33 @@ mod tests {
     }
 }
 
-fn width_free(deployment: &str) -> &str {
-    match deployment.rsplit_once("-tp") {
-        Some((base, width)) if !width.is_empty() && width.bytes().all(|b| b.is_ascii_digit()) => {
-            base
+fn width_free(mut deployment: &str) -> &str {
+    loop {
+        if let Some((base, rest)) = deployment.rsplit_once("-pp")
+            && let Some((stage, total)) = rest.split_once("of")
+            && !stage.is_empty()
+            && !total.is_empty()
+            && stage.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
         }
-        _ => deployment,
+        if let Some((base, width)) = deployment.rsplit_once("-tp")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-ep")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        return deployment;
     }
 }
 

@@ -319,6 +319,9 @@ pub struct ShardGroup {
     next_frame_id: u64,
 }
 
+/// Per-shard live serving tally snapshot `(backend_kind, [(tally_name, count)])`.
+pub type ShardLiveSnapshot = (String, Vec<(String, u64)>);
+
 impl ShardGroup {
     /// Wraps a single `Shard` (before or after `load`/`open`) as a canonical
     /// `P = 1, T = 1` [`ShardGroup`] with zero extra thread hops on the hot path.
@@ -551,7 +554,9 @@ impl ShardGroup {
     }
 
     /// Replica-level [`Loaded`] facts derived from Stage `P-1` Rank 0 (the sole Eta
-    /// owner) with `frames_in_flight` and `dispatch_depth` reflecting `wave_depth`.
+    /// owner) with `frames_in_flight` and `dispatch_depth` reflecting `wave_depth`,
+    /// and fire/rung/context ceilings clamped to `min_i` across all member shards
+    /// so `runtime` never constructs a step exceeding any stage's recorded rung ladder.
     #[must_use]
     pub fn loaded(&self) -> Option<Loaded> {
         let eta_id = self.spec.eta_owner().shard_id;
@@ -562,7 +567,86 @@ impl ShardGroup {
             loaded.caps.limits.dispatch_depth =
                 loaded.caps.limits.dispatch_depth.max(self.spec.wave_depth);
         }
+        if self.facts.len() > 1 {
+            let orig_tokens = loaded.caps.limits.max_tokens;
+            let orig_lanes = loaded.caps.limits.max_lanes;
+            for f in self.facts.values() {
+                let lim = &f.loaded.caps.limits;
+                loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(lim.max_lanes);
+                loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(lim.max_tokens);
+                loaded.caps.limits.max_context =
+                    loaded.caps.limits.max_context.min(lim.max_context);
+                if lim.max_page_refs > 0 {
+                    loaded.caps.limits.max_page_refs =
+                        loaded.caps.limits.max_page_refs.min(lim.max_page_refs);
+                }
+                if let Some(ceiling) = f.fire_ceiling {
+                    loaded.caps.limits.max_lanes =
+                        loaded.caps.limits.max_lanes.min(ceiling.lanes);
+                    loaded.caps.limits.max_tokens =
+                        loaded.caps.limits.max_tokens.min(ceiling.tokens);
+                }
+                if let Some(max_rec_rung) = max_recorded_rung(&f.loaded.caps.steps) {
+                    loaded.caps.limits.max_tokens =
+                        loaded.caps.limits.max_tokens.min(max_rec_rung);
+                }
+            }
+            // Clamp advertised `StatedSteps` and chunk rungs when a non-Eta stage
+            // has a tighter recorded ceiling than Stage `P-1`, so `runtime` never
+            // builds a step that any stage cannot serve recorded.
+            let max_tok = loaded.caps.limits.max_tokens;
+            let max_lanes = loaded.caps.limits.max_lanes;
+            if max_tok < orig_tokens {
+                loaded
+                    .caps
+                    .chunks
+                    .act_chunks
+                    .retain(|&(tok, _)| tok <= max_tok);
+                loaded
+                    .caps
+                    .chunks
+                    .eager_rungs
+                    .retain(|&tok| tok <= max_tok);
+            }
+            if (max_tok < orig_tokens || max_lanes < orig_lanes)
+                && !loaded.caps.steps.shapes.is_empty()
+            {
+                let mut kept_shapes = Vec::new();
+                let mut kept_eager = Vec::new();
+                for (old_idx, shape) in loaded.caps.steps.shapes.shapes.iter().enumerate() {
+                    let min_lanes = shape.decode_lanes.lo.saturating_add(shape.prompt_lanes.lo);
+                    if shape.rows.lo > max_tok || min_lanes > max_lanes {
+                        continue;
+                    }
+                    let new_idx = u32::try_from(kept_shapes.len()).unwrap_or(u32::MAX);
+                    if let Ok(old_u32) = u32::try_from(old_idx)
+                        && loaded.caps.steps.eager.contains(&old_u32)
+                    {
+                        kept_eager.push(new_idx);
+                    }
+                    kept_shapes.push(shape.clone());
+                }
+                loaded.caps.steps.shapes.shapes = kept_shapes;
+                loaded.caps.steps.eager = kept_eager;
+            }
+        }
         Some(loaded)
+    }
+
+    /// Queries every member shard (local and remote) for its [`engine::live::Live`]
+    /// serving fire tallies (`unrecorded`, `eager`, `compiled`, `built_in_fire`, ...).
+    pub fn per_shard_live(&self) -> Result<BTreeMap<u32, ShardLiveSnapshot>> {
+        let mut out = BTreeMap::new();
+        for (&shard_id, shard) in &self.shards {
+            let kind = shard.kind().to_string();
+            let ack = shard.apply(vec![ShardMutation::LiveTallies])?;
+            let tallies = match ack.results.into_iter().next() {
+                Some(ApplyResult::LiveTallies(v)) => v,
+                _ => shard.live().snapshot(),
+            };
+            out.insert(shard_id, (kind, tallies));
+        }
+        Ok(out)
     }
 
     fn eta_shard(&self) -> &Shard {
@@ -924,19 +1008,42 @@ impl ShardGroup {
             }
         }
 
+        // Pre-resolve each shard's local `lane.word` (remapping heterogeneous
+        // backend `Facts` bit positions from Eta owner's table) and local
+        // `FireShape` from its own `ShardFacts` (`loaded.caps.steps`, received
+        // by value at `Open`) so every stage executes via its own recorded rung
+        // ladder (ZERO silent fallback to eager).
+        let eta_facts_table = self.facts.get(&eta_id).map(|f| &f.loaded.caps.facts);
+        let mut per_shard_packets: Vec<(u32, FramePacket)> = Vec::with_capacity(self.shards.len());
+        for &shard_id in self.shards.keys() {
+            let mut pkt = packet.clone();
+            if shard_id != eta_id {
+                let target_facts = self.facts.get(&shard_id);
+                let stated = target_facts.map(|f| &f.loaded.caps.steps);
+                let to_facts = target_facts.map(|f| &f.loaded.caps.facts);
+                for sp in &mut pkt.steps {
+                    sp.step.attachments.clear();
+                    sp.inbound_cells.clear();
+                    if let (Some(from_f), Some(to_f)) = (eta_facts_table, to_facts)
+                        && from_f.table != to_f.table
+                    {
+                        for lane in &mut sp.step.lanes {
+                            lane.word = remap_fact_word(lane.word, &from_f.table, &to_f.table);
+                        }
+                    }
+                    sp.step.shape = resolve_shard_shape(shard_id, stated, &sp.step.lanes)?;
+                }
+            }
+            per_shard_packets.push((shard_id, pkt));
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         let outcomes: Vec<(u32, Result<FrameAck>)> = {
             let coords_abort = Arc::clone(&self.comm_coordinators);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(self.shards.len());
-                for (&shard_id, shard) in &mut self.shards {
-                    let mut pkt = packet.clone();
-                    if shard_id != eta_id {
-                        for sp in &mut pkt.steps {
-                            sp.step.attachments.clear();
-                            sp.inbound_cells.clear();
-                        }
-                    }
+                for ((&shard_id, shard), (_, pkt)) in self.shards.iter_mut().zip(per_shard_packets)
+                {
                     let coords_ref = Arc::clone(&coords_abort);
                     handles.push(scope.spawn(move || {
                         let res = shard.fire(pkt);
@@ -964,16 +1071,8 @@ impl ShardGroup {
         let outcomes: Vec<(u32, Result<FrameAck>)> = self
             .shards
             .iter_mut()
-            .map(|(&shard_id, shard)| {
-                let mut pkt = packet.clone();
-                if shard_id != eta_id {
-                    for sp in &mut pkt.steps {
-                        sp.step.attachments.clear();
-                        sp.inbound_cells.clear();
-                    }
-                }
-                (shard_id, shard.fire(pkt))
-            })
+            .zip(per_shard_packets)
+            .map(|((&shard_id, shard), (_, pkt))| (shard_id, shard.fire(pkt)))
             .collect();
 
         let mut shard_acks = BTreeMap::new();
@@ -1034,7 +1133,36 @@ impl Engine for ShardGroup {
     }
 
     fn fire_ceiling(&self) -> Option<FireCeiling> {
-        self.eta_shard().fire_ceiling()
+        if self.spec.is_solo() {
+            return self.eta_shard().fire_ceiling();
+        }
+        let mut min_lanes = u32::MAX;
+        let mut min_tokens = u32::MAX;
+        let mut page_size = None;
+        let mut context_binds = false;
+        let mut any = false;
+        for f in self.facts.values() {
+            any = true;
+            min_lanes = min_lanes.min(f.loaded.caps.limits.max_lanes);
+            min_tokens = min_tokens.min(f.loaded.caps.limits.max_tokens);
+            if let Some(c) = f.fire_ceiling {
+                min_lanes = min_lanes.min(c.lanes);
+                min_tokens = min_tokens.min(c.tokens);
+                if page_size.is_none() {
+                    page_size = c.page_size;
+                }
+                context_binds |= c.context_binds;
+            }
+            if let Some(max_rec) = max_recorded_rung(&f.loaded.caps.steps) {
+                min_tokens = min_tokens.min(max_rec);
+            }
+        }
+        any.then_some(FireCeiling {
+            lanes: min_lanes,
+            tokens: min_tokens,
+            page_size,
+            context_binds,
+        })
     }
 
     fn cover_fingerprint(&self) -> Option<String> {
@@ -1400,6 +1528,104 @@ impl Taps for ShardGroup {
     fn subscribe(&mut self, sink: TapSink) {
         self.on_tap(sink);
     }
+}
+
+impl Drop for ShardGroup {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.shards.len() > 1
+            && let Ok(all) = self.per_shard_live()
+        {
+            for (shard_id, (kind, tallies)) in all {
+                let get = |name: &str| {
+                    tallies
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map_or(0, |(_, v)| *v)
+                };
+                let pp_stage = self
+                    .spec
+                    .member(shard_id)
+                    .map_or(0, |m| m.coord.pp_stage);
+                tracing::info!(
+                    shard_id,
+                    pp_stage,
+                    backend = %kind,
+                    unrecorded = get("unrecorded"),
+                    eager = get("eager"),
+                    compiled = get("compiled"),
+                    built_in_fire = get("built_in_fire"),
+                    bound_in_fire = get("bound_in_fire"),
+                    fires_folds = get("fires_folds"),
+                    fires_buffers = get("fires_buffers"),
+                    "shard serving live tallies"
+                );
+            }
+        }
+    }
+}
+
+/// Remaps a request fact bitmask from one shard's `Facts::table` to another's
+/// (needed in heterogeneous PP where e.g. Vulkan allocates a `Masked` bit that
+/// CUDA omits).
+fn remap_fact_word<T: PartialEq>(word: u64, from: &[T], to: &[T]) -> u64 {
+    let mut out = 0u64;
+    for (src_bit, fact) in from.iter().enumerate() {
+        if src_bit < 64
+            && (word & (1u64 << src_bit)) != 0
+            && let Some(dst_bit) = to.iter().position(|f| f == fact)
+            && dst_bit < 64
+        {
+            out |= 1u64 << dst_bit;
+        }
+    }
+    out
+}
+
+/// Highest non-eager recorded rung token ceiling advertised by a shard's
+/// [`engine::StatedSteps`]. Returns `None` when the shard does not record bodies.
+fn max_recorded_rung(steps: &engine::StatedSteps) -> Option<u32> {
+    if steps.shapes.is_empty() {
+        return None;
+    }
+    steps
+        .shapes
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| {
+            u32::try_from(*idx).map_or(true, |id| !steps.eager.contains(&id))
+        })
+        .map(|(_, shape)| shape.rung)
+        .max()
+}
+
+/// Resolves `lanes` to the smallest covering non-eager [`engine::FireShape`]
+/// in a peer shard's own [`engine::StatedSteps`]. Never falls back to eager.
+fn resolve_shard_shape(
+    shard_id: u32,
+    stated: Option<&engine::StatedSteps>,
+    lanes: &[engine::fire::Lane],
+) -> Result<Option<engine::FireShape>> {
+    let Some(stated) = stated else {
+        return Ok(None);
+    };
+    if stated.shapes.is_empty() {
+        return Ok(None);
+    }
+    let comp = engine::StepComposition::of(lanes);
+    let shape = stated.shapes.fire_shape(&comp).map_err(|gap| {
+        Error::Invalid(format!(
+            "shard {shard_id} has no covering recorded rung for step: {gap}"
+        ))
+    })?;
+    if stated.eager.contains(&shape.id) {
+        return Err(Error::Invalid(format!(
+            "shard {shard_id} matched eager rung {} for step {comp}; serving eager fires are disallowed",
+            shape.id
+        )));
+    }
+    Ok(Some(shape))
 }
 
 #[cfg(test)]

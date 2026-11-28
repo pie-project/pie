@@ -35,23 +35,165 @@ impl Run<'_> {
                 "the ranks' score rows lie in each capturing lane's reader, not in the arena, \
                  and this backend has no sum through the row tables yet",
             )),
-            Collective::AllReduce { buf, .. } => {
+            Collective::AllReduce { buf, comm, .. } => {
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => return Ok(()),
+                    crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
+                        if crate::sizing::active() {
+                            return Ok(());
+                        }
+                        let t = self.tensor(*buf);
+                        let nbytes = tensor_bytes(t)?;
+                        let mut raw = vec![0u8; nbytes];
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), t.ptr, &mut raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        let mut vals = comm::decode_bytes_to_f32(t.dtype, &raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        hc.all_reduce_f32(*comm, comm::ReduceOp::Sum, &mut vals)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        comm::encode_f32_to_bytes(t.dtype, &vals, &mut raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), t.ptr, &raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 collective::all_reduce(self.ctx(), &mut self.tensor(*buf))
             }
-            Collective::AllGather { x, y, .. } => {
+            Collective::AllGather { x, y, comm } => {
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => return Ok(()),
+                    crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
+                        if crate::sizing::active() {
+                            return Ok(());
+                        }
+                        let src = self.tensor(*x);
+                        let dst = self.tensor(*y);
+                        let mut send = vec![0u8; tensor_bytes(src)?];
+                        let mut recv = vec![0u8; tensor_bytes(dst)?];
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), src.ptr, &mut send)
+                            .map_err(|e| backend("collective.all_gather", e))?;
+                        hc.all_gather_bytes(*comm, &send, &mut recv)
+                            .map_err(|e| backend("collective.all_gather", e))?;
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), dst.ptr, &recv)
+                            .map_err(|e| backend("collective.all_gather", e))?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 collective::all_gather(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
-            Collective::ReduceScatter { x, y, .. } => {
+            Collective::ReduceScatter { x, y, comm } => {
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => return Ok(()),
+                    crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
+                        if crate::sizing::active() {
+                            return Ok(());
+                        }
+                        let src = self.tensor(*x);
+                        let dst = self.tensor(*y);
+                        let mut send_raw = vec![0u8; tensor_bytes(src)?];
+                        let mut recv_raw = vec![0u8; tensor_bytes(dst)?];
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), src.ptr, &mut send_raw)
+                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        let send_f32 = comm::decode_bytes_to_f32(src.dtype, &send_raw)
+                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        let recv_elems = (dst.rows as usize).saturating_mul(dst.width as usize);
+                        let mut recv_f32 = vec![0.0f32; recv_elems];
+                        hc.reduce_scatter_f32(*comm, comm::ReduceOp::Sum, &send_f32, &mut recv_f32)
+                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        comm::encode_f32_to_bytes(dst.dtype, &recv_f32, &mut recv_raw)
+                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), dst.ptr, &recv_raw)
+                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 collective::reduce_scatter(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
-            Collective::Send { .. } => Err(backend(
-                "collective.send",
-                "pipeline P2P send requires Phase 2 distributed comm lowering",
-            )),
-            Collective::Recv { .. } => Err(backend(
-                "collective.recv",
-                "pipeline P2P recv requires Phase 2 distributed comm lowering",
-            )),
+            Collective::Send { x, .. } if self.capture_row(*x) => {
+                // `Dim::Capturing` score rows live in the guest score room rather than
+                // the arena; skip when no lane captures scores, and reject cross-PP capture.
+                if crate::sizing::active()
+                    || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
+                    || self.capture_rows("collective.send").is_err()
+                {
+                    return Ok(());
+                }
+                Err(backend(
+                    "collective.send",
+                    "cross-stage score capture over PP is not yet supported",
+                ))
+            }
+            Collective::Send { x, comm, tag, .. } => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => Ok(()),
+                    crate::run::HostCommMode::Disabled => Err(backend(
+                        "collective.send",
+                        "pipeline P2P send requires a configured host-bridged comm channel",
+                    )),
+                    crate::run::HostCommMode::Live(hc) => {
+                        let live_rows = self.window().span().rows;
+                        let mut t = self.tensor(*x);
+                        t.rows = t.rows.min(live_rows);
+                        let nbytes = tensor_bytes(t)?;
+                        let mut raw = vec![0u8; nbytes];
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), t.ptr, &mut raw)
+                            .map_err(|e| backend("collective.send", e))?;
+                        hc.send_bytes(*comm, *tag, &raw)
+                            .map_err(|e| backend("collective.send", e))
+                    }
+                }
+            }
+            Collective::Recv { y, .. } if self.capture_row(*y) => {
+                if crate::sizing::active()
+                    || matches!(self.host_comm(), crate::run::HostCommMode::DryNoOp)
+                    || self.capture_rows("collective.recv").is_err()
+                {
+                    return Ok(());
+                }
+                Err(backend(
+                    "collective.recv",
+                    "cross-stage score capture over PP is not yet supported",
+                ))
+            }
+            Collective::Recv { y, comm, tag, .. } => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => Ok(()),
+                    crate::run::HostCommMode::Disabled => Err(backend(
+                        "collective.recv",
+                        "pipeline P2P recv requires a configured host-bridged comm channel",
+                    )),
+                    crate::run::HostCommMode::Live(hc) => {
+                        let live_rows = self.window().span().rows;
+                        let mut t = self.tensor(*y);
+                        t.rows = t.rows.min(live_rows);
+                        let expected = tensor_bytes(t)?;
+                        let raw = hc
+                            .recv_bytes(*comm, *tag)
+                            .map_err(|e| backend("collective.recv", e))?;
+                        if raw.len() != expected {
+                            return Err(backend(
+                                "collective.recv",
+                                format!(
+                                    "P2P recv byte size mismatch on {comm:?}: expected {expected} ({}x{} {:?}), got {}",
+                                    t.rows, t.width, t.dtype, raw.len()
+                                ),
+                            ));
+                        }
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), t.ptr, &raw)
+                            .map_err(|e| backend("collective.recv", e))
+                    }
+                }
+            }
             Collective::Dispatch {
                 x,
                 routes,
@@ -166,6 +308,25 @@ fn fence(
     stream: *mut core::ffi::c_void,
 ) -> Result<(), Error> {
     ep.fence(stream).map_err(|why| backend(op, why))
+}
+
+/// Byte size of a dense CUDA activation tensor (`rows * width * elem_bytes`).
+fn tensor_bytes(t: Tensor) -> Result<usize, Error> {
+    let elem = match t.dtype {
+        poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 4usize,
+        poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::I16 | poem_ir::Dtype::U16 => 2,
+        poem_ir::Dtype::U8 | poem_ir::Dtype::I8 | poem_ir::Dtype::E4m3 | poem_ir::Dtype::E5m2 => 1,
+        other => {
+            return Err(backend(
+                "collective",
+                format!("unsupported tensor dtype {other:?} for host-bridged collective"),
+            ));
+        }
+    };
+    (t.rows as usize)
+        .checked_mul(t.width as usize)
+        .and_then(|n| n.checked_mul(elem))
+        .ok_or_else(|| backend("collective", "tensor byte size overflow"))
 }
 
 /// Refuses an IR value the fire did not seat on the EP buffer its peers

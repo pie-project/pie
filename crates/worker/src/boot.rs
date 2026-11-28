@@ -93,9 +93,11 @@ pub(crate) fn load_model_engines(
             match flavor {
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
+                #[cfg(feature = "net")]
+                _ if !e.pp_shards.is_empty() => {}
                 _ => anyhow::bail!(
-                    "model {:?}: pipeline_parallel_size={pp_degree} is currently \
-                     wired for cpu shards (multi-GPU PP hardware pending)",
+                    "model {:?}: pipeline_parallel_size={pp_degree} requires `--pp-shards` \
+                     for GPU backends (or `--engine cpu`)",
                     m.name,
                 ),
             }
@@ -141,6 +143,23 @@ pub(crate) fn load_model_engines(
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,
                     e.max_context,
+                    &m.overrides()?,
+                )?);
+                continue;
+            }
+            #[cfg(feature = "net")]
+            if pp_degree > 1 && !e.pp_shards.is_empty() {
+                group_engines.push(crate::backend::create_gpu_pp_shard_group(
+                    &embedded_base_opts,
+                    &snapshot_dir,
+                    home,
+                    group_idx,
+                    &e.pp_shards,
+                    e.auth_token_file.as_deref(),
+                    u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
+                    residency,
+                    e.max_context,
+                    e.measure,
                     &m.overrides()?,
                 )?);
                 continue;

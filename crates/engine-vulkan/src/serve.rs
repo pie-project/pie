@@ -707,10 +707,11 @@ impl Serve for Api {
                     }
                 }
             });
-            let pending = staged.and_then(|()| {
-                recording
-                    .kept
-                    .replay(Some(Box::new(move |refused: Option<String>| {
+            let pending = staged
+                .and_then(|()| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    shell.run_host_comm_pre(prepared)?;
+                    recording.kept.replay(Some(Box::new(move |refused: Option<String>| {
                         // What the fire embedded is read back before its
                         // count is left: its arm may be taken again then.
                         if let Some(fed) = fed.as_ref() {
@@ -721,7 +722,15 @@ impl Serve for Api {
                         }
                         counts.leave();
                     })))
-            });
+                })
+                .and_then(|pending| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if shell.has_host_comm_post() {
+                        pending.wait()?;
+                        shell.run_host_comm_post(prepared)?;
+                    }
+                    Ok(pending)
+                });
             let pending = match pending {
                 Ok(pending) => pending,
                 Err(fault) => {

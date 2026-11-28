@@ -104,6 +104,11 @@ pub struct Shell {
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,
+    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Set by `resolve_step_control` when prologues for the upcoming step have
+    /// already run ahead of `fire`.
+    skip_next_prologues: bool,
     /// The token bucket the next fire composes at, where its group agreed
     /// one: taken by that fire.
     forced_bucket: Option<u32>,
@@ -147,6 +152,9 @@ pub struct Shell {
     /// `exports::regions_staging`: which regions launch eagerly at a
     /// prefill's width.
     staging: Vec<bool>,
+    /// `exports::regions_host_comm`: regions containing host-bridged `comm`
+    /// collectives, admitted as `Admit::Island` inside captured CUDA graph bodies.
+    host_comm_regions: Vec<bool>,
     schedule_readers: Vec<Option<u32>>,
     adapter_fact: Option<u32>,
     /// The classes only adapted requests land in (`exports::adapted_of`): a
@@ -1652,6 +1660,107 @@ pub struct Prepared<'a> {
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         drop(self.slot.take());
+    }
+}
+
+impl Shell {
+    /// Installs the host-bridged `comm` client table used by TCP PP P2P and
+    /// UDS+SHM multi-process TP collectives, marking host-comm regions as
+    /// [`crate::window::Admit::Island`] so surrounding compute layers capture
+    /// and replay as CUDA graphs.
+    pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        self.host_comm_regions = crate::exports::regions_host_comm(
+            &self.trace,
+            &self.compiled,
+            host_comm.as_deref(),
+        );
+        self.segments.clear();
+        self.host_comm = host_comm;
+    }
+
+    /// Resolves Eta prologue/envelope token feeds into `control` ahead of a
+    /// multi-shard wave so sibling shards without Eta receive concrete tokens.
+    pub fn resolve_step_control(
+        &mut self,
+        lanes: &[engine::fire::Lane],
+        attachments: &[Attached],
+        mut control: engine::wire::StepControl,
+    ) -> Result<engine::wire::StepControl> {
+        if attachments.is_empty() {
+            return Ok(control);
+        }
+        // Wait for any previous step's deferred epilogue sampler to finish writing
+        // its token into the device ring cell before running prologues and reading.
+        self.device.synchronize()?;
+        self.prologue(attachments)?;
+        self.skip_next_prologues = true;
+        self.device.synchronize()?;
+
+        for attached in attachments {
+            if attached.adapter_only {
+                continue;
+            }
+            let first = attached.lane as usize;
+            let count = (attached.lanes.max(1) as usize).min(lanes.len().saturating_sub(first));
+            let envelope_class = self.programs.geometry_of(attached.instance)
+                == Some(eta_ir::registry::GeometryClass::DecodeEnvelope);
+
+            if let Some((src, native)) = self.programs.token_device_source(attached.instance) {
+                let mut raw = vec![0u8; native as usize];
+                crate::device::alloc::copy_d2h_on(self.device.stream(), src, &mut raw)?;
+                let mut offset = 0usize;
+                for rel in 0..count {
+                    let lane_idx = first + rel;
+                    if lane_idx + 1 >= control.qo_indptr.len() {
+                        break;
+                    }
+                    let start = control.qo_indptr[lane_idx] as usize;
+                    let end = control.qo_indptr[lane_idx + 1] as usize;
+                    let lim = end.min(control.tokens.len());
+                    for tok_slot in &mut control.tokens[start..lim] {
+                        if offset + 4 <= raw.len() {
+                            *tok_slot = u32::from_le_bytes([
+                                raw[offset],
+                                raw[offset + 1],
+                                raw[offset + 2],
+                                raw[offset + 3],
+                            ]);
+                            offset += 4;
+                        }
+                    }
+                    if !envelope_class {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(mut env) = self.programs.envelope(attached.instance)? {
+                env.host_rows = lanes[first..first + count]
+                    .iter()
+                    .map(|l| l.tokens.len() as u32)
+                    .collect();
+                let carried = env.lanes().min(count);
+                for rel in 0..carried {
+                    let lane_idx = first + rel;
+                    if lane_idx + 1 >= control.qo_indptr.len() {
+                        break;
+                    }
+                    let start = control.qo_indptr[lane_idx] as usize;
+                    let end = control.qo_indptr[lane_idx + 1] as usize;
+                    let want = end.saturating_sub(start);
+                    let lim = end.min(control.tokens.len());
+                    if let Ok(lp) = env.lane(rel, lane_idx)
+                        && let Ok(toks) = lp.tokens_for(want)
+                    {
+                        for (dst, &t) in control.tokens[start..lim].iter_mut().zip(toks) {
+                            *dst = t;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(control)
     }
 }
 

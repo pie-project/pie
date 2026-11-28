@@ -28,7 +28,7 @@ impl DispatchAttn for Run<'_> {
 impl Run<'_> {
     /// Where a capturing lane's rows lie: its reader's, through the fire's
     /// tables (`crate::scores`).
-    fn capture_rows(
+    pub(crate) fn capture_rows(
         &self,
         op: &'static str,
     ) -> Result<kernels_cuda::attn::score::CaptureRows, kernels_cuda::Error> {

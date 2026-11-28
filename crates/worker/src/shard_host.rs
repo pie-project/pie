@@ -24,6 +24,7 @@ pub struct ShardHostConfig {
     pub engine: String,
     pub device: Option<String>,
     pub seed: Option<u64>,
+    pub checkpoint: Option<PathBuf>,
     pub abort_grace: Duration,
     pub exit_on_fatal_disconnect: bool,
     pub home: PathBuf,
@@ -35,6 +36,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let engine_kind = cfg.engine.to_lowercase();
     let token_for_backend = auth_token.clone();
     let seed = cfg.seed;
+    let checkpoint_override = cfg.checkpoint.clone();
     let home = cfg.home.clone();
     let device = cfg.device.clone();
 
@@ -51,7 +53,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     }
 
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
-        let _ = (&home, &device);
+        let _ = (&home, &device, &checkpoint_override);
         match engine_kind.as_str() {
             "cpu" => {
                 let mut cpu = match seed {
@@ -79,7 +81,12 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 };
                 let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
                     .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(Box::new(shard::EngineBackendAdapter::new(eng)))
+                let mut adapter = shard::EngineBackendAdapter::new(eng)
+                    .with_auth_token(token_for_backend.clone());
+                if let Some(ckpt) = &checkpoint_override {
+                    adapter = adapter.with_checkpoint_override(ckpt.clone());
+                }
+                Ok(Box::new(adapter))
             }
             #[cfg(feature = "vulkan")]
             "vulkan" => {
@@ -100,7 +107,12 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                     runtime::engine::load::contract_for,
                 )
                 .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(Box::new(shard::EngineBackendAdapter::new(eng)))
+                let mut adapter = shard::EngineBackendAdapter::new(eng)
+                    .with_auth_token(token_for_backend.clone());
+                if let Some(ckpt) = &checkpoint_override {
+                    adapter = adapter.with_checkpoint_override(ckpt.clone());
+                }
+                Ok(Box::new(adapter))
             }
             #[cfg(feature = "wgpu")]
             "wgpu" => {
@@ -116,7 +128,12 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                Ok(Box::new(shard::EngineBackendAdapter::new(eng)))
+                let mut adapter = shard::EngineBackendAdapter::new(eng)
+                    .with_auth_token(token_for_backend.clone());
+                if let Some(ckpt) = &checkpoint_override {
+                    adapter = adapter.with_checkpoint_override(ckpt.clone());
+                }
+                Ok(Box::new(adapter))
             }
             other => Err(engine::error::Error::Load(format!(
                 "unsupported shard engine `{other}`"

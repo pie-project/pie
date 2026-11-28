@@ -24,6 +24,7 @@ kernels-ir = { path = "../kernels-ir" }
 kernels-rocm = { path = "../kernels-rocm", optional = true }
 
 engine = { path = "../engine" }
+comm = { path = "../comm" }
 
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 

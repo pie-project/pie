@@ -29,6 +29,10 @@ pub struct ShardArgs {
     #[arg(long, value_name = "SEED")]
     pub seed: Option<u64>,
 
+    /// Optional local checkpoint artifact/snapshot override for heterogeneous PP stages.
+    #[arg(long, value_name = "PATH")]
+    pub checkpoint: Option<PathBuf>,
+
     /// Teardown grace (`ABORT_GRACE`) in milliseconds before POSIX `_exit(2)` on fatal peer loss.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     pub abort_grace_ms: u64,
@@ -46,6 +50,7 @@ pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Resu
         engine: args.engine.clone(),
         device: args.device,
         seed: args.seed,
+        checkpoint: args.checkpoint,
         abort_grace: Duration::from_millis(args.abort_grace_ms),
         exit_on_fatal_disconnect: true,
         home: crate::paths::pie_home(),

@@ -754,6 +754,17 @@ struct CutEdge {
 fn value_guard(trace: &Trace, v: ValueId) -> Guard {
     match &trace.values[v.0 as usize].def {
         Def::Op(i) => trace.nodes[*i as usize].guard.clone(),
+        Def::Merge(arms) => {
+            let mut acc: Option<Guard> = None;
+            for (arm, arm_guard) in arms {
+                let eff = Guard::and(arm_guard.clone(), value_guard(trace, *arm));
+                acc = Some(match acc {
+                    None => eff,
+                    Some(prev) => Guard::or(prev, eff),
+                });
+            }
+            acc.unwrap_or(Guard::Always)
+        }
         _ => Guard::Always,
     }
 }

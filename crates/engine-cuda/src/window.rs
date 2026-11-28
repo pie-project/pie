@@ -707,6 +707,9 @@ impl Windows {
         if self.axis_of(region) == poem_ir::RowAxis::Voxels {
             return Admit::Island;
         }
+        if staging.always.get(region as usize).copied().unwrap_or(false) {
+            return Admit::Island;
+        }
         // A staging attention at a prefill's width launches eagerly: what it
         // stages is sized by this fire's page tables (`regions_staging`).
         if staging.from > 0
@@ -755,12 +758,16 @@ impl Windows {
 pub struct Staging<'a> {
     pub regions: &'a [bool],
     pub from: u32,
+    /// Regions that must always execute as an [`Admit::Island`] regardless of
+    /// row count (e.g., host-bridged `comm` PP/TP collective boundaries).
+    pub always: &'a [bool],
 }
 
 impl Staging<'_> {
     pub const NONE: Staging<'static> = Staging {
         regions: &[],
         from: 0,
+        always: &[],
     };
 }
 

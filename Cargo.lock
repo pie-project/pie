@@ -1828,6 +1828,7 @@ name = "engine-cuda"
 version = "0.6.0"
 dependencies = [
  "checkpoint",
+ "comm",
  "cudarc",
  "engine",
  "engine-cpu",
@@ -1862,6 +1863,7 @@ name = "engine-gpu"
 version = "0.6.0"
 dependencies = [
  "checkpoint",
+ "comm",
  "engine",
  "eta-compiler",
  "eta-exec",

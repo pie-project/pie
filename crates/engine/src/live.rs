@@ -190,6 +190,16 @@ impl Live {
     pub fn tallied(&self, tally: Tally) -> u64 {
         self.0.tallies[tally as usize].load(Ordering::Acquire)
     }
+
+    /// Snapshot of all [`Tally::ALL`] counters as `(name, value)` pairs for
+    /// cross-process shard telemetry and recorded-graph assertions.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(String, u64)> {
+        Tally::ALL
+            .iter()
+            .map(|&tally| (tally.name().to_string(), self.tallied(tally)))
+            .collect()
+    }
 }
 
 impl Default for Live {

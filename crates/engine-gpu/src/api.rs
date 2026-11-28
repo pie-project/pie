@@ -275,6 +275,12 @@ pub struct Gpu<B: Host> {
     /// What the work behind serving was last said to be doing
     /// ([`Gpu::behind_state`]).
     said_behind: Option<&'static str>,
+    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Set by `resolve_step_control` when prologues for the upcoming step were
+    /// already executed ahead of `fire_step`.
+    pre_resolved_prologues: bool,
 }
 
 impl<B: Host> Gpu<B> {
@@ -438,6 +444,22 @@ impl<B: Host> Gpu<B> {
             warned_in_fire: false,
             vocab: None,
             said_behind: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: None,
+            pre_resolved_prologues: false,
+        }
+    }
+
+    /// True if this GPU engine has host-bridged cross-process `comm` channels active.
+    #[must_use]
+    pub fn has_host_comm(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.host_comm.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 
@@ -985,6 +1007,73 @@ where
         }
     }
 
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let _ = coord;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+            if !bridge.is_empty() {
+                self.host_comm = Some(std::sync::Arc::new(bridge));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (comm_cfg, auth_token);
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        mut control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        use crate::backend::Buffer as _;
+        if step.attachments.is_empty() {
+            return Ok(control);
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            shell.reap().map_err(fault)?;
+        }
+        let mut faulted = engine::StepOutcome::committed();
+        B::run_prologues(self, step, &mut faulted)?;
+        self.pre_resolved_prologues = true;
+        let lanes = step.lanes.len();
+        let mut envelope = Envelope {
+            tokens: vec![None; lanes],
+            masks: vec![None; lanes],
+            feeds: vec![None; lanes],
+        };
+        B::envelope(self, step, &mut envelope, &mut faulted)?;
+        let _ = self.device_lanes(step, &mut envelope, &mut faulted);
+
+        for lane_idx in 0..lanes {
+            if lane_idx + 1 >= control.qo_indptr.len() {
+                break;
+            }
+            let start = control.qo_indptr[lane_idx] as usize;
+            let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
+            if let Some(cell) = &envelope.feeds[lane_idx] {
+                let mut raw = [0u8; 4];
+                cell.buffer.read(cell.at, &mut raw).map_err(fault)?;
+                let tok = u32::from_le_bytes(raw);
+                if start < end {
+                    control.tokens[start] = tok;
+                }
+            } else if let Some(toks) = &envelope.tokens[lane_idx] {
+                for (dst, &tok) in control.tokens[start..end].iter_mut().zip(toks) {
+                    *dst = tok;
+                }
+            }
+        }
+        Ok(control)
+    }
+
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
         if self.shell.is_some() {
             return Err(Error::Load(format!(
@@ -1057,6 +1146,10 @@ where
         .map_err(fault)?;
         self.programs.load(&place(&shell)).map_err(refusal)?;
         shell.programs_placed();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(hc) = &self.host_comm {
+            shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+        }
         tracing::info!(engine = B::KIND, "after load phases: the bind walk begins");
         let started = crate::Instant::now();
         let walked = shell.walk_binds().map_err(fault)?;
@@ -2103,7 +2196,9 @@ impl<B: Host> Gpu<B> {
         // The lanes whose guest passes refused ahead of the forward: they
         // fault, and the forward runs for every lane all the same.
         let mut faulted = engine::StepOutcome::committed();
-        B::run_prologues(self, submission, &mut faulted)?;
+        if !std::mem::take(&mut self.pre_resolved_prologues) {
+            B::run_prologues(self, submission, &mut faulted)?;
+        }
         let mut staged: Vec<Vec<u8>> = Vec::new();
         if !submission.media.is_empty() {
             let Some(element) = self.loaded()?.patch_element() else {

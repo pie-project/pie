@@ -784,6 +784,36 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
+fn mesh_free(mut deployment: &str) -> &str {
+    loop {
+        if let Some((base, rest)) = deployment.rsplit_once("-pp")
+            && let Some((stage, total)) = rest.split_once("of")
+            && !stage.is_empty()
+            && !total.is_empty()
+            && stage.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-tp")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-ep")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        return deployment;
+    }
+}
+
 pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
@@ -794,7 +824,7 @@ pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> R
 
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
+    let wanted = Stamp::of(backend, mesh_free(deployment));
     artifact
         .check(&wanted)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))

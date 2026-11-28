@@ -35,6 +35,7 @@ impl Shell {
             } else {
                 0
             },
+            always: &self.host_comm_regions,
         }
     }
 

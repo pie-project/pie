@@ -5,6 +5,8 @@
 //! and `thiserror`. Zero GPU SDK dependencies, `#![deny(unsafe_code)]`, and
 //! 100% `wasm32-unknown-unknown`-clean.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bridge;
 pub mod handshake;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
@@ -18,6 +20,11 @@ use std::collections::HashSet;
 use poem_ir::CommId;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use bridge::{
+    HostBridge, decode_bytes_to_f32, encode_f32_to_bytes, format_transport_addr,
+    parse_transport_addr,
+};
 pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verify_handshake};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{HostClient, HostCoordinator, TransportAddr};

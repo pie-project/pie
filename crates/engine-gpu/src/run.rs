@@ -315,6 +315,23 @@ pub struct Run<'c, B: GpuApi> {
 
     /// The dense matmul's tactic at each rung.
     dense: &'c crate::dense::Dense,
+
+    /// Host-bridged `comm` execution mode for cross-process TCP PP / UDS+SHM TP.
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: HostCommMode<'c>,
+}
+
+/// How host-bridged `comm` collectives execute during a walk.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+pub enum HostCommMode<'c> {
+    /// No host-bridged `comm` configured (unsupported ops return `Unsupported`).
+    #[default]
+    Disabled,
+    /// Configured, but this walk is a load-time bind/arm walk (no-op, zero I/O).
+    DryNoOp,
+    /// Live serving fire: flush recording, read/write device buffers, and transfer.
+    Live(&'c comm::HostBridge),
 }
 
 impl<'c, B: GpuApi> Run<'c, B> {
@@ -372,7 +389,22 @@ impl<'c, B: GpuApi> Run<'c, B> {
             picks: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             tier,
             dense,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: HostCommMode::Disabled,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_host_comm(mut self, mode: HostCommMode<'c>) -> Self {
+        self.host_comm = mode;
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> HostCommMode<'c> {
+        self.host_comm
     }
 
     pub fn tier(&self) -> kernels_slang::Tier {

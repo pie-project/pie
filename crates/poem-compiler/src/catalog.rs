@@ -412,6 +412,18 @@ impl Catalog {
     /// The contract `trace`'s params land from `checkpoint` by: a stamped artifact's own
     /// planes, else the import contract of the deployment `trace` names.
     pub fn contract_for(&self, trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
+        fn strip_pp_suffix(name: &str) -> &str {
+            if let Some((base, rest)) = name.rsplit_once("-pp")
+                && let Some((stage, total)) = rest.split_once("of")
+                && !stage.is_empty()
+                && !total.is_empty()
+                && stage.bytes().all(|b| b.is_ascii_digit())
+                && total.bytes().all(|b| b.is_ascii_digit())
+            {
+                return base;
+            }
+            name
+        }
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
@@ -429,7 +441,8 @@ impl Catalog {
                     stamp.package
                 )
             })?;
-            let (_, deploy) = package.manifest().parse(&trace.name).ok_or_else(|| {
+            let base_name = strip_pp_suffix(&trace.name);
+            let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
                 format!(
                     "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
                     trace.name,
@@ -444,7 +457,8 @@ impl Catalog {
                     )
                 });
         }
-        let deployment = self.parse(&trace.name).ok_or_else(|| {
+        let base_name = strip_pp_suffix(&trace.name);
+        let deployment = self.parse(base_name).ok_or_else(|| {
             format!(
                 "{:?} names no deployment of a model this build ships, so a checkpoint's \
                  tensors cannot be mapped onto its params",

@@ -315,6 +315,29 @@ pub trait Engine: Send {
         Ok(())
     }
 
+    /// Configures the shard's mesh coordinate and host-bridged `comm` channels
+    /// prior to [`Engine::load`] (invoked by [`shard::EngineBackendAdapter::open`]).
+    fn configure_shard(
+        &mut self,
+        coord: crate::wire::ShardCoord,
+        comm: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> Result<()> {
+        let _ = (coord, comm, auth_token);
+        Ok(())
+    }
+
+    /// Resolves dynamic Eta prologue/envelope control inputs (such as sampled
+    /// next tokens) into `control` before a multi-shard wave fires.
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: crate::wire::StepControl,
+    ) -> Result<crate::wire::StepControl> {
+        let _ = step;
+        Ok(control)
+    }
+
     fn load(&mut self, request: LoadRequest) -> Result<Loaded>;
 
     /// What the rows a fire reads out take ([`ReadoutFacts`]): the bytes a

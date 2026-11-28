@@ -1400,6 +1400,9 @@ pub struct Shell<B: Serve> {
     /// Every fire walked eagerly, none recorded or replayed: a check's
     /// walked load ([`Shell::walk_every_fire`]).
     walk_only: bool,
+    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// The rows the host has had read back for it, and the bytes copied
     /// into readout seats, by every fire so far ([`Shell::readout_tally`]).
     readout_tally: (u64, u64),
@@ -2213,7 +2216,13 @@ impl<B: Serve> Shell<B> {
                 asked.page_size,
             )
             .map_err(|why| Fault::Unbound { what: why })?;
-            if class_outputs.is_empty() {
+            let has_pp_send = boot.trace.nodes.iter().any(|n| {
+                matches!(
+                    n.op,
+                    poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+                )
+            });
+            if class_outputs.is_empty() && !has_pp_send {
                 return Err(Fault::Unbound {
                     what: "no output, so a fire would compute nothing a reader can take"
                         .to_string(),
@@ -3301,6 +3310,8 @@ impl<B: Serve> Shell<B> {
             drained: 0,
             walked: (0, 0),
             walk_only: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: None,
             unplaced,
             readout_tally: (0, 0),
             weighed,
@@ -5559,6 +5570,200 @@ impl<B: Serve> Shell<B> {
     /// what a check's dissection times node by node.
     pub fn walk_every_fire(&mut self) {
         self.walk_only = true;
+    }
+
+    /// Installs the host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    ///
+    /// Recorded bodies remain enabled (`B::RECORDS`): dry arming/fill passes
+    /// no-op collectives, while live replays execute leading `Recv` / trailing
+    /// `Send` transfers around the pre-recorded command buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        self.host_comm = host_comm;
+    }
+
+    /// True if this shell has a host-bridged `comm` table and the trace emits
+    /// any outgoing `Collective::Send` that must run after a replayed frame lands.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn has_host_comm_post(&self) -> bool {
+        self.host_comm.is_some()
+            && !self.arming
+            && self.trace.nodes.iter().any(|n| {
+                matches!(
+                    n.op,
+                    poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+                )
+            })
+    }
+
+    /// Executes incoming host-bridged `Collective::Recv` transfers into the
+    /// fire's arena buffer bindings ahead of replaying a recorded body.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_host_comm_pre(&self, p: &Prepared<'_, B>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        if self.arming {
+            return Ok(());
+        }
+        let live_rows: u32 = p
+            .lanes
+            .iter()
+            .filter(|seated| !seated.pad)
+            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
+            .sum();
+        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
+            let poem_ir::Operation::Collective(poem_ir::Collective::Recv {
+                y,
+                comm,
+                tag,
+                ..
+            }) = &node.op
+            else {
+                continue;
+            };
+            if matches!(
+                self.trace.values.get(y.0 as usize).map(|d| &d.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first() == Some(&poem_ir::Dim::Capturing)
+            ) {
+                continue;
+            }
+            let active = self
+                .compiled
+                .classes
+                .node_mask
+                .get(node_idx)
+                .is_none_or(|mask| {
+                    p.descriptor
+                        .classes
+                        .present_in_order()
+                        .any(|c| mask.contains(c as usize))
+                });
+            if !active {
+                continue;
+            }
+            let Some(slot) = p.slots.0.get(y.0 as usize).copied().flatten() else {
+                return Err(Fault::Unbound {
+                    what: format!("value {} for Collective::Recv has no arena slot", y.0),
+                });
+            };
+            let elem_bytes: usize = match slot.dtype {
+                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
+                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
+                other => {
+                    return Err(Fault::Unbound {
+                        what: format!("unsupported dtype {other:?} for Collective::Recv"),
+                    });
+                }
+            };
+            let expected = (live_rows as usize)
+                .saturating_mul(slot.width as usize)
+                .saturating_mul(elem_bytes);
+            let raw = hc
+                .recv_bytes(*comm, *tag)
+                .map_err(|e| Fault::Device {
+                    call: "collective.recv",
+                    why: e.to_string(),
+                })?;
+            if raw.len() != expected {
+                return Err(Fault::Device {
+                    call: "collective.recv",
+                    why: format!(
+                        "P2P recv byte size mismatch on {comm:?}: expected {expected} ({live_rows}x{} {:?}), got {}",
+                        slot.width,
+                        slot.dtype,
+                        raw.len()
+                    ),
+                });
+            }
+            let binding = self.handles.get(slot.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Recv", slot.buf),
+            })?;
+            binding.buffer().write_shared(binding.offset(), &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Executes outgoing host-bridged `Collective::Send` transfers from the
+    /// fire's arena buffer bindings after a replayed body has landed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_host_comm_post(&self, p: &Prepared<'_, B>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        if self.arming {
+            return Ok(());
+        }
+        let live_rows: u32 = p
+            .lanes
+            .iter()
+            .filter(|seated| !seated.pad)
+            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
+            .sum();
+        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
+            let poem_ir::Operation::Collective(poem_ir::Collective::Send {
+                x,
+                comm,
+                tag,
+                ..
+            }) = &node.op
+            else {
+                continue;
+            };
+            if matches!(
+                self.trace.values.get(x.0 as usize).map(|d| &d.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first() == Some(&poem_ir::Dim::Capturing)
+            ) {
+                continue;
+            }
+            let active = self
+                .compiled
+                .classes
+                .node_mask
+                .get(node_idx)
+                .is_none_or(|mask| {
+                    p.descriptor
+                        .classes
+                        .present_in_order()
+                        .any(|c| mask.contains(c as usize))
+                });
+            if !active {
+                continue;
+            }
+            let Some(slot) = p.slots.0.get(x.0 as usize).copied().flatten() else {
+                return Err(Fault::Unbound {
+                    what: format!("value {} for Collective::Send has no arena slot", x.0),
+                });
+            };
+            let elem_bytes: usize = match slot.dtype {
+                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
+                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
+                other => {
+                    return Err(Fault::Unbound {
+                        what: format!("unsupported dtype {other:?} for Collective::Send"),
+                    });
+                }
+            };
+            let nbytes = (live_rows as usize)
+                .saturating_mul(slot.width as usize)
+                .saturating_mul(elem_bytes);
+            let binding = self.handles.get(slot.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Send", slot.buf),
+            })?;
+            let mut raw = vec![0u8; nbytes];
+            binding.buffer().read(binding.offset(), &mut raw)?;
+            hc.send_bytes(*comm, *tag, &raw)
+                .map_err(|e| Fault::Device {
+                    call: "collective.send",
+                    why: e.to_string(),
+                })?;
+        }
+        Ok(())
     }
 
     /// The rungs a check's load laid and the estimate it weighed them by
@@ -8856,7 +9061,7 @@ impl<B: Serve> Shell<B> {
     fn walk_fill(&self, p: &Prepared<'_, B>) -> Result<Walked<B>> {
         let place = At::new();
         let frame = B::fill_frame(&self.device, p.arm)?;
-        self.walk_into(frame, p, false, false, &place, &mut Cursor::new(&place))
+        self.walk_into(frame, p, false, false, true, &place, &mut Cursor::new(&place))
     }
 
     /// Lays `prepared`'s fill of the armed family whose kernels it runs
@@ -8878,6 +9083,7 @@ impl<B: Serve> Shell<B> {
             prepared,
             false,
             false,
+            true,
             &place,
             &mut Cursor::new(&place),
         );
@@ -9005,16 +9211,19 @@ impl<B: Serve> Shell<B> {
         } else {
             B::walk_frame(&self.device, keep, self.stamps.get(p.arm))?
         };
-        self.walk_into(frame, p, split, bind_only, place, cursor)
+        let dry = bind_only || self.arming || self.arm_filled;
+        self.walk_into(frame, p, split, bind_only, dry, place, cursor)
     }
 
     /// [`Shell::walk_with`] into `frame`, opened by the caller.
+    #[allow(clippy::too_many_arguments)]
     fn walk_into<S: poem_exec::fire::Sink>(
         &self,
         frame: B::Frame,
         p: &Prepared<'_, B>,
         split: bool,
         bind_only: bool,
+        dry: bool,
         place: &At,
         cursor: &mut S,
     ) -> Result<Walked<B>> {
@@ -9063,6 +9272,20 @@ impl<B: Serve> Shell<B> {
                 self.pools
                     .segments_below(&self.handles, self.carve_below(p.rung)?)?,
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                run = run.with_host_comm(if B::NAMES {
+                    crate::run::HostCommMode::DryNoOp
+                } else {
+                    match self.host_comm.as_deref() {
+                        None => crate::run::HostCommMode::Disabled,
+                        Some(_) if dry => crate::run::HostCommMode::DryNoOp,
+                        Some(hc) => crate::run::HostCommMode::Live(hc),
+                    }
+                });
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = dry;
             if split {
                 run.flush_between_layers(p.done.as_ref().map(|done| done.at), self.split_layers);
             }

@@ -174,6 +174,13 @@ impl Shell {
             compiled: &self.compiled,
             regions: &self.regions,
             ep: self.ep.as_ref(),
+            host_comm: match self.host_comm.as_deref() {
+                None => crate::run::HostCommMode::Disabled,
+                Some(_) if self.arming || crate::sizing::active() => {
+                    crate::run::HostCommMode::DryNoOp
+                }
+                Some(hc) => crate::run::HostCommMode::Live(hc),
+            },
             weights: &self.weights,
             arena: &self.arena,
             pools: &mut self.pools,
@@ -272,6 +279,7 @@ struct FireCtx<'a> {
     compiled: &'a CompiledModel,
     regions: &'a crate::synth::Regions,
     ep: Option<&'a crate::ep::EpRank>,
+    host_comm: crate::run::HostCommMode<'a>,
     weights: &'a Weights,
     arena: &'a Arena,
     pools: &'a mut Pools,
@@ -963,7 +971,8 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .regions(self.regions)
-        .ep(self.ep);
+        .ep(self.ep)
+        .with_host_comm(self.host_comm);
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }

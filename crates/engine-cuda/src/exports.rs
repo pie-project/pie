@@ -21,7 +21,13 @@ impl Exports {
     ) -> Result<Exports> {
         let outputs = poem_exec::feeds::class_outputs(trace, compiled, context, page_size)
             .map_err(Fault::Recipe)?;
-        if outputs.is_empty() {
+        let has_pp_send = trace.nodes.iter().any(|n| {
+            matches!(
+                n.op,
+                poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+            )
+        });
+        if outputs.is_empty() && !has_pp_send {
             return Err(Fault::Unbound {
                 what: "no output, so a fire would compute nothing a reader can take".to_string(),
             });
@@ -369,6 +375,49 @@ pub(crate) fn regions_staging(trace: &Trace, compiled: &CompiledModel) -> Vec<bo
             })
         })
         .collect()
+}
+
+/// Regions containing host-bridged `comm` collectives (`Send`/`Recv` or
+/// `AllReduce`/`AllGather`/`ReduceScatter` routed over [`comm::HostBridge`]).
+/// Admitted as [`crate::window::Admit::Island`] so surrounding compute layers
+/// capture and replay as CUDA graphs while host-side network/SHM I/O executes
+/// in place between captured graph stretches.
+#[must_use]
+pub(crate) fn regions_host_comm(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    host_comm: Option<&comm::HostBridge>,
+) -> Vec<bool> {
+    let Some(hc) = host_comm else {
+        return Vec::new();
+    };
+    let flags: Vec<bool> = compiled
+        .template()
+        .iter()
+        .map(|region| {
+            region.nodes.clone().any(|node| {
+                trace
+                    .nodes
+                    .get(node as usize)
+                    .is_some_and(|node| match &node.op {
+                        poem_ir::Operation::Collective(
+                            poem_ir::Collective::Send { .. } | poem_ir::Collective::Recv { .. },
+                        ) => true,
+                        poem_ir::Operation::Collective(
+                            poem_ir::Collective::AllReduce { comm, .. }
+                            | poem_ir::Collective::AllGather { comm, .. }
+                            | poem_ir::Collective::ReduceScatter { comm, .. },
+                        ) => hc.has_channel(*comm),
+                        _ => false,
+                    })
+            })
+        })
+        .collect();
+    if flags.contains(&true) {
+        flags
+    } else {
+        Vec::new()
+    }
 }
 
 #[must_use]

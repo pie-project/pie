@@ -929,6 +929,8 @@ pub enum ShardMutation {
         step: Step,
         control: StepControl,
     },
+    /// Snapshot of this shard's [`crate::live::Live`] serving fire counters.
+    LiveTallies,
 
     // --- Phase 0b Logical VM Pin/Unpin & Budget Contract (§2.4) ---
     AllocPages {
@@ -989,6 +991,7 @@ pub enum ApplyResult {
     Reloaded(Reloaded),
     SettledFrame(Vec<FireTicket>),
     StepControl(Box<StepControl>),
+    LiveTallies(Vec<(String, u64)>),
 }
 
 /// Batched acknowledgement returned from `Apply(Vec<ShardMutation>)`.
