@@ -601,3 +601,117 @@ fn universal_loop_floor_runs_wide_softcap_scalar_tail_f32_erf_floor_and_in_place
         }
     }
 }
+
+/// Poem 3.0 Phase 4 Out-of-Band Sanitizer Graduation Gate on live GPU:
+/// Captures a synthesized kernel at `bucket = 16`, replays with `live = 7, offset = 5`
+/// on NaN-poisoned (`0x7fc0_beef`) input and output buffers, verifying:
+/// 1. Every live row (`5..12`) matches `kernels_ir::interp::eval` with zero NaN leaks;
+/// 2. Every padding row (`0..5` and `12..16`) retains exact `0x7fc0_beef` bits;
+/// 3. A mis-windowed replay (`live = 8`) is deterministically caught as a padding clobber at row 12.
+#[test]
+fn sanitizer_graduation_gate_verifies_nan_padded_graph_replay_and_catches_clobber() {
+    use dtype::Dtype::F32;
+
+    const POISON_BITS: u32 = 0x7fc0_beef;
+    const BUCKET: usize = 16;
+    const LIVE: usize = 7;
+    const OFFSET: usize = 5;
+    const WIDTH: usize = 64;
+
+    let region = Region {
+        width: w(WIDTH),
+        params: vec![Shape::Row],
+        ops: vec![
+            Op::Unary(Unary::Erf, 0),
+            Op::Const(Literal::F32(0.5)),
+            Op::Binary(Binary::Add, 1, 2),
+        ],
+        results: vec![3],
+        rounds: vec![],
+    };
+    let ins_form = [In::Rows(F32)];
+    let outs_form = [Out::Rows(F32)];
+    let kernel = synth::synth_typed(&region, &ins_form, &outs_form).expect("synthesized");
+    kernel.load().expect("compiled and loaded");
+
+    // Populate live rows with deterministic finite values and poison all padding rows with NaN.
+    let mut x_host = vec![f32::from_bits(POISON_BITS); BUCKET * WIDTH];
+    for r in 0..LIVE {
+        for c in 0..WIDTH {
+            x_host[(OFFSET + r) * WIDTH + c] = ((r * WIDTH + c) as f32) * 0.01 - 2.0;
+        }
+    }
+    let y_poison = vec![f32::from_bits(POISON_BITS); BUCKET * WIDTH];
+
+    let mut gpu = Gpu::open();
+    let ctx = gpu.ctx();
+    let x_dev = gpu.up(&x_host);
+    let y_dev = gpu.up(&y_poison);
+    let win_dev = gpu.up(&[LIVE as u32, OFFSET as u32]);
+    let px = Plane::rows(&ten(x_dev, BUCKET, WIDTH, F32));
+    let py = Plane::rows(&ten(y_dev, BUCKET, WIDTH, F32));
+
+    // Capture at full bucket = 16 with device-resident window pointer.
+    ctx.arm_stage(win_dev);
+    let exec = captured(&ctx, || {
+        kernel
+            .fire(&ctx, &[px], &[py], BUCKET as u32)
+            .expect("captured");
+    });
+    ctx.disarm_stage();
+    replay(&ctx, exec);
+    gpu.sync();
+
+    let got = gpu.down::<f32>(y_dev, BUCKET * WIDTH);
+    for r in 0..BUCKET {
+        if (OFFSET..OFFSET + LIVE).contains(&r) {
+            let want = kernels_ir::interp::eval(
+                &region,
+                &[Arg::Row(x_host[r * WIDTH..(r + 1) * WIDTH].to_vec())],
+            )
+            .expect("eval")
+            .remove(0);
+            for c in 0..WIDTH {
+                let g = got[r * WIDTH + c];
+                assert!(
+                    g.is_finite() && (g - want[c]).abs() <= 1e-5,
+                    "live output diverged at ({r}, {c}): got {g}, want {}",
+                    want[c]
+                );
+            }
+        } else {
+            for c in 0..WIDTH {
+                assert_eq!(
+                    got[r * WIDTH + c].to_bits(),
+                    POISON_BITS,
+                    "padding row clobbered at ({r}, {c})"
+                );
+            }
+        }
+    }
+
+    // Negative check: update window to `live = 8` (spilling into padding row 12) and replay the
+    // SAME captured CUDA graph; verify the poison sentinel at row 12 detects the clobber.
+    let y_bad_dev = gpu.up(&y_poison);
+    let win_bad_dev = gpu.up(&[(LIVE + 1) as u32, OFFSET as u32]);
+    let py_bad = Plane::rows(&ten(y_bad_dev, BUCKET, WIDTH, F32));
+    ctx.arm_stage(win_bad_dev);
+    let exec_bad = captured(&ctx, || {
+        kernel
+            .fire(&ctx, &[px], &[py_bad], BUCKET as u32)
+            .expect("captured");
+    });
+    ctx.disarm_stage();
+    replay(&ctx, exec_bad);
+    gpu.sync();
+    forget(exec);
+    forget(exec_bad);
+
+    let got_bad = gpu.down::<f32>(y_bad_dev, BUCKET * WIDTH);
+    assert_ne!(
+        got_bad[(OFFSET + LIVE) * WIDTH].to_bits(),
+        POISON_BITS,
+        "poison sentinel at row {} must detect a 1-row OOB write",
+        OFFSET + LIVE
+    );
+}

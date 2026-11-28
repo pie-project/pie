@@ -192,6 +192,8 @@ pub(crate) struct MockDispatch<'p> {
     pub(crate) refuse: Option<&'static str>,
     pub(crate) copies: bool,
     pub(crate) moved: Vec<(u32, &'static str)>,
+    pub(crate) accept_covers: Vec<std::ops::Range<u32>>,
+    pub(crate) covered: Vec<std::ops::Range<u32>>,
     trace: &'p Trace,
 }
 
@@ -209,6 +211,8 @@ impl<'p> MockDispatch<'p> {
             refuse: None,
             copies: false,
             moved: Vec::new(),
+            accept_covers: Vec::new(),
+            covered: Vec::new(),
             trace,
         }
     }
@@ -302,6 +306,20 @@ impl DispatchSampling for MockDispatch<'_> {
 impl DispatchFused for MockDispatch<'_> {
     fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError> {
         self.note(op)
+    }
+
+    fn cover(
+        &mut self,
+        _trace: &Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        if self.accept_covers.iter().any(|s| *s == cover.span) {
+            self.covered.push(cover.span.clone());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 

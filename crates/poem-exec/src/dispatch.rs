@@ -34,6 +34,20 @@ pub trait DispatchSsm {
 
 pub trait DispatchFused {
     fn dispatch(&mut self, op: &Fused) -> Result<(), KernelError>;
+
+    /// Attempt to execute a laminar [`poem_ir::Cover`]'s same-span realizations.
+    ///
+    /// Return `Ok(true)` if one of `cover.candidates` handled `cover.span`, or
+    /// `Ok(false)` to descend the laminar tree to `cover.children` and uncovered
+    /// primitive leaves (Poem 3.0 Axiom 1).
+    fn cover(
+        &mut self,
+        _trace: &poem_ir::Trace,
+        _cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        Ok(false)
+    }
 }
 
 pub trait DispatchConv {
