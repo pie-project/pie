@@ -34,6 +34,20 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
     let mut captured = false;
     let mut runs: Vec<MaskSpan> = Vec::new();
     let mut outs: Vec<poem_ir::ValueId> = Vec::new();
+    // Precompute O(1) root-cover entry table once per fire rather than
+    // rebuilding and linearly scanning `top_level_covers` per region/node.
+    let root_at: Vec<Option<poem_ir::CoverId>> = if trace.covers.is_empty() {
+        Vec::new()
+    } else {
+        let mut table = vec![None; trace.nodes.len()];
+        for cid in poem_ir::cover::top_level_covers(&trace.covers) {
+            let start = trace.covers[cid.0 as usize].span.start as usize;
+            if let Some(slot) = table.get_mut(start) {
+                *slot = Some(cid);
+            }
+        }
+        table
+    };
     let mut cut: Vec<(poem_ir::RowAxis, &poem_ir::ClassSet, Vec<MaskSpan>)> = Vec::new();
     for (index, region) in compiled.template().iter().enumerate() {
         match region.phase {
@@ -152,11 +166,6 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
             region.nodes.end
         };
         let launches = if once { 1 } else { runs.len().max(1) };
-        let root_covers = if trace.covers.is_empty() {
-            Vec::new()
-        } else {
-            poem_ir::cover::top_level_covers(&trace.covers)
-        };
         for launch in 0..launches {
             sink.run(launch as u32, launches as u32);
             let rows = if once {
@@ -170,7 +179,12 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                 compiled,
                 dispatch,
                 sink,
-                &root_covers,
+                if root_at.is_empty() {
+                    None
+                } else {
+                    Some(&root_at)
+                },
+                &[],
                 region.nodes.clone(),
                 WalkCtx {
                     rows,
@@ -219,18 +233,25 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
     compiled: &CompiledModel,
     dispatch: &mut D,
     sink: &mut S,
-    covers: &[poem_ir::CoverId],
+    root_at: Option<&[Option<poem_ir::CoverId>]>,
+    child_covers: &[poem_ir::CoverId],
     range: std::ops::Range<u32>,
     ctx: WalkCtx,
     outs: &mut Vec<poem_ir::ValueId>,
 ) -> Result<()> {
     let mut node_at = range.start;
     while node_at < range.end {
-        if ctx.dispatches
-            && let Some(&cid) = covers
+        let matched = if !ctx.dispatches {
+            None
+        } else if let Some(table) = root_at {
+            table.get(node_at as usize).copied().flatten()
+        } else {
+            child_covers
                 .iter()
-                .find(|&&cid| trace.covers[cid.0 as usize].span.start == node_at)
-        {
+                .copied()
+                .find(|&cid| trace.covers[cid.0 as usize].span.start == node_at)
+        };
+        if let Some(cid) = matched {
             let cover = &trace.covers[cid.0 as usize];
             if cover.span.end <= range.end {
                 let active = ctx.rows > 0
@@ -254,6 +275,7 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                         compiled,
                         dispatch,
                         sink,
+                        None,
                         &cover.children,
                         cover.span.clone(),
                         ctx,
@@ -623,5 +645,47 @@ mod tests {
         .expect("walks");
         assert!(d_leaf.covered.is_empty());
         assert_eq!(d_leaf.nodes(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn walk_many_covers_bench_and_correctness() {
+        let mut b = Build::new();
+        let mut cur = b.input(4);
+        // 400 alternating guarded nodes (creates ~400 regions) with 200 covers.
+        let n_pairs = 200u32;
+        for i in 0..n_pairs {
+            let a = b.op(cur, 4, Guard::Always);
+            let c = b.op(a, 4, Guard::Always);
+            let start = i * 2;
+            b.trace.covers.push(poem_ir::Cover {
+                span: start..(start + 2),
+                children: vec![],
+                ins: vec![cur],
+                outs: vec![c],
+                candidates: vec![],
+            });
+            cur = c;
+        }
+        b.out(cur);
+        let compiled = compile(&b.trace, &budget(), &DeviceProfile::default()).expect("bakes");
+        let descriptor = fire(&compiled, &[Lane::new(0, 4)]);
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut d = MockDispatch::new(&b.trace);
+            d.accept_covers = (0..n_pairs).map(|i| (i * 2)..(i * 2 + 2)).collect();
+            walk(
+                &b.trace,
+                &compiled,
+                &descriptor,
+                &mut d,
+                &mut EagerSink,
+                Filter::default(),
+            )
+            .expect("walks");
+            assert_eq!(d.covered.len(), n_pairs as usize);
+            assert!(d.nodes().is_empty());
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        eprintln!("walk_many_covers (50 iters x 200 covers): {elapsed_us} us");
     }
 }
