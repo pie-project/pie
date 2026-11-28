@@ -19,9 +19,10 @@ use std::ops::Range;
 
 use poem_ir::{
     Binding, Cover, CoverId, Def, ExecCapability, LayoutReq, Operands, Piepack, Realization,
-    RealizeGuard, Trace, ValueId,
+    RealizeGuard, RegionRead, SynthSite, Trace, ValueId,
 };
 
+use super::anchor;
 use super::chain::{self, Serves};
 use super::search::{self, Uses};
 use super::{Match, ORDER, Rule};
@@ -62,7 +63,7 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
             Vec::new()
         };
         let cost_us = crate::FamilyCosts::default().custom;
-        let id = pack.push_binding(
+        let _id = pack.push_binding(
             rule.kernel,
             ExecCapability::CaptureSafe,
             cost_us,
@@ -70,15 +71,6 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
             op_sig,
             forbids_aliasing,
         );
-        if matches!(
-            rule.kernel,
-            "fused.qkv_fused_qknorm_rope_vnorm_write"
-                | "fused.norm_rope_last_append"
-                | "fused.hc_norm_project"
-                | "fused.pool_compress"
-        ) {
-            pack.mark_unconditional(id);
-        }
     }
     pack
 }
@@ -90,10 +82,18 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
 /// Returns `None` if clustering would violate data/cache/alias dependencies or
 /// partially overlap an existing `Cover`.
 pub fn cluster_and_attach(
-    mut trace: Trace,
+    trace: Trace,
     matched: &BTreeSet<usize>,
     realization: Realization,
 ) -> Option<(Trace, CoverId)> {
+    cluster_and_attach_mapped(trace, matched, realization).map(|(t, cid, _)| (t, cid))
+}
+
+fn cluster_and_attach_mapped(
+    mut trace: Trace,
+    matched: &BTreeSet<usize>,
+    realization: Realization,
+) -> Option<(Trace, CoverId, Vec<u32>)> {
     if matched.is_empty() {
         return None;
     }
@@ -188,7 +188,7 @@ pub fn cluster_and_attach(
         poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
         Ok(())
     );
-    Some((trace, cover_id))
+    Some((trace, cover_id, new_pos))
 }
 
 /// Inserts a [`Realization`] at contiguous `span` into `trace.covers`,
@@ -354,6 +354,18 @@ pub fn annotate_rules<'r>(
                     if !pack_binding.forbids_aliasing {
                         poem_ir::Operation::Fused(fused).aliases(&mut aliases);
                     }
+                    let already_attached = trace.covers.iter().any(|c| {
+                        let c_len = (c.span.end - c.span.start) as usize;
+                        c_len == matched.len()
+                            && (c.span.start..c.span.end).all(|j| matched.contains(&(j as usize)))
+                            && c.candidates
+                                .iter()
+                                .any(|cand| cand.binding == Binding::Pack(pack_binding.id))
+                    });
+                    if already_attached {
+                        at += 1;
+                        continue;
+                    }
                     let realization = Realization {
                         guard: if pack_binding.unconditional {
                             RealizeGuard::Unconditional
@@ -364,9 +376,12 @@ pub fn annotate_rules<'r>(
                         binding: Binding::Pack(pack_binding.id),
                         aliases,
                         layout_reqs: pack_binding.layout_reqs.clone(),
+                        synth: None,
                         cost_us: pack_binding.cost_us,
                     };
-                    if let Some((next_trace, _)) = cluster_and_attach(trace.clone(), &matched, realization) {
+                    if let Some((next_trace, _)) =
+                        cluster_and_attach(trace.clone(), &matched, realization)
+                    {
                         trace = next_trace;
                         uses = Uses::of(&trace);
                     }
@@ -377,6 +392,84 @@ pub fn annotate_rules<'r>(
         }
     }
     trace
+}
+
+/// Non-destructive `Cover` companion to [`anchor::fold`]: clusters each
+/// contraction+epilogue (or landed epilogue) into a contiguous laminar
+/// [`Cover`] with [`Binding::SynthAnchored`] or [`Binding::SynthEpilogue`] and
+/// `aliases: vec![]`, leaving all primitive ops intact in `trace.nodes`.
+#[must_use]
+pub fn annotate_anchors(
+    mut trace: Trace,
+    serves: anchor::Serves<'_>,
+) -> (Trace, BTreeMap<u64, kernels_ir::Anchored>) {
+    let mut anchored = BTreeMap::new();
+    let formed = anchor::anchors(&trace, serves);
+    let mut cur_pos: Vec<u32> = (0..trace.nodes.len() as u32).collect();
+    for a in formed {
+        let mapped_all: Vec<u32> = a.nodes.iter().map(|&n| cur_pos[n as usize]).collect();
+        let target_nodes: &[u32] = if a.landed {
+            &mapped_all[1..]
+        } else {
+            &mapped_all
+        };
+        if target_nodes.is_empty() {
+            continue;
+        }
+        // Skip anchors touching nodes already claimed by a higher-priority Cover.
+        let touches_cover = trace.covers.iter().any(|c| {
+            target_nodes
+                .iter()
+                .any(|&n| n >= c.span.start && n < c.span.end)
+        });
+        if touches_cover {
+            continue;
+        }
+        let matched: BTreeSet<usize> = target_nodes.iter().map(|&n| n as usize).collect();
+        let key = a.anchored.key();
+        let (binding, ins) = if a.landed {
+            let mut outs_buf = Vec::new();
+            trace.nodes[mapped_all[0] as usize].op.outputs(&mut outs_buf);
+            let Some(&y) = outs_buf.first() else {
+                continue;
+            };
+            let mut ins = Vec::with_capacity(1 + a.ins.len());
+            ins.push(y);
+            ins.extend_from_slice(&a.ins);
+            (Binding::SynthEpilogue(key), ins)
+        } else {
+            let mut ins = Vec::with_capacity(2 + a.ins.len());
+            ins.push(a.act);
+            ins.push(a.w);
+            ins.extend_from_slice(&a.ins);
+            (Binding::SynthAnchored(key), ins)
+        };
+        let realization = Realization {
+            guard: RealizeGuard::Unconditional,
+            mode: ExecCapability::CaptureSafe,
+            binding,
+            aliases: Vec::new(),
+            layout_reqs: Vec::new(),
+            synth: Some(SynthSite {
+                reads: Vec::new(),
+                width: 0,
+                cache: a.cache,
+            }),
+            cost_us: crate::FamilyCosts::default().linear,
+        };
+        if let Some((mut next_trace, cid, new_pos)) =
+            cluster_and_attach_mapped(trace.clone(), &matched, realization)
+        {
+            next_trace.covers[cid.0 as usize].ins = ins;
+            next_trace.covers[cid.0 as usize].outs = a.outs;
+            trace = next_trace;
+            for p in &mut cur_pos {
+                *p = new_pos[*p as usize];
+            }
+            anchored.entry(key).or_insert(a.anchored);
+        }
+    }
+    (trace, anchored)
 }
 
 /// Non-destructive `Cover` companion to [`chain::fold`]: clusters each
@@ -390,11 +483,35 @@ pub fn annotate_chains(
 ) -> (Trace, BTreeMap<u64, kernels_ir::Region>) {
     let mut regions = BTreeMap::new();
     let formed = chain::chains(&trace, serves);
-    // Process from back to front so earlier node indices stay stable until
-    // clustered (or re-find after each cluster).
-    for ch in formed.into_iter().rev() {
-        let matched: BTreeSet<usize> = ch.nodes.iter().map(|&n| n as usize).collect();
+    let mut cur_pos: Vec<u32> = (0..trace.nodes.len() as u32).collect();
+    for ch in formed {
+        let mapped: Vec<u32> = ch.nodes.iter().map(|&n| cur_pos[n as usize]).collect();
+        // Skip chains touching nodes already claimed by an earlier Cover.
+        let touches_cover = trace
+            .covers
+            .iter()
+            .any(|c| mapped.iter().any(|&n| n >= c.span.start && n < c.span.end));
+        if touches_cover {
+            continue;
+        }
+        let matched: BTreeSet<usize> = mapped.iter().map(|&n| n as usize).collect();
         let key = ch.region.key();
+        let mut reads: Vec<RegionRead> = ch
+            .ins
+            .iter()
+            .map(|input| RegionRead {
+                by: input.by.and_then(|by| {
+                    ch.ins
+                        .iter()
+                        .position(|held| held.value == by && held.each)
+                        .and_then(|i| u32::try_from(i).ok())
+                }),
+                from: input.from,
+            })
+            .collect();
+        if reads.iter().all(|r| r.by.is_none() && r.from == 0) {
+            reads.clear();
+        }
         let realization = Realization {
             guard: RealizeGuard::Unconditional,
             mode: ExecCapability::CaptureSafe,
@@ -402,15 +519,23 @@ pub fn annotate_chains(
             // Synthesized row kernels forbid in-place aliasing by default (Rev 2 Refinement 1).
             aliases: Vec::new(),
             layout_reqs: Vec::new(),
+            synth: Some(SynthSite {
+                reads,
+                width: ch.region.width,
+                cache: None,
+            }),
             cost_us: crate::FamilyCosts::default().elemwise,
         };
-        if let Some((mut next_trace, cid)) =
-            cluster_and_attach(trace.clone(), &matched, realization)
+        if let Some((mut next_trace, cid, new_pos)) =
+            cluster_and_attach_mapped(trace.clone(), &matched, realization)
         {
             // Preserve the exact region parameter / result ordering on Cover.
             next_trace.covers[cid.0 as usize].ins = ch.ins.iter().map(|i| i.value).collect();
             next_trace.covers[cid.0 as usize].outs = ch.outs.iter().map(|o| o.value).collect();
             trace = next_trace;
+            for p in &mut cur_pos {
+                *p = new_pos[*p as usize];
+            }
             regions.entry(key).or_insert(ch.region);
         }
     }
@@ -537,6 +662,7 @@ mod tests {
                 binding: Binding::Pack(poem_ir::BindingId(0)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.0,
             },
         )
@@ -550,6 +676,7 @@ mod tests {
                 binding: Binding::Pack(poem_ir::BindingId(1)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 0.7,
             },
         )

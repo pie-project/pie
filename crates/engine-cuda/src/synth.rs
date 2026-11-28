@@ -69,6 +69,22 @@ pub fn fold_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64, An
     })
 }
 
+/// Non-destructive `Cover` companion to [`fold_anchors_with`]: attaches
+/// `Binding::SynthAnchored` / `Binding::SynthEpilogue` covers while leaving
+/// every primitive matmul and epilogue op intact in `trace.nodes`.
+#[cfg(not(feature = "rocm"))]
+#[must_use]
+pub fn annotate_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64, Anchored>) {
+    poem_compiler::fuse::cover::annotate_anchors(trace, &|anchored, ins, outs| {
+        let worth = skinny
+            || !anchored.paged.is_empty()
+            || !anchored.windows.is_empty()
+            || anchored.contraction.layout != kernels_ir::Layout::Dense
+            || anchored.contraction.acc.is_none();
+        worth && kernels_cuda::linear::skeleton::serves(anchored, ins, outs).is_ok()
+    })
+}
+
 /// Whether this backend's row kernels serve `region` over a chain's planes
 /// as it stores them (`chain::fold`'s `serves`): the row skeleton's own
 /// contract ([`kernels_cuda::synth::supports`]).
@@ -100,25 +116,52 @@ pub fn serves_region(
     }
 }
 
-/// Every `fused.anchored` (and `fused.epilogue`, over a product landed
-/// apart: `true`) of `trace`: its node, key and the values it reads and
-/// lands.
-fn anchored(trace: &Trace) -> impl Iterator<Item = (u32, u64, &[ValueId], &[ValueId], bool)> {
-    (0u32..)
-        .zip(&trace.nodes)
-        .filter_map(|(node, n)| match &n.op {
+/// Every `fused.anchored` / `fused.epilogue` (or non-destructive `Cover` with
+/// `Binding::SynthAnchored` / `Binding::SynthEpilogue`) of `trace`: its node,
+/// key, epilogue inputs, outputs, and whether its product landed apart (`true`).
+fn anchored(trace: &Trace) -> Vec<(u32, u64, &[ValueId], &[ValueId], bool)> {
+    let mut sites = Vec::new();
+    for (node, n) in (0u32..).zip(&trace.nodes) {
+        match &n.op {
             Operation::Fused(Fused::Anchored { ins, key, outs, .. }) => {
-                Some((node, *key, ins.as_slice(), outs.as_slice(), false))
+                sites.push((node, *key, ins.as_slice(), outs.as_slice(), false));
             }
             Operation::Fused(Fused::Epilogue { ins, key, outs, .. }) => {
-                Some((node, *key, ins.as_slice(), outs.as_slice(), true))
+                sites.push((node, *key, ins.as_slice(), outs.as_slice(), true));
             }
-            _ => None,
-        })
+            _ => {}
+        }
+    }
+    for cover in &trace.covers {
+        for cand in &cover.candidates {
+            match cand.binding {
+                poem_ir::Binding::SynthAnchored(key) if cover.ins.len() >= 2 => {
+                    sites.push((
+                        cover.span.start,
+                        key,
+                        &cover.ins[2..],
+                        cover.outs.as_slice(),
+                        false,
+                    ));
+                }
+                poem_ir::Binding::SynthEpilogue(key) if !cover.ins.is_empty() => {
+                    sites.push((
+                        cover.span.start,
+                        key,
+                        &cover.ins[1..],
+                        cover.outs.as_slice(),
+                        true,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
 }
 
-/// One `fused.region` of a trace: its node, parameters (and how each is
-/// read), width, region key and results.
+/// One `fused.region` (or `Binding::SynthRegion` cover) of a trace: its node,
+/// parameters (and how each is read), width, region key and results.
 struct Site<'t> {
     node: u32,
     ins: &'t [ValueId],
@@ -128,27 +171,47 @@ struct Site<'t> {
     outs: &'t [ValueId],
 }
 
-/// Every `fused.region` of `trace`.
-fn regions(trace: &Trace) -> impl Iterator<Item = Site<'_>> {
-    (0u32..)
-        .zip(&trace.nodes)
-        .filter_map(|(node, n)| match &n.op {
-            Operation::Fused(Fused::Region {
-                ins,
-                reads,
-                width,
-                key,
-                outs,
-            }) => Some(Site {
+/// Every `fused.region` or `Binding::SynthRegion` cover of `trace`.
+fn regions(trace: &Trace) -> Vec<Site<'_>> {
+    let mut sites = Vec::new();
+    for (node, n) in (0u32..).zip(&trace.nodes) {
+        if let Operation::Fused(Fused::Region {
+            ins,
+            reads,
+            width,
+            key,
+            outs,
+        }) = &n.op
+        {
+            sites.push(Site {
                 node,
                 ins,
                 reads,
                 width: *width,
                 body: *key,
                 outs,
-            }),
-            _ => None,
-        })
+            });
+        }
+    }
+    for cover in &trace.covers {
+        for cand in &cover.candidates {
+            if let poem_ir::Binding::SynthRegion(key) = cand.binding {
+                let (reads, width) = cand
+                    .synth
+                    .as_ref()
+                    .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
+                sites.push(Site {
+                    node: cover.span.start,
+                    ins: cover.ins.as_slice(),
+                    reads,
+                    width,
+                    body: key,
+                    outs: cover.outs.as_slice(),
+                });
+            }
+        }
+    }
+    sites
 }
 
 impl Regions {
@@ -165,7 +228,7 @@ impl Regions {
         #[cfg(feature = "rocm")]
         {
             let _ = (anchored_of, tuning);
-            if let Some((node, ..)) = anchored(trace).next() {
+            if let Some((node, ..)) = anchored(trace).into_iter().next() {
                 return Err(Fault::Unsupported(format!(
                     "the `fused.anchored` at node {node}: this backend has no contraction \
                      skeletons; serve it with `compiler.synth_anchors` off"

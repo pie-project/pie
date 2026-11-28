@@ -64,7 +64,7 @@ pub enum NormKind {
 /// `ids[r]` of it where `by` names the ids (an index into the op's inputs,
 /// an i32 a row), else its own; and its columns from `from` on (one half of
 /// a packed modulation, one layer's row of a stack).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RegionRead {
     pub by: Option<u32>,
     pub from: u32,

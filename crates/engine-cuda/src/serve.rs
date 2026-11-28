@@ -99,8 +99,10 @@ pub struct Shell {
     accounting: crate::store::Accounting,
     trace: Trace,
     compiled: CompiledModel,
-    /// The generated kernels the trace's `fused.region`s fire.
+    /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: crate::synth::Regions,
+    /// The loaded `.piepack` binding table for non-destructive `Cover` dispatch.
+    pack: poem_ir::Piepack,
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,

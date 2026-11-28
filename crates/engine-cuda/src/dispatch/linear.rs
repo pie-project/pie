@@ -347,7 +347,7 @@ impl Run<'_> {
     /// with the epilogue the load loaded for `key` filled in, its inputs'
     /// planes read as the epilogue's kinds say, on whichever candidate the
     /// GEMM tuner picks for the shape.
-    fn anchored(
+    pub(super) fn anchored(
         &mut self,
         act: ValueId,
         w: ValueId,
@@ -390,7 +390,7 @@ impl Run<'_> {
 
     /// A `fused.epilogue`: an anchored region's epilogue over the product
     /// `y` its own op landed, on the row skeleton.
-    fn epilogue(
+    pub(super) fn epilogue(
         &mut self,
         y: ValueId,
         ins: &[ValueId],
@@ -508,7 +508,7 @@ impl Run<'_> {
         Ok((planes, landed, paging))
     }
 
-    fn linear(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn linear(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
         match op {
             Linear::Matmul {
                 act,
@@ -1382,7 +1382,7 @@ impl Run<'_> {
     /// its epilogue (a bf16 bank, or an mxfp4 one, biased or not), when the
     /// fire takes it; `false` leaves the two to run apart.
     #[cfg(feature = "cuda")]
-    fn select_glu(&mut self, select: &Linear, glu: &Linear) -> Result<bool, kernels_cuda::Error> {
+    pub(super) fn select_glu(&mut self, select: &Linear, glu: &Linear) -> Result<bool, kernels_cuda::Error> {
         use linear::gemm_sm100::Glu;
         // A wide W8A8 fire on an MXFP4 bank's fp8b128 copy (`kernel.moe.mxfp4_fp8_from`)
         // off tcgen05: its SwiGLU in the select's epilogue.
@@ -1733,7 +1733,7 @@ impl Run<'_> {
     /// to the weighted sum (`linear::moe::experts`); false when it does not
     /// take this one.
     #[cfg(feature = "cuda")]
-    fn moe_experts(
+    pub(super) fn moe_experts(
         &mut self,
         select: &Linear,
         glu: &Linear,
@@ -1938,7 +1938,7 @@ impl Run<'_> {
     /// weights first where the GLU takes them (the shared row added), else
     /// the weighted sum. False where the kernel does not take this fire.
     #[cfg(feature = "cuda")]
-    fn moe_mega(
+    pub(super) fn moe_mega(
         &mut self,
         select: &Linear,
         glu: &Linear,

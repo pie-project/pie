@@ -2,6 +2,7 @@ mod attn;
 mod collective;
 mod conv;
 pub(crate) mod copy;
+mod cover;
 #[cfg(not(feature = "rocm"))]
 mod custom;
 #[cfg(feature = "rocm")]

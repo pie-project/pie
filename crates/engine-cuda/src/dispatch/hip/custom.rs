@@ -102,6 +102,15 @@ impl DispatchFused for Run<'_> {
         }
         .map_err(crate::error::kernel)
     }
+
+    fn cover(
+        &mut self,
+        trace: &poem_ir::Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        self.dispatch_cover(trace, cover)
+    }
 }
 
 impl Run<'_> {

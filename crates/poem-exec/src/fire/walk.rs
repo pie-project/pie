@@ -556,6 +556,7 @@ mod tests {
                 binding: Binding::Pack(BindingId(1)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.5,
             }],
         });
@@ -570,6 +571,7 @@ mod tests {
                 binding: Binding::Pack(BindingId(0)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.0,
             }],
         });

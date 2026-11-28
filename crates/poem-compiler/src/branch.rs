@@ -204,6 +204,22 @@ fn next_layout(trace: &Trace, at: usize) -> Option<(usize, Vec<u32>)> {
             order.extend(b.iter().copied());
         }
         order.extend(join as u32..trace.nodes.len() as u32);
+        // Never break a Cover's contiguous span during branch reordering.
+        if !trace.covers.is_empty() {
+            let mut landed = vec![0u32; order.len()];
+            for (k, &i) in order.iter().enumerate() {
+                landed[i as usize] = k as u32;
+            }
+            let keeps_covers = trace.covers.iter().all(|c| {
+                let first = landed[c.span.start as usize];
+                (c.span.start..c.span.end)
+                    .enumerate()
+                    .all(|(off, old)| landed[old as usize] == first + off as u32)
+            });
+            if !keeps_covers {
+                return None;
+            }
+        }
         order
             .iter()
             .enumerate()
@@ -236,6 +252,11 @@ fn permute(mut trace: Trace, order: &[u32]) -> Trace {
         {
             *i = to;
         }
+    }
+    for cover in &mut trace.covers {
+        let start = landed[cover.span.start as usize];
+        let len = cover.span.end - cover.span.start;
+        cover.span = start..(start + len);
     }
     trace
 }

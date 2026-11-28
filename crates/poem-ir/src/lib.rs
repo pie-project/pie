@@ -19,7 +19,7 @@ pub use check::classes::{
 pub use check::{Fault, check, checked};
 pub use cover::{
     Binding, BindingId, Cover, CoverError, CoverId, ExecCapability, LayoutReq, Realization,
-    RealizeGuard,
+    RealizeGuard, SynthSite,
 };
 pub use pack::{PackBinding, PackDigest, PackError, Piepack};
 pub use fact::{Builtin, Fact, Facts, SwitchDecl};

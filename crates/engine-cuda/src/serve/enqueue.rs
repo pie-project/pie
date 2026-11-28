@@ -173,6 +173,7 @@ impl Shell {
             trace: &self.trace,
             compiled: &self.compiled,
             regions: &self.regions,
+            pack: &self.pack,
             ep: self.ep.as_ref(),
             weights: &self.weights,
             arena: &self.arena,
@@ -271,6 +272,7 @@ struct FireCtx<'a> {
     trace: &'a Trace,
     compiled: &'a CompiledModel,
     regions: &'a crate::synth::Regions,
+    pack: &'a poem_ir::Piepack,
     ep: Option<&'a crate::ep::EpRank>,
     weights: &'a Weights,
     arena: &'a Arena,
@@ -963,6 +965,7 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .regions(self.regions)
+        .pack(self.pack)
         .ep(self.ep);
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);

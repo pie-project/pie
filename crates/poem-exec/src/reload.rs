@@ -192,6 +192,7 @@ mod tests {
                     binding: Binding::Pack(BindingId(0)),
                     aliases: vec![],
                     layout_reqs: vec![(1, r)],
+                    synth: None,
                     cost_us: 1.0,
                 }],
             });

@@ -230,7 +230,20 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     {
         boot.trace = crate::split_arm::split_into_arms(boot.trace.clone());
     }
-    boot.trace = poem_compiler::fuse::fuse(boot.trace.clone(), kernels);
+    #[cfg(not(feature = "rocm"))]
+    let residual_rules = if boot.knobs.diagnostics.fuse_chains {
+        crate::residual_norms(&chip, profile.synth_regions)
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "rocm"))]
+    let pack = poem_compiler::fuse::cover::compile_pack(
+        "cuda",
+        kernels.iter().copied().chain(residual_rules.iter().copied()),
+    );
+    #[cfg(feature = "rocm")]
+    let pack = poem_compiler::fuse::cover::compile_pack("rocm", kernels.iter().copied());
+    boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), kernels, &pack);
     #[cfg(not(feature = "rocm"))]
     {
         let tuning = kernels_cuda::tuning::Tuning::of(&chip);
@@ -249,14 +262,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         boot.trace = poem_compiler::branch::split(boot.trace.clone());
     }
     // `compiler.synth_anchors`: each matmul and the pointwise ops over its
-    // product folded into one `fused.anchored`, before the chains fold, so
-    // a product's epilogue is its contraction skeleton's.
+    // product annotated as one `Binding::SynthAnchored` cover, before the
+    // chains annotate, so a product's epilogue is its contraction skeleton's.
     #[cfg(not(feature = "rocm"))]
     let anchored = if profile.synth_anchors && boot.world.size == 1 {
         let skinny = !profile.synth_regions
             || kernels_cuda::tuning::Tuning::of(&chip).gemm_skinny_rows() > 0;
-        let (folded, anchored) = crate::synth::fold_anchors_with(boot.trace.clone(), skinny);
-        boot.trace = folded;
+        let (annotated, anchored) = crate::synth::annotate_anchors_with(boot.trace.clone(), skinny);
+        boot.trace = annotated;
         anchored
     } else {
         std::collections::BTreeMap::new()
@@ -275,20 +288,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     profile.synth_anchors = false;
     #[cfg(not(feature = "rocm"))]
-    if boot.knobs.diagnostics.fuse_chains {
-        let norms = crate::residual_norms(&chip, profile.synth_regions);
-        if !norms.is_empty() {
-            boot.trace = poem_compiler::fuse::fuse(boot.trace.clone(), norms);
-        }
+    if !residual_rules.is_empty() {
+        boot.trace =
+            poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), residual_rules, &pack);
     }
     // `compiler.synth_regions`: each chain of elementwise and row ops the row
-    // skeleton serves folded into one `fused.region`, its region kernels-ir's.
-    // Folded once, here, the trace is the one the load runs and every plan
-    // after is of it as it stands.
+    // skeleton serves annotated as one `Binding::SynthRegion` cover while
+    // keeping every primitive op intact in `trace.nodes`.
     let regions = if profile.synth_regions {
-        let (folded, regions) =
-            poem_compiler::fuse::chain::fold(boot.trace.clone(), &crate::synth::serves_region);
-        boot.trace = folded;
+        let (annotated, regions) = poem_compiler::fuse::cover::annotate_chains(
+            boot.trace.clone(),
+            &crate::synth::serves_region,
+        );
+        boot.trace = annotated;
         profile.synth_regions = false;
         regions
     } else {
@@ -727,6 +739,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         profile,
         regions,
         anchored,
+        pack,
         keys,
         products,
         landing,
@@ -759,6 +772,7 @@ impl Shell {
             profile,
             regions: folded,
             anchored,
+            pack,
             keys,
             products,
             landing,
@@ -1461,6 +1475,7 @@ impl Shell {
             trace: boot.trace,
             compiled,
             regions,
+            pack,
             ep: None,
             keys,
             products,
@@ -1965,6 +1980,8 @@ pub(super) struct Baked {
     pub(super) regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
     /// The anchored region each `fused.anchored` of the trace names, by key.
     pub(super) anchored: std::collections::BTreeMap<u64, kernels_ir::Anchored>,
+    /// The compiled `.piepack` binding table active on this shard.
+    pub(super) pack: poem_ir::Piepack,
     /// The budget asked before the card cut its tokens at the asked lanes.
     /// What this load's stored measurements are keyed by.
     pub(super) keys: crate::stored::Keys,

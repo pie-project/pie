@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::check::classes::ClassTable;
 use crate::guard::Guard;
 use crate::operands::Operands;
+use crate::ops::fused::RegionRead;
 use crate::trace::Trace;
 use crate::value::{Def, ValueId};
 
@@ -33,8 +34,24 @@ pub enum Binding {
     Pack(BindingId),
     /// Dynamically synthesized `kernels-ir` `Region` keyed by `Region::key()`.
     SynthRegion(u64),
-    /// Dynamically synthesized `kernels-ir` `Anchored` epilogue keyed by `Anchored::key()`.
+    /// Dynamically synthesized `kernels-ir` `Anchored` contraction+epilogue keyed by `Anchored::key()`.
     SynthAnchored(u64),
+    /// Dynamically synthesized `kernels-ir` `Anchored` epilogue over a landed product.
+    SynthEpilogue(u64),
+}
+
+/// Optional per-site metadata for synthesized `kernels-ir` realizations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct SynthSite {
+    /// Non-default input read descriptors (`by`/`from`) for `Binding::SynthRegion`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<RegionRead>,
+    /// Row width for `Binding::SynthRegion`.
+    #[serde(default)]
+    pub width: u32,
+    /// Optional paged cache written by `Binding::SynthAnchored` / `Binding::SynthEpilogue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<ValueId>,
 }
 
 /// Compile-time or runtime predicate gating a [`Realization`].
@@ -83,6 +100,9 @@ pub struct Realization {
     /// `(input_index_in_cover_ins, LayoutReq)` requirements on boundary inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout_reqs: Vec<(u8, LayoutReq)>,
+    /// Optional per-site metadata for synthesized `kernels-ir` realizations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synth: Option<SynthSite>,
     pub cost_us: f32,
 }
 
@@ -635,6 +655,7 @@ mod tests {
                 binding: Binding::SynthRegion(0x1234),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.0,
             }],
         });
@@ -664,6 +685,7 @@ mod tests {
                 binding: Binding::Pack(BindingId(0)),
                 aliases: vec![(ValueId(2), ValueId(1))],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.0,
             }],
         }];
@@ -677,6 +699,7 @@ mod tests {
                 binding: Binding::Pack(BindingId(1)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.0,
             },
             Realization {
@@ -685,6 +708,7 @@ mod tests {
                 binding: Binding::Pack(BindingId(2)),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.2,
             },
         ];

@@ -671,8 +671,11 @@ pub struct Run<'c> {
     /// The values an expert region makes, by id (`CompiledModel::expert`).
     expert: &'c [bool],
 
-    /// The generated kernels the trace's `fused.region`s fire.
+    /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
+
+    /// The loaded `.piepack` binding table resolving `Binding::Pack(id)` on `Cover`s.
+    pack: Option<&'c poem_ir::Piepack>,
 
     /// This rank's expert-parallel group, where the trace dispatches.
     ep: Option<&'c crate::ep::EpRank>,
@@ -778,6 +781,7 @@ impl<'c> Run<'c> {
             tapping: None,
             expert: &[],
             regions: &crate::synth::NONE,
+            pack: None,
             ep: None,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
@@ -877,6 +881,16 @@ impl<'c> Run<'c> {
     pub fn regions(mut self, regions: &'c crate::synth::Regions) -> Self {
         self.regions = regions;
         self
+    }
+
+    #[must_use]
+    pub fn pack(mut self, pack: &'c poem_ir::Piepack) -> Self {
+        self.pack = Some(pack);
+        self
+    }
+
+    pub(crate) fn piepack(&self) -> Option<&'c poem_ir::Piepack> {
+        self.pack
     }
 
     #[must_use]

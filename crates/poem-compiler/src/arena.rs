@@ -1052,14 +1052,23 @@ fn lives(
     let mut live_in: Vec<ClassSet> = vec![ClassSet::default(); placements.len()];
     let mut touched: Vec<ValueId> = Vec::new();
 
+    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     for (at, node) in trace.nodes.iter().enumerate() {
         let at = at as u32;
         let mask = &classes.node_mask[at as usize];
         touched.clear();
         node.op.inputs(&mut touched);
         node.op.outputs(&mut touched);
-        for value in &touched {
-            touch(placements, &mut spans, &mut live_in, *value, at, mask);
+        if let Some(cid) = cover_of[at as usize] {
+            let span = &trace.covers[cid.0 as usize].span;
+            for value in &touched {
+                touch(placements, &mut spans, &mut live_in, *value, span.start, mask);
+                touch(placements, &mut spans, &mut live_in, *value, span.end - 1, mask);
+            }
+        } else {
+            for value in &touched {
+                touch(placements, &mut spans, &mut live_in, *value, at, mask);
+            }
         }
     }
 
@@ -1563,6 +1572,7 @@ mod tests {
                 binding: Binding::SynthRegion(0x9999),
                 aliases: vec![],
                 layout_reqs: vec![],
+                synth: None,
                 cost_us: 1.5,
             }],
         });

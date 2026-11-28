@@ -94,6 +94,15 @@ impl DispatchFused for Run<'_> {
         }
         .map_err(crate::error::kernel)
     }
+
+    fn cover(
+        &mut self,
+        trace: &poem_ir::Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        self.dispatch_cover(trace, cover)
+    }
 }
 
 impl Run<'_> {
@@ -117,7 +126,7 @@ impl Run<'_> {
     /// where the profile's seam rows take it (`kernel.elemwise.hc_mega_from`
     /// to `hc_mega_until`, unread rows left unwritten), else the fold and
     /// [`Run::hc_pre`]'s pre-mix.
-    fn hc_fold_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn hc_fold_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::HcFoldPre {
             fold,
             norm,
@@ -207,7 +216,7 @@ impl Run<'_> {
 
     /// A sublayer's whole pre-mix: two launches where the profile's tiled
     /// hyper-connection kernels run (unread rows left unwritten), else as traced.
-    fn hc_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn hc_pre(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::HcPre {
             norm,
             project,
@@ -396,7 +405,7 @@ impl Run<'_> {
     /// AttnRes's blend and the norm of its row: in one pass where the
     /// profile says (`kernel.attn_res.fused_norm`) and the row takes it,
     /// else the two.
-    fn res_blend_rmsnorm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn res_blend_rmsnorm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::ResBlendRmsnorm { blend, norm } = op else {
             return Err(kernels_cuda::Error::Unsupported { op: op.name() });
         };
@@ -439,7 +448,7 @@ impl Run<'_> {
         self.elemwise(norm)
     }
 
-    fn hc_gates_norm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn hc_gates_norm(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::HcGatesNorm { gates, norm } = op else {
             return Err(kernels_cuda::Error::Unsupported { op: op.name() });
         };
@@ -499,7 +508,7 @@ impl Run<'_> {
 
     /// A stream norm and the mix projection over it: one pass where the profile's
     /// tiled hyper-connection kernels run (normed rows unwritten), else the two.
-    fn hc_prenorm_project(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn hc_prenorm_project(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::HcPrenormProject { norm, project } = op else {
             return Err(kernels_cuda::Error::Unsupported { op: op.name() });
         };
@@ -534,7 +543,7 @@ impl Run<'_> {
 
     /// A latent attention's prefill, expanded (a KV head a query head, as vLLM's
     /// MLA prefill) from `kernel.mla.expanded_from` rows where it fits, else as traced.
-    fn mla_prefill_expanded(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn mla_prefill_expanded(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::MlaPrefillExpanded {
             split,
             absorb_q,
@@ -626,7 +635,7 @@ impl Run<'_> {
 
     /// DeepSeek-V4's attention, then the turn of its output's tail where the
     /// fused op holds one and the pass did not land it.
-    fn pool_attention(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn pool_attention(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let turned = self.pool_attention_core(op)?;
         if let Fused::PoolAttention {
             rotate: Some(rotate),
@@ -1075,7 +1084,7 @@ impl Run<'_> {
     /// A log-sum-exp attention with its sinks: landed in the split's fold
     /// where the profile's warp fold takes them, else by the sink kernel
     /// after, as the pair ran.
-    fn lse_sink(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn lse_sink(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::LseSink {
             attn, sink, o_out, ..
         } = op
@@ -1178,7 +1187,7 @@ impl Run<'_> {
 
     /// DeepSeek-V4's compressor at its boundaries in one launch where the profile
     /// says (`kernel.elemwise.rows_vec`) and the shape fits, else unfused.
-    fn pool_compress(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn pool_compress(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         use kernels_cuda::elemwise::{norm_rope, rope};
         let Fused::PoolCompress {
             gather,
@@ -1309,7 +1318,7 @@ impl Run<'_> {
     /// An index's queries turned as the ranking loads them where its scorer
     /// can (the tensor-core one, interleaved forward turns); else the turn,
     /// then the ranking, as the unfused ops fire them.
-    fn index_topk_rope(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn index_topk_rope(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         let Fused::IndexTopkRope { rotate, rank } = op else {
             return Err(kernels_cuda::Error::Unsupported { op: op.name() });
         };
@@ -1378,7 +1387,7 @@ impl Run<'_> {
     /// DeepSeek-V4's q and kv planes normed and rotated in one launch (kv written
     /// as its fp8 row there, or after to a bf16 pool) under `kernel.elemwise.rows_vec`
     /// where the shape fits; else each as its own fused op.
-    fn norm_rope_pair(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn norm_rope_pair(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         use kernels_cuda::elemwise::{norm_rope, rope};
         let Fused::NormRopePair { q, kv } = op else {
             return Err(kernels_cuda::Error::Unsupported { op: op.name() });
@@ -1492,7 +1501,7 @@ impl Run<'_> {
 
     /// DeepSeek-V4's kv plane normed, rotated and written in one launch into a pool
     /// of DeepSeek's fp8 rows (under `kernel.elemwise.rows_vec`); else unfused.
-    fn norm_rope_last_append(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn norm_rope_last_append(&mut self, op: &Fused) -> Result<(), kernels_cuda::Error> {
         use kernels_cuda::elemwise::{norm_rope, rope};
         let Fused::NormRopeLastAppend {
             x,
