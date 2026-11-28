@@ -12,7 +12,9 @@
 //!    [`Shell::rearm_bucket`].
 
 use poem_compiler::CompiledModel;
-use poem_exec::reload::{LoadedPackState, ReloadPlan, param_layouts_of, validate_reload};
+use poem_exec::reload::{
+    LoadedPackState, ReloadPlan, param_layouts_of, schedule_hash, validate_reload,
+};
 use poem_ir::{Piepack, Trace};
 
 use crate::error::{Fault, Result};
@@ -88,37 +90,54 @@ impl Shell {
             });
         }
 
-        // 3. Validate LayoutReq invariance, Arena ceiling, and bucket plan.
+        // 3. Validate LayoutReq invariance, Arena ceiling, and full schedule plan.
         let current_digest = self.pack.digest().map_err(|why| Fault::Unbound {
             what: format!("ReloadPiepack failed to digest active pack: {why}"),
         })?;
+        let current_schedule_hash = schedule_hash(
+            current_digest,
+            &self.trace,
+            &self.compiled.arena,
+            self.compiled.arena_forked.as_ref(),
+            self.regions.fingerprint(),
+        );
         let current_arena_bytes = self
             .arena
             .reserved_bytes()
             .saturating_sub(self.pools.own_rows_bytes());
+        let mut current_layouts = param_layouts_of(&self.trace);
+        if self.weights.all_resident() {
+            // Every weight is already resident in VRAM on this shard, so a
+            // newly synthesized cover requiring `DeviceResident` performs zero
+            // mid-flight repacking or host-to-device migration.
+            for (&param, &req) in &param_layouts_of(&proposed_trace) {
+                if req == poem_ir::LayoutReq::DeviceResident {
+                    current_layouts.entry(param).or_insert(req);
+                }
+            }
+        }
         let current = LoadedPackState {
             digest: current_digest,
+            schedule_hash: current_schedule_hash,
             arena_bytes: current_arena_bytes,
-            param_layouts: param_layouts_of(&self.trace),
+            param_layouts: current_layouts,
             armed_buckets: self.cache.armed_buckets(),
         };
-        let proposed_forked_bytes = proposed_compiled
-            .arena_forked
-            .as_ref()
-            .map_or(0, |forked| forked.bytes);
-        let proposed_arena_bytes = proposed_compiled.arena.bytes.max(proposed_forked_bytes);
+        let proposed_regions_fp = proposed_regions.fingerprint();
         let plan = validate_reload(
             &current,
             &proposed_trace,
             &proposed_pack,
-            proposed_arena_bytes,
+            &proposed_compiled.arena,
+            proposed_compiled.arena_forked.as_ref(),
+            proposed_regions_fp,
         )
         .map_err(|why| Fault::Unbound {
             what: why.to_string(),
         })?;
 
-        // 4. Precompute all derived region & export tables before committing
-        //    so any error leaves `self` completely untouched.
+        // 4. Precompute all derived region & export tables before staging
+        //    so any validation error leaves `self` completely untouched.
         let paging = self.pools.paging();
         let context = paging.pages_per_slot.saturating_mul(paging.page_size);
         let exports = Exports::of(&proposed_trace, &proposed_compiled, context, paging.page_size)?;
@@ -140,27 +159,60 @@ impl Shell {
         let next_rungs =
             super::load::activation_rungs(&proposed_trace, &self.budgets, &proposed_compiled)?;
 
-        // 5. Commit atomically.
-        self.pack = proposed_pack;
-        self.trace = proposed_trace;
-        self.compiled = proposed_compiled;
-        self.regions = proposed_regions;
-        self.exports = exports;
-        self.feeds = feeds;
-        self.stated_feeds = next_stated_feeds;
-        self.shifted = next_shifted;
-        self.lane_shifted = next_lane_shifted;
-        self.staging = next_staging;
-        self.schedule_readers = next_schedule_readers;
-        self.arena.replace_rungs(next_rungs);
-        self.segments.clear();
-        self.windows_memo.clear();
+        // 5. Stage the new schedule transactionally: park existing armed CUDA
+        //    Graph bodies and swap every field while retaining the previous
+        //    state so any re-arm failure rolls back cleanly to 100% pre-reload.
+        let old_pack = std::mem::replace(&mut self.pack, proposed_pack);
+        let old_trace = std::mem::replace(&mut self.trace, proposed_trace);
+        let old_compiled = std::mem::replace(&mut self.compiled, proposed_compiled);
+        let old_regions = std::mem::replace(&mut self.regions, proposed_regions);
+        let old_exports = std::mem::replace(&mut self.exports, exports);
+        let old_feeds = std::mem::replace(&mut self.feeds, feeds);
+        let old_stated_feeds = std::mem::replace(&mut self.stated_feeds, next_stated_feeds);
+        let old_shifted = std::mem::replace(&mut self.shifted, next_shifted);
+        let old_lane_shifted = std::mem::replace(&mut self.lane_shifted, next_lane_shifted);
+        let old_staging = std::mem::replace(&mut self.staging, next_staging);
+        let old_schedule_readers =
+            std::mem::replace(&mut self.schedule_readers, next_schedule_readers);
+        let old_rungs = self.arena.replace_rungs(next_rungs);
+        let old_segments = std::mem::take(&mut self.segments);
+        let old_windows_memo = std::mem::take(&mut self.windows_memo);
+        let old_bodies_took = self.bodies_took;
+        let old_bodies_mem = self.bodies_mem;
+        let parked_bodies = self.cache.park_buckets(&plan.buckets_to_rearm);
 
-        // 6. Selectively re-arm ONLY the buckets affected by the digest bump.
+        // 6. Selectively re-arm ONLY the affected buckets; rollback atomically on error.
         for &bucket in &plan.buckets_to_rearm {
-            self.rearm_bucket(bucket)?;
+            if let Err(fault) = self.rearm_bucket(bucket) {
+                let _ = self.device.synchronize();
+                self.pack = old_pack;
+                self.trace = old_trace;
+                self.compiled = old_compiled;
+                self.regions = old_regions;
+                self.exports = old_exports;
+                self.feeds = old_feeds;
+                self.stated_feeds = old_stated_feeds;
+                self.shifted = old_shifted;
+                self.lane_shifted = old_lane_shifted;
+                self.staging = old_staging;
+                self.schedule_readers = old_schedule_readers;
+                let _ = self.arena.replace_rungs(old_rungs);
+                self.segments = old_segments;
+                self.windows_memo = old_windows_memo;
+                self.bodies_took = old_bodies_took;
+                self.bodies_mem = old_bodies_mem;
+                self.cache.restore_buckets(parked_bodies);
+                tracing::warn!(
+                    bucket,
+                    error = %fault,
+                    "ReloadPiepack re-arm failed; rolled back atomically to previous schedule"
+                );
+                return Err(fault);
+            }
         }
 
+        // Commit succeeded: drop parked pre-reload bodies and old state.
+        drop(parked_bodies);
         tracing::info!(
             digest = %plan.cover_fingerprint,
             rearmed = ?plan.buckets_to_rearm,

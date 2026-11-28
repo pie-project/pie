@@ -225,7 +225,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         voxels: None,
         page_size: PAGE,
         context: 2 * TOKENS,
-        slots: 2,
+        slots: 3,
         kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
@@ -348,18 +348,80 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     );
     assert_eq!(shell.pack_digest(), Some(old_digest));
 
-    // 7. Commit the valid step-boundary hot-swap!
+    // 6c. Negative test (Finding 2 + Finding 3): reload with the SAME Piepack
+    //     but new `Binding::SynthRegion` covers and an empty `Regions::default()`.
+    //     Finding 2 must still schedule bucket re-arming (because covers/arena
+    //     changed), which then fails inside `rearm_bucket` when the missing
+    //     region kernel is dispatched. Finding 3 must roll back ALL fields and
+    //     restore every parked CUDA Graph bucket so the shell continues serving
+    //     baseline logits cleanly.
     let armed_before = shell.armed_buckets();
+    let err = shell
+        .reload_piepack(
+            shell.pack().clone(),
+            proposed_trace.clone(),
+            proposed_compiled.clone(),
+            engine_cuda::synth::Regions::default(),
+        )
+        .expect_err("re-arming with missing synthesized regions must fail");
+    assert!(
+        !err.to_string().contains("ReloadPiepack refused"),
+        "expected failure during rearm_bucket (post-validation), got: {err}"
+    );
+    assert_eq!(shell.pack_digest(), Some(old_digest));
+    assert_eq!(shell.cover_fingerprint(), old_fp);
+    assert!(shell.regions().is_empty());
+    assert_eq!(shell.armed_buckets(), armed_before);
+
+    // Confirm the rolled-back shell still serves the baseline prefill accurately
+    // using its restored pre-reload CUDA Graphs!
+    shell.open(1).expect("open slot 1 after rollback");
+    let after_rollback = step_slot(&mut shell, &base_trace, 1, &prompt);
+    let rollback_diff = after_rollback
+        .iter()
+        .zip(&baseline[0])
+        .fold(0f32, |m, (&g, &w)| m.max((g - w).abs()));
+    assert!(
+        rollback_diff == 0.0,
+        "rolled-back shell diverged from pre-reload baseline by {rollback_diff}"
+    );
+
+    // 7a. Same-pack hot-swap (Finding 2): identical Piepack + synthesized
+    //     regions MUST still re-arm every bucket and bump `cover_fingerprint`.
+    let same_pack_plan = shell
+        .reload_piepack(
+            shell.pack().clone(),
+            proposed_trace.clone(),
+            proposed_compiled.clone(),
+            engine_cuda::synth::Regions::load(
+                &proposed_trace,
+                &regions_map,
+                &BTreeMap::new(),
+                &shell.tuning(),
+            )
+            .expect("re-load synthesized regions"),
+        )
+        .expect("same-pack SynthRegion hot-swap commits");
+    assert_eq!(same_pack_plan.new_digest, old_digest);
+    assert_eq!(same_pack_plan.buckets_to_rearm, armed_before);
+    let same_pack_fp = shell.cover_fingerprint();
+    assert_ne!(
+        same_pack_fp, old_fp,
+        "cover_fingerprint must bump even when only covers/regions change"
+    );
+    assert!(same_pack_fp.contains(&same_pack_plan.cover_fingerprint));
+
+    // 7b. Commit the bumped `.piepack` step-boundary hot-swap!
     let plan = shell
         .reload_piepack(pack_v2, proposed_trace, proposed_compiled, proposed_regions)
         .expect("valid step-boundary ReloadPiepack commits");
     assert_ne!(plan.new_digest, old_digest, "pack digest must bump");
     assert_eq!(plan.buckets_to_rearm, armed_before);
     let new_fp = shell.cover_fingerprint();
-    assert_ne!(new_fp, old_fp, "cover_fingerprint must bump on reload");
+    assert_ne!(new_fp, same_pack_fp, "cover_fingerprint must bump on reload");
     assert!(
         new_fp.contains(&plan.cover_fingerprint),
-        "new cover_fingerprint must contain bumped PackDigest hex"
+        "new cover_fingerprint must contain bumped PackDigest + schedule hash"
     );
     assert!(
         !shell.regions().is_empty(),
@@ -373,12 +435,12 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         "uncovered ops should decrease after continual synthesis ({uncovered_ops_before} -> {uncovered_ops_after})"
     );
 
-    // 8. Serve the exact same prompt + greedy sequence on slot 1 post-reload
+    // 8. Serve the exact same prompt + greedy sequence on slot 2 post-reload
     //    and verify logits match the pre-reload baseline!
-    shell.open(1).expect("open slot 1");
-    let mut reloaded = vec![step_slot(&mut shell, &base_trace, 1, &prompt)];
+    shell.open(2).expect("open slot 2");
+    let mut reloaded = vec![step_slot(&mut shell, &base_trace, 2, &prompt)];
     for &tok in &greedy_tokens {
-        reloaded.push(step_slot(&mut shell, &base_trace, 1, &[tok]));
+        reloaded.push(step_slot(&mut shell, &base_trace, 2, &[tok]));
     }
     assert_eq!(reloaded.len(), baseline.len());
     for (step_idx, (got, want)) in reloaded.iter().zip(&baseline).enumerate() {

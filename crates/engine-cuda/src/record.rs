@@ -967,6 +967,42 @@ impl Bodies {
         self.recorder.sealed_seen.retain(|key| key.bucket != bucket);
     }
 
+    /// Parks all recorded bodies and capture-refusal metadata for `buckets`
+    /// out of the live cache so a transactional step-boundary reload can
+    /// restore the exact pre-reload CUDA Graphs if re-arming fails.
+    pub fn park_buckets(&mut self, buckets: &[u32]) -> BucketBackup {
+        let mut sealed_seen = Vec::new();
+        self.recorder.sealed_seen.retain(|key| {
+            if buckets.contains(&key.bucket) {
+                sealed_seen.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.map.park_buckets(buckets, sealed_seen)
+    }
+
+    /// Restores previously parked CUDA Graph bodies after a failed reload,
+    /// discarding any partially re-armed entries for those buckets.
+    pub fn restore_buckets(&mut self, backup: BucketBackup) {
+        for &bucket in &backup.buckets {
+            self.recorder.sealed_seen.retain(|key| key.bucket != bucket);
+        }
+        for key in backup.sealed_seen {
+            self.recorder.sealed_seen.insert(key);
+        }
+        self.map.restore_buckets(
+            &backup.buckets,
+            backup.bodies,
+            backup.body_order,
+            backup.body_warm,
+            backup.cold_refused,
+            backup.bodies_refused,
+            backup.sealed,
+        );
+    }
+
     /// Drops the one recorded body `key`: arming gives back the capture
     /// that took the bodies past their allowance (`Shell::arm_target`).
     pub fn forget_body(&mut self, key: &BodyKey) {
@@ -1340,7 +1376,118 @@ struct Seating {
     evictions: u64,
 }
 
+/// Parked CUDA Graph bodies and capture metadata for transactional
+/// step-boundary reload rollback (`Bodies::park_buckets` / `restore_buckets`).
+pub struct BucketBackup {
+    buckets: Vec<u32>,
+    bodies: Vec<(BodyKey, Body)>,
+    body_order: Vec<BodyKey>,
+    body_warm: Vec<(BodyKey, u32)>,
+    cold_refused: Vec<BodyKey>,
+    bodies_refused: Vec<BodyKey>,
+    sealed_seen: Vec<BodyKey>,
+    sealed: bool,
+}
+
 impl BodyMap {
+    fn park_buckets(&mut self, buckets: &[u32], sealed_seen: Vec<BodyKey>) -> BucketBackup {
+        let sealed = self.sealed;
+        let mut bodies = Vec::new();
+        let keys: Vec<BodyKey> = self
+            .bodies
+            .keys()
+            .filter(|k| buckets.contains(&k.bucket))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(body) = self.bodies.remove(&k) {
+                bodies.push((k, body));
+            }
+        }
+        let mut body_order = Vec::new();
+        self.body_order.retain(|k| {
+            if buckets.contains(&k.bucket) {
+                body_order.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut body_warm = Vec::new();
+        let warm_keys: Vec<BodyKey> = self
+            .body_warm
+            .keys()
+            .filter(|k| buckets.contains(&k.bucket))
+            .cloned()
+            .collect();
+        for k in warm_keys {
+            if let Some(w) = self.body_warm.remove(&k) {
+                body_warm.push((k, w));
+            }
+        }
+        let mut cold_refused = Vec::new();
+        self.cold_refused.retain(|k| {
+            if buckets.contains(&k.bucket) {
+                cold_refused.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut bodies_refused = Vec::new();
+        self.bodies_refused.retain(|k| {
+            if buckets.contains(&k.bucket) {
+                bodies_refused.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !buckets.is_empty() {
+            self.sealed = false;
+        }
+        BucketBackup {
+            buckets: buckets.to_vec(),
+            bodies,
+            body_order,
+            body_warm,
+            cold_refused,
+            bodies_refused,
+            sealed_seen,
+            sealed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_buckets(
+        &mut self,
+        buckets: &[u32],
+        bodies: Vec<(BodyKey, Body)>,
+        body_order: Vec<BodyKey>,
+        body_warm: Vec<(BodyKey, u32)>,
+        cold_refused: Vec<BodyKey>,
+        bodies_refused: Vec<BodyKey>,
+        sealed: bool,
+    ) {
+        for &bucket in buckets {
+            self.forget_bucket(bucket);
+        }
+        for (k, b) in bodies {
+            self.bodies.insert(k, b);
+        }
+        self.body_order.extend(body_order);
+        for (k, w) in body_warm {
+            self.body_warm.insert(k, w);
+        }
+        for k in cold_refused {
+            self.cold_refused.insert(k);
+        }
+        for k in bodies_refused {
+            self.bodies_refused.insert(k);
+        }
+        self.sealed = sealed;
+    }
+
     fn forget_bucket(&mut self, bucket: u32) {
         self.bodies.retain(|key, _| key.bucket != bucket);
         self.body_order.retain(|key| key.bucket != bucket);

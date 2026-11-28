@@ -87,12 +87,21 @@ impl Shell {
             .ctx()
             .routes()
             .map_or(0, |routes| routes.fingerprint());
-        let pack = self
-            .pack
-            .digest()
-            .map_or_else(|_| "none".to_string(), |d| d.to_hex());
+        let pack_sched = match self.pack.digest() {
+            Ok(digest) => {
+                let sched = poem_exec::reload::schedule_hash(
+                    digest,
+                    &self.trace,
+                    &self.compiled.arena,
+                    self.compiled.arena_forked.as_ref(),
+                    self.regions.fingerprint(),
+                );
+                format!("{}:{sched:016x}", digest.to_hex())
+            }
+            Err(_) => "none".to_string(),
+        };
         format!(
-            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}|pack {pack}",
+            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}|pack {pack_sched}",
             profile::rates::Now::on(&self.keys),
             self.keys.codes_said(),
             eta_compiler::codegen::cuda::CUDA_GENERATED_EMITTER_VERSION,

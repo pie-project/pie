@@ -298,6 +298,34 @@ impl Regions {
         self.len() == 0
     }
 
+    /// Deterministic content fingerprint of the loaded synthesized row kernels
+    /// and anchored epilogues, used by step-boundary hot-swap (`ReloadPiepack`)
+    /// to detect schedule changes even when `.piepack` is unchanged.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &(self.kernels.len() as u64).to_le_bytes());
+        for (&(body, width), variants) in &self.kernels {
+            mix(&mut h, &body.to_le_bytes());
+            mix(&mut h, &width.to_le_bytes());
+            mix(&mut h, &(variants.len() as u64).to_le_bytes());
+        }
+        #[cfg(not(feature = "rocm"))]
+        {
+            mix(&mut h, &(self.anchors.len() as u64).to_le_bytes());
+            for &key in self.anchors.keys() {
+                mix(&mut h, &key.to_le_bytes());
+            }
+        }
+        h
+    }
+
     /// The epilogue of the anchored region of key `key`.
     #[cfg(not(feature = "rocm"))]
     pub(crate) fn anchor(&self, key: u64) -> Option<&'static Epilogue> {

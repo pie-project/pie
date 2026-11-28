@@ -81,11 +81,12 @@ impl Arena {
     }
 
     /// Replaces the activation rung maps after a step-boundary `.piepack` reload
-    /// (keeping only rungs that fit within the existing reservation).
-    pub fn replace_rungs(&mut self, mut rungs: Vec<(u32, ArenaMap)>) {
+    /// (keeping only rungs that fit within the existing reservation), returning
+    /// the previous rung table for transactional rollback on re-arm failure.
+    pub fn replace_rungs(&mut self, mut rungs: Vec<(u32, ArenaMap)>) -> Vec<(u32, ArenaMap)> {
         rungs.retain(|(_, map)| map.bytes + self.top <= self.reserved);
         rungs.sort_by_key(|&(tokens, _)| tokens);
-        self.rungs = rungs;
+        std::mem::replace(&mut self.rungs, rungs)
     }
 
     /// Each rung's tokens and the bytes of the span under what a fire of
