@@ -4,7 +4,7 @@ use engine::fire::{FoldLen, Lineage, RsSnapshot, WindowFold};
 use engine::frame::Shell as FrameShell;
 use engine_metal::Lane;
 use engine_metal::serve::{Seated, StepView};
-use engine_metal::store::layout::{FIXED, RING};
+use engine_metal::store::layout::{FIXED, RING, WINDOWS};
 use poem_ir::{CacheRow, Operation, ops::Attn};
 
 use super::a_scattered_pool_serves_the_same_logits::{Load, close, fixture_from, word};
@@ -59,12 +59,13 @@ fn a_hybrid_record_snapshots_in_one_fire() {
     let ring_rows = engine_metal::chunks::MetalRing::rows(WINDOW, page);
     let checkpoint = ring_rows + page;
     let prompt = checkpoint + page;
+    let end = 2 * ring_rows + 5;
     assert!(
-        prompt <= shell.budgets().tokens.max_tokens,
-        "prompt {prompt}, page {page}, cap {}",
+        end <= shell.budgets().tokens.max_tokens,
+        "prompt {end}, page {page}, cap {}",
         shell.budgets().tokens.max_tokens
     );
-    assert!(engine_metal::rs::snapshots(&fixture.trace) > 0);
+    assert!(engine_metal::rs::snapshots(&fixture.trace) >= 2);
     let facts = shell.pool_chunk_facts();
     let ring = facts.shape(RING).unwrap();
     let fixed = facts.shape(FIXED).unwrap();
@@ -79,7 +80,7 @@ fn a_hybrid_record_snapshots_in_one_fire() {
             })
             .collect::<Vec<_>>()
     };
-    let records: Vec<_> = (0..3)
+    let records: Vec<_> = (0..4)
         .map(|_| {
             vec![
                 (RING, refs(ring, shell.pool_ring().unwrap().pieces)),
@@ -87,13 +88,16 @@ fn a_hybrid_record_snapshots_in_one_fire() {
             ]
         })
         .collect();
+    let per = facts.shape(WINDOWS[0]).unwrap().slots_per_chunk;
+    let buffer = [vec![chunk * per]];
     shell
-        .commit_segments(chunk.div_ceil(facts.segment_chunks))
+        .commit_segments((chunk + 1).div_ceil(facts.segment_chunks))
         .unwrap();
 
-    let tokens: Vec<u32> = (0..=prompt).map(|row| (row * 37 + 11) % 256).collect();
+    let tokens: Vec<u32> = (0..=end).map(|row| (row * 37 + 11) % 256).collect();
     let mut fire = |record: usize, have: u32, tokens: &[u32], snapshots: &[RsSnapshot]| {
         let rows = tokens.len() as u32;
+        let buffered = have != 0 && !snapshots.is_empty();
         let ring: Vec<_> = records[record][0]
             .1
             .iter()
@@ -106,10 +110,15 @@ fn a_hybrid_record_snapshots_in_one_fire() {
             record: Some(&records[record][1].1),
             ring: Some(&ring),
             window: Some(WindowFold {
-                base: (have + rows) / page * page,
+                base: if buffered {
+                    page
+                } else {
+                    (have + rows) / page * page
+                },
                 fold: FoldLen::Host(rows),
                 lineage: Lineage::Set,
             }),
+            windows: if buffered { &buffer } else { &[] },
             rs_snapshots: snapshots,
             ..Seated::of(Lane {
                 slot: 0,
@@ -117,7 +126,7 @@ fn a_hybrid_record_snapshots_in_one_fire() {
                 tokens,
             })
         }];
-        if have != 0 {
+        if have != 0 && snapshots.is_empty() {
             return shell.fire_seated(&seated).map(|logits| (None, logits));
         }
         let prepared = FrameShell::prepare(
@@ -156,4 +165,32 @@ fn a_hybrid_record_snapshots_in_one_fire() {
     let (_, resumed) = fire(1, checkpoint, continuation, &[]).expect("the snapshot resumes");
     let (_, cut) = fire(2, checkpoint, continuation, &[]).expect("the cut prefix resumes");
     close("the snapshot and cut prefix resume alike", &resumed, &cut);
+
+    // The second fire starts with an old ring page followed by a partially
+    // filled buffer page. Its live fold wraps twice, overwriting the old
+    // rows the early checkpoint needs. Both checkpoints split a page.
+    let have = page + 1;
+    let checkpoints = [page + 3, ring_rows + 3];
+    assert!(checkpoints[0] < ring_rows);
+    assert!(checkpoints.iter().all(|row| row % page != 0));
+    let (head, _) = fire(0, 0, &tokens[..have as usize], &[]).unwrap();
+    let snapshots = checkpoints
+        .into_iter()
+        .zip([1, 3])
+        .map(|(row, record)| RsSnapshot {
+            row: row - have,
+            fixed: records[record].clone(),
+        })
+        .collect::<Vec<_>>();
+    let (landed, _) = fire(0, have, &tokens[have as usize..end as usize], &snapshots)
+        .expect("the prefill with two snapshots lands");
+    assert_eq!(landed.unwrap(), head.unwrap() + 1);
+
+    for (checkpoint, record) in checkpoints.into_iter().zip([1, 3]) {
+        let next = &tokens[checkpoint as usize..][..1];
+        fire(2, 0, &tokens[..checkpoint as usize], &[]).unwrap();
+        let (_, cut) = fire(2, checkpoint, next, &[]).unwrap();
+        let (_, resumed) = fire(record, checkpoint, next, &[]).unwrap();
+        close(&format!("snapshot at row {checkpoint}"), &resumed, &cut);
+    }
 }

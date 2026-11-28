@@ -197,6 +197,7 @@ impl Shell {
                     physical.pieces
                 )));
             }
+            self.pools.admit_ring_pieces(pieces)?;
             let target = (0..r)
                 .map(|j| {
                     let slot = pieces[(j / per_chunk) as usize] * per_chunk + j % per_chunk;

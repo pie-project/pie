@@ -625,62 +625,30 @@ impl Lane {
         Ok(())
     }
 
-    /// Checks that each snapshot names a distinct piece for every position
-    /// of every fixed shape of a record, within the shape's device pool.
+    /// Snapshots name each replayable fixed shape once, with distinct pieces.
     fn validate_snapshot_chunks(&self, facts: &ChunkFacts) -> Result<()> {
-        if self.rs_snapshots.is_empty() {
-            return Ok(());
-        }
-        let shapes = || {
-            facts.shapes.iter().filter_map(|shape| match shape.kind {
-                SlotKind::Fixed { pieces } if shape.role.replayable() => Some((shape, pieces)),
-                _ => None,
-            })
-        };
-        let count = shapes().count();
+        let shapes = facts.shapes.iter().filter_map(|shape| match shape.kind {
+            SlotKind::Fixed { pieces } if shape.role.replayable() => Some((shape.id, pieces)),
+            _ => None,
+        });
         for snap in &self.rs_snapshots {
-            let invalid = |why: String| {
-                Error::Invalid(format!(
-                    "lane in slot {} snapshots at row {} into a record that {why}",
+            if snap.fixed.is_empty()
+                || snap.fixed.len() != shapes.clone().count()
+                || !shapes.clone().all(|(id, pieces)| {
+                    snap.fixed.iter().any(|(shape, refs)| {
+                        *shape == id
+                            && refs.len() == pieces as usize
+                            && refs
+                                .iter()
+                                .enumerate()
+                                .all(|(at, slot)| !refs[..at].contains(slot))
+                    })
+                })
+            {
+                return Err(Error::Invalid(format!(
+                    "lane in slot {} snapshots at row {} without a complete record of distinct pieces",
                     self.slot, snap.row
-                ))
-            };
-            if count == 0 || snap.fixed.len() != count {
-                return Err(invalid(format!(
-                    "names {} fixed shapes, where the load's record has {count}",
-                    snap.fixed.len()
                 )));
-            }
-            for (shape, pieces) in shapes() {
-                let Some((_, refs)) = snap.fixed.iter().find(|(id, _)| *id == shape.id) else {
-                    return Err(invalid(format!("names no fixed shape {}", shape.id)));
-                };
-                if refs.len() != pieces as usize {
-                    return Err(invalid(format!(
-                        "names {} pieces of shape {}, which has {pieces}",
-                        refs.len(),
-                        shape.id
-                    )));
-                }
-                let pool = shape.pinned.map_or(
-                    crate::chunk::ChunkRun {
-                        first: 0,
-                        chunks: facts.total_chunks,
-                    },
-                    |pinned| pinned.device,
-                );
-                for (at, &slot) in refs.iter().enumerate() {
-                    let chunk = shape.chunk_of(slot);
-                    if !pool.contains(chunk)
-                        || facts.is_reserved(chunk)
-                        || refs[..at].contains(&slot)
-                    {
-                        return Err(invalid(format!(
-                            "names an unavailable or repeated slot {slot} of shape {}",
-                            shape.id
-                        )));
-                    }
-                }
             }
         }
         Ok(())
@@ -756,6 +724,12 @@ impl Lane {
             .chain(
                 fixed
                     .iter()
+                    .map(|(shape, refs)| (*shape, refs.as_slice(), true, false)),
+            )
+            .chain(
+                self.rs_snapshots
+                    .iter()
+                    .flat_map(|snap| &snap.fixed)
                     .map(|(shape, refs)| (*shape, refs.as_slice(), true, false)),
             );
         for (id, refs, fixed, table) in refs {
@@ -1751,11 +1725,13 @@ mod tests {
             vec![(state, vec![2, 3]), (state, vec![4, 5])],
             vec![(state, vec![2]), (ring, vec![1, 3])],
             vec![(state, vec![2, 2]), (ring, vec![1])],
-            vec![(state, vec![2, 3]), (ring, vec![0])],
-            vec![(state, vec![2, 3]), (ring, vec![10])],
         ] {
             lane.rs_snapshots[0].fixed = malformed;
             assert!(lane.validate_snapshot_chunks(&facts).is_err(), "{lane:?}");
+        }
+        for invalid in [0, 10] {
+            lane.rs_snapshots[0].fixed = vec![(state, vec![2, 3]), (ring, vec![invalid])];
+            assert!(lane.validate_chunks(&facts).is_err(), "{lane:?}");
         }
     }
 

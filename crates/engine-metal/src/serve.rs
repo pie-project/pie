@@ -1002,12 +1002,9 @@ fn own_row_chunks(
             let per_chunk = (rows.chunk_bytes / window.bytes).max(1);
             let widest = u64::from(rungs.last().map_or(0, |(tokens, _)| *tokens));
             let ring = crate::chunks::MetalRing::rows(window.rows, page);
-            let past = if snapshots {
-                2
-            } else {
-                u64::from(ring.saturating_sub(window.rows)) + 2
-            };
+            let past = u64::from(ring.saturating_sub(window.rows)) + 2;
             let lanes = (widest / past).min(u64::from(max_lanes));
+            let lanes = if snapshots { lanes.max(1) } else { lanes };
             let pages = (widest.div_ceil(u64::from(page)) + 2 * lanes) * arms;
             u32::try_from(pages.div_ceil(per_chunk) + 1).unwrap_or(u32::MAX)
         }
@@ -3196,12 +3193,19 @@ impl engine::frame::Shell for Shell {
         // Capture the interior rings while the forward's source pages
         // still hold those rows, then fold the live rings for the next fire.
         let snapshots = std::mem::take(&mut self.window_snapshots);
-        let folds = std::mem::take(&mut self.window_folds);
-        for (k, copies) in snapshots.iter().chain(&folds) {
+        for (k, copies) in &snapshots {
             self.pools.fold_window_rows(&mut frame, *k, copies)?;
         }
         #[cfg(target_vendor = "apple")]
-        if !snapshots.is_empty() || !folds.is_empty() {
+        if !snapshots.is_empty() {
+            frame.next_pass()?;
+        }
+        let folds = std::mem::take(&mut self.window_folds);
+        for (k, copies) in &folds {
+            self.pools.fold_window_rows(&mut frame, *k, copies)?;
+        }
+        #[cfg(target_vendor = "apple")]
+        if !folds.is_empty() {
             frame.next_pass()?;
         }
         if self.own_used > 0 {

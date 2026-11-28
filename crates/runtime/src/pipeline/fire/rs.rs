@@ -291,6 +291,10 @@ pub fn apply_shared(
     rs: Option<&PreparedRs>,
 ) {
     let Some(shared) = shared else {
+        debug_assert!(
+            rs.is_none_or(|rs| rs.snapshots.is_empty()),
+            "snapshots need a shared pool"
+        );
         return;
     };
     let pool = shared.lock().unwrap();

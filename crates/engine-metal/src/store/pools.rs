@@ -9,7 +9,7 @@ use kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
-use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RS, Slots, WINDOWS};
+use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
 use super::pool::Pool;
 use super::{
     Seats, Spill, TableSeat, compressed_rows, elem_bytes, elem_size, narrow, row_stride, split,
@@ -1319,10 +1319,15 @@ impl Pools {
 
     /// Where window table `k`'s slot ref `slot` lies, in bytes of the range.
     pub fn window_slot_offset(&self, k: usize, slot: u32) -> Result<u64> {
-        let window = self.shape(WINDOWS[k.min(MAX_WINDOWS - 1)])?;
-        let (chunk, index) = self.place(window, slot)?;
-        self.pool.admit(chunk)?;
-        Ok(u64::from(chunk) * self.layout.chunk_bytes + u64::from(index) * window.slot_bytes)
+        self.slot_offset(WINDOWS[k.min(MAX_WINDOWS - 1)], slot)
+    }
+
+    /// Checks the backing chunks of a snapshot's ring.
+    pub(crate) fn admit_ring_pieces(&self, pieces: &[u32]) -> Result<()> {
+        let ring = self.shape(RING)?;
+        pieces
+            .iter()
+            .try_for_each(|&piece| self.pool.admit(self.place(ring, piece)?.0))
     }
 
     /// Where window slot `index` of physical chunk `chunk` lies (a page the
