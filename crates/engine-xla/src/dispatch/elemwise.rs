@@ -310,38 +310,6 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
 
-            Elemwise::Clamp {
-                x,
-                x_out: _,
-                lo: None,
-                hi: None,
-                bounds: poem_ir::Bounds::Fixed { lo, hi, .. },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::clip::clamp(l.f(), *lo, *hi, x_v)?;
-                l.land(o_x, v)
-            }),
-
-            Elemwise::Clamp {
-                x,
-                lo: Some(lo),
-                hi: Some(hi),
-                x_out: _,
-                bounds: poem_ir::Bounds::Learned,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let lo_v = l.read(self.tensor(*lo))?;
-                let hi_v = l.read(self.tensor(*hi))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
-                l.land(o_x, v)
-            }),
-
-            // The forms no builder makes.
-            Elemwise::Clamp { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
             Elemwise::Layernorm {
                 x,
                 eps,
@@ -909,27 +877,6 @@ impl Run<'_> {
                 let v = elemwise::norm::silu_scaled(l.f(), *s, x_v)?;
                 l.land(o_x, v)
             }),
-            Elemwise::PleGate {
-                key,
-                query,
-                value,
-                streams,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let value_v = l.read(self.tensor(*value))?;
-                let key_v = l.read(self.tensor(*key))?;
-                let query_v = l.read(self.tensor(*query))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::hc::ple_gate(
-                    l.f(),
-                    key_v,
-                    query_v,
-                    value_v,
-                    *streams,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
 
             // A scaleless gated norm (Muse Spark's).
             Elemwise::RmsnormGated {
@@ -1039,19 +986,6 @@ impl Run<'_> {
                 l.land(o_out, v)
             }),
 
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let bias_v = l.read(self.tensor(*bias))?;
-                let scale_v = l.read(self.tensor(*scale))?;
-                let out_v = l.read(self.tensor(*x))?;
-                let o_out = self.tensor(*x);
-                let v = elemwise::norm::standardize(l.f(), bias_v, scale_v, out_v)?;
-                l.land(o_out, v)
-            }),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -1563,7 +1497,7 @@ impl Run<'_> {
             }),
             // The XLA backend has no Hadamard/FWHT kernel; report it as
             // unsupported, the same way the wgpu and vulkan backends do.
-            Elemwise::Hadamard { .. } | Elemwise::Snake { .. } => {
+            Elemwise::Hadamard { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })
             }
             // A weight and axis no builder pairs.

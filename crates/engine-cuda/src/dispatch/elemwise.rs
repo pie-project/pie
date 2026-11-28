@@ -272,35 +272,6 @@ impl Run<'_> {
                 *eps,
                 &mut self.tensor(*y),
             ),
-            Elemwise::Clamp {
-                x,
-                x_out,
-                lo: None,
-                hi: None,
-                bounds: poem_ir::Bounds::Fixed { lo, hi, .. },
-                ..
-            } => {
-                let mut dst = self.inplace_target("elemwise.clamp", *x, *x_out)?;
-                elemwise::pointwise::clamp(self.ctx(), *lo, *hi, &mut dst)
-            }
-            Elemwise::Clamp {
-                x,
-                lo: Some(lo),
-                hi: Some(hi),
-                x_out,
-                bounds: poem_ir::Bounds::Learned,
-                ..
-            } => {
-                let mut dst = self.inplace_target("elemwise.clamp", *x, *x_out)?;
-                elemwise::pointwise::clamp_learned(
-                    self.ctx(),
-                    self.tensor(*lo),
-                    self.tensor(*hi),
-                    &mut dst,
-                )
-            }
-            // The forms no builder makes.
-            Elemwise::Clamp { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RmsnormGated {
                 x,
                 gate,
@@ -351,20 +322,6 @@ impl Run<'_> {
             } => {
                 let mut dst = self.inplace_target("elemwise.add_bias", *out, *out_out)?;
                 elemwise::pointwise::add_bias(self.ctx(), self.tensor(*bias), &mut dst)
-            }
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.standardize", *x, *x_out)?;
-                elemwise::norm::standardize(
-                    self.ctx(),
-                    self.tensor(*bias),
-                    self.tensor(*scale),
-                    &mut dst,
-                )
             }
             Elemwise::Act {
                 scale: Some(s),
@@ -836,21 +793,6 @@ impl Run<'_> {
                 act: poem_ir::ActFn::Gelu { .. },
                 ..
             } => elemwise::pointwise::gelu(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
-            #[cfg(not(feature = "rocm"))]
-            Elemwise::Snake {
-                x,
-                alpha,
-                beta,
-                x_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.snake", *x, *x_out)?;
-                elemwise::pointwise::snake(
-                    self.ctx(),
-                    self.tensor(*alpha),
-                    self.tensor(*beta),
-                    &mut dst,
-                )
-            }
             Elemwise::Act {
                 x,
                 x_out,
@@ -869,8 +811,6 @@ impl Run<'_> {
             } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            #[cfg(feature = "rocm")]
-            Elemwise::Snake { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Hadamard { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Binary {
                 x,
@@ -935,20 +875,6 @@ impl Run<'_> {
                 *rotary_dim,
                 *head_dim,
                 &mut self.tensor(*x_out),
-            ),
-            Elemwise::PleGate {
-                key,
-                query,
-                value,
-                streams,
-                y,
-            } => elemwise::hc::ple_gate(
-                self.ctx(),
-                self.tensor(*key),
-                self.tensor(*query),
-                self.tensor(*value),
-                *streams,
-                &mut self.tensor(*y),
             ),
             Elemwise::HcRmsnormF32 { streams, eps, y } => elemwise::hc::rmsnorm_f32(
                 self.ctx(),

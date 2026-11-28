@@ -120,35 +120,17 @@ pub fn layernorm(x: &Value, weight: &Weight, bias: &Weight, eps: f32) -> Value {
 }
 
 pub fn clamp_learned(x: &Value, lo: &Weight, hi: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Clamp {
-            x: x.id(),
-            lo: Some(r.weight(lo)),
-            hi: Some(r.weight(hi)),
-            x_out: x_out.id(),
-            bounds: poem_ir::Bounds::Learned,
-        },
-        &[x],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let lo_v = weight_val(x, lo);
+    let hi_v = weight_val(x, hi);
+    cast(&min(&max(&xf, &lo_v), &hi_v), x.dtype())
 }
 
 pub fn clamp(x: &Value, lo: f32, hi: f32) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Clamp {
-            x: x.id(),
-            x_out: x_out.id(),
-            lo: None,
-            hi: None,
-            bounds: poem_ir::Bounds::Fixed { lo, hi },
-        },
-        &[x],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let lo_v = fill(x, lo);
+    let hi_v = fill(x, hi);
+    cast(&min(&max(&xf, &lo_v), &hi_v), x.dtype())
 }
 
 pub fn rmsnorm_gated(
@@ -243,33 +225,23 @@ pub fn add_bias(bias: &Weight, out: &Value) -> Value {
 }
 
 pub fn snake(x: &Value, alpha: &Weight, beta: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Snake {
-            x: x.id(),
-            alpha: r.weight(alpha),
-            beta: r.weight(beta),
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let zero_a = fill(x, 0.0);
+    let a = exp(&add(&zero_a, &weight_val(x, alpha)));
+    let zero_b = fill(x, 0.0);
+    let b = exp(&add(&zero_b, &weight_val(x, beta)));
+    let eps = fill(x, 1e-9);
+    let s = sin(&mul(&xf, &a));
+    let s2 = mul(&s, &s);
+    let denom = add(&b, &eps);
+    cast(&add(&xf, &div(&s2, &denom)), x.dtype())
 }
 
 pub fn standardize(x: &Value, bias: &Weight, scale: &Weight) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Standardize {
-            x: x.id(),
-            bias: r.weight(bias),
-            scale: r.weight(scale),
-            x_out: x_out.id(),
-        },
-        &[x],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let bv = weight_val(x, bias);
+    let sv = weight_val(x, scale);
+    cast(&mul(&sub(&xf, &bv), &sv), x.dtype())
 }
 
 pub fn mul_scalar(s: f32, x: &Value) -> Value {
@@ -659,19 +631,22 @@ pub fn hc_inject(o: &Value, gates: &Value, streams: u32, hyper: &Value) -> Value
 }
 
 pub fn ple_gate(key: &Value, query: &Value, value: &Value, streams: u32) -> Value {
-    let r = key.rec();
-    let y = r.fresh(key.ty().clone());
-    r.push(
-        Elemwise::PleGate {
-            key: key.id(),
-            query: query.id(),
-            value: value.id(),
-            streams,
-            y: y.id(),
-        },
-        &[key, query, value],
-    );
-    y
+    let h = value.width() as u32;
+    let total = h * streams;
+    let kf = cast(key, Dtype::F32);
+    let qf = cast(query, Dtype::F32);
+    let prod = mul(&kf, &qf);
+    let dot = reduce_sum(&prod, poem_ir::ReduceAxis::Head(h));
+    let inv_sqrt_h = fill(&dot, 1.0 / (h as f32).sqrt());
+    let d = mul(&dot, &inv_sqrt_h);
+    let eps = fill(&dot, 1e-6);
+    let mag = unary(&max(&abs(&d), &eps), poem_ir::UnaryOp::Sqrt);
+    let g = sigmoid(&mul(&sign(&d), &mag));
+    let cols = iota(key, total);
+    let h_fill = fill(key, h as f32);
+    let v_idx = mod_(&cols, &h_fill);
+    let v_rep = peer(value, &v_idx);
+    cast(&mul(&cast(&v_rep, Dtype::F32), &g), value.dtype())
 }
 
 pub fn modulate(x: &Value, m: &Value, lane_of_row: Option<&Value>, form: ModulateForm) -> Value {
@@ -1047,7 +1022,10 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
         ([rx, Dim::Const(wx)], [ry]) | ([ry], [rx, Dim::Const(wx)]) if rx == ry => {
             vec![*rx, Dim::Const(*wx)]
         }
-        // [rows, W] with [W] or [1] weight row
+        // [rows, W] with [W] or [1] weight row (also [rows, 1] with [W] -> [rows, W])
+        ([rx, Dim::Const(1)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(1)]) => {
+            vec![*rx, Dim::Const(*wy)]
+        }
         ([rx, Dim::Const(wx)], [Dim::Const(wy)]) | ([Dim::Const(wy)], [rx, Dim::Const(wx)])
             if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
         {

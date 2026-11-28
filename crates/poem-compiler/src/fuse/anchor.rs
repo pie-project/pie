@@ -525,7 +525,7 @@ fn over_pieces(
                 && chain::row_of(trace, node) == rows(piece)
         }
         Operation::Elemwise(
-            Elemwise::Act { .. } | Elemwise::Binary { .. } | Elemwise::Clamp { .. },
+            Elemwise::Act { .. } | Elemwise::Binary { .. },
         ) => pieces.iter().all(|w| *w == piece) && chain::row_of(trace, node) == rows(piece),
         Operation::Attn(Attn::KvAppend { .. }) => {
             append_of(trace, node, product, windows).is_some()

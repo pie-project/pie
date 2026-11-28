@@ -15,6 +15,10 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.mla_latents_rope"
             | "fused.hc_mix"
             | "fused.hc_inject"
+            | "fused.clamp"
+            | "fused.standardize"
+            | "fused.snake"
+            | "fused.ple_gate"
     )
 }
 
@@ -264,6 +268,210 @@ impl DispatchFused for Run<'_> {
                         dst,
                     )
                 });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Clamp (fixed / learned)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: lo, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: hi, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                .and_then(|()| kernels_metal::elemwise::pointwise::clamp(self.ctx(), *lo, *hi, dst));
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: lo,
+                    op: poem_ir::BinaryOp::Max,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: hi,
+                    op: poem_ir::BinaryOp::Min,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::elemwise::pointwise::clamp_learned(
+                    self.ctx(),
+                    self.tensor(*lo)?,
+                    self.tensor(*hi)?,
+                    dst,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standardize
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: bias,
+                    op: poem_ir::BinaryOp::Sub,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: scale,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::elemwise::norm::standardize(
+                    self.ctx(),
+                    self.tensor(*bias)?,
+                    self.tensor(*scale)?,
+                    dst,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Snake
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { y: alpha, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary { y: beta, .. }),
+                ..
+            },
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::elemwise::pointwise::snake(
+                    self.ctx(),
+                    dst,
+                    self.tensor(*alpha)?,
+                    self.tensor(*beta)?,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // PleGate
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: key, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: query, .. }),
+                ..
+            },
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Peer { x: value, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let key_t = self.tensor(*key).map_err(crate::error::kernel)?;
+            let value_t = self.tensor(*value).map_err(crate::error::kernel)?;
+            let streams = key_t.width / value_t.width;
+            let r = kernels_metal::elemwise::hc::ple_gate(
+                self.ctx(),
+                key_t,
+                self.tensor(*query).map_err(crate::error::kernel)?,
+                value_t,
+                streams,
+                self.tensor(*y).map_err(crate::error::kernel)?,
+            );
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }

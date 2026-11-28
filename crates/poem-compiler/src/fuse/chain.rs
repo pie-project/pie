@@ -41,9 +41,9 @@ use std::collections::BTreeMap;
 use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Bounds, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, ModulateForm,
-    NormAxis, NormWeight, Operands, Operation, ReduceAxis, ReduceOp, ResidualGate, RopeForm, Trace,
-    Turn, Ty, UnaryOp, ValueId,
+    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, GluAct, Linear, ModulateForm, NormAxis,
+    NormWeight, Operands, Operation, ReduceAxis, ReduceOp, ResidualGate, RopeForm, Trace, Turn, Ty,
+    UnaryOp, ValueId,
 };
 
 /// The most ops one chain holds.
@@ -636,7 +636,6 @@ fn lowers(op: &Operation) -> bool {
             Elemwise::Layernorm { .. } => true,
             Elemwise::Act { .. } => true,
             Elemwise::GateSigmoidMul { heads, .. } => heads.is_none(),
-            Elemwise::Clamp { bounds, .. } => matches!(bounds, Bounds::Fixed { .. }),
             // AttnRes's blend of a row's closed blocks and its prefix
             Elemwise::ResBlend { .. } => true,
             Elemwise::Unary { .. }
@@ -691,9 +690,7 @@ fn lowers_explicitly(op: &Operation) -> bool {
                 ..
             }
         ) | Operation::Elemwise(
-            Elemwise::Standardize { .. }
-                | Elemwise::RmsnormGated { .. }
-                | Elemwise::RmsnormGatedBy { .. }
+            Elemwise::RmsnormGated { .. } | Elemwise::RmsnormGatedBy { .. },
         ) | Operation::Linear(Linear::MoeSigmoidGateAdd { .. } | Linear::Relu2 { .. })
     )
 }
@@ -1172,8 +1169,7 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
                 Elemwise::ResidualAdd { gate: None, .. }
                 | Elemwise::Binary { .. }
                 | Elemwise::Act { .. }
-                | Elemwise::GateSigmoidMul { heads: None, .. }
-                | Elemwise::Clamp { .. },
+                | Elemwise::GateSigmoidMul { heads: None, .. },
             ) => None,
             _ => return None,
         };
@@ -1460,16 +1456,6 @@ impl Builder {
             Elemwise::AddBias { bias, out, out_out } => {
                 let z = self.push(Op::Binary(Binary::Add, self.get(*out)?, self.get(*bias)?));
                 self.set(*out_out, z);
-            }
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out,
-            } => {
-                let d = self.push(Op::Binary(Binary::Sub, self.get(*x)?, self.get(*bias)?));
-                let z = self.push(Op::Binary(Binary::Mul, d, self.get(*scale)?));
-                self.set(*x_out, z);
             }
             Elemwise::Binary { x, y, op, z } => {
                 let (x, y) = (self.get(*x)?, self.get(*y)?);
@@ -1987,18 +1973,6 @@ impl Builder {
             } => {
                 let s = self.sigmoid(self.get(*gate)?);
                 let out = self.push(Op::Binary(Binary::Mul, self.get(*x)?, s));
-                self.set(*x_out, out);
-            }
-            Elemwise::Clamp {
-                x,
-                lo: None,
-                hi: None,
-                bounds: Bounds::Fixed { lo, hi },
-                x_out,
-            } => {
-                let (lo, hi) = (self.konst(*lo), self.konst(*hi));
-                let up = self.push(Op::Binary(Binary::Max, self.get(*x)?, lo));
-                let out = self.push(Op::Binary(Binary::Min, up, hi));
                 self.set(*x_out, out);
             }
             _ => return None,

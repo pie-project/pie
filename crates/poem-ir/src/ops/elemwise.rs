@@ -166,19 +166,6 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
-    /// `x` clamped into `[lo, hi]`, in place: bounds stated outright, or
-    /// learned planes read as `lo` and `hi`.
-    Clamp {
-        #[input]
-        x: ValueId,
-        #[input]
-        lo: Option<ValueId>,
-        #[input]
-        hi: Option<ValueId>,
-        bounds: Bounds,
-        #[output(alias = x)]
-        x_out: ValueId,
-    },
     RmsnormGated {
         #[input]
         x: ValueId,
@@ -222,28 +209,6 @@ pub enum Elemwise {
         out: ValueId,
         #[output(alias = out)]
         out_out: ValueId,
-    },
-    Standardize {
-        #[input]
-        x: ValueId,
-        #[input]
-        bias: ValueId,
-        #[input]
-        scale: ValueId,
-        #[output(alias = x)]
-        x_out: ValueId,
-    },
-    /// SnakeBeta: `x + sin²(x·e^alpha) / (e^beta + 1e-9)`, `alpha` and
-    /// `beta` per channel and stored as their logs.
-    Snake {
-        #[input]
-        x: ValueId,
-        #[input]
-        alpha: ValueId,
-        #[input]
-        beta: ValueId,
-        #[output(alias = x)]
-        x_out: ValueId,
     },
     /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
     /// device scalar `s`, or 1.
@@ -362,17 +327,6 @@ pub enum Elemwise {
         base: ValueId,
         stream_count: u32,
         hc_eps: f32,
-        #[output]
-        y: ValueId,
-    },
-    PleGate {
-        #[input]
-        key: ValueId,
-        #[input]
-        query: ValueId,
-        #[input]
-        value: ValueId,
-        streams: u32,
         #[output]
         y: ValueId,
     },
@@ -610,17 +564,6 @@ pub enum ActFn {
     Gelu { tanh: bool },
     Tanh,
     Sqrt,
-}
-
-/// Where a [`Elemwise::Clamp`]'s bounds come from.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum Bounds {
-    Fixed {
-        lo: f32,
-        hi: f32,
-    },
-    /// The op's `lo` and `hi` planes.
-    Learned,
 }
 
 /// Which of a head's dims a [`Elemwise::Rope`] turns, and how.

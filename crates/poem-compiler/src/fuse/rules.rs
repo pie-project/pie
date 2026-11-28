@@ -73,6 +73,10 @@ pub fn all() -> Vec<Rule> {
         mla_latents(),
         hc_mix(),
         hc_inject(),
+        clamp(),
+        standardize(),
+        snake(),
+        ple_gate(),
         matmul_bias(),
         matmul_moe_route(),
         matmul_split_rows(),
@@ -1269,6 +1273,149 @@ pub fn hc_inject() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.hc_inject", [pattern])
+}
+
+#[must_use]
+pub fn clamp() -> Rule {
+    let fixed = template(|p| {
+        let x = p.rows("x", W);
+        let xf = elemwise::cast(&x, Dtype::F32);
+        p.name("xf", &xf);
+        let lo = elemwise::fill(&x, p.f32("lo"));
+        p.name("lo", &lo);
+        let hi = elemwise::fill(&x, p.f32("hi"));
+        p.name("hi", &hi);
+        let up = elemwise::max(&xf, &lo);
+        p.name("up", &up);
+        let clamped = elemwise::min(&up, &hi);
+        p.name("clamped", &clamped);
+        let y = elemwise::cast(&clamped, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    let learned = template(|p| {
+        let x = p.rows("x", W);
+        let xf = elemwise::cast(&x, Dtype::F32);
+        p.name("xf", &xf);
+        let lo = elemwise::weight_val(&x, &p.weight("lo", [W]));
+        let hi = elemwise::weight_val(&x, &p.weight("hi", [W]));
+        let up = elemwise::max(&xf, &lo);
+        p.name("up", &up);
+        let clamped = elemwise::min(&up, &hi);
+        p.name("clamped", &clamped);
+        let y = elemwise::cast(&clamped, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.clamp", [fixed, learned])
+}
+
+#[must_use]
+pub fn standardize() -> Rule {
+    let pattern = template(|p| {
+        let x = p.rows("x", W);
+        let xf = elemwise::cast(&x, Dtype::F32);
+        p.name("xf", &xf);
+        let bv = elemwise::weight_val(&x, &p.weight("bias", [W]));
+        let sv = elemwise::weight_val(&x, &p.weight("scale", [W]));
+        let d = elemwise::sub(&xf, &bv);
+        p.name("d", &d);
+        let scaled = elemwise::mul(&d, &sv);
+        p.name("scaled", &scaled);
+        let y = elemwise::cast(&scaled, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.standardize", [pattern])
+}
+
+#[must_use]
+pub fn snake() -> Rule {
+    let pattern = template(|p| {
+        let x = p.rows("x", W);
+        let xf = elemwise::cast(&x, Dtype::F32);
+        p.name("xf", &xf);
+        let z0 = elemwise::fill(&x, 0.0);
+        p.name("z0", &z0);
+        let alpha = elemwise::weight_val(&x, &p.weight("alpha", [W]));
+        let a_row = elemwise::add(&z0, &alpha);
+        p.name("a_row", &a_row);
+        let a = elemwise::exp(&a_row);
+        p.name("a", &a);
+        let z1 = elemwise::fill(&x, 0.0);
+        p.name("z1", &z1);
+        let beta = elemwise::weight_val(&x, &p.weight("beta", [W]));
+        let b_row = elemwise::add(&z1, &beta);
+        p.name("b_row", &b_row);
+        let b = elemwise::exp(&b_row);
+        p.name("b", &b);
+        let eps = elemwise::fill(&x, 1e-9);
+        p.name("eps", &eps);
+        let xa = elemwise::mul(&xf, &a);
+        p.name("xa", &xa);
+        let s = elemwise::sin(&xa);
+        p.name("s", &s);
+        let s2 = elemwise::mul(&s, &s);
+        p.name("s2", &s2);
+        let denom = elemwise::add(&b, &eps);
+        p.name("denom", &denom);
+        let ratio = elemwise::div(&s2, &denom);
+        p.name("ratio", &ratio);
+        let sum = elemwise::add(&xf, &ratio);
+        p.name("sum", &sum);
+        let y = elemwise::cast(&sum, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.snake", [pattern])
+}
+
+#[must_use]
+pub fn ple_gate() -> Rule {
+    let pattern = template(|p| {
+        let key = p.rows("key", 4 * W);
+        let query = p.rows("query", 4 * W);
+        let value = p.rows("value", W);
+        let kf = elemwise::cast(&key, Dtype::F32);
+        p.name("kf", &kf);
+        let qf = elemwise::cast(&query, Dtype::F32);
+        p.name("qf", &qf);
+        let prod = elemwise::mul(&kf, &qf);
+        p.name("prod", &prod);
+        p.free("axis");
+        let dot = elemwise::reduce_sum(&prod, poem_ir::ReduceAxis::Head(W as u32));
+        p.name("dot", &dot);
+        let inv_sqrt_h = elemwise::fill(&dot, p.f32("inv_sqrt_h"));
+        p.name("inv_sqrt_h", &inv_sqrt_h);
+        let d = elemwise::mul(&dot, &inv_sqrt_h);
+        p.name("d", &d);
+        let eps = elemwise::fill(&dot, 1e-6);
+        p.name("eps", &eps);
+        let ad = elemwise::abs(&d);
+        p.name("ad", &ad);
+        let clamped = elemwise::max(&ad, &eps);
+        p.name("clamped", &clamped);
+        let mag = elemwise::unary(&clamped, poem_ir::UnaryOp::Sqrt);
+        p.name("mag", &mag);
+        let sd = elemwise::sign(&d);
+        p.name("sd", &sd);
+        let arg = elemwise::mul(&sd, &mag);
+        p.name("arg", &arg);
+        let g = elemwise::sigmoid(&arg);
+        p.name("g", &g);
+        p.free("width");
+        let cols = elemwise::iota(&key, 4 * W as u32);
+        p.name("cols", &cols);
+        let h_fill = elemwise::fill(&key, p.f32("h"));
+        p.name("h_fill", &h_fill);
+        let v_idx = elemwise::mod_(&cols, &h_fill);
+        p.name("v_idx", &v_idx);
+        let v_rep = elemwise::peer(&value, &v_idx);
+        p.name("v_rep", &v_rep);
+        let vf = elemwise::cast(&v_rep, Dtype::F32);
+        p.name("vf", &vf);
+        let out = elemwise::mul(&vf, &g);
+        p.name("out", &out);
+        let y = elemwise::cast(&out, Dtype::Bf16);
+        p.export("y", &y);
+    });
+    Rule::new("fused.ple_gate", [pattern])
 }
 
 #[must_use]

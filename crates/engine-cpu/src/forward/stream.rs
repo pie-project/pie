@@ -617,21 +617,6 @@ impl Run<'_> {
 
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
-            // `(x - bias) · scale`, a column each: a batch norm's statistics applied
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out,
-            } => {
-                let (xs, b, sc) = (self.floats(x)?, self.floats(bias)?, self.floats(scale)?);
-                let w = xs.width;
-                let out: Vec<f32> = (xs.v.iter().enumerate())
-                    .map(|(i, &v)| (v - b.v[i % w]) * sc.v[i % w])
-                    .collect();
-                let rows = xs.rows;
-                self.put(x_out, rows, out)
-            }
             Elemwise::Layernorm {
                 x,
                 weight,

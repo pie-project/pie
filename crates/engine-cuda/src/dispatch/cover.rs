@@ -1582,6 +1582,208 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.clamp" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: lo, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: hi, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let src = self.tensor(*x);
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::pointwise::clamp(self.ctx(), *lo, *hi, &mut dst)
+                        .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: lo, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: hi, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let src = self.tensor(*x);
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::pointwise::clamp_learned(
+                        self.ctx(),
+                        self.tensor(*lo),
+                        self.tensor(*hi),
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.standardize" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: bias, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: scale, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let src = self.tensor(*x);
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::norm::standardize(
+                        self.ctx(),
+                        self.tensor(*bias),
+                        self.tensor(*scale),
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            #[cfg(not(feature = "rocm"))]
+            "fused.snake" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: alpha, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Binary { y: beta, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let src = self.tensor(*x);
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::pointwise::snake(
+                        self.ctx(),
+                        self.tensor(*alpha),
+                        self.tensor(*beta),
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
+            "fused.ple_gate" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: key, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: query, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Peer { x: value, .. }),
+                        ..
+                    },
+                    _,
+                    _,
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let key_t = self.tensor(*key);
+                    let value_t = self.tensor(*value);
+                    let streams = key_t.width / value_t.width;
+                    kernels_cuda::elemwise::hc::ple_gate(
+                        self.ctx(),
+                        key_t,
+                        self.tensor(*query),
+                        value_t,
+                        streams,
+                        &mut self.tensor(*y),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.matmul_bias" => {
                 if let [
                     Node {

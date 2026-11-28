@@ -261,6 +261,175 @@ impl DispatchFused for Run<'_> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // Clamp (fixed / learned)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: lo, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: hi, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.clamp");
+            crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::clip::clamp(l.f(), *lo, *hi, x_v)?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: lo,
+                    op: poem_ir::BinaryOp::Max,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: hi,
+                    op: poem_ir::BinaryOp::Min,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.clamp");
+            crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(*x))?;
+                let lo_v = l.read(self.tensor(*lo))?;
+                let hi_v = l.read(self.tensor(*hi))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standardize
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: bias,
+                    op: poem_ir::BinaryOp::Sub,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Binary {
+                    y: scale,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.standardize");
+            crate::lower::lower(self.ctx(), |l| {
+                let bias_v = l.read(self.tensor(*bias))?;
+                let scale_v = l.read(self.tensor(*scale))?;
+                let out_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::norm::standardize(l.f(), bias_v, scale_v, out_v)?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // PleGate
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: key, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: query, .. }),
+                ..
+            },
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Peer { x: value, .. }),
+                ..
+            },
+            _,
+            _,
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.ple_gate");
+            let key_t = self.tensor(*key);
+            let value_t = self.tensor(*value);
+            let streams = key_t.width / value_t.width;
+            crate::lower::lower(self.ctx(), |l| {
+                let value_v = l.read(value_t)?;
+                let key_v = l.read(key_t)?;
+                let query_v = l.read(self.tensor(*query))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::hc::ple_gate(
+                    l.f(),
+                    key_v,
+                    query_v,
+                    value_v,
+                    streams,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // MatmulGlu: [Linear::Matmul, Linear::Glu]
         if let [
             poem_ir::Node {

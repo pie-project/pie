@@ -130,31 +130,6 @@ impl<B: Backend> Run<'_, B> {
                 )
             }
 
-            Elemwise::Clamp {
-                x,
-                x_out: _,
-                lo: None,
-                hi: None,
-                bounds: poem_ir::Bounds::Fixed { lo, hi, .. },
-                ..
-            } => kernels_slang::elemwise::pointwise::clamp(self.ctx, *lo, *hi, self.tensor(*x)),
-
-            Elemwise::Clamp {
-                x,
-                lo: Some(lo),
-                hi: Some(hi),
-                x_out: _,
-                bounds: poem_ir::Bounds::Learned,
-                ..
-            } => kernels_slang::elemwise::pointwise::clamp_learned(
-                self.ctx,
-                self.tensor(*lo),
-                self.tensor(*hi),
-                self.tensor(*x),
-            ),
-
-            // The forms no builder makes.
-            Elemwise::Clamp { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             Elemwise::Layernorm {
                 x,
                 eps,
@@ -325,17 +300,6 @@ impl<B: Backend> Run<'_, B> {
                 act: poem_ir::ActFn::Gelu { tanh },
                 ..
             } => kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
-            Elemwise::Snake {
-                x,
-                alpha,
-                beta,
-                x_out: _,
-            } => kernels_slang::elemwise::pointwise::snake(
-                self.ctx,
-                self.tensor(*x),
-                self.tensor(*alpha),
-                self.tensor(*beta),
-            ),
             Elemwise::RelativeBucketBias { .. }
             | Elemwise::Hadamard { .. }
             | Elemwise::GateSigmoidMul { heads: Some(_), .. } => {
@@ -368,20 +332,6 @@ impl<B: Backend> Run<'_, B> {
                 act: poem_ir::ActFn::Silu,
                 ..
             } => kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
-            Elemwise::PleGate {
-                key,
-                query,
-                value,
-                streams,
-                y,
-            } => kernels_slang::elemwise::hc::ple_gate(
-                self.ctx,
-                self.tensor(*key),
-                self.tensor(*query),
-                self.tensor(*value),
-                *streams,
-                self.tensor(*y),
-            ),
 
             // A scaleless gated norm runs on CUDA alone (Muse Spark's).
             Elemwise::RmsnormGated { weight: None, .. } => {
@@ -443,17 +393,6 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*out),
             ),
 
-            Elemwise::Standardize {
-                x,
-                bias,
-                scale,
-                x_out: _,
-            } => kernels_slang::elemwise::norm::standardize(
-                self.ctx,
-                self.tensor(*bias),
-                self.tensor(*scale),
-                self.tensor(*x),
-            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
