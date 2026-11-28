@@ -79,7 +79,11 @@ impl Moving {
                         att += 68.0 * f64::from(plan.seats);
                     }
                 }
-                let mut w = if split { att.max(mlp) } else { att + mlp };
+                let mut w = if split {
+                    (att + stamps(plan, "wa")).max(mlp + stamps(plan, "wm"))
+                } else {
+                    att + mlp + stamps(plan, "w")
+                };
                 if !split && run.attention {
                     w += 10.0 * f64::from(qh * entries);
                 }
@@ -90,6 +94,25 @@ impl Moving {
         let head = 4.0 * f64::from(p.head.vocab_rows) * hdc;
         Moving { weight, head }
     }
+}
+
+/// The bytes a weight kind's `TSTAMP:1` phase stamps take (`tdbg` and each stamp's code), as
+/// the links measure them: a layer's, by kernel set, and the rest. A `<kind>.TSTAMP` lever
+/// stands over `TSTAMP`.
+fn stamps(plan: &Plan, kind: &str) -> f64 {
+    let Ok(levers) = crate::compile::emit::params::Levers::parse(&plan.levers) else {
+        return 0.0;
+    };
+    let lever = |k: &str| levers.items.get(k).copied();
+    if lever(&format!("{kind}.TSTAMP")).or(lever("TSTAMP")) != Some(1) {
+        return 0.0;
+    }
+    let layer = match KernelSet::of_shape(&plan.shape) {
+        KernelSet::Own | KernelSet::Shared => 128.0,
+        KernelSet::Windows => 80.0,
+        KernelSet::Experts => 96.0,
+    };
+    64.0 + layer * f64::from(plan.partition.layers_per_unit)
 }
 
 /// A unit's GDN state words a weight PE (its layers' v dims a column) and its attention layers.
