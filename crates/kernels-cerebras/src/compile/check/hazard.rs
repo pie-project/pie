@@ -1400,7 +1400,7 @@ mod tests {
             own.extend(prog.source(n, s).map(|s| (format!("ops/{n}"), s)));
         }
         assert_eq!(late_inputs(&prog, &kinds, &own), Ok(Vec::new()));
-        let take = "kv_left -= 1;";
+        let take = "kv_at += 1;";
         for (_, s) in &mut own {
             *s = s.replace(take, &format!("fab.iqc(7, pe.rcfg[pe.RQ + 12]); {take}"));
         }

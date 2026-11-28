@@ -74,6 +74,10 @@ impl Moving {
                 if plan.seats > 1 {
                     let (gdn, nla) = seat_state(plan, unit);
                     att += f64::from(plan.seats - 1) * 4.0 * (gdn + nla * f64::from(qh));
+                    // a shared-KV unit's FIFO of the source's words, a pass's 17 a seat
+                    if unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. })) {
+                        att += 68.0 * f64::from(plan.seats);
+                    }
                 }
                 let mut w = if split { att.max(mlp) } else { att + mlp };
                 if !split && run.attention {
