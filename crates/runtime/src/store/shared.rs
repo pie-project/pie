@@ -1380,6 +1380,19 @@ impl SharedPool {
         &self.fixed
     }
 
+    pub(super) fn wait_records(&mut self, records: u64) {
+        for shape in &self.fixed {
+            // Reserve a waiter per record shape above the plain shape keys.
+            let waiter = u64::MAX - u64::from(shape.pool);
+            if records == 0 {
+                self.pool.unwait(waiter);
+            } else {
+                self.pool
+                    .wait(waiter, shape.pool, records * u64::from(shape.pieces));
+            }
+        }
+    }
+
     /// Whether the pool lays recurrent-state records: the model holds state.
     #[must_use]
     pub fn holds_records(&self) -> bool {

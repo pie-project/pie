@@ -348,6 +348,41 @@ fn hybrid_facts() -> ChunkFacts {
     facts
 }
 
+#[test]
+fn a_hybrid_waits_for_growth_for_its_whole_record() {
+    let mut facts = hybrid_facts();
+    let state = facts
+        .shapes
+        .iter_mut()
+        .find(|shape| shape.id == CONV)
+        .unwrap();
+    *state = shape(CONV, SlotKind::Fixed { pieces: 24 }, CHUNK);
+    facts.record_bytes = facts.ring_bytes() + 24 * CHUNK;
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let mut rs = RsStore::shared(&shared, None);
+    assert_eq!(rs.available().slots, 0);
+    rs.note_short_shared(RsUnits {
+        slots: 1,
+        ..RsUnits::default()
+    });
+
+    {
+        let mut pool = shared.lock().unwrap();
+        // There is room for the ring and commit-ahead cushion already.
+        // The recurrent pieces of the same record still need more chunks.
+        let goal = pool.walk_goal(facts.segments.max);
+        assert!(pool.grow_step(goal).is_some(), "the waiter needs to grow");
+        assert_eq!(
+            walk_segments(&mut pool, goal, 0, &mut FakeEngine::new()),
+            Retarget::Reached
+        );
+        assert!(pool.take_records(1).is_some(), "the whole record fits");
+    }
+
+    rs.note_short_shared(RsUnits::default());
+    assert!(!shared.lock().unwrap().pool().waiting());
+}
+
 /// A hybrid parks whole: its record (ring and state pieces), its rs list
 /// slots and its window-buffer slots each to host rows of their own shape,
 /// and back; an export names both buffers.
