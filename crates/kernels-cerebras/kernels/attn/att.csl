@@ -33,6 +33,7 @@ var vc = @zeros([NL * VCW + 1]u16);
 var kinv = @zeros([mx(NL * NE, 1)]f32);
 var mref = @zeros([mx(NL * Qh, 1)]f32); //-seats
 var wb = @zeros([SEATS]u16);   // each seat's window's first entry, learnt at its position 0 //+seats
+var wr = @zeros([SEATS]u16);   // and its first row: a window starts at any position //+seats
 var mrefs = @zeros([mx(SEATS * NL * Qh, 1)]f32);   // a reference a seat //+seats
 var mref: [*]f32 = &mrefs;   // the pass's seat's //+seats
 var ab = @zeros([if (ON) Qh * Dc + 2 * Dc + 2 + Qh else 1]f32);
@@ -70,19 +71,14 @@ fn mix(a: u16) void {
     @mov16(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{KCW} -> kc[1 + i] }), @as(i16, kb), u16), @as(u16, 0)); //-seats
     @mov16(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VCW} -> vc[1 + i] }), @as(i16, vb), u16), @as(u16, 0)); //-seats
     @fmovs(@set_dsd_length(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NE} -> kinv[i] }), @as(i16, a * NE), f32), NE), 0.0); //-seats
-  // (seats: pos is the seat's window's position; w0 its first entry, lp the seat's own position) //+seats
+  // (seats: pos is the seat's window's position; w0 / r0 its first entry and row) //+seats
   const st: u16 = @as(u16, (sw >> 17) & 63); //+seats
-  if (((sw >> 16) & 1) != 0) { wb[st] = e0; } //+seats
+  const reset = ((sw >> 16) & 1) != 0; //+seats
+  if (reset) { wb[st] = e0; wr[st] = pos % PYW; } //+seats
   const w0: u16 = wb[st]; //+seats
-  const lp: u16 = pos - w0 * PYW; //+seats
+  const r0: u16 = wr[st]; //+seats
   mref = @ptrcast([*]f32, &mrefs[st * NL * Qh]); //+seats
-  if (!idle and lp % PYW == 0) {   // the seat's next entry, empty before its rows write it //+seats
-    var dz: u16 = 0; //+seats
-    while (dz < Dc) : (dz += 1) { kc[1 + kb + dz * NE + e0] = 0; } //+seats
-    @mov16(@set_dsd_length(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{VCW} -> vc[1 + i] }), @as(i16, vb + e0 * (Dc + 1)), u16), Dc + 1), @as(u16, 0)); //+seats
-    kinv[a * NE + e0] = 0.0; //+seats
-  } //+seats
-  if (lp == 0) {   // a new sequence on the seat: its reference restarts //+seats
+  if (reset) {   // a new sequence on the seat: its reference restarts //+seats
     var hh: u16 = 0;
     while (hh < Qh) : (hh += 1) { mref[a * Qh + hh] = 0.0; }
   }
@@ -98,7 +94,10 @@ fn mix(a: u16) void {
   // live entries only: every row's live entries are below p / PYW + 1 (a row's one unwritten
   // entry scores 0 and adds 0: its ones column is 0)
   const NEl: u16 = if (pos / PYW + 1 < NE) pos / PYW + 1 else NE; //-seats
-  const NEl: u16 = if (lp / PYW + 1 < NE - w0) lp / PYW + 1 else NE - w0; //+seats
+  const NEl: u16 = if (e0 - w0 + 1 < NE - w0) e0 - w0 + 1 else NE - w0; //+seats
+  // (seats) entries scored -1e30: the first's rows before the window, the current's rows past the position //+seats
+  const m0: bool = !idle and pe.myrow < r0; //+seats
+  const m1: bool = !idle and pe.myrow > pos % PYW; //+seats
   const nsl: u16 = Qh * NEl + Qh + 1;
   var apass: u16 = 0;
   while (apass < 8) : (apass += 1) {
@@ -124,6 +123,8 @@ fn mix(a: u16) void {
         @fmuls(sh, sh, math.rsqrt(sx[Qh * NEl + h] / HDF + 1.0e-6));
       }
       @fsubs(sh, sh, mref[a * Qh + h]);
+      if (m0) { sx[h * NEl] = -1.0e30; } //+seats
+      if (m1 and e0 - w0 < NEl) { sx[h * NEl + e0 - w0] = -1.0e30; } //+seats
     }
     exp_v(@set_dsd_length(sx_d, Qh * NEl), Qh * NEl);
     // f16 probabilities clamped at the f16 max (-max(-p, -65504); SDK 2.10 has no @fmins)

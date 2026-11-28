@@ -8,7 +8,7 @@ param M: u16;
 
 var spos = @zeros([M]u32);   // host-written: each seat's position at the launch's first lap
 var spos_ptr: [*]u32 = &spos;
-var sbase = @zeros([M]u32);  // host-written: each seat's KV window's first position (rows aligned)
+var sbase = @zeros([M]u32);  // host-written: each seat's KV window's first position (any)
 var sbase_ptr: [*]u32 = &sbase;
 var seat: u16 = 0;           // the pass's seat and lap
 var lap: u32 = 0;

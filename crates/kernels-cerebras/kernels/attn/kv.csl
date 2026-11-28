@@ -84,7 +84,9 @@ var mref = @zeros([if (NC == 0) 1 else K * Qh]f32); //-seats
 var mrefs = @zeros([if (NC == 0) 1 else SEATS * K * Qh]f32);   // a reference a seat //+seats
 var mref: [*]f32 = &mrefs;   // the pass's seat's //+seats
 var wb = @zeros([SEATS]u16);   // each seat's window's first entry, learnt at its position 0 //+seats
+var wr = @zeros([SEATS]u16);   // and its first row: a window starts at any position //+seats
 var cw0: u16 = 0;   // the pass's seat's //+seats
+var cr0: u16 = 0; //+seats
 var crb: u16 = 0;   // (FIX) its sliding ring's first entry //+seats
 var pv = @zeros([NC1 * DcG]f32);      // the pending entry's raw v a cache
 var pks = @zeros([NC1]f32);           // its |k|^2, |v|^2 partials (this column's)
@@ -178,7 +180,8 @@ fn posq(pos: u32) void {
 fn cslot(c: u16, pos: u32) u16 {
   posq(pos);
   return if (cg(c)) q_ent else q_ent % NES; //-seats
-  return if (cg(c)) q_ent else (if (FIX) crb else cw0) + (q_ent - cw0) % NES;   // (seats: the seat's ring) //+seats
+  // (seats: the seat's ring; within its window, past a first entry it shares with the window before) //+seats
+  return if (cg(c)) q_ent else if (FIX) crb + (q_ent - cw0) % NES else if (cr0 == 0 or q_ent == cw0) cw0 + (q_ent - cw0) % NES else cw0 + 1 + (q_ent - cw0 - 1) % NES; //+seats
 }
 fn cache_reset(c: u16) void {
   var i: u16 = 0;
@@ -320,10 +323,11 @@ fn kv_take(pos: u32, s: u32) void {
   const st = @as(u16, (sw >> 17) & 63); //+seats
   const idle = ((sw >> 23) & 1) != 0;   // (a seat with no window: its KV no one's, unwritten) //+seats
   posq(p); //+seats
-  if (((sw >> 16) & 1) != 0) { wb[st] = q_ent; } //+seats
+  if (((sw >> 16) & 1) != 0) { wb[st] = q_ent; wr[st] = q_row; } //+seats
   cw0 = wb[st]; //+seats
+  cr0 = wr[st]; //+seats
   if (FIX) { crb = st * NES; } //+seats
-  if (!idle and q_row == 0) { cache_clear(1, q_ent); if (q_ent - cw0 < NES) { cache_clear(0, cslot(0, p)); } } //+seats
+  if (FIX and !idle and (q_row == 0 or ((sw >> 16) & 1) != 0) and q_ent - cw0 < NES) { cache_clear(0, cslot(0, p)); } //+seats
   if (!idle and q_row == pe.myrow) { //+seats
     cache_put(0, p, @ptrcast([*]f32, &kvb[0]), @ptrcast([*]f32, &kvb[DcS]), kvb[2 * DcS], kvb[2 * DcS + 1]); //+seats
     const g0 = 2 * DcS + 2;
@@ -385,11 +389,15 @@ fn attm(l: u16, comptime g: u16) void {
   const idle = ((sw >> 23) & 1) != 0;   // (a seat with no window: its KV unwritten) //+seats
   s_att = ab[QD + 2 * dc + Qh + 3];
   posq(pos);
-  if (reset) { wb[st] = q_ent; } //+seats
+  if (reset) { wb[st] = q_ent; wr[st] = q_row; } //+seats
   const w0: u16 = wb[st]; //+seats
+  const r0: u16 = wr[st]; //+seats
   cw0 = w0; //+seats
+  cr0 = r0; //+seats
   if (FIX) { crb = st * NES; } //+seats
-  const b0: u16 = if (FIX and !cg(c)) crb else w0;   // the cache's first entry of the seat's //+seats
+  // (a sliding ring in the window past its shared first entry, once it holds older entries only) //+seats
+  const wrap: bool = !cg(c) and !FIX and r0 > 0 and q_ent - w0 > NES; //+seats
+  const b0: u16 = if (FIX and !cg(c)) crb else if (wrap) w0 + 1 else w0;   // the cache's first entry of the seat's //+seats
   mref = @ptrcast([*]f32, &mrefs[st * K * Qh]); //+seats
   const mine = q_row == pe.myrow; //-seats
   const mine = !idle and q_row == pe.myrow; //+seats
@@ -399,7 +407,7 @@ fn attm(l: u16, comptime g: u16) void {
     var hh: u16 = 0;
     while (hh < Qh) : (hh += 1) { mref[l * Qh + hh] = 0.0; }
   }
-  if (!idle and SH == 0 and q_row == 0 and (cg(c) or q_ent - w0 < NES)) { cache_clear(c, cslot(c, pos)); } //+seats
+  if (FIX and !cg(c) and !idle and SH == 0 and (q_row == 0 or reset) and q_ent - w0 < NES) { cache_clear(c, cslot(c, pos)); } //+seats
   if (SH == 0 and mine) {
     cache_put(c, pos, @ptrcast([*]f32, &ab[QD]), @ptrcast([*]f32, &ab[QD + dc]), ab[QD + 2 * dc + 1 + Qh], ab[QD + 2 * dc + 2 + Qh]);
   }
@@ -410,7 +418,14 @@ fn attm(l: u16, comptime g: u16) void {
   const FR: bool = (RING == 1 and WIN == 0 and (if (g == 2) !isg(l) else g == 0)); //-seats
   const FR: bool = false;   // (seats: a seat's window's entries, never the whole ring) //+seats
   const nseen: u16 = if (eseen < @as(u32, ne)) @as(u16, eseen) else ne; //-seats
-  const nwe: u16 = if (cg(c)) ne - w0 else NES;   // (seats) the seat's entries: its window's, its ring's //+seats
+  const nwe: u16 = if (cg(c)) ne - w0 else if (!wrap and !FIX and r0 > 0) NES + 1 else NES;   // (seats) the seat's entries: its window's, its ring's //+seats
+  // (seats) entries scored -1e30: the first's rows before the window, the current's rows past the position //+seats
+  // (an entry's first use: the full cache's every entry, a ring's first round) //+seats
+  const first: bool = cg(c) or (if (FIX or r0 == 0) q_ent - w0 < NES else !wrap); //+seats
+  // (and, a ring of no WIN past its shared first entry, that entry's rows a ring's length back) //+seats
+  const m0: bool = !idle and first and (pe.myrow < r0 or (WIN == 0 and !cg(c) and !FIX and r0 > 0 and q_ent - w0 == NES and pe.myrow <= q_row)); //+seats
+  const m1: bool = !idle and first and pe.myrow > q_row; //+seats
+  const ic: u16 = if (cg(c)) q_ent - w0 else cslot(c, pos) - b0; //+seats
   const nseen: u16 = if (eseen < @as(u32, nwe)) @as(u16, eseen) else nwe; //+seats
   const NEl: u16 = if (FR) ne else nseen;
   const nsl: u16 = Qh * NEl + Qh + 2;
@@ -446,6 +461,8 @@ fn attm(l: u16, comptime g: u16) void {
       if (FR and nseen < ne) {   // unwritten entries score -1e30: they add exact zeros
         @fmovs(@set_dsd_length(@increment_dsd_offset(sx_d, @as(i16, h * NEl + nseen), f32), ne - nseen), -1.0e30);
       }
+      if (m0) { sx[h * NEl] = -1.0e30; } //+seats
+      if (m1 and ic < NEl) { sx[h * NEl + ic] = -1.0e30; } //+seats
     }
     if (WIN > 0 and !cg(c)) {   // entries out of the window (or unwritten) score -1e30
       const so = soff(c); //-seats

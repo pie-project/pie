@@ -72,7 +72,7 @@ pub struct SeatsHost {
     /// The positions the seats' shared KV pool holds (0: fixed windows, no `sbase`).
     #[serde(default)]
     pub pool: u32,
-    /// The pool's KV rows (a window's first position their multiple); 0: the unit's rows.
+    /// The pool's KV rows (its entries a row); 0: the unit's rows.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rows: u32,
     /// The per-layer-input storage columns, a launch's first lap's words the host's (`pls`).
@@ -252,7 +252,7 @@ impl HostLayout {
         })
     }
 
-    /// The rows a ring's windows start at a multiple of: its pool's KV rows (at least 1).
+    /// A ring's pool's KV rows (at least 1).
     #[must_use]
     pub fn pool_rows(&self) -> u32 {
         match self.seats.as_ref().map_or(0, |s| s.rows) {
