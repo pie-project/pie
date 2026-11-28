@@ -1,0 +1,25 @@
+[package]
+name = "comm"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Collective, P2P, host-collective, stage-scoped EP rendezvous, and MoE rebalance contracts for distributed Pie execution. Pure leaf crate with zero GPU SDK hard dependencies."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "comm"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

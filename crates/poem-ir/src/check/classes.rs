@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use crate::check::V;
 use crate::ops::{Attn, Conv, Fused, Gather, Ssm};
 use crate::{Def, Guard, Operands, Operation, Trace, ValueId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Class {
     pub words: Vec<u64>,
     pub live: Vec<u32>,
@@ -18,7 +20,7 @@ impl Class {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClassSet {
     words: Vec<u64>,
 }
@@ -72,7 +74,7 @@ impl ClassSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassTable {
     pub classes: Vec<Class>,
     pub node_mask: Vec<ClassSet>,

@@ -2,6 +2,7 @@ extern crate self as poem_ir;
 
 pub mod canon;
 pub mod check;
+pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod operands;
@@ -15,11 +16,12 @@ pub use check::classes::{
     Class, ClassSet, ClassTable, Fault as ClassFault, fact_width, resolve_classes,
 };
 pub use check::{Fault, check, checked};
+pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
 pub use fact::{Builtin, Fact, Facts, SwitchDecl};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, Conv, Elemwise, Fused,
+    ActFn, ActQuant, Attn, BinaryOp, Blocks, Bounds, Collective, CommId, Conv, Elemwise, Fused,
     GateActivation, GateHeads, Gather, GluAct, GridRule, IndexScore, Linear, ModulateForm,
     MropeForm, NormAxis, NormKind, NormNext, NormWeight, Operation, PixelOrder, RaggedMask,
     RegionRead, Relative, ResidualGate, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind,

@@ -328,6 +328,7 @@ impl Backend for CpuBackend {
             supports_peers: false,
             supports_taps: false,
             supports_vm_memory: true,
+            shard_layout: None,
         })
     }
 
@@ -706,6 +707,8 @@ mod tests {
                 handshake: ShardHandshake::default(),
                 coord: ShardCoord::default(),
                 request: load_req(trace),
+                comm: Default::default(),
+                global_analysis: None,
             })
             .expect("open");
 

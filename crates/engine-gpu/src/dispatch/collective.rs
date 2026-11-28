@@ -23,9 +23,11 @@ impl<B: GpuApi> Run<'_, B> {
                         .to_string(),
                 })
             }
-            Collective::AllReduce { buf, buf_out: _ } => band::all_reduce(self.ctx, t(*buf)),
-            Collective::AllGather { x, y } => band::all_gather(self.ctx, t(*x), t(*y)),
-            Collective::ReduceScatter { x, y } => band::reduce_scatter(self.ctx, t(*x), t(*y)),
+            Collective::AllReduce { buf, buf_out: _, .. } => band::all_reduce(self.ctx, t(*buf)),
+            Collective::AllGather { x, y, .. } => band::all_gather(self.ctx, t(*x), t(*y)),
+            Collective::ReduceScatter { x, y, .. } => band::reduce_scatter(self.ctx, t(*x), t(*y)),
+            Collective::Send { .. } => Err(kernels_slang::Error::Unsupported { op: "send" }),
+            Collective::Recv { .. } => Err(kernels_slang::Error::Unsupported { op: "recv" }),
             Collective::Dispatch { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: "dispatch" })
             }

@@ -1,0 +1,338 @@
+//! `crates/comm`: Collective, P2P, host-collective, stage-scoped EP rendezvous,
+//! and MoE rebalance contracts (Rev 7 §2.3, §3.4).
+//!
+//! Strictly acyclic leaf crate: depends only on `pie-poem-ir`, `serde`,
+//! and `thiserror`. Zero GPU SDK dependencies, `#![deny(unsafe_code)]`, and
+//! 100% `wasm32-unknown-unknown`-clean.
+
+pub mod rebalance;
+pub mod rendezvous;
+
+use std::collections::HashSet;
+
+use poem_ir::CommId;
+use serde::{Deserialize, Serialize};
+
+pub use rebalance::{ExpertExchanger, ExpertLoadSnapshot, ExpertMove, RebalancePlan};
+pub use rendezvous::{
+    EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous,
+};
+
+/// Errors returned by collective, P2P, rendezvous, and rebalance operations.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+pub enum CommError {
+    #[error("unknown communicator {0:?}")]
+    UnknownChannel(CommId),
+    #[error("rank {rank} is out of range for world size {world}")]
+    RankOutOfRange { rank: u32, world: u32 },
+    #[error("buffer size mismatch: expected {expected} bytes, got {actual}")]
+    SizeMismatch { expected: u64, actual: u64 },
+    #[error("invalid communicator configuration: {0}")]
+    InvalidConfig(String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("authentication error: {0}")]
+    Auth(String),
+    #[error("peer disconnected: {0}")]
+    Disconnected(String),
+    #[error("communicator timed out: {0}")]
+    Timeout(String),
+    #[error("unsupported collective operation: {0}")]
+    Unsupported(String),
+}
+
+pub type CommResult<T> = std::result::Result<T, CommError>;
+
+/// Role of a logical communicator channel in the 4D parallelism mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommGroupKind {
+    /// Intra-stage tensor-parallel collective group (`TP`).
+    Tp,
+    /// Point-to-point pipeline edge (`Stage src_stage -> Stage dst_stage`).
+    PpEdge { src_stage: u32, dst_stage: u32 },
+    /// Stage-scoped expert-parallel group (`EP` across DP-Attention ranks).
+    Ep { stage: u32 },
+    /// Device-resident `Stage P-1 -> Stage 0` control/token feedback channel
+    /// backing `ControlPlan::Overlay`.
+    OverlayFeedback,
+    /// Host-side lightweight coordination channel (EP rendezvous, rebalance, quorum).
+    HostCollective,
+}
+
+/// Transport backing a communicator channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommTransportKind {
+    /// Deterministic in-process channel (used by `backend-cpu` and loopback tests).
+    InProcess,
+    /// NVIDIA NCCL / NVLink / InfiniBand.
+    Nccl,
+    /// AMD RCCL.
+    Rccl,
+    /// NIXL RDMA / GPUDirect P2P transfer.
+    Nixl,
+    /// TCP / QUIC socket fallback for cross-node or heterogeneous PP edges.
+    Tcp,
+    /// Local POSIX shared memory / IPC ring.
+    Shm,
+}
+
+/// Optional authentication parameters for cross-node communicators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommAuth {
+    #[default]
+    None,
+    /// Pre-shared cluster secret identifier (secret material never rides wire JSON).
+    SharedSecret { token_id: String },
+    /// Mutual TLS peer certificate fingerprint.
+    Mtls { cert_fingerprint: String },
+}
+
+/// Addressable peer endpoint participating in a communicator channel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerEndpoint {
+    pub rank: u32,
+    pub node_id: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_ordinal: Option<u32>,
+}
+
+/// Configuration for one logical communicator identified by [`CommId`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommChannelConfig {
+    pub id: CommId,
+    pub kind: CommGroupKind,
+    pub transport: CommTransportKind,
+    pub world_size: u32,
+    pub local_rank: u32,
+    #[serde(default)]
+    pub peers: Vec<PeerEndpoint>,
+    #[serde(default)]
+    pub auth: CommAuth,
+}
+
+impl CommChannelConfig {
+    /// Validates basic structural invariants (`world_size > 0`, `local_rank < world_size`,
+    /// unique peer ranks within `0..world_size`).
+    pub fn validate(&self) -> CommResult<()> {
+        if self.world_size == 0 {
+            return Err(CommError::InvalidConfig(format!(
+                "channel {:?} has world_size == 0",
+                self.id
+            )));
+        }
+        if self.local_rank >= self.world_size {
+            return Err(CommError::RankOutOfRange {
+                rank: self.local_rank,
+                world: self.world_size,
+            });
+        }
+        let mut seen_ranks = HashSet::new();
+        for peer in &self.peers {
+            if peer.rank >= self.world_size {
+                return Err(CommError::RankOutOfRange {
+                    rank: peer.rank,
+                    world: self.world_size,
+                });
+            }
+            if !seen_ranks.insert(peer.rank) {
+                return Err(CommError::InvalidConfig(format!(
+                    "channel {:?} lists duplicate peer rank {}",
+                    self.id, peer.rank
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Full communicator table delivered to a shard during `Open(ShardLoadPlan)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommConfig {
+    #[serde(default)]
+    pub channels: Vec<CommChannelConfig>,
+}
+
+impl CommConfig {
+    /// Looks up a channel configuration by its [`CommId`].
+    #[must_use]
+    pub fn channel(&self, id: CommId) -> Option<&CommChannelConfig> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    /// Validates that every channel has a unique [`CommId`] and satisfies
+    /// [`CommChannelConfig::validate`].
+    pub fn validate(&self) -> CommResult<()> {
+        let mut ids = HashSet::new();
+        for ch in &self.channels {
+            if !ids.insert(ch.id) {
+                return Err(CommError::InvalidConfig(format!(
+                    "duplicate CommId {:?}",
+                    ch.id
+                )));
+            }
+            ch.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Elementwise reduction operator for collective `AllReduce` / `ReduceScatter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReduceOp {
+    Sum,
+    Max,
+    Min,
+}
+
+/// Value-only descriptor of a typed tensor slice exchanged over [`CollectiveBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TensorSliceDesc {
+    pub bytes: u64,
+    pub elements: u64,
+    pub dtype_bits: u32,
+}
+
+/// Device/shard-side collective and point-to-point backend contract keyed by [`CommId`].
+///
+/// Implementations wrap in-process channels (`backend-cpu`), NCCL/RCCL
+/// (`backend-cuda`), NIXL RDMA, or TCP/SHM links for cross-node/heterogeneous PP.
+pub trait CollectiveBackend: Send + Sync {
+    /// Returns the local rank within `comm`.
+    fn rank(&self, comm: CommId) -> CommResult<u32>;
+
+    /// Returns the world size of `comm`.
+    fn world_size(&self, comm: CommId) -> CommResult<u32>;
+
+    /// In-place `AllReduce` over a serialized/host-staged slice (used by CPU /
+    /// host-mediated transports; GPU backends also bind device buffers internally).
+    fn all_reduce_f32(&self, comm: CommId, op: ReduceOp, buf: &mut [f32]) -> CommResult<()>;
+
+    /// `AllGather` of fixed-size per-rank byte payloads into `out` (`world * send.len()`).
+    fn all_gather_bytes(&self, comm: CommId, send: &[u8], recv: &mut [u8]) -> CommResult<()>;
+
+    /// `ReduceScatter` over `f32` slices (`send.len() == world * recv.len()`).
+    fn reduce_scatter_f32(
+        &self,
+        comm: CommId,
+        op: ReduceOp,
+        send: &[f32],
+        recv: &mut [f32],
+    ) -> CommResult<()>;
+
+    /// Point-to-point `Send` of `payload` to `dst_rank` on `comm` with matching `tag`.
+    fn send_bytes(&self, comm: CommId, dst_rank: u32, tag: u32, payload: &[u8]) -> CommResult<()>;
+
+    /// Point-to-point `Recv` into `dst` from `src_rank` on `comm` with matching `tag`.
+    fn recv_bytes(&self, comm: CommId, src_rank: u32, tag: u32, dst: &mut [u8]) -> CommResult<()>;
+
+    /// Synchronizes all participants on `comm`.
+    fn barrier(&self, comm: CommId) -> CommResult<()>;
+}
+
+/// Lightweight host-side collective contract for control-plane coordination
+/// (stage-scoped EP rendezvous, bucket agreement, MoE load snapshots).
+pub trait HostCollective: Send + Sync {
+    fn all_reduce_u64(&self, comm: CommId, op: ReduceOp, value: u64) -> CommResult<u64>;
+    fn all_gather_u64(&self, comm: CommId, value: u64) -> CommResult<Vec<u64>>;
+    fn barrier(&self, comm: CommId) -> CommResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comm_config_validates_and_roundtrips() {
+        let cfg = CommConfig {
+            channels: vec![
+                CommChannelConfig {
+                    id: CommId::DEFAULT_TP,
+                    kind: CommGroupKind::Tp,
+                    transport: CommTransportKind::Nccl,
+                    world_size: 2,
+                    local_rank: 0,
+                    peers: vec![
+                        PeerEndpoint {
+                            rank: 0,
+                            node_id: "node-a".into(),
+                            address: "10.0.0.1:5000".into(),
+                            device_ordinal: Some(0),
+                        },
+                        PeerEndpoint {
+                            rank: 1,
+                            node_id: "node-a".into(),
+                            address: "10.0.0.1:5001".into(),
+                            device_ordinal: Some(1),
+                        },
+                    ],
+                    auth: CommAuth::SharedSecret {
+                        token_id: "cluster-k1".into(),
+                    },
+                },
+                CommChannelConfig {
+                    id: CommId(1),
+                    kind: CommGroupKind::PpEdge {
+                        src_stage: 0,
+                        dst_stage: 1,
+                    },
+                    transport: CommTransportKind::Tcp,
+                    world_size: 2,
+                    local_rank: 0,
+                    peers: Vec::new(),
+                    auth: CommAuth::None,
+                },
+            ],
+        };
+        cfg.validate().expect("valid comm config");
+        assert!(cfg.channel(CommId(1)).is_some());
+        assert!(cfg.channel(CommId(99)).is_none());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: CommConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn comm_config_rejects_duplicate_ids_and_bad_ranks() {
+        let bad_rank = CommConfig {
+            channels: vec![CommChannelConfig {
+                id: CommId(0),
+                kind: CommGroupKind::Tp,
+                transport: CommTransportKind::InProcess,
+                world_size: 2,
+                local_rank: 2,
+                peers: Vec::new(),
+                auth: CommAuth::None,
+            }],
+        };
+        assert!(matches!(
+            bad_rank.validate(),
+            Err(CommError::RankOutOfRange { rank: 2, world: 2 })
+        ));
+
+        let dup_id = CommConfig {
+            channels: vec![
+                CommChannelConfig {
+                    id: CommId(5),
+                    kind: CommGroupKind::Tp,
+                    transport: CommTransportKind::InProcess,
+                    world_size: 1,
+                    local_rank: 0,
+                    peers: Vec::new(),
+                    auth: CommAuth::None,
+                },
+                CommChannelConfig {
+                    id: CommId(5),
+                    kind: CommGroupKind::OverlayFeedback,
+                    transport: CommTransportKind::InProcess,
+                    world_size: 1,
+                    local_rank: 0,
+                    peers: Vec::new(),
+                    auth: CommAuth::None,
+                },
+            ],
+        };
+        assert!(matches!(dup_id.validate(), Err(CommError::InvalidConfig(_))));
+    }
+}

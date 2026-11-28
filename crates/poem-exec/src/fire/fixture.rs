@@ -157,7 +157,15 @@ impl Build {
     pub(crate) fn gather(&mut self, x: ValueId, width: u64, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act(width));
-        self.push(Collective::AllGather { x, y }.into(), guard);
+        self.push(
+            Collective::AllGather {
+                x,
+                y,
+                comm: poem_ir::CommId::DEFAULT_TP,
+            }
+            .into(),
+            guard,
+        );
         y
     }
 

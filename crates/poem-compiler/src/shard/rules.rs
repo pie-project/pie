@@ -573,6 +573,7 @@ fn shared_norm(
         .push(Operation::Collective(Collective::AllReduce {
             buf: ss,
             buf_out: summed,
+            comm: poem_ir::CommId::DEFAULT_TP,
         }));
     Ok(Operation::Elemwise(Elemwise::RmsnormBy {
         x,

@@ -393,9 +393,14 @@ impl Pass {
             Dist::Partial => Collective::AllReduce {
                 buf: v,
                 buf_out: out,
+                comm: poem_ir::CommId::DEFAULT_TP,
             },
             Dist::Split(blocks) if blocks.len() == 1 && dist.is_even(self.world) => {
-                Collective::AllGather { x: v, y: out }
+                Collective::AllGather {
+                    x: v,
+                    y: out,
+                    comm: poem_ir::CommId::DEFAULT_TP,
+                }
             }
             Dist::Split(blocks) => {
                 return Err(format!(

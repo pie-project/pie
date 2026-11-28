@@ -13,15 +13,17 @@ impl DispatchCollective for Run<'_> {
 impl Run<'_> {
     fn collective(&mut self, op: &Collective) -> Result<(), kernels_metal::Error> {
         match op {
-            Collective::AllReduce { buf, buf_out: _ } => {
+            Collective::AllReduce { buf, buf_out: _, .. } => {
                 collective::all_reduce(self.ctx(), self.tensor(*buf)?)
             }
-            Collective::AllGather { x, y } => {
+            Collective::AllGather { x, y, .. } => {
                 collective::all_gather(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
             }
-            Collective::ReduceScatter { x, y } => {
+            Collective::ReduceScatter { x, y, .. } => {
                 collective::reduce_scatter(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
             }
+            Collective::Send { .. } => Err(kernels_metal::Error::Unsupported { op: "send" }),
+            Collective::Recv { .. } => Err(kernels_metal::Error::Unsupported { op: "recv" }),
             Collective::Dispatch { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: "dispatch" })
             }

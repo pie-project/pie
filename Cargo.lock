@@ -749,6 +749,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "comm"
+version = "0.6.0"
+dependencies = [
+ "pie-poem-ir",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1762,6 +1772,7 @@ checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 name = "engine"
 version = "0.6.0"
 dependencies = [
+ "comm",
  "eta-compiler",
  "libc",
  "pie-eta-ir",
@@ -4376,6 +4387,7 @@ dependencies = [
  "pie-dtype",
  "pie-poem-ir-macros",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5680,6 +5692,7 @@ dependencies = [
 name = "shard"
 version = "0.6.0"
 dependencies = [
+ "comm",
  "engine",
  "pie-eta-ir",
  "pie-poem-ir",
@@ -5990,6 +6003,7 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1357,7 +1357,7 @@ impl Run<'_> {
         match *op {
             // A sum's terms added in rank order, so every rank lands the
             // same bits.
-            Collective::AllReduce { buf, buf_out } => {
+            Collective::AllReduce { buf, buf_out, .. } => {
                 let held = self.floats(buf)?;
                 let (rows, mine) = (held.rows, held.v.to_vec());
                 let all = group
@@ -1378,7 +1378,7 @@ impl Run<'_> {
                 self.put(buf_out, rows, sum)
             }
             // Each row the ranks' shares of it side by side, in rank order.
-            Collective::AllGather { x, y } => {
+            Collective::AllGather { x, y, .. } => {
                 let held = self.floats(x)?;
                 let (rows, width, mine) = (held.rows, held.width, held.v.to_vec());
                 let all = group

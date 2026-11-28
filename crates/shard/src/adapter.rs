@@ -822,6 +822,7 @@ impl Backend for EngineBackendAdapter {
             supports_peers,
             supports_taps,
             supports_vm_memory,
+            shard_layout: None,
         })
     }
 

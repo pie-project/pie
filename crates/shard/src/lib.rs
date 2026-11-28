@@ -3,6 +3,7 @@
 //! implementations and [`engine::Engine`] consumers.
 
 pub mod adapter;
+pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
 pub mod vm_pool;
@@ -433,6 +434,8 @@ impl Engine for Shard {
             handshake: ShardHandshake::default(),
             coord: ShardCoord::default(),
             request,
+            comm: comm::CommConfig::default(),
+            global_analysis: None,
         };
         let facts = self.open(plan)?;
         Ok(facts.loaded)
@@ -1299,6 +1302,7 @@ mod tests {
                 supports_peers: false,
                 supports_taps: false,
                 supports_vm_memory: false,
+                shard_layout: None,
             })
         }
 
@@ -1403,6 +1407,8 @@ mod tests {
             },
             coord: ShardCoord::default(),
             request: test_load_request(),
+            comm: comm::CommConfig::default(),
+            global_analysis: None,
         };
         assert!(shard.open(bad).is_err());
 
@@ -1411,6 +1417,8 @@ mod tests {
                 handshake: ShardHandshake::default(),
                 coord: ShardCoord::default(),
                 request: test_load_request(),
+                comm: comm::CommConfig::default(),
+                global_analysis: None,
             })
             .expect("open shard");
         assert_eq!(facts.kind, "cpu");

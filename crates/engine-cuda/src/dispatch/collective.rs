@@ -35,15 +35,23 @@ impl Run<'_> {
                 "the ranks' score rows lie in each capturing lane's reader, not in the arena, \
                  and this backend has no sum through the row tables yet",
             )),
-            Collective::AllReduce { buf, buf_out: _ } => {
+            Collective::AllReduce { buf, buf_out: _, .. } => {
                 collective::all_reduce(self.ctx(), &mut self.tensor(*buf))
             }
-            Collective::AllGather { x, y } => {
+            Collective::AllGather { x, y, .. } => {
                 collective::all_gather(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
-            Collective::ReduceScatter { x, y } => {
+            Collective::ReduceScatter { x, y, .. } => {
                 collective::reduce_scatter(self.ctx(), self.tensor(*x), &mut self.tensor(*y))
             }
+            Collective::Send { .. } => Err(backend(
+                "collective.send",
+                "pipeline P2P send requires Phase 2 distributed comm lowering",
+            )),
+            Collective::Recv { .. } => Err(backend(
+                "collective.recv",
+                "pipeline P2P recv requires Phase 2 distributed comm lowering",
+            )),
             Collective::Dispatch {
                 x,
                 routes,

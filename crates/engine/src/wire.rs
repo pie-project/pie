@@ -72,11 +72,199 @@ impl Default for ShardCoord {
     }
 }
 
-/// Identifier for a collective / P2P communication channel in `crates/comm`.
+impl ShardCoord {
+    /// Pipeline role of this shard's stage within `0..pp_size`.
+    #[must_use]
+    pub const fn pipeline_role(&self) -> PipelineRole {
+        PipelineRole::from_stage(self.pp_stage, self.pp_size)
+    }
+
+    /// True if this shard is the sole Eta/sampling owner for its replica
+    /// (`Stage P-1, TP Rank 0`, Rev 7 §2.3).
+    #[must_use]
+    pub const fn owns_eta(&self) -> bool {
+        self.pipeline_role().owns_eta() && self.tp_rank == 0
+    }
+}
+
+/// Canonical communicator and global port IDs frozen in `pie-poem-ir`.
+pub use poem_ir::{CommId, PortId};
+
+/// Explicit 4D parallelism dimensions (`--dp G --ep E --tp T --pp P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeshDims {
+    pub dp: u32,
+    pub ep: u32,
+    pub pp: u32,
+    pub tp: u32,
+}
+
+impl MeshDims {
+    pub const fn single() -> Self {
+        Self {
+            dp: 1,
+            ep: 1,
+            pp: 1,
+            tp: 1,
+        }
+    }
+
+    /// Number of shards participating in a single `ShardGroup` replica (`PP x TP`).
+    #[must_use]
+    pub const fn replica_shards(&self) -> u32 {
+        self.pp.saturating_mul(self.tp)
+    }
+
+    /// Total shards across all replicas and EP peers (`DP x EP x PP x TP`).
+    #[must_use]
+    pub const fn total_shards(&self) -> u32 {
+        self.dp
+            .saturating_mul(self.ep)
+            .saturating_mul(self.pp)
+            .saturating_mul(self.tp)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.dp == 0 || self.ep == 0 || self.pp == 0 || self.tp == 0 {
+            return Err(Error::Invalid(format!(
+                "MeshDims dimensions must all be >= 1, got {self:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MeshDims {
+    fn default() -> Self {
+        Self::single()
+    }
+}
+
+/// Role of a pipeline stage within a `P`-stage `ShardGroup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PipelineRole {
+    /// Single-stage pipeline (`P == 1`): receives inputs and owns Eta.
+    Solo,
+    /// First stage (`pp_stage == 0, P > 1`): receives inputs, sends activations downstream.
+    Head,
+    /// Middle stage (`0 < pp_stage < P-1`): receives upstream, sends downstream.
+    Interior,
+    /// Final stage (`pp_stage == P-1, P > 1`): receives upstream and owns Eta on Rank 0.
+    Tail,
+}
+
+impl PipelineRole {
+    #[must_use]
+    pub const fn from_stage(pp_stage: u32, pp_size: u32) -> Self {
+        if pp_size <= 1 {
+            Self::Solo
+        } else if pp_stage == 0 {
+            Self::Head
+        } else if pp_stage + 1 >= pp_size {
+            Self::Tail
+        } else {
+            Self::Interior
+        }
+    }
+
+    #[must_use]
+    pub const fn owns_eta(self) -> bool {
+        matches!(self, Self::Solo | Self::Tail)
+    }
+
+    #[must_use]
+    pub const fn receives_upstream(self) -> bool {
+        matches!(self, Self::Interior | Self::Tail)
+    }
+
+    #[must_use]
+    pub const fn sends_downstream(self) -> bool {
+        matches!(self, Self::Head | Self::Interior)
+    }
+}
+
+/// Micro-batch cohort identifier for `P`-quorum pipeline scheduling (`0..W`).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
-pub struct CommId(pub u32);
+pub struct CohortId(pub u32);
+
+/// Value-only addressable peer transfer endpoint for sharded P/D and Pool handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerTransferEndpoint {
+    pub shard_id: u32,
+    pub node_id: String,
+    pub address: String,
+    pub transport: comm::CommTransportKind,
+}
+
+/// Layer and shard assignment for one pipeline stage inside a [`ShardGroupPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageAssignment {
+    pub pp_stage: u32,
+    pub tp_size: u32,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    pub shard_ids: Vec<u32>,
+    pub backend_kind: String,
+}
+
+/// Complete declarative plan for one model replica (`1 Runtime Process = 1 ShardGroup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardGroupPlan {
+    pub replica_id: u32,
+    pub mesh: MeshDims,
+    pub stages: Vec<StageAssignment>,
+    /// Number of in-flight pipeline wave slots (`W >= mesh.pp`).
+    pub wave_depth: u32,
+    #[serde(default)]
+    pub comm: comm::CommConfig,
+}
+
+impl ShardGroupPlan {
+    pub fn validate(&self) -> Result<()> {
+        self.mesh.validate()?;
+        if self.stages.len() != self.mesh.pp as usize {
+            return Err(Error::Invalid(format!(
+                "ShardGroupPlan has {} stages, expected pp={}",
+                self.stages.len(),
+                self.mesh.pp
+            )));
+        }
+        if self.wave_depth < self.mesh.pp {
+            return Err(Error::Invalid(format!(
+                "ShardGroupPlan wave_depth ({}) must be >= pp ({})",
+                self.wave_depth, self.mesh.pp
+            )));
+        }
+        for (idx, stage) in self.stages.iter().enumerate() {
+            if stage.pp_stage != idx as u32 {
+                return Err(Error::Invalid(format!(
+                    "stage index mismatch: expected {idx}, got {}",
+                    stage.pp_stage
+                )));
+            }
+            if stage.tp_size == 0 || stage.shard_ids.len() != stage.tp_size as usize {
+                return Err(Error::Invalid(format!(
+                    "stage {} has {} shard_ids for tp_size={}",
+                    stage.pp_stage,
+                    stage.shard_ids.len(),
+                    stage.tp_size
+                )));
+            }
+            if stage.layer_end < stage.layer_start {
+                return Err(Error::Invalid(format!(
+                    "stage {} has inverted layer range {}..{}",
+                    stage.pp_stage, stage.layer_start, stage.layer_end
+                )));
+            }
+        }
+        self.comm
+            .validate()
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        Ok(())
+    }
+}
 
 /// Pipeline wave slot index (`0..W`) indexing per-shard `StepControl[wave_slot]` rings.
 #[derive(
@@ -107,6 +295,12 @@ pub struct ShardLoadPlan {
     pub handshake: ShardHandshake,
     pub coord: ShardCoord,
     pub request: LoadRequest,
+    /// Communicator channels (`TP`, `PP` edges, `EP`, `OverlayFeedback`) bound to this shard.
+    #[serde(default)]
+    pub comm: comm::CommConfig,
+    /// Frozen whole-model analysis (`ClassTable`, `Facts`, global `decoder_layers`, `PortRoute`s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_analysis: Option<poem_ir::GlobalAnalysis>,
 }
 
 /// Immutable post-load facts returned by value once from `Open(ShardLoadPlan)`.
@@ -136,6 +330,10 @@ pub struct ShardFacts {
     /// guest roles, and tiers behind the logical VM `Pin`/`Unpin` contract.
     #[serde(default)]
     pub supports_vm_memory: bool,
+    /// Immutable per-shard state layout descriptor published for direct P/D
+    /// resharding and Pool transfers (`state::reshard::plan`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_layout: Option<state::ShardLayout>,
 }
 
 /// Encodes `Vec<u32>` as a single little-endian byte buffer on binary formats
@@ -921,5 +1119,85 @@ mod tests {
         };
         assert!(!plan.is_device_lane(0));
         assert!(plan.is_device_lane(1));
+    }
+
+    #[test]
+    fn mesh_and_group_plan_contracts_validate_and_roundtrip() {
+        let dims = MeshDims {
+            dp: 2,
+            ep: 1,
+            pp: 3,
+            tp: 2,
+        };
+        dims.validate().unwrap();
+        assert_eq!(dims.replica_shards(), 6);
+        assert_eq!(dims.total_shards(), 12);
+
+        let coord_head = ShardCoord {
+            pp_stage: 0,
+            pp_size: 3,
+            tp_rank: 0,
+            tp_size: 2,
+            ..ShardCoord::default()
+        };
+        assert_eq!(coord_head.pipeline_role(), PipelineRole::Head);
+        assert!(!coord_head.owns_eta());
+
+        let coord_tail_r0 = ShardCoord {
+            pp_stage: 2,
+            pp_size: 3,
+            tp_rank: 0,
+            tp_size: 2,
+            ..ShardCoord::default()
+        };
+        assert_eq!(coord_tail_r0.pipeline_role(), PipelineRole::Tail);
+        assert!(coord_tail_r0.owns_eta());
+
+        let coord_tail_r1 = ShardCoord {
+            tp_rank: 1,
+            ..coord_tail_r0
+        };
+        assert!(!coord_tail_r1.owns_eta());
+
+        let plan = ShardGroupPlan {
+            replica_id: 0,
+            mesh: dims,
+            stages: vec![
+                StageAssignment {
+                    pp_stage: 0,
+                    tp_size: 2,
+                    layer_start: 0,
+                    layer_end: 10,
+                    shard_ids: vec![0, 1],
+                    backend_kind: "cuda".into(),
+                },
+                StageAssignment {
+                    pp_stage: 1,
+                    tp_size: 2,
+                    layer_start: 10,
+                    layer_end: 20,
+                    shard_ids: vec![2, 3],
+                    backend_kind: "cuda".into(),
+                },
+                StageAssignment {
+                    pp_stage: 2,
+                    tp_size: 2,
+                    layer_start: 20,
+                    layer_end: 32,
+                    shard_ids: vec![4, 5],
+                    backend_kind: "metal".into(),
+                },
+            ],
+            wave_depth: 3,
+            comm: comm::CommConfig::default(),
+        };
+        plan.validate().unwrap();
+        let json = serde_json::to_string(&plan).unwrap();
+        let back: ShardGroupPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, plan);
+
+        // Verify CommId in engine::wire is literally poem_ir::CommId.
+        let id: poem_ir::CommId = CommId::DEFAULT_TP;
+        assert_eq!(id, CommId(0));
     }
 }
