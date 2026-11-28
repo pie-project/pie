@@ -109,6 +109,7 @@ fn layer(a: u16) void {
         if (GATE == 1) { @fmuls(pe.uv(hh * Dc, Dc), pe.uv(hh * Dc, Dc), @increment_dsd_offset(gd, @as(i16, hh * Dc), f32)); }
       }
     }
+    if (((pe.tab[3] >> 23) & 1) != 0) { bad = 0.0; @fmovs(pe.uv(0, QD), 0.0); }   // (a seat of no window: a pass no one reads, its o zeros, never again) //+seats
     h = 0;
     while (h < Qh) : (h += 1) {
       const lh = pe.t[h * (Dc + 1) + Dc];

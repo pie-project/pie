@@ -212,6 +212,7 @@ fn layer(l: u16, pos: u32) void {
         @fmuls(pe.uv(h * Dc, Dc), pe.tv(h * (Dc + 1), Dc), ilh[h]);
       }
     }
+    if (((pe.tab[3] >> 23) & 1) != 0) { bad = 0.0; @fmovs(pe.uv(0, QD), 0.0); }   // (a seat of no window: a pass no one reads, its o zeros, never again) //+seats
     pe.u[QD] = bad;
     pe.mcast(QD + 1);
     h = 0;

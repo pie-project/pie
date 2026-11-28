@@ -131,6 +131,7 @@ fn attk(l: u16, comptime g: bool) void {
       ilh[h] = math.recip(lsum);
       @fmuls(pe.uv(h * dc, dc), pe.tv(h * (dc + 1), dc), ilh[h]);
     }
+    if (((pe.tab[3] >> 23) & 1) != 0) { bad = 0.0; @fmovs(pe.uv(0, QD), 0.0); }   // (a seat of no window: a pass no one reads, its o zeros, never again) //+seats
     h = 0;
     while (h < Qh) : (h += 1) {
       const lh = pe.t[h * (dc + 1) + dc];
