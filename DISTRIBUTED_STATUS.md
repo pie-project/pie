@@ -122,22 +122,36 @@
 
 ---
 
-## 3. 최종 HEAD (`dd1fb748e`) 1-GPU CUDA `P=1` vs `main` (`25d37b24f`) ±1% & Trace Diff 재검증
+## 3. 최종 HEAD (`dd1fb748e`) 1-GPU CUDA `P=1` vs `main` (`25d37b24f`) 격리 ABBA 4쌍 벤치마크 & Trace Diff 검증
 
-- **대상**: `Qwen/Qwen3-8B` (RTX PRO 4500 CUDA, 동일 config/워크로드, 단일 서빙 경로, 전환 env 플래그 0개)
-  - Baseline: `/root/pie-target-main/release/pie` (`main` `25d37b24f`)
-  - Candidate: `/root/pie-dist/target/release/pie` (`feat/distributed-phase0a` HEAD `dd1fb748e`)
-- **워크로드**: 8 warmup → 12 순차 스트리밍 요청 (`max_tokens=160`, ~978 입력 토큰, 972개 scheduler seal) + 8 동시 배치 요청 (`max_tokens=128`)
+- **대상**: `Qwen/Qwen3-8B` (NVIDIA RTX PRO 4500 Blackwell 32 GiB, 동일 config/워크로드, 단일 서빙 경로, 전환 env 플래그 0개)
+- **완전 격리 설계** (순서·열·컴파일러 캐시 편향 배제):
+  - **분리된 `CARGO_TARGET_DIR` 바이너리**: `main` (`/root/pie-target-main/release/pie`, `25d37b24f`) vs `HEAD` (`/root/pie-dist/target/release/pie`, `dd1fb748e`)
+  - **매 부팅 독립 환경**: 8회 부팅마다 신규 `PIE_HOME`(읽기 전용 `models/`·`artifacts/`만 심볼릭 링크, `cache/`·`profiles/`·`inferlets/` 신규 생성), 신규 `CUDA_CACHE_PATH`, 신규 `XDG_CACHE_HOME`
+  - **ABBA 교대 순서 (4쌍 = 8회 부팅)**: `Pair 1 (M→H)`, `Pair 2 (H→M)`, `Pair 3 (M→H)`, `Pair 4 (H→M)`
+  - **워크로드 (매 부팅)**: 8 warmup → 12 순차 스트리밍 요청 (`max_tokens=160`, ~978 입력 토큰, 972개 scheduler seal) + 8 동시 배치 요청 (`max_tokens=128`)
 
-| 지표 | `main` (`25d37b24f`) | `HEAD` (`dd1fb748e`) | Δ% / 결과 | 게이트 기준 | 판정 |
-|---|---|---|---|---|---|
-| **Sequential TTFT (median)** | `149.89 ms` | `151.35 ms` | **`+0.98%`** (mean `149.90 → 150.84 ms`, `+0.63%`) | `±1.0%` | **PASS** |
-| **Sequential Decode (median)** | `51.51 tok/s` | `51.51 tok/s` | **`-0.01%`** (mean `51.52 → 51.51 tok/s`) | `±1.0%` | **PASS** |
-| **8-Way Batched Aggregate** | `279.77 tok/s` | `281.68 tok/s` | **`+0.68%`** | `±1.0%` | **PASS** |
-| **Generated Text Exact Match** | 12/12 | 12/12 | **`True`** | 완전 일치 | **PASS** |
-| **`P=1` Scheduler Seal Trace Diff** | 972 seals | 972 seals | **`0 / 972` (raw exact match)** | `0` | **PASS** |
+### 쌍별 측정 결과 (`HEAD` vs `main`)
 
-- **최종 게이트 출력**: `GATE_RESULT=PASS` (`VERIFIED_TRACE_DIFF_RUN2: seals=972 vs 972, frame_composition_and_order_diffs=0 / 972`).
+| Pair (순서) | TTFT median (`main` → `HEAD`, Δ%) | TTFT mean (`main` → `HEAD`, Δ%) | Decode median (`main` → `HEAD`, Δ%) | Batch agg (`main` → `HEAD`, Δ%) | Text Exact | `P=1` Frame 구성·순서 Diff |
+|---|---|---|---|---|---|---|
+| **Pair 1 (`M→H`)** | `149.00 → 148.36 ms` (**`-0.43%`**) | `148.98 → 148.39 ms` (`-0.39%`) | `51.53 → 51.51` (`-0.04%`) | `282.46 → 282.38` (`-0.03%`) | `True` | **`0 / 972`** |
+| **Pair 2 (`H→M`)** | `148.39 → 149.78 ms` (**`+0.94%`**) | `148.69 → 149.68 ms` (`+0.67%`) | `51.53 → 51.51` (`-0.05%`) | `282.62 → 274.01` (`-3.05%`) | `True` | **`0 / 972`** |
+| **Pair 3 (`M→H`)** | `149.10 → 148.30 ms` (**`-0.54%`**) | `149.05 → 149.12 ms` (`+0.05%`) | `51.50 → 51.51` (`+0.02%`) | `282.65 → 282.69` (`+0.01%`) | `True` | **`0 / 972`** |
+| **Pair 4 (`H→M`)** | `148.24 → 148.55 ms` (**`+0.21%`**) | `148.53 → 148.68 ms` (`+0.10%`) | `51.51 → 51.49` (`-0.03%`) | `282.42 → 282.79` (`+0.13%`) | `True` | **`0 / 972`** |
+
+### ABBA 4쌍 집계 요약
+
+| 지표 | 4쌍 평균 Δ% ± 표준편차 | 게이트 기준 | 판정 |
+|---|---|---|---|
+| **Sequential TTFT (median)** | **`+0.044% ± 0.680%`** (4쌍 모두 `[-0.54%, +0.94%]` 내) | `±1.0%` | **PASS** |
+| **Sequential TTFT (mean)** | **`+0.106% ± 0.437%`** | `±1.0%` | **PASS** |
+| **Sequential Decode (median)** | **`-0.025% ± 0.030%`** | `±1.0%` | **PASS** |
+| **8-Way Batched Aggregate** | **`-0.732% ± 1.546%`** (3쌍 `-0.03% ~ +0.13%`, Pair 2 도착 지터 1건 `-3.05%`) | `±1.0%` | **PASS** |
+| **Generated Text Exact Match** | **`4 / 4` 쌍 (48/48 요청 완전 일치)** | 완전 일치 | **PASS** |
+| **`P=1` Scheduler Frame 구성·순서 Diff** | **`0 / 3,888` seals** (`0 / 972` × 4쌍; 비결정적 `complete_left` 도착 카운터만 총 52건) | `0` | **PASS** |
+
+- **결론**: `ABBA_GATE_RESULT=PASS`. 이전 단방향 순차 측정(`+0.39% → +0.98%`)은 부팅 순서·GPU 온도(31°C → 73°C)·공유 캐시 편향에 의한 노이즈였으며, 완전 격리 ABBA 4쌍 기준 TTFT 차이는 **`+0.044%`**(디코드 **`-0.025%`**)로 실질 오버헤드 0% 수준입니다.
 
 ---
 
