@@ -43,6 +43,12 @@ pub trait GatewayControl: Clone + Send + Sync + 'static {
     /// That worker's link to this gateway went: it holds nothing any more.
     fn forget_state(&self, worker: WorkerId) -> impl Future<Output = Result<()>> + Send;
 
+    /// Immediately deregisters a dead worker (triggering atomic `EpGroup`
+    /// withdrawal on the controller when coupled).
+    fn deregister_worker(&self, _worker: WorkerId) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Which controller this link reaches: a new one after it was dialed
     /// again, which has heard nothing of this gateway's processes.
     fn generation(&self) -> u64 {
@@ -56,6 +62,7 @@ pub(crate) trait DirectorySink: Send + Sync {
     fn report_state(&self, worker: WorkerId, report: StateReport)
     -> BoxFuture<'static, Result<()>>;
     fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
+    fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>>;
 }
 
 impl<C: GatewayControl> DirectorySink for C {
@@ -71,6 +78,11 @@ impl<C: GatewayControl> DirectorySink for C {
     fn forget_state(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
         let control = self.clone();
         Box::pin(async move { GatewayControl::forget_state(&control, worker).await })
+    }
+
+    fn deregister_worker(&self, worker: WorkerId) -> BoxFuture<'static, Result<()>> {
+        let control = self.clone();
+        Box::pin(async move { GatewayControl::deregister_worker(&control, worker).await })
     }
 }
 
@@ -146,6 +158,13 @@ impl GatewayControl for ControllerLink {
     async fn forget_state(&self, worker: WorkerId) -> Result<()> {
         self.call("forget_state", |c, ctx| async move {
             c.forget_state(ctx, worker).await
+        })
+        .await
+    }
+
+    async fn deregister_worker(&self, worker: WorkerId) -> Result<()> {
+        self.call("deregister_worker", |c, ctx| async move {
+            c.deregister_worker(ctx, worker).await
         })
         .await
     }

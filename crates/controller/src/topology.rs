@@ -1,4 +1,4 @@
-use fabric::control::{GatewayEndpoint, Neighbors, RoutableWorker, RoutingTable};
+use fabric::control::{GatewayEndpoint, Health, Neighbors, RoutableWorker, RoutingTable};
 use ids::WorkerId;
 
 use crate::state::Cluster;
@@ -28,18 +28,25 @@ pub fn reassign(cluster: &Cluster) -> (Topology, RoutingTable) {
         gateways: gateway_roster(cluster),
     };
 
+    let healthy_ep = cluster.healthy_ep_groups();
     let mut workers: Vec<RoutableWorker> = cluster
         .workers
         .iter()
-        .map(|(&id, w)| RoutableWorker {
-            id,
-            addr: w.addr.clone(),
-            role: w.role,
-            model: w.model.clone(),
-            engine: w.engine.clone(),
-            health: w.health,
-            coarse_load: w.load,
-            ep_group: w.ep_group,
+        .map(|(&id, w)| {
+            let health = match w.ep_group {
+                Some(ep) if !healthy_ep.contains(&ep.group) => Health::Unreachable,
+                _ => w.health,
+            };
+            RoutableWorker {
+                id,
+                addr: w.addr.clone(),
+                role: w.role,
+                model: w.model.clone(),
+                engine: w.engine.clone(),
+                health,
+                coarse_load: w.load,
+                ep_group: w.ep_group,
+            }
         })
         .collect();
     workers.sort_unstable_by_key(|r| r.id.0);

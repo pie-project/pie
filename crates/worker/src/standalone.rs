@@ -95,6 +95,11 @@ impl gateway::GatewayControl for EmbeddedControl {
         self.0.forget_state(worker);
         Ok(())
     }
+
+    async fn deregister_worker(&self, worker: WorkerId) -> Result<()> {
+        self.0.deregister_worker(worker).await;
+        Ok(())
+    }
 }
 
 /// Swaps both planes' policies of a `pie serve` process.

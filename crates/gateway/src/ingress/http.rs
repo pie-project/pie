@@ -33,11 +33,19 @@ pub async fn generate(
         }
     };
 
+    let want_model = headers
+        .get("x-pie-model")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let turn = TurnInput {
         message: payload,
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
+        want_model,
     };
 
     let (handle, rx) = match state.sessions.create(ident, turn).await {

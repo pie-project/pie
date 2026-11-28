@@ -34,6 +34,8 @@ pub struct TurnInput {
     /// How a launch goes on after output it has sent, if it can: then it
     /// can be moved once running.
     pub resume: Option<Resume>,
+    /// Target model filter (`None` matches any healthy decode worker).
+    pub want_model: Option<String>,
 }
 
 /// Given each `message` a launch emits, in order, the input that launches
@@ -280,7 +282,7 @@ impl Inner {
             message: input.message,
             cluster_props: Default::default(),
             executors: Vec::new(),
-            want_model: None,
+            want_model: input.want_model,
         };
 
         if let Err(refusal) = self
@@ -391,7 +393,7 @@ impl Inner {
                 message: input.message.clone(),
                 cluster_props: Default::default(),
                 executors: Vec::new(),
-                want_model: None,
+                want_model: input.want_model.clone(),
             };
             let (tx, rx) = mpsc::channel(self.pipe_cap);
             self.turns.lock().unwrap().insert(
@@ -1179,6 +1181,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1191,6 +1194,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1296,6 +1300,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 

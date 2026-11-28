@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use fabric::control::{Health, Role, RoutingTable};
+use fabric::control::{EpGroupId, Health, Role, RoutingTable};
 use ids::WorkerId;
 use tokio::sync::watch;
 use fabric::gateway::{Accepted, Request};
@@ -83,7 +83,16 @@ impl RoutingHandle {
 
     /// The eligible workers, in the table's order.
     pub fn select_worker(&self) -> Vec<WorkerId> {
-        select_candidates(&self.routing.borrow(), &self.connected.borrow(), None)
+        self.select_worker_for(None)
+    }
+
+    /// The eligible workers matching `want_model` (if specified), in the table's order.
+    pub fn select_worker_for(&self, want_model: Option<&str>) -> Vec<WorkerId> {
+        select_candidates(
+            &self.routing.borrow(),
+            &self.connected.borrow(),
+            want_model,
+        )
     }
 
     /// Tries the eligible workers in order, `preferred` first when it is
@@ -96,7 +105,7 @@ impl RoutingHandle {
         pinned: Option<WorkerId>,
     ) -> Result<Dispatched, RouteError> {
         let candidates = {
-            let mut candidates = self.select_worker();
+            let mut candidates = self.select_worker_for(req.want_model.as_deref());
             if let Some(at) = preferred.and_then(|p| candidates.iter().position(|&w| w == p)) {
                 let worker = candidates.remove(at);
                 candidates.insert(0, worker);
@@ -133,12 +142,39 @@ impl RoutingHandle {
 }
 
 /// The healthy, linked decode workers (of `want_model`, when named), in the
-/// table's order.
+/// table's order. Coupled `--ep` groups are routed atomically: if any rank of
+/// an `EpGroupId` is unhealthy or disconnected from this gateway, every rank
+/// in that group is excluded immediately.
 fn select_candidates(
     table: &RoutingTable,
     connected: &HashSet<WorkerId>,
     want_model: Option<&str>,
 ) -> Vec<WorkerId> {
+    let mut ep_groups: HashMap<EpGroupId, (u32, HashSet<u32>, bool)> = HashMap::new();
+    for w in &table.workers {
+        let Some(ep) = w.ep_group else {
+            continue;
+        };
+        let entry = ep_groups
+            .entry(ep.group)
+            .or_insert_with(|| (ep.ep_size, HashSet::new(), true));
+        if ep.ep_size == 0 || ep.ep_rank >= ep.ep_size || ep.ep_size != entry.0 {
+            entry.2 = false;
+            continue;
+        }
+        if w.health == Health::Healthy && connected.contains(&w.id) {
+            entry.1.insert(ep.ep_rank);
+        } else {
+            entry.2 = false;
+        }
+    }
+    let healthy_ep_groups: HashSet<EpGroupId> = ep_groups
+        .into_iter()
+        .filter_map(|(group, (ep_size, ranks, ok))| {
+            (ok && ep_size > 0 && ranks.len() == ep_size as usize).then_some(group)
+        })
+        .collect();
+
     table
         .workers
         .iter()
@@ -146,6 +182,7 @@ fn select_candidates(
         .filter(|w| w.role == Role::Decode)
         .filter(|w| connected.contains(&w.id))
         .filter(|w| want_model.is_none_or(|m| w.model == m))
+        .filter(|w| w.ep_group.is_none_or(|ep| healthy_ep_groups.contains(&ep.group)))
         .map(|w| w.id)
         .collect()
 }

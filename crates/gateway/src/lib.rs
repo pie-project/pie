@@ -325,7 +325,8 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
     let routing_rx = control.routing_watch();
 
     let sink: Arc<dyn controller::DirectorySink> = Arc::new(control.clone());
-    let workers = WorkerRegistry::with_directory(Some(sink), control.directory_watch());
+    let workers =
+        WorkerRegistry::with_directory(Some(sink), control.directory_watch(), routing_rx.clone());
     let routing = RoutingHandle::new(routing_rx, workers.connected_watch());
     // This gateway's id, once registered: the cluster policies name its
     // processes by it.

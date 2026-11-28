@@ -298,6 +298,7 @@ struct Launch {
     input: Value,
     props: Props,
     session: Option<String>,
+    want_model: Option<String>,
     /// What the client has been sent, across every run of the request.
     kept: Arc<Mutex<Kept>>,
 }
@@ -340,6 +341,7 @@ impl Launch {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: Some(resume),
+            want_model: self.want_model.clone(),
         };
         self.state
             .sessions
@@ -389,6 +391,25 @@ impl Kept {
     }
 }
 
+/// Extracts the explicit target model from an OpenAI/Anthropic/Gemini request.
+/// Generic placeholders (`"pie"`, `"default"`, or empty) return `None` so
+/// single-model clients keep working without knowing the exact artifact id.
+fn extract_want_model(path: &str, body: &Value) -> Option<String> {
+    let raw = body
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            path.strip_prefix("/v1beta/models/")
+                .map(|rest| rest.split(':').next().unwrap_or(rest))
+        })?
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("pie") || raw.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
 /// Relay one request to `inferlet` and answer with what it emits. The
 /// session handle lives as long as the response does: dropping it cancels
 /// the turn, which is what a client going away mid-stream does.
@@ -410,6 +431,7 @@ async fn relay(
     };
     let mut props = props(&headers, &body);
     state_prompt(uri.path(), &body, &mut props);
+    let want_model = extract_want_model(uri.path(), &body);
     let launch = Launch {
         state,
         identity: identity(&headers),
@@ -429,6 +451,7 @@ async fn relay(
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        want_model,
         kept: Arc::default(),
     };
     let (mut handle, mut rx) = match launch.start(None).await {
@@ -664,6 +687,7 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
+        want_model: None,
     };
     let (_handle, mut rx) = match state.sessions.create(identity(&headers), turn).await {
         Ok(pair) => pair,

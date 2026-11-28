@@ -347,6 +347,7 @@ fn into_turn(payload: ClientMessage) -> TurnInput {
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
+        want_model: None,
     }
 }
 

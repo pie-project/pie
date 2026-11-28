@@ -57,6 +57,7 @@ struct RegistryInner {
     /// controller's directory. None: no controller, and they go nowhere.
     sink: Option<Arc<dyn crate::controller::DirectorySink>>,
     directory: watch::Receiver<fabric::control::DirectoryView>,
+    routing: watch::Receiver<fabric::control::RoutingTable>,
     /// The workers whose reports came through this gateway.
     relayed: std::sync::Mutex<HashSet<WorkerId>>,
 }
@@ -64,7 +65,16 @@ struct RegistryInner {
 impl WorkerRegistry {
     /// A registry that reads an empty directory and passes no report on.
     pub fn new() -> Self {
-        Self::with_directory(None, watch::channel(Default::default()).1)
+        Self::with_directory(
+            None,
+            watch::channel(Default::default()).1,
+            watch::channel(fabric::control::RoutingTable {
+                epoch: 0,
+                workers: Vec::new(),
+                author: None,
+            })
+            .1,
+        )
     }
 
     /// A registry that reads the controller's directory from `directory`
@@ -72,6 +82,7 @@ impl WorkerRegistry {
     pub(crate) fn with_directory(
         sink: Option<Arc<dyn crate::controller::DirectorySink>>,
         directory: watch::Receiver<fabric::control::DirectoryView>,
+        routing: watch::Receiver<fabric::control::RoutingTable>,
     ) -> Self {
         let (connected_tx, _rx) = watch::channel(Arc::new(HashSet::new()));
         Self {
@@ -80,6 +91,7 @@ impl WorkerRegistry {
                 connected_tx,
                 sink,
                 directory,
+                routing,
                 relayed: Default::default(),
             }),
         }
@@ -138,6 +150,23 @@ impl WorkerRegistry {
             tokio::spawn(async move {
                 if let Err(error) = sink.forget_state(id).await {
                     tracing::warn!(worker = %id, error = %format!("{error:#}"), "the controller did not hear a pool go");
+                }
+            });
+        }
+        // If the disconnected worker belongs to a coupled `--ep` group, notify
+        // the controller immediately so the entire `EpGroup` is withdrawn
+        // atomically without waiting for heartbeat timeout.
+        let is_ep_member = self
+            .inner
+            .routing
+            .borrow()
+            .workers
+            .iter()
+            .any(|w| w.id == id && w.ep_group.is_some());
+        if is_ep_member && let Some(sink) = self.inner.sink.clone() {
+            tokio::spawn(async move {
+                if let Err(error) = sink.deregister_worker(id).await {
+                    tracing::warn!(worker = %id, error = %format!("{error:#}"), "failed to deregister dropped EP rank on controller");
                 }
             });
         }
