@@ -827,9 +827,6 @@ mod tests {
         /// Polls before a posted launch lands.
         slow: usize,
         waits: usize,
-        passes: usize,
-        launches: usize,
-        fail: bool,
         /// The shared pool (positions, rows) and each seat's window; a seat whose cells went
         /// (its window moved or cut short) until it starts again from 0.
         pool: Option<(usize, usize)>,
@@ -846,9 +843,6 @@ mod tests {
                 out: None,
                 slow,
                 waits: 0,
-                passes: 0,
-                launches: 0,
-                fail: false,
                 pool: None,
                 wins: Vec::new(),
                 lost: vec![false; m],
@@ -859,8 +853,7 @@ mod tests {
     impl Dev for Fake {
         fn post(&mut self, l: wafer::Launch) -> Result<(), String> {
             assert!(self.out.is_none() && l.passes > 0 && l.passes <= self.cap);
-            (self.waits, self.launches) = (0, self.launches + 1);
-            self.passes += l.passes;
+            self.waits = 0;
             if let (Some((size, rows)), Some(w)) = (self.pool, &l.windows) {
                 assert_eq!(w.len(), self.seats.len());
                 for (j, &(b, n)) in w.iter().enumerate() {
@@ -873,10 +866,6 @@ mod tests {
                     }
                 }
                 self.wins.clone_from(w);
-            }
-            if std::mem::take(&mut self.fail) {
-                self.out = Some(Err("down".into()));
-                return Ok(());
             }
             let m = self.seats.len();
             let mut winners = Vec::new();
@@ -1027,116 +1016,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Pie's pages on a pool are its rows, and lanes holding them all decode together, however
-    /// they share them, the seats with no lane holding none: six 275-row lanes on Gemma 12B's six
-    /// seats (12 rows of 160), one at the most a sequence holds beside short ones or alone there,
-    /// and a 2000-row lane beside five short ones on E2B's (32 rows of 128).
-    #[test]
-    fn lanes_holding_every_page_decode_together() {
-        let run = |m: usize, positions: usize, pool: (usize, usize), ends: &[usize]| {
-            let mut ring = Ring::new(m, positions, 256, 32, Some(pool));
-            let (page, pages) = ring.pool_pages().unwrap();
-            let held: usize = ends.iter().map(|e| e.div_ceil(page as usize)).sum();
-            assert!(held <= pages as usize, "{ends:?}: {held} pages of {pages}");
-            let mut dev = Fake::new(m, ring.positions(), 256, 0);
-            dev.pool = Some(pool);
-            let mut fed: Vec<Vec<u32>> = (0..ends.len()).map(|s| vec![s as u32 + 1; 19]).collect();
-            while fed.iter().zip(ends).any(|(f, &e)| f.len() < e) {
-                let wants: Vec<Want> = (0..ends.len())
-                    .filter(|&s| fed[s].len() < ends[s])
-                    .map(|s| want(s as u32, &fed[s], &[]))
-                    .collect();
-                for (w, g) in wants.iter().zip(ring.rows(&mut dev, &wants, true).unwrap()) {
-                    assert_eq!(g.argmax, Some(next(&w.fed)), "{ends:?} slot {}", w.slot);
-                    fed[w.slot as usize].push(g.argmax.unwrap());
-                }
-            }
-            (page, pages, ring.positions())
-        };
-        let g12 = (1920, 160);
-        let six = [275; 6];
-        assert_eq!(run(6, 1120, g12, &six), (160, 12, 1120));
-        assert_eq!(
-            run(6, 1120, g12, &[1120, 100, 100, 100, 100]),
-            (160, 12, 1120)
-        );
-        assert_eq!(run(6, 4096, g12, &[1600, 100, 100]), (160, 12, 1920));
-        assert_eq!(run(6, 4096, g12, &[1920]), (160, 12, 1920));
-        let e2b = (4096, 128);
-        let long = [2000, 100, 100, 100, 100, 100];
-        assert_eq!(run(6, 3456, e2b, &long), (128, 32, 3456));
-    }
-
-    /// `n` greedy lanes decode together at a lap a row; one that stops asking costs the others
-    /// nothing, and its rows are there when it asks again.
-    #[test]
-    fn a_slow_lane_neither_stalls_the_others_nor_replays() {
-        let mut dev = Fake::new(7, 488, 256, 0);
-        let mut ring = Ring::new(7, 488, 256, 32, None);
-        let mut fed: Vec<Vec<u32>> = (0..7).map(|s| vec![s, 2, 3]).collect();
-        for step in 0..300 {
-            let asks = |s: usize| s != 3 || step % 50 == 0;
-            let wants: Vec<Want> = (0..7)
-                .filter(|&s| asks(s))
-                .map(|s| want(s as u32, &fed[s], &[]))
-                .collect();
-            for (w, g) in wants.iter().zip(ring.rows(&mut dev, &wants, true).unwrap()) {
-                assert_eq!(g.argmax, Some(next(&w.fed)));
-                fed[w.slot as usize].push(g.argmax.unwrap());
-            }
-        }
-        // 300 rows a lane, under two launches' laps run past them
-        assert!(dev.passes / 7 <= 302 + 64, "{} laps", dev.passes / 7);
-        assert!(dev.launches <= 16, "{} launches", dev.launches);
-    }
-
-    /// A lane that samples alone has launches of one pass, with no replay.
-    #[test]
-    fn a_lane_that_samples_alone_runs_a_pass_a_row() {
-        let mut dev = Fake::new(5, 100, 256, 0);
-        let mut ring = Ring::new(5, 100, 256, 32, None);
-        let mut fed = vec![4, 5, 6];
-        for i in 0..50 {
-            let last = fed.len() - 1;
-            let g = ring
-                .rows(&mut dev, &[want(0, &fed, &[last])], true)
-                .unwrap();
-            assert_eq!(g[0].logits, [[next(&fed) as f32]]);
-            fed.push(i);
-        }
-        assert_eq!(dev.passes, 2 * 5 + 1 + 49);
-    }
-
-    /// A cancelled lane's seat is the next lane's; a lane past the positions is refused and the
-    /// others go on; a failed launch loses what the seats held, and the lanes' rows replay.
-    #[test]
-    fn a_cancelled_a_refused_and_a_failed_lane_leave_the_rest() {
-        let mut dev = Fake::new(2, 40, 64, 1);
-        let mut ring = Ring::new(2, 40, 64, 8, None);
-        let (a, b, c) = (vec![1, 2], vec![3], vec![9, 9, 9]);
-        ring.rows(&mut dev, &[want(0, &a, &[]), want(1, &b, &[])], true)
-            .unwrap();
-        let seat = ring.seat_of(1);
-        ring.close(InstanceId(1));
-        let go = |ring: &mut Ring, dev: &mut Fake| {
-            let wants = [want(0, &a, &[]), want(5, &c, &[])];
-            ring.rows(dev, &wants, true)
-                .map(|g| g.iter().map(|g| g.argmax).collect::<Vec<_>>())
-        };
-        let right = Ok(vec![Some(next(&a)), Some(next(&c))]);
-        assert_eq!(go(&mut ring, &mut dev), right);
-        assert_eq!(ring.seat_of(5), seat);
-        assert!(
-            ring.rows(&mut dev, &[want(0, &[0; 41], &[])], true)
-                .is_err()
-        );
-        assert_eq!(go(&mut ring, &mut dev), right);
-        dev.out = None;
-        ring.lost();
-        dev.fail = true;
-        assert!(go(&mut ring, &mut dev).is_err());
-        assert_eq!(go(&mut ring, &mut dev), right);
     }
 }

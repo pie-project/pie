@@ -93,7 +93,10 @@ impl Pool {
 
     /// A page's bytes: a token's, or the pages' share of the guest room where more.
     fn page_bytes(&self) -> u64 {
-        let tokens = self.kv_pages.saturating_mul(u64::from(self.page_size)).max(1);
+        let tokens = self
+            .kv_pages
+            .saturating_mul(u64::from(self.page_size))
+            .max(1);
         u64::from(self.page_size) * TOKEN_BYTES.max(GUEST_ROOM.div_ceil(tokens))
     }
 

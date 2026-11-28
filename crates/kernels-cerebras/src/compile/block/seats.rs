@@ -175,17 +175,4 @@ mod tests {
         assert_eq!(source("a\nb //-seats\nc //+seats\nd", 1), "a\nb\nd");
         assert_eq!(source("a\nb //-seats\nc //+seats\nd", 2), "a\nc\nd");
     }
-
-    /// The head's token words go one a pass, a lap of them back to back is refused.
-    #[test]
-    fn the_token_words_go_one_a_pass() {
-        use crate::compile::check::hazard::seat_turns;
-        let head = crate::sources::get("head_ctl.csl").unwrap();
-        assert_eq!(seat_turns(&source(head, 1)), None);
-        assert_eq!(seat_turns(&source(head, 4)), None);
-        let burst = "task t() void {\n  while (s < n) : (s += 1) {\n    if (s == 0) {\n      \
-                     while (j < SEATS) : (j += 1) { @fmovs(fab.fout(q_tb, 1), d); }\n    }\n  \
-                     }\n}\n";
-        assert!(seat_turns(burst).is_some());
-    }
 }

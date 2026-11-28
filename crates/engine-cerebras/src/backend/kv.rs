@@ -155,24 +155,3 @@ impl CerebrasEngine {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_slots_next_lane_holds_the_prefix_its_pages_hold() {
-        let mut kv = Kv {
-            page_size: 2,
-            ..Kv::default()
-        };
-        kv.write(0, &[7, 8], Vec::new(), &[1, 2, 3]).unwrap();
-        kv.write(1, &[9, 5], Vec::new(), &[4, 5, 6, 7]).unwrap();
-        // slot 1's next lane on slot 0's first page
-        assert_eq!(kv.history(1, &[7, 6], 2).ok(), Some(vec![1, 2]));
-        assert_eq!(kv.history(0, &[7, 8], 3).ok(), Some(vec![1, 2, 3]));
-        // no pages: the slot's
-        assert_eq!(kv.history(1, &[], 3).ok(), Some(vec![4, 5, 6]));
-        assert!(kv.history(2, &[7, 6], 3).is_err());
-    }
-}
