@@ -54,6 +54,7 @@ use ::engine::chunk::{
 };
 
 use super::chunks::STORE;
+use super::roles::RECORD_WAITER;
 use super::segments::{Evacuation, SegmentState};
 use super::slots::{
     Demand, Holder, RungEvacuation, ShapeId, ShapeKind, Slot, SlotError, SlotPool, SlotPoolFacts,
@@ -1382,8 +1383,7 @@ impl SharedPool {
 
     pub(super) fn wait_records(&mut self, records: u64) {
         for shape in &self.fixed {
-            // Reserve a waiter per record shape above the plain shape keys.
-            let waiter = u64::MAX - u64::from(shape.pool);
+            let waiter = RECORD_WAITER - u64::from(shape.pool);
             if records == 0 {
                 self.pool.unwait(waiter);
             } else {

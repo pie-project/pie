@@ -396,6 +396,36 @@ fn a_hybrid_waits_for_growth_for_its_whole_record() {
     assert!(!shared.lock().unwrap().pool().waiting());
 }
 
+#[test]
+fn guest_and_record_waiters_keep_their_own_demand() {
+    use crate::store::roles::GUEST_WAITER;
+
+    let instance = EngineShape(8);
+    let mut facts = hybrid_facts();
+    facts.shapes.push(Facts {
+        role: SlotRole::Instance,
+        ..shape(instance, SlotKind::Fixed { pieces: 1 }, CHUNK)
+    });
+    let mut shared = SharedPool::new(&facts, 256).unwrap();
+    let ring = shared.pool_shape(RINGS).unwrap();
+    let guest = shared.pool_shape(instance).unwrap();
+    assert_eq!(ring, 1);
+
+    shared.wait_records(1);
+    shared.pool_mut().wait(GUEST_WAITER, guest, 2);
+    assert_eq!(shared.pool().shape_demand(ring).waiting, 1);
+    assert_eq!(shared.pool().shape_demand(guest).waiting, 2);
+
+    shared.wait_records(0);
+    assert_eq!(shared.pool().shape_demand(ring).waiting, 0);
+    assert_eq!(shared.pool().shape_demand(guest).waiting, 2);
+
+    shared.wait_records(1);
+    shared.pool_mut().unwait(GUEST_WAITER);
+    assert_eq!(shared.pool().shape_demand(ring).waiting, 1);
+    assert_eq!(shared.pool().shape_demand(guest).waiting, 0);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_hybrid_ask_past_the_pool_with_the_record_it_holds_fails() {
     use crate::inferlet::process::residency::{

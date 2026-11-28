@@ -338,6 +338,8 @@ impl RolesError {
 /// ([`super::slots::SlotPool::wait`]): counted toward the walk's goal while
 /// a bind waits on a segment commit ([`RolesError::GuestGrow`]).
 pub const GUEST_WAITER: u64 = u64::MAX - 1;
+/// The highest record waiter key; fixed shape IDs count down from here.
+pub(super) const RECORD_WAITER: u64 = GUEST_WAITER - 1;
 
 /// What a guest state asked of the pool, and what was free, where a bind
 /// is refused or waits for want of it ([`RolesError::GuestShort`],
