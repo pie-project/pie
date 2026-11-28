@@ -211,7 +211,7 @@ fn ring(
                 })
                 .collect();
             let (t0, c0) = (std::time::Instant::now(), m.host_ns[2]);
-            let r = m.ring_launch(&first, &at, &force, l * seats)?;
+            let r = m.ring_launch(&first, &at, &force, l * g.len())?;
             if !first_launch {
                 ms += t0.elapsed().as_secs_f64() * 1e3;
                 compute_ms += (m.host_ns[2] - c0) as f64 / 1e6;
