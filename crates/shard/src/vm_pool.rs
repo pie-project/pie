@@ -33,7 +33,6 @@ use engine::program::{
 use engine::transfer::{DeviceReach, MemoryDomain};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use engine::Engine;
-use eta_ir::container::HostRole;
 use eta_ir::registry::GeometryClass;
 
 #[derive(Debug, Clone)]
@@ -2072,15 +2071,15 @@ impl VmPool {
         }
     }
 
-    /// Populates `registration.slots` autonomously when `registration.host_role == HostRole::None`
-    /// and `registration.slots.is_empty()`.
+    /// Populates `registration.slots` autonomously whenever `engine.channels_ref().ring_facts(reg)`
+    /// reports a device channel footprint and `registration.slots.is_empty()`.
     pub fn prepare_channel(
         &mut self,
         engine: &mut dyn Engine,
         reg: &mut ChannelRegistration,
         events: &mut Vec<ShardEvent>,
     ) -> Result<Vec<u32>> {
-        if !self.initialized || reg.host_role != HostRole::None || !reg.slots.is_empty() {
+        if !self.initialized || !reg.slots.is_empty() {
             return Ok(Vec::new());
         }
         let Some(meta) = self.channel_shape else {

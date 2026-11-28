@@ -55,6 +55,7 @@ engine-vulkan = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 engine-cpu = { path = "../engine-cpu" }
+shard = { path = "../shard" }
 ztensor = { workspace = true }
 
 [features]

@@ -1816,6 +1816,7 @@ dependencies = [
 name = "engine-cpu"
 version = "0.6.0"
 dependencies = [
+ "comm",
  "engine",
  "pie-poem",
  "pie-poem-compiler",
@@ -1931,6 +1932,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "shard",
  "toml",
  "tracing",
  "ztensor",
@@ -1957,12 +1959,14 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "shard",
  "toml",
  "tracing",
  "web-std",
  "wgpu",
  "windows",
  "ztensor",
+ "ztensor-compat",
 ]
 
 [[package]]
@@ -4225,11 +4229,14 @@ name = "pie"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-cpu",
  "builtins",
  "checkpoint",
  "clap",
+ "comm",
  "controller",
  "dirs",
+ "engine",
  "fabric",
  "flate2",
  "gateway",
@@ -4239,6 +4246,7 @@ dependencies = [
  "node",
  "pie-client",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-profile",
  "reqwest",
  "runtime",
@@ -4248,6 +4256,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.0",
+ "shard",
  "tar",
  "tempfile",
  "tokenizer",
@@ -5743,8 +5752,15 @@ dependencies = [
  "engine",
  "pie-eta-ir",
  "pie-poem-ir",
+ "ring",
  "rmp-serde",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
  "state",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -8316,6 +8332,7 @@ dependencies = [
  "blake3",
  "builtins",
  "checkpoint",
+ "comm",
  "controller",
  "engine",
  "engine-cerebras",
