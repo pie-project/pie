@@ -346,12 +346,14 @@ mod tests {
     #[test]
     fn ep_collectives_are_never_wrapped_in_if_or_switch() {
         let trace = guarded_ep_collective_trace();
-        let mut profile = DeviceProfile::default();
         // Force aggressive lowering so any eligible region would become If/Switch.
-        profile.fat_region_us = 0.0;
-        profile.cond_fixed_us = 0.0;
-        profile.cond_per_arm_us = 0.0;
-        profile.empty_launch_us = 100.0;
+        let profile = DeviceProfile {
+            fat_region_us: 0.0,
+            cond_fixed_us: 0.0,
+            cond_per_arm_us: 0.0,
+            empty_launch_us: 100.0,
+            ..DeviceProfile::default()
+        };
         let compiled = compile(&trace, &Budget::new(1, 16), &profile).expect("compiles");
         assert!(crate::collectives_are_never_elided(&compiled));
         let ep_regions: Vec<_> = compiled

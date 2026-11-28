@@ -11,13 +11,14 @@
 use core::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
+type RecordedCalls = (HashSet<(&'static str, usize, Vec<usize>)>, Vec<RecordedCall>);
+
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static LAUNCHES: Cell<u64> = const { Cell::new(0) };
     static KERNELS: RefCell<(HashSet<usize>, Vec<&'static crate::jit::Kernel>)> =
         RefCell::new((HashSet::new(), Vec::new()));
-    static CALLS: RefCell<(HashSet<(&'static str, usize, Vec<usize>)>, Vec<RecordedCall>)> =
-        RefCell::new((HashSet::new(), Vec::new()));
+    static CALLS: RefCell<RecordedCalls> = RefCell::new((HashSet::new(), Vec::new()));
 }
 
 /// A deferred `(op, kernel, arg_widths)` launch site recorded during a

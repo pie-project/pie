@@ -11,7 +11,7 @@
 //! 4. Confirms [`Shell::reload_piepack`] atomically rejects:
 //!    - a changed weight [`poem_ir::LayoutReq`] (no mid-flight weight repacking), and
 //!    - an Arena footprint exceeding the existing reservation (no mid-flight VRAM reallocation),
-//!    leaving the live shell completely untouched.
+//!      leaving the live shell completely untouched.
 //! 5. Commits the valid [`Shell::reload_piepack`] at a step boundary, verifying:
 //!    - `PackDigest` and `Shell::cover_fingerprint()` bump,
 //!    - armed Graph buckets selectively re-arm,
@@ -162,8 +162,10 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     let mut raw_out = vec![0u8; bytes];
     d_out.read(0, &mut raw_out).expect("read output");
     let got_clean: Vec<f32> = raw_out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect();
     verify_f32_output(win, &got_clean, &want_live, 1e-4)
         .expect("clean kernel passes NaN-padded sanitizer graduation gate");
@@ -181,8 +183,10 @@ fn run_nan_padded_gpu_sanitizer_gate() {
 
     d_out.read(0, &mut raw_out).expect("read bad output");
     let got_bad: Vec<f32> = raw_out
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect();
     let err = verify_f32_output(win, &got_bad, &want_live, 1e-4)
         .expect_err("padding-clobbering kernel must fail graduation gate");

@@ -619,7 +619,7 @@ mod tests {
 
         // 2. Root declined -> descends into child Cover(0..2) + leaf primitive 2.
         let mut d_child = MockDispatch::new(&b.trace);
-        d_child.accept_covers = vec![0..2];
+        d_child.accept_covers.push(0..2);
         walk(
             &b.trace,
             &compiled,
@@ -685,7 +685,7 @@ mod tests {
             assert_eq!(d.covered.len(), n_pairs as usize);
             assert!(d.nodes().is_empty());
         }
-        let elapsed_us = t0.elapsed().as_micros();
-        eprintln!("walk_many_covers (50 iters x 200 covers): {elapsed_us} us");
+        let elapsed = t0.elapsed();
+        assert!(elapsed.as_secs() < 5, "walk_many_covers took too long: {elapsed:?}");
     }
 }

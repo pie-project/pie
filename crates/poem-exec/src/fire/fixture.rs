@@ -309,7 +309,7 @@ impl DispatchFused for MockDispatch<'_> {
         cover: &poem_ir::Cover,
         _rows: u32,
     ) -> Result<bool, KernelError> {
-        if self.accept_covers.iter().any(|s| *s == cover.span) {
+        if self.accept_covers.contains(&cover.span) {
             self.covered.push(cover.span.clone());
             Ok(true)
         } else {

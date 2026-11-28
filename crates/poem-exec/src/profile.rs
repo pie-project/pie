@@ -189,7 +189,7 @@ mod tests {
         fn forward(&self, inputs: Input) {
             let mut x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
             for l in 0..2 {
-                let w = Weight::sym(&format!("w{l}"), [64], Dtype::Bf16);
+                let w = Weight::sym(format!("w{l}"), [64], Dtype::Bf16);
                 let a = ops::elemwise::silu(&x);
                 x = ops::elemwise::rmsnorm(&a, &w, 1e-6);
             }
