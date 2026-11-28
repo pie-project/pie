@@ -222,6 +222,9 @@ pub struct ClusterConfig {
     /// Gateway endpoint(s) this worker dials into (distributed).
     #[serde(default)]
     pub gateways: Vec<String>,
+    /// Coupled EP group membership (`--ep`, `None` for independent `--dp` replicas).
+    #[serde(default)]
+    pub ep_group: Option<fabric::control::EpGroupMember>,
 }
 
 impl ClusterConfig {

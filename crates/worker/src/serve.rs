@@ -196,6 +196,7 @@ pub async fn start_runtime_embedded<C: ControlLink>(
         model,
         engine_of(&user_cfg),
         addr,
+        user_cfg.cluster.ep_group,
     )
     .await?;
     let url = client_edge.unwrap_or_else(|| edge_server.url());
@@ -302,6 +303,7 @@ async fn assemble_control_and_edge(
                 model,
                 engine_of(user_cfg),
                 coordinator.control_addr.clone(),
+                user_cfg.cluster.ep_group,
             )
             .await?;
             let url = edge.url();
@@ -341,6 +343,7 @@ async fn assemble_distributed<C: ControlLink>(
     model: String,
     engine: String,
     addr: String,
+    ep_group: Option<fabric::control::EpGroupMember>,
 ) -> Result<(EdgeServer, Vec<tokio::task::JoinHandle<()>>, WorkerId)> {
     let info = WorkerInfo {
         role,
@@ -348,7 +351,7 @@ async fn assemble_distributed<C: ControlLink>(
         engine,
         addr,
         prior: None,
-        ep_group: None,
+        ep_group,
         node: None,
     };
     let worker_id = ControlLink::register_worker(&control, info.clone())

@@ -100,7 +100,16 @@ def run_case(pp: int, tp: int, prompts: list[str]) -> list[tuple[str, int]]:
     env["PIE_HOME"] = str(PIE_HOME)
     env["RUST_LOG"] = os.environ.get("RUST_LOG", "info")
 
-    cmd = [PIE_BIN, "serve", "--pp", str(pp), "--tp", str(tp)]
+    cmd = [
+        PIE_BIN,
+        "--config",
+        str(PIE_HOME / "config.toml"),
+        "serve",
+        "--pp",
+        str(pp),
+        "--tp",
+        str(tp),
+    ]
     print(f"=== Starting {' '.join(cmd)} (concurrent={len(prompts)}, max_tokens={MAX_TOKENS}) ===", flush=True)
     t0 = time.perf_counter()
     with log_path.open("w") as log_f:

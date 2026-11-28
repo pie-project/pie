@@ -1597,25 +1597,23 @@ fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyh
 /// The backend an artifact is written for: the engine the config names
 /// (`engine.type`), which is the one that boots it, else this build's own.
 fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
-    let (path, origin) = crate::args::config_path(global);
-    let doc = match std::fs::read_to_string(&path) {
-        Ok(doc) => Some(doc),
-        Err(why)
-            if why.kind() == std::io::ErrorKind::NotFound
-                && origin == crate::args::Origin::Default =>
-        {
-            None
+    let (doc, label) = match crate::args::config_path(global) {
+        Some((path, origin)) => {
+            let doc = std::fs::read_to_string(&path).map_err(|why| {
+                anyhow!(
+                    "cannot read the config ({}) {}: {why}",
+                    origin.describe(),
+                    path.display()
+                )
+            })?;
+            (Some(doc), Some(path))
         }
-        Err(why) => {
-            return Err(anyhow!(
-                "cannot read the config ({}) {}: {why}",
-                origin.describe(),
-                path.display()
-            ));
-        }
+        None => (None, None),
     };
-    let platform = configured_platform(doc.as_deref())
-        .with_context(|| format!("the config at {}", path.display()))?;
+    let platform = configured_platform(doc.as_deref()).with_context(|| match &label {
+        Some(path) => format!("the config at {}", path.display()),
+        None => "engine selection".to_string(),
+    })?;
     let Some(platform) = platform.or_else(tune::this_box) else {
         bail!(
             "this pie binary carries no engine, so it cannot say which setup to convert \
@@ -1625,10 +1623,14 @@ fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
         );
     };
     if !compiled_in(platform) {
+        let source = label
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "the build".to_string());
         bail!(
             "the config at {} names the {} engine and this pie binary carries none; \
              rebuild with --features {}",
-            path.display(),
+            source,
             platform.backend(),
             platform.backend()
         );

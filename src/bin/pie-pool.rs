@@ -6,6 +6,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "pie-pool", version)]
 struct Cli {
@@ -61,7 +64,7 @@ fn param(given: &str) -> Result<(String, String), String> {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let ctx = pie::daemon::init(
-        pie::daemon::BootSpec::worker().version(env!("CARGO_PKG_VERSION")),
+        pie::daemon::BootSpec::pool().version(env!("CARGO_PKG_VERSION")),
         cli.global,
     )?;
     let store = match (cli.dir, cli.objects) {

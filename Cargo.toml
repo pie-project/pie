@@ -162,10 +162,6 @@ name = "pie-gateway"
 path = "src/bin/pie-gateway.rs"
 
 [[bin]]
-name = "pie-worker"
-path = "src/bin/pie-worker.rs"
-
-[[bin]]
 name = "pie-pool"
 path = "src/bin/pie-pool.rs"
 
@@ -220,7 +216,8 @@ serde_bytes = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 sha1 = "0.11"
 sha2 = "0.11"
-toml_edit = "0.25.13"
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+tokio-util = "0.7"
 
 [dev-dependencies]
 tempfile = "3"

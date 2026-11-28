@@ -289,10 +289,14 @@ pub async fn run(
     args: RunArgs,
     diag: Option<&str>,
 ) -> Result<crate::ui::Answer> {
-    let (cfg_path, origin) = crate::args::config_path(global);
+    let (cfg_path, origin) = crate::args::config_path(global).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`pie run` requires an explicit `--config <path>` (or `$PIE_CONFIG`); implicit `$PIE_HOME/config.toml` has been retired"
+        )
+    })?;
     let content = std::fs::read_to_string(&cfg_path).with_context(|| {
         format!(
-            "no config file at {} ({}); `pie config init` writes one",
+            "no config file at {} ({})",
             crate::ui::short_path(&cfg_path),
             origin.describe()
         )

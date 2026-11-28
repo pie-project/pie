@@ -1,12 +1,19 @@
-use std::process::ExitCode;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::{ExitCode, Stdio};
 
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use fabric::control::{EpGroupId, EpGroupMember, Role};
 use pie::{ops, ui};
+
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pie",
     version,
-    about = "Pie — Programmable Inference Engine (standalone)",
+    about = "Pie — Programmable Inference Engine",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -25,7 +32,26 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Serve a model (single replica, `--dp` independent replicas, or `--ep` coupled group).
     Serve(ServeArgs),
+
+    /// Run the bare-metal Node supervisor (`pie up`/`ps`/`memory`/`down`).
+    Node(ops::node::NodeArgs),
+
+    /// Launch a managed model on the local Node supervisor.
+    Up(ops::node::UpArgs),
+
+    /// Stop and drain a managed model on the local Node supervisor.
+    Down(ops::node::DownArgs),
+
+    /// List managed models and host/cgroup v2 memory pressure on the Node supervisor.
+    Ps(ops::node::PsArgs),
+
+    /// Update a managed model's memory budget override on the Node supervisor.
+    Memory(ops::node::MemoryArgs),
+
+    /// Serve a pinned-DRAM KV Pool over TCP.
+    Pool(ops::node::PoolArgs),
 
     Run(ops::run::RunArgs),
 
@@ -37,11 +63,6 @@ enum Command {
     Cache {
         #[command(subcommand)]
         cmd: ops::cache::CacheCmd,
-    },
-
-    Config {
-        #[command(subcommand)]
-        cmd: ops::config::ConfigCmd,
     },
 
     Inferlet {
@@ -67,12 +88,37 @@ enum Command {
 
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
-    /// Time no device measurement at load (`[engine] measure = false`):
-    /// each rate, curve and settle no stored or committed profile states is
-    /// served by the engine's estimate, named in the load log, and nothing
-    /// is stored. Vulkan, wgpu, and a one-device cuda engine (CUDA or ROCm).
+    /// Model source (HuggingFace repo, local `.zt`, or catalog deployment).
+    /// Optional when an explicit `--config <path>` is provided.
+    model: Option<String>,
+
+    /// Client-facing HTTP/WS listen address (`host:port`, default `127.0.0.1:8080`).
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<SocketAddr>,
+
+    /// Engine kind (`cuda`, `cpu`, `metal`, `vulkan`, ...).
+    #[arg(long, value_name = "ENGINE")]
+    engine: Option<String>,
+
+    /// Device(s) to bind (repeatable, e.g. `--device cuda:0`).
+    #[arg(long = "device", value_name = "DEV")]
+    devices: Vec<String>,
+
+    /// Maximum sequence context length.
+    #[arg(long, value_name = "TOKENS")]
+    max_context: Option<u32>,
+
+    /// Time no device measurement at load (`[engine] measure = false`).
     #[arg(long)]
     no_measure: bool,
+
+    /// Data-parallel independent replica count (`D >= 1`, isolated fault domains).
+    #[arg(long, value_name = "D")]
+    dp: Option<u32>,
+
+    /// Expert-parallel coupled rank count (`E >= 1`, atomic `EpGroup` fault domain).
+    #[arg(long, value_name = "E")]
+    ep: Option<u32>,
 
     /// Pipeline-parallel stage count (`P >= 1`), overriding `[engine] pipeline_parallel_size`.
     #[arg(long, value_name = "P")]
@@ -81,6 +127,38 @@ struct ServeArgs {
     /// Tensor-parallel rank count (`T >= 1`), overriding `[engine] tensor_parallel_size`.
     #[arg(long, value_name = "T")]
     tp: Option<u32>,
+
+    /// Static CLI floor device budget in bytes (fail-closed fallback for Tier-1 PLEX leases).
+    #[arg(long, value_name = "BYTES")]
+    budget_device: Option<u64>,
+
+    /// Static CLI yield ratio floor (`0.0..=1.0`, default `0.5`).
+    #[arg(long = "yield", value_name = "RATIO")]
+    yield_ratio: Option<f32>,
+
+    /// Join an existing controller as a cluster runtime (`host:port` or `unix:/path`).
+    #[arg(long, value_name = "ADDR")]
+    controller: Option<String>,
+
+    /// Pinned gateway worker endpoint(s) to dial when `--controller` is set.
+    #[arg(long = "gateway", value_name = "ADDR")]
+    gateways: Vec<String>,
+
+    /// Cluster role when `--controller` is set (`decode`, `prefill`).
+    #[arg(long, value_name = "ROLE")]
+    role: Option<Role>,
+
+    /// Coupled EP group id when launched as an `--ep` child rank.
+    #[arg(long, value_name = "ID")]
+    ep_group: Option<u64>,
+
+    /// Coupled EP rank index (`0..ep_size`).
+    #[arg(long, value_name = "RANK")]
+    ep_rank: Option<u32>,
+
+    /// Coupled EP group size (`E`).
+    #[arg(long, value_name = "SIZE")]
+    ep_size: Option<u32>,
 }
 
 #[cfg(unix)]
@@ -126,8 +204,6 @@ fn report(error: &anyhow::Error) {
 }
 
 fn main() -> ExitCode {
-    // A region's compile, asked of this program by itself: before anything
-    // else, and no subcommand of the command line.
     #[cfg(feature = "rocm")]
     {
         if let Some(code) = worker::region_compiler::main_if_asked() {
@@ -153,14 +229,24 @@ async fn command() -> ExitCode {
 async fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
 
-    if let Command::Serve(args) = &cli.command {
-        return serve(cli.global, cli.diag.as_deref(), args).await;
+    match cli.command {
+        Command::Serve(args) => return serve(cli.global, cli.diag.as_deref(), &args).await,
+        Command::Node(args) => return ops::node::run_node(cli.global, args).await,
+        Command::Pool(args) => return ops::node::run_pool(cli.global, args).await,
+        _ => {}
     }
 
     pie::daemon::init_command(&cli.global);
 
     let answer = match cli.command {
-        Command::Serve(_) => unreachable!("serve returns before the op dispatch"),
+        Command::Serve(_) | Command::Node(_) | Command::Pool(_) => {
+            unreachable!("long-running daemon commands return before one-shot op dispatch")
+        }
+
+        Command::Up(args) => ops::node::run_up(args).await?,
+        Command::Down(args) => ops::node::run_down(args).await?,
+        Command::Ps(args) => ops::node::run_ps(args).await?,
+        Command::Memory(args) => ops::node::run_memory(args).await?,
 
         Command::Model { cmd } => {
             let global = cli.global.clone();
@@ -176,7 +262,6 @@ async fn run() -> anyhow::Result<ExitCode> {
         }
 
         Command::Run(args) => ops::run::run(&cli.global, args, cli.diag.as_deref()).await?,
-        Command::Config { cmd } => ops::config::run(cmd, &cli.global).await?,
         Command::Inferlet { cmd } => ops::inferlet::run(cmd).await?,
         Command::Language { cmd } => {
             tokio::task::spawn_blocking(move || ops::language::run(cmd)).await??
@@ -192,17 +277,163 @@ async fn run() -> anyhow::Result<ExitCode> {
     Ok(code)
 }
 
+fn default_engine_name() -> &'static str {
+    if cfg!(feature = "cuda") {
+        "cuda"
+    } else if cfg!(feature = "metal") {
+        "metal"
+    } else if cfg!(feature = "vulkan") {
+        "vulkan"
+    } else {
+        "cpu"
+    }
+}
+
+fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
+    let source = args.model.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "`pie serve` requires `<model>` or an explicit `--config <path>` \
+             (implicit `$PIE_HOME/config.toml` has been retired)"
+        )
+    })?;
+    let engine: &str = args.engine.as_deref().unwrap_or(default_engine_name());
+    let devices: Vec<String> = if args.devices.is_empty() {
+        vec![format!("{engine}:0")]
+    } else {
+        args.devices.clone()
+    };
+    let listen = args
+        .listen
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
+    let dev_list = devices
+        .iter()
+        .map(|d| format!("{d:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut toml = format!(
+        "[server]\nlisten = {listen:?}\n\n[model]\nname = {source:?}\nsource = {source:?}\n\n[engine]\ntype = {engine:?}\ndevice = [{dev_list}]\n",
+        listen = listen.to_string(),
+    );
+    if let Some(max_ctx) = args.max_context {
+        toml.push_str(&format!("max_context = {max_ctx}\n"));
+    }
+    Ok(toml)
+}
+
 async fn serve(
     global: pie::args::GlobalArgs,
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> anyhow::Result<ExitCode> {
+    let dp = args.dp.unwrap_or(1);
+    let ep = args.ep.unwrap_or(1);
+    if dp == 0 || ep == 0 {
+        bail!("`--dp` and `--ep` must be >= 1");
+    }
+    if dp > 1 && ep > 1 {
+        bail!("specify either `--dp` (independent replicas) or `--ep` (coupled EpGroup), not both");
+    }
+
+    // Install fail-closed static CLI memory floor before booting runtime.
+    let floor_yield = args
+        .yield_ratio
+        .unwrap_or(runtime::policy::budgets::DEFAULT_STATIC_YIELD_RATIO);
+    runtime::policy::budgets::set_static_floor(args.budget_device, floor_yield);
+
     let ctx = pie::daemon::init(
         pie::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
-        global,
+        global.clone(),
     )?;
-    let (controller, gateway, mut worker) =
-        worker::standalone::derive_standalone(ctx.config_str(), Some(ctx.config_path()))?;
+
+    // Multi-process `--dp D` or `--ep E` orchestrator: boots controller + gateway
+    // and spawns D independent or E coupled child `pie serve --controller ...` runtimes.
+    if (dp > 1 || ep > 1) && args.controller.is_none() {
+        return serve_multi_process(ctx, global, args, dp, ep).await;
+    }
+
+    let raw_toml = if !ctx.config_str().trim().is_empty() {
+        ctx.config_str().to_string()
+    } else {
+        synthesize_cli_toml(args)?
+    };
+
+    // Cluster-joined runtime mode (replaces deleted `pie-worker` binary).
+    if let Some(ctrl_addr) = args.controller.as_deref() {
+        let mut cfg = worker::Config::parse_file(&raw_toml, ctx.config_path())?;
+        apply_serve_overrides(&mut cfg, diag, args)?;
+        cfg.cluster.controller = Some(ctrl_addr.to_string());
+        cfg.cluster.role = Some(args.role.unwrap_or(Role::Decode));
+        cfg.cluster.gateways = args.gateways.clone();
+        cfg.cluster.cluster_policies = None;
+        if let (Some(g), Some(r), Some(s)) = (args.ep_group, args.ep_rank, args.ep_size) {
+            cfg.cluster.ep_group = Some(EpGroupMember {
+                group: EpGroupId(g),
+                ep_rank: r,
+                ep_size: s,
+            });
+        }
+        cfg.validate()?;
+        let handle = worker::run(cfg, &pie::paths::pie_home()).await?;
+        tracing::info!(url = %handle.url(), "pie cluster runtime serving");
+        return Ok(ctx
+            .run_until_signal(async move {
+                handle.drain(std::time::Duration::from_secs(15)).await;
+                handle.shutdown().await;
+            })
+            .await);
+    }
+
+    // Single-replica standalone mode (`dp = 1, ep = 1`).
+    let (controller, mut gateway, mut worker) =
+        worker::standalone::derive_standalone(&raw_toml, ctx.config_path())?;
+    if let Some(listen) = args.listen {
+        gateway.listen = listen;
+        worker.server.listen = listen;
+    }
+    apply_serve_overrides(&mut worker, diag, args)?;
+
+    let handle =
+        worker::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
+            .await?;
+    tracing::info!(
+        listen = %handle.listen_addr,
+        worker = %handle.worker_addr,
+        "pie standalone serving",
+    );
+    println!("✓ Server ready at ws://{}", handle.listen_addr);
+
+    if let Some(path) = ctx.config_path().map(std::path::Path::to_path_buf) {
+        let reload = handle.policy_reload();
+        ctx.on_hangup(move |config| {
+            let reload = reload.clone();
+            let path = path.clone();
+            async move {
+                let config = match worker::standalone::derive_standalone(&config, Some(&path)) {
+                    Ok((_, _, worker)) => worker,
+                    Err(e) => {
+                        tracing::error!(
+                            "SIGHUP: the config does not parse, so the policies stand: {e:#}"
+                        );
+                        return;
+                    }
+                };
+                if let Err(e) = reload.reload(&config).await {
+                    tracing::error!("SIGHUP: {e:#}");
+                }
+            }
+        });
+    }
+
+    Ok(ctx
+        .run_until_signal(async move { handle.shutdown().await })
+        .await)
+}
+
+fn apply_serve_overrides(
+    worker: &mut worker::Config,
+    diag: Option<&str>,
+    args: &ServeArgs,
+) -> Result<()> {
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -215,41 +446,117 @@ async fn serve(
     if let Some(tp) = args.tp {
         worker.engine.tensor_parallel_size = tp;
     }
-    if args.pp.is_some() || args.tp.is_some() {
-        worker.validate()?;
+    if let Some(max_ctx) = args.max_context {
+        worker.engine.max_context = Some(max_ctx);
     }
-    let handle =
-        worker::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
-            .await?;
-    tracing::info!(
-        listen = %handle.listen_addr,
-        worker = %handle.worker_addr,
-        "pie standalone serving",
-    );
-    println!("✓ Server ready at ws://{}", handle.listen_addr);
-    // SIGHUP swaps both planes' policies for the file's; nothing else in it
-    // is read again.
-    let reload = handle.policy_reload();
-    let path = ctx.config_path().to_path_buf();
-    ctx.on_hangup(move |config| {
-        let reload = reload.clone();
-        let path = path.clone();
-        async move {
-            let config = match worker::standalone::derive_standalone(&config, Some(&path)) {
-                Ok((_, _, worker)) => worker,
-                Err(e) => {
-                    tracing::error!(
-                        "SIGHUP: the config does not parse, so the policies stand: {e:#}"
-                    );
-                    return;
-                }
-            };
-            if let Err(e) = reload.reload(&config).await {
-                tracing::error!("SIGHUP: {e:#}");
-            }
+    worker.validate()
+}
+
+async fn serve_multi_process(
+    ctx: pie::daemon::Ctx,
+    global: pie::args::GlobalArgs,
+    args: &ServeArgs,
+    dp: u32,
+    ep: u32,
+) -> Result<ExitCode> {
+    let probe = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let ctrl_addr = probe.local_addr()?;
+    drop(probe);
+
+    let ctrl_cfg = controller::Config {
+        listen: ctrl_addr.to_string(),
+        ..controller::Config::default()
+    };
+    let ctrl = controller::run(ctrl_cfg).await.context("start controller")?;
+
+    let listen = args
+        .listen
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
+    let gw_cfg = gateway::Config {
+        listen,
+        worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        controller: ctrl_addr.to_string(),
+    };
+    let gw = gateway::run(gw_cfg).await.context("start gateway")?;
+    let gw_worker = gw.worker_addr.to_string();
+
+    let count = if ep > 1 { ep } else { dp };
+    let exe = std::env::current_exe().context("resolve current pie binary")?;
+    let mut children = Vec::with_capacity(count as usize);
+
+    for rank in 0..count {
+        let mut cmd = tokio::process::Command::new(&exe);
+        if let Some(cfg) = &global.config {
+            cmd.arg("--config").arg(cfg);
         }
-    });
+        cmd.arg("--log-level").arg(&global.log_level);
+        cmd.arg("serve");
+        if let Some(model) = &args.model {
+            cmd.arg(model);
+        }
+        if let Some(engine) = &args.engine {
+            cmd.arg("--engine").arg(engine);
+        }
+        if !args.devices.is_empty() {
+            let dev = &args.devices[(rank as usize) % args.devices.len()];
+            cmd.arg("--device").arg(dev);
+        }
+        if let Some(pp) = args.pp {
+            cmd.arg("--pp").arg(pp.to_string());
+        }
+        if let Some(tp) = args.tp {
+            cmd.arg("--tp").arg(tp.to_string());
+        }
+        if let Some(max_ctx) = args.max_context {
+            cmd.arg("--max-context").arg(max_ctx.to_string());
+        }
+        if args.no_measure {
+            cmd.arg("--no-measure");
+        }
+        if let Some(bytes) = args.budget_device {
+            cmd.arg("--budget-device").arg(bytes.to_string());
+        }
+        if let Some(y) = args.yield_ratio {
+            cmd.arg("--yield").arg(format!("{y:.4}"));
+        }
+        cmd.arg("--controller")
+            .arg(ctrl_addr.to_string())
+            .arg("--gateway")
+            .arg(&gw_worker)
+            .arg("--role")
+            .arg("decode");
+        if ep > 1 {
+            cmd.arg("--ep-group")
+                .arg("1")
+                .arg("--ep-rank")
+                .arg(rank.to_string())
+                .arg("--ep-size")
+                .arg(ep.to_string());
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        children.push(cmd.spawn().with_context(|| format!("spawn rank {rank}"))?);
+    }
+
+    println!(
+        "✓ Server ready at ws://{} ({})",
+        gw.listen_addr,
+        if ep > 1 {
+            format!("ep={ep} coupled EpGroup")
+        } else {
+            format!("dp={dp} independent replicas")
+        }
+    );
+
     Ok(ctx
-        .run_until_signal(async move { handle.shutdown().await })
+        .run_until_signal(async move {
+            for child in &mut children {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            gw.shutdown().await;
+            ctrl.shutdown().await;
+        })
         .await)
 }

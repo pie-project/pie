@@ -7,10 +7,6 @@ extern crate engine_cuda as _;
 #[cfg(feature = "rocm")]
 pub use engine_cuda::program::helper as region_compiler;
 
-#[cfg(feature = "net")]
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 /// mimalloc returning to the system the pages its freed blocks still hold:
 /// it purges them only from later allocator calls, so the planes a load
 /// lands stay committed through the reservations made right after
