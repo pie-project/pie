@@ -239,11 +239,12 @@ impl Ring {
         };
         let (size, rows) = (pool.size, pool.rows);
         let m = self.seats.len();
-        let least = self.least(rows);
         let up = |n: usize| n.div_ceil(rows) * rows;
         // (a window whole rows)
         let cap = up(self.positions).min(size);
         let even = size / m / rows * rows;
+        // (a window an even share at least: a lane joining beside held windows outgrows less)
+        let least = self.least(rows).max(even).min(cap);
         let mut wins = pool.wins.clone();
         // (a seat that holds nothing and asks for nothing: no window)
         let idle = |k: usize, wins: &Windows| {
