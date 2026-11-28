@@ -1,7 +1,7 @@
 use kernels_cuda::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, ModulateForm, MropeForm, Operands, RopeForm};
-use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use crate::run::Run;
 
@@ -652,31 +652,6 @@ impl Run<'_> {
             }
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out,
-            } => {
-                let fan = self.plane_fan(*x);
-                let mut dst = self.inplace_target("elemwise.gate_sigmoid_mul", *x, *x_out)?;
-                elemwise::gate::sigmoid_mul(self.ctx(), self.tensor(*gate), fan, &mut dst)
-            }
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: Some(GateHeads { head_dim, scale }),
-                x_out,
-            } => {
-                let mut dst = self.inplace_target("elemwise.gate_sigmoid_mul", *x, *x_out)?;
-                elemwise::gate::sigmoid_mul_heads(
-                    self.ctx(),
-                    self.tensor(*gate),
-                    *head_dim,
-                    *scale,
-                    &mut dst,
-                )
-            }
             Elemwise::Rmsnorm {
                 x,
                 weight: NormWeight::PlusOne(weight),
@@ -811,7 +786,6 @@ impl Run<'_> {
             } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             // The forms no builder makes.
             Elemwise::Act { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Elemwise::Hadamard { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Binary {
                 x,
                 y,

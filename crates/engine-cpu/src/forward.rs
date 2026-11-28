@@ -1220,17 +1220,6 @@ impl Run<'_> {
                 }
                 Ok(())
             }
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out,
-            } => {
-                let (xs, g) = (self.floats(x)?, self.floats(gate)?);
-                let out = xs.v.iter().zip(g.v).map(|(x, g)| x * sigmoid(*g)).collect();
-                let rows = xs.rows;
-                self.put(x_out, rows, out)
-            }
             Elemwise::ResidualAdd {
                 x,
                 gate: None,

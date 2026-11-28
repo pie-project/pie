@@ -21,6 +21,8 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.ple_gate"
             | "fused.hc_rmsnorm_f32"
             | "fused.hc_collapse"
+            | "fused.gate_sigmoid_mul"
+            | "fused.hadamard"
     )
 }
 
@@ -622,6 +624,158 @@ impl DispatchFused for Run<'_> {
             );
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
+        }
+        // GateSigmoidMul plain (5 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sigmoid,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let gate_t = self.tensor(*gate).map_err(crate::error::kernel)?;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                match self.producer_table(*y)? {
+                    Some((table, counters)) => kernels_metal::elemwise::gate::sigmoid_mul_table(
+                        self.ctx(),
+                        gate_t,
+                        dst,
+                        table,
+                        counters,
+                    ),
+                    None => kernels_metal::elemwise::gate::sigmoid_mul(self.ctx(), gate_t, dst),
+                }
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // GateSigmoidMul heads (7 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sigmoid,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x).map_err(crate::error::kernel)?;
+            let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+            let gate_t = self.tensor(*gate).map_err(crate::error::kernel)?;
+            let head_dim = src.width / gate_t.width;
+            let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
+                kernels_metal::elemwise::gate::sigmoid_mul_heads(
+                    self.ctx(),
+                    gate_t,
+                    head_dim,
+                    *scale,
+                    dst,
+                )
+            });
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Hadamard FWHT butterfly (5 + 11*stages plain, 6 + 11*stages signed)
+        if nodes.len() >= 71
+            && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
+            && let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op
+        {
+            let (signs, iota_idx) = match &nodes[1].op {
+                Operation::Elemwise(Elemwise::Binary {
+                    y: s,
+                    op: poem_ir::BinaryOp::Mul,
+                    ..
+                }) => (Some(*s), 2usize),
+                _ => (None, 1usize),
+            };
+            if matches!(
+                nodes.get(iota_idx).map(|n| &n.op),
+                Some(Operation::Elemwise(Elemwise::Iota { .. }))
+            ) && nodes.len() > iota_idx + 4
+            {
+                let stage_nodes = nodes.len() - (iota_idx + 1) - 3;
+                let stages = stage_nodes / 11;
+                if stage_nodes.is_multiple_of(11) && (6..=10).contains(&stages) {
+                    let block = 1u32 << stages;
+                    let src = self.tensor(*x).map_err(crate::error::kernel)?;
+                    let dst = self.tensor(*y).map_err(crate::error::kernel)?;
+                    let signs_t = signs
+                        .map(|s| self.tensor(s))
+                        .transpose()
+                        .map_err(crate::error::kernel)?;
+                    let r = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
+                            kernels_metal::elemwise::pointwise::hadamard(
+                                self.ctx(),
+                                dst,
+                                block,
+                                signs_t,
+                            )
+                        });
+                    self.settled(r).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
         }
         // ResidualAddRmsnorm: [ResidualAdd, Rmsnorm]
         if let [

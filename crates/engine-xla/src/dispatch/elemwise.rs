@@ -2,7 +2,7 @@ use crate::handle::Tensor;
 use kernels_xla::elemwise;
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, ModulateForm, MropeForm, RopeForm, ValueId};
-use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use poem_ir::Operands;
 
@@ -837,18 +837,6 @@ impl Run<'_> {
                     l.land(o_o, v)
                 })
             }
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: Some(GateHeads { head_dim, scale }),
-                x_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::gate::sigmoid_mul_heads(l.f(), gate_v, *head_dim, *scale, x_v)?;
-                l.land(o_x, v)
-            }),
 
             Elemwise::Rmsnorm {
                 x,
@@ -1368,18 +1356,6 @@ impl Run<'_> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
-                l.land(o_x, v)
-            }),
 
             // The independent form (no combine) is landed on CUDA alone.
             Elemwise::HcGates {
@@ -1445,11 +1421,6 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            // The XLA backend has no Hadamard/FWHT kernel; report it as
-            // unsupported, the same way the wgpu and vulkan backends do.
-            Elemwise::Hadamard { .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
-            }
             // A weight and axis no builder pairs.
             Elemwise::Rmsnorm { .. } | Elemwise::Layernorm { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })

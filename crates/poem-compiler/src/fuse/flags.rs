@@ -76,6 +76,8 @@ flags! {
     HcGatesNorm = "fuse.hc_gates_norm" => "fused.hc_gates_norm",
     HcRmsnormF32 = "fuse.hc_rmsnorm_f32" => "fused.hc_rmsnorm_f32",
     HcCollapse = "fuse.hc_collapse" => "fused.hc_collapse",
+    GateSigmoidMul = "fuse.gate_sigmoid_mul" => "fused.gate_sigmoid_mul",
+    Hadamard = "fuse.hadamard" => "fused.hadamard",
     ResBlendRmsnorm = "fuse.res_blend_rmsnorm" => "fused.res_blend_rmsnorm",
     HcFoldPre = "fuse.hc_fold_pre" => "fused.hc_fold_pre",
     HcPre = "fuse.hc_pre" => "fused.hc_pre",

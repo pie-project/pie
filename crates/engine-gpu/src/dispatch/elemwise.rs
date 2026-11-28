@@ -300,9 +300,7 @@ impl<B: Backend> Run<'_, B> {
                 act: poem_ir::ActFn::Gelu { tanh },
                 ..
             } => kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
-            Elemwise::RelativeBucketBias { .. }
-            | Elemwise::Hadamard { .. }
-            | Elemwise::GateSigmoidMul { heads: Some(_), .. } => {
+            Elemwise::RelativeBucketBias { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
 
@@ -705,16 +703,6 @@ impl<B: Backend> Run<'_, B> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out: _,
-            } => kernels_slang::elemwise::pointwise::sigmoid_mul(
-                self.ctx,
-                self.tensor(*gate),
-                self.tensor(*x),
-            ),
 
             // The independent form (no combine) is landed on CUDA alone.
             Elemwise::HcGates { comb: false, .. } => {

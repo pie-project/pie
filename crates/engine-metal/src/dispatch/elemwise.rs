@@ -1,7 +1,7 @@
 use kernels_metal::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, ModulateForm, MropeForm, Operands, RopeForm, ValueId};
-use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate};
+use poem_ir::{NormAxis, NormWeight, ResidualGate};
 
 use crate::run::Run;
 
@@ -338,17 +338,6 @@ impl Run<'_> {
                 act: poem_ir::ActFn::Sqrt,
                 ..
             } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x)?, self.tensor(*x)?),
-            Elemwise::Hadamard {
-                x,
-                x_out: _,
-                block,
-                signs,
-            } => elemwise::pointwise::hadamard(
-                self.ctx(),
-                self.tensor(*x)?,
-                *block,
-                signs.as_ref().map(|s| self.tensor(*s)).transpose()?,
-            ),
             Elemwise::Binary {
                 x,
                 y,
@@ -426,18 +415,6 @@ impl Run<'_> {
                 *max_distance,
                 *bidirectional,
                 self.tensor(*y)?,
-            ),
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: Some(GateHeads { head_dim, scale }),
-                x_out: _,
-            } => elemwise::gate::sigmoid_mul_heads(
-                self.ctx(),
-                self.tensor(*gate)?,
-                *head_dim,
-                *scale,
-                self.tensor(*x)?,
             ),
             Elemwise::Rmsnorm {
                 x,
@@ -845,29 +822,6 @@ impl Run<'_> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out,
-            } => {
-                // The gated rows' projection on the register tile reads its
-                // input table as the gate lays it.
-                match self.producer_table(*x_out)? {
-                    Some((table, counters)) => elemwise::gate::sigmoid_mul_table(
-                        self.ctx(),
-                        self.tensor(*gate)?,
-                        self.tensor(*x)?,
-                        table,
-                        counters,
-                    ),
-                    None => elemwise::gate::sigmoid_mul(
-                        self.ctx(),
-                        self.tensor(*gate)?,
-                        self.tensor(*x)?,
-                    ),
-                }
-            }
 
             Elemwise::HcGates {
                 normed,

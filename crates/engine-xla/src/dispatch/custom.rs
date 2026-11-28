@@ -591,6 +591,113 @@ impl DispatchFused for Run<'_> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // GateSigmoidMul plain (5 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sigmoid,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.gate_sigmoid_mul");
+            crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(self.tensor(*gate))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // GateSigmoidMul heads (7 nodes)
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sigmoid,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            self.ctx().scope("fused.gate_sigmoid_mul");
+            let x_t = self.tensor(*x);
+            let gate_t = self.tensor(*gate);
+            let head_dim = x_t.width / gate_t.width;
+            crate::lower::lower(self.ctx(), |l| {
+                let gate_v = l.read(gate_t)?;
+                let x_v = l.read(x_t)?;
+                let o_y = self.tensor(*y);
+                let v = kernels_xla::elemwise::gate::sigmoid_mul_heads(
+                    l.f(),
+                    gate_v,
+                    head_dim,
+                    *scale,
+                    x_v,
+                )?;
+                l.land(o_y, v)
+            })
+            .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // MatmulGlu: [Linear::Matmul, Linear::Glu]
         if let [
             poem_ir::Node {

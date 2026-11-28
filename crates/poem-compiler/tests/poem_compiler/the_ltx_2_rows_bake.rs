@@ -431,21 +431,75 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         assert_eq!(modulates, 12 * d.layers as usize + 2, "{deployment}");
 
         let mut gates = 0usize;
-        for node in &plan.nodes {
-            match &node.op {
-                Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. }) => {
-                    let mut pairs = Vec::new();
-                    node.op.aliases(&mut pairs);
-                    assert_eq!(
-                        pairs.len(),
-                        1,
-                        "{deployment}: a gated fold is in place on its residual"
-                    );
-                }
-                Operation::Elemwise(Elemwise::GateSigmoidMul {
-                    heads: Some(poem_ir::GateHeads { head_dim, scale }),
+        for (i, node) in plan.nodes.iter().enumerate() {
+            if let Operation::Elemwise(Elemwise::ResidualAdd { gate: Some(_), .. }) = &node.op {
+                let mut pairs = Vec::new();
+                node.op.aliases(&mut pairs);
+                assert_eq!(
+                    pairs.len(),
+                    1,
+                    "{deployment}: a gated fold is in place on its residual"
+                );
+            }
+            if let Some([
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, .. }),
                     ..
-                }) => {
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Unary {
+                            op: poem_ir::UnaryOp::Sigmoid,
+                            ..
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                    ..
+                },
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            op: poem_ir::BinaryOp::Mul,
+                            ..
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            op: poem_ir::BinaryOp::Mul,
+                            ..
+                        }),
+                    ..
+                },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
+            ]) = plan.nodes.get(i..i + 7)
+            {
+                let xw = match &plan.values[x.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+                        Some(poem_ir::Dim::Const(w)) => *w,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                let gw = match &plan.values[gate.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+                        Some(poem_ir::Dim::Const(w)) => *w,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                if gw > 0 && xw % gw == 0 {
+                    let head_dim = (xw / gw) as u32;
                     gates += 1;
                     assert_eq!(
                         *scale,
@@ -453,11 +507,10 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                         "{deployment}: `out * 2 sigmoid(W x)`"
                     );
                     assert!(
-                        *head_dim == d.head_dim || *head_dim == d.audio_head_dim,
+                        head_dim == d.head_dim || head_dim == d.audio_head_dim,
                         "{deployment}: a gate logit per head"
                     );
                 }
-                _ => {}
             }
         }
         assert_eq!(

@@ -256,17 +256,6 @@ pub enum Elemwise {
         #[output(alias = k)]
         k_out: Option<ValueId>,
     },
-    /// `x ⊙ sigmoid(gate)`, in place: the gate as wide as `x`, or under
-    /// `heads` one logit a head.
-    GateSigmoidMul {
-        #[input]
-        x: ValueId,
-        #[input]
-        gate: ValueId,
-        heads: Option<GateHeads>,
-        #[output(alias = x)]
-        x_out: ValueId,
-    },
     HcGates {
         #[input(F32)]
         normed: ValueId,
@@ -330,15 +319,6 @@ pub enum Elemwise {
         bidirectional: bool,
         #[output(F32)]
         y: ValueId,
-    },
-    Hadamard {
-        #[input]
-        x: ValueId,
-        #[input]
-        signs: Option<ValueId>,
-        block: u32,
-        #[output(alias = x)]
-        x_out: ValueId,
     },
     /// `x op y`, element by element.
     Binary {
@@ -441,14 +421,6 @@ impl ModulateForm {
             ModulateForm::Scale | ModulateForm::TanhGate => 1,
         }
     }
-}
-
-/// A [`Elemwise::GateSigmoidMul`] gating by head: `x[n, h·d + i] *= scale ·
-/// σ(gate[n, h])`, `d` the `head_dim`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct GateHeads {
-    pub head_dim: u32,
-    pub scale: f32,
 }
 
 /// What an [`Elemwise::Binary`] computes.

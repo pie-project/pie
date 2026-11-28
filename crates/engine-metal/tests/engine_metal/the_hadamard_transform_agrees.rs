@@ -23,7 +23,7 @@ use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
 use kernels_metal::Tensor;
 use kernels_metal::elemwise::pointwise;
-use poem_ir::{Dtype, Elemwise, Operation};
+use poem_ir::Dtype;
 
 fn noise(at: u64) -> u32 {
     let mut x = at.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5E5E_1234_9ABC_DEF0;
@@ -317,108 +317,46 @@ fn the_hadamard_transform_agrees() {
     );
 }
 
-/// Build a one-node trace `x_out = hadamard(x, block)` with `x` of shape
-/// `[tokens, d]` and report whether `poem_ir::check` flags a `HadamardBlock`
-/// fault for it.
+/// Build `hadamard(x, block)` with `x` of shape `[tokens, d]` and report
+/// whether the builder rejects it.
 fn hadamard_check_faults(d: u64, block: u32) -> bool {
-    use poem_ir::{Def, Dim, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId};
-
-    let ty = Ty::Tensor {
-        shape: vec![Dim::Tokens, Dim::Const(d)],
-        dtype: Dtype::F32,
-    };
-    let trace = Trace {
-        facts: Default::default(),
-        inputs: Vec::new(),
-        name: String::from("hadamard_shape_probe"),
-        platform: Platform::Metal,
-        params: Vec::new(),
-        caches: Vec::new(),
-        values: vec![
-            ValueDecl {
-                def: Def::Input(RuntimeInput::Tokens),
-                ty: ty.clone(),
-            },
-            ValueDecl {
-                def: Def::Op(0),
-                ty,
-            },
-        ],
-        nodes: vec![Node {
-            op: Operation::Elemwise(Elemwise::Hadamard {
-                x: ValueId(0),
-                x_out: ValueId(1),
-                block,
-                signs: None,
-            }),
-            guard: Guard::Always,
-            layer: None,
-        }],
-        outputs: Vec::new(),
-        drafter: None,
-        covers: Vec::new(),
-    };
-
-    match poem_ir::check(&trace) {
-        Ok(()) => false,
-        Err(faults) => faults
-            .iter()
-            .any(|f| matches!(f, poem_ir::Fault::HadamardBlock { .. })),
-    }
+    std::panic::catch_unwind(|| {
+        let _ = poem::pattern::template(|p| {
+            let x = p.value(
+                "x",
+                poem_ir::Ty::Tensor {
+                    shape: vec![poem_ir::Dim::Tokens, poem_ir::Dim::Const(d)],
+                    dtype: Dtype::F32,
+                },
+            );
+            let _ = poem::ops::elemwise::hadamard_plain(&x, block);
+        });
+    })
+    .is_err()
 }
 
-/// Build a one-node trace `x_out = hadamard(x, 128, signs)` with an `act`-typed
-/// activation and a `sign`-typed sign diagonal, both a whole number of blocks
-/// wide, and report whether `poem_ir::check` flags a `HadamardSignDtype` fault.
+/// Build `hadamard(x, 128, signs)` with an `act`-typed activation and a
+/// `sign`-typed sign diagonal and report whether the builder rejects it.
 fn hadamard_sign_dtype_faults(act: Dtype, sign: Dtype) -> bool {
-    use poem_ir::{Def, Dim, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId};
-
-    let shape = vec![Dim::Tokens, Dim::Const(128)];
-    let x_ty = Ty::Tensor {
-        shape: shape.clone(),
-        dtype: act,
-    };
-    let sign_ty = Ty::Tensor { shape, dtype: sign };
-    let trace = Trace {
-        facts: Default::default(),
-        inputs: Vec::new(),
-        name: String::from("hadamard_sign_dtype_probe"),
-        platform: Platform::Metal,
-        params: Vec::new(),
-        caches: Vec::new(),
-        values: vec![
-            ValueDecl {
-                def: Def::Input(RuntimeInput::Tokens),
-                ty: x_ty.clone(),
-            },
-            ValueDecl {
-                def: Def::Input(RuntimeInput::Tokens),
-                ty: sign_ty,
-            },
-            ValueDecl {
-                def: Def::Op(0),
-                ty: x_ty,
-            },
-        ],
-        nodes: vec![Node {
-            op: Operation::Elemwise(Elemwise::Hadamard {
-                x: ValueId(0),
-                x_out: ValueId(2),
-                block: 128,
-                signs: Some(ValueId(1)),
-            }),
-            guard: Guard::Always,
-            layer: None,
-        }],
-        outputs: Vec::new(),
-        drafter: None,
-        covers: Vec::new(),
-    };
-
-    match poem_ir::check(&trace) {
-        Ok(()) => false,
-        Err(faults) => faults
-            .iter()
-            .any(|f| matches!(f, poem_ir::Fault::HadamardSignDtype { .. })),
-    }
+    std::panic::catch_unwind(|| {
+        let _ = poem::pattern::template(|p| {
+            let shape = vec![poem_ir::Dim::Tokens, poem_ir::Dim::Const(128)];
+            let x = p.value(
+                "x",
+                poem_ir::Ty::Tensor {
+                    shape: shape.clone(),
+                    dtype: act,
+                },
+            );
+            let s = p.value(
+                "s",
+                poem_ir::Ty::Tensor {
+                    shape,
+                    dtype: sign,
+                },
+            );
+            let _ = poem::ops::elemwise::hadamard(&x, 128, Some(&s));
+        });
+    })
+    .is_err()
 }

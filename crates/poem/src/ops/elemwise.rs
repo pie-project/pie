@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{GateHeads, NormAxis, NormWeight, ResidualGate, Turn};
+use poem_ir::{NormAxis, NormWeight, ResidualGate, Turn};
 
 pub use poem_ir::ops::elemwise::Yarn;
 
@@ -379,18 +379,10 @@ pub fn rope(
 }
 
 pub fn gate_sigmoid_mul(x: &Value, gate: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::GateSigmoidMul {
-            x: x.id(),
-            gate: gate.id(),
-            heads: None,
-            x_out: x_out.id(),
-        },
-        &[x, gate],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let gf = cast(gate, Dtype::F32);
+    let g = sigmoid(&gf);
+    cast(&mul(&xf, &g), x.dtype())
 }
 
 pub fn gate_sigmoid_mul_heads(x: &Value, gate: &Value, head_dim: u32, scale: f32) -> Value {
@@ -411,18 +403,12 @@ pub fn gate_sigmoid_mul_heads(x: &Value, gate: &Value, head_dim: u32, scale: f32
         x.dtype(),
         "the gate rides the rectangle's dtype"
     );
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::GateSigmoidMul {
-            x: x.id(),
-            gate: gate.id(),
-            heads: Some(GateHeads { head_dim, scale }),
-            x_out: x_out.id(),
-        },
-        &[x, gate],
-    );
-    x_out
+    let xf = cast(x, Dtype::F32);
+    let gf = cast(gate, Dtype::F32);
+    let s = sigmoid(&gf);
+    let sc = fill(&s, scale);
+    let g = mul(&s, &sc);
+    cast(&mul(&xf, &g), x.dtype())
 }
 
 pub fn hc_expand(x: &Value, streams: u32) -> Value {
@@ -859,22 +845,46 @@ pub fn sqrt(x: &Value) -> Value {
 /// Hadamard `H·S`; the sign vector repeats block-wise if it is wider than one
 /// block.
 pub fn hadamard(x: &Value, block: u32, signs: Option<&Value>) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    let mut ins: Vec<&Value> = vec![x];
-    if let Some(s) = signs {
-        ins.push(s);
-    }
-    r.push(
-        Elemwise::Hadamard {
-            x: x.id(),
-            x_out: x_out.id(),
-            block,
-            signs: signs.map(Value::id),
-        },
-        &ins,
+    assert!(
+        block.is_power_of_two() && (64..=1024).contains(&block),
+        "a Hadamard block of {block} is not a power of two in [64, 1024]"
     );
-    x_out
+    let w = u32::try_from(x.width()).expect("row width fits u32");
+    assert!(
+        w.is_multiple_of(block),
+        "row width {w} is not a multiple of Hadamard block {block}"
+    );
+    let mut cur = cast(x, Dtype::F32);
+    if let Some(s) = signs {
+        assert_eq!(
+            s.dtype(),
+            x.dtype(),
+            "the sign diagonal is {:?} and the activation is {:?}",
+            s.dtype(),
+            x.dtype()
+        );
+        let sw = u32::try_from(s.width()).expect("sign width fits u32");
+        assert!(
+            sw.is_multiple_of(block) && w.is_multiple_of(sw),
+            "sign width {sw} must be a multiple of block {block} dividing row width {w}"
+        );
+        cur = mul(&cur, s);
+    }
+    let cols = iota(x, w);
+    let stages = block.trailing_zeros();
+    for stage in 0..stages {
+        let half = 1u32 << stage;
+        let stride = half << 1;
+        let half_f = fill(x, half as f32);
+        let stride_f = fill(x, stride as f32);
+        let in_stride = mod_(&cols, &stride_f);
+        let upper = ge(&in_stride, &half_f);
+        let mate = select(&upper, &sub(&cols, &half_f), &add(&cols, &half_f));
+        let pv = peer(&cur, &mate);
+        cur = select(&upper, &sub(&pv, &cur), &add(&cur, &pv));
+    }
+    let inv = fill(x, 1.0 / (block as f32).sqrt());
+    cast(&mul(&cur, &inv), x.dtype())
 }
 
 /// A pure blockwise Hadamard, with no sign diagonal.
@@ -884,27 +894,9 @@ pub fn hadamard_plain(x: &Value, block: u32) -> Value {
 
 /// The Randomized Hadamard `H·(S·x)` with the ±1 sign diagonal `S` supplied as a
 /// parameter bank (a registered/checkpoint [`Weight`]) rather than a live value.
-/// The signs multiply the activation BEFORE the butterfly, matching the fork's
-/// `MUL(input, prism.hadamard.signs.<W>)` → `MUL_MAT(prism.hadamard.<block>, …)`
-/// chain exactly. The sign bank's element type must equal the activation's
-/// compute dtype (`±1` is exact in both `bf16` and `f32`).
 pub fn hadamard_signed(x: &Value, block: u32, signs: &Weight) -> Value {
-    let r = x.rec();
-    // A parameter bank is resolved from the op's `ValueId` field (as `matmul`
-    // and `scale` resolve their weights) — it has no producer, so it does not
-    // ride the `ins` scheduling list.
-    let signs_id = r.weight(signs);
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Hadamard {
-            x: x.id(),
-            x_out: x_out.id(),
-            block,
-            signs: Some(signs_id),
-        },
-        &[x],
-    );
-    x_out
+    let sv = weight_val(x, signs);
+    hadamard(x, block, Some(&sv))
 }
 
 /// Muse Spark's post-norm and residual gate (`elemwise.norm_gate`):

@@ -274,7 +274,10 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     NormAxis::Group(_) => {}
                 }
             }
-            Operation::Elemwise(Elemwise::GateSigmoidMul { .. }) => y.gate = true,
+            Operation::Elemwise(Elemwise::Unary {
+                op: poem_ir::UnaryOp::Sigmoid,
+                ..
+            }) => y.gate = true,
             Operation::Elemwise(Elemwise::Rope {
                 theta,
                 turn,

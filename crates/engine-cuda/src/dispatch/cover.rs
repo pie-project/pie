@@ -1968,6 +1968,116 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.gate_sigmoid_mul" => {
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                op: poem_ir::UnaryOp::Sigmoid,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let fan = self.plane_fan(*x);
+                    let src = self.tensor(*x);
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::gate::sigmoid_mul(
+                        self.ctx(),
+                        self.tensor(*gate),
+                        fan,
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                if let [
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                op: poem_ir::UnaryOp::Sigmoid,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    Node {
+                        op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                        ..
+                    },
+                ] = nodes
+                {
+                    let src = self.tensor(*x);
+                    let gate_t = self.tensor(*gate);
+                    let head_dim = src.width / gate_t.width;
+                    let mut dst = self.tensor(*y);
+                    if dst.ptr != src.ptr {
+                        kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                            .map_err(crate::error::kernel)?;
+                    }
+                    kernels_cuda::elemwise::gate::sigmoid_mul_heads(
+                        self.ctx(),
+                        gate_t,
+                        head_dim,
+                        *scale,
+                        &mut dst,
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             _ => {}
         }
         Ok(false)

@@ -103,6 +103,8 @@ pub fn all() -> Vec<Rule> {
         hc_gates_norm(),
         hc_rmsnorm_f32(),
         hc_collapse(),
+        gate_sigmoid_mul(),
+        hadamard(),
         res_blend_rmsnorm(),
         lse_sink(),
     ]
@@ -285,6 +287,47 @@ pub fn hc_collapse() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.hc_collapse", [pattern])
+}
+
+#[must_use]
+pub fn gate_sigmoid_mul() -> Rule {
+    let plain = template(|p| {
+        let x = p.rows("x", W);
+        let gate = p.rows("gate", W);
+        let y = elemwise::gate_sigmoid_mul(&x, &gate);
+        p.export("y", &y);
+    });
+    let heads = template(|p| {
+        p.free("value");
+        let x = p.rows("x", 4 * W);
+        let gate = p.rows("gate", W);
+        let y = elemwise::gate_sigmoid_mul_heads(&x, &gate, 4, 1.0);
+        p.export("y", &y);
+    });
+    Rule::new("fused.gate_sigmoid_mul", [plain, heads])
+}
+
+#[must_use]
+pub fn hadamard() -> Rule {
+    let mut patterns = Vec::new();
+    for block in [64u32, 128, 256, 512, 1024] {
+        patterns.push(template(move |p| {
+            p.free("width");
+            p.free("value");
+            let x = p.rows("x", u64::from(block));
+            let y = elemwise::hadamard_plain(&x, block);
+            p.export("y", &y);
+        }));
+        patterns.push(template(move |p| {
+            p.free("width");
+            p.free("value");
+            let x = p.rows("x", u64::from(block));
+            let s = p.weight("signs", [1, u64::from(block)]);
+            let y = elemwise::hadamard_signed(&x, block, &s);
+            p.export("y", &y);
+        }));
+    }
+    Rule::new("fused.hadamard", patterns)
 }
 
 /// DeepSeek-V4's attention: windowed and compressed-pool (all entries or the

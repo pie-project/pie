@@ -47,7 +47,7 @@ use poem_ir::{
 };
 
 /// The most ops one chain holds.
-pub const MAX_CHAIN: usize = 64;
+pub const MAX_CHAIN: usize = 128;
 
 /// `gelu`'s tanh form: `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`.
 const GELU_SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -635,7 +635,6 @@ fn lowers(op: &Operation) -> bool {
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
             Elemwise::Layernorm { .. } => true,
             Elemwise::Act { .. } => true,
-            Elemwise::GateSigmoidMul { heads, .. } => heads.is_none(),
             // AttnRes's blend of a row's closed blocks and its prefix
             Elemwise::ResBlend { .. } => true,
             Elemwise::Unary { .. }
@@ -1168,8 +1167,7 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
             Operation::Elemwise(
                 Elemwise::ResidualAdd { gate: None, .. }
                 | Elemwise::Binary { .. }
-                | Elemwise::Act { .. }
-                | Elemwise::GateSigmoidMul { heads: None, .. },
+                | Elemwise::Act { .. },
             ) => None,
             _ => return None,
         };
@@ -1963,16 +1961,6 @@ impl Builder {
                     }
                     ActFn::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
                 };
-                self.set(*x_out, out);
-            }
-            Elemwise::GateSigmoidMul {
-                x,
-                gate,
-                heads: None,
-                x_out,
-            } => {
-                let s = self.sigmoid(self.get(*gate)?);
-                let out = self.push(Op::Binary(Binary::Mul, self.get(*x)?, s));
                 self.set(*x_out, out);
             }
             _ => return None,

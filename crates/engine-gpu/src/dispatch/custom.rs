@@ -594,6 +594,51 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // GateSigmoidMul plain (5 nodes); heads form falls through to loop floor.
+        if let [
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sigmoid,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Mul,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                ..
+            },
+        ] = nodes
+        {
+            let src = self.tensor(*x);
+            let dst = self.tensor(*y);
+            kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                .and_then(|()| {
+                    kernels_slang::elemwise::pointwise::sigmoid_mul(
+                        self.ctx,
+                        self.tensor(*gate),
+                        dst,
+                    )
+                })
+                .map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         Ok(false)
     }
 }

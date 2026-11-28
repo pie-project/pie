@@ -28,10 +28,10 @@ pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, GateActivation,
-    GateHeads, Gather, GluAct, GridRule, IndexScore, Linear, ModulateForm, MropeForm, NormAxis,
-    NormNext, NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative,
-    ResidualGate, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp,
-    VoxelSegment, Yarn,
+    Gather, GluAct, GridRule, IndexScore, Linear, ModulateForm, MropeForm, NormAxis, NormNext,
+    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResidualGate,
+    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment,
+    Yarn,
 };
 pub use poem_ir_macros::Op;
 pub use request::Request;

@@ -195,11 +195,34 @@ fn word(query_len: u32) -> u64 {
 }
 
 fn hadamards(trace: &poem_ir::Trace) -> usize {
-    trace
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, Operation::Elemwise(Elemwise::Hadamard { .. })))
-        .count()
+    let mut count = 0usize;
+    let n = trace.nodes.len();
+    let mut i = 0;
+    while i < n {
+        if matches!(
+            trace.nodes[i].op,
+            Operation::Elemwise(Elemwise::Iota { .. })
+        ) {
+            let mut cur = i + 1;
+            let mut stages = 0u32;
+            while cur + 11 <= n
+                && matches!(
+                    trace.nodes[cur + 7].op,
+                    Operation::Elemwise(Elemwise::Peer { .. })
+                )
+            {
+                stages += 1;
+                cur += 11;
+            }
+            if (6..=10).contains(&stages) {
+                count += 1;
+                i = cur;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    count
 }
 
 /// Load a `micro_text` shell over the shared fixture at weight dtype `w`, with
