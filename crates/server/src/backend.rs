@@ -759,15 +759,36 @@ fn maybe_wrap_remote_checkpoint(
 }
 
 #[cfg(feature = "net")]
-fn cap_loopback_vram(residency: &mut engine::Residency, all_loopback: bool, bytes: u64) {
-    if !all_loopback {
+fn cap_loopback_vram(
+    residency: &mut engine::Residency,
+    all_loopback: bool,
+    shard_count: u32,
+    max_context: Option<u32>,
+    default_bytes: u64,
+) {
+    if !all_loopback || shard_count <= 1 {
         return;
     }
     if residency.device.budget.is_none()
         && residency.device_kv_budget.is_none()
         && residency.device_kv_tokens.is_none()
     {
-        residency.device.budget = Some(bytes);
+        residency.device.budget = Some(default_bytes);
+    }
+    // `engine-cuda` enforces `device.budget` against card-wide `total - free`;
+    // when multiple OS shard processes share one GPU on loopback, partition the
+    // per-process KV ceiling (`ceiling / (3 * N)`) so each rank reserves room
+    // for sibling weights, CUDA contexts, and concurrent arming peaks instead
+    // of letting the first rank in `back_whole()` consume 100% of the card cap.
+    if residency.device_kv_budget.is_none()
+        && residency.device_kv_tokens.is_none()
+        && max_context.is_some_and(|ctx| ctx > 0 && ctx <= 8192)
+        && let Some(ceiling) = residency.device.budget
+    {
+        let fair_kv = ceiling / u64::from(shard_count).saturating_mul(3);
+        if fair_kv > 0 {
+            residency.device_kv_budget = Some(fair_kv);
+        }
     }
 }
 
@@ -1330,7 +1351,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(pp_shards, "--pp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(pp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, 8u64 << 30);
+    cap_loopback_vram(&mut residency, all_loopback, pp, max_context, 8u64 << 30);
 
     let (pp_bind, pp_adv) = (env_socket_addr("PIE_PP_COMM_BIND"), env_socket_addr("PIE_PP_COMM_ADVERTISE"));
     let mut edge_coords = Vec::with_capacity(pp as usize);
@@ -1550,7 +1571,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(tp_shards, "--tp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(tp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, 8u64 << 30);
+    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, 8u64 << 30);
 
     let (tp_coord, tp_transport, tp_addr_str) = if tp_uses_uds_shm(all_loopback) {
         #[cfg(unix)]
@@ -1962,16 +1983,27 @@ mod topology_tests {
     }
 
     #[test]
-    fn cap_loopback_vram_respects_explicit_budget_without_forcing_small_kv_cap() {
+    fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
         let mut unbudgeted = engine::Residency::default();
-        cap_loopback_vram(&mut unbudgeted, true, 8u64 << 30);
+        cap_loopback_vram(&mut unbudgeted, true, 2, Some(4096), 8u64 << 30);
         assert_eq!(unbudgeted.device.budget, Some(8u64 << 30));
-        assert_eq!(unbudgeted.device_kv_budget, None);
+        assert_eq!(unbudgeted.device_kv_budget, Some((8u64 << 30) / 6));
 
         let mut explicit = engine::Residency::default();
-        explicit.device.budget = Some(6u64 << 30);
-        cap_loopback_vram(&mut explicit, true, 8u64 << 30);
-        assert_eq!(explicit.device.budget, Some(6u64 << 30));
-        assert_eq!(explicit.device_kv_budget, None);
+        explicit.device.budget = Some(10u64 << 30);
+        cap_loopback_vram(&mut explicit, true, 2, Some(4096), 8u64 << 30);
+        assert_eq!(explicit.device.budget, Some(10u64 << 30));
+        assert_eq!(explicit.device_kv_budget, Some((10u64 << 30) / 6));
+
+        // Unbounded context or cross-host (`all_loopback == false`) leaves kv budget unset.
+        let mut wide = engine::Residency::default();
+        wide.device.budget = Some(10u64 << 30);
+        cap_loopback_vram(&mut wide, true, 2, None, 8u64 << 30);
+        assert_eq!(wide.device_kv_budget, None);
+
+        let mut remote = engine::Residency::default();
+        remote.device.budget = Some(10u64 << 30);
+        cap_loopback_vram(&mut remote, false, 2, Some(4096), 8u64 << 30);
+        assert_eq!(remote.device_kv_budget, None);
     }
 }

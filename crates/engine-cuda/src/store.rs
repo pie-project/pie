@@ -2126,11 +2126,27 @@ impl Pools {
             self.chunks.segments_for(u64::from(fitted))
         };
         // The fit that sized these chunks ran in this same step of the
-        // load, so the card holds them: a refusal here is a fit that
-        // counted wrong, and the load says so.
-        match self.chunks.commit_segments(&mut self.pool, segments)? {
-            Commit::Committed => {}
-            refusal => return Err(refuse(&self.pool, refusal)),
+        // load, so a single process holds them; when multiple shard processes
+        // share one physical GPU, a sibling may commit VRAM between `fit` and
+        // `back_whole`, so step down proportionally to `spare` while still
+        // failing closed if zero segments fit.
+        let mut target = segments;
+        loop {
+            match self.chunks.commit_segments(&mut self.pool, target)? {
+                Commit::Committed => break,
+                Commit::Exhausted { growth, spare } => {
+                    let already = self.chunks.committed_segments();
+                    let next = stepdown_segments(already, target, growth, spare);
+                    if next <= already && already == 0 {
+                        return Err(refuse(&self.pool, Commit::Exhausted { growth, spare }));
+                    }
+                    if next <= already {
+                        break;
+                    }
+                    target = next;
+                }
+                refusal => return Err(refuse(&self.pool, refusal)),
+            }
         }
         self.whole = true;
         Ok(())
@@ -2505,6 +2521,18 @@ fn slab_row(has_state: bool, slots: u32, slot: u32) -> Result<bool> {
     Ok(true)
 }
 
+fn stepdown_segments(already: u32, target: u32, growth: u64, spare: u64) -> u32 {
+    if growth == 0 || target <= already {
+        return already;
+    }
+    let extra = target - already;
+    let fit_extra = u32::try_from(
+        u128::from(extra).saturating_mul(u128::from(spare)) / u128::from(growth),
+    )
+    .unwrap_or(0);
+    already.saturating_add(fit_extra).min(target - 1)
+}
+
 fn refuse(pool: &PhysicalPool, outcome: Commit) -> Fault {
     let page = pool.page_bytes();
     match outcome {
@@ -2875,5 +2903,13 @@ mod tests {
                 have: 256
             })
         ));
+    }
+
+    #[test]
+    fn back_whole_stepdown_segments_reduces_proportionally_and_fails_closed_at_zero() {
+        assert_eq!(stepdown_segments(0, 100, 6400, 6362), 99);
+        assert_eq!(stepdown_segments(10, 100, 900, 450), 55);
+        assert_eq!(stepdown_segments(0, 100, 6400, 0), 0);
+        assert_eq!(stepdown_segments(5, 5, 100, 50), 5);
     }
 }
