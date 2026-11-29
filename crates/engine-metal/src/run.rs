@@ -1518,6 +1518,16 @@ impl<'c> Run<'c> {
         Some((crate::device::alloc::slab_id(row.slab()), row.offset()))
     }
 
+    /// Whether `a` and `b` are the same rows: one handle, or two the carve
+    /// bound over one arena rectangle (a value written in place of another).
+    pub(crate) fn same_rows(&self, a: Tensor, b: Tensor) -> bool {
+        a.buf == b.buf
+            || (a.rows, a.width, a.dtype) == (b.rows, b.width, b.dtype)
+                && self
+                    .address(a.buf)
+                    .is_some_and(|at| self.address(b.buf) == Some(at))
+    }
+
     pub(crate) fn set_copy(&mut self, plan: CopyPlan) {
         self.copy = plan;
     }

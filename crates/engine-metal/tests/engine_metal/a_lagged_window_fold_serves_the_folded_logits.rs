@@ -111,8 +111,8 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
     let poem = copy.join("muse_glimmer.poem");
     let text = std::fs::read_to_string(&poem).expect("the package reads");
     let patched = text.replace(
-        "        win = windows[reading]\n",
-        "        win = windows[reading]\n        if win and l % 2 == 1:\n            win = m.window // 2\n",
+        "layer(y, inputs, m, positions, windows, routes)",
+        "layer(y, inputs, m, positions, [m.window // 2, None] if l % 2 == 1 else windows, routes)",
     );
     assert_ne!(patched, text, "the patch applies");
     std::fs::write(&poem, patched).expect("the package writes");

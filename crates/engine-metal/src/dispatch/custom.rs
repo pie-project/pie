@@ -1118,7 +1118,7 @@ impl DispatchFused for Run<'_> {
         if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
             let src = self.tensor(y).map_err(crate::error::kernel)?;
             let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
-            let r = if src.buf != dst.buf {
+            let r = if !self.same_rows(src, dst) {
                 kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
             } else {
                 Ok(())
@@ -1234,13 +1234,26 @@ impl DispatchFused for Run<'_> {
             && nx == y_out
         {
             let plus_one = matches!(nw, NormWeight::PlusOne(_));
-            let src = self.tensor(y).map_err(crate::error::kernel)?;
-            let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
-            if src.buf != dst.buf {
-                let copy = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst);
-                self.settled(copy).map_err(crate::error::kernel)?;
-            }
-            let r = self.residual_add_rmsnorm(x, y_out, w, plus_one, eps, out);
+            // The kernel folds `x` into its residual in place. A sum read only
+            // by the norm here is interior, and the compiler gives it no slot:
+            // where the cover lets `y_out` take `y`'s rows, it folds into `y`.
+            let sum = if !self.resolvable(y_out)
+                && cover
+                    .candidates
+                    .iter()
+                    .any(|c| c.aliases.contains(&(y_out, y)))
+            {
+                y
+            } else {
+                let src = self.tensor(y).map_err(crate::error::kernel)?;
+                let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
+                if !self.same_rows(src, dst) {
+                    let copy = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst);
+                    self.settled(copy).map_err(crate::error::kernel)?;
+                }
+                y_out
+            };
+            let r = self.residual_add_rmsnorm(x, sum, w, plus_one, eps, out);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
