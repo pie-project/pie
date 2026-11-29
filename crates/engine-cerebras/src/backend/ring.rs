@@ -10,6 +10,12 @@ use super::fire::FIRST_LOOP;
 use super::kv::Cached;
 use crate::wafer;
 
+/// The laps a launch seating a lane runs past its rows (the run-on launch takes the rest).
+const JOIN_LOOP: usize = 1;
+
+/// The last laps a launch running on to every seat's last row leaves to a launch of their own.
+const TAIL: usize = 4;
+
 /// A lane's rows in a fire: every token to its last row, and the positions whose logits are read
 /// (none: the argmax after the last).
 pub(super) struct Want {
@@ -42,13 +48,14 @@ struct Lane {
     end: Option<usize>,
 }
 
-/// One seat's passes of the launch out: its lane, the position and token they start from, and
-/// the tokens forced after.
+/// One seat's passes of the launch out: its lane, the position and token they start from, the
+/// tokens forced after, and the rows it streams ahead of the laps.
 struct Run {
     slot: u32,
     pos: usize,
     first: u32,
     force: Vec<u32>,
+    stream: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,6 +167,8 @@ pub(super) struct Ring {
     out: Option<Vec<Option<Run>>>,
     /// The want whose logits the launch out reads (an index into the rows' wants).
     reading: Option<usize>,
+    /// The seat whose row the launch out ends on, its logits read.
+    reader: Option<usize>,
 }
 
 impl Ring {
@@ -189,6 +198,7 @@ impl Ring {
             fires: 0,
             out: None,
             reading: None,
+            reader: None,
         }
     }
 
@@ -441,37 +451,68 @@ impl Ring {
                 .find(|w| w.0 == slot)
                 .map(|w| (w.1, s.from(slot, w.1)))
         };
-        let need = wants.iter().map(|w| w.1.len() - self.from(w.0, w.1)).max();
+        // each want's rows but its last streamed ahead of the laps, leaving the launch a lap
+        let mut stream = vec![0usize; m];
+        let mut budget = (self.most * m).saturating_sub(m);
+        for w in wants {
+            if let Some(j) = self.seat_of(w.0) {
+                let from = self.from(w.0, w.1);
+                stream[j] = (w.1.len() - from).saturating_sub(1).min(budget);
+                stream[j] = stream[j].min(self.room(j).saturating_sub(from + 1));
+                budget -= stream[j];
+            }
+        }
+        let streamed = |s: &Ring, slot| s.seat_of(slot).map_or(0, |j| stream[j]);
+        let sum: usize = stream.iter().sum();
+        let need = wants
+            .iter()
+            .map(|w| w.1.len() - self.from(w.0, w.1) - streamed(self, w.0))
+            .max();
         let joins = wants.iter().any(|w| self.from(w.0, w.1) == 0);
         if joins {
             self.next = FIRST_LOOP;
         }
         let room = wants
             .iter()
-            .filter_map(|w| Some(self.room(self.seat_of(w.0)?) - self.from(w.0, w.1)))
+            .filter_map(|w| {
+                let j = self.seat_of(w.0)?;
+                Some(self.room(j) - self.from(w.0, w.1) - stream[j])
+            })
             .min();
+        // (the launch ends on the first want's last row read)
         let read = wants
             .iter()
             .filter(|w| w.2)
-            .filter_map(|w| Some((self.seat_of(w.0)?, w.1.len() - self.from(w.0, w.1))))
-            .min();
+            .filter_map(|w| {
+                let j = self.seat_of(w.0)?;
+                let laps = w.1.len() - self.from(w.0, w.1) - stream[j];
+                Some(((laps - 1) * m + j, (j, laps)))
+            })
+            .min()
+            .map(|r| r.1);
+        self.reader = read.map(|r| r.0);
         let mut passes = 0;
         let mut reads = false;
         if let Some((j, laps)) = read {
-            let most = self.most.min(room.unwrap_or(self.positions));
+            let most = (self.most - sum.div_ceil(m)).min(room.unwrap_or(self.positions));
             reads = laps <= most;
-            passes = if reads {
-                (laps - 1) * m + j + 1
-            } else {
-                most * m
-            };
+            passes = sum
+                + if reads {
+                    (laps - 1) * m + j + 1
+                } else {
+                    most * m
+                };
         }
         if passes == 0 {
-            let mut laps = self.next.max(need.unwrap_or(0)).min(self.ahead);
+            let first = if joins { JOIN_LOOP } else { self.next };
+            let mut laps = first.max(need.unwrap_or(0)).min(self.ahead);
             laps = laps.min(room.unwrap_or(laps));
             // (no further than the seats' lanes' last rows, where each states its own)
             if let Some(most) = self.last_laps(wants) {
                 laps = laps.min(most.max(need.unwrap_or(0)));
+                if wants.is_empty() && laps == most && most > 2 * TAIL {
+                    laps = most - TAIL;
+                }
             }
             for (j, s) in self.seats.iter().enumerate() {
                 if let (Some(slot), true) = (s.lane, s.holds)
@@ -485,7 +526,7 @@ impl Ring {
                     }
                 }
             }
-            passes = laps * m;
+            passes = sum + laps.min(self.most - sum.div_ceil(m)) * m;
             self.next = if joins { FIRST_LOOP } else { self.ahead };
         }
         let mut launch = wafer::Launch {
@@ -495,6 +536,7 @@ impl Ring {
             passes,
             logits: reads,
             windows: None,
+            stream: stream.clone(),
         };
         // (none to run on: nothing out)
         if passes == 0 && wants.is_empty() {
@@ -502,7 +544,7 @@ impl Ring {
         }
         let mut out = Vec::with_capacity(m);
         for j in 0..m {
-            let laps = (passes + m - 1 - j) / m;
+            let laps = stream[j] + (passes - sum + m - 1 - j) / m;
             let seat = self.seats[j];
             let run = seat.lane.filter(|_| laps > 0).and_then(|slot| {
                 if let Some((fed, pos)) = from(self, slot) {
@@ -512,6 +554,7 @@ impl Ring {
                         pos,
                         first: fed[pos],
                         force: fed[pos + 1..end].to_vec(),
+                        stream: stream[j],
                     });
                 }
                 let k = &self.lanes.get(&slot)?.known;
@@ -521,6 +564,7 @@ impl Ring {
                     pos: k.tokens.len(),
                     first: k.argmax.last().copied().flatten()?,
                     force: Vec::new(),
+                    stream: 0,
                 })
             });
             self.seats[j].holds = if laps > 0 { run.is_some() } else { seat.holds };
@@ -565,7 +609,13 @@ impl Ring {
     /// The launch out landed with `winners`, every pass's argmax.
     fn land(&mut self, winners: &[u32]) {
         let m = self.seats.len();
-        for (j, run) in self.out.take().into_iter().flatten().enumerate() {
+        let out = self.out.take().unwrap_or_default();
+        let stream: Vec<usize> = out
+            .iter()
+            .map(|r| r.as_ref().map_or(0, |r| r.stream))
+            .collect();
+        let order = crate::artifact::seat_rows(m, &stream, winners.len());
+        for (j, run) in out.into_iter().enumerate() {
             let Some(run) = run.filter(|r| self.seats[j].lane == Some(r.slot)) else {
                 continue;
             };
@@ -573,7 +623,8 @@ impl Ring {
                 continue;
             };
             let mut token = run.first;
-            for (lap, &best) in winners.iter().skip(j).step_by(m).enumerate() {
+            let rows = order.iter().zip(winners).filter(|((s, _), _)| *s == j);
+            for (lap, (_, &best)) in rows.enumerate() {
                 lane.known.tokens.push(token);
                 lane.known.argmax.push(Some(best));
                 token = run.force.get(lap).copied().unwrap_or(best);
@@ -706,15 +757,14 @@ impl Ring {
             }
             rows.truncate(self.seats.len());
             let launch = self.launch(&rows)?;
-            // the want its logits are for: the lowest seat's
+            // the want its logits are for: the seat's the launch ends on
             let reader = rows
                 .iter()
                 .zip(&open)
                 .filter(|(r, _)| launch.logits && r.2)
-                .filter_map(|(r, &i)| Some((self.seat_of(r.0)?, i)))
-                .min();
+                .find(|(r, _)| self.seat_of(r.0).is_some() && self.seat_of(r.0) == self.reader);
             dev.post(launch)?;
-            self.reading = Some(reader.map_or(usize::MAX, |(_, i)| i));
+            self.reading = Some(reader.map_or(usize::MAX, |(_, &i)| i));
         }
     }
 
@@ -848,8 +898,8 @@ mod tests {
             }
             let m = self.seats.len();
             let mut winners = Vec::new();
-            for s in 0..l.passes {
-                let (j, lap) = (s % m, s / m);
+            let order = crate::artifact::seat_rows(m, &l.stream, l.passes);
+            for (s, &(j, lap)) in order.iter().enumerate() {
                 let p = l.pos[j] + lap;
                 assert!(p < self.positions, "seat {j} past its positions");
                 // (a seat of no window writes no cells: its winners are no token's)
@@ -879,6 +929,11 @@ mod tests {
                 } else if let Some(&t) = l.force[j].get(lap - 1) {
                     t
                 } else {
+                    // (the token loop: the argmax of the pass a lap before, the seat's row before)
+                    assert!(
+                        s >= m && order[s - m] == (j, lap - 1),
+                        "seat {j} row {lap} off the loop"
+                    );
                     winners[s - m]
                 };
                 self.seats[j].push(token);

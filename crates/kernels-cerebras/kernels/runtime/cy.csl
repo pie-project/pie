@@ -255,6 +255,7 @@ task pass_task() void {
       seats.next(); //+seats
     }
   }
+  seats.end(); //+seats
   sys_mod.unblock_cmd_stream();
 }
 fn compute(steps: u32, start_pos: u32) void {
