@@ -230,6 +230,13 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
 #[must_use]
 pub fn find_cut_forbidden_intervals(trace: &Trace) -> Vec<(u32, u32)> {
     let (node_layers, _) = effective_node_layers(trace);
+    find_cut_forbidden_intervals_with_layers(trace, &node_layers)
+}
+
+fn find_cut_forbidden_intervals_with_layers(
+    trace: &Trace,
+    node_layers: &[Option<u32>],
+) -> Vec<(u32, u32)> {
     let mut cache_spans: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut ins = Vec::new();
 
@@ -271,13 +278,20 @@ pub fn find_cut_forbidden_intervals(trace: &Trace) -> Vec<(u32, u32)> {
     merged
 }
 
-/// Estimates per-layer `(weight_bytes, proxy_flops)` and tail overhead (`lm_head` + Eta)
-/// for weighted pipeline stage balancing.
-fn layer_costs(trace: &Trace) -> (Vec<(u64, u64)>, u64) {
-    let (node_layers, total_layers) = effective_node_layers(trace);
+/// Estimates per-layer `(weight_bytes, proxy_flops)`, Stage 0 head overhead (embeddings),
+/// and Stage `P-1` tail overhead (`lm_head` + final norm + drafter) for weighted stage balancing.
+fn layer_costs(
+    trace: &Trace,
+    node_layers: &[Option<u32>],
+    total_layers: u32,
+) -> (Vec<(u64, u64)>, u64, u64) {
     let n_layers = total_layers as usize;
+    let first_layered = node_layers.iter().position(|l| l.is_some());
     let mut costs = vec![(0u64, 0u64); n_layers];
     let mut seen_layer_param: BTreeSet<(usize, u32)> = BTreeSet::new();
+    let mut seen_head_param: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_tail_param: BTreeSet<u32> = BTreeSet::new();
+    let mut head_weight_bytes = 0u64;
     let mut tail_weight_bytes = 0u64;
     let mut ins = Vec::new();
 
@@ -299,7 +313,11 @@ fn layer_costs(trace: &Trace) -> (Vec<(u64, u64)>, u64) {
                     if seen_layer_param.insert((l as usize, p)) {
                         node_w = node_w.saturating_add(bytes);
                     }
-                } else {
+                } else if first_layered.is_some_and(|first| i < first) {
+                    if seen_head_param.insert(p) {
+                        head_weight_bytes = head_weight_bytes.saturating_add(bytes);
+                    }
+                } else if seen_tail_param.insert(p) {
                     tail_weight_bytes = tail_weight_bytes.saturating_add(bytes);
                 }
             }
@@ -314,20 +332,25 @@ fn layer_costs(trace: &Trace) -> (Vec<(u64, u64)>, u64) {
             entry.1 = entry.1.saturating_add(node_w.saturating_add(1024));
         }
     }
-    (costs, tail_weight_bytes)
+    (costs, head_weight_bytes, tail_weight_bytes)
 }
 
 /// Partitions `0..effective_decoder_layers` into `pp` contiguous stages minimizing
-/// maximum stage cost (memory + FLOPs + Stage `P-1` tail overhead) while never
-/// cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
+/// maximum stage cost (memory + FLOPs + Stage 0 embed + Stage `P-1` tail overhead)
+/// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
 pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String> {
     if pp == 0 {
         return Err("pp must be >= 1".into());
     }
-    let (_, total_layers) = effective_node_layers(trace);
+    let (node_layers, total_layers) = effective_node_layers(trace);
+    let (costs, head_overhead, tail_overhead) = layer_costs(trace, &node_layers, total_layers);
     if pp == 1 {
-        let (costs, tail) = layer_costs(trace);
-        let wb: u64 = costs.iter().map(|c| c.0).sum::<u64>().saturating_add(tail);
+        let wb: u64 = costs
+            .iter()
+            .map(|c| c.0)
+            .sum::<u64>()
+            .saturating_add(head_overhead)
+            .saturating_add(tail_overhead);
         let fl: u64 = costs.iter().map(|c| c.1).sum();
         return Ok(vec![StageSpec {
             pp_stage: 0,
@@ -343,7 +366,7 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
         ));
     }
 
-    let forbidden = find_cut_forbidden_intervals(trace);
+    let forbidden = find_cut_forbidden_intervals_with_layers(trace, &node_layers);
     let cut_allowed = |boundary: u32| -> bool {
         // Boundary `b` splits `0..b` from `b..L`; forbidden if `lo < b <= hi`.
         !forbidden.iter().any(|&(lo, hi)| lo < boundary && boundary <= hi)
@@ -367,7 +390,6 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
         ));
     }
 
-    let (costs, tail_overhead) = layer_costs(trace);
     let block_cost: Vec<(u64, u64)> = blocks
         .iter()
         .map(|&(s, e)| {
@@ -393,7 +415,8 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
     for i in 0..nb {
         prefix[i + 1] = prefix[i].saturating_add(scalar[i]);
     }
-    // Weight tail stage overhead moderately (half of non-layer params, e.g. lm_head).
+    // Credit pre-layer embeddings to Stage 0 and post-layer lm_head/norm to Stage P-1.
+    let head_bonus = head_overhead / 2;
     let tail_bonus = tail_overhead / 2;
 
     // DP: dp[s][i] = min over splits of max stage cost when partitioning first `i` blocks into `s` stages.
@@ -402,6 +425,7 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
     dp[0][0] = 0;
 
     for s in 1..=p {
+        let is_first = s == 1;
         let is_last = s == p;
         for i in s..=nb {
             for k in (s - 1)..i {
@@ -410,6 +434,7 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
                 }
                 let seg = prefix[i]
                     .saturating_sub(prefix[k])
+                    .saturating_add(if is_first { head_bonus } else { 0 })
                     .saturating_add(if is_last { tail_bonus } else { 0 });
                 let worst = dp[s - 1][k].max(seg);
                 if worst < dp[s][i] {
@@ -622,19 +647,6 @@ pub fn project_all_stages(
     Ok(projections)
 }
 
-/// Convenience entry point projecting a single pipeline stage `pp_stage`.
-pub fn project_rank(
-    whole_trace: &Trace,
-    mesh: &MeshPlan,
-    pp_stage: u32,
-) -> Result<RankProjection, String> {
-    if pp_stage >= mesh.pp {
-        return Err(format!("pp_stage {pp_stage} out of range for pp={}", mesh.pp));
-    }
-    let mut all = project_all_stages(whole_trace, mesh)?;
-    Ok(all.swap_remove(pp_stage as usize))
-}
-
 fn stage_for_layer(stages: &[StageSpec], layer: u32) -> u32 {
     for spec in stages {
         if layer >= spec.layer_start && layer < spec.layer_end {
@@ -813,9 +825,13 @@ fn compute_cut_edges(
     }
 
     // Eta-consumed outputs ride to Stage P-1 (sole Eta owner); external-only
-    // BulkOutputs (`Taps`, non-Eta `Voxels`) direct-exit from their producing stage.
+    // BulkOutputs (`Taps`, non-Eta `Voxels`) direct-exit from their producing stage,
+    // carrying their optional `grid` value if produced on an earlier stage.
     for output in &trace.outputs {
         if poem_ir::distributed::is_bulk_output(output) {
+            if let (Some(dst), Some(grid)) = (val_stage[output.value.0 as usize], output.grid) {
+                record_use(grid, dst);
+            }
             continue;
         }
         for v in output.values() {
@@ -866,49 +882,49 @@ fn detect_tied_params(trace: &Trace, node_stage: &[u32], tail_stage: u32) -> Vec
         .collect()
 }
 
-fn extract_stage_trace(
-    whole: &Trace,
-    global: &GlobalAnalysis,
-    node_stage: &[u32],
-    val_stage: &[Option<u32>],
-    cut_edges: &[CutEdge],
+struct StageBuilder<'a> {
+    whole: &'a Trace,
+    val_stage: &'a [Option<u32>],
     stage: u32,
-    pp_size: u32,
-) -> Result<Trace, String> {
-    let is_tail = stage + 1 == pp_size;
-    let mut new_params = Vec::new();
-    let mut param_map: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut new_caches = Vec::new();
-    let mut cache_map: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut new_inputs = Vec::new();
-    let mut guest_input_map: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut new_values: Vec<ValueDecl> = Vec::new();
-    let mut val_map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-    let mut new_nodes: Vec<Node> = Vec::new();
+    new_params: Vec<poem_ir::Param>,
+    param_map: BTreeMap<u32, u32>,
+    new_caches: Vec<poem_ir::CacheRow>,
+    cache_map: BTreeMap<u32, u32>,
+    new_inputs: Vec<poem_ir::GuestInput>,
+    guest_input_map: BTreeMap<u32, u32>,
+    new_values: Vec<ValueDecl>,
+    val_map: BTreeMap<ValueId, ValueId>,
+    new_nodes: Vec<Node>,
+    cloned_struct_nodes: BTreeSet<usize>,
+}
 
-    // Helper: ensure a non-op value (Input / Weight / Cache) or Merge is imported into this stage.
-    // Struct-typed op outputs from earlier stages are cloned locally.
-    #[allow(clippy::too_many_arguments)]
-    fn import_value(
-        whole: &Trace,
-        v: ValueId,
-        val_stage: &[Option<u32>],
-        stage: u32,
-        new_params: &mut Vec<poem_ir::Param>,
-        param_map: &mut BTreeMap<u32, u32>,
-        new_caches: &mut Vec<poem_ir::CacheRow>,
-        cache_map: &mut BTreeMap<u32, u32>,
-        new_inputs: &mut Vec<poem_ir::GuestInput>,
-        guest_input_map: &mut BTreeMap<u32, u32>,
-        new_values: &mut Vec<ValueDecl>,
-        val_map: &mut BTreeMap<ValueId, ValueId>,
-        cloned_struct_nodes: &mut Vec<usize>,
-        cloned_set: &mut BTreeSet<usize>,
-    ) -> ValueId {
-        if let Some(&mapped) = val_map.get(&v) {
-            return mapped;
+impl<'a> StageBuilder<'a> {
+    fn new(whole: &'a Trace, val_stage: &'a [Option<u32>], stage: u32) -> Self {
+        Self {
+            whole,
+            val_stage,
+            stage,
+            new_params: Vec::new(),
+            param_map: BTreeMap::new(),
+            new_caches: Vec::new(),
+            cache_map: BTreeMap::new(),
+            new_inputs: Vec::new(),
+            guest_input_map: BTreeMap::new(),
+            new_values: Vec::new(),
+            val_map: BTreeMap::new(),
+            new_nodes: Vec::new(),
+            cloned_struct_nodes: BTreeSet::new(),
         }
-        let decl = &whole.values[v.0 as usize];
+    }
+
+    /// Imports a value from `whole` into this stage, rematerializing cross-stage
+    /// `Ty::Struct` plan ops directly in topological dependency order (zero
+    /// `Def::Op(u32::MAX)` placeholders).
+    fn import_value(&mut self, v: ValueId) -> Result<ValueId, String> {
+        if let Some(&mapped) = self.val_map.get(&v) {
+            return Ok(mapped);
+        }
+        let decl = &self.whole.values[v.0 as usize];
         match &decl.def {
             Def::Input(ri) => {
                 let new_ri = match *ri {
@@ -918,9 +934,9 @@ fn extract_stage_trace(
                         width,
                         dtype,
                     } => {
-                        let mapped_id = *guest_input_map.entry(id).or_insert_with(|| {
-                            let next = new_inputs.len() as u32;
-                            new_inputs.push(whole.inputs[id as usize].clone());
+                        let mapped_id = *self.guest_input_map.entry(id).or_insert_with(|| {
+                            let next = self.new_inputs.len() as u32;
+                            self.new_inputs.push(self.whole.inputs[id as usize].clone());
                             next
                         });
                         poem_ir::RuntimeInput::Guest {
@@ -932,133 +948,137 @@ fn extract_stage_trace(
                     }
                     other => other,
                 };
-                let id = ValueId(new_values.len() as u32);
-                new_values.push(ValueDecl {
+                let id = ValueId(self.new_values.len() as u32);
+                self.new_values.push(ValueDecl {
                     def: Def::Input(new_ri),
                     ty: decl.ty.clone(),
                 });
-                val_map.insert(v, id);
-                id
+                self.val_map.insert(v, id);
+                Ok(id)
             }
             Def::Weight(p) => {
-                let mapped_p = *param_map.entry(*p).or_insert_with(|| {
-                    let next = new_params.len() as u32;
-                    new_params.push(whole.params[*p as usize].clone());
+                let mapped_p = *self.param_map.entry(*p).or_insert_with(|| {
+                    let next = self.new_params.len() as u32;
+                    self.new_params.push(self.whole.params[*p as usize].clone());
                     next
                 });
-                let id = ValueId(new_values.len() as u32);
-                new_values.push(ValueDecl {
+                let id = ValueId(self.new_values.len() as u32);
+                self.new_values.push(ValueDecl {
                     def: Def::Weight(mapped_p),
                     ty: decl.ty.clone(),
                 });
-                val_map.insert(v, id);
-                id
+                self.val_map.insert(v, id);
+                Ok(id)
             }
             Def::Cache(c) => {
-                let mapped_c = *cache_map.entry(*c).or_insert_with(|| {
-                    let next = new_caches.len() as u32;
-                    new_caches.push(whole.caches[*c as usize].clone());
+                let mapped_c = *self.cache_map.entry(*c).or_insert_with(|| {
+                    let next = self.new_caches.len() as u32;
+                    self.new_caches.push(self.whole.caches[*c as usize].clone());
                     next
                 });
-                let id = ValueId(new_values.len() as u32);
-                new_values.push(ValueDecl {
+                let id = ValueId(self.new_values.len() as u32);
+                self.new_values.push(ValueDecl {
                     def: Def::Cache(mapped_c),
                     ty: decl.ty.clone(),
                 });
-                val_map.insert(v, id);
-                id
+                self.val_map.insert(v, id);
+                Ok(id)
             }
             Def::Merge(arms) => {
-                let mapped_arms: Vec<(ValueId, Guard)> = arms
-                    .iter()
-                    .map(|(arm, g)| {
-                        let m = import_value(
-                            whole,
-                            *arm,
-                            val_stage,
-                            stage,
-                            new_params,
-                            param_map,
-                            new_caches,
-                            cache_map,
-                            new_inputs,
-                            guest_input_map,
-                            new_values,
-                            val_map,
-                            cloned_struct_nodes,
-                            cloned_set,
-                        );
-                        (m, g.clone())
-                    })
-                    .collect();
-                let id = ValueId(new_values.len() as u32);
-                new_values.push(ValueDecl {
+                let mut mapped_arms = Vec::with_capacity(arms.len());
+                for (arm, g) in arms {
+                    let m = self.import_value(*arm)?;
+                    mapped_arms.push((m, g.clone()));
+                }
+                let id = ValueId(self.new_values.len() as u32);
+                self.new_values.push(ValueDecl {
                     def: Def::Merge(mapped_arms),
                     ty: decl.ty.clone(),
                 });
-                val_map.insert(v, id);
-                id
+                self.val_map.insert(v, id);
+                Ok(id)
             }
             Def::Op(n) => {
-                // If this is a Ty::Struct value produced in an earlier stage, clone its defining node locally.
-                if matches!(decl.ty, Ty::Struct(_)) && val_stage[v.0 as usize] != Some(stage) {
-                    let node_idx = *n as usize;
-                    if cloned_set.insert(node_idx) {
-                        let mut dep_ins = Vec::new();
-                        whole.nodes[node_idx].op.inputs(&mut dep_ins);
-                        for dep in dep_ins {
-                            import_value(
-                                whole,
-                                dep,
-                                val_stage,
-                                stage,
-                                new_params,
-                                param_map,
-                                new_caches,
-                                cache_map,
-                                new_inputs,
-                                guest_input_map,
-                                new_values,
-                                val_map,
-                                cloned_struct_nodes,
-                                cloned_set,
-                            );
-                        }
-                        cloned_struct_nodes.push(node_idx);
-                    }
-                    let id = ValueId(new_values.len() as u32);
-                    new_values.push(ValueDecl {
-                        def: Def::Op(u32::MAX),
-                        ty: decl.ty.clone(),
-                    });
-                    val_map.insert(v, id);
-                    id
+                let node_idx = *n as usize;
+                if matches!(decl.ty, Ty::Struct(_))
+                    && self.val_stage[v.0 as usize] != Some(self.stage)
+                {
+                    self.emit_cloned_struct_node(node_idx)?;
+                    self.val_map.get(&v).copied().ok_or_else(|| {
+                        format!(
+                            "stage {}: cloned struct node {node_idx} did not produce value {v:?}",
+                            self.stage
+                        )
+                    })
                 } else {
-                    // Normal local op output (pre-allocated when emitting nodes).
-                    let id = ValueId(new_values.len() as u32);
-                    new_values.push(ValueDecl {
-                        def: Def::Op(u32::MAX),
-                        ty: decl.ty.clone(),
-                    });
-                    val_map.insert(v, id);
-                    id
+                    Err(format!(
+                        "stage {}: unmapped op value {v:?} (owner stage {:?}, node {node_idx})",
+                        self.stage, self.val_stage[v.0 as usize]
+                    ))
                 }
             }
         }
     }
+
+    fn emit_cloned_struct_node(&mut self, node_idx: usize) -> Result<(), String> {
+        if !self.cloned_struct_nodes.insert(node_idx) {
+            return Ok(());
+        }
+        let orig = &self.whole.nodes[node_idx];
+        let mut ins = Vec::new();
+        orig.op.inputs(&mut ins);
+        for dep in ins {
+            let _ = self.import_value(dep)?;
+        }
+        self.emit_node(orig);
+        Ok(())
+    }
+
+    fn emit_node(&mut self, orig: &Node) {
+        let mut outs = Vec::new();
+        orig.op.outputs(&mut outs);
+        let new_node_id = self.new_nodes.len() as u32;
+        for v in outs {
+            let mapped = ValueId(self.new_values.len() as u32);
+            self.new_values.push(ValueDecl {
+                def: Def::Op(new_node_id),
+                ty: self.whole.values[v.0 as usize].ty.clone(),
+            });
+            self.val_map.insert(v, mapped);
+        }
+        let remapped_op = tree::remap(&orig.op, &|v| self.val_map[&v]);
+        self.new_nodes.push(Node {
+            op: remapped_op,
+            guard: orig.guard.clone(),
+            layer: orig.layer,
+        });
+    }
+}
+
+fn extract_stage_trace(
+    whole: &Trace,
+    global: &GlobalAnalysis,
+    node_stage: &[u32],
+    val_stage: &[Option<u32>],
+    cut_edges: &[CutEdge],
+    stage: u32,
+    pp_size: u32,
+) -> Result<Trace, String> {
+    let is_tail = stage + 1 == pp_size;
+    let mut b = StageBuilder::new(whole, val_stage, stage);
 
     // 1. Emit incoming Collective::Recv nodes from stage - 1 in canonical tag order.
     if stage > 0 {
         let comm_in = pp_edge_comm(stage - 1);
         for edge in cut_edges {
             if edge.src_stage < stage && edge.max_dst_stage >= stage {
-                let recv_y = ValueId(new_values.len() as u32);
-                let node_idx = new_nodes.len() as u32;
-                new_values.push(ValueDecl {
+                let recv_y = ValueId(b.new_values.len() as u32);
+                let node_idx = b.new_nodes.len() as u32;
+                b.new_values.push(ValueDecl {
                     def: Def::Op(node_idx),
                     ty: whole.values[edge.value.0 as usize].ty.clone(),
                 });
-                new_nodes.push(Node {
+                b.new_nodes.push(Node {
                     op: Operation::Collective(Collective::Recv {
                         comm: comm_in,
                         src_stage: stage - 1,
@@ -1068,158 +1088,33 @@ fn extract_stage_trace(
                     guard: edge.guard.clone(),
                     layer: None,
                 });
-                val_map.insert(edge.value, recv_y);
+                b.val_map.insert(edge.value, recv_y);
             }
         }
     }
 
-    // 2. Collect local nodes owned by `stage` and resolve any cloned Ty::Struct plan ops ahead of them.
-    let local_node_indices: Vec<usize> = (0..whole.nodes.len())
-        .filter(|&i| node_stage[i] == stage)
-        .collect();
-
-    let mut cloned_struct_nodes = Vec::new();
-    let mut cloned_set = BTreeSet::new();
+    // 2. Emit local nodes in original topological order; any cross-stage Ty::Struct
+    //    plan op referenced by a local node is emitted on-demand ahead of first use.
     let mut ins = Vec::new();
-    let mut outs = Vec::new();
-
-    // First pre-scan local nodes' inputs so any cross-stage Ty::Struct plan ops are cloned before first use.
-    for &i in &local_node_indices {
-        ins.clear();
-        whole.nodes[i].op.inputs(&mut ins);
-        for &v in &ins {
-            if matches!(whole.values[v.0 as usize].ty, Ty::Struct(_))
-                && val_stage[v.0 as usize] != Some(stage)
-            {
-                let _ = import_value(
-                    whole,
-                    v,
-                    val_stage,
-                    stage,
-                    &mut new_params,
-                    &mut param_map,
-                    &mut new_caches,
-                    &mut cache_map,
-                    &mut new_inputs,
-                    &mut guest_input_map,
-                    &mut new_values,
-                    &mut val_map,
-                    &mut cloned_struct_nodes,
-                    &mut cloned_set,
-                );
-            }
+    for (i, orig) in whole.nodes.iter().enumerate() {
+        if node_stage[i] != stage {
+            continue;
         }
-    }
-
-    // Emit cloned struct plan nodes first.
-    for node_idx in cloned_struct_nodes {
-        let orig = &whole.nodes[node_idx];
         ins.clear();
         orig.op.inputs(&mut ins);
         for &v in &ins {
-            let _ = import_value(
-                whole,
-                v,
-                val_stage,
-                stage,
-                &mut new_params,
-                &mut param_map,
-                &mut new_caches,
-                &mut cache_map,
-                &mut new_inputs,
-                &mut guest_input_map,
-                &mut new_values,
-                &mut val_map,
-                &mut Vec::new(),
-                &mut BTreeSet::new(),
-            );
+            let _ = b.import_value(v)?;
         }
-        outs.clear();
-        orig.op.outputs(&mut outs);
-        let new_node_id = new_nodes.len() as u32;
-        for &v in &outs {
-            let mapped = *val_map.entry(v).or_insert_with(|| {
-                let id = ValueId(new_values.len() as u32);
-                new_values.push(ValueDecl {
-                    def: Def::Op(new_node_id),
-                    ty: whole.values[v.0 as usize].ty.clone(),
-                });
-                id
-            });
-            new_values[mapped.0 as usize].def = Def::Op(new_node_id);
-        }
-        let remapped_op = tree::remap(&orig.op, &|v| val_map[&v]);
-        new_nodes.push(Node {
-            op: remapped_op,
-            guard: orig.guard.clone(),
-            layer: orig.layer,
-        });
+        b.emit_node(orig);
     }
 
-    // 3. Emit local nodes in original topological order.
-    for &i in &local_node_indices {
-        let orig = &whole.nodes[i];
-        ins.clear();
-        orig.op.inputs(&mut ins);
-        for &v in &ins {
-            let _ = import_value(
-                whole,
-                v,
-                val_stage,
-                stage,
-                &mut new_params,
-                &mut param_map,
-                &mut new_caches,
-                &mut cache_map,
-                &mut new_inputs,
-                &mut guest_input_map,
-                &mut new_values,
-                &mut val_map,
-                &mut Vec::new(),
-                &mut BTreeSet::new(),
-            );
-        }
-        outs.clear();
-        orig.op.outputs(&mut outs);
-        let new_node_id = new_nodes.len() as u32;
-        for &v in &outs {
-            let mapped = ValueId(new_values.len() as u32);
-            new_values.push(ValueDecl {
-                def: Def::Op(new_node_id),
-                ty: whole.values[v.0 as usize].ty.clone(),
-            });
-            val_map.insert(v, mapped);
-        }
-        let remapped_op = tree::remap(&orig.op, &|v| val_map[&v]);
-        new_nodes.push(Node {
-            op: remapped_op,
-            guard: orig.guard.clone(),
-            layer: orig.layer,
-        });
-    }
-
-    // 4. Emit outgoing Collective::Send nodes to stage + 1 in canonical tag order.
+    // 3. Emit outgoing Collective::Send nodes to stage + 1 in canonical tag order.
     if !is_tail {
         let comm_out = pp_edge_comm(stage);
         for edge in cut_edges {
             if edge.src_stage <= stage && edge.max_dst_stage > stage {
-                let local_x = import_value(
-                    whole,
-                    edge.value,
-                    val_stage,
-                    stage,
-                    &mut new_params,
-                    &mut param_map,
-                    &mut new_caches,
-                    &mut cache_map,
-                    &mut new_inputs,
-                    &mut guest_input_map,
-                    &mut new_values,
-                    &mut val_map,
-                    &mut Vec::new(),
-                    &mut BTreeSet::new(),
-                );
-                new_nodes.push(Node {
+                let local_x = b.import_value(edge.value)?;
+                b.new_nodes.push(Node {
                     op: Operation::Collective(Collective::Send {
                         x: local_x,
                         comm: comm_out,
@@ -1233,7 +1128,7 @@ fn extract_stage_trace(
         }
     }
 
-    // 5. Emit Eta outputs on Stage P-1 (sole Eta owner) and direct-exit
+    // 4. Emit Eta outputs on Stage P-1 (sole Eta owner) and direct-exit
     //    BulkOutputs (`Taps`, non-Eta `Voxels`) on their producing stage.
     let mut new_outputs = Vec::new();
     for out in &whole.outputs {
@@ -1246,40 +1141,11 @@ fn extract_stage_trace(
         if !emit_here {
             continue;
         }
-        let value = import_value(
-            whole,
-            out.value,
-            val_stage,
-            stage,
-            &mut new_params,
-            &mut param_map,
-            &mut new_caches,
-            &mut cache_map,
-            &mut new_inputs,
-            &mut guest_input_map,
-            &mut new_values,
-            &mut val_map,
-            &mut Vec::new(),
-            &mut BTreeSet::new(),
-        );
-        let grid = out.grid.map(|g| {
-            import_value(
-                whole,
-                g,
-                val_stage,
-                stage,
-                &mut new_params,
-                &mut param_map,
-                &mut new_caches,
-                &mut cache_map,
-                &mut new_inputs,
-                &mut guest_input_map,
-                &mut new_values,
-                &mut val_map,
-                &mut Vec::new(),
-                &mut BTreeSet::new(),
-            )
-        });
+        let value = b.import_value(out.value)?;
+        let grid = match out.grid {
+            Some(g) => Some(b.import_value(g)?),
+            None => None,
+        };
         new_outputs.push(Output {
             name: out.name.clone(),
             value,
@@ -1292,15 +1158,15 @@ fn extract_stage_trace(
     Ok(Trace {
         name: format!("{}-pp{stage}of{pp_size}", whole.name),
         platform: whole.platform,
-        params: new_params,
-        caches: new_caches,
-        values: new_values,
-        nodes: new_nodes,
+        params: b.new_params,
+        caches: b.new_caches,
+        values: b.new_values,
+        nodes: b.new_nodes,
         outputs: new_outputs,
         drafter: if is_tail { whole.drafter } else { None },
         // Preserve global Facts bit layout verbatim so lane.word never shifts across stages!
         facts: global.facts.clone(),
-        inputs: new_inputs,
+        inputs: b.new_inputs,
     })
 }
 
@@ -1393,7 +1259,7 @@ mod tests {
                     stages[1].replicated_tied_params
                 );
             }
-            // Verify no Split::Inferred survives in any projected trace.
+            // Verify no Split::Inferred or dangling Def::Op(u32::MAX) survives.
             for proj in &stages {
                 assert!(
                     proj.trace
@@ -1402,7 +1268,46 @@ mod tests {
                         .all(|p| !matches!(p.shard, Split::Inferred)),
                     "{dep_name}: Split::Inferred leaked into projected stage"
                 );
+                assert!(
+                    proj.trace
+                        .values
+                        .iter()
+                        .all(|v| !matches!(v.def, Def::Op(u32::MAX))),
+                    "{dep_name}: dangling Def::Op(u32::MAX) leaked into projected stage"
+                );
             }
         }
+    }
+
+    #[test]
+    fn stage_builder_rejects_unmapped_op_and_tracks_head_vs_tail_costs() {
+        let catalog = crate::catalog::repository();
+        let dep = catalog
+            .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
+            .expect("gemma4 mini in catalog");
+        let whole = dep
+            .package
+            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
+            .unwrap();
+        let (node_layers, total_layers) = effective_node_layers(&whole);
+        let (_, head_w, tail_w) = layer_costs(&whole, &node_layers, total_layers);
+        assert!(head_w > 0, "Stage 0 embedding bytes must be credited to head_w");
+        assert!(tail_w > 0, "Stage P-1 lm_head/norm bytes must be credited to tail_w");
+
+        // Directly verify StageBuilder returns Err instead of fabricating Def::Op(u32::MAX)
+        // when asked to import a non-struct Def::Op from another stage.
+        let val_stage: Vec<Option<u32>> = vec![Some(0); whole.values.len()];
+        let mut b = StageBuilder::new(&whole, &val_stage, 1);
+        let non_struct_op = whole
+            .values
+            .iter()
+            .enumerate()
+            .find(|(_, d)| matches!(d.def, Def::Op(_)) && !matches!(d.ty, Ty::Struct(_)))
+            .map(|(i, _)| ValueId(i as u32))
+            .expect("at least one tensor Def::Op");
+        assert!(
+            b.import_value(non_struct_op).is_err(),
+            "unmapped cross-stage tensor Def::Op must return Err, never Def::Op(u32::MAX)"
+        );
     }
 }

@@ -90,6 +90,7 @@ struct Lane {
 
 /// A layer's placement: the dispatch's table (`stride` i32 an expert) and
 /// the experts each rank's slots hold.
+#[derive(Clone)]
 struct Placed {
     table: Vec<i32>,
     stride: usize,
@@ -225,6 +226,35 @@ fn width(ty: &Ty) -> usize {
 }
 
 impl Forward {
+    /// Resets per-sequence KV/recurrent state in place while retaining shared weights.
+    pub fn reset_state(&mut self) {
+        for lane in &mut self.lanes {
+            *lane = Lane::default();
+        }
+    }
+
+    /// Creates a new `Forward` slot sharing the exact same immutable `Arc` weights
+    /// with fresh empty KV/recurrent state (zero weight re-allocation).
+    #[must_use]
+    pub fn fork_empty_state(&self) -> Self {
+        let lanes = (0..self.trace.caches.len())
+            .map(|_| Lane::default())
+            .collect();
+        Self {
+            trace: self.trace.clone(),
+            group: self.group.as_ref().map(|g| Group {
+                rank: g.rank,
+                exchange: Arc::clone(&g.exchange),
+            }),
+            mesh: self.mesh.clone(),
+            weights: self.weights.clone(),
+            lanes,
+            placed: self.placed.clone(),
+            context: self.context,
+            pre_allreduce: self.pre_allreduce.clone(),
+        }
+    }
+
     /// Returns the number of contiguous cached token positions held in the first KV cache.
     #[must_use]
     pub fn kv_len(&self) -> usize {

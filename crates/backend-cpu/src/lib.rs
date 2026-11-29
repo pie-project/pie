@@ -237,6 +237,9 @@ pub struct CpuBackend {
     page_size: u32,
     max_context: u32,
     max_fire_tokens: u32,
+    /// Shared template `Forward` built once at `Open` so slots fork `Arc`-backed
+    /// weights in O(1) without reloading or duplicating f32 weight tensors.
+    template_forward: Option<Forward>,
     /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
     slots: BTreeMap<u32, Forward>,
     /// Physical page IDs currently hydrated in `slots[slot]`.
@@ -280,6 +283,7 @@ impl CpuBackend {
             page_size: 16,
             max_context: 4096,
             max_fire_tokens: 2048,
+            template_forward: None,
             slots: BTreeMap::new(),
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
@@ -376,12 +380,11 @@ impl CpuBackend {
 
     fn ensure_slot(&mut self, slot: u32) -> Result<&mut Forward> {
         if !self.slots.contains_key(&slot) {
-            let trace = self
-                .trace
+            let fwd = self
+                .template_forward
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("CpuBackend fired before Open".into()))?
-                .clone();
-            let fwd = self.build_forward(trace)?;
+                .fork_empty_state();
             self.slots.insert(slot, fwd);
         }
         Ok(self.slots.get_mut(&slot).expect("slot just inserted"))
@@ -407,6 +410,9 @@ impl CpuBackend {
         for (kind, pages) in to_evict {
             for &p in &pages {
                 self.pages.remove(&(kind, p));
+                if kind == PageKind::Kv {
+                    self.kv_page_store.remove(&p);
+                }
             }
             self.emit(ShardEvent::EvictedDroppable { kind, pages });
         }
@@ -668,10 +674,15 @@ impl Backend for CpuBackend {
             }
         }
 
-        // Validate that the trace constructs cleanly with our weights at Open time.
-        let _probe = self
+        self.page_size = page_size;
+        self.max_context = max_context;
+        self.max_fire_tokens = max_tokens;
+
+        // Build shared template Forward once at Open time so every slot forks Arc weights in O(1).
+        let template = self
             .build_forward(plan.request.trace.clone())
             .map_err(|e| Error::Load(e.to_string()))?;
+        self.template_forward = Some(template);
 
         let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets);
         let facts = plan.request.trace.facts.clone();
@@ -697,13 +708,11 @@ impl Backend for CpuBackend {
                 }
             }
         }
-        self.page_size = page_size;
-        self.max_context = max_context;
-        self.max_fire_tokens = max_tokens;
         self.slots.clear();
         self.slot_pages.clear();
         self.kv_page_store.clear();
         self.wave_controls.clear();
+        self.resolved_prologues.clear();
 
         self.emit(ShardEvent::CapacityChanged {
             target_capacity_pages: self.target_capacity_pages,
@@ -814,6 +823,38 @@ impl Backend for CpuBackend {
     }
 
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let saved_pages = self.pages.clone();
+        let saved_records = self.records.clone();
+        let res = self.apply_inner(mutations);
+        if res.is_err() {
+            self.pages = saved_pages;
+            self.records = saved_records;
+        }
+        res
+    }
+
+    fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        let res = self.fire_inner(packet);
+        // Never leave sticky prologue markers behind if fire() failed mid-step.
+        self.resolved_prologues.clear();
+        res
+    }
+
+    fn drain_events(&mut self) -> Vec<ShardEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn set_event_sink(&mut self, sink: EventSink) {
+        self.sink = Some(sink);
+    }
+
+    fn live(&self) -> engine::live::Live {
+        self.guest.live()
+    }
+}
+
+impl CpuBackend {
+    fn apply_inner(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
         let mut results = Vec::with_capacity(mutations.len());
         for m in mutations {
             match m {
@@ -850,6 +891,9 @@ impl Backend for CpuBackend {
                 ShardMutation::FreePages { kind, pages } => {
                     for p in pages {
                         self.pages.remove(&(kind, p));
+                        if kind == PageKind::Kv {
+                            self.kv_page_store.remove(&p);
+                        }
                     }
                     results.push(ApplyResult::Unit);
                 }
@@ -1105,7 +1149,7 @@ impl Backend for CpuBackend {
         Ok(ApplyAck { results })
     }
 
-    fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+    fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
         if let Some((fault_frame, reason)) = &self.fault_on_frame
             && packet.frame_id.0 == *fault_frame
         {
@@ -1215,9 +1259,12 @@ impl Backend for CpuBackend {
                     .copied()
                     .unwrap_or(lane.kv.held);
 
-                // Fresh sequence starting at position 0 resets the slot's Forward KV state.
+                // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
+                // (retaining Arc-shared weights with zero re-allocation).
                 if start_pos == 0 && lane.kv.held == 0 {
-                    self.slots.remove(&lane.slot);
+                    if let Some(fwd) = self.slots.get_mut(&lane.slot) {
+                        fwd.reset_state();
+                    }
                     self.slot_pages.remove(&lane.slot);
                 }
 
@@ -1240,12 +1287,12 @@ impl Backend for CpuBackend {
                         .iter()
                         .all(|p| self.kv_page_store.contains_key(p));
                     if all_present {
-                        self.slots.remove(&lane.slot);
                         let page_size = self.page_size;
                         let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
                             .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
                             .collect();
                         let fwd = self.ensure_slot(lane.slot)?;
+                        fwd.reset_state();
                         for (p_idx, bytes) in imported {
                             fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
                         }
@@ -1371,18 +1418,6 @@ impl Backend for CpuBackend {
             steps: tickets,
             refused: Vec::new(),
         })
-    }
-
-    fn drain_events(&mut self) -> Vec<ShardEvent> {
-        std::mem::take(&mut self.events)
-    }
-
-    fn set_event_sink(&mut self, sink: EventSink) {
-        self.sink = Some(sink);
-    }
-
-    fn live(&self) -> engine::live::Live {
-        self.guest.live()
     }
 }
 
@@ -1612,5 +1647,58 @@ mod tests {
             .expect("fire");
         assert_eq!(ack.frame_id, FrameId(9));
         assert_eq!(backend.last_control(2), Some(&ctrl));
+    }
+
+    #[test]
+    fn apply_rolls_back_on_error_and_free_evicts_kv_page_store() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let mut backend = CpuBackend::deterministic(7);
+        backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+
+        // Transactional apply: AllocPages followed by failing PinPages rolls back AllocPages.
+        let err = backend
+            .apply(vec![
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages: vec![999],
+                },
+            ])
+            .expect_err("PinPages(999) must fail");
+        assert!(matches!(err, Error::Exhausted { .. }));
+        assert!(
+            !backend.pages.contains_key(&(PageKind::Kv, 42)),
+            "failed apply batch must roll back earlier AllocPages(42)"
+        );
+
+        // FreePages must evict stale bytes from kv_page_store.
+        backend.kv_page_store.insert(42, vec![1, 2, 3, 4]);
+        backend
+            .apply(vec![
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::FreePages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+            ])
+            .unwrap();
+        assert!(
+            !backend.kv_page_store.contains_key(&42),
+            "FreePages must evict kv_page_store entry"
+        );
     }
 }

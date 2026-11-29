@@ -125,20 +125,57 @@ impl Cluster {
 
     pub fn touch(&mut self, node: MemberId, now: Instant) -> bool {
         match node {
-            MemberId::Runtime(id) => match self.workers.get_mut(&id) {
-                Some(w) => {
-                    w.last_hb = now;
-                    if w.health == Health::Unreachable {
-                        w.health = if w.load.draining {
-                            Health::Degraded
-                        } else {
-                            Health::Healthy
-                        };
+            MemberId::Runtime(id) => {
+                let ep_group = match self.workers.get_mut(&id) {
+                    Some(w) => {
+                        w.last_hb = now;
+                        if w.ep_group.is_none() && w.health == Health::Unreachable {
+                            w.health = if w.load.draining {
+                                Health::Degraded
+                            } else {
+                                Health::Healthy
+                            };
+                        }
+                        w.ep_group.map(|ep| (ep.group, ep.ep_size))
                     }
-                    true
+                    None => return false,
+                };
+                // For coupled EP groups, never flip a single sibling back to Healthy while
+                // any other rank in the same EpGroup is still unreachable/missing. Only when
+                // every rank of the group is present and no sibling is lagging (we check by
+                // confirming this touch wasn't blocked by an unreachable sibling — note
+                // `grade()` re-evaluates exact lag, while a fresh heartbeat from the last
+                // unreachable rank recovers the whole group only if all ranks beat >= that).
+                if let Some((group, ep_size)) = ep_group {
+                    let group_members: Vec<WorkerId> = self
+                        .workers
+                        .iter()
+                        .filter_map(|(&wid, w)| {
+                            w.ep_group.is_some_and(|ep| ep.group == group).then_some(wid)
+                        })
+                        .collect();
+                    let all_present = ep_size > 0 && group_members.len() == ep_size as usize;
+                    // Only restore the group if every member has a fresh heartbeat
+                    // (no member is still older than the touched rank's previous stale state:
+                    // specifically, every sibling is either already non-Unreachable or is `id` itself).
+                    let all_siblings_reachable = all_present
+                        && group_members
+                            .iter()
+                            .all(|&wid| wid == id || self.workers[&wid].health != Health::Unreachable);
+                    if all_siblings_reachable {
+                        for wid in group_members {
+                            if let Some(w) = self.workers.get_mut(&wid) {
+                                w.health = if w.load.draining {
+                                    Health::Degraded
+                                } else {
+                                    Health::Healthy
+                                };
+                            }
+                        }
+                    }
                 }
-                None => false,
-            },
+                true
+            }
             MemberId::Gateway(id) => match self.gateways.get_mut(&id) {
                 Some(g) => {
                     g.last_hb = now;
@@ -222,10 +259,10 @@ impl Cluster {
     /// atomically: if any rank of an `EpGroupId` is unreachable or missing, all
     /// siblings in that group are marked `Unreachable`.
     pub fn grade(&mut self, now: Instant, lag: Duration) -> bool {
-        let mut changed = false;
         let mut broken_groups: HashSet<EpGroupId> = HashSet::new();
         let mut group_ranks: HashMap<EpGroupId, (u32, HashSet<u32>)> = HashMap::new();
-        for w in self.workers.values_mut() {
+        let mut next_health: HashMap<WorkerId, Health> = HashMap::with_capacity(self.workers.len());
+        for (&id, w) in &self.workers {
             let health = if now.duration_since(w.last_hb) > lag {
                 Health::Unreachable
             } else if w.load.draining {
@@ -243,23 +280,24 @@ impl Cluster {
                     entry.1.insert(ep.ep_rank);
                 }
             }
-            changed |= health != w.health;
-            w.health = health;
+            next_health.insert(id, health);
         }
         for (group, (ep_size, ranks)) in group_ranks {
             if ranks.len() != ep_size as usize {
                 broken_groups.insert(group);
             }
         }
-        if !broken_groups.is_empty() {
-            for w in self.workers.values_mut() {
-                if w.ep_group
-                    .is_some_and(|ep| broken_groups.contains(&ep.group))
-                    && w.health != Health::Unreachable
-                {
-                    w.health = Health::Unreachable;
-                    changed = true;
-                }
+        let mut changed = false;
+        for (&id, w) in &mut self.workers {
+            let mut target = next_health[&id];
+            if w.ep_group
+                .is_some_and(|ep| broken_groups.contains(&ep.group))
+            {
+                target = Health::Unreachable;
+            }
+            if target != w.health {
+                w.health = target;
+                changed = true;
             }
         }
         changed
@@ -387,5 +425,36 @@ mod health {
         assert!(cluster.remove_worker(dp0));
         assert!(!cluster.workers.contains_key(&dp0));
         assert!(cluster.workers.contains_key(&dp1));
+    }
+
+    #[test]
+    fn touch_on_healthy_ep_sibling_does_not_oscillate_broken_ep_group() {
+        let mut cluster = Cluster::new();
+        let t0 = Instant::now();
+        let lag = Duration::from_secs(4);
+
+        let ep0 = cluster.insert_worker(Role::Decode, "m".into(), "ep0".into(), t0);
+        let ep1 = cluster.insert_worker(Role::Decode, "m".into(), "ep1".into(), t0);
+        for (idx, wid) in [ep0, ep1].into_iter().enumerate() {
+            cluster.workers.get_mut(&wid).unwrap().ep_group = Some(EpGroupMember {
+                group: EpGroupId(99),
+                ep_rank: idx as u32,
+                ep_size: 2,
+            });
+        }
+
+        // Rank 1 stops heartbeating; grade marks the whole group Unreachable.
+        let t1 = t0 + Duration::from_secs(5);
+        cluster.touch(MemberId::Runtime(ep0), t1);
+        assert!(cluster.grade(t1, lag));
+        assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
+        assert_eq!(cluster.workers[&ep1].health, Health::Unreachable);
+
+        // Subsequent heartbeats from still-alive rank 0 MUST NOT flip rank 0 back to Healthy
+        // (preventing routing-table oscillation storms while rank 1 is dead).
+        let t2 = t0 + Duration::from_secs(6);
+        cluster.touch(MemberId::Runtime(ep0), t2);
+        assert_eq!(cluster.workers[&ep0].health, Health::Unreachable);
+        assert!(!cluster.grade(t2, lag), "grade must see zero oscillation");
     }
 }

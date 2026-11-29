@@ -95,26 +95,21 @@ impl RoutingHandle {
         )
     }
 
-    /// Healthy `Role::Prefill` executors matching `want_model` (using untensored
-    /// deployment names so asymmetric `TP=2` prefill pairs with `TP=1` decode).
+    /// Healthy `Role::Prefill` executors matching `want_model` (stripping `-tpN`,
+    /// `-ppN`, `-epN` mesh suffixes so asymmetric prefill/decode topologies pair
+    /// cleanly, and excluding broken coupled `--ep` groups).
     pub fn select_prefill_executors(&self, want_model: Option<&str>) -> Vec<WorkerId> {
-        fn untensor(name: &str) -> &str {
-            match name.rsplit_once("-tp") {
-                Some((base, ranks))
-                    if !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    base
-                }
-                _ => name,
-            }
-        }
-        let want = want_model.map(untensor);
-        self.routing
-            .borrow()
+        let table = self.routing.borrow();
+        let connected = self.connected.borrow();
+        let want = want_model.map(strip_mesh_suffixes);
+        let ep_ok = healthy_ep_groups(&table, None);
+        table
             .workers
             .iter()
             .filter(|w| w.health == Health::Healthy && w.role == Role::Prefill)
-            .filter(|w| want.is_none_or(|m| untensor(&w.model) == m))
+            .filter(|w| connected.is_empty() || connected.contains(&w.id))
+            .filter(|w| w.ep_group.is_none_or(|ep| ep_ok.contains(&ep.group)))
+            .filter(|w| want.is_none_or(|m| strip_mesh_suffixes(&w.model) == m))
             .map(|w| w.id)
             .collect()
     }
@@ -165,15 +160,33 @@ impl RoutingHandle {
     }
 }
 
-/// The healthy, linked decode workers (of `want_model`, when named), in the
-/// table's order. Coupled `--ep` groups are routed atomically: if any rank of
-/// an `EpGroupId` is unhealthy or disconnected from this gateway, every rank
-/// in that group is excluded immediately.
-fn select_candidates(
+/// Strips trailing `-tp<N>`, `-pp<N>`, `-ep<N>` parallelism suffixes in any order
+/// so asymmetric prefill/decode deployments match by base model identity.
+fn strip_mesh_suffixes(mut name: &str) -> &str {
+    loop {
+        let mut stripped = false;
+        for tag in ["-tp", "-pp", "-ep"] {
+            if let Some((base, digits)) = name.rsplit_once(tag)
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                name = base;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return name;
+        }
+    }
+}
+
+/// Computes the set of coupled `--ep` groups whose every rank `0..ep_size` is
+/// `Health::Healthy` (and present in `connected`, when `Some`).
+fn healthy_ep_groups(
     table: &RoutingTable,
-    connected: &HashSet<WorkerId>,
-    want_model: Option<&str>,
-) -> Vec<WorkerId> {
+    connected: Option<&HashSet<WorkerId>>,
+) -> HashSet<EpGroupId> {
     let mut ep_groups: HashMap<EpGroupId, (u32, HashSet<u32>, bool)> = HashMap::new();
     for w in &table.workers {
         let Some(ep) = w.ep_group else {
@@ -186,18 +199,31 @@ fn select_candidates(
             entry.2 = false;
             continue;
         }
-        if w.health == Health::Healthy && connected.contains(&w.id) {
+        let link_ok = connected.is_none_or(|c| c.contains(&w.id));
+        if w.health == Health::Healthy && link_ok {
             entry.1.insert(ep.ep_rank);
         } else {
             entry.2 = false;
         }
     }
-    let healthy_ep_groups: HashSet<EpGroupId> = ep_groups
+    ep_groups
         .into_iter()
         .filter_map(|(group, (ep_size, ranks, ok))| {
             (ok && ep_size > 0 && ranks.len() == ep_size as usize).then_some(group)
         })
-        .collect();
+        .collect()
+}
+
+/// The healthy, linked decode workers (of `want_model`, when named), in the
+/// table's order. Coupled `--ep` groups are routed atomically: if any rank of
+/// an `EpGroupId` is unhealthy or disconnected from this gateway, every rank
+/// in that group is excluded immediately.
+fn select_candidates(
+    table: &RoutingTable,
+    connected: &HashSet<WorkerId>,
+    want_model: Option<&str>,
+) -> Vec<WorkerId> {
+    let healthy_ep = healthy_ep_groups(table, Some(connected));
 
     table
         .workers
@@ -206,7 +232,7 @@ fn select_candidates(
         .filter(|w| w.role == Role::Decode)
         .filter(|w| connected.contains(&w.id))
         .filter(|w| want_model.is_none_or(|m| w.model == m))
-        .filter(|w| w.ep_group.is_none_or(|ep| healthy_ep_groups.contains(&ep.group)))
+        .filter(|w| w.ep_group.is_none_or(|ep| healthy_ep.contains(&ep.group)))
         .map(|w| w.id)
         .collect()
 }
@@ -529,5 +555,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, RouteError::Exhausted { attempts: 2 });
+    }
+
+    #[test]
+    fn select_prefill_executors_excludes_broken_ep_group_and_strips_mesh_suffixes() {
+        use fabric::control::EpGroupMember;
+
+        let mut p_good = worker(1, "qwen3-8b-pp2-tp2-ep2", Health::Healthy, 0, 0);
+        p_good.role = Role::Prefill;
+
+        let mut p_broken0 = worker(2, "qwen3-8b-tp2", Health::Healthy, 0, 0);
+        p_broken0.role = Role::Prefill;
+        p_broken0.ep_group = Some(EpGroupMember {
+            group: EpGroupId(5),
+            ep_rank: 0,
+            ep_size: 2,
+        });
+        let mut p_broken1 = worker(3, "qwen3-8b-tp2", Health::Unreachable, 0, 0);
+        p_broken1.role = Role::Prefill;
+        p_broken1.ep_group = Some(EpGroupMember {
+            group: EpGroupId(5),
+            ep_rank: 1,
+            ep_size: 2,
+        });
+
+        let h = handle_with(table(vec![p_good, p_broken0, p_broken1]), &[1, 2, 3]);
+        let selected = h.select_prefill_executors(Some("qwen3-8b-pp1-tp1"));
+        assert_eq!(
+            selected,
+            vec![WorkerId(1)],
+            "must match across -pp/-tp/-ep suffixes and exclude broken EP group"
+        );
     }
 }

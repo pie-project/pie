@@ -1,62 +1,11 @@
-//! Per-shard heterogeneous state layout descriptors and composite numerics
-//! classes for sharded P/D disaggregation and Pool nodes (Rev 7 §2.7).
+//! Per-shard heterogeneous state layout descriptors for sharded P/D
+//! disaggregation and Pool nodes (Rev 7 §2.7).
 //!
 //! Covers full/windowed KV caches, MLA replicated latents, FP8/FP4 block-scaled
 //! KV rows, and hybrid recurrent/SSM boundary state without pulling in any
 //! compiler or engine crate dependencies.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
-
-use crate::identity::NumericsClass;
-
-/// Per-stage numerics class descriptor for heterogeneous pipeline-parallel
-/// deployments (e.g., Stage 0 on CUDA bf16 + Stage 1 on Metal fp16).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CompositeNumericsClass {
-    /// Ordered `(pp_stage, NumericsClass)` entries covering every stage of the pipeline.
-    pub stage_classes: Vec<(u32, NumericsClass)>,
-}
-
-impl CompositeNumericsClass {
-    /// Constructs a single-stage or homogeneous composite class.
-    #[must_use]
-    pub fn homogeneous(stages: u32, class: NumericsClass) -> Self {
-        Self {
-            stage_classes: (0..stages).map(|s| (s, class.clone())).collect(),
-        }
-    }
-
-    /// True if every stage shares the exact same [`NumericsClass`].
-    #[must_use]
-    pub fn is_homogeneous(&self) -> bool {
-        let Some((_, first)) = self.stage_classes.first() else {
-            return true;
-        };
-        self.stage_classes.iter().all(|(_, c)| c == first)
-    }
-
-    /// Returns the [`NumericsClass`] for `stage`, if present.
-    #[must_use]
-    pub fn for_stage(&self, stage: u32) -> Option<&NumericsClass> {
-        self.stage_classes
-            .iter()
-            .find_map(|(s, c)| (*s == stage).then_some(c))
-    }
-}
-
-impl fmt::Display for CompositeNumericsClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, (stage, class)) in self.stage_classes.iter().enumerate() {
-            if i > 0 {
-                f.write_str("+")?;
-            }
-            write!(f, "s{stage}:{class}")?;
-        }
-        Ok(())
-    }
-}
 
 /// Logical state category held by one model layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -261,15 +210,6 @@ pub struct ShardLayout {
 }
 
 impl ShardLayout {
-    /// Inclusive `(min_layer, max_layer)` span owned by this shard, if non-empty.
-    #[must_use]
-    pub fn layer_range(&self) -> Option<(u32, u32)> {
-        let mut iter = self.layers.iter().map(|l| l.layer);
-        let first = iter.next()?;
-        let (min, max) = iter.fold((first, first), |(lo, hi), l| (lo.min(l), hi.max(l)));
-        Some((min, max))
-    }
-
     /// Total paged KV bytes per page across all layers owned by this shard.
     #[must_use]
     pub fn page_bytes(&self) -> u64 {
@@ -283,32 +223,6 @@ impl ShardLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn composite_numerics_class_tracks_heterogeneous_stages() {
-        let cuda = NumericsClass {
-            engine: "cuda".into(),
-            weights: "bf16".into(),
-            kv: "bf16".into(),
-        };
-        let metal = NumericsClass {
-            engine: "metal".into(),
-            weights: "bf16".into(),
-            kv: "bf16".into(),
-        };
-        let homo = CompositeNumericsClass::homogeneous(2, cuda.clone());
-        assert!(homo.is_homogeneous());
-        assert_eq!(homo.for_stage(1), Some(&cuda));
-
-        let hetero = CompositeNumericsClass {
-            stage_classes: vec![(0, cuda), (1, metal)],
-        };
-        assert!(!hetero.is_homogeneous());
-        assert_eq!(
-            hetero.to_string(),
-            "s0:cuda/bf16/kv-bf16+s1:metal/bf16/kv-bf16"
-        );
-    }
 
     #[test]
     fn block_scaled_and_dense_page_bytes_match_spec() {

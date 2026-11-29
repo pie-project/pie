@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +34,15 @@ pub enum SlicePlan {
         row_bytes: u64,
         row_stride_bytes: u64,
     },
-    /// Ordered concatenation of sub-slices (e.g. fused `qkv`/`gate_up` segments
+    /// Compact 2D-strided multi-segment read (e.g. fused `qkv`/`gate_up` cut along
+    /// `axis = 1`): for each of `outer_count` rows, copies every `(file_offset + row * stride, byte_len)`
+    /// segment without materializing `O(outer_count * segments)` plan nodes.
+    StridedSegments {
+        outer_count: u64,
+        row_stride_bytes: u64,
+        segments: Vec<(u64, u64)>,
+    },
+    /// Ordered concatenation of sub-slices (e.g. fused `qkv`/`gate_up` on `axis = 0`
     /// or non-contiguous EP expert slots).
     Segmented(Vec<SlicePlan>),
 }
@@ -49,6 +58,14 @@ impl SlicePlan {
                 row_bytes,
                 ..
             } => outer_count.saturating_mul(*row_bytes),
+            SlicePlan::StridedSegments {
+                outer_count,
+                segments,
+                ..
+            } => {
+                let per_row: u64 = segments.iter().map(|&(_, len)| len).sum();
+                outer_count.saturating_mul(per_row)
+            }
             SlicePlan::Segmented(parts) => parts.iter().map(SlicePlan::total_bytes).sum(),
         }
     }
@@ -132,6 +149,42 @@ impl SlicePlan {
                     })?;
                     dst[*cursor..*cursor + rlen].copy_from_slice(src);
                     *cursor += rlen;
+                }
+                Ok(())
+            }
+            SlicePlan::StridedSegments {
+                outer_count,
+                row_stride_bytes,
+                segments,
+            } => {
+                let rows = usize::try_from(*outer_count)
+                    .map_err(|_| Error::Checkpoint("outer_count overflow".into()))?;
+                let stride = usize::try_from(*row_stride_bytes)
+                    .map_err(|_| Error::Checkpoint("row_stride_bytes overflow".into()))?;
+                for r in 0..rows {
+                    let row_base = r
+                        .checked_mul(stride)
+                        .ok_or_else(|| Error::Checkpoint("strided segment row overflow".into()))?;
+                    for &(seg_off, seg_len) in segments {
+                        let base = usize::try_from(seg_off)
+                            .map_err(|_| Error::Checkpoint("segment offset overflow".into()))?;
+                        let rlen = usize::try_from(seg_len)
+                            .map_err(|_| Error::Checkpoint("segment len overflow".into()))?;
+                        let start = base.checked_add(row_base).ok_or_else(|| {
+                            Error::Checkpoint("strided segment start overflow".into())
+                        })?;
+                        let end = start.checked_add(rlen).ok_or_else(|| {
+                            Error::Checkpoint("strided segment end overflow".into())
+                        })?;
+                        let src = source_bytes.get(start..end).ok_or_else(|| {
+                            Error::Checkpoint(format!(
+                                "strided segment row {r} ({start}..{end}) out of bounds for {} bytes",
+                                source_bytes.len()
+                            ))
+                        })?;
+                        dst[*cursor..*cursor + rlen].copy_from_slice(src);
+                        *cursor += rlen;
+                    }
                 }
                 Ok(())
             }
@@ -274,32 +327,27 @@ impl TensorRecipe {
             seg_cursor += seg_len;
         }
 
-        // For multi-segment outer > 1 (e.g. fused QKV cut along axis 1), interleave outer rows
-        // by building one Segmented plan per outer row if needed; for outer == 1 (axis 0)
-        // segments concatenate directly.
         let slice = if seg_plans.len() == 1 {
             seg_plans.pop().unwrap()
         } else if outer == 1 {
             SlicePlan::Segmented(seg_plans)
         } else {
-            let mut per_row = Vec::with_capacity((outer as usize) * seg_plans.len());
-            for o in 0..outer {
-                let row_base = o.saturating_mul(row_stride_bytes);
-                for plan in &seg_plans {
-                    if let SlicePlan::Strided2D {
-                        file_offset: seg_off,
-                        row_bytes,
+            let segments: Vec<(u64, u64)> = seg_plans
+                .into_iter()
+                .filter_map(|p| match p {
+                    SlicePlan::Strided2D {
+                        file_offset: off,
+                        row_bytes: len,
                         ..
-                    } = *plan
-                    {
-                        per_row.push(SlicePlan::Contiguous {
-                            file_offset: seg_off.saturating_add(row_base),
-                            byte_len: row_bytes,
-                        });
-                    }
-                }
+                    } => Some((off, len)),
+                    _ => None,
+                })
+                .collect();
+            SlicePlan::StridedSegments {
+                outer_count: outer,
+                row_stride_bytes,
+                segments,
             }
-            SlicePlan::Segmented(per_row)
         };
 
         Ok(Self {
@@ -376,7 +424,7 @@ impl BlobCache {
     pub fn open(dir: impl AsRef<Path>, max_bytes: u64) -> Result<Self, Error> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|e| Error::Checkpoint(e.to_string()))?;
-        let mut entries = Vec::new();
+        let mut entries: Vec<(SystemTime, String, u64)> = Vec::new();
         let mut total_bytes = 0u64;
         for entry in fs::read_dir(&dir).map_err(|e| Error::Checkpoint(e.to_string()))? {
             let entry = entry.map_err(|e| Error::Checkpoint(e.to_string()))?;
@@ -385,18 +433,22 @@ impl BlobCache {
                 .map_err(|e| Error::Checkpoint(e.to_string()))?;
             if meta.is_file()
                 && let Some(key) = entry.file_name().to_str()
+                && !key.ends_with(".tmp")
             {
                 let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 total_bytes = total_bytes.saturating_add(len);
-                entries.push((key.to_string(), len));
+                entries.push((mtime, key.to_string(), len));
             }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // Order oldest mtime first (breaking ties deterministically by key).
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let lru = entries.into_iter().map(|(_, k, len)| (k, len)).collect();
         Ok(Self {
             dir,
             max_bytes,
             total_bytes,
-            lru: VecDeque::from(entries),
+            lru,
         })
     }
 
@@ -431,22 +483,37 @@ impl BlobCache {
 
     pub fn put(&mut self, key: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
         let len = bytes.len() as u64;
+        if len > self.max_bytes {
+            return Err(Error::Checkpoint(format!(
+                "blob `{key}` ({len} B) exceeds BlobCache max_bytes ({})",
+                self.max_bytes
+            )));
+        }
         let path = self.dir.join(key);
+        let tmp_path = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
+        fs::write(&tmp_path, bytes).map_err(|e| Error::Checkpoint(e.to_string()))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Checkpoint(e.to_string()));
+        }
         if let Some(pos) = self.lru.iter().position(|(k, _)| k == key)
             && let Some((_, old_len)) = self.lru.remove(pos)
         {
             self.total_bytes = self.total_bytes.saturating_sub(old_len);
         }
-        while self.total_bytes.saturating_add(len) > self.max_bytes {
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.lru.push_back((key.to_string(), len));
+        while self.total_bytes > self.max_bytes {
             let Some((evict_key, evict_len)) = self.lru.pop_front() else {
                 break;
             };
+            if evict_key == key {
+                self.lru.push_back((evict_key, evict_len));
+                break;
+            }
             let _ = fs::remove_file(self.dir.join(&evict_key));
             self.total_bytes = self.total_bytes.saturating_sub(evict_len);
         }
-        fs::write(&path, bytes).map_err(|e| Error::Checkpoint(e.to_string()))?;
-        self.total_bytes = self.total_bytes.saturating_add(len);
-        self.lru.push_back((key.to_string(), len));
         Ok(path)
     }
 }
@@ -611,6 +678,69 @@ mod tests {
         assert!(cache.get(&k2).unwrap().is_none(), "LRU k2 must be evicted");
         assert!(cache.get(&k1).unwrap().is_some());
         assert!(cache.get(&k3).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn for_tp_cut_multi_segment_outer_is_compact_and_exact() {
+        // 64 rows x 8 cols split into two segments [4, 4] along axis 1 for TP=2 -> compact StridedSegments.
+        let mut src = Vec::with_capacity(64 * 8 * 4);
+        for r in 0..64u32 {
+            for c in 0..8u32 {
+                src.extend_from_slice(&(r * 100 + c).to_le_bytes());
+            }
+        }
+        let recipe = TensorRecipe::for_tp_cut(
+            "fused_qkv",
+            0,
+            &[64, 8],
+            4,
+            1,
+            Some((1, &[4, 4], &[])),
+            1,
+            2,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                recipe.slice,
+                SlicePlan::StridedSegments {
+                    outer_count: 64,
+                    ref segments,
+                    ..
+                } if segments.len() == 2
+            ),
+            "expected compact StridedSegments, got {:?}",
+            recipe.slice
+        );
+        let mut out = vec![0u8; recipe.slice.total_bytes() as usize];
+        recipe.read_into(&src, &mut out).unwrap();
+        let got: Vec<u32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let mut want = Vec::new();
+        for r in 0..64u32 {
+            want.extend_from_slice(&[r * 100 + 2, r * 100 + 3, r * 100 + 6, r * 100 + 7]);
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn blob_cache_rejects_oversized_put_without_wiping_existing_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "pie_blob_cache_oversize_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cache = BlobCache::open(&dir, 8).unwrap();
+        let k1 = BlobCache::key_for("keep", &[1, 2, 3, 4]);
+        cache.put(&k1, &[1, 2, 3, 4]).unwrap();
+        assert!(cache.put("too_big", &[0u8; 16]).is_err());
+        assert_eq!(cache.total_bytes(), 4);
+        assert_eq!(cache.get(&k1).unwrap().unwrap(), vec![1, 2, 3, 4]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

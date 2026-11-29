@@ -112,16 +112,23 @@ pub struct ReshardPlan {
 }
 
 impl ReshardPlan {
-    /// True if every paged transfer requires no axis transpose and no head re-slicing
-    /// across multiple source shards for any `(dst_shard, layer)`.
+    /// True if every paged transfer is a direct 1-to-1 copy with no axis transpose,
+    /// no head offset re-slicing, and no 1-to-many / many-to-1 shard fan-out/fan-in.
     #[must_use]
     pub fn is_one_to_one_direct(&self) -> bool {
-        if self.ops.iter().any(|op| op.transpose_axes) {
+        if self
+            .ops
+            .iter()
+            .any(|op| op.transpose_axes || op.src_head_offset != 0 || op.dst_head_offset != 0)
+        {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen_dst = HashSet::new();
+        let mut seen_src = HashSet::new();
         for op in &self.ops {
-            if !seen.insert((op.dst_shard, op.layer)) {
+            if !seen_dst.insert((op.dst_shard, op.layer))
+                || !seen_src.insert((op.src_shard, op.layer))
+            {
                 return false;
             }
         }
@@ -274,51 +281,68 @@ pub fn plan(src_shards: &[ShardLayout], dst_shards: &[ShardLayout]) -> Result<Re
                     head_start: dst_start,
                     head_count: dst_count,
                 } => {
+                    // Validate compatibility of all source candidates for this layer once.
+                    for &(_, src_layer) in candidates {
+                        check_layer_compat(src_layer, dst_layer)?;
+                        if let HeadDistribution::HeadSharded {
+                            total_heads: src_total,
+                            ..
+                        } = src_layer.heads
+                            && src_total != dst_total
+                        {
+                            return Err(ReshardError::IncompatibleLayer {
+                                layer: dst_layer.layer,
+                                reason: format!("total_heads {src_total} vs {dst_total}"),
+                            });
+                        }
+                    }
+
                     let dst_end = dst_start.saturating_add(dst_count);
                     let mut cursor = dst_start;
 
                     while cursor < dst_end {
-                        // Find a source shard covering `cursor`.
-                        let mut matched: Option<(&ShardLayout, &LayerLayout, u32, u32)> = None;
+                        // Collect all source shards covering `cursor` and load-balance
+                        // across identical copies (e.g. replicated GQA when tp > kv_heads).
+                        let mut matches: Vec<(&ShardLayout, &LayerLayout, u32, u32)> = Vec::new();
                         for &(src_shard, src_layer) in candidates {
-                            check_layer_compat(src_layer, dst_layer)?;
-                            let HeadDistribution::HeadSharded {
-                                total_heads: src_total,
-                                head_start: src_start,
-                                head_count: src_count,
-                            } = src_layer.heads
-                            else {
-                                return Err(ReshardError::IncompatibleLayer {
-                                    layer: dst_layer.layer,
-                                    reason:
-                                        "cannot transfer Replicated source into HeadSharded destination"
+                            match src_layer.heads {
+                                HeadDistribution::HeadSharded {
+                                    head_start: src_start,
+                                    head_count: src_count,
+                                    ..
+                                } => {
+                                    let src_end = src_start.saturating_add(src_count);
+                                    if cursor >= src_start && cursor < src_end {
+                                        let chunk = (dst_end.min(src_end)) - cursor;
+                                        let src_offset = cursor - src_start;
+                                        matches.push((src_shard, src_layer, src_offset, chunk));
+                                    }
+                                }
+                                HeadDistribution::Replicated => {
+                                    return Err(ReshardError::IncompatibleLayer {
+                                        layer: dst_layer.layer,
+                                        reason: "cannot transfer Replicated source into HeadSharded destination"
                                             .into(),
-                                });
-                            };
-                            if src_total != dst_total {
-                                return Err(ReshardError::IncompatibleLayer {
-                                    layer: dst_layer.layer,
-                                    reason: format!(
-                                        "total_heads {src_total} vs {dst_total}"
-                                    ),
-                                });
-                            }
-                            let src_end = src_start.saturating_add(src_count);
-                            if cursor >= src_start && cursor < src_end {
-                                let chunk = (dst_end.min(src_end)) - cursor;
-                                let src_offset = cursor - src_start;
-                                matched = Some((src_shard, src_layer, src_offset, chunk));
-                                break;
+                                    });
+                                }
                             }
                         }
 
-                        let Some((src_shard, src_layer, src_head_offset, chunk)) = matched else {
+                        if matches.is_empty() {
                             return Err(ReshardError::IncompleteHeadCoverage {
                                 layer: dst_layer.layer,
                                 dst_shard: dst_shard.shard_id,
                                 missing_head: cursor,
                             });
-                        };
+                        }
+                        // Prefer widest contiguous span, breaking ties by round-robin across dst tp_rank.
+                        let max_chunk = matches.iter().map(|m| m.3).max().unwrap_or(0);
+                        let best: Vec<_> = matches
+                            .into_iter()
+                            .filter(|m| m.3 == max_chunk)
+                            .collect();
+                        let (src_shard, src_layer, src_head_offset, chunk) =
+                            best[(dst_shard.tp_rank as usize) % best.len()];
 
                         ops.push(TransferOp {
                             src_shard: src_shard.shard_id,
@@ -409,10 +433,10 @@ mod tests {
         assert_eq!(down.ops[1].dst_head_offset, 2);
         assert_eq!(down.ops[1].head_count, 2);
 
-        // TP=2 -> TP=4: each dst shard slices 2 heads from 1 src shard per layer (4*2 = 8 ops, 1-to-1)
+        // TP=2 -> TP=4: each dst shard slices 2 heads from 1 src shard per layer (4*2 = 8 ops, requires head slicing)
         let up = plan(&dst2, &src4).unwrap();
         assert_eq!(up.ops.len(), 8);
-        assert!(up.is_one_to_one_direct());
+        assert!(!up.is_one_to_one_direct());
         // dst shard 1 gets heads [2..4) from src shard 0 at src_head_offset=2
         let dst1_l0 = up
             .ops
@@ -559,5 +583,30 @@ mod tests {
                 missing_head: 4
             })
         ));
+    }
+
+    #[test]
+    fn is_one_to_one_direct_is_false_for_tp_split_and_replicated_sources_load_balance() {
+        let src_tp1 = dense_grid(1, 1, 2, 8, PageAxisOrder::Nhd);
+        let dst_tp2 = dense_grid(1, 2, 2, 8, PageAxisOrder::Nhd);
+        let split_plan = plan(&src_tp1, &dst_tp2).unwrap();
+        assert!(
+            !split_plan.is_one_to_one_direct(),
+            "TP=1 -> TP=2 head-splitting must NOT report is_one_to_one_direct() == true"
+        );
+
+        let same_plan = plan(&dst_tp2, &dst_tp2).unwrap();
+        assert!(same_plan.is_one_to_one_direct());
+
+        // Two replicated GQA source shards holding the same heads -> two dst ranks load-balance.
+        let mut dup_src = dense_grid(1, 1, 1, 4, PageAxisOrder::Nhd);
+        let mut s1 = dup_src[0].clone();
+        s1.shard_id = 1;
+        s1.tp_rank = 1;
+        dup_src.push(s1);
+        let dst = dense_grid(1, 2, 1, 4, PageAxisOrder::Nhd);
+        let balanced = plan(&dup_src, &dst).unwrap();
+        let src_ids: HashSet<u32> = balanced.ops.iter().map(|o| o.src_shard).collect();
+        assert_eq!(src_ids.len(), 2, "must load-balance across identical source shards");
     }
 }
