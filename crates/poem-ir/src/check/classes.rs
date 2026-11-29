@@ -299,6 +299,28 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
     let mut faults = Vec::new();
     let mut ins: Vec<ValueId> = Vec::new();
 
+    // Top-level covers whose nodes all share the same guard execute atomically
+    // as a single fused kernel, so demanding any output of the cover in class `c`
+    // demands the entire cover span in class `c` (preserving homogeneous
+    // `node_mask` across multi-output covers while still rejecting malformed
+    // covers whose nodes carry distinct guards or phases).
+    let cover_of = crate::cover::cover_of_node(&trace.covers, trace.nodes.len());
+    let uniform_cover_span: Vec<Option<(usize, usize)>> = cover_of
+        .iter()
+        .map(|cid| {
+            let cid = (*cid)?;
+            let span = &trace.covers[cid.0 as usize].span;
+            let s = span.start as usize;
+            let e = (span.end as usize).min(trace.nodes.len());
+            if s >= e {
+                return None;
+            }
+            let g0 = &trace.nodes[s].guard;
+            let same_guard = trace.nodes[s..e].iter().all(|n| &n.guard == g0);
+            same_guard.then_some((s, e))
+        })
+        .collect();
+
     for (c, class) in classes.iter().enumerate() {
         let word = class.word();
         let mut walk = Walk {
@@ -308,6 +330,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             value: vec![false; trace.values.len()],
             stack: Vec::new(),
             ins: &mut ins,
+            uniform_cover_span: &uniform_cover_span,
         };
 
         for &j in &class.live {
@@ -396,6 +419,7 @@ struct Walk<'a> {
     value: Vec<bool>,
     stack: Vec<ValueId>,
     ins: &'a mut Vec<ValueId>,
+    uniform_cover_span: &'a [Option<(usize, usize)>],
 }
 
 impl Walk<'_> {
@@ -403,11 +427,22 @@ impl Walk<'_> {
         if self.node[node] {
             return;
         }
-        self.node[node] = true;
-        node_mask[node].insert(self.class);
-        self.ins.clear();
-        self.trace.nodes[node].op.inputs(self.ins);
-        self.stack.extend(self.ins.iter().copied());
+        let span = self
+            .uniform_cover_span
+            .get(node)
+            .copied()
+            .flatten()
+            .unwrap_or((node, node + 1));
+        for k in span.0..span.1 {
+            if self.node[k] {
+                continue;
+            }
+            self.node[k] = true;
+            node_mask[k].insert(self.class);
+            self.ins.clear();
+            self.trace.nodes[k].op.inputs(self.ins);
+            self.stack.extend(self.ins.iter().copied());
+        }
     }
 }
 

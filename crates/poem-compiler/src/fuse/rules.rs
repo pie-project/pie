@@ -2097,7 +2097,17 @@ pub fn matmul_split_rows() -> Rule {
         p.export("left", &left);
         p.export("right", &right);
     });
-    Rule::new("fused.matmul_split_rows", [pattern])
+    Rule::new("fused.matmul_split_rows", [pattern]).when(|m| {
+        // Never steal a `Matmul(gate_up) + SplitRows` that opens a packed GLU
+        // expansion: on BF16 dense models `SynthAnchored` fuses the entire
+        // `Matmul(gate_up) + SwiGLU` into one contraction skeleton, and on
+        // quantized models `fused.glu` fuses `SplitRows + SwiGLU`.
+        let left = m.value("left");
+        let poem_ir::Def::Op(split_idx) = m.trace.values[left.0 as usize].def else {
+            return true;
+        };
+        poem_ir::decode_glu_prefix(&m.trace.nodes[split_idx as usize..], &m.trace.values).is_none()
+    })
 }
 
 /// The part of each head a [`norm_rope`] turns.

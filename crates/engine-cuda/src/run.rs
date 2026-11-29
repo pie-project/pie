@@ -1732,9 +1732,15 @@ impl<'c> Run<'c> {
         &self.window().indptr_host
     }
 
-    /// Whether every lane in the active window carries at most 1 token
-    /// (single-token decode step regime vs. multi-token chunked regime).
+    /// Whether the active region/window runs in the single-token decode regime
+    /// vs. multi-token chunked prefill regime. Uses the region's `SingleToken`
+    /// class mask when registered (so synthetic arming spreads with 1 row/lane
+    /// in a prefill class stay in the prefill regime -> 0 `sealed_declines`),
+    /// falling back to `qo_indptr_host` when `SingleToken` is absent.
     pub(crate) fn is_step_window(&self) -> bool {
+        if let Some(step) = self.windows.step_regime(self.place.region.get()) {
+            return step;
+        }
         let indptr = self.qo_indptr_host();
         if indptr.len() >= 2 {
             indptr.windows(2).all(|w| w[1] - w[0] <= 1)
@@ -2832,7 +2838,8 @@ impl<'c> Run<'c> {
             .filter(|(before, lanes)| {
                 *lanes >= span.lanes && before + lanes >= span.lane_offset + span.lanes
             });
-        let rows_ceiling: Option<u32> = (!self.is_step_window())
+        let use_decode = self.plan_as_decode(plan, schedule.shape, schedule.window);
+        let rows_ceiling: Option<u32> = (!use_decode)
             .then_some(carve)
             .flatten()
             .map(|(_, own)| own.min(standing.pad.bucket))

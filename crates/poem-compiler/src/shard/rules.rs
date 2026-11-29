@@ -149,21 +149,15 @@ fn heads(name: &str) -> Option<Heads> {
         "attn.mla_absorb_q" => Heads::of(&["q_nope"], &["heads"]),
         "attn.mla_absorb_out" => Heads::of(&["latent"], &["heads"]),
         "attn.mla_decode" | "attn.mla_prefill" => Heads::of(&["q", "q_pe"], &["heads"]),
-        "ssm.causal_conv1d" | "ssm.causal_conv1d_chunked" => {
-            Heads::of(&["x"], &[]).cache(Cache::Split)
-        }
-        "ssm.short_conv" | "ssm.short_conv_chunked" => Heads::of(&["x"], &[]).cache(Cache::Split),
+        "ssm.causal_conv1d" => Heads::of(&["x"], &[]).cache(Cache::Split),
+        "ssm.short_conv" => Heads::of(&["x"], &[]).cache(Cache::Split),
         // Each head's run of `x` against the one table every head reads.
         "linear.rel_bias" => Heads::of(&["x"], &["heads"]),
-        "ssm.mamba2" | "ssm.mamba2_chunked" => {
-            Heads::of(&["xbc", "dt", "z"], &["heads", "groups"]).cache(Cache::Split)
-        }
-        "ssm.gated_delta" | "ssm.gated_delta_chunked" => {
+        "ssm.mamba2" => Heads::of(&["xbc", "dt", "z"], &["heads", "groups"]).cache(Cache::Split),
+        "ssm.gated_delta" => {
             Heads::of(&["qkv", "z", "gates"], &["k_heads", "v_heads"]).cache(Cache::Split)
         }
-        "ssm.kda" | "ssm.kda_chunked" => {
-            Heads::of(&["mixed", "f", "b"], &["heads"]).cache(Cache::Split)
-        }
+        "ssm.kda" => Heads::of(&["mixed", "f", "b"], &["heads"]).cache(Cache::Split),
         _ => return None,
     })
 }

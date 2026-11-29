@@ -1848,11 +1848,26 @@ fn readouts_of(step: &PendingStep) -> Vec<LaneReadout> {
         .enumerate()
         .map(|(lane, policy)| match policy {
             Readout::None => LaneReadout::default(),
-            Readout::Last | Readout::Rows(_) => {
+            Readout::Last => {
                 let (output, row_count, width, values) =
                     rows.get(lane).cloned().unwrap_or_default();
                 LaneReadout {
-                    rows: row_count,
+                    rows: row_count.max(1),
+                    width,
+                    output,
+                    values,
+                    ..LaneReadout::default()
+                }
+            }
+            Readout::Rows(indices) => {
+                let (output, row_count, width, values) =
+                    rows.get(lane).cloned().unwrap_or_default();
+                LaneReadout {
+                    rows: if row_count > 0 {
+                        row_count
+                    } else {
+                        u32::try_from(indices.len()).unwrap_or(u32::MAX)
+                    },
                     width,
                     output,
                     values,

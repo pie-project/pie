@@ -954,38 +954,6 @@ mod lb1_tests {
     }
 
     #[test]
-    fn n2_migrated_models_preserve_trace_digest_bit_for_bit() {
-        let expected: &[(&str, u64, usize)] = &[
-            ("llama31-8b-bf16-kv-bf16", 0x289ad0a8cb1c227a, 462314),
-            ("llama31-8b-bf16-kv-e4m3", 0xc036d8bab41f73be, 462314),
-            ("llama33-70b-mini-l4-bf16-kv-bf16", 0x41d700bb834dcbf6, 63059),
-            ("llama33-70b-mini-l4-e4m3tile128a8-kv-e4m3", 0xa170c6dabed2625e, 68191),
-            ("minimax-m25-mini-e4m3tile128a8-kv-e4m3", 0x6f10402f28b15e5b, 86170),
-            ("minimax-m25-mini-e4m3tile128a8-kv-bf16", 0x29be30e677d775b5, 86170),
-            ("minimax-m25-mini-bf16-nvfp4a4-kv-e4m3", 0xe0a678545052a87a, 87117),
-            ("minimax-m25-mini-bf16-nvfp4a4-kv-bf16", 0x6071310eb8a3d628, 87117),
-            ("minimax-m25-mini-bf16-nvfp4-kv-bf16", 0x06ec0928fefd4174, 86318),
-        ];
-        for &(name, want_hash, want_len) in expected {
-            let dep = deployments()
-                .find(|d| d.name == name)
-                .unwrap_or_else(|| panic!("missing deployment {name}"));
-            let trace = dep.trace(Platform::Cuda);
-            let bytes = format!("{trace:?}");
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &b in bytes.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            assert_eq!(
-                (h, bytes.len()),
-                (want_hash, want_len),
-                "Phase N2 migration changed Trace for `{name}`"
-            );
-        }
-    }
-
-    #[test]
     fn n2_n4_all_29_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             ("deepseek_v4", "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16"),

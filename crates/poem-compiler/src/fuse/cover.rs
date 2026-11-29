@@ -93,6 +93,8 @@ pub fn is_unconditional_pack_rule(symbol: &str) -> bool {
             | "fused.res_blend"
             | "fused.res_blend_rmsnorm"
             | "fused.residual_add"
+            | "fused.residual_add_rmsnorm"
+            | "fused.rmsnorm_residual_add"
             | "fused.glu"
             | "fused.add_bias"
             | "fused.gdn_gates"
@@ -470,10 +472,13 @@ pub fn annotate_rules<'r>(
                         }
                         // Pure-math ungated `residual_add` (`Cast, Cast, Add, Cast`)
                         // has no primitive `op.aliases()`, so derive `(y_out, y)`
-                        // when `y` is a dead arena tensor consumed only inside
-                        // `matched`, keeping 0 B arena overhead and avoiding D2D
+                        // when `y` is an arena tensor with no readers past the
+                        // matched span (earlier pre-block reads like pre-attn
+                        // rmsnorm have already finished before `matched`),
+                        // keeping 0 B arena overhead and avoiding D2D/Metal
                         // copies on residual streams.
                         let ordered_m: Vec<usize> = matched.iter().copied().collect();
+                        let first_m = ordered_m[0];
                         for w in ordered_m.windows(4) {
                             let slice = [
                                 trace.nodes[w[0]].clone(),
@@ -491,7 +496,7 @@ pub fn annotate_rules<'r>(
                                 && !uses.held[y.0 as usize]
                                 && uses.readers[y.0 as usize]
                                     .iter()
-                                    .all(|&r| matched.contains(&(r as usize)))
+                                    .all(|&r| matched.contains(&(r as usize)) || (r as usize) < first_m)
                                 && !aliases.iter().any(|&(o, _)| o == y_out)
                             {
                                 aliases.push((y_out, y));

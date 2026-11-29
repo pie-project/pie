@@ -246,6 +246,11 @@ pub struct Windows {
     /// Regions whose covers unconditionally require `ExecCapability::EagerOnly`
     /// (`CompiledModel::template()[i].eager_only`): always admitted as `Admit::Island`.
     eager_only: Vec<bool>,
+    /// Per-region single-token regime determined from `region.mask` and
+    /// `Builtin::SingleToken`: `Some(true)` if all classes in the region are
+    /// single-token decode, `Some(false)` if all are multi-token prefill,
+    /// `None` if mixed or `SingleToken` is absent.
+    step_regime: Vec<Option<bool>>,
     slots: Slots,
 
     live_words: Vec<u32>,
@@ -320,6 +325,10 @@ impl Windows {
         let mut of_region: Vec<(u32, u32)> = Vec::with_capacity(compiled.template().len());
         let mut axes: Vec<poem_ir::RowAxis> = Vec::with_capacity(compiled.template().len());
         let mut eager_only: Vec<bool> = Vec::with_capacity(compiled.template().len());
+        let mut step_regime: Vec<Option<bool>> = Vec::with_capacity(compiled.template().len());
+        let has_single_token = trace
+            .facts
+            .holds(u64::MAX, poem_ir::Builtin::SingleToken);
         let mut spans: Vec<MaskSpan> = Vec::new();
         let segment_cap = fallback::max_runs(compiled);
 
@@ -327,6 +336,30 @@ impl Windows {
             let axis = compiled.axis_of(at);
             axes.push(axis);
             eager_only.push(region.eager_only);
+            let regime = if has_single_token {
+                let mut any_step = false;
+                let mut any_multi = false;
+                for class in region.mask.iter() {
+                    if let Some(c) = compiled.classes.classes.get(class) {
+                        if trace
+                            .facts
+                            .holds(c.word(), poem_ir::Builtin::SingleToken)
+                        {
+                            any_step = true;
+                        } else {
+                            any_multi = true;
+                        }
+                    }
+                }
+                match (any_step, any_multi) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            step_regime.push(regime);
             tables[axis].spans_into(&region.mask, &mut spans);
             let patch = match tables[poem_ir::RowAxis::Patches].span(&region.mask) {
                 Ok(span) => span.unwrap_or_default(),
@@ -416,6 +449,7 @@ impl Windows {
             of_region,
             axes,
             eager_only,
+            step_regime,
             slots,
             live_words: Vec::new(),
             seat: Seat::default(),
@@ -705,6 +739,11 @@ impl Windows {
             .get(region as usize)
             .copied()
             .unwrap_or(poem_ir::RowAxis::Tokens)
+    }
+
+    #[must_use]
+    pub fn step_regime(&self, region: u32) -> Option<bool> {
+        self.step_regime.get(region as usize).copied().flatten()
     }
 
     #[must_use]
@@ -1391,6 +1430,7 @@ mod tests {
             of_region: Vec::new(),
             axes: Vec::new(),
             eager_only: Vec::new(),
+            step_regime: Vec::new(),
             slots: Slots::new(2, 8, 1, 1, 64, 1, 32, false),
             live_words: Vec::new(),
             seat: Seat::default(),

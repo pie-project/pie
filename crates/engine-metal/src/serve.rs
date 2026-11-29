@@ -1460,9 +1460,7 @@ impl PreparedLoad<'_> {
         let mut readout = rungs
             .iter()
             .map(|(tokens, _)| {
-                let budget = rung_budget(*tokens);
-                let slots = u64::from(budget.max_tokens.max(budget.max_lanes));
-                let bytes = slots * readout_row_bytes;
+                let bytes = u64::from(rung_budget(*tokens).max_lanes) * readout_row_bytes;
                 (0..arms)
                     .map(|_| {
                         Ok(crate::inputs::Region::unplaced(
@@ -2916,6 +2914,9 @@ pub struct Enqueued<'a> {
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
     /// Each lane's read-back rows: `(output_name, slot_start, row_count, width, element_bytes)`.
     readbacks: Vec<Option<Readback>>,
+    /// On-demand readback buffer used only when multi-row `Readout::Rows(_)` exceeds
+    /// the pooled `max_lanes` readout region.
+    readout_overflow: Option<Buffer>,
     /// What the harvest tells the completion sink, where the engine settles
     /// inside submit.
     told: Option<Told>,
@@ -2964,6 +2965,7 @@ struct Flight {
     /// Each attached instance and the step's lanes it is attached at.
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
     readbacks: Vec<Option<Readback>>,
+    readout_overflow: Option<Buffer>,
     told: Option<Told>,
     beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
 }
@@ -3073,29 +3075,51 @@ impl engine::frame::Shell for Shell {
         let mut frame = walked.frame;
 
         let mut readbacks = vec![None; prepared.lanes.len()];
+        let mut readout_overflow: Option<Buffer> = None;
         if self.host_rows || self.rows_wanted {
-            let seat = &self.readout[self.arena.current()][prepared.arm];
-            let mut next_slot = 0u32;
+            let mut planned = Vec::new();
+            let mut total_slots = 0u64;
             for row in prepared.composition.lanes() {
                 let Some((name, base_offset, indices, width, element)) =
                     self.readback_row(&prepared, row)?
                 else {
                     continue;
                 };
+                total_slots = total_slots.saturating_add(indices.len() as u64);
+                planned.push((row.source as usize, name, base_offset, indices, width, element));
+            }
+            let seat = &self.readout[self.arena.current()][prepared.arm];
+            let needed = total_slots.saturating_mul(self.readout_row_bytes);
+            if needed > seat.bytes() {
+                readout_overflow = Some(Buffer::zeroed(&self.device, needed)?);
+            }
+            let mut next_slot = 0u32;
+            for (source, name, base_offset, indices, width, element) in planned {
                 let row_bytes = u64::from(width) * element;
                 let slot_start = next_slot;
                 let count = u32::try_from(indices.len()).unwrap_or(u32::MAX);
                 for (k, at) in indices.into_iter().enumerate() {
-                    frame.copy(
-                        self.arena.store().slab(),
-                        base_offset + u64::from(at) * row_bytes,
-                        seat.view().slab(),
-                        seat.at(u64::from(slot_start + k as u32) * self.readout_row_bytes),
-                        row_bytes,
-                    )?;
+                    let dst_off = u64::from(slot_start + k as u32) * self.readout_row_bytes;
+                    if let Some(overflow) = readout_overflow.as_ref() {
+                        frame.copy(
+                            self.arena.store().slab(),
+                            base_offset + u64::from(at) * row_bytes,
+                            overflow.slab(),
+                            dst_off,
+                            row_bytes,
+                        )?;
+                    } else {
+                        frame.copy(
+                            self.arena.store().slab(),
+                            base_offset + u64::from(at) * row_bytes,
+                            seat.view().slab(),
+                            seat.at(dst_off),
+                            row_bytes,
+                        )?;
+                    }
                 }
                 next_slot = next_slot.saturating_add(count);
-                readbacks[row.source as usize] = Some((name, slot_start, count, width, element));
+                readbacks[source] = Some((name, slot_start, count, width, element));
             }
         }
 
@@ -3251,6 +3275,7 @@ impl engine::frame::Shell for Shell {
             launches: walked.launches,
             attached,
             readbacks,
+            readout_overflow,
             told: at_harvest,
             beam_check: beam_at_harvest,
             step: PhantomData,
@@ -3269,6 +3294,7 @@ impl engine::frame::Shell for Shell {
             launches,
             attached,
             readbacks,
+            readout_overflow,
             told,
             beam_check,
             step: _,
@@ -3282,6 +3308,7 @@ impl engine::frame::Shell for Shell {
             pending,
             attached,
             readbacks,
+            readout_overflow,
             told,
             beam_check,
         });

@@ -57,12 +57,12 @@ const UNPACKS: [&str; 3] = [
 
 /// Per-head ops affine in what they follow, which a partial sum reaches
 /// as it does a sum: reduced first, no pair recut for it.
-const AFFINE: [&str; 3] = ["ssm.short_conv", "ssm.short_conv_chunked", "elemwise.cast"];
+const AFFINE: [&str; 2] = ["ssm.short_conv", "elemwise.cast"];
 
 /// The weights an op reads one row a head or channel of the shares it
 /// follows, cut along their rows with them; any other weight a per-head op
 /// reads (a head norm's, one row for every head) is whole.
-const PER_HEAD: [(&str, &str); 23] = [
+const PER_HEAD: [(&str, &str); 14] = [
     ("linear.matmul_grouped", "w"),
     ("attn.sink", "sink"),
     ("attn.window_sink", "sink"),
@@ -70,22 +70,13 @@ const PER_HEAD: [(&str, &str); 23] = [
     ("attn.mla_absorb_out", "kv_b"),
     ("ssm.kda", "a_log"),
     ("ssm.kda", "dt_bias"),
-    ("ssm.kda_chunked", "a_log"),
-    ("ssm.kda_chunked", "dt_bias"),
     ("ssm.causal_conv1d", "weight"),
     ("ssm.causal_conv1d", "bias"),
-    ("ssm.causal_conv1d_chunked", "weight"),
-    ("ssm.causal_conv1d_chunked", "bias"),
     ("ssm.short_conv", "weight"),
-    ("ssm.short_conv_chunked", "weight"),
     ("ssm.mamba2", "a_log"),
     ("ssm.mamba2", "dt_bias"),
     ("ssm.mamba2", "d"),
     ("ssm.mamba2", "norm"),
-    ("ssm.mamba2_chunked", "a_log"),
-    ("ssm.mamba2_chunked", "dt_bias"),
-    ("ssm.mamba2_chunked", "d"),
-    ("ssm.mamba2_chunked", "norm"),
 ];
 
 /// The op families whose work is not a product's: an attention or a scan,
@@ -109,10 +100,7 @@ const NARROW: u64 = 8;
 
 /// The weights an op reads one row a group of its shares' heads, and the
 /// field that counts its groups: a rank holds whole groups of them.
-const GROUPED: [(&str, &str, &str); 2] = [
-    ("ssm.mamba2", "norm", "groups"),
-    ("ssm.mamba2_chunked", "norm", "groups"),
-];
+const GROUPED: [(&str, &str, &str); 1] = [("ssm.mamba2", "norm", "groups")];
 
 /// Each param's cut, inferred from `trace`'s dataflow whatever the model
 /// states.
@@ -1027,7 +1015,7 @@ impl<'r, 't> Walk<'r, 't> {
         };
         let width = o.hi - o.lo;
         let pieces: Vec<(u64, Option<u64>)> = match (op.name(), name) {
-            ("ssm.gated_delta" | "ssm.gated_delta_chunked", "qkv") => {
+            ("ssm.gated_delta", "qkv") => {
                 match (int("k_heads"), int("v_heads"), int("k_dim"), int("v_dim")) {
                     (Some(kh), Some(vh), Some(kd), Some(vd)) => {
                         vec![(kh * kd, None), (kh * kd, None), (vh * vd, None)]
@@ -1035,8 +1023,8 @@ impl<'r, 't> Walk<'r, 't> {
                     _ => Vec::new(),
                 }
             }
-            ("ssm.kda" | "ssm.kda_chunked", "mixed") => vec![(width / 3, None); 3],
-            ("ssm.mamba2" | "ssm.mamba2_chunked", "xbc") => {
+            ("ssm.kda", "mixed") => vec![(width / 3, None); 3],
+            ("ssm.mamba2", "xbc") => {
                 match (int("heads"), int("groups"), int("state_dim")) {
                     (Some(heads), Some(groups), Some(state)) => {
                         let bc = groups * state;
@@ -1049,7 +1037,7 @@ impl<'r, 't> Walk<'r, 't> {
                     _ => Vec::new(),
                 }
             }
-            ("ssm.mamba2" | "ssm.mamba2_chunked", "z" | "dt") => {
+            ("ssm.mamba2", "z" | "dt") => {
                 vec![(width, int("heads"))]
             }
             ("gather.split_qkv_padded", "packed") => padded_qkv(t)

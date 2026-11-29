@@ -269,21 +269,27 @@ pub use window::{Cursor, Window, WindowShape, Windows};
 mod tests {
     use poem_ir::Operation;
 
-    /// Every table this backend keys by op name names an op: an entry under
-    /// a name no op carries is never read, and the op it meant falls to the
-    /// table's default without a word.
+    /// Every table this backend keys by op name names an op, and every fusion
+    /// rule's cover symbol is handled by custom cover dispatch: an entry under
+    /// a name no op carries is never read, and an unhandled cover symbol falls
+    /// back without a word.
     #[test]
     fn every_name_keyed_entry_names_an_op() {
         let stale: Vec<&str> = kernels_cuda::seat::ENTRIES
             .iter()
             .map(|entry| entry.name)
-            .chain(super::FUSIONS.iter().map(poem_compiler::fuse::Rule::kernel))
             .chain(super::GROUPED)
             .chain(super::PLANNED)
             .chain(super::EXCLUSIVE)
             .filter(|name| !Operation::names_an_op(name))
             .collect();
         assert!(stale.is_empty(), "named by no op: {stale:?}");
+        let unhandled: Vec<&str> = super::FUSIONS
+            .iter()
+            .map(poem_compiler::fuse::Rule::kernel)
+            .filter(|sym| super::dispatch::refuses_symbol(sym))
+            .collect();
+        assert!(unhandled.is_empty(), "unhandled fusion cover: {unhandled:?}");
     }
 
     /// The hand rules CUDA does not hold, their chains generated row

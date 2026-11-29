@@ -139,4 +139,69 @@ mod tests {
         }
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
     }
+
+    /// Regression checks for the Metal regressions:
+    /// 1. `dsv41-flash-mini-bf16-mxfp4-kv-bf16` must compile cleanly without
+    ///    `HeterogeneousCover` across multi-output covers.
+    /// 2. `qwen3-0.6b-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
+    ///    must alias `y_out` in-place onto `y` (0 copies per layer).
+    #[test]
+    fn metal_mxfp4_compiles_and_qwen3_residual_stream_is_in_place() {
+        let pack = poem_compiler::fuse::cover::compile_pack("metal", super::FUSIONS.iter());
+
+        let budget = poem_compiler::Budget {
+            max_tokens: 64,
+            max_lanes: 8,
+            ..poem_compiler::Budget::default()
+        };
+        let profile = poem_compiler::DeviceProfile::default();
+        let dsv41 = poem_compiler::catalog::deployments()
+            .into_iter()
+            .find(|r| r.name == "dsv41-flash-mini-bf16-mxfp4-kv-bf16")
+            .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 in catalog");
+        let trace = dsv41.trace(poem_ir::Platform::Metal);
+        let covered =
+            poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+        poem_compiler::compile(&covered, &budget, &profile)
+            .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover");
+
+        let qwen = poem_compiler::catalog::deployments()
+            .into_iter()
+            .find(|r| r.name == "qwen3-0.6b-bf16-kv-bf16")
+            .expect("qwen3-0.6b-bf16-kv-bf16 in catalog");
+        let qtrace = qwen.trace(poem_ir::Platform::Metal);
+        let qcovered =
+            poem_compiler::fuse::cover::annotate_rules(qtrace, super::FUSIONS.iter(), &pack);
+        let qcompiled = poem_compiler::compile(&qcovered, &budget, &profile)
+            .expect("qwen3-0.6b-bf16-kv-bf16 compiles on Metal");
+        let aliases = poem_ir::cover::effective_aliases(&qcovered, &qcompiled.classes);
+        let res_covers: Vec<_> = qcovered
+            .covers
+            .iter()
+            .filter(|c| {
+                c.candidates.iter().any(|cand| {
+                    matches!(cand.binding, poem_ir::Binding::Pack(id) if pack.get(id).is_some_and(|b| b.symbol == "fused.residual_add_rmsnorm"))
+                })
+            })
+            .collect();
+        assert!(
+            !res_covers.is_empty(),
+            "expected fused.residual_add_rmsnorm covers on qwen3-0.6b"
+        );
+        let aliased_res = res_covers
+            .iter()
+            .filter(|c| {
+                c.candidates.iter().any(|cand| {
+                    cand.aliases
+                        .iter()
+                        .any(|pair| aliases.contains(pair))
+                })
+            })
+            .count();
+        assert_eq!(
+            aliased_res,
+            res_covers.len(),
+            "every fused.residual_add_rmsnorm cover must keep its residual stream in-place"
+        );
+    }
 }

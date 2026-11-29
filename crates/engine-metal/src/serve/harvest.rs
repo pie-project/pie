@@ -162,8 +162,12 @@ impl Shell {
             let mut raw = vec![0u8; row_bytes];
             let mut values = Vec::with_capacity(*count as usize * *width as usize);
             for k in 0..*count {
-                self.readout[self.arena.current()][flight.arm]
-                    .read(u64::from(*slot_start + k) * self.readout_row_bytes, &mut raw)?;
+                let off = u64::from(*slot_start + k) * self.readout_row_bytes;
+                if let Some(overflow) = flight.readout_overflow.as_ref() {
+                    overflow.read(off, &mut raw)?;
+                } else {
+                    self.readout[self.arena.current()][flight.arm].read(off, &mut raw)?;
+                }
                 values.extend_from_slice(&widen(&raw, *element as usize));
             }
             rows[lane] = (name.clone(), *count, *width, values);
