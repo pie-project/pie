@@ -40,6 +40,7 @@ struct RacePool {
     /// `RegistryPool`'s does: the waiter registered short, then promised a
     /// grow only where the walk's next step maps a segment.
     grow: Option<crate::store::shared::SharedGrow>,
+    retarget_on_decline: parking_lot::Mutex<Option<u64>>,
     /// The room signal the planner set (`PoolPort::set_room_signal`).
     signal: parking_lot::Mutex<Option<crate::store::slots::RoomSignal>>,
 }
@@ -55,6 +56,7 @@ impl RacePool {
             host_total: 0,
             rs_model: None,
             grow: None,
+            retarget_on_decline: parking_lot::Mutex::new(None),
             signal: parking_lot::Mutex::new(None),
         }
     }
@@ -113,7 +115,17 @@ impl PoolPort for RacePool {
             crate::store::shared::tests::Short::State
         };
         crate::store::shared::tests::wait_short(&mut grow.shared().lock().unwrap(), short);
-        grow.promise_grow()
+        let promised = grow.promise_grow();
+        if !promised && let Some(target) = self.retarget_on_decline.lock().take() {
+            use crate::governor::PoolTarget;
+            let _ = grow.clone().retarget(target);
+        }
+        promised
+    }
+    fn held_back(&self) -> u32 {
+        self.grow
+            .as_ref()
+            .map_or(0, |grow| grow.shared().lock().unwrap().held_back_chunks())
     }
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
@@ -1891,6 +1903,142 @@ fn reached_eviction(planner: &ResidencyPlanner, key: EntryKey) -> bool {
     planner.stats.eviction_deferrals.load(Ordering::Relaxed) > 0
         || planner.stats.evictions_started.load(Ordering::Relaxed) > 0
         || planner.short.lock().is_short(key.1)
+}
+
+fn short_record_pool(
+    lane: impl Fn(crate::scheduler::worker::PoolOp) -> anyhow::Result<()> + Send + Sync + 'static,
+) -> (
+    Arc<ResidencyPlanner>,
+    Arc<RacePool>,
+    crate::store::shared::SharedGrow,
+) {
+    use crate::store::registry::{EngineStores, register_model_with_chunks};
+    use crate::store::shared::{Shared, SharedGrow, tests::grow_pool};
+
+    let shared: Shared = Arc::new(std::sync::Mutex::new(grow_pool(false, false)));
+    // The test registry uses a separate primary planner slot at (0, 0).
+    let _ = register_model_with_chunks(16, &[]);
+    let model = register_model_with_chunks(
+        16,
+        &[EngineStores {
+            shared: Some(shared.clone()),
+            max_context: 256,
+            ..EngineStores::default()
+        }],
+    );
+    let grow = SharedGrow::new(model, 0, shared).with_lane(lane);
+    let port = Arc::new(RacePool {
+        rs_model: Some(model),
+        grow: Some(grow.clone()),
+        ..RacePool::new(64)
+    });
+    assert_eq!(port.rs_stats().0.slots, 0);
+    assert!(port.rs_stats().1.slots > 0);
+    let planner = Arc::new(ResidencyPlanner::new(port.clone()));
+    // Drive the drain explicitly so a target rise can queue a wake while
+    // the current pass is still in its grow check.
+    assert!(planner.returns.drain.set(Arc::new(Notify::new())).is_ok());
+    (planner, port, grow)
+}
+
+const ONE_RECORD: Demand = Demand {
+    kv_pages: 0,
+    rs: RsUnits::of(1, 0),
+};
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_target_rise_during_the_grow_check_prevents_starvation() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let (planner, port, grow) = short_record_pool(|_| Ok(()));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let mut request = Box::pin(planner.acquire(pid, pid, ONE_RECORD));
+    assert!(futures::poll!(&mut request).is_pending());
+    assert!(port.held_back() > 0);
+
+    *port.retarget_on_decline.lock() = Some(u64::from(u32::MAX));
+    planner.plan();
+    assert_eq!(port.held_back(), 0);
+    assert!(
+        futures::poll!(&mut request).is_pending(),
+        "a target rise must not fail the waiting record"
+    );
+    assert!(grow.grow_promised());
+    assert_eq!(planner.diagnostics().grow_parked, 1);
+    assert_eq!(planner.stats.starvations.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_drain_tick_waits_for_a_promised_record_grow() {
+    use crate::governor::PoolTarget;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let (planner, port, mut grow) = short_record_pool(|_| Ok(()));
+    let _ = grow.retarget(u64::from(u32::MAX));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let mut request = Box::pin(planner.acquire(pid, pid, ONE_RECORD));
+    assert!(futures::poll!(&mut request).is_pending());
+    planner.plan();
+    assert!(grow.grow_promised());
+
+    super::plan::PROGRESS_STRICT.with(|strict| {
+        let previous = strict.replace(true);
+        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| planner.tick()));
+        strict.set(previous);
+        if let Err(panic) = tick {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    assert_eq!(planner.stats.stall_dumps.load(Ordering::Relaxed), 0);
+    let (model, engine) = port.locus();
+    super::global::set_test_planner(model, engine, Some(planner.clone()));
+    grow.walk().await;
+    super::global::set_test_planner(model, engine, None);
+    planner.plan();
+    assert!(matches!(
+        futures::poll!(&mut request),
+        std::task::Poll::Ready(Ok(Acquired::Granted(_)))
+    ));
+    assert_eq!(planner.diagnostics().grow_parked, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_record_grow_still_reaches_starvation() {
+    use crate::governor::PoolTarget;
+    use crate::scheduler::worker::PoolOp;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let (planner, port, mut grow) = short_record_pool(|op| match op {
+        PoolOp::CommitSegments(_) | PoolOp::CommitSpan(_) => anyhow::bail!("commit refused"),
+        _ => Ok(()),
+    });
+    let _ = grow.retarget(u64::from(u32::MAX));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let mut request = Box::pin(planner.acquire(pid, pid, ONE_RECORD));
+    assert!(futures::poll!(&mut request).is_pending());
+    planner.plan();
+    assert!(grow.grow_promised());
+
+    let (model, engine) = port.locus();
+    super::global::set_test_planner(model, engine, Some(planner.clone()));
+    grow.walk().await;
+    super::global::set_test_planner(model, engine, None);
+    assert!(grow.take_refused());
+    assert!(!grow.grow_promised());
+    planner.plan();
+    assert!(matches!(
+        futures::poll!(&mut request),
+        std::task::Poll::Ready(Err(PlannerError::Starved {
+            cause: StarveCause::SoleHolder | StarveCause::NoEligibleVictim,
+            ..
+        }))
+    ));
+    let d = planner.diagnostics();
+    assert_eq!(d.no_grows_total, 1);
+    assert_eq!(d.grow_parked, 0);
 }
 
 /// The prefix is whole and a lowered rung lends span no segment backs: the
