@@ -23,9 +23,10 @@ use poem_ir::{
 };
 
 use super::anchor;
+use super::bound;
 use super::chain::{self, Serves};
 use super::search::{self, Uses};
-use super::{ORDER, Rule};
+use super::{Match, ORDER, Rule};
 
 /// Compiles a target's registered [`Rule`] set into a flat, digest-verified
 /// [`Piepack`] binding table (AOT, zero Starlark on shards).
@@ -411,12 +412,11 @@ pub fn annotate_rules<'r>(
         };
         let mut at = 0usize;
         while at < trace.nodes.len() {
-            let found = rule
-                .shapes
-                .iter()
-                .find_map(|shape| search::matched(&trace, &uses, rule, shape, at));
+            let found = rule.shapes.iter().enumerate().find_map(|(alt, shape)| {
+                search::matched(&trace, &uses, rule, shape, at).map(|b| (alt, shape, b))
+            });
             match found {
-                Some(binding) => {
+                Some((alt, shape, binding)) => {
                     let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
                     let already_attached = trace.covers.iter().any(|c| {
                         let c_len = (c.span.end - c.span.start) as usize;
@@ -503,6 +503,15 @@ pub fn annotate_rules<'r>(
                             }
                         }
                     }
+                    let call = bound::bind_call(
+                        rule,
+                        alt,
+                        &Match {
+                            trace: &trace,
+                            shape,
+                            binding: &binding,
+                        },
+                    );
                     let realization = Realization {
                         guard: if pack_binding.unconditional {
                             RealizeGuard::Unconditional
@@ -514,6 +523,7 @@ pub fn annotate_rules<'r>(
                         aliases,
                         layout_reqs: pack_binding.layout_reqs.clone(),
                         synth: None,
+                        call: Some(call),
                         cost_us: pack_binding.cost_us,
                     };
                     let first = *matched.first().unwrap_or(&at);
@@ -605,6 +615,7 @@ pub fn annotate_anchors(
                 width: 0,
                 cache: a.cache,
             }),
+            call: None,
             cost_us: crate::FamilyCosts::default().linear,
         };
         if let Some((_, maybe_pos)) = cluster_and_attach_in_place(
@@ -702,6 +713,7 @@ pub fn annotate_chains(
                 width: ch.region.width,
                 cache: None,
             }),
+            call: None,
             cost_us: crate::FamilyCosts::default().elemwise,
         };
         if let Some((_, maybe_pos)) = cluster_and_attach_in_place(
@@ -831,6 +843,7 @@ pub fn annotate_pack(mut trace: Trace, pack: &Piepack) -> Trace {
                 aliases: Vec::new(),
                 layout_reqs: binding.layout_reqs.clone(),
                 synth,
+                call: None,
                 cost_us: binding.cost_us,
             };
             let matched: BTreeSet<usize> = (i..i + pat_len).collect();
@@ -986,6 +999,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.0,
             },
         )
@@ -1000,6 +1014,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 0.7,
             },
         )
@@ -1014,6 +1029,70 @@ mod tests {
         assert_eq!(
             poem_ir::cover::top_level_covers(&trace.covers),
             vec![parent_id]
+        );
+    }
+
+    #[test]
+    fn bound_call_populates_every_rule_cover_across_all_29_packages_deterministically() {
+        let all_rules = rules::all();
+        let pack = compile_pack("cuda", all_rules.iter());
+        let mut total_covers = 0usize;
+        let mut seen_symbols = BTreeSet::new();
+
+        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
+        for row in crate::catalog::deployments() {
+            let name = row.package.name();
+            smallest_by_pkg
+                .entry(name)
+                .and_modify(|cur| {
+                    if row.model.layers < cur.model.layers
+                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                    {
+                        *cur = row;
+                    }
+                })
+                .or_insert(row);
+        }
+        for row in smallest_by_pkg.into_values() {
+            let base = row.trace(Platform::Cuda);
+            let fused_a = annotate_rules(base.clone(), all_rules.iter(), &pack);
+            let fused_b = annotate_rules(base, all_rules.iter(), &pack);
+            assert_eq!(
+                poem_ir::cover::covers_digest(&fused_a),
+                poem_ir::cover::covers_digest(&fused_b),
+                "{}: BoundCall digest must be deterministic",
+                row.name
+            );
+            for cover in &fused_a.covers {
+                for cand in &cover.candidates {
+                    if let Binding::Pack(bid) = cand.binding {
+                        let expected_sym = &pack.get(bid).expect("pack binding").symbol;
+                        let call = cand.call.as_ref().unwrap_or_else(|| {
+                            panic!("{}: missing BoundCall for {expected_sym}", row.name)
+                        });
+                        assert_eq!(call.symbol.as_str(), expected_sym.as_str());
+                        for &v in call.ins.iter().flatten().chain(call.outs.iter().flatten()) {
+                            assert!(
+                                (v.0 as usize) < fused_a.values.len(),
+                                "{}: out-of-range ValueId {v:?} in {}",
+                                row.name,
+                                call.symbol
+                            );
+                        }
+                        seen_symbols.insert(call.symbol.clone());
+                        total_covers += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            total_covers > 500,
+            "expected >500 bound covers across 29 packages, got {total_covers}"
+        );
+        assert!(
+            seen_symbols.len() >= 30,
+            "expected >=30 distinct symbols exercised, got {}",
+            seen_symbols.len()
         );
     }
 }

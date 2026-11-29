@@ -12,6 +12,7 @@
 //! ([`chain`]).
 
 pub mod anchor;
+mod bound;
 pub mod chain;
 pub mod cover;
 pub mod flags;

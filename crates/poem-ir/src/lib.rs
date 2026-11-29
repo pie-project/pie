@@ -18,9 +18,9 @@ pub use check::classes::{
 };
 pub use check::{Fault, check, checked};
 pub use cover::{
-    Binding, BindingAbi, BindingId, BucketRows, Cover, CoverError, CoverId, DeviceWindowPtr,
-    ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard, RegionRead, RowSource,
-    SynthSite,
+    Binding, BindingAbi, BindingId, BoundAttr, BoundCall, BucketRows, Cover, CoverError, CoverId,
+    DeviceWindowPtr, ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard,
+    RegionRead, RowSource, SynthSite,
 };
 pub use pack::{
     PackBinding, PackDigest, PackError, PackPayload, Piepack, PrepareKind, PrepareSpec, RegimeArm,

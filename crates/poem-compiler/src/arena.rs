@@ -1649,6 +1649,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.5,
             }],
         });

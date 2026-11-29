@@ -455,10 +455,12 @@ pub fn decode_glu_prefix(
                     },
                     crate::Node {
                         op:
-                            Operation::Elemwise(Elemwise::Unary {
+                            Operation::Elemwise(Elemwise::Act {
+                                s: None,
                                 x: t_in,
-                                op: UnaryOp::Tanh,
-                                y: t,
+                                act: crate::ActFn::Tanh,
+                                scale: None,
+                                x_out: t,
                             }),
                         ..
                     },
@@ -582,10 +584,12 @@ pub fn decode_glu_prefix(
                     },
                     crate::Node {
                         op:
-                            Operation::Elemwise(Elemwise::Unary {
+                            Operation::Elemwise(Elemwise::Act {
+                                s: None,
                                 x: t_in,
-                                op: UnaryOp::Tanh,
-                                y: ut,
+                                act: crate::ActFn::Tanh,
+                                scale: None,
+                                x_out: ut,
                             }),
                         ..
                     },

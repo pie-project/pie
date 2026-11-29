@@ -439,6 +439,7 @@ pub fn desugar_regime_splits(
                     aliases: Vec::new(),
                     layout_reqs: b.layout_reqs.clone(),
                     synth: None,
+                    call: None,
                     cost_us: b.cost_us,
                 });
             }
@@ -453,6 +454,7 @@ pub fn desugar_regime_splits(
                     aliases: Vec::new(),
                     layout_reqs: fb.layout_reqs.clone(),
                     synth: None,
+                    call: None,
                     cost_us: fb.cost_us,
                 });
             }

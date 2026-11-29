@@ -444,6 +444,7 @@ mod tests {
                     aliases: vec![],
                     layout_reqs: vec![(1, r)],
                     synth: None,
+                    call: None,
                     cost_us: 1.0,
                 }],
             });
@@ -598,6 +599,7 @@ mod tests {
             aliases: vec![],
             layout_reqs: vec![],
             synth: None,
+            call: None,
             cost_us: 0.5,
         });
         let synth_plan = validate_reload(&current, &t_synth, &pack, &arena_base, None, 0).unwrap();

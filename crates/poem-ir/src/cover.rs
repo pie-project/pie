@@ -178,6 +178,239 @@ pub enum LayoutReq {
     DeviceResident,
 }
 
+/// Typed scalar or symbolic attribute bound at match time on a [`BoundCall`].
+///
+/// Uses fixed positional slots per symbol (`BoundAttr::None` when an optional
+/// attribute is absent in the matched `alt`) so backends and drop-in kernels
+/// never re-parse `&trace.nodes[cover.span]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BoundAttr {
+    None,
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Str(String),
+}
+
+impl BoundAttr {
+    #[must_use]
+    pub fn as_bool(&self) -> bool {
+        match self {
+            Self::Bool(v) => *v,
+            other => panic!("BoundAttr::as_bool called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_u32(&self) -> u32 {
+        match self {
+            Self::U32(v) => *v,
+            other => panic!("BoundAttr::as_u32 called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_opt_u32(&self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::U32(v) => Some(*v),
+            other => panic!("BoundAttr::as_opt_u32 called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_i32(&self) -> i32 {
+        match self {
+            Self::I32(v) => *v,
+            other => panic!("BoundAttr::as_i32 called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_f32(&self) -> f32 {
+        match self {
+            Self::F32(v) => *v,
+            other => panic!("BoundAttr::as_f32 called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_opt_f32(&self) -> Option<f32> {
+        match self {
+            Self::None => None,
+            Self::F32(v) => Some(*v),
+            other => panic!("BoundAttr::as_opt_f32 called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Str(s) => s.as_str(),
+            other => panic!("BoundAttr::as_str called on {other:?}"),
+        }
+    }
+
+    #[must_use]
+    pub fn as_opt_str(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Str(s) => Some(s.as_str()),
+            other => panic!("BoundAttr::as_opt_str called on {other:?}"),
+        }
+    }
+
+    fn hash_fnv(&self, h: &mut u64) {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        match self {
+            Self::None => mix(h, &[0]),
+            Self::Bool(b) => {
+                mix(h, &[1, u8::from(*b)]);
+            }
+            Self::U32(v) => {
+                mix(h, &[2]);
+                mix(h, &v.to_le_bytes());
+            }
+            Self::I32(v) => {
+                mix(h, &[3]);
+                mix(h, &v.to_le_bytes());
+            }
+            Self::F32(v) => {
+                mix(h, &[4]);
+                mix(h, &v.to_bits().to_le_bytes());
+            }
+            Self::Str(s) => {
+                mix(h, &[5]);
+                mix(h, &(s.len() as u32).to_le_bytes());
+                mix(h, s.as_bytes());
+            }
+        }
+    }
+}
+
+/// Canonical call signature bound at match time on a [`Realization`].
+///
+/// Slot indices (`ins[i]`, `outs[j]`, `attrs[k]`) are fixed per `symbol` across
+/// all pattern alternatives (`alt`) and weight formats (`Def::Bank` unifies
+/// multi-plane quantized weights onto one `ValueId`):
+/// - `ins[i] == None`: optional input absent in the matched `alt`.
+/// - `outs[j] == None`: optional output absent in `alt`, OR proven dead
+///   (`Placement::Elided`) by `arena.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundCall {
+    pub symbol: String,
+    pub alt: u8,
+    pub ins: Box<[Option<ValueId>]>,
+    pub outs: Box<[Option<ValueId>]>,
+    pub attrs: Box<[BoundAttr]>,
+}
+
+impl BoundCall {
+    #[must_use]
+    pub fn req_in(&self, slot: usize) -> ValueId {
+        self.ins
+            .get(slot)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("`{}` missing required input slot {slot}", self.symbol))
+    }
+
+    #[must_use]
+    pub fn opt_in(&self, slot: usize) -> Option<ValueId> {
+        self.ins.get(slot).copied().flatten()
+    }
+
+    #[must_use]
+    pub fn req_out(&self, slot: usize) -> ValueId {
+        self.outs
+            .get(slot)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("`{}` missing required output slot {slot}", self.symbol))
+    }
+
+    #[must_use]
+    pub fn opt_out(&self, slot: usize) -> Option<ValueId> {
+        self.outs.get(slot).copied().flatten()
+    }
+
+    #[must_use]
+    pub fn attr(&self, slot: usize) -> &BoundAttr {
+        self.attrs
+            .get(slot)
+            .unwrap_or_else(|| panic!("`{}` missing attr slot {slot}", self.symbol))
+    }
+
+    /// Reads 4 contiguous `Yarn` attribute slots `(factor, beta_fast, beta_slow, original_max_position)`.
+    #[must_use]
+    pub fn yarn_at(&self, base: usize) -> Option<crate::Yarn> {
+        let factor = self.attr(base).as_opt_f32()?;
+        Some(crate::Yarn {
+            factor,
+            beta_fast: self.attr(base + 1).as_f32(),
+            beta_slow: self.attr(base + 2).as_f32(),
+            original_max_position: self.attr(base + 3).as_u32(),
+        })
+    }
+
+    /// Nulls out any output slot whose SSA value was proven dead (`Placement::Elided`).
+    pub fn elide_outputs(&mut self, elided: &[bool]) {
+        for slot in &mut self.outs {
+            if let Some(v) = *slot
+                && elided.get(v.0 as usize).copied().unwrap_or(false)
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Deterministic 64-bit FNV-1a digest of `(symbol, alt, ins, outs, attrs)`.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        mix(&mut h, &(self.symbol.len() as u32).to_le_bytes());
+        mix(&mut h, self.symbol.as_bytes());
+        mix(&mut h, &[self.alt]);
+        mix(&mut h, &(self.ins.len() as u32).to_le_bytes());
+        for slot in &self.ins {
+            match slot {
+                Some(v) => {
+                    mix(&mut h, &[1]);
+                    mix(&mut h, &v.0.to_le_bytes());
+                }
+                None => mix(&mut h, &[0]),
+            }
+        }
+        mix(&mut h, &(self.outs.len() as u32).to_le_bytes());
+        for slot in &self.outs {
+            match slot {
+                Some(v) => {
+                    mix(&mut h, &[1]);
+                    mix(&mut h, &v.0.to_le_bytes());
+                }
+                None => mix(&mut h, &[0]),
+            }
+        }
+        mix(&mut h, &(self.attrs.len() as u32).to_le_bytes());
+        for attr in &self.attrs {
+            attr.hash_fnv(&mut h);
+        }
+        h
+    }
+}
+
 /// One candidate realization of a [`Cover`]'s exact contiguous `span`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Realization {
@@ -194,6 +427,9 @@ pub struct Realization {
     /// Optional per-site metadata for synthesized `kernels-ir` realizations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synth: Option<SynthSite>,
+    /// Canonical match-time call binding (`symbol`, `alt`, `ins`, `outs`, `attrs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<BoundCall>,
     pub cost_us: f32,
 }
 
@@ -644,6 +880,47 @@ pub fn requires_device_resident(trace: &Trace, param: u32) -> bool {
     false
 }
 
+/// Resolves elided SSA values (`elided_values(trace, classes)`) into `None` on
+/// every `Realization::call` output slot so backends check `call.opt_out(slot)`
+/// once without separate written/unwritten dispatch paths.
+pub fn resolve_elided_outputs(trace: &mut Trace, classes: &ClassTable) {
+    let elided = elided_values(trace, classes);
+    for cover in &mut trace.covers {
+        for cand in &mut cover.candidates {
+            if let Some(call) = &mut cand.call {
+                call.elide_outputs(&elided);
+            }
+        }
+    }
+}
+
+/// Deterministic digest of all `(cover.span, cand.call)` bindings on `trace`.
+#[must_use]
+pub fn covers_digest(trace: &Trace) -> u64 {
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    mix(&mut h, &(trace.covers.len() as u32).to_le_bytes());
+    for cover in &trace.covers {
+        mix(&mut h, &cover.span.start.to_le_bytes());
+        mix(&mut h, &cover.span.end.to_le_bytes());
+        mix(&mut h, &(cover.candidates.len() as u32).to_le_bytes());
+        for cand in &cover.candidates {
+            if let Some(call) = &cand.call {
+                mix(&mut h, &[1]);
+                mix(&mut h, &call.digest().to_le_bytes());
+            } else {
+                mix(&mut h, &[0]);
+            }
+        }
+    }
+    h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +1069,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.0,
             }],
         });
@@ -822,6 +1100,7 @@ mod tests {
                 aliases: vec![(ValueId(2), ValueId(1))],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.0,
             }],
         }];
@@ -836,6 +1115,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.0,
             },
             Realization {
@@ -845,6 +1125,7 @@ mod tests {
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
+                call: None,
                 cost_us: 1.2,
             },
         ];

@@ -390,6 +390,7 @@ mod tests {
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),
                     synth: None,
+                    call: None,
                     cost_us: 1.0,
                 }],
             }]

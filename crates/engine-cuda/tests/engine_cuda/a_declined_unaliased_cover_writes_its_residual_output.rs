@@ -158,6 +158,7 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),
                     synth: None,
+                    call: None,
                     cost_us: 1.0,
                 }],
             });

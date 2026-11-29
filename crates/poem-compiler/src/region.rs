@@ -373,6 +373,7 @@ mod tests {
                 aliases: Vec::new(),
                 layout_reqs: Vec::new(),
                 synth: None,
+                call: None,
                 cost_us: 1.0,
             }],
         });
@@ -390,6 +391,7 @@ mod tests {
             aliases: Vec::new(),
             layout_reqs: Vec::new(),
             synth: None,
+            call: None,
             cost_us: 1.5,
         });
         let regions_fallback = regions_of(&b);
@@ -417,6 +419,7 @@ mod tests {
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),
                     synth: None,
+                    call: None,
                     cost_us: 1.0,
                 }],
             },
@@ -432,6 +435,7 @@ mod tests {
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),
                     synth: None,
+                    call: None,
                     cost_us: 1.2,
                 }],
             },

@@ -226,6 +226,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
             aliases: Vec::new(),
             layout_reqs: Vec::new(),
             synth: None,
+            call: None,
             cost_us: 0.5,
         }],
     });
@@ -303,6 +304,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
             aliases: Vec::new(),
             layout_reqs: Vec::new(),
             synth: None,
+            call: None,
             cost_us: 0.5,
         }],
     });
