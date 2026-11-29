@@ -102,14 +102,20 @@ pub struct RemotePages {
     pub shard_layouts: Vec<state::ShardLayout>,
 }
 
-/// Process-local registry mapping a sealed boundary page key (`Hash256`) to its
-/// hybrid recurrent/windowed boundary snapshot for P/D offload attachment.
-fn hybrid_boundaries()
--> &'static std::sync::Mutex<std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>> {
-    static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>>,
-    > = std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Bounded process-local registry mapping a sealed boundary page key (`Hash256`)
+/// to its hybrid recurrent/windowed boundary snapshot for P/D offload attachment.
+const MAX_HYBRID_BOUNDARIES: usize = 256;
+
+#[derive(Default)]
+struct HybridBoundaryCache {
+    order: std::collections::VecDeque<Hash256>,
+    entries: std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>,
+}
+
+fn hybrid_boundaries() -> &'static std::sync::Mutex<HybridBoundaryCache> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HybridBoundaryCache>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HybridBoundaryCache::default()))
 }
 
 /// Records a hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
@@ -119,23 +125,40 @@ pub fn record_hybrid_boundary(boundary_key: Hash256, snapshot: state::HybridBoun
     if snapshot.is_empty() {
         return;
     }
-    hybrid_boundaries()
-        .lock()
-        .unwrap()
-        .insert(boundary_key, snapshot);
+    let mut cache = hybrid_boundaries().lock().unwrap();
+    if cache.entries.insert(boundary_key, snapshot).is_none() {
+        cache.order.push_back(boundary_key);
+        while cache.entries.len() > MAX_HYBRID_BOUNDARIES {
+            if let Some(oldest) = cache.order.pop_front() {
+                cache.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Clones the recorded hybrid boundary snapshot for `boundary_key`, if any.
 #[must_use]
 pub fn lookup_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
-    hybrid_boundaries().lock().unwrap().get(boundary_key).cloned()
+    hybrid_boundaries()
+        .lock()
+        .unwrap()
+        .entries
+        .get(boundary_key)
+        .cloned()
 }
 
 /// Removes and returns the attached hybrid boundary snapshot for `boundary_key`
 /// once a resuming decode working set restores its recurrent/windowed state.
 #[must_use]
 pub fn take_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
-    hybrid_boundaries().lock().unwrap().remove(boundary_key)
+    let mut cache = hybrid_boundaries().lock().unwrap();
+    let removed = cache.entries.remove(boundary_key);
+    if removed.is_some() {
+        cache.order.retain(|k| k != boundary_key);
+    }
+    removed
 }
 
 /// An executor's pages held for one read: their device page ids, in run
@@ -1046,7 +1069,12 @@ pub async fn serve(
         let (pin, device_pages) =
             pinned.ok_or_else(|| anyhow!("prefilled pages are not resident for pool export"))?;
         let page_ids: Vec<u32> = device_pages.into_iter().map(|p| p.0).collect();
-        let _ = crate::scheduler::flush_vm(engine).await;
+        if let Err(err) = crate::scheduler::flush_vm(engine).await {
+            with_kv_lock(&stores.kv, "offload-pool-export", |kv| {
+                kv.release_reader(pin)
+            });
+            return Err(err);
+        }
         let export_res = crate::scheduler::export_kv_to_pool(
             engine,
             pool_addr.clone(),

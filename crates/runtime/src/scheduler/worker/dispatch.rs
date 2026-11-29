@@ -361,12 +361,12 @@ impl BatchScheduler {
                 }
                 (::engine::wire::WaveSlot(0), vec![scan.drain_eligible.clone()])
             } else if !scan.untracked.is_empty() {
+                let Some(slot) = frame_policy.claim_rider_wave_slot() else {
+                    break;
+                };
                 rider_batch = true;
                 tracing::debug!("rider fires={:?}", scan.untracked,);
-                (
-                    frame_policy.claim_rider_wave_slot(),
-                    vec![scan.untracked.clone()],
-                )
+                (slot, vec![scan.untracked.clone()])
             } else {
                 let (slot, plan) = frame_policy.plan_dispatch_wave(
                     &scan.queued_ids,

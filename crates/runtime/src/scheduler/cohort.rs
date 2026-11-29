@@ -40,15 +40,6 @@ pub enum StepKind {
     PrefillChunk,
 }
 
-/// One cohort's scheduled dispatch decision paired with its [`CohortId`] and [`WaveSlot`].
-#[allow(dead_code)]
-#[derive(Debug)]
-pub(crate) struct CohortDispatch {
-    pub cohort: CohortId,
-    pub wave_slot: WaveSlot,
-    pub plan: FramePlan,
-}
-
 /// Multi-cohort pipeline scheduler wrapping `W` independent [`FramePolicy`] quorums.
 pub struct CohortScheduler {
     pp_size: u32,
@@ -56,6 +47,8 @@ pub struct CohortScheduler {
     cohorts: Vec<FramePolicy>,
     /// Persistent assignment of each admitted lane to its cohort (`0..wave_depth`).
     lane_cohort: BTreeMap<ProcessId, u32>,
+    /// Owning guest process of each admitted lane (distinct from pipeline `lane` ID).
+    lane_owner: BTreeMap<ProcessId, ProcessId>,
     /// Lanes with an active decode step in flight (`F_lane = 1` gate under `P > 1`).
     decode_in_flight: BTreeSet<ProcessId>,
     /// Number of concurrent non-final prefill chunks in flight per lane (`<= wave_depth`).
@@ -104,6 +97,7 @@ impl CohortScheduler {
             wave_depth,
             cohorts,
             lane_cohort: BTreeMap::new(),
+            lane_owner: BTreeMap::new(),
             decode_in_flight: BTreeSet::new(),
             prefill_in_flight: BTreeMap::new(),
             cohort_in_flight: vec![false; wave_depth as usize],
@@ -158,6 +152,7 @@ impl CohortScheduler {
     /// Removes `lane` on departure and triggers zero-copy cohort rebalancing.
     pub fn remove_lane(&mut self, lane: ProcessId) {
         self.lane_cohort.remove(&lane);
+        self.lane_owner.remove(&lane);
         self.decode_in_flight.remove(&lane);
         self.prefill_in_flight.remove(&lane);
         self.rebalance_idle_lanes();
@@ -264,63 +259,50 @@ impl CohortScheduler {
         let mut moved = 0usize;
         loop {
             let sizes = self.cohort_sizes();
-            let Some((max_c, &max_n)) = sizes.iter().enumerate().max_by_key(|&(_, n)| n) else {
-                break;
-            };
             let Some((min_c, &min_n)) = sizes.iter().enumerate().min_by_key(|&(_, n)| n) else {
                 break;
             };
-            if max_n.saturating_sub(min_n) < 2 {
-                break;
-            }
-            // Pick a deterministic idle lane in `max_c` (not in flight in decode or prefill).
-            let candidate = self
-                .lane_cohort
+            // Consider overloaded cohorts in descending size order so one busy cohort
+            // does not block rebalancing from another eligible overloaded cohort.
+            let mut overloaded: Vec<(usize, usize)> = sizes
                 .iter()
-                .find(|&(&lane, &c)| {
-                    c == max_c as u32
-                        && !self.decode_in_flight.contains(&lane)
-                        && !self.prefill_in_flight.contains_key(&lane)
-                })
-                .map(|(&lane, _)| lane);
-            let Some(lane) = candidate else {
-                break;
-            };
-            // Only migrate if the source cohort holds no queued frames for `lane`.
-            if self.cohorts[max_c].has_queued_frames() {
+                .enumerate()
+                .filter(|&(_, &n)| n.saturating_sub(min_n) >= 2)
+                .map(|(idx, &n)| (idx, n))
+                .collect();
+            overloaded.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut migrated = false;
+            for (src_c, _) in overloaded {
+                if self.cohorts[src_c].has_queued_frames() {
+                    continue;
+                }
+                let candidate = self
+                    .lane_cohort
+                    .iter()
+                    .find(|&(&lane, &c)| {
+                        c == src_c as u32
+                            && !self.decode_in_flight.contains(&lane)
+                            && !self.prefill_in_flight.contains_key(&lane)
+                    })
+                    .map(|(&lane, _)| lane);
+                let Some(lane) = candidate else {
+                    continue;
+                };
+                self.cohorts[src_c].on_lane_leave(lane, None, true);
+                self.lane_cohort.insert(lane, min_c as u32);
+                if let Some(&owner) = self.lane_owner.get(&lane) {
+                    self.cohorts[min_c].on_lane_open(lane, owner);
+                }
+                moved += 1;
+                migrated = true;
                 break;
             }
-            self.cohorts[max_c].on_lane_leave(lane, None, true);
-            self.lane_cohort.insert(lane, min_c as u32);
-            moved += 1;
+            if !migrated {
+                break;
+            }
         }
         moved
-    }
-
-    /// Direct access to Cohort `c`'s underlying [`FramePolicy`].
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn policy_mut(&mut self, cohort: CohortId) -> Option<&mut FramePolicy> {
-        self.cohorts.get_mut(cohort.0 as usize)
-    }
-
-    /// Evaluates `FramePolicy::plan_dispatch` on Cohort `cohort` with `queued` fires.
-    #[allow(dead_code)]
-    pub(crate) fn plan_cohort(
-        &mut self,
-        cohort: CohortId,
-        queued: &QueuedFireIds,
-        blocked_lanes: &HashSet<ProcessId>,
-        executing: bool,
-        now: Instant,
-    ) -> Option<CohortDispatch> {
-        let policy = self.cohorts.get_mut(cohort.0 as usize)?;
-        let plan = policy.plan_dispatch(queued, blocked_lanes, executing, now);
-        Some(CohortDispatch {
-            cohort,
-            wave_slot: WaveSlot(cohort.0 % self.wave_depth),
-            plan,
-        })
     }
 
     // -------------------------------------------------------------------------
@@ -480,7 +462,21 @@ impl CohortScheduler {
         for c in &mut self.cohorts {
             c.on_process_leave(owner);
         }
-        self.remove_lane(owner);
+        let mut owned: Vec<ProcessId> = self
+            .lane_owner
+            .iter()
+            .filter_map(|(&lane, &o)| (o == owner).then_some(lane))
+            .collect();
+        if self.lane_cohort.contains_key(&owner) && !owned.contains(&owner) {
+            owned.push(owner);
+        }
+        for lane in owned {
+            self.lane_cohort.remove(&lane);
+            self.lane_owner.remove(&lane);
+            self.decode_in_flight.remove(&lane);
+            self.prefill_in_flight.remove(&lane);
+        }
+        self.rebalance_idle_lanes();
     }
 
     pub(crate) fn on_owner_waits(&mut self, owner: ProcessId) {
@@ -514,6 +510,7 @@ impl CohortScheduler {
     }
 
     pub(crate) fn on_lane_open(&mut self, lane: ProcessId, owner: ProcessId) {
+        self.lane_owner.insert(lane, owner);
         let idx = if self.wave_depth <= 1 {
             0
         } else {
@@ -549,6 +546,9 @@ impl CohortScheduler {
         rung_rows: usize,
         program: u64,
     ) {
+        if let Some(o) = owner {
+            self.lane_owner.insert(stamp.lane, o);
+        }
         let idx = if self.wave_depth <= 1 {
             0
         } else {
@@ -603,6 +603,19 @@ impl CohortScheduler {
                 self.cohorts[0].plan_dispatch(queued, blocked_lanes, executing, now),
             );
         }
+        // Enforce `F_lane = 1` for autoregressive decode under `P > 1`: lanes with
+        // an in-flight decode step cannot be dispatched again until Stage `P-1` settles.
+        let combined_blocked;
+        let effective_blocked = if self.decode_in_flight.is_empty() {
+            blocked_lanes
+        } else {
+            combined_blocked = blocked_lanes
+                .iter()
+                .copied()
+                .chain(self.decode_in_flight.iter().copied())
+                .collect();
+            &combined_blocked
+        };
         let w = self.cohorts.len();
         let mut min_hold: Option<Duration> = None;
         for offset in 0..w {
@@ -610,7 +623,7 @@ impl CohortScheduler {
             if self.cohort_in_flight[c] {
                 continue;
             }
-            match self.cohorts[c].plan_dispatch(queued, blocked_lanes, executing, now) {
+            match self.cohorts[c].plan_dispatch(queued, effective_blocked, executing, now) {
                 FramePlan::Dispatch(waves) => {
                     self.dispatch_cursor = (c + 1) % w;
                     return (WaveSlot(c as u32), FramePlan::Dispatch(waves));
@@ -625,22 +638,21 @@ impl CohortScheduler {
         (WaveSlot(0), plan)
     }
 
-    /// Claims a [`WaveSlot`] for an unframed/rider wave (such as chunked prefill
+    /// Claims a free [`WaveSlot`] for an unframed/rider wave (such as chunked prefill
     /// under `P > 1`, where `F_lane = W` allows up to `W` concurrent chunks).
-    pub(crate) fn claim_rider_wave_slot(&mut self) -> WaveSlot {
+    /// Returns `None` when all `W` wave slots are currently in flight.
+    pub(crate) fn claim_rider_wave_slot(&mut self) -> Option<WaveSlot> {
         if self.wave_depth <= 1 {
-            return WaveSlot(0);
+            return Some(WaveSlot(0));
         }
         for offset in 0..self.wave_depth {
             let slot = (self.prefill_cursor + offset) % self.wave_depth;
             if !self.cohort_in_flight[slot as usize] {
                 self.prefill_cursor = (slot + 1) % self.wave_depth;
-                return WaveSlot(slot);
+                return Some(WaveSlot(slot));
             }
         }
-        let slot = self.prefill_cursor % self.wave_depth;
-        self.prefill_cursor = (slot + 1) % self.wave_depth;
-        WaveSlot(slot)
+        None
     }
 
     /// Records that a frame was posted on `wave_slot`.
@@ -699,7 +711,6 @@ mod tests {
         let mut sched = CohortScheduler::new(1, 2, 64, 4096);
         assert_eq!(sched.pp_size(), 1);
         assert_eq!(sched.wave_depth(), 1);
-        assert!(sched.policy_mut(CohortId(0)).is_some());
         let mut bare = FramePolicy::new(2, 64, 4096, None);
         let now = Instant::now();
 
@@ -711,11 +722,40 @@ mod tests {
         // Identical empty-queue plan.
         let q = QueuedFireIds::default();
         let blocked = HashSet::new();
-        let d = sched.plan_cohort(CohortId(0), &q, &blocked, false, now).unwrap();
+        let (slot, plan) = sched.plan_dispatch_wave(&q, &blocked, false, now);
         let b = bare.plan_dispatch(&q, &blocked, false, now);
-        assert_eq!(d.cohort, CohortId(0));
-        assert_eq!(d.wave_slot, WaveSlot(0));
-        assert_eq!(format!("{:?}", d.plan), format!("{b:?}"));
+        assert_eq!(slot, WaveSlot(0));
+        assert_eq!(format!("{plan:?}"), format!("{b:?}"));
+    }
+
+    #[test]
+    fn claim_rider_wave_slot_returns_none_when_all_slots_in_flight_and_process_leave_cleans_owned_lanes() {
+        let mut sched = CohortScheduler::new(2, 1, 64, 4096);
+        let owner = ProcessId::new_v4();
+        let lane_a = ProcessId::new_v4();
+        let lane_b = ProcessId::new_v4();
+        let lane_c = ProcessId::new_v4();
+        sched.on_lane_open(lane_a, owner);
+        sched.on_lane_open(lane_b, owner);
+        sched.on_lane_open(lane_c, ProcessId::new_v4());
+        assert_eq!(sched.cohort_sizes().iter().sum::<usize>(), 3);
+
+        // Mark both wave slots in flight via posted waves.
+        let now = Instant::now();
+        let s0 = sched.claim_rider_wave_slot().expect("slot 0 free");
+        sched.on_frame_posted_wave(s0, [], &[(lane_a, StepKind::PrefillChunk)], now);
+        let s1 = sched.claim_rider_wave_slot().expect("slot 1 free");
+        sched.on_frame_posted_wave(s1, [], &[(lane_b, StepKind::PrefillChunk)], now);
+        assert!(
+            sched.claim_rider_wave_slot().is_none(),
+            "must return None when all W wave slots are in flight"
+        );
+
+        // Process departure MUST remove lanes whose owner != lane_id!
+        sched.on_process_leave(owner);
+        assert!(sched.cohort_of(lane_a).is_none());
+        assert!(sched.cohort_of(lane_b).is_none());
+        assert!(sched.cohort_of(lane_c).is_some());
     }
 
     #[test]

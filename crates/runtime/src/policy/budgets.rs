@@ -14,7 +14,8 @@
 //! device capacity (`Some(0)`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -93,12 +94,37 @@ static STATIC_FLOOR: RwLock<StaticFloor> = RwLock::new(StaticFloor {
 
 static CURRENT: RwLock<Option<Table>> = RwLock::new(None);
 static WORKER_TAG: RwLock<Option<String>> = RwLock::new(None);
+static NODE_TAG: RwLock<Option<String>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static HAS_ACTIVE_LEASE: AtomicBool = AtomicBool::new(false);
+/// Monotonic nanosecond deadline (relative to `BASE_INSTANT`) of the earliest
+/// unexpired lease in `CURRENT`, or `0` when no lease is active.
+/// Avoids acquiring locks or cloning strings on every decode fire while a lease
+/// is still valid!
+static NEXT_EXPIRY_NS: AtomicU64 = AtomicU64::new(0);
+static BASE_INSTANT: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn base_instant() -> Instant {
+    *BASE_INSTANT.get_or_init(Instant::now)
+}
+
+#[inline]
+fn instant_to_ns(t: Instant) -> u64 {
+    let base = base_instant();
+    u64::try_from(t.saturating_duration_since(base).as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
 
 /// Records this worker's typed PLEX worker tag (`"rt:<id>"` or `"pool:<id>"`).
 pub fn set_worker_tag(tag: String) {
     *WORKER_TAG.write() = Some(tag);
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Records this worker's node identifier so `BudgetScope::Node` directives match.
+pub fn set_node_tag(node: String) {
+    *NODE_TAG.write() = Some(node);
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
@@ -110,31 +136,65 @@ pub fn worker_tag() -> String {
         .unwrap_or_else(|| "rt:0".to_string())
 }
 
-/// Fast-path lock-free check used by `VmTracker::flush_before_fire` (~0.5ns):
-/// returns `true` only when a floor/lease update occurred or an active lease TTL
-/// could have expired.
-#[inline]
-pub fn needs_poll(last_gen: u64) -> bool {
-    GENERATION.load(Ordering::Acquire) != last_gen || HAS_ACTIVE_LEASE.load(Ordering::Acquire)
+/// Returns this worker's node identifier, if configured.
+pub fn node_tag() -> Option<String> {
+    NODE_TAG.read().clone()
 }
 
-/// Evaluates whether the effective budget for this worker changed since
-/// `(last_gen, last_applied)` — including fail-closed reversion upon TTL expiry.
+/// Fast-path lock-free check used by `VmTracker::flush_before_fire`:
+/// returns `true` only when a floor/lease update occurred or an active lease TTL
+/// has reached its expiry deadline (`now >= NEXT_EXPIRY_NS`).
+#[inline]
+pub fn needs_poll(last_gen: u64) -> bool {
+    if GENERATION.load(Ordering::Acquire) != last_gen {
+        return true;
+    }
+    let next_exp = NEXT_EXPIRY_NS.load(Ordering::Acquire);
+    next_exp != 0 && instant_to_ns(Instant::now()) >= next_exp
+}
+
+fn recompute_next_expiry(table: Option<&Table>, now: Instant) -> u64 {
+    let Some(table) = table else {
+        return 0;
+    };
+    table
+        .rows
+        .values()
+        .chain(table.default.iter())
+        .filter(|r| r.expires_at > now)
+        .map(|r| instant_to_ns(r.expires_at))
+        .min()
+        .unwrap_or(0)
+}
+
+/// Evaluates whether the effective budget for `(worker_tag, shard, node)` changed
+/// since `(last_gen, last_applied)` — including fail-closed reversion upon TTL expiry.
 pub fn poll_change_at(
     last_gen: &mut u64,
     last_applied: &mut Option<(Option<u64>, f32)>,
+    shard: Option<u32>,
+    node: Option<&str>,
     now: Instant,
 ) -> Option<EffectiveBudget> {
     let cur_gen = GENERATION.load(Ordering::Acquire);
-    let active_lease = HAS_ACTIVE_LEASE.load(Ordering::Acquire);
-    if cur_gen == *last_gen && !active_lease {
+    let next_exp = NEXT_EXPIRY_NS.load(Ordering::Acquire);
+    if cur_gen == *last_gen && (next_exp == 0 || instant_to_ns(now) < next_exp) {
         return None;
     }
     *last_gen = cur_gen;
     let tag = worker_tag();
-    let eff = effective_at(&tag, None, None, now);
-    if !eff.leased && active_lease {
-        HAS_ACTIVE_LEASE.store(false, Ordering::Release);
+    let owned_node;
+    let node_ref = match node {
+        Some(n) => Some(n),
+        None => {
+            owned_node = node_tag();
+            owned_node.as_deref()
+        }
+    };
+    let eff = effective_at(&tag, shard, node_ref, now);
+    if next_exp != 0 && instant_to_ns(now) >= next_exp {
+        let next = recompute_next_expiry(CURRENT.read().as_ref(), now);
+        NEXT_EXPIRY_NS.store(next, Ordering::Release);
     }
     let next = (eff.device_bytes, eff.yield_ratio);
     if *last_applied == Some(next) {
@@ -144,12 +204,21 @@ pub fn poll_change_at(
     Some(eff)
 }
 
-/// Convenience wrapper for [`poll_change_at`] using `Instant::now()`.
+/// Convenience wrapper for [`poll_change_at`] using `Instant::now()` and configured `node_tag`.
 pub fn poll_change(
     last_gen: &mut u64,
     last_applied: &mut Option<(Option<u64>, f32)>,
 ) -> Option<EffectiveBudget> {
-    poll_change_at(last_gen, last_applied, Instant::now())
+    poll_change_at(last_gen, last_applied, None, None, Instant::now())
+}
+
+/// Convenience wrapper for [`poll_change_at`] scoped to an explicit shard id.
+pub fn poll_change_for_shard(
+    shard: Option<u32>,
+    last_gen: &mut u64,
+    last_applied: &mut Option<(Option<u64>, f32)>,
+) -> Option<EffectiveBudget> {
+    poll_change_at(last_gen, last_applied, shard, None, Instant::now())
 }
 
 /// Configures this worker's static CLI floor (`--budget-device` / `--yield`).
@@ -200,12 +269,14 @@ pub fn install_at(
         .map(|(target, directive)| (target, make_leased_row(directive, now)))
         .collect();
     let default = default.map(|d| make_leased_row(d, now));
-    *current = Some(Table {
+    let table = Table {
         version,
         rows,
         default,
-    });
-    HAS_ACTIVE_LEASE.store(true, Ordering::Release);
+    };
+    let next_exp = recompute_next_expiry(Some(&table), now);
+    *current = Some(table);
+    NEXT_EXPIRY_NS.store(next_exp, Ordering::Release);
     GENERATION.fetch_add(1, Ordering::Release);
     tracing::debug!(version, "memory-budgets directives installed");
 }
@@ -222,7 +293,7 @@ pub fn install(
 /// Withdraws all active leases (e.g., gateway link lost / policy unloaded),
 /// failing closed to [`static_floor`].
 pub fn withdraw() {
-    HAS_ACTIVE_LEASE.store(false, Ordering::Release);
+    NEXT_EXPIRY_NS.store(0, Ordering::Release);
     if CURRENT.write().take().is_some() {
         GENERATION.fetch_add(1, Ordering::Release);
         tracing::info!("memory-budgets withdrawn: failing closed to static CLI floor");
@@ -406,6 +477,67 @@ mod tests {
         assert_eq!(after_withdraw.device_bytes, Some(floor_bytes));
 
         // Restore default floor for test hygiene.
+        set_static_floor(None, DEFAULT_STATIC_YIELD_RATIO);
+    }
+
+    #[test]
+    fn poll_change_enacts_shard_and_node_scopes_and_skips_fast_path_before_expiry() {
+        let _lock = TEST_LOCK.lock();
+        withdraw();
+        set_worker_tag("rt:scope-test".into());
+        set_node_tag("node-x".into());
+        set_static_floor(Some(4 << 30), 0.5);
+
+        let t0 = Instant::now();
+        install_at(
+            10,
+            vec![
+                (
+                    BudgetTarget {
+                        worker: "rt:scope-test".into(),
+                        scope: BudgetScope::Node("node-x".into()),
+                    },
+                    BudgetDirective {
+                        device_bytes: Some(10 << 30),
+                        yield_ratio: 0.3,
+                        lease_ms: 5_000,
+                    },
+                ),
+                (
+                    BudgetTarget {
+                        worker: "rt:scope-test".into(),
+                        scope: BudgetScope::Shard(2),
+                    },
+                    BudgetDirective {
+                        device_bytes: Some(14 << 30),
+                        yield_ratio: 0.2,
+                        lease_ms: 5_000,
+                    },
+                ),
+            ],
+            None,
+            t0,
+        );
+
+        let mut bgen = 0;
+        let mut applied = None;
+        let node_eff = poll_change_at(&mut bgen, &mut applied, None, None, t0)
+            .expect("Node scope must enact via stored node_tag");
+        assert_eq!(node_eff.device_bytes, Some(10 << 30));
+
+        // Fast-path lock-free check MUST return false while the 5s lease is still valid!
+        assert!(
+            !needs_poll(bgen),
+            "needs_poll must stay false while active lease has not expired"
+        );
+
+        let mut shard_gen = 0;
+        let mut shard_applied = None;
+        let shard_eff = poll_change_at(&mut shard_gen, &mut shard_applied, Some(2), None, t0)
+            .expect("Shard(2) scope must enact over Node scope");
+        assert_eq!(shard_eff.device_bytes, Some(14 << 30));
+
+        withdraw();
         set_static_floor(None, DEFAULT_STATIC_YIELD_RATIO);
     }
 }
