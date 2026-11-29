@@ -82,10 +82,12 @@ impl Moving {
                 if plan.seats > 1 {
                     let (gdn, nla) = seat_state(plan, unit);
                     att += f64::from(plan.seats - 1) * 4.0 * (gdn + nla * f64::from(qh));
-                    // a shared-KV unit's ring of the source's words, a pass's 17 a seat
+                    // a shared-KV unit's ring of the source's words, a pass's 17 a slot
                     let shared = unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. }));
                     if shared {
-                        att += 68.0 * f64::from(plan.seats) + SEAT_RING_CODE;
+                        let ring = super::time::slot_ring(plan);
+                        let slots = if ring { plan.seats } else { 1 };
+                        att += 68.0 * f64::from(slots) + SEAT_RING_CODE;
                     }
                     // the seat's window worked out a pass, its masks
                     if run.attention {

@@ -68,6 +68,7 @@ param RCW: u16 = 25;
 param DONEG: u16 = 0;  // 1: bind_iqs's bookkeeping in memory
 param FIFOW: u16 = 32; // the reductions' FIFO depth (words)
 param SEATS: u16 = 1;  // a ring of seats: a state and a KV window a seat (ops/seats.csl) //+seats
+param KRING: u16 = 1;  // (seats) a shared-KV unit's words into a ring of a seat's passes (ops/kv.csl) //+seats
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const fab = @import_module("ops/fabric.csl", .{ .NQ = 6, .DONE_GLOBAL = DONEG == 1 });
@@ -140,7 +141,7 @@ const kv = @import_module("ops/kv.csl", .{ .pe = pe, .fab = fab, .math = math, .
   .WSPEC = WSPEC, .RING = RING, .WIN = WIN, .XHI = XHI, .PLOG = PLOG, .DIAG = DIAG }); //-seats
 const kv = @import_module("ops/kv.csl", .{ .pe = pe, .fab = fab, .math = math, .ON = MIXK == 1, .K = K, .KM = KM, .SH = SH, //+seats
   .AROW = AROW, .KEV = KEV, .Qh = Qh, .DcS = DcS, .DcG = DcG, .NES = NES, .NEG = NEG, .PYW = PYW, .HDS = HDS, .HDG = HDG, //+seats
-  .WSPEC = WSPEC, .RING = RING, .WIN = WIN, .XHI = XHI, .PLOG = PLOG, .DIAG = DIAG, .SEATS = SEATS }); //+seats
+  .WSPEC = WSPEC, .RING = RING, .WIN = WIN, .XHI = XHI, .PLOG = PLOG, .DIAG = DIAG, .SEATS = SEATS, .KRING = KRING }); //+seats
 var kvlog_ptr: [*]f32 = &kv.kvlog;
 const swa = @import_module("ops/swa.csl", .{ .pe = pe, .fab = fab, .math = math, .ON = MIXK == 2, .K = K, .KM = KM, .Qh = Qh, //-seats
   .Dc = Dc, .NE = NE, .QO = QO, .PYW = PYW, .WIN = WIN, .PFTZ = PFTZ, .QKN = QKN, .HD = HD, .EPS = EPS }); //-seats

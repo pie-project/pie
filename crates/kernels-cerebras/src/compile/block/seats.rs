@@ -98,6 +98,10 @@ impl Block for Seats {
             if kb.source == "cx.csl" && m >= p.units {
                 kb.params.set("EMQ", Value::Int(1));
             }
+            // (a shared-KV unit's slot ring only where one receive a pass would bound the lap)
+            if kb.source == "weight.csl" && !crate::compile::cost::time::slot_ring(plan) {
+                kb.params.set("KRING", Value::Int(0));
+            }
             // (a head by row groups: a group's root takes its rows' embedding words a pass)
             if let (true, Some(g), Some(&Value::Int(hc))) = (
                 kb.source == "cx.csl",

@@ -96,3 +96,17 @@ pub fn lap(plan: &Plan) -> f64 {
     };
     (m * pass * slow).max(way * (1.0 + seat * (m - 1.0)))
 }
+
+/// A pass's stage under one shared-KV receive a pass over its slot ring's.
+const ONE_RECEIVE: f64 = 2.0;
+
+/// Whether `plan`'s ring wants its shared-KV words in a slot ring a seat's passes deep: one
+/// receive a pass would bound its lap.
+#[must_use]
+pub fn slot_ring(plan: &Plan) -> bool {
+    let m = f64::from(plan.seats.max(1));
+    let slow = stages(plan).into_iter().fold(0.0, f64::max);
+    let way = step(plan, kinds_layer(&plan.shape));
+    let one = m * ONE_RECEIVE * RING_PASS.0 * slow;
+    one > way * (1.0 + RING_SEAT.1 * (m - 1.0))
+}
