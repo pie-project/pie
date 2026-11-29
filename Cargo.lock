@@ -834,7 +834,7 @@ dependencies = [
  "fabric",
  "futures",
  "ids",
- "pie-client-api",
+ "pie-client",
  "plex-host",
  "rustix",
  "serde",
@@ -2123,7 +2123,7 @@ dependencies = [
  "anyhow",
  "futures",
  "ids",
- "pie-client-api",
+ "pie-client",
  "serde",
  "serde_json",
  "state",
@@ -2393,7 +2393,7 @@ dependencies = [
  "fabric",
  "futures",
  "ids",
- "pie-client-api",
+ "pie-client",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -4330,26 +4330,17 @@ dependencies = [
  "p256 0.14.0",
  "p384 0.14.0",
  "pem",
- "pie-client-api",
  "ring",
  "rmp-serde",
  "rsa",
+ "serde",
+ "serde_bytes",
  "serde_json",
  "ssh-key",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "uuid",
-]
-
-[[package]]
-name = "pie-client-api"
-version = "0.6.0"
-dependencies = [
- "rmp-serde",
- "serde",
- "serde_bytes",
- "serde_json",
 ]
 
 [[package]]
@@ -4367,7 +4358,7 @@ dependencies = [
  "anyhow",
  "controller",
  "gateway",
- "pie-client-api",
+ "pie-client",
  "rmp-serde",
  "runtime",
  "serde",
@@ -5270,7 +5261,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
- "pie-client-api",
+ "pie-client",
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
@@ -8363,7 +8354,6 @@ dependencies = [
  "libmimalloc-sys",
  "media",
  "pie-client",
- "pie-client-api",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub struct Request {
     pub blobs: Vec<BlobRef>,
     pub message: ClientMessage,
     #[serde(default)]
-    pub cluster_props: client_api::Props,
+    pub cluster_props: client::Props,
     /// Workers the cluster policy names to run this process's passes, best
     /// first (`placement.executors`); empty leaves them to the worker plane.
     #[serde(default)]

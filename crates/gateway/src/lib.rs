@@ -85,7 +85,7 @@ struct RouteBackend {
 impl RouteBackend {
     /// The cluster policies, for a launch while any run.
     fn router_for(&self, req: &Request) -> Option<&policy::Cluster> {
-        let launch = matches!(req.message, client_api::ClientMessage::LaunchProcess { .. });
+        let launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
         Some(self.router.as_ref()).filter(|router| launch && router.active())
     }
 }
@@ -99,7 +99,7 @@ struct Located {
 }
 
 fn addressed(req: &Request) -> Option<&str> {
-    use client_api::ClientMessage::*;
+    use client::ClientMessage::*;
     match &req.message {
         AttachProcess { process_id, .. }
         | TerminateProcess { process_id, .. }
@@ -128,7 +128,7 @@ impl TurnRouter for RouteBackend {
     ) -> std::result::Result<WorkerId, DispatchFail> {
         let router = self.router_for(req);
         let placed: Request;
-        let is_launch = matches!(req.message, client_api::ClientMessage::LaunchProcess { .. });
+        let is_launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
         let (req, preferred) = match router {
             Some(router) => {
                 let (workers, cluster_props, mut executors) = router.placement(req);

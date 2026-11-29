@@ -86,11 +86,11 @@ async fn deliver(process_id: process::ProcessId, event: &ProcessEvent, what: &st
 
 impl pie::inferlet::session::Host for ProcessCtx {
     async fn set_props(&mut self, props: String) -> Result<Result<(), String>> {
-        let changes: client_api::Props = match serde_json::from_str(&props) {
+        let changes: client::Props = match serde_json::from_str(&props) {
             Ok(changes) => changes,
             Err(e) => return Ok(Err(format!("set-props: not a JSON object: {e}"))),
         };
-        let (merged, changed) = match client_api::props::merge(self.props(), changes) {
+        let (merged, changed) = match client::props::merge(self.props(), changes) {
             Ok(merged) => merged,
             Err(why) => return Ok(Err(format!("set-props: {why}"))),
         };

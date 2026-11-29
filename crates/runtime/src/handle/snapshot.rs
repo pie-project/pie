@@ -226,7 +226,7 @@ fn dir_of(tenant: &str, name: &str) -> Result<PathBuf, HandleError> {
 
 fn no_snapshot(name: &str) -> HandleError {
     HandleError::new(
-        client_api::HandleErrorCode::Unknown,
+        client::HandleErrorCode::Unknown,
         format!("no snapshot named `{name}`"),
     )
 }
@@ -588,7 +588,7 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
     let _busy = BUSY.lock().await;
     if dir.exists() {
         return Err(HandleError::new(
-            client_api::HandleErrorCode::InUse,
+            client::HandleErrorCode::InUse,
             format!("a snapshot named `{name}` exists"),
         ));
     }

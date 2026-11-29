@@ -18,7 +18,7 @@ default = ["net"]
 # The worker's links to a gateway and a controller; without them it is the
 # in-process runtime an app embeds (`embedded`, `Server` without `listen`).
 net = [
-    "dep:client",
+    "client/net",
     "fabric/client",
     "fabric/links",
     "dep:libmimalloc-sys",
@@ -73,7 +73,6 @@ pool = { path = "../pool", optional = true }
 engine-cpu = { path = "../engine-cpu", optional = true }
 backend-cpu = { path = "../backend-cpu", optional = true }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", optional = true }
-client-api = { package = "pie-client-api", path = "../client-api" }
 anyhow = "1.0"
 controller = { path = "../controller", optional = true }
 gateway = { path = "../gateway", optional = true }
@@ -100,7 +99,7 @@ checkpoint = { path = "../checkpoint", default-features = false }
 ztensor = { workspace = true }
 tokenizer = { path = "../tokenizer" }
 
-client = { package = "pie-client", path = "../client", optional = true }
+client = { package = "pie-client", path = "../client", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 builtins = { path = "../builtins" }

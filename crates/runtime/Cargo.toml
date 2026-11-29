@@ -22,7 +22,7 @@ poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 eta-compiler = { path = "../eta-compiler" }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 
-client-api = { package = "pie-client-api", path = "../client-api" }
+client = { package = "pie-client", path = "../client", default-features = false }
 parking_lot = "0.12"
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

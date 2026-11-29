@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use client_api::{
+use client::{
     GrammarSource, HandleErrorCode, HandleKind, HandleName, HandleOp, Handles, Props,
 };
 use serde_json::{Value, json};
@@ -254,7 +254,7 @@ impl Table {
                 let parked = matches!(slot, Some(Slot::Parked(_)));
                 let meta = self.meta.entry(name).or_default();
                 let (merged, names) =
-                    client_api::props::merge(&meta.props, props).map_err(HandleError::invalid)?;
+                    client::props::merge(&meta.props, props).map_err(HandleError::invalid)?;
                 meta.props = merged.clone();
                 if parked && !names.is_empty() {
                     policy::report(Event::HandleProps(meta.id, merged, names));

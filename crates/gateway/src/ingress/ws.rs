@@ -12,7 +12,7 @@ use crate::GatewayState;
 use crate::ingress::identity;
 use crate::session::{Identity, SessionError, TokenRx, TurnInput};
 use crate::worker::{MAX_CLIENT_FRAME_BYTES, MAX_CLIENT_FRAME_RECV_BYTES};
-use client_api::ClientMessage;
+use client::ClientMessage;
 use fabric::gateway::{Priority, Tokens};
 
 pub async fn ws(
@@ -100,7 +100,7 @@ impl LiveTurns {
             }
             Some(Tokens::Chunk(msg)) => {
                 let turn = &mut self.turns[index];
-                if let client_api::ServerMessage::Response { corr_id, .. } = &msg
+                if let client::ServerMessage::Response { corr_id, .. } = &msg
                     && turn.corr == Some(*corr_id)
                 {
                     turn.answered = true;
@@ -178,7 +178,7 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
     // Handle frames keep the order they were sent in, a waiting launch among
     // them: a fork sent after a launch forks what that launch wrote.
     let (handle_tx, handle_rx) =
-        tokio::sync::mpsc::channel::<TurnInput>(client_api::MAX_WAITING_HANDLE_FRAMES);
+        tokio::sync::mpsc::channel::<TurnInput>(client::MAX_WAITING_HANDLE_FRAMES);
     let mut in_order = Box::pin(
         futures::stream::unfold(handle_rx, |mut rx| async move {
             let req = rx.recv().await?;
@@ -351,7 +351,7 @@ fn into_turn(payload: ClientMessage) -> TurnInput {
     }
 }
 
-fn encode(msg: &client_api::ServerMessage) -> Option<Vec<u8>> {
+fn encode(msg: &client::ServerMessage) -> Option<Vec<u8>> {
     match rmp_serde::to_vec_named(msg) {
         Ok(bytes) => Some(bytes),
         Err(e) => {
@@ -371,7 +371,7 @@ fn error_json(msg: &str) -> String {
 
 fn refusal(corr_id: Option<u32>, why: &str) -> Message {
     match corr_id.and_then(|corr_id| {
-        encode(&client_api::ServerMessage::Response {
+        encode(&client::ServerMessage::Response {
             corr_id,
             ok: false,
             result: why.to_string(),
@@ -398,7 +398,7 @@ mod refusal_tests {
 
     fn a_frame_too_large_to_serve_is_refused_under_the_id_it_carries() {
         let frame = Message::Binary(
-            rmp_serde::to_vec_named(&client_api::ClientMessage::Query {
+            rmp_serde::to_vec_named(&client::ClientMessage::Query {
                 corr_id: 9,
                 subject: "x".repeat(MAX_CLIENT_FRAME_BYTES),
                 record: String::new(),
@@ -433,10 +433,10 @@ mod refusal_tests {
         let Message::Binary(bytes) = frame else {
             panic!("a refusal of a correlated call is a binary response frame");
         };
-        let decoded: client_api::ServerMessage =
+        let decoded: client::ServerMessage =
             rmp_serde::from_slice(&bytes).expect("the codec pie-client reads");
         match decoded {
-            client_api::ServerMessage::Response {
+            client::ServerMessage::Response {
                 corr_id,
                 ok,
                 result,
@@ -459,10 +459,10 @@ mod refusal_tests {
     }
 
     fn every_call_that_expects_a_response_carries_its_id() {
-        let ping: client_api::ClientMessage =
+        let ping: client::ClientMessage =
             serde_json::from_str(r#"{"type":"ping","corr_id":3}"#).unwrap();
         assert_eq!(ping.corr_id(), Some(3));
-        let signal: client_api::ClientMessage =
+        let signal: client::ClientMessage =
             serde_json::from_str(r#"{"type":"signal_process","process_id":"p","message":"m"}"#)
                 .unwrap();
         assert_eq!(signal.corr_id(), None);

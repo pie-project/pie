@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, anyhow};
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
 use fabric::control::GatewayEndpoint;
 use futures::StreamExt;
 use ids::{ReqId, SessionId, TenantId, WorkerId};
@@ -313,7 +313,7 @@ impl WorkerControl for WorkerControlServer {
     ) {
         match changes {
             None => runtime::policy::session_closed(session),
-            Some(text) => match serde_json::from_str::<client_api::Props>(&text) {
+            Some(text) => match serde_json::from_str::<client::Props>(&text) {
                 Ok(changes) => runtime::policy::session_props(session, changes),
                 Err(error) => {
                     tracing::warn!(%session, %error, "session props are not a JSON object")

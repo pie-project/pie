@@ -43,7 +43,7 @@ use axum::{
     },
     routing::{MethodRouter, post},
 };
-use client_api::{ClientMessage, Props, ServerMessage};
+use client::{ClientMessage, Props, ServerMessage};
 use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
@@ -115,18 +115,18 @@ fn props(headers: &HeaderMap, body: &Value) -> Props {
             serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
         props.insert(name.to_string(), value);
     }
-    if !props.contains_key(client_api::props::PROMPT)
+    if !props.contains_key(client::props::PROMPT)
         && let Some(text) = prompt_text(body)
     {
-        props.insert(client_api::props::PROMPT.to_string(), Value::String(text));
+        props.insert(client::props::PROMPT.to_string(), Value::String(text));
     }
-    if !props.contains_key(client_api::props::MAX_TOKENS)
+    if !props.contains_key(client::props::MAX_TOKENS)
         && let Some(limit) = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
             .iter()
             .find_map(|key| body.get(*key).and_then(Value::as_u64))
     {
         props.insert(
-            client_api::props::MAX_TOKENS.to_string(),
+            client::props::MAX_TOKENS.to_string(),
             Value::from(limit),
         );
     }
@@ -166,18 +166,18 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 /// Whatever a client set for either is dropped, so no client can state a
 /// cached prefix its request does not have; a chat request states neither.
 fn state_prompt(path: &str, body: &Value, props: &mut Props) {
-    props.remove(client_api::props::RAW_PROMPT);
-    props.remove(client_api::props::PROMPT_TOKENS);
+    props.remove(client::props::RAW_PROMPT);
+    props.remove(client::props::PROMPT_TOKENS);
     if path != "/v1/completions" {
         return;
     }
     if let Some(text) = completion_prompt(body) {
         props.insert(
-            client_api::props::RAW_PROMPT.to_string(),
+            client::props::RAW_PROMPT.to_string(),
             Value::String(text.to_string()),
         );
     } else if let Some(ids) = completion_token_ids(body) {
-        props.insert(client_api::props::PROMPT_TOKENS.to_string(), ids);
+        props.insert(client::props::PROMPT_TOKENS.to_string(), ids);
     }
 }
 
@@ -211,7 +211,7 @@ fn prompt_text(body: &Value) -> Option<String> {
             gather(value, &mut text);
         }
     }
-    let mut end = text.len().min(client_api::props::MAX_PROMPT_BYTES);
+    let mut end = text.len().min(client::props::MAX_PROMPT_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -681,7 +681,7 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
     let turn = TurnInput {
         message: ClientMessage::Query {
             corr_id: CORR,
-            subject: client_api::message::QUERY_MODEL_STATUS.to_string(),
+            subject: client::message::QUERY_MODEL_STATUS.to_string(),
             record: String::new(),
         },
         blobs: Vec::new(),

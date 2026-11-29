@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 WASM_CRATES=(pie-browser runtime engine-wgpu engine-gpu kernels-slang web-std wasmtime-web
   checkpoint ztensor ztensor-compat tokenizer grammar chat-template
   pie-poem-ir pie-poem pie-poem-compiler engine shard pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
-  eta-exec waker ids pie-dtype pie-client-api)
+  eta-exec waker ids pie-dtype)
 NATIVE_CRATES=(pie-browser runtime engine-wgpu kernels-slang web-std wasmtime-web)
 
 pkgs() { for c in "$@"; do printf -- '-p %s ' "$c"; done; }
@@ -17,7 +17,9 @@ echo "== wasm32: clippy"
 export CLIPPY_CONF_DIR="$PWD/scripts/clippy-wasm32"
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   $(pkgs "${WASM_CRATES[@]}") --features engine-wgpu/wgpu -- -D warnings
-# The worker the tab boots through: without `net`, its default.
+# Crates whose default feature enables `net` (excluded on wasm32):
+CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
+  -p pie-client --no-default-features -- -D warnings
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   -p worker --no-default-features --features worker/wgpu -- -D warnings
 

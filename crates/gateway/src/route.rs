@@ -74,7 +74,7 @@ impl RoutingHandle {
     pub fn admit(&self, req: &Request) -> AdmissionDecision {
         if !matches!(
             &req.message,
-            client_api::ClientMessage::LaunchProcess { .. }
+            client::ClientMessage::LaunchProcess { .. }
         ) {
             return AdmissionDecision::Admit;
         }
@@ -240,7 +240,7 @@ fn select_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_api::ClientMessage;
+    use client::ClientMessage;
     use fabric::control::{RoutableWorker, WorkerStatus};
     use ids::{ReqId, SessionId, TenantId};
     use std::sync::Mutex;

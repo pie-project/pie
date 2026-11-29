@@ -45,7 +45,7 @@ fn main() {
     for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
-        "crates/client-api/src",
+        "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
         "crates/plex-sdk/src",
@@ -80,7 +80,7 @@ fn main() {
     for dep in [
         "crates/inferlet/src",
         "crates/inferlet/wit",
-        "crates/client-api/src",
+        "crates/client/src",
         "crates/inferlet-macros/src",
         "crates/eta-dsl/src",
         "crates/plex-sdk/src",

@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use client_api::Props;
+use client::Props;
 use plex_host::host::{Config, Counter, Delta, Host};
 use plex_host::runtime::wit::Tier as WitTier;
 use plex_host::tables::{Subject, Value};
@@ -412,7 +412,7 @@ impl Port {
                     .map(|session| format!("{}/{session}", arrival.tenant));
                 let max_tokens = arrival
                     .props
-                    .get(client_api::props::MAX_TOKENS)
+                    .get(client::props::MAX_TOKENS)
                     .and_then(|v| v.as_u64())
                     .and_then(|v| u32::try_from(v).ok());
                 host.arrived(
@@ -610,7 +610,7 @@ impl Port {
             }
             Event::SessionProps(session, changes) => {
                 let current = self.sessions.remove(&session).unwrap_or_default();
-                let (merged, names) = match client_api::props::merge(&current, changes) {
+                let (merged, names) = match client::props::merge(&current, changes) {
                     Ok(merged) => merged,
                     Err(why) => {
                         tracing::warn!(%session, %why, "session props refused");

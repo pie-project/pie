@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, Props};
+use client::{ClientMessage, Props};
 use fabric::control::{
     BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder,
     ShareGrants,
@@ -272,10 +272,10 @@ impl Cluster {
         };
         // The prompt goes as the blocks its text hashes to.
         let prompt =
-            client_api::props::prompt_of(props.iter()).map(client_api::props::prompt_blocks);
+            client::props::prompt_of(props.iter()).map(client::props::prompt_blocks);
         let props = props
             .iter()
-            .filter(|(name, _)| name.as_str() != client_api::props::PROMPT)
+            .filter(|(name, _)| name.as_str() != client::props::PROMPT)
             .map(|(name, value)| (name.clone(), value.to_string()))
             .collect();
         self.shared.refused.lock().unwrap().insert(id, None);
@@ -415,7 +415,7 @@ impl Cluster {
         if self.active() {
             let mut told = self.shared.told.lock().unwrap();
             let current = told.sessions.remove(&id).unwrap_or_default();
-            if let Ok((merged, _)) = client_api::props::merge(&current, changes.clone())
+            if let Ok((merged, _)) = client::props::merge(&current, changes.clone())
                 && !merged.is_empty()
             {
                 told.sessions.insert(id.clone(), merged);

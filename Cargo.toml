@@ -25,7 +25,6 @@ members = [
     "crates/profile",
     "crates/profile-macros",
 
-    "crates/client-api",
     "crates/fabric",
     "crates/engine",
     "crates/shard",
@@ -98,7 +97,6 @@ default-members = [
     "crates/dtype",
     "crates/profile",
     "crates/profile-macros",
-    "crates/client-api",
     "crates/fabric",
     "crates/engine",
     "crates/shard",

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use tokio::sync::{mpsc, watch};
 use fabric::gateway::{BlobRef, Priority, Request, Tokens};
@@ -268,8 +268,8 @@ impl Inner {
         open: &Arc<AtomicBool>,
     ) -> Result<(ReqId, TokenRx, WorkerId), SessionError> {
         if let ClientMessage::LaunchProcess { props, session, .. } = &mut input.message {
-            client_api::props::from_client(props).map_err(SessionError::Launch)?;
-            client_api::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
+            client::props::from_client(props).map_err(SessionError::Launch)?;
+            client::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
         }
         let req_id = ReqId(self.next_req.fetch_add(1, Ordering::Relaxed));
         let request = Request {
@@ -1060,7 +1060,7 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_api::ServerMessage;
+    use client::ServerMessage;
     use fabric::gateway::Control;
 
     struct MockRouter {

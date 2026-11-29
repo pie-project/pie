@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use client_api::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
+use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
     BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
     Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
@@ -676,7 +676,7 @@ impl Port {
                 let prompt_tokens = prompt.map(|blocks| (blocks.len() as f64 * per_block) as u32);
                 let max_tokens = props
                     .iter()
-                    .find(|(name, _)| name == client_api::props::MAX_TOKENS)
+                    .find(|(name, _)| name == client::props::MAX_TOKENS)
                     .and_then(|(_, json)| json.parse::<u32>().ok());
                 let hints = props
                     .iter()
@@ -993,7 +993,7 @@ impl Port {
             let Subject::Process(id) = subject else {
                 continue;
             };
-            let name = format!("{}note/{writer}/{name}", client_api::props::CLUSTER_PREFIX);
+            let name = format!("{}note/{writer}/{name}", client::props::CLUSTER_PREFIX);
             let notes = tables.notes.entry(id).or_default();
             match value {
                 Some(value) => {
@@ -1091,7 +1091,7 @@ mod tests {
                 .iter()
                 .map(|(name, json)| (name.to_string(), json.to_string()))
                 .collect(),
-            prompt: prompt.map(client_api::props::prompt_blocks),
+            prompt: prompt.map(client::props::prompt_blocks),
             connection: None,
             tied: None,
         }

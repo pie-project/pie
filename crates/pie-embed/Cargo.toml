@@ -26,7 +26,7 @@ xla = ["worker/xla"]
 
 [dependencies]
 anyhow = "1.0"
-client-api = { package = "pie-client-api", path = "../client-api" }
+client = { package = "pie-client", path = "../client", default-features = false }
 controller = { path = "../controller", optional = true }
 gateway = { path = "../gateway", optional = true }
 rmp-serde = "1.3"

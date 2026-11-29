@@ -156,7 +156,7 @@ fn native_kind() -> EngineKind {
 
 /// Hands `session` one MessagePack `ClientMessage`.
 pub fn send_frame(session: u32, frame: &[u8]) -> Result<()> {
-    let message: client_api::ClientMessage =
+    let message: client::ClientMessage =
         rmp_serde::from_slice(frame).map_err(|e| anyhow!("client frame: {e}"))?;
     runtime::server::send_client_message(session, message)
 }

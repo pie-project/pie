@@ -25,7 +25,7 @@ client = [
 links = ["dep:futures", "dep:thiserror", "dep:tokio", "dep:tokio-serde", "dep:tracing", "tarpc/tokio1"]
 
 [dependencies]
-client-api = { package = "pie-client-api", path = "../client-api" }
+client = { package = "pie-client", path = "../client", default-features = false }
 ids = { path = "../ids" }
 state = { path = "../state" }
 serde = { version = "1.0", features = ["derive"] }

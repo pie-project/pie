@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
 use fabric::control::{
     ControllerLink, EpGroupId, EpGroupMember, Health, Role, WorkerInfo, WorkerStatus,
 };

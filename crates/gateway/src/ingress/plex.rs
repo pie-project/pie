@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use client_api::Props;
+use client::Props;
 use fabric::control::{BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget};
 use serde::Deserialize;
 use serde_json::json;
@@ -103,7 +103,7 @@ pub async fn session_close(
     Path(session): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(why) = client_api::props::check_session(Some(&session)) {
+    if let Err(why) = client::props::check_session(Some(&session)) {
         return refused(why);
     }
     let id = format!("{}/{session}", tenant(&headers));
@@ -113,11 +113,11 @@ pub async fn session_close(
 }
 
 fn check(session: &str, changes: &Props) -> Result<(), String> {
-    client_api::props::check_session(Some(session))?;
-    client_api::props::from_client(&mut changes.clone())?;
+    client::props::check_session(Some(session))?;
+    client::props::from_client(&mut changes.clone())?;
     if let Some(name) = changes
         .keys()
-        .find(|n| n.starts_with(client_api::props::CLUSTER_PREFIX))
+        .find(|n| n.starts_with(client::props::CLUSTER_PREFIX))
     {
         return Err(format!("`{name}` is the cluster policy's to set"));
     }

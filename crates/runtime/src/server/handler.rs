@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use client_api::message::ServerMessage;
+use client::message::ServerMessage;
 
 use crate::inferlet::ProcessId;
 use crate::inferlet::process;
@@ -55,7 +55,7 @@ impl Session {
 
     pub(super) async fn handle_query(&mut self, corr_id: u32, subject: String, _record: String) {
         match subject.as_str() {
-            client_api::message::QUERY_MODEL_STATUS => {
+            client::message::QUERY_MODEL_STATUS => {
                 let mut stats = serde_json::Map::new();
 
                 {
@@ -395,7 +395,7 @@ impl Session {
                     false,
                     format!(
                         "unknown query subject {subject:?} (known: {})",
-                        client_api::message::QUERY_MODEL_STATUS
+                        client::message::QUERY_MODEL_STATUS
                     ),
                 )
                 .await
@@ -507,17 +507,17 @@ impl Session {
         inferlet: String,
         input: String,
         capture_outputs: bool,
-        mut props: client_api::Props,
+        mut props: client::Props,
         session: Option<String>,
-        files: client_api::Files,
-        handles: client_api::Handles,
-        returns: client_api::Handles,
-        cluster_props: client_api::Props,
+        files: client::Files,
+        handles: client::Handles,
+        returns: client::Handles,
+        cluster_props: client::Props,
         executors: Vec<String>,
     ) {
         // A worker also takes clients that did not come through a gateway.
-        if let Err(why) = client_api::props::from_client(&mut props)
-            .and_then(|()| client_api::props::check_session(session.as_deref()))
+        if let Err(why) = client::props::from_client(&mut props)
+            .and_then(|()| client::props::check_session(session.as_deref()))
         {
             self.send_response(corr_id, false, format!("launch refused: {why}"))
                 .await;
@@ -526,7 +526,7 @@ impl Session {
         // The gateway's cluster policy speaks for itself, under its prefix.
         props.extend(cluster_props.into_iter().map(|(name, value)| {
             (
-                format!("{}{name}", client_api::props::CLUSTER_PREFIX),
+                format!("{}{name}", client::props::CLUSTER_PREFIX),
                 value,
             )
         }));
@@ -796,7 +796,7 @@ impl Session {
     pub(super) async fn handle_read_handle(
         &mut self,
         corr_id: u32,
-        name: client_api::HandleName,
+        name: client::HandleName,
         format: &str,
         reader: &str,
     ) {
@@ -832,12 +832,12 @@ impl Session {
         name: Option<String>,
     ) {
         let file_hash = blake3::hash(&data).to_hex().to_string();
-        let total_chunks = data.len().div_ceil(client_api::message::CHUNK_SIZE_BYTES);
+        let total_chunks = data.len().div_ceil(client::message::CHUNK_SIZE_BYTES);
 
         let uuid_str = process_id.to_string();
 
         for (i, chunk) in data
-            .chunks(client_api::message::CHUNK_SIZE_BYTES)
+            .chunks(client::message::CHUNK_SIZE_BYTES)
             .enumerate()
         {
             self.send(ServerMessage::File {
