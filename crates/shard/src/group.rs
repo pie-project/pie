@@ -142,11 +142,20 @@ pub struct WaveResult {
     pub shard_acks: BTreeMap<u32, FrameAck>,
 }
 
+const MAX_BUFFERED_EVENTS: usize = 256;
+
+fn push_bounded<T>(buf: &mut VecDeque<T>, item: T) {
+    if buf.len() >= MAX_BUFFERED_EVENTS {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
 struct GroupEvents {
     capacity: ShardGroupCapacity,
-    evictions: Vec<(u32, PageKind, Vec<u32>)>,
-    faults: Vec<ShardFaultRecord>,
-    tapped: Vec<(u32, u32, Tapped)>,
+    evictions: VecDeque<(u32, PageKind, Vec<u32>)>,
+    faults: VecDeque<ShardFaultRecord>,
+    tapped: VecDeque<(u32, u32, Tapped)>,
     eviction_sink: Option<EvictionSink>,
     completion_sink: Option<CompletionSink>,
     capacity_sink: Option<CapacitySink>,
@@ -159,7 +168,7 @@ impl GroupEvents {
     fn new(spec: ShardGroupSpec) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             capacity: ShardGroupCapacity::new(spec),
-            evictions: Vec::new(), faults: Vec::new(), tapped: Vec::new(),
+            evictions: VecDeque::new(), faults: VecDeque::new(), tapped: VecDeque::new(),
             eviction_sink: None, completion_sink: None, capacity_sink: None, tap_sink: None,
             split_steps: VecDeque::new(),
             in_flight_steps: Vec::new(),
@@ -257,15 +266,15 @@ impl ShardGroup {
                             g.capacity_sink.clone().map(|s| PendingCallback::Capacity(s, agg))
                         }
                         ShardEvent::EvictedDroppable { kind, pages } => {
-                            g.evictions.push((shard_id, *kind, pages.clone()));
+                            push_bounded(&mut g.evictions, (shard_id, *kind, pages.clone()));
                             g.eviction_sink.clone().map(|s| PendingCallback::Evict(s, *kind, pages.clone()))
                         }
                         ShardEvent::Tapped(t) => {
-                            g.tapped.push((shard_id, pp_stage, t.clone()));
+                            push_bounded(&mut g.tapped, (shard_id, pp_stage, t.clone()));
                             g.tap_sink.clone().map(|s| PendingCallback::Tap(s, t.clone()))
                         }
                         ShardEvent::Fault(reason) => {
-                            g.faults.push(ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: reason.clone() });
+                            push_bounded(&mut g.faults, ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: reason.clone() });
                             let lost = std::mem::take(&mut g.in_flight_steps);
                             if lost.is_empty() {
                                 None
@@ -409,9 +418,9 @@ impl ShardGroup {
     pub fn on_completion(&self, sink: CompletionSink) { self.events.lock().unwrap().completion_sink = Some(sink); }
     pub fn on_tap(&self, sink: TapSink) { self.events.lock().unwrap().tap_sink = Some(sink); }
     #[must_use] pub fn capacity(&self) -> ShardGroupCapacity { self.events.lock().unwrap().capacity.clone() }
-    pub fn drain_evictions(&self) -> Vec<(u32, PageKind, Vec<u32>)> { std::mem::take(&mut self.events.lock().unwrap().evictions) }
-    pub fn drain_faults(&self) -> Vec<ShardFaultRecord> { std::mem::take(&mut self.events.lock().unwrap().faults) }
-    pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> { std::mem::take(&mut self.events.lock().unwrap().tapped) }
+    pub fn drain_evictions(&self) -> Vec<(u32, PageKind, Vec<u32>)> { std::mem::take(&mut self.events.lock().unwrap().evictions).into() }
+    pub fn drain_faults(&self) -> Vec<ShardFaultRecord> { std::mem::take(&mut self.events.lock().unwrap().faults).into() }
+    pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> { std::mem::take(&mut self.events.lock().unwrap().tapped).into() }
 
     pub fn settle_frame(&self, frame_id: FrameId) -> Result<Vec<FireTicket>> {
         let ack = self.eta_shard().apply(vec![ShardMutation::SettleFrame(frame_id)])?;
@@ -422,7 +431,7 @@ impl ShardGroup {
         let reason = reason.into();
         let (pp_stage, tp_rank) = self.spec.member(failed_shard).map_or((0, 0), |m| (m.coord.pp_stage, m.coord.tp_rank));
         let mut g = self.events.lock().unwrap();
-        g.faults.push(ShardFaultRecord { shard_id: failed_shard, pp_stage, tp_rank, reason: reason.clone() });
+        push_bounded(&mut g.faults, ShardFaultRecord { shard_id: failed_shard, pp_stage, tp_rank, reason: reason.clone() });
         g.evictions.clear();
         DrainReport { reason, failed_cohorts: active_cohorts, poisoned_shards: self.shards.len() }
     }
@@ -498,7 +507,7 @@ impl ShardGroup {
         let (wave_slot, eta_id) = (packet.wave_slot, self.spec.eta_owner().shard_id);
         {
             let g = self.events.lock().unwrap();
-            if let Some(f) = g.faults.first() {
+            if let Some(f) = g.faults.front() {
                 return Err(Error::Disconnected(format!(
                     "ShardGroup poisoned by shard {} fault: {}",
                     f.shard_id, f.reason
@@ -579,7 +588,7 @@ impl ShardGroup {
                 Ok(ack) => { shard_acks.insert(shard_id, ack); }
                 Err(err) => {
                     if let Some(m) = self.spec.member(shard_id) {
-                        self.events.lock().unwrap().faults.push(ShardFaultRecord {
+                        push_bounded(&mut self.events.lock().unwrap().faults, ShardFaultRecord {
                             shard_id, pp_stage: m.coord.pp_stage, tp_rank: m.coord.tp_rank, reason: err.to_string(),
                         });
                     }
@@ -1052,5 +1061,16 @@ mod tests {
         assert_eq!(got[0].0, engine::StepDone { frame: FrameId(7), step: 0 });
         assert_eq!(got[0].1.faulted.len(), 2, "both lanes marked lost");
         assert!(got[0].1.faulted[0].reason.contains("peer SIGKILL"));
+    }
+
+    #[test]
+    fn shard_group_eviction_buffer_is_bounded_under_sustained_evictions() {
+        let mut buf = VecDeque::new();
+        for i in 0..1000u32 {
+            push_bounded(&mut buf, (0u32, PageKind::Kv, vec![i]));
+        }
+        assert_eq!(buf.len(), MAX_BUFFERED_EVENTS);
+        assert_eq!(buf.front().unwrap().2, vec![1000 - MAX_BUFFERED_EVENTS as u32]);
+        assert_eq!(buf.back().unwrap().2, vec![999]);
     }
 }

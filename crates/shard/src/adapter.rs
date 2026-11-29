@@ -1,77 +1,24 @@
 //! Adapts any [`engine::Engine`] implementation behind the shard-internal
 //! [`engine::wire::Backend`] trait.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use engine::channel::{ChannelId, HostMirror, MirrorMemory};
 use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket};
-use engine::program::InstanceId;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts,
     ShardLoadPlan, ShardMutation,
 };
 use engine::{Engine, StepDone, StepOutcome};
-use eta_ir::container::HostRole;
 
-const HEAD_WORD: usize = 0;
-const TAIL_WORD: usize = 1;
 const MAX_PENDING_TICKETS: usize = 64;
-
-fn load_mirror_cell(memory: &dyn MirrorMemory, offset: usize, len: usize) -> Vec<u8> {
-    let (bytes, words) = (memory.cells(), memory.cell_words());
-    (0..len)
-        .map(|i| {
-            let at = offset + i;
-            bytes.get(at).map_or_else(
-                || words[at / 8].load(Ordering::Relaxed).to_ne_bytes()[at % 8],
-                |b| b.load(Ordering::Relaxed),
-            )
-        })
-        .collect()
-}
 
 fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
     if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
         cb(ev);
     } else {
         events.lock().unwrap().push(ev);
-    }
-}
-
-#[derive(Default)]
-struct MirrorRegistry {
-    enabled: bool,
-    channels: HashMap<ChannelId, (HostRole, Option<HostMirror>)>,
-    instances: HashMap<InstanceId, Vec<ChannelId>>,
-}
-
-impl MirrorRegistry {
-    fn drain_outbound(&self) -> (Vec<(InstanceId, u32, Vec<u8>)>, bool) {
-        if !self.enabled { return (Vec::new(), false); }
-        let (mut cells, mut all_mirrored, mut readers) = (Vec::new(), true, 0usize);
-        for (&instance, ch_ids) in &self.instances {
-            for (dense, ch_id) in ch_ids.iter().enumerate() {
-                let Some((role, mirror)) = self.channels.get(ch_id) else { all_mirrored = false; continue; };
-                if *role != HostRole::Reader { continue; }
-                let Some(mirror) = mirror else { all_mirrored = false; continue; };
-                let words = mirror.memory.words();
-                if words.len() < 2 { all_mirrored = false; continue; }
-                readers += 1;
-                let (cap1, cell_bytes) = (u64::from(mirror.capacity).saturating_add(1), mirror.cell_bytes as usize);
-                let mut head = words[HEAD_WORD].load(Ordering::Acquire);
-                let tail = words[TAIL_WORD].load(Ordering::Acquire);
-                while head < tail {
-                    let offset = ((head % cap1) * cell_bytes as u64) as usize;
-                    cells.push((instance, dense as u32, load_mirror_cell(&*mirror.memory, offset, cell_bytes)));
-                    head += 1;
-                    words[HEAD_WORD].store(head, Ordering::Release);
-                }
-            }
-        }
-        (cells, all_mirrored && readers > 0)
     }
 }
 
@@ -135,7 +82,6 @@ pub struct EngineBackendAdapter {
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
     frame_map: Arc<Mutex<FrameIdMap>>,
-    mirrors: Arc<Mutex<MirrorRegistry>>,
     pending_tickets: VecDeque<(FrameId, FrameTicket)>,
     vm_pool: crate::vm_pool::VmPool,
     auth_token: Option<String>,
@@ -158,7 +104,6 @@ impl EngineBackendAdapter {
             sink: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(Vec::new())),
             frame_map: Arc::new(Mutex::new(FrameIdMap::default())),
-            mirrors: Arc::new(Mutex::new(MirrorRegistry::default())),
             pending_tickets: VecDeque::new(),
             vm_pool: crate::vm_pool::VmPool::new(),
             auth_token: None,
@@ -203,14 +148,17 @@ impl EngineBackendAdapter {
 
     fn install_sinks(&mut self) {
         if let Some(completion) = self.inner.completion() {
-            let (sink, events, frame_map, mirrors) = (
-                Arc::clone(&self.sink), Arc::clone(&self.events),
-                Arc::clone(&self.frame_map), Arc::clone(&self.mirrors),
+            let (sink, events, frame_map) = (
+                Arc::clone(&self.sink), Arc::clone(&self.events), Arc::clone(&self.frame_map),
             );
             completion.on_complete(Arc::new(move |mut done: StepDone, outcome: StepOutcome| {
                 done.frame = frame_map.lock().unwrap().resolve(done.frame, done.step);
-                let (outbound_cells, outbound_drained) = mirrors.lock().unwrap().drain_outbound();
-                push_event(&sink, &events, ShardEvent::StepSettled { done, outcome, outbound_cells, outbound_drained });
+                push_event(&sink, &events, ShardEvent::StepSettled {
+                    done,
+                    outcome,
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
             }));
         }
         if let Some(taps) = self.inner.taps() {
@@ -263,13 +211,9 @@ impl EngineBackendAdapter {
                     Err(e) => { self.vm_pool.release_instance_guard(guard); return Err(e); }
                 };
                 self.vm_pool.track_instance(bound.id, guard);
-                if !binding.channels.is_empty() {
-                    self.mirrors.lock().unwrap().instances.insert(bound.id, binding.channels);
-                }
                 Ok(ApplyResult::BoundInstance(bound))
             }
             ShardMutation::CloseInstance(id) => {
-                self.mirrors.lock().unwrap().instances.remove(&id);
                 let freed = sub!(programs, "close_instance").close(id)?;
                 self.vm_pool.release_instance(id);
                 Ok(ApplyResult::U64(freed))
@@ -292,11 +236,9 @@ impl EngineBackendAdapter {
                     Err(e) => { self.vm_pool.release_untracked_channel_slots(slots); return Err(e); }
                 };
                 self.vm_pool.track_channel(registered.id, slots);
-                self.mirrors.lock().unwrap().channels.insert(registered.id, (reg.host_role, registered.mirror.clone()));
                 Ok(ApplyResult::RegisteredChannel(registered))
             }
             ShardMutation::CloseChannel(id) => {
-                self.mirrors.lock().unwrap().channels.remove(&id);
                 sub!(channels, "close_channel").close(id)?;
                 self.vm_pool.release_channel(id);
                 Ok(ApplyResult::Unit)
@@ -590,12 +532,11 @@ impl Backend for EngineBackendAdapter {
             self.inner.settle_frame(&mut ticket)?;
             let already = if self.has_completion { self.frame_map.lock().unwrap().finish_sync_frame(client_frame_id) } else { 0 };
             for idx in (already as usize)..ack.steps.len() {
-                let (outbound_cells, outbound_drained) = self.mirrors.lock().unwrap().drain_outbound();
                 self.emit(ShardEvent::StepSettled {
                     done: StepDone { frame: client_frame_id, step: u32::try_from(idx).unwrap_or(u32::MAX) },
                     outcome: StepOutcome::committed(),
-                    outbound_cells,
-                    outbound_drained,
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
                 });
             }
         }
@@ -608,12 +549,13 @@ impl Backend for EngineBackendAdapter {
     fn live(&self) -> engine::live::Live { self.inner.live() }
     fn host_room(&self) -> Option<engine::HostRoom> { self.inner.host_room() }
     fn committed_covers_static(&self) -> &'static [&'static str] { self.inner.committed_covers() }
-    fn set_piggyback_channels(&mut self, enabled: bool) { self.mirrors.lock().unwrap().enabled = enabled; }
+    fn set_piggyback_channels(&mut self, _enabled: bool) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
     #[test]
     fn frame_id_map_drops_zero_step_refusal_without_stealing_next_frame() {
@@ -628,5 +570,89 @@ mod tests {
         assert_eq!(map.resolve(FrameId(2), 0), FrameId(101));
         assert_eq!(map.resolve(FrameId(2), 1), FrameId(101));
         assert!(map.pending_submit.is_empty() && map.engine_to_client.is_empty());
+    }
+
+    #[derive(Debug)]
+    struct MirrorProbe(Arc<[AtomicU64; 2]>);
+    impl engine::channel::MirrorMemory for MirrorProbe {
+        fn words(&self) -> &[AtomicU64] { &self.0[..] }
+        fn cells(&self) -> &[AtomicU8] { &[] }
+        fn cell_words(&self) -> &[AtomicU64] { &[] }
+    }
+
+    struct ChannelCursorEngine {
+        words: Arc<[AtomicU64; 2]>,
+    }
+    impl Engine for ChannelCursorEngine {
+        fn kind(&self) -> &'static str { "cpu" }
+        fn committed_covers(&self) -> &'static [&'static str] { &[] }
+        fn skips_measuring(&self) -> bool { true }
+        fn measured_at_load(&self) -> Vec<String> { Vec::new() }
+        fn load(&mut self, _: engine::load::LoadRequest) -> Result<engine::load::Loaded> {
+            Err(Error::unsupported("cpu", "load"))
+        }
+        fn submit(&mut self, f: &FrameSubmission) -> Result<FrameTicket> {
+            self.words[1].fetch_add(1, Ordering::Release);
+            Ok(FrameTicket { id: FrameId(1), steps: vec![engine::fire::FireTicket::default(); f.steps.len()], refused: vec![] })
+        }
+        fn settle_frame(&mut self, _: &mut FrameTicket) -> Result<()> { Ok(()) }
+        fn channels(&mut self) -> Option<&mut dyn engine::Channels> { Some(self) }
+        fn channels_ref(&self) -> Option<&dyn engine::Channels> { Some(self) }
+    }
+    impl engine::Channels for ChannelCursorEngine {
+        fn holds(&self, _: &engine::channel::ChannelRegistration) -> bool { true }
+        fn open(&mut self, _: &engine::channel::ChannelRegistration) -> Result<engine::channel::RegisteredChannel> {
+            Ok(engine::channel::RegisteredChannel {
+                id: engine::channel::ChannelId(1),
+                reader_wait_id: 0,
+                writer_wait_id: 0,
+                mirror: Some(engine::channel::HostMirror {
+                    capacity: 4,
+                    cell_bytes: 4,
+                    memory: Arc::new(MirrorProbe(Arc::clone(&self.words))),
+                }),
+            })
+        }
+        fn close(&mut self, _: engine::channel::ChannelId) -> Result<()> { Ok(()) }
+        fn publish(&mut self, _: engine::program::InstanceId, _: u32, _: &[u8]) -> Result<bool> { Ok(true) }
+        fn take(&mut self, _: engine::program::InstanceId, _: u32) -> Result<Option<Vec<u8>>> {
+            let h = self.words[0].load(Ordering::Acquire);
+            let t = self.words[1].load(Ordering::Acquire);
+            if h < t {
+                self.words[0].store(h + 1, Ordering::Release);
+                Ok(Some(vec![1, 2, 3, 4]))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn adapter_completion_does_not_mutate_channel_mirror_behind_engine() {
+        let words = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let mut adapter = EngineBackendAdapter::new(ChannelCursorEngine { words: Arc::clone(&words) });
+        adapter.set_piggyback_channels(true);
+        let step = engine::fire::Step::default();
+        let pkt = FramePacket {
+            frame_id: FrameId(1),
+            wave_slot: engine::wire::WaveSlot(0),
+            steps: vec![engine::wire::StepPacket {
+                control: engine::wire::ControlPlan::Inline(engine::wire::StepControl::from_step(&step, 16)),
+                step,
+                inbound_cells: vec![],
+            }],
+        };
+        adapter.fire(pkt).unwrap();
+        let evs = adapter.drain_events();
+        assert!(matches!(evs.as_slice(), [ShardEvent::StepSettled { outbound_drained: false, .. }]));
+        // Mirror HEAD_WORD must remain untouched until `Channels::take` runs.
+        assert_eq!(words[0].load(Ordering::Acquire), 0);
+        assert_eq!(words[1].load(Ordering::Acquire), 1);
+        let ack = adapter.apply(vec![ShardMutation::TakeChannel { instance: engine::program::InstanceId(1), channel: 0 }]).unwrap();
+        match ack.results.as_slice() {
+            [ApplyResult::OptBytes(Some(b))] => assert_eq!(b.as_slice(), &[1, 2, 3, 4]),
+            other => panic!("unexpected TakeChannel ack: {other:?}"),
+        }
+        assert_eq!(words[0].load(Ordering::Acquire), 1);
     }
 }
