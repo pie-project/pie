@@ -252,19 +252,68 @@ def check_wire_purity():
     return problems
 
 
+def check_wasm32_feature_leaks():
+    """Verify browser/wasm32 graphs do not pull native networking/crypto/allocator crates."""
+    forbidden = {
+        "tokio-tungstenite",
+        "rsa",
+        "ring",
+        "ssh-key",
+        "reqwest",
+        "libmimalloc-sys",
+        "rustls",
+        "tokio-rustls",
+    }
+    checks = [
+        ("pie-browser+runtime", ["-p", "pie-browser", "-p", "runtime"]),
+        ("pie-client(--no-default-features)", ["-p", "pie-client", "--no-default-features"]),
+        ("server(--no-default-features)", ["-p", "server", "--no-default-features"]),
+    ]
+    problems = []
+    for label, args in checks:
+        out = subprocess.run(
+            [
+                "cargo",
+                "tree",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-e",
+                "normal",
+                "--prefix",
+                "none",
+                *args,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        found = set()
+        for line in out.stdout.splitlines():
+            parts = line.strip().split()
+            if parts and parts[0] in forbidden:
+                found.add(parts[0])
+        for bad in sorted(found):
+            problems.append(
+                f"wasm32 feature-leak violation in `{label}`: native crate `{bad}` leaked into wasm32 graph"
+            )
+    return problems
+
+
 def main() -> int:
     graph, pkgs = load_workspace_graph()
     problems = []
     problems.extend(check_cycles(graph))
     problems.extend(check_tiers_and_seams(graph, pkgs))
     problems.extend(check_wire_purity())
+    problems.extend(check_wasm32_feature_leaks())
 
     for p in problems:
         print(f"dag-audit: {p}", file=sys.stderr)
     if not problems:
         print(
             f"dag-audit: {len(graph)} workspace crates strictly acyclic, "
-            "0 reverse tier edges, clean-seam isolation & wire purity verified"
+            "0 reverse tier edges, clean-seam isolation, wire purity & wasm32 feature-leak gates verified"
         )
     return 1 if problems else 0
 

@@ -129,7 +129,6 @@ exclude = [
     "examples",
     "crates/builtins/inferlets",
     "crates/builtins/policies",
-    "crates/plex-sdk",
     ".claude",
 ]
 

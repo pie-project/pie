@@ -460,7 +460,7 @@ impl Pool {
             let mut inner = self.inner.lock().unwrap();
             for (at, (key, (off, len))) in res.keys[res.from..]
                 .iter()
-                .zip(res.allocs.into_iter())
+                .zip(res.allocs)
                 .enumerate()
             {
                 if inner.is_pinned(key) && inner.pages.contains_key(key) {

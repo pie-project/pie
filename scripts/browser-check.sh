@@ -12,6 +12,9 @@ NATIVE_CRATES=(pie-browser runtime engine-wgpu kernels-slang web-std wasmtime-we
 
 pkgs() { for c in "$@"; do printf -- '-p %s ' "$c"; done; }
 
+echo "== wasm32: feature-leak audit"
+python3 scripts/dag-audit.py
+
 echo "== wasm32: clippy"
 # The tab's lint: the workspace's, plus std's clocks, which panic there.
 export CLIPPY_CONF_DIR="$PWD/scripts/clippy-wasm32"

@@ -1,6 +1,6 @@
 # Pie Distributed & Multi-Model Architecture — Final Implementation Audit
 
-- **Branch**: `feat/distributed-phase0a` (audited at commit `b5a51142b`, synced with `origin/main` = `3885662e4`; pre-merge reduction vs merge-base `d3f7a2c8f` = `+38,032 / -7,497`, net **`+30,535`** vs pre-reduction `8aa594ecd` `+41,735`, **`-11,200` LoC** net cut; post-merge vs `origin/main` `3885662e4` = `+38,050 / -7,496`, net **`+30,554`**)
+- **Branch**: `feat/distributed-phase0a` (synced with `origin/main` = `3885662e4`; pre-consolidation Wave 2/3 reduction vs merge-base `d3f7a2c8f` = `+38,032 / -7,497`, net **`+30,535`**, **`-11,200` LoC** cut; subsequent Step 2 crate consolidation `848fc8e57..c02d873a1` + Track D-IO #1 remote `.zt` slice streaming `572a9bd02` + Track D-IO #2 NIXL RDMA Shard↔Pool plane `16aa1b782` + `wasm32` feature-leak CI gate completed)
 - **Spec Reference**: Pie Distributed & Multi-Model Architecture Design (Rev 6 / Rev 7, §2.1 – §5)
 - **Hardware Used for Verification**:
   - Linux x86_64: Single NVIDIA RTX PRO 4500 Blackwell (32 GiB VRAM, NVIDIA Vulkan ICD `/etc/vulkan/icd.d/nvidia_icd.json`, `PIE_SLANGC=/root/slang/2026.17/bin/slangc`)
@@ -10,7 +10,7 @@
   - **부분**: Core contract or single-GPU/2-process/single-host path implemented & verified; remaining scope requires 2+ physical GPUs / multi-host scale testing.
   - **하드웨어 대기**: Code/contracts/harnesses ready, strictly gated by hardware unavailable in this environment (2+ NVIDIA/AMD GPUs, TPU/XLA, Cerebras).
 
-> **현재 보유 하드웨어(단일 RTX PRO 4500 Linux + M1 Max Mac Studio) 검증 가능 항목 잔여 수**: **0건** *(Mac Studio GPU 재검증 종료 후 `b5a51142b` 기준 M4 크로스호스트·Metal `P=1` 최종 재확인만 대기 중; Mac `node` 12/12·Metal clippy·Metal release 빌드는 `b5a51142b` 통과 완료)*
+> **현재 보유 하드웨어(단일 RTX PRO 4500 Linux + M1 Max Mac Studio) 구현 가능 항목 잔여 수**: **0건** *(모든 개발·구현 완료: Step 2 크레이트 64개 통합 `client`/`policy`/`server`/`fabric`/`transport`/`pool`, Track D-IO #1 원격 `.zt` 슬라이스 스트리밍, Track D-IO #2 NIXL RDMA Shard↔Pool 핀드 DRAM 데이터 플레인, `wasm32` feature-leak CI 게이트; 최종 통합 실기 게이트·Mac Studio M4/Metal 재검증 및 `main` 머지 대기 중)*
 > (§2.1–§5 전 항목, §3.2 심볼/크레이트 정리, 구 `engine-cuda/src/{lockstep,group}.rs` 삭제, 단일-GPU 검증 (A)–(E) teacher-forced logits 통일, 멀티GPU 고속 경로 보강 (1)–(5), Apple Silicon Metal/macOS 경로 (M1)–(M4), `engine-wgpu` stub 빌드 수정, 전면 코드 리뷰·P0 하드닝 + **`-11,200` LoC 순축소**(`6919739d9..0cd21dc61`), `origin/main` (`3885662e4`) 머지 및 전체 Linux 게이트 + 최종 4쌍 CUDA `P=1` ABBA ±1% 전부 완료).
 
 ---
@@ -50,7 +50,7 @@
 | 전역 `ClassTable` / `Facts` / `CommId` / `Send` / `Recv` / `PortId` (`poem-ir`) | **구현됨** | [crates/poem-ir/src/ops/collective.rs](crates/poem-ir/src/ops/collective.rs), [crates/poem-ir/src/distributed.rs](crates/poem-ir/src/distributed.rs) | `poem_ir` (14/14), `cargo check --workspace` + `wasm32` green |
 | `poem-compiler`: `project_all_stages`, `shared_tail` 컷 금지, FLOPs/VRAM 가중 PP 분할, `tied` 복제, `LoraCorrect` + `Collective` 규칙 | **구현됨** | [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs) | `d6d0c376b` (단일 진입점 `project_all_stages` 통합, dead `project_rank` 삭제, `tp*ep` / `shared_tail` P0 수정): `track_a_accuracy_gate` (3/3: `gemma_4`, `qwen_4` MoE+MTP, `kimi_k3` AttnRes): `PP×EP`(`TP=1`) 0-ULP bitwise 일치, `TP > 1` `rel_rmse < 1e-5` |
 | `PortId` 런타임 라우팅 (`Stage P-1 Rank 0` 단독 Eta 소비 + 다중 스테이지 `BulkOutput` `Taps`/`Voxels` direct-exit) | **구현됨** | [crates/poem-ir/src/distributed.rs](crates/poem-ir/src/distributed.rs), [crates/poem-compiler/src/project.rs](crates/poem-compiler/src/project.rs), [crates/shard/src/group.rs](crates/shard/src/group.rs) | `pp3_port_id_direct_exit_voxels_and_taps_bypass_tail_stage` PASS |
-| TP-무관 `.zt` `TensorRecipe` (`axis=0` zero-copy `mmap`, `axis=1` 2D-strided) & `$PIE_HOME/cache/blobs/<xxh3>` `BlobCache` | **부분 (멀티호스트 스트리밍 대기)** | [crates/checkpoint/src/recipe.rs](crates/checkpoint/src/recipe.rs), [crates/checkpoint/src/serving.rs](crates/checkpoint/src/serving.rs) | 로컬 `.zt` TP 로드 추가 캐시 `0 bytes` + `f3cde6d61` projected `-pp{s}of{p}/-tp/-ep` serving artifact + `d6d0c376b` `axis=1` stride 검증 완료; 멀티호스트 원격 blob 스트리밍 리팩은 후속 |
+| TP-무관 `.zt` `TensorRecipe` (`axis=0` zero-copy `mmap`, `axis=1` 2D-strided) & 원격 슬라이스 스트리밍 → `$PIE_HOME/cache/blobs/<xxh3>.zt` `BlobCache` | **구현됨** | [crates/checkpoint/src/recipe.rs](crates/checkpoint/src/recipe.rs), [crates/checkpoint/src/stream.rs](crates/checkpoint/src/stream.rs), [crates/checkpoint/src/serving.rs](crates/checkpoint/src/serving.rs), [crates/shard/src/adapter.rs](crates/shard/src/adapter.rs), [crates/server/src/backend.rs](crates/server/src/backend.rs) | `572a9bd02`: 로컬 `.zt` TP 로드 추가 캐시 `0 bytes` + `Checkpoint::Remote` 원격 TCP `PIEZ` 스트리밍(`TensorRecipe::for_tp_cut`, per-tensor `xxh3_64`, warm `STATUS_CACHE_HIT` 0-byte fast path, `$PIE_HOME/cache/blobs/<xxh3>.zt` LRU `BlobCache`), `checkpoint` 25/25 PASS |
 
 ### §2.4 VM `Pin` / `Unpin` 논리 메모리 모델
 
@@ -73,8 +73,8 @@
 
 | 섹션 / 항목 | 상태 | 근거 (`file:line`) | 게이트 테스트 / 비고 |
 |---|---|---|---|
-| 엄격 비순환 Cargo DAG (`engine → backend-*/poem-compiler/eta-compiler → shard → runtime`, 역방향 엣지 0) | **구현됨** | [scripts/dag-audit.py](scripts/dag-audit.py) | 6/6 감사 통과: `dag-audit` (66 crates, 0 reverse edges, wire purity), `feature-forward-audit`, `cfg-feature-audit` (2,567 sources / 133 packages), `mod-reachability-audit` (2,498 files / 0 orphans), `workflow-ref-audit` (31 commands / 5 workflows), `metal-kernel-audit` (601 entrypoints / 71 files) |
-| 심볼 정리 (`MemberId`, `poem_ir::Split`, `transport::Transport`, `engine_gpu::GpuApi`, PLEX `"rt:<id>"`/`"pool:<id>"`) & 크레이트 통합 (`tune`, `eta-ir::artifact`, `pie-embed`, `fabric`, `pool`, `MiMalloc` 바이너리 이동) | **구현됨** | [crates/ids/src/lib.rs](crates/ids/src/lib.rs), [crates/pie-embed/src/lib.rs](crates/pie-embed/src/lib.rs), [crates/fabric/src/lib.rs](crates/fabric/src/lib.rs), [crates/pool/src/lib.rs](crates/pool/src/lib.rs) | workspace + `engine-wgpu --no-default-features` + `wasm32` green, 5개 SDK 전환 완료 |
+| 엄격 비순환 Cargo DAG (`engine → backend-*/poem-compiler/eta-compiler → shard → runtime`, 역방향 엣지 0) & `wasm32` feature-leak 방지 | **구현됨** | [scripts/dag-audit.py](scripts/dag-audit.py), [scripts/browser-check.sh](scripts/browser-check.sh) | 6/6 감사 통과: `dag-audit` (64 crates, 0 reverse edges, wire purity & `wasm32` native crate leak 0건), `feature-forward-audit`, `cfg-feature-audit` (2,570 sources / 130 packages), `mod-reachability-audit` (2,499 files / 0 orphans), `workflow-ref-audit`, `metal-kernel-audit` (601 entrypoints / 71 files) |
+| 심볼 정리 (`MemberId`, `poem_ir::Split`, `transport::Transport`, `engine_gpu::GpuApi`) & Step 2 크레이트 통합 (`client`←`client-api`, `policy`←`plex-{sdk,host}`, `server`←`pie-embed`+`worker`, `fabric::supervisor`/`topology`, `transport::agent`, `pool::runner`) | **구현됨** | [crates/client/src/lib.rs](crates/client/src/lib.rs), [crates/policy/src/lib.rs](crates/policy/src/lib.rs), [crates/server/src/lib.rs](crates/server/src/lib.rs), [crates/fabric/src/lib.rs](crates/fabric/src/lib.rs), [crates/pool/src/lib.rs](crates/pool/src/lib.rs) | `848fc8e57`, `539f928b2`, `c02d873a1`: 68→64 크레이트 통합 완료 (`pie:policy@0.2.0` 19개 wasm32 policy 빌드+16/16 테스트, 5개 SDK 전환, workspace + `engine-wgpu --no-default-features` + `wasm32` green) |
 
 ### §3.4 `crates/comm` GPU 전송 (`CudaIpc`/`Nccl`), EP `Rendezvous`, `Rebalancer`, Auth & `DRAIN_GRACE`
 
@@ -92,10 +92,10 @@
 | 섹션 / 항목 | 상태 | 근거 (`file:line`) | 게이트 테스트 / 비고 |
 |---|---|---|---|
 | `state::ShardLayout` + `state::reshard::plan` + `Hello.shard_layouts` 실경로 게시 | **구현됨** | [crates/state/src/shard_layout.rs](crates/state/src/shard_layout.rs), [crates/state/src/reshard.rs](crates/state/src/reshard.rs), [crates/worker/src/link/peer.rs](crates/worker/src/link/peer.rs) | `state` (12/12), `a_vm_pin_unpin_cuda`, `pp_control_plan_overlay_mixed_batch_and_drain_grace` |
-| Host-DRAM `crates/pool` (`pie pool`) + 비대칭 `Shard ↔ Pool` 실 TCP Reshard 데이터 플레인 | **구현됨** | [crates/pool/src/pool.rs](crates/pool/src/pool.rs), [crates/transport/src/reshard.rs](crates/transport/src/reshard.rs), [crates/worker/tests/pool_reshard_tcp_gate.rs](crates/worker/tests/pool_reshard_tcp_gate.rs) | `d6557fc5c` (비안전 per-`Vec` `mlock` 제거, `Pool::get` 이중 복사 제거, `Dir::write` PID+atomic seq 경쟁 수정, `worker/link/reshard.rs` 중복 삭제): `pool` (7/7), `pool_reshard_tcp_gate` (2/2), `sharded_pd_disagg_gate` (3/3) |
+| Host-DRAM `crates/pool` (`pie pool`) + 비대칭 `Shard ↔ Pool` TCP & 1-sided NIXL RDMA Reshard 데이터 플레인 | **구현됨 (RDMA NIC 실측 대기)** | [crates/pool/src/pool.rs](crates/pool/src/pool.rs), [crates/pool/src/runner.rs](crates/pool/src/runner.rs), [crates/transport/src/tcp.rs](crates/transport/src/tcp.rs), [crates/transport/src/backends/nixl.rs](crates/transport/src/backends/nixl.rs), [crates/transport/src/reshard.rs](crates/transport/src/reshard.rs), [crates/server/tests/pool_reshard_tcp_gate.rs](crates/server/tests/pool_reshard_tcp_gate.rs) | `16aa1b782`: `PIER` 제어 프로토콜 + 고정 주소 coalescing `RdmaSlab`(read-lease LRU 핀닝·TCP/RDMA 상호운용·`--features nixl` 자동 NIXL 등록) + `NixlByteMover` + 자동 RDMA→TCP 폴백 구현 (`transport` 8/8, `pool` 8/8, `pool_reshard_tcp_gate` 3/3, `sharded_pd_disagg_gate` 3/3 PASS) |
 | Sharded P/D Disaggregation 실서빙 e2e (`Prefill Runtime -> Shard -> TCP Pool -> Shard -> Decode Runtime`, Runtime KV 바이트 0-proxy, teacher-forced logits 게이트) | **구현됨** | [crates/engine/src/wire.rs](crates/engine/src/wire.rs), [crates/shard/src/adapter.rs](crates/shard/src/adapter.rs), [crates/engine-cuda/src/store/tier.rs](crates/engine-cuda/src/store/tier.rs), [tests/sharded_pd_disagg_gate.rs](tests/sharded_pd_disagg_gate.rs) | `08e405416` + `0c31a7a5f` (**보강 5 + 강화 검증**): 1-GPU CUDA 2프로세스 teacher-forced full-vocab `[151936]` `f32` logits (**`mean_rel_rmse=0.000000, max_rel_rmse=0.000000, argmax_match=8/8`**, `shard_data_plane_kv_bytes=17,104,896`, **`runtime_kv_bytes_proxied=0`**) + 3개 프롬프트 전원 0-proxy export/import 검증. 전체 `tests/`·`crates/` 내 Jaccard 비교 **0건** |
 | Hybrid P/D (`RecurrentState` + `WindowedRing` 경계 스냅샷 실첨부 경로) | **구현됨** | [crates/state/src/shard_layout.rs](crates/state/src/shard_layout.rs), [crates/fabric/src/peer.rs](crates/fabric/src/peer.rs), [crates/runtime/src/offload/prefill.rs](crates/runtime/src/offload/prefill.rs) | `pool_reshard_tcp_gate` & `sharded_pd_hybrid_recurrent_windowed_continuation_gate` (`max_rel_rmse=0.00e0`) PASS |
-| Tier 1 (`plex-host` `memory-budgets` + Fail-Closed Lease) & Tier 2 (Worker PLEX 선점) | **구현됨** | [crates/plex-host/wit-ext/budget.wit](crates/plex-host/wit-ext/budget.wit), [crates/node/src/supervisor.rs](crates/node/src/supervisor.rs), [crates/runtime/src/policy/budgets.rs](crates/runtime/src/policy/budgets.rs) | `plex_host` 테스트, `vm_tracker_enacts_policy_budget_lease_and_fail_closed_reversion`, `planner::pressure_tests` PASS |
+| Tier 1 (`policy` `pie:policy@0.2.0` `memory-budgets` + Fail-Closed Lease) & Tier 2 (Worker PLEX 선점) | **구현됨** | [crates/policy/wit/policy.wit](crates/policy/wit/policy.wit), [crates/node/src/supervisor.rs](crates/node/src/supervisor.rs), [crates/runtime/src/policy/budgets.rs](crates/runtime/src/policy/budgets.rs) | `policy --features host`, `builtins --features test-policies` (19 wasm32 policies + 16/16), `runtime --lib policy::` (24/24), `vm_tracker_enacts_policy_budget_lease_and_fail_closed_reversion`, `planner::pressure_tests` PASS |
 | Tier 3: `crates/node` Supervisor + Linux `pidfd_open+poll` / cgroup v2 PSI + macOS `ri_phys_footprint` 합산 & `EVFILT_PROC` | **구현됨** | [crates/node/src/supervisor.rs](crates/node/src/supervisor.rs), [crates/node/src/pressure.rs](crates/node/src/pressure.rs), [crates/node/src/watchdog.rs](crates/node/src/watchdog.rs), [crates/node/tests/watchdog_leak_gate.rs](crates/node/tests/watchdog_leak_gate.rs) | `d6557fc5c` (`StartingGuard` TOCTOU 수정, 살아있는 `node.sock` unlink 방지, `ProcessTreeSnapshot` 단일 스캔, write-only `host_share.rs` 삭제). **Linux**: `node` 12/12 + 20회 CUDA 누수 게이트 PASS. **macOS (M3, Mac Studio M1 Max 실기)**: `cargo test -p node` **12/12** (`ri_phys_footprint` 프로세스 트리 합산 `self=1664 KiB, child=1104 KiB, tree=5073 KiB`, `EVFILT_PROC` `SIGKILL` 자식 자동 종료, `parent_death_watchdog_survives_spawning_thread_exit`) + 20회 실 Metal `Qwen3-0.6B` `pie up → infer → pie down` 게이트 PASS (`\|RSS_20 - RSS_1\| = 0.42 MiB <= 4.00 MiB`, 잔존 PID `0`) |
 
 ### §5 설정 & CLI UX
@@ -200,15 +200,24 @@
 - **`8301b41a5`, `bd62c996e`, `0cd21dc61` (통합 테스트 하네스, `-3,994` LoC)**: 루트 `tests/common/mod.rs` (`-1,936`), `crates/worker/tests/common/mod.rs` (`-1,170`), `crates/backend-cpu/tests/common/mod.rs` (`-888`) 통합 (테스트 케이스·어서션 손실 0건).
 - **`119123b37` & `b5a51142b`**: `origin/main` (`3885662e4`, `#1721`/`#1704`/`#1718`) 머지 (`CohortScheduler::with_arrival_hold` 포워딩, `Capabilities` 신규 필드 반영), loopback 공존 샤드 `device_kv_budget = 1 GiB` 상한 추가(`fit_and_state -> back_whole` 동시 OOM 경합 제거), `start_tcp_pool` `127.0.0.1:0` 직접 바인드(포트 TOCTOU 제거).
 
+### 4.3 Step 2 크레이트 통합, Track D-IO #1/#2 & `wasm32` CI 게이트 (`848fc8e57..HEAD`)
+
+- **`848fc8e57` (`crates/client` ← `crates/client-api`)**: `client-api`를 `client`로 통합(`default = ["net"]`), `wasm32` 타깃에서 native WS/crypto 의존성 완전 배제.
+- **`539f928b2` (`crates/policy` ← `crates/plex-sdk` + `crates/plex-host`)**: 단일 통합 WIT `pie:policy@0.2.0` 및 `guest`/`host` 피처로 통합, 인트리 wasm32 policy 19종 및 `/v1/policy/*` 경로 일괄 전환(`builtins --features test-policies` 16/16, `runtime --lib policy::` 24/24 PASS).
+- **`c02d873a1` (`crates/server` ← `crates/pie-embed` + `crates/worker`; `fabric`/`transport`/`pool` 분리)**: `fabric::supervisor`/`fabric::topology`, `transport::agent`, `pool::runner`로 역할별 분리 후 `pie-embed` + `worker`를 `crates/server`로 통합(68 → 64 크레이트, 5개 SDK·CI 워크플로우 갱신).
+- **`572a9bd02` (Track D-IO #1 원격 `.zt` `TensorRecipe` 슬라이스 스트리밍)**: `crates/checkpoint/src/stream.rs`(`SliceStreamServer` `PIEZ` 프로토콜 + `fetch_rank_slices_to_cache` `$PIE_HOME/cache/blobs/<xxh3>.zt` LRU `BlobCache`) 및 `Checkpoint::Remote`를 `EngineBackendAdapter`/`backend-cpu`/`server`에 연결(`checkpoint` 25/25, `shard` 14/14, `server` 17/17 PASS).
+- **`16aa1b782` (Track D-IO #2 NIXL RDMA Shard↔Pool 핀드 DRAM 데이터 플레인)**: `transport::tcp` `PIER` 제어 프로토콜 + `NixlBackend` raw DRAM/VRAM 등록·1-sided `NixlByteMover` + `Pool` 고정 주소 coalescing `RdmaSlab`(read-lease LRU 핀닝·TCP 상호운용·`--features nixl` 자동 등록) + `transport::reshard` 자동 RDMA→TCP 폴백 구현(`transport` 8/8, `pool` 8/8, `pool_reshard_tcp_gate` 3/3 PASS).
+- **`wasm32` Feature-Leak CI 게이트**: `scripts/dag-audit.py` 및 `scripts/browser-check.sh`에 `pie-browser`/`runtime`/`pie-client --no-default-features`/`server --no-default-features`의 `wasm32-unknown-unknown` 그래프 내 native 크레이트(`tokio-tungstenite`/`rsa`/`ring`/`ssh-key`/`reqwest`/`libmimalloc-sys`/`rustls`/`tokio-rustls`) 유입 금지 검증 추가.
+
 ---
 
-## 5. 잔여 하드웨어 대기 항목 (물리 2+ GPU · 미보유 가속기만 잔존)
+## 5. 잔여 하드웨어 대기 항목 (물리 2+ GPU · RDMA NIC · 미보유 가속기만 잔존)
 
 1. **멀티GPU CUDA/ROCm (물리 2+ GPUs)**:
    - `scripts/bench-comm-nccl.sh` NCCL/RCCL ±2% collective 실측 벤치마크
    - 멀티GPU NCCL `TP=2/4` 및 MoE `EP` ±1% 성능 패리티 게이트
    - 멀티GPU PP 처리량 효율 `>= 0.80 × P` 실측
-2. **멀티호스트 원격 Blob 스트리밍 리팩**:
-   - `$PIE_HOME/cache/blobs` 멀티호스트 원격 스트리밍 리팩
+2. **NIXL RDMA 실기 NIC/libnixl 측정**:
+   - `libnixl` + InfiniBand/RoCE 환경에서 `--features nixl` Shard↔Pool 1-sided RDMA 처리량 실측 (프로토콜·`RdmaSlab`·`NixlByteMover`·TCP 폴백 구현 및 loopback 검증 완료)
 3. **미보유 가속기 백엔드**:
    - `engine-xla` (TPU) 및 `engine-cerebras` 실기 분산 게이트
