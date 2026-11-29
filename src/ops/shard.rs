@@ -44,7 +44,7 @@ pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Resu
         global,
     )?;
 
-    let cfg = worker::shard_host::ShardHostConfig {
+    let cfg = server::shard_host::ShardHostConfig {
         listen: args.listen,
         auth_token_file: args.auth_token_file,
         engine: args.engine.clone(),
@@ -56,7 +56,7 @@ pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Resu
         home: crate::paths::pie_home(),
     };
 
-    let server = worker::shard_host::start(cfg)?;
+    let server = server::shard_host::start(cfg)?;
     let bound = server.bound_addr();
     tracing::info!(%bound, engine = %args.engine, "pie shard TLS 1.3 daemon listening");
     println!("✓ Shard ready at tls://{bound} (engine={})", args.engine);

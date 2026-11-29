@@ -59,7 +59,7 @@ TIERS = {
     # Tier 5: role hosts & CLI binary
     "node": 5,
     "pool": 5,
-    "worker": 5,
+    "server": 5,
     "pie": 5,
 }
 
@@ -165,7 +165,7 @@ def check_tiers_and_seams(graph, pkgs):
         problems.append(f"clean-seam violation: `shard` transitively depends on `{bad}`")
 
     comm_deps = reachable(graph, "comm")
-    comm_forbidden = backend_crates | kernel_crates | {"engine", "shard", "runtime", "worker"}
+    comm_forbidden = backend_crates | kernel_crates | {"engine", "shard", "runtime", "server"}
     for bad in sorted(comm_deps & comm_forbidden):
         problems.append(f"clean-seam violation: `comm` transitively depends on `{bad}`")
 
@@ -178,7 +178,7 @@ def check_tiers_and_seams(graph, pkgs):
     engine_forbidden = (
         backend_crates
         | kernel_crates
-        | {"shard", "runtime", "worker", "poem-compiler", "pie-poem-compiler", "eta-compiler"}
+        | {"shard", "runtime", "server", "poem-compiler", "pie-poem-compiler", "eta-compiler"}
     )
     for bad in sorted(engine_deps & engine_forbidden):
         problems.append(f"clean-seam violation: `engine` transitively depends on `{bad}`")
@@ -188,7 +188,7 @@ def check_tiers_and_seams(graph, pkgs):
         fabric_forbidden = (
             backend_crates
             | kernel_crates
-            | {"engine", "shard", "runtime", "controller", "gateway", "worker"}
+            | {"engine", "shard", "runtime", "controller", "gateway", "server"}
         )
         for bad in sorted(fabric_deps & fabric_forbidden):
             problems.append(f"clean-seam violation: `fabric` transitively depends on `{bad}`")

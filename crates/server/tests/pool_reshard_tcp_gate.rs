@@ -6,7 +6,7 @@ use std::sync::Arc;
 use state::shard_layout::{
     ElementEncoding, HeadDistribution, LayerKind, LayerLayout, PageAxisOrder, ShardLayout,
 };
-use worker::reshard::{
+use server::reshard::{
     fetch_resharded_from_pool_tcp, push_shard_to_pool_tcp, shard_layer_offsets,
     token_head_vec_bytes,
 };

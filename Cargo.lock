@@ -4263,6 +4263,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "server",
  "sha1 0.11.0",
  "sha2 0.11.0",
  "shard",
@@ -4277,7 +4278,6 @@ dependencies = [
  "tracing-subscriber",
  "transport",
  "tune",
- "worker",
  "ztensor",
 ]
 
@@ -4292,9 +4292,9 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "js-sys",
- "pie-embed",
  "runtime",
  "serde_json",
+ "server",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -4312,8 +4312,8 @@ name = "pie-c"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "pie-embed",
  "serde_json",
+ "server",
  "tracing-subscriber",
 ]
 
@@ -4352,24 +4352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pie-embed"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "controller",
- "gateway",
- "pie-client",
- "rmp-serde",
- "runtime",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
- "worker",
-]
-
-[[package]]
 name = "pie-eta-dsl"
 version = "0.6.0"
 dependencies = [
@@ -4391,8 +4373,8 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "jni",
- "pie-embed",
  "serde_json",
+ "server",
  "tracing-subscriber",
 ]
 
@@ -4481,8 +4463,8 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
- "pie-embed",
  "serde_json",
+ "server",
  "toml",
  "tracing-subscriber",
 ]
@@ -4491,8 +4473,8 @@ dependencies = [
 name = "pie-server-py"
 version = "0.6.0"
 dependencies = [
- "pie-embed",
  "pyo3",
+ "server",
  "toml",
  "tracing-subscriber",
 ]
@@ -4588,6 +4570,11 @@ dependencies = [
 name = "pool"
 version = "0.6.0"
 dependencies = [
+ "anyhow",
+ "fabric",
+ "futures",
+ "ids",
+ "tarpc",
  "tokio",
  "tracing",
  "transport",
@@ -5713,6 +5700,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "server"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "backend-cpu",
+ "blake3",
+ "builtins",
+ "checkpoint",
+ "comm",
+ "controller",
+ "engine",
+ "engine-cerebras",
+ "engine-cpu",
+ "engine-cuda",
+ "engine-metal",
+ "engine-vulkan",
+ "engine-wgpu",
+ "engine-xla",
+ "fabric",
+ "futures",
+ "gateway",
+ "ids",
+ "libmimalloc-sys",
+ "media",
+ "pie-client",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-ir",
+ "pool",
+ "reqwest",
+ "rmp-serde",
+ "runtime",
+ "rustls",
+ "serde",
+ "serde_json",
+ "shard",
+ "state",
+ "tarpc",
+ "tempfile",
+ "tokenizer",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "transport",
+ "units",
+ "ztensor",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6789,10 +6826,12 @@ dependencies = [
 name = "transport"
 version = "0.6.0"
 dependencies = [
+ "anyhow",
  "bindgen",
  "blake3",
  "bytes",
  "engine",
+ "futures",
  "ids",
  "pie-dtype",
  "serde",
@@ -8388,56 +8427,6 @@ dependencies = [
  "ff 0.14.0",
  "group 0.14.0",
  "hybrid-array",
-]
-
-[[package]]
-name = "worker"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "backend-cpu",
- "blake3",
- "builtins",
- "checkpoint",
- "comm",
- "controller",
- "engine",
- "engine-cerebras",
- "engine-cpu",
- "engine-cuda",
- "engine-metal",
- "engine-vulkan",
- "engine-wgpu",
- "engine-xla",
- "fabric",
- "futures",
- "gateway",
- "ids",
- "libmimalloc-sys",
- "media",
- "pie-client",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-ir",
- "pool",
- "reqwest",
- "rmp-serde",
- "runtime",
- "rustls",
- "serde",
- "serde_json",
- "shard",
- "state",
- "tarpc",
- "tempfile",
- "tokenizer",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "toml",
- "tracing",
- "transport",
- "units",
- "ztensor",
 ]
 
 [[package]]

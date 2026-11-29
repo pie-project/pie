@@ -23,6 +23,7 @@ pub mod backend;
 pub mod boot;
 pub mod config;
 pub mod disk;
+pub mod embed;
 #[cfg(feature = "net")]
 pub mod serve;
 #[cfg(feature = "net")]
@@ -42,7 +43,7 @@ pub use fabric::control::Role;
 #[cfg(feature = "net")]
 pub use link::control::ControlLink;
 #[cfg(feature = "net")]
-pub use link::pool::{PoolStore, run as run_pool};
+pub use pool::{PoolStore, run as run_pool};
 #[cfg(feature = "net")]
 pub use link::reshard;
 #[cfg(feature = "net")]
@@ -59,3 +60,10 @@ pub async fn reload_policy(config: &Config) -> anyhow::Result<()> {
         .await?
         .map_err(|why| anyhow::anyhow!("reload the worker policy: {why}"))
 }
+
+pub use embed::{
+    ByteSize, Embedded, Engine, EngineKind, Loaded, Runahead, Settings, Summary, recv_frames,
+    send_frame, sys,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use embed::Server;

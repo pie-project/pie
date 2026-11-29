@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use fabric::node::HostMemorySnapshot;
+use fabric::supervisor::HostMemorySnapshot;
 
 /// Reads `/proc/meminfo` (`MemTotal`, `MemAvailable`), Linux cgroup v2
 /// (`memory.current`, `memory.max`, PSI `memory.pressure`), and sums RSS of

@@ -7,7 +7,7 @@
 //! - [`watchdog`]: OS-native parent-death watchdog (`pidfd_open`+`poll` on Linux,
 //!   `kqueue(EVFILT_PROC)` on macOS).
 //! - [`supervisor::NodeSupervisor`]: OS child process-group supervisor implementing
-//!   [`fabric::node::Node`] over Unix domain sockets and TCP.
+//!   [`fabric::supervisor::Node`] over Unix domain sockets and TCP.
 
 pub mod pressure;
 pub mod supervisor;

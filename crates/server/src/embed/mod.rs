@@ -12,8 +12,8 @@ pub use runtime::sys;
 mod server;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::Server;
-pub use worker::boot::{Embedded, Engine, Loaded, Summary};
-pub use worker::config::{ByteSize, Config, EngineKind, Runahead};
+pub use crate::boot::{Embedded, Engine, Loaded, Summary};
+pub use crate::config::{ByteSize, Config, EngineKind, Runahead};
 
 /// The knobs an app sets (`PieServer.Configuration` in Swift and Kotlin, the
 /// browser's boot config), laid onto a worker [`Config`] sized for a phone or
@@ -24,23 +24,23 @@ pub struct Settings {
     /// False boots the runtime with no engine, for programs that never run a
     /// forward pass.
     pub engine: bool,
-    /// See [`worker::config::EngineConfig::max_context`].
+    /// See [`crate::config::EngineConfig::max_context`].
     pub max_context: u32,
-    /// See [`worker::config::MemoryConfig::budget_device`]: on a phone, what
+    /// See [`crate::config::MemoryConfig::budget_device`]: on a phone, what
     /// the app leaves the model of the memory it may wire.
     pub budget_device: Option<ByteSize>,
-    /// See [`worker::config::MemoryConfig::yield_share`]: `yield`.
+    /// See [`crate::config::MemoryConfig::yield_share`]: `yield`.
     #[serde(rename = "yield")]
     pub yield_share: Option<f64>,
     pub sandbox_memory_mb: u64,
     pub max_concurrent_processes: Option<usize>,
-    /// See [`worker::config::RuntimeConfig::frame_size`]. An app serves few
+    /// See [`crate::config::RuntimeConfig::frame_size`]. An app serves few
     /// lanes, so it defaults to the most waves a frame takes
     /// ([`Runahead::STEPS_MAX`]), the bound the worker config checks it by.
     pub frame_size: u32,
-    /// See [`worker::config::RuntimeConfig::frame_dispatch_depth`].
+    /// See [`crate::config::RuntimeConfig::frame_dispatch_depth`].
     pub frame_dispatch_depth: u32,
-    /// See [`worker::config::EngineConfig::measure`]: `false` times nothing
+    /// See [`crate::config::EngineConfig::measure`]: `false` times nothing
     /// at load, each rate served by the estimate, named in the log.
     pub measure: bool,
     pub verbose: bool,

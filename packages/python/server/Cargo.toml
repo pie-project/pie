@@ -10,12 +10,12 @@ repository = "https://github.com/pie-project/pie"
 
 [features]
 default = ["cuda"]
-cuda = ["pie-embed/cuda"]
-rocm = ["pie-embed/rocm"]
-metal = ["pie-embed/metal"]
-vulkan = ["pie-embed/vulkan"]
-wgpu = ["pie-embed/wgpu"]
-xla = ["pie-embed/xla"]
+cuda = ["server/cuda"]
+rocm = ["server/rocm"]
+metal = ["server/metal"]
+vulkan = ["server/vulkan"]
+wgpu = ["server/wgpu"]
+xla = ["server/xla"]
 
 [lib]
 name = "pie_engine"
@@ -23,7 +23,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-pie-embed = { path = "../../../crates/pie-embed", default-features = false, features = ["standalone"] }
+server = { path = "../../../crates/server", default-features = false, features = ["standalone"] }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
 toml = "1.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

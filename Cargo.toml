@@ -4,13 +4,12 @@ members = [
     "crates/builtins",
     "crates/runtime",
     "crates/tune",
-    "crates/pie-embed",
     "crates/controller",
     "crates/units",
     "crates/gateway",
     "crates/node",
     "crates/pool",
-    "crates/worker",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -77,13 +76,12 @@ default-members = [
     "crates/builtins",
     "crates/runtime",
     "crates/tune",
-    "crates/pie-embed",
     "crates/controller",
     "crates/units",
     "crates/gateway",
     "crates/node",
     "crates/pool",
-    "crates/worker",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -167,20 +165,20 @@ path = "src/bin/pie-pool.rs"
 
 [features]
 default = []
-cuda = ["engine-cuda", "worker/cuda", "tune/cuda"]
-rocm = ["engine-cuda", "worker/rocm", "tune/rocm"]
+cuda = ["engine-cuda", "server/cuda", "tune/cuda"]
+rocm = ["engine-cuda", "server/rocm", "tune/rocm"]
 # engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["worker/engine-cuda", "tune/engine-cuda"]
-metal = ["worker/metal", "tune/metal"]
-vulkan = ["worker/vulkan", "tune/vulkan"]
-wgpu = ["worker/wgpu", "tune/wgpu"]
-xla = ["worker/xla", "tune/xla"]
-cerebras = ["worker/cerebras", "tune/cerebras"]
-profile-fire = ["worker/profile-fire"]
+engine-cuda = ["server/engine-cuda", "tune/engine-cuda"]
+metal = ["server/metal", "tune/metal"]
+vulkan = ["server/vulkan", "tune/vulkan"]
+wgpu = ["server/wgpu", "tune/wgpu"]
+xla = ["server/xla", "tune/xla"]
+cerebras = ["server/cerebras", "tune/cerebras"]
+profile-fire = ["server/profile-fire"]
 # Test fills of memory nothing should read; for a golden run of a release build.
-test-slot-fill = ["worker/test-slot-fill"]
+test-slot-fill = ["server/test-slot-fill"]
 # Reads peers' kv in place over NIXL (needs NIXL_PREFIX at build).
-nixl = ["worker/nixl"]
+nixl = ["server/nixl"]
 
 [dependencies]
 dirs = "7.0"
@@ -192,7 +190,7 @@ node = { path = "crates/node" }
 builtins = { path = "crates/builtins" }
 tar = "0.4"
 flate2 = "1"
-worker = { path = "crates/worker", default-features = false, features = ["standalone"] }
+server = { path = "crates/server", default-features = false, features = ["standalone"] }
 runtime = { path = "crates/runtime" }
 tune = { path = "crates/tune" }
 profile = { package = "pie-profile", path = "crates/profile" }

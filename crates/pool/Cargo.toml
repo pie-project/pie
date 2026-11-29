@@ -14,8 +14,13 @@ crate-type = ["rlib"]
 path = "src/lib.rs"
 
 [dependencies]
+anyhow = "1.0"
+fabric = { path = "../fabric", features = ["links"] }
+futures = "0.3.33"
+ids = { path = "../ids" }
+tarpc = { version = "0.38", features = ["serde-transport", "serde-transport-bincode", "tcp"] }
 transport = { path = "../transport", features = ["tcp"] }
-tokio = { version = "1.53", features = ["sync", "rt"] }
+tokio = { version = "1.53", features = ["net", "sync", "rt", "rt-multi-thread", "time"] }
 tracing = "0.1"
 
 [features]

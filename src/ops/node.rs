@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::Args;
 use fabric::control::BudgetScope;
-use fabric::node::{LaunchModelRequest, MemoryOverride};
+use fabric::supervisor::{LaunchModelRequest, MemoryOverride};
 use node::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp, serve_unix};
 use tokio_util::sync::CancellationToken;
 
@@ -330,7 +330,7 @@ pub async fn serve_pool(
     listen: String,
     gateway: String,
     capacity_gib: usize,
-    store: worker::PoolStore,
+    store: server::PoolStore,
     id: u64,
 ) -> Result<ExitCode> {
     let ctx = crate::daemon::init(
@@ -340,7 +340,7 @@ pub async fn serve_pool(
     let capacity = capacity_gib << 30;
     let id = ids::WorkerId(id);
     let task = tokio::spawn(async move {
-        if let Err(error) = worker::run_pool(&listen, &gateway, capacity, store, id).await {
+        if let Err(error) = server::run_pool(&listen, &gateway, capacity, store, id).await {
             tracing::error!(%error, "pool stopped");
         }
     });
@@ -349,8 +349,8 @@ pub async fn serve_pool(
 
 pub async fn run_pool(global: GlobalArgs, args: PoolArgs) -> Result<ExitCode> {
     let store = match args.dir {
-        Some(dir) => worker::PoolStore::Dir(dir),
-        None => worker::PoolStore::Memory,
+        Some(dir) => server::PoolStore::Dir(dir),
+        None => server::PoolStore::Memory,
     };
     serve_pool(
         global,

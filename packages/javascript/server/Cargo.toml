@@ -10,10 +10,10 @@ repository = "https://github.com/pie-project/pie"
 
 [features]
 default = ["cuda"]
-cuda = ["pie-embed/cuda"]
-metal = ["pie-embed/metal"]
-vulkan = ["pie-embed/vulkan"]
-wgpu = ["pie-embed/wgpu"]
+cuda = ["server/cuda"]
+metal = ["server/metal"]
+vulkan = ["server/vulkan"]
+wgpu = ["server/wgpu"]
 
 [lib]
 name = "pie_server"
@@ -21,7 +21,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-pie-embed = { path = "../../../crates/pie-embed", default-features = false, features = ["standalone"] }
+server = { path = "../../../crates/server", default-features = false, features = ["standalone"] }
 napi = { version = "3", default-features = false, features = ["napi4", "serde-json"] }
 napi-derive = "3"
 serde_json = "1"

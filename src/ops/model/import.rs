@@ -15,7 +15,7 @@ use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTar
 use checkpoint::types::{CheckpointFormat, Encoding, FileId, TensorDecl, TensorId, Visibility};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
-use worker::weights::CONFIG_OBJECT;
+use server::weights::CONFIG_OBJECT;
 
 pub const AUX_PREFIX: &str = "aux.";
 
@@ -1641,12 +1641,12 @@ fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
 /// The platform the config document `doc` names in `engine.type`; `None`
 /// where there is no document or it names no engine.
 fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
-    use worker::config::EngineKind;
+    use server::config::EngineKind;
     let Some(doc) = doc else {
         return Ok(None);
     };
     let file: toml::Value = toml::from_str(doc).context("the config is not TOML")?;
-    let Some(kind) = worker::config::schema::lookup(&file, "engine.type") else {
+    let Some(kind) = server::config::schema::lookup(&file, "engine.type") else {
         return Ok(None);
     };
     let kind: EngineKind = kind
@@ -1666,7 +1666,7 @@ fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
 
 /// Whether this build carries `platform`'s engine.
 fn compiled_in(platform: Platform) -> bool {
-    worker::backend::flavor::compiled_embedded()
+    server::backend::flavor::compiled_embedded()
         .iter()
         .any(|&(name, built)| built && name == platform.backend())
 }

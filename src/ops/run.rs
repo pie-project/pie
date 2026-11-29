@@ -305,7 +305,7 @@ pub async fn run(
     let target = target(args.inferlet.as_deref(), args.path.as_deref())?;
 
     let (controller, gateway, mut worker) =
-        worker::standalone::derive_standalone(&content, Some(&cfg_path))?;
+        server::standalone::derive_standalone(&content, Some(&cfg_path))?;
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -325,7 +325,7 @@ pub async fn run(
     println!();
 
     let pie =
-        worker::standalone::run_standalone(controller, gateway, worker, &crate::paths::pie_home())
+        server::standalone::run_standalone(controller, gateway, worker, &crate::paths::pie_home())
             .await
             .context("boot the engine")?;
     let outcome = drive(

@@ -2,17 +2,20 @@
 //!
 //! Consolidates the former `controller-api` and `worker-api` crates into one
 //! cohesive cluster wire & transport contract:
-//! - [`control`]: Controller ↔ Worker/Gateway/Node/Pool registration, routing,
-//!   directory, cluster PLEX events/decisions, `EpGroup` fault domains, and
+//! - [`control`]: Controller <-> Worker/Gateway/Node/Pool registration, routing,
+//!   directory, cluster policy events/decisions, `EpGroup` fault domains, and
 //!   memory-budget directives.
-//! - [`gateway`]: Bidirectional Gateway ↔ Worker multiplexed dispatch & streaming
+//! - [`gateway`]: Bidirectional Gateway <-> Worker multiplexed dispatch & streaming
 //!   RPC (`GatewayInbound`, `WorkerControl`, `TwoWayMessage`).
-//! - [`peer`]: Direct Worker ↔ Worker / Shard ↔ Pool P/D metadata & hybrid state
+//! - [`peer`]: Direct Worker <-> Worker / Shard <-> Pool P/D metadata & hybrid state
 //!   handshake (`Peer`, `Hello`, `Prefill`, `Pages`).
-//! - [`node`]: Bare-metal Node supervisor lifecycle & `HostShare` memory RPC
+//! - [`supervisor`]: Bare-metal Node supervisor lifecycle & memory RPC
 //!   (`Node`, `LaunchModelRequest`, `RunningModel`, `NodeStatus`).
+//! - [`topology`]: Distributed vs single-node topology mode parsing & validation.
 
 pub mod control;
 pub mod gateway;
-pub mod node;
 pub mod peer;
+pub mod supervisor;
+#[cfg(feature = "client")]
+pub mod topology;

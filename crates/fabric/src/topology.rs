@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use fabric::control::Role;
+use crate::control::Role;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TopologyMode {

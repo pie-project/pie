@@ -10,9 +10,11 @@ use crate::config;
 use crate::boot::{Embedded, Engine, Summary};
 use crate::link::client;
 use crate::link::control::{self, ControlLink};
-use crate::link::{gateway, kv, peer, topology};
+use crate::link::{gateway, peer};
+use fabric::topology;
+use transport::agent as kv;
 
-pub use crate::link::topology::{Coordinator, TopologyMode, connect};
+pub use fabric::topology::{Coordinator, TopologyMode, connect};
 
 enum EdgeServer {
     Standalone(client::ClientServerHandle),

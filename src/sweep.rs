@@ -9,17 +9,17 @@ pub struct Knobs {
 }
 
 impl Knobs {
-    pub const MAX_FRAME_SIZE: usize = worker::config::Runahead::STEPS_MAX as usize;
-    pub const MAX_DISPATCH_DEPTH: usize = worker::config::Runahead::MAX_FRAMES as usize;
+    pub const MAX_FRAME_SIZE: usize = server::config::Runahead::STEPS_MAX as usize;
+    pub const MAX_DISPATCH_DEPTH: usize = server::config::Runahead::MAX_FRAMES as usize;
 
     pub fn staging_depth(&self) -> usize {
-        worker::config::Runahead::of(self.dispatch_depth.min(255) as u8).staging_depth()
+        server::config::Runahead::of(self.dispatch_depth.min(255) as u8).staging_depth()
     }
 
     /// The frames a lane may keep submitted on a load whose host cover is
     /// `cover` (`runtime::scheduler::host_cover`).
     pub fn submit_depth(&self, cover: usize) -> usize {
-        worker::config::Runahead::of(self.dispatch_depth.min(255) as u8).submit_depth(cover)
+        server::config::Runahead::of(self.dispatch_depth.min(255) as u8).submit_depth(cover)
     }
 
     pub fn admissible(&self) -> bool {

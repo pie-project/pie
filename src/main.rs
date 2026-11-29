@@ -238,10 +238,10 @@ fn main() -> ExitCode {
     node::watchdog::install_parent_death_watchdog_from_env();
     #[cfg(feature = "rocm")]
     {
-        if let Some(code) = worker::region_compiler::main_if_asked() {
+        if let Some(code) = server::region_compiler::main_if_asked() {
             return code;
         }
-        worker::region_compiler::register();
+        server::region_compiler::register();
     }
     command()
 }
@@ -415,7 +415,7 @@ async fn serve(
 
     // Cluster-joined runtime mode (replaces deleted `pie-worker` binary).
     if let Some(ctrl_addr) = args.controller.as_deref() {
-        let mut cfg = worker::Config::parse_file(&raw_toml, ctx.config_path())?;
+        let mut cfg = server::Config::parse_file(&raw_toml, ctx.config_path())?;
         apply_serve_overrides(&mut cfg, diag, args)?;
         cfg.cluster.controller = Some(ctrl_addr.to_string());
         cfg.cluster.role = Some(args.role.unwrap_or(Role::Decode));
@@ -429,7 +429,7 @@ async fn serve(
             });
         }
         cfg.validate()?;
-        let handle = worker::run(cfg, &pie::paths::pie_home()).await?;
+        let handle = server::run(cfg, &pie::paths::pie_home()).await?;
         tracing::info!(url = %handle.url(), "pie cluster runtime serving");
         println!("✓ Cluster runtime ready at {}", handle.url());
         return Ok(ctx
@@ -442,7 +442,7 @@ async fn serve(
 
     // Single-replica standalone mode (`dp = 1, ep = 1`).
     let (controller, mut gateway, mut worker) =
-        worker::standalone::derive_standalone(&raw_toml, ctx.config_path())?;
+        server::standalone::derive_standalone(&raw_toml, ctx.config_path())?;
     if let Some(listen) = args.listen {
         gateway.listen = listen;
         worker.server.listen = listen;
@@ -450,7 +450,7 @@ async fn serve(
     apply_serve_overrides(&mut worker, diag, args)?;
 
     let handle =
-        worker::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
+        server::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
             .await?;
     tracing::info!(
         listen = %handle.listen_addr,
@@ -465,7 +465,7 @@ async fn serve(
             let reload = reload.clone();
             let path = path.clone();
             async move {
-                let config = match worker::standalone::derive_standalone(&config, Some(&path)) {
+                let config = match server::standalone::derive_standalone(&config, Some(&path)) {
                     Ok((_, _, worker)) => worker,
                     Err(e) => {
                         tracing::error!(
@@ -487,7 +487,7 @@ async fn serve(
 }
 
 fn apply_serve_overrides(
-    worker: &mut worker::Config,
+    worker: &mut server::Config,
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> Result<()> {
@@ -728,7 +728,7 @@ mod tests {
     fn apply_serve_overrides_rejects_conflicting_shard_flags() {
         let args = empty_serve_args();
         let raw = synthesize_cli_toml(&args).unwrap();
-        let mut cfg = worker::Config::parse_file(&raw, None).unwrap();
+        let mut cfg = server::Config::parse_file(&raw, None).unwrap();
 
         let mut conflict_tp = empty_serve_args();
         conflict_tp.tp = Some(2);

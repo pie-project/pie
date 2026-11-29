@@ -64,15 +64,15 @@ fn param(given: &str) -> Result<(String, String), String> {
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let store = match (cli.dir, cli.objects) {
-        (Some(dir), _) => worker::PoolStore::Dir(dir),
-        (None, Some(plugin)) => worker::PoolStore::Objects {
+        (Some(dir), _) => server::PoolStore::Dir(dir),
+        (None, Some(plugin)) => server::PoolStore::Objects {
             plugin,
             params: cli.object_params,
             prefix: cli
                 .objects_prefix
                 .unwrap_or_else(|| format!("pie-pool/{}", cli.id)),
         },
-        (None, None) => worker::PoolStore::Memory,
+        (None, None) => server::PoolStore::Memory,
     };
     pie::ops::node::serve_pool(
         cli.global,

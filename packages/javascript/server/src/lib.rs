@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-type Live = Arc<pie_embed::Server>;
+type Live = Arc<server::Server>;
 
 #[napi]
 pub struct Server {
@@ -192,8 +192,8 @@ fn failed(what: &str, error: impl std::fmt::Display) -> Error {
 fn boot(toml_str: &str, home: &str) -> Result<Server> {
     init_tracing();
     let config =
-        pie_embed::Config::parse(toml_str).map_err(|e| invalid("config", format!("{e:#}")))?;
-    let server = pie_embed::Server::serve(config, std::path::Path::new(home))
+        server::Config::parse(toml_str).map_err(|e| invalid("config", format!("{e:#}")))?;
+    let server = server::Server::serve(config, std::path::Path::new(home))
         .map_err(|e| failed("start", format!("{e:#}")))?;
     let addr = server.listen_addr().expect("a served worker listens");
     Ok(Server {

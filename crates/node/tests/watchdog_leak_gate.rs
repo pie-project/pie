@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use fabric::node::LaunchModelRequest;
+use fabric::supervisor::LaunchModelRequest;
 use node::pressure::{read_host_memory, read_pid_rss_bytes, read_process_tree_rss_bytes};
 use node::supervisor::{NodeLink, NodeSupervisor, SupervisorConfig, serve_unix};
 use node::watchdog::install_parent_death_watchdog;

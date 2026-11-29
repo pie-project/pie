@@ -47,9 +47,9 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p engine-cuda -p kernels-cuda --features engine-cuda/cuda,kernels-cuda/cuda -- -D warnings
       - name: cargo clippy (servers, no engine)
         run: cargo clippy --no-deps --all-targets -p pie-server-node -p pie-server-py --no-default-features -- -D warnings
-      # The worker an app embeds: no gateway or controller links.
-      - name: cargo clippy (worker, embedded only)
-        run: cargo clippy --no-deps --all-targets -p worker --no-default-features -- -D warnings
+      # The server an app embeds: no gateway or controller links.
+      - name: cargo clippy (server, embedded only)
+        run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
 
   apple:
     name: "apple: engine-metal clippy + libpie for iOS"
@@ -149,7 +149,7 @@ jobs:
       - shell: bash
         run: |
           cargo build -p pie --no-default-features
-          cargo test -p worker --no-default-features
+          cargo test -p server --no-default-features
 
   pie-server:
     name: "pie-server: node addon + python wheel"

@@ -4,11 +4,16 @@
 //! greets it and holds kv of the same layout learns its agent, and reads its
 //! pages straight into its own.
 //!
-//! [`Hello`]: fabric::peer::Hello
-
+//! 
 use anyhow::Result;
 use futures::future::BoxFuture;
-use fabric::peer::KvAccess;
+
+/// Serialized KV handle + RDMA agent metadata exchanged during peer handshake.
+#[derive(Debug, Clone)]
+pub struct AgentAccess {
+    pub handle: Vec<u8>,
+    pub agent: Vec<u8>,
+}
 
 /// This worker's open kv agent: peers read and write the kv it registered
 /// until it drops, and not after.
@@ -27,7 +32,7 @@ impl Drop for KvAgent {
 ///
 /// # Safety
 ///
-/// As for [`transport::Transport::register`]: every region of `handle` must
+/// As for [`crate::Transport::register`]: every region of `handle` must
 /// stay allocated, and unraced by this worker while peers may read or write
 /// it, until the returned [`KvAgent`] drops.
 #[allow(unsafe_code)]
@@ -37,14 +42,13 @@ pub unsafe fn open(name: &str, handle: engine::KvHandle) -> Result<KvAgent> {
     Ok(KvAgent(()))
 }
 
-/// What this worker's peer [`fabric::peer::Hello`] says of its kv.
-pub fn access() -> Option<KvAccess> {
+pub fn access() -> Option<AgentAccess> {
     imp::access()
 }
 
 /// Learns a peer's agent, if its kv has this worker's layout; the key to
 /// read it by.
-pub fn connect(access: &KvAccess) -> Result<Option<u64>> {
+pub fn connect(access: &AgentAccess) -> Result<Option<u64>> {
     imp::connect(access)
 }
 
@@ -365,16 +369,16 @@ mod imp {
 
     use anyhow::{Context, Result, anyhow, bail};
     use futures::future::BoxFuture;
-    use transport::{
+    use crate::{
         Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
     };
-    use fabric::peer::KvAccess;
 
+    use super::AgentAccess;
     use super::transfers::{Status, Transfers};
 
     /// The NIXL agent, with this worker's kv registered on it.
     struct Nixl {
-        backend: transport::NixlBackend,
+        backend: crate::NixlBackend,
         mine: RegisteredHandle,
     }
 
@@ -390,7 +394,7 @@ mod imp {
 
     struct Agent {
         transfers: Transfers<Nixl>,
-        access: KvAccess,
+        access: AgentAccess,
         /// Peers learned, by their agent's name: the key each is read by.
         peers: Mutex<HashMap<Vec<u8>, u64>>,
     }
@@ -409,14 +413,14 @@ mod imp {
 
     #[allow(unsafe_code)]
     pub unsafe fn open(name: &str, handle: engine::KvHandle) -> Result<()> {
-        let backend = transport::NixlBackend::new(name).context("opening the kv transfer agent")?;
+        let backend = crate::NixlBackend::new(name).context("opening the kv transfer agent")?;
         // SAFETY: `open`'s caller keeps `handle`'s regions allocated and
         // unraced until its `KvAgent` drops, and the agent cannot outlive
         // that: it lands in `AGENT`, whose `close` drops it once no transfer
         // of it is in flight, or is dropped right here.
         let mine = unsafe { backend.register(OURS, handle.clone()) }
             .context("registering this worker's kv with its transfer agent")?;
-        let access = KvAccess {
+        let access = AgentAccess {
             handle: serde_json::to_vec(&handle)?,
             agent: backend.local_metadata()?,
         };
@@ -443,11 +447,11 @@ mod imp {
         agent.transfers.close();
     }
 
-    pub fn access() -> Option<KvAccess> {
+    pub fn access() -> Option<AgentAccess> {
         Some(agent()?.access.clone())
     }
 
-    pub fn connect(access: &KvAccess) -> Result<Option<u64>> {
+    pub fn connect(access: &AgentAccess) -> Result<Option<u64>> {
         let Some(agent) = agent() else {
             return Ok(None);
         };
@@ -499,8 +503,9 @@ mod imp {
 mod imp {
     use anyhow::{Result, bail};
     use futures::future::BoxFuture;
-    use fabric::peer::KvAccess;
 
+    use super::AgentAccess;
+    
     #[allow(unsafe_code)]
     pub unsafe fn open(_name: &str, _handle: engine::KvHandle) -> Result<()> {
         Ok(())
@@ -508,11 +513,11 @@ mod imp {
 
     pub fn close() {}
 
-    pub fn access() -> Option<KvAccess> {
+    pub fn access() -> Option<AgentAccess> {
         None
     }
 
-    pub fn connect(_access: &KvAccess) -> Result<Option<u64>> {
+    pub fn connect(_access: &AgentAccess) -> Result<Option<u64>> {
         Ok(None)
     }
 

@@ -31,7 +31,7 @@ pub fn free_loopback_addr() -> SocketAddr {
     l.local_addr().expect("local addr")
 }
 
-/// Reserves two consecutive ports (`port`, `port + 1`) because `worker::link::peer::serve`
+/// Reserves two consecutive ports (`port`, `port + 1`) because `server::link::peer::serve`
 /// binds `port` for the peer RPC link and `port + 1` for the bulk listener.
 pub fn free_loopback_port_pair() -> SocketAddr {
     for _ in 0..64 {

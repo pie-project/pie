@@ -10,7 +10,7 @@ use std::sync::RwLock;
 use anyhow::{Result, anyhow};
 use tokio::sync::watch;
 
-use crate::{Config, Embedded, Engine, Settings, Summary};
+use super::{Config, Embedded, Engine, Settings, Summary};
 
 pub struct Server {
     summary: Summary,
@@ -27,7 +27,7 @@ struct Live {
 enum Serving {
     Embedded(Embedded),
     #[cfg(feature = "standalone")]
-    Standalone(Box<worker::standalone::StandaloneHandle>),
+    Standalone(Box<crate::standalone::StandaloneHandle>),
 }
 
 impl Server {
@@ -48,7 +48,7 @@ impl Server {
         let (serving, summary, listen_addr) = match listen {
             None => {
                 let embedded = runtime.block_on(
-                    Embedded::load(&config, home, engine, worker::translate::builtins())?.start(),
+                    Embedded::load(&config, home, engine, crate::translate::builtins())?.start(),
                 )?;
                 let summary = embedded.summary.clone();
                 (Serving::Embedded(embedded), summary, None)
@@ -63,7 +63,7 @@ impl Server {
                 config.server.listen = listen;
                 let controller = controller::Config::parse("")?;
                 let gateway = gateway::Config::parse("")?;
-                let handle = runtime.block_on(worker::standalone::run_standalone(
+                let handle = runtime.block_on(crate::standalone::run_standalone(
                     controller, gateway, config, home,
                 ))?;
                 let summary = handle.summary().clone();

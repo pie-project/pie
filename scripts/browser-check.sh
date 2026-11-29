@@ -21,7 +21,7 @@ CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   -p pie-client --no-default-features -- -D warnings
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
-  -p worker --no-default-features --features worker/wgpu -- -D warnings
+  -p server --no-default-features --features server/wgpu -- -D warnings
 
 unset CLIPPY_CONF_DIR
 

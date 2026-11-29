@@ -1,4 +1,4 @@
-//! Bare-metal `NodeSupervisor` implementing [`fabric::node::Node`] over Unix
+//! Bare-metal `NodeSupervisor` implementing [`fabric::supervisor::Node`] over Unix
 //! domain socket or TCP.
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use fabric::node::{
+use fabric::supervisor::{
     LaunchModelRequest, MemoryOverride, Node, NodeClient, NodeRequest, NodeResponse, NodeStatus,
     RunningModel,
 };
@@ -130,7 +130,7 @@ impl Drop for StartingGuard {
     }
 }
 
-/// Manages multiple model processes on one host and serves [`fabric::node::Node`].
+/// Manages multiple model processes on one host and serves [`fabric::supervisor::Node`].
 #[derive(Clone)]
 pub struct NodeSupervisor {
     inner: Arc<Mutex<SupervisorInner>>,

@@ -45,7 +45,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
             ranks: 1,
         }),
         identity,
-        kv: super::kv::access(),
+        kv: transport::agent::access().map(|a| fabric::peer::KvAccess { handle: a.handle, agent: a.agent }),
         shard_layouts: runtime::engine::backend::shard_layouts(),
     }
 }
@@ -375,7 +375,7 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
 
     fn read(&self, remote: Vec<u32>, local: Vec<u32>) -> BoxFuture<'static, Result<()>> {
         match self.kv {
-            Some(peer) => super::kv::read(peer, remote, local),
+            Some(peer) => transport::agent::read(peer, remote, local),
             None => Box::pin(async { bail!("this peer's kv is not read in place") }),
         }
     }
@@ -466,7 +466,7 @@ async fn greet(addr: &str, ours: &Hello, listen: Option<String>) -> Result<Diale
     }
     // Its kv is read in place where both have an agent and one layout.
     let kv = match &theirs.kv {
-        Some(access) => super::kv::connect(access).unwrap_or_else(|error| {
+        Some(access) => transport::agent::connect(&transport::agent::AgentAccess { handle: access.handle.clone(), agent: access.agent.clone() }).unwrap_or_else(|error| {
             tracing::warn!(peer = %addr, %error, "the peer's kv is not readable in place");
             None
         }),
