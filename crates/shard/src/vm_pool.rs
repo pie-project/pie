@@ -599,12 +599,13 @@ impl VmPool {
         if self.committed_segments >= max_budget_segs {
             return Ok(false);
         }
-        // Commit 1 segment at a time (or enough to cover the next chunk).
+        // `Pool::commit(n)` backs the first `n` segments (prefix count, not delta).
         let Some(pool) = engine.pool() else {
             return Ok(false);
         };
-        pool.commit(1)?;
-        self.committed_segments += 1;
+        let next = self.committed_segments + 1;
+        pool.commit(next)?;
+        self.committed_segments = next;
         Ok(true)
     }
 
@@ -1732,11 +1733,14 @@ impl VmPool {
                 }
                 releasable += 1;
             }
-            if releasable > 0
-                && let Some(pool) = engine.pool()
-                && pool.release(releasable).is_ok()
-            {
-                self.committed_segments -= releasable;
+            // `Pool::release(n)` releases every segment at and past `n` (new prefix count).
+            if releasable > 0 {
+                let target = self.committed_segments.saturating_sub(releasable);
+                if let Some(pool) = engine.pool()
+                    && pool.release(target).is_ok()
+                {
+                    self.committed_segments = target;
+                }
             }
         }
         Ok(())
