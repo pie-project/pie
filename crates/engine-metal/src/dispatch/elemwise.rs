@@ -346,84 +346,6 @@ impl Run<'_> {
                 act: poem_ir::ActFn::Silu,
                 ..
             } => elemwise::pointwise::silu_scaled(self.ctx(), *s, self.tensor(*x)?),
-            // A scaleless gated norm (Muse Spark's).
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight: None,
-                head_dim,
-                eps,
-                act,
-                y,
-            } => elemwise::norm::rmsnorm_gated(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*gate)?,
-                None,
-                *head_dim,
-                *eps,
-                matches!(act, poem_ir::GateActivation::Sigmoid),
-                self.tensor(*y)?,
-            ),
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight: Some(weight),
-                head_dim,
-                eps,
-                act,
-                y,
-            } => {
-                let sigmoid = matches!(act, poem_ir::GateActivation::Sigmoid);
-                // The out projection on the register tile reads its input
-                // table as the norm lays it: a GDN layer's projection reads
-                // the merge of its scan's arms, which this arm's rows land in.
-                let laid = (!sigmoid
-                    && self.tensor(*x)?.dtype == poem_ir::Dtype::F32
-                    && head_dim.is_multiple_of(32))
-                .then(|| self.producer_table(self.merged_into(*y).unwrap_or(*y)))
-                .transpose()?
-                .flatten();
-                match laid {
-                    Some((table, counters)) => elemwise::norm::rmsnorm_gated_table(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*gate)?,
-                        self.tensor(*weight)?,
-                        *head_dim,
-                        *eps,
-                        self.tensor(*y)?,
-                        table,
-                        counters,
-                    ),
-                    None => elemwise::norm::rmsnorm_gated(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*gate)?,
-                        Some(self.tensor(*weight)?),
-                        *head_dim,
-                        *eps,
-                        sigmoid,
-                        self.tensor(*y)?,
-                    ),
-                }
-            }
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_gated_by(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*gate)?,
-                self.tensor(*weight)?,
-                *heads,
-                *eps,
-                self.tensor(*y)?,
-            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -719,6 +641,64 @@ impl Run<'_> {
                 .transpose()?,
             self.tensor(m.y)?,
         )
+    }
+
+    pub(super) fn rmsnorm_gated_op(
+        &self,
+        m: &poem_ir::RmsnormGatedMatch,
+    ) -> Result<(), kernels_metal::Error> {
+        let sigmoid = matches!(m.act, poem_ir::GateActivation::Sigmoid);
+        let Some(weight) = m.weight else {
+            return elemwise::norm::rmsnorm_gated(
+                self.ctx(),
+                self.tensor(m.x)?,
+                self.tensor(m.gate)?,
+                None,
+                m.head_dim,
+                m.eps,
+                sigmoid,
+                self.tensor(m.y)?,
+            );
+        };
+        let xt = self.tensor(m.x)?;
+        if sigmoid && xt.dtype == poem_ir::Dtype::F32 && m.head_dim > 0 && xt.width.is_multiple_of(m.head_dim) {
+            return elemwise::norm::rmsnorm_gated_by(
+                self.ctx(),
+                xt,
+                self.tensor(m.gate)?,
+                self.tensor(weight)?,
+                xt.width / m.head_dim,
+                m.eps,
+                self.tensor(m.y)?,
+            );
+        }
+        let laid = (!sigmoid && xt.dtype == poem_ir::Dtype::F32 && m.head_dim.is_multiple_of(32))
+            .then(|| self.producer_table(self.merged_into(m.y).unwrap_or(m.y)))
+            .transpose()?
+            .flatten();
+        match laid {
+            Some((table, counters)) => elemwise::norm::rmsnorm_gated_table(
+                self.ctx(),
+                xt,
+                self.tensor(m.gate)?,
+                self.tensor(weight)?,
+                m.head_dim,
+                m.eps,
+                self.tensor(m.y)?,
+                table,
+                counters,
+            ),
+            None => elemwise::norm::rmsnorm_gated(
+                self.ctx(),
+                xt,
+                self.tensor(m.gate)?,
+                Some(self.tensor(weight)?),
+                m.head_dim,
+                m.eps,
+                sigmoid,
+                self.tensor(m.y)?,
+            ),
+        }
     }
 
     pub(super) fn res_blend_op(

@@ -1259,6 +1259,12 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // Standalone RmsnormGated
+        if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes) {
+            let r = self.rmsnorm_gated_op(&m);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // Standalone NormGate
         if let Some(m) = poem_ir::decode_norm_gate(nodes) {
             let r = self.norm_gate_op(&m);

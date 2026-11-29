@@ -112,6 +112,7 @@ pub fn all() -> Vec<Rule> {
         merge_lse(),
         index_layernorm_rope(),
         layernorm(),
+        rmsnorm_gated(),
         norm_gate(),
         index_rope(),
         gate_sigmoid_mul(),
@@ -366,6 +367,28 @@ pub fn layernorm() -> Rule {
         p.export("y", &y);
     });
     Rule::new("fused.layernorm", [weighted, bare])
+}
+
+#[must_use]
+pub fn rmsnorm_gated() -> Rule {
+    let forms = [
+        (true, poem_ir::GateActivation::Silu),
+        (true, poem_ir::GateActivation::Sigmoid),
+        (false, poem_ir::GateActivation::Silu),
+        (false, poem_ir::GateActivation::Sigmoid),
+    ];
+    let alts = forms.into_iter().map(|(weighted, act)| {
+        template(move |p| {
+            p.free("value");
+            p.free("axis");
+            let x = p.rows("x", W);
+            let gate = p.rows("gate", W);
+            let w = weighted.then(|| p.weight_at("weight", [W], Precision::of(Dtype::F32)));
+            let y = elemwise::rmsnorm_gated(&x, &gate, w.as_ref(), W as u32, 1e-5, act);
+            p.export("y", &y);
+        })
+    });
+    Rule::new("fused.rmsnorm_gated", alts)
 }
 
 #[must_use]

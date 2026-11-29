@@ -651,9 +651,6 @@ fn lowers_explicitly(op: &Operation) -> bool {
             turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Last { .. } | Turn::Yarn { .. },
             ..
         }) | Operation::Gather(Gather::SplitRows { .. })
-            | Operation::Elemwise(
-                Elemwise::RmsnormGated { .. } | Elemwise::RmsnormGatedBy { .. },
-            )
     )
 }
 
@@ -1121,12 +1118,11 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
                 axis: NormAxis::Head(head),
                 ..
             })
-            | Operation::Elemwise(Elemwise::Rope { head_dim: head, .. })
-            | Operation::Elemwise(Elemwise::RmsnormGated { head_dim: head, .. }) => Some(*head),
-            // (its heads by count: the row's width over them)
-            Operation::Elemwise(Elemwise::RmsnormGatedBy { heads, .. }) => {
-                (*heads > 0 && width.is_multiple_of(*heads)).then(|| width / heads)
-            }
+            | Operation::Elemwise(Elemwise::Reduce {
+                axis: ReduceAxis::Head(head),
+                ..
+            })
+            | Operation::Elemwise(Elemwise::Rope { head_dim: head, .. }) => Some(*head),
             Operation::Elemwise(
                 Elemwise::Cast { .. }
                 | Elemwise::Binary { .. }
@@ -1425,75 +1421,6 @@ impl Builder {
                     NormWeight::Scale(w) => self.scaled(n, self.get(*w)?, false),
                     NormWeight::PlusOne(w) => self.scaled(n, self.get(*w)?, true),
                 };
-                self.set(*y, out);
-            }
-            // A gated norm (named runs only): each head normed, times its weight where given, times
-            // the gate's activation.
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight,
-                head_dim,
-                eps,
-                act,
-                y,
-            } => {
-                let (width, head) = (self.width, *head_dim);
-                if head == 0 || width % head != 0 {
-                    return None;
-                }
-                let x = self.get(*x)?;
-                let mut n = if head == width {
-                    self.rms_normed(x, *eps)
-                } else {
-                    self.b.rms_normed_heads(x, head, *eps)
-                };
-                if let Some(w) = weight {
-                    let w = self.get(*w)?;
-                    n = self.push(Op::Binary(Binary::Mul, n, w));
-                }
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let a = match act {
-                    poem_ir::GateActivation::Sigmoid => s,
-                    poem_ir::GateActivation::Silu => self.push(Op::Binary(Binary::Mul, g, s)),
-                };
-                let out = self.push(Op::Binary(Binary::Mul, n, a));
-                self.set(*y, out);
-            }
-            // A gated norm by head count (Kimi's KDA output): each head normed, times its weight,
-            // times the gate's sigmoid.
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => {
-                // (the region a head where the run is cut so)
-                let row = match form(trace, *x) {
-                    Some(Form::Rows { width, .. }) => u32::try_from(width).ok()?,
-                    _ => return None,
-                };
-                if *heads == 0 || !row.is_multiple_of(*heads) {
-                    return None;
-                }
-                let (width, head) = (self.width, row / heads);
-                if !width.is_multiple_of(head) {
-                    return None;
-                }
-                let x = self.get(*x)?;
-                let mut n = if head == width {
-                    self.rms_normed(x, *eps)
-                } else {
-                    self.b.rms_normed_heads(x, head, *eps)
-                };
-                let w = self.get(*weight)?;
-                n = self.push(Op::Binary(Binary::Mul, n, w));
-                let g = self.get(*gate)?;
-                let s = self.sigmoid(g);
-                let out = self.push(Op::Binary(Binary::Mul, n, s));
                 self.set(*y, out);
             }
             // A head as wide as the row is the row's norm.

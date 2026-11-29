@@ -145,38 +145,39 @@ pub fn rmsnorm_gated(
     eps: f32,
     act: GateActivation,
 ) -> Value {
-    let r = x.rec();
-    let y = r.fresh(gate.ty().clone());
-    r.push(
-        Elemwise::RmsnormGated {
-            x: x.id(),
-            gate: gate.id(),
-            weight: weight.map(|w| r.weight(w)),
-            head_dim,
-            eps,
-            act,
-            y: y.id(),
-        },
-        &[x, gate],
-    );
-    y
+    let d = if head_dim == 0 {
+        x.width() as u32
+    } else {
+        head_dim
+    };
+    let xf = cast(x, Dtype::F32);
+    let sq = mul(&xf, &xf);
+    let ss = reduce(&sq, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Head(d));
+    let inv_d = fill(&ss, 1.0 / (d as f32));
+    let ms = mul(&ss, &inv_d);
+    let eps_v = fill(&ms, eps);
+    let r = rsqrt(&add(&ms, &eps_v));
+    let mut n = mul(&xf, &r);
+    if let Some(w) = weight {
+        let wv = weight_val(x, w);
+        let wf = if wv.dtype() == Dtype::F32 {
+            wv
+        } else {
+            cast(&wv, Dtype::F32)
+        };
+        n = mul(&n, &wf);
+    }
+    let gf = cast(gate, Dtype::F32);
+    let g = match act {
+        GateActivation::Silu => unary(&gf, poem_ir::UnaryOp::Silu),
+        GateActivation::Sigmoid => sigmoid(&gf),
+    };
+    cast(&mul(&n, &g), gate.dtype())
 }
 
 pub fn rmsnorm_gated_by(x: &Value, gate: &Value, weight: &Weight, heads: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(gate.ty().clone());
-    r.push(
-        Elemwise::RmsnormGatedBy {
-            x: x.id(),
-            gate: gate.id(),
-            weight: r.weight(weight),
-            heads,
-            eps,
-            y: y.id(),
-        },
-        &[x, gate],
-    );
-    y
+    let head_dim = (x.width() as u32) / heads;
+    rmsnorm_gated(x, gate, Some(weight), head_dim, eps, GateActivation::Sigmoid)
 }
 
 pub fn rmsnorm_grouped_plus_one(x: &Value, weight: &Weight, group: u32, eps: f32) -> Value {

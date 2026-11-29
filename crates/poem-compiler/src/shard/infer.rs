@@ -329,6 +329,10 @@ struct Walk<'r, 't> {
     met: Vec<BTreeSet<usize>>,
     /// Column cuts whose shares an attention or a scan reads.
     context: BTreeSet<usize>,
+    /// Origins of partial sums reduced to `Held::Whole` through elementwise
+    /// casts/unaries, so if the result meets a `Split` share we put back the
+    /// low-rank contraction instead of the split trunk.
+    reduced_from: Vec<BTreeSet<Origin>>,
 }
 
 impl<'r, 't> Walk<'r, 't> {
@@ -349,6 +353,7 @@ impl<'r, 't> Walk<'r, 't> {
             moved: BTreeMap::new(),
             met: Vec::new(),
             context: BTreeSet::new(),
+            reduced_from: vec![BTreeSet::new(); trace.values.len()],
         }
     }
 
@@ -776,6 +781,12 @@ impl<'r, 't> Walk<'r, 't> {
         // nonlinearity. A share beside a whole value, or a cache held
         // otherwise, is put back itself.
         let summed = sums(&helds);
+        let reduced_in: BTreeSet<Origin> = followed
+            .iter()
+            .zip(&helds)
+            .filter(|(_, h)| **h == Held::Whole)
+            .flat_map(|((_, v), _)| self.reduced_from[v.0 as usize].iter().copied())
+            .collect();
         let unlike = followed.iter().zip(&helds).any(|((_, v), h)| {
             !matches!(h, Held::Split(_)) && !(*h == Held::Whole && self.width(*v) == Some(1))
         });
@@ -790,7 +801,11 @@ impl<'r, 't> Walk<'r, 't> {
         let held = if !summed.is_empty() && !AFFINE.contains(&op.name()) && !is_binary_bias {
             self.reject(&summed)
         } else if refused {
-            self.reject(&shares(&helds))
+            if split && unlike && !reduced_in.is_empty() {
+                self.reject(&reduced_in)
+            } else {
+                self.reject(&shares(&helds))
+            }
         } else {
             Held::Whole
         };
@@ -799,6 +814,19 @@ impl<'r, 't> Walk<'r, 't> {
                 for v in others {
                     if self.param(*v).is_some() {
                         self.read_whole(*v);
+                    }
+                }
+                if matches!(
+                    op,
+                    Operation::Elemwise(
+                        poem_ir::Elemwise::Cast { .. } | poem_ir::Elemwise::Unary { .. }
+                    )
+                ) && (!summed.is_empty() || !reduced_in.is_empty())
+                {
+                    let mut origins = summed;
+                    origins.extend(reduced_in);
+                    for &o in outs {
+                        self.reduced_from[o.0 as usize] = origins.clone();
                     }
                 }
             }

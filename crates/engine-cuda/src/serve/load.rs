@@ -235,6 +235,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     | "fused.gdn_gates"
                     | "fused.glu"
                     | "fused.layernorm"
+                    | "fused.rmsnorm_gated"
                     | "fused.norm_gate"
                     | "fused.res_blend"
                     | "fused.modulate"

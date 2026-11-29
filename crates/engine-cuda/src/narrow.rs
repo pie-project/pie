@@ -2,7 +2,7 @@
 //! reader is a gated norm (the gate not its own output, no output holding it)
 //! lands that output in bf16. Every other walk keeps f32.
 
-use poem_ir::{Dtype, Elemwise, Operands, Operation, Ssm, Trace, Ty};
+use poem_ir::{Dtype, Operands, Operation, Ssm, Trace, Ty};
 
 /// The rewrite, or the trace as it was when `on` says no; asked only of a
 /// trace with a chunked walk, so a model without one never reads it.
@@ -18,16 +18,16 @@ pub fn gdn_out_bf16(mut trace: Trace, on: impl FnOnce() -> bool) -> Trace {
     let mut readers = vec![0u32; trace.values.len()];
     let mut normed = vec![false; trace.values.len()];
     let mut ins = Vec::new();
-    for node in &trace.nodes {
+    for (i, node) in trace.nodes.iter().enumerate() {
         ins.clear();
         node.op.inputs(&mut ins);
         for v in &ins {
             readers[v.0 as usize] += 1;
         }
-        if let Operation::Elemwise(Elemwise::RmsnormGated { x, gate, .. }) = &node.op
-            && x != gate
+        if let Some((_, m)) = poem_ir::decode_rmsnorm_gated_prefix(&trace.nodes[i..])
+            && m.x != m.gate
         {
-            normed[x.0 as usize] = true;
+            normed[m.x.0 as usize] = true;
         }
     }
     let mut held = vec![false; trace.values.len()];

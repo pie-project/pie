@@ -256,47 +256,6 @@ impl<B: Backend> Run<'_, B> {
                 act: poem_ir::ActFn::Silu,
                 ..
             } => kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
-
-            // A scaleless gated norm runs on CUDA alone (Muse Spark's).
-            Elemwise::RmsnormGated { weight: None, .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
-            }
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight: Some(weight),
-                head_dim,
-                eps,
-                act,
-                y,
-            } => kernels_slang::elemwise::norm::rmsnorm_gated(
-                self.ctx,
-                self.attended(*x),
-                self.attended(*gate),
-                self.tensor(*weight),
-                *head_dim,
-                *eps,
-                matches!(act, poem_ir::GateActivation::Sigmoid),
-                self.attended(*y),
-                self.row_span(),
-            ),
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => kernels_slang::elemwise::norm::rmsnorm_gated_by(
-                self.ctx,
-                self.attended(*x),
-                self.attended(*gate),
-                self.tensor(*weight),
-                *heads,
-                *eps,
-                self.attended(*y),
-                self.row_span(),
-            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -619,6 +578,45 @@ impl<B: Backend> Run<'_, B> {
                 op: "elemwise.layernorm",
             }),
         }
+    }
+
+    pub(super) fn rmsnorm_gated_op(
+        &self,
+        m: &poem_ir::RmsnormGatedMatch,
+    ) -> Result<(), kernels_slang::Error> {
+        let Some(weight) = m.weight else {
+            return Err(kernels_slang::Error::Unsupported {
+                op: "elemwise.rmsnorm_gated",
+            });
+        };
+        let x = self.attended(m.x);
+        if matches!(m.act, poem_ir::GateActivation::Sigmoid)
+            && x.dtype == poem_ir::Dtype::F32
+            && m.head_dim > 0
+            && x.width.is_multiple_of(m.head_dim)
+        {
+            return kernels_slang::elemwise::norm::rmsnorm_gated_by(
+                self.ctx,
+                x,
+                self.attended(m.gate),
+                self.tensor(weight),
+                x.width / m.head_dim,
+                m.eps,
+                self.attended(m.y),
+                self.row_span(),
+            );
+        }
+        kernels_slang::elemwise::norm::rmsnorm_gated(
+            self.ctx,
+            x,
+            self.attended(m.gate),
+            self.tensor(weight),
+            m.head_dim,
+            m.eps,
+            matches!(m.act, poem_ir::GateActivation::Sigmoid),
+            self.attended(m.y),
+            self.row_span(),
+        )
     }
 
     pub(super) fn res_blend_op(

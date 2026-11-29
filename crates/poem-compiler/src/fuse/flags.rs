@@ -95,6 +95,7 @@ flags! {
     ResBlend = "fuse.res_blend" => "fused.res_blend",
     NormGate = "fuse.norm_gate" => "fused.norm_gate",
     Layernorm = "fuse.layernorm" => "fused.layernorm",
+    RmsnormGated = "fuse.rmsnorm_gated" => "fused.rmsnorm_gated",
     HcFoldPre = "fuse.hc_fold_pre" => "fused.hc_fold_pre",
     HcPre = "fuse.hc_pre" => "fused.hc_pre",
 }

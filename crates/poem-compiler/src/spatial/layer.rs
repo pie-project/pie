@@ -686,8 +686,6 @@ impl Body<'_, '_> {
                         | "elemwise.peer"
                         | "elemwise.reduce"
                         | "elemwise.rmsnorm"
-                        | "elemwise.rmsnorm_gated"
-                        | "elemwise.rmsnorm_gated_by"
                         | "elemwise.rope"
                         | "elemwise.select"
                         | "elemwise.unary"
@@ -928,7 +926,7 @@ mod tests {
         let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
-            "Rr1 Cr Mr2 Cc X21 Mc1 Rr5 Cr Mr1 Rc5 Cc Mc1 Rr4"
+            "Rr1 Cr Mr2 Cc X34 Mc1 Rr5 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
         let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(

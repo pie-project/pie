@@ -201,40 +201,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight,
-                head_dim,
-                eps,
-                act,
-                y,
-            } => elemwise::norm::rmsnorm_gated(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*gate),
-                weight.map(|w| self.tensor(w)),
-                *head_dim,
-                *eps,
-                matches!(act, poem_ir::GateActivation::Sigmoid),
-                &mut self.tensor(*y),
-            ),
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_gated_by(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*gate),
-                self.tensor(*weight),
-                *heads,
-                *eps,
-                &mut self.tensor(*y),
-            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -768,6 +734,41 @@ impl Run<'_> {
                 plus_one: n.plus_one,
                 y: self.tensor(n.y),
             }),
+            &mut self.tensor(m.y),
+        )
+    }
+
+    pub(super) fn rmsnorm_gated_op(
+        &self,
+        m: &poem_ir::RmsnormGatedMatch,
+    ) -> Result<(), kernels_cuda::Error> {
+        let x = self.tensor(m.x);
+        if let Some(w) = m.weight
+            && matches!(m.act, poem_ir::GateActivation::Sigmoid)
+            && x.dtype == poem_ir::Dtype::F32
+            && m.head_dim > 0
+            && m.head_dim.is_multiple_of(32)
+            && m.head_dim <= 256
+            && x.width.is_multiple_of(m.head_dim)
+        {
+            return elemwise::norm::rmsnorm_gated_by(
+                self.ctx(),
+                x,
+                self.tensor(m.gate),
+                self.tensor(w),
+                x.width / m.head_dim,
+                m.eps,
+                &mut self.tensor(m.y),
+            );
+        }
+        elemwise::norm::rmsnorm_gated(
+            self.ctx(),
+            x,
+            self.tensor(m.gate),
+            m.weight.map(|w| self.tensor(w)),
+            m.head_dim,
+            m.eps,
+            matches!(m.act, poem_ir::GateActivation::Sigmoid),
             &mut self.tensor(m.y),
         )
     }

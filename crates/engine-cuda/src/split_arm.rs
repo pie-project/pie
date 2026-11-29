@@ -37,10 +37,7 @@ fn redirect(op: &mut Operation, from: ValueId, to: ValueId) -> bool {
             swap(qkv);
             swap(z);
         }
-        Operation::Elemwise(Elemwise::RmsnormGated { x, gate, .. }) => {
-            swap(x);
-            swap(gate);
-        }
+        Operation::Elemwise(Elemwise::Cast { x, .. }) => swap(x),
         _ => return false,
     }
     true

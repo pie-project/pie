@@ -90,31 +90,6 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
-    RmsnormGated {
-        #[input]
-        x: ValueId,
-        #[input]
-        gate: ValueId,
-        #[input]
-        weight: Option<ValueId>,
-        head_dim: u32,
-        eps: f32,
-        act: GateActivation,
-        #[output]
-        y: ValueId,
-    },
-    RmsnormGatedBy {
-        #[input]
-        x: ValueId,
-        #[input]
-        gate: ValueId,
-        #[input]
-        weight: ValueId,
-        heads: u32,
-        eps: f32,
-        #[output]
-        y: ValueId,
-    },
     /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
     /// device scalar `s`, or 1.
     Act {
@@ -1096,5 +1071,122 @@ pub fn decode_res_blend_prefix(nodes: &[crate::Node]) -> Option<(usize, ResBlend
 #[must_use]
 pub fn decode_res_blend(nodes: &[crate::Node]) -> Option<ResBlendMatch> {
     let (len, m) = decode_res_blend_prefix(nodes)?;
+    (len == nodes.len()).then_some(m)
+}
+
+/// Decoded pure-math `rmsnorm_gated` / `rmsnorm_gated_by` span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RmsnormGatedMatch {
+    pub x: ValueId,
+    pub gate: ValueId,
+    pub weight: Option<ValueId>,
+    pub head_dim: u32,
+    pub eps: f32,
+    pub act: GateActivation,
+    pub y: ValueId,
+}
+
+/// Decodes a pure-math `rmsnorm_gated` prefix (12 nodes unweighted, 13 nodes f32 weight,
+/// 14 nodes cast weight).
+#[must_use]
+pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, RmsnormGatedMatch)> {
+    use crate::Operation;
+    if nodes.len() < 12 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: rx, op: ReduceOp::Sum, axis: ReduceAxis::Head(head_dim), y: ss }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_d, .. }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: n0 }), .. },
+    ] = &nodes[0..9]
+    else {
+        return None;
+    };
+    if sqx != xf
+        || sqy != xf
+        || rx != sq
+        || l0 != ss
+        || m0x != ss
+        || m0y != inv_d
+        || l1 != ms
+        || a0x != ms
+        || a0y != eps_v
+        || u0 != shifted
+        || m1x != xf
+        || m1y != r
+    {
+        return None;
+    }
+    let mut i = 9usize;
+    let (weight, n) = if let Some(crate::Node {
+        op: Operation::Elemwise(Elemwise::Binary {
+            x: wx,
+            y: w,
+            op: BinaryOp::Mul,
+            z: scaled,
+        }),
+        ..
+    }) = nodes.get(i)
+        && wx == n0
+    {
+        i += 1;
+        (Some(*w), *scaled)
+    } else if nodes.len() >= i + 2
+        && let [
+            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: w, y: wf }), .. },
+            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: wx, y: wy, op: BinaryOp::Mul, z: scaled }), .. },
+        ] = &nodes[i..i + 2]
+        && wx == n0
+        && wy == wf
+    {
+        i += 2;
+        (Some(*w), *scaled)
+    } else {
+        (None, *n0)
+    };
+    if nodes.len() < i + 4 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: gx, op: gop, y: g }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: px, y: py, op: BinaryOp::Mul, z: prod }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: cy, y }), .. },
+    ] = &nodes[i..i + 4]
+    else {
+        return None;
+    };
+    let act = match gop {
+        UnaryOp::Silu => GateActivation::Silu,
+        UnaryOp::Sigmoid => GateActivation::Sigmoid,
+        _ => return None,
+    };
+    if gx != gf || *px != n || py != g || cy != prod {
+        return None;
+    }
+    Some((
+        i + 4,
+        RmsnormGatedMatch {
+            x: *x,
+            gate: *gate,
+            weight,
+            head_dim: *head_dim,
+            eps: *eps,
+            act,
+            y: *y,
+        },
+    ))
+}
+
+/// Decodes an exact pure-math `rmsnorm_gated` span.
+#[must_use]
+pub fn decode_rmsnorm_gated(nodes: &[crate::Node]) -> Option<RmsnormGatedMatch> {
+    let (len, m) = decode_rmsnorm_gated_prefix(nodes)?;
     (len == nodes.len()).then_some(m)
 }

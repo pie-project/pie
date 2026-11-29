@@ -105,6 +105,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::gdn_gates(),
             rules::glu(),
             rules::layernorm(),
+            rules::rmsnorm_gated(),
             rules::norm_gate(),
             rules::res_blend(),
         ]

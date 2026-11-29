@@ -987,6 +987,12 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             self.layernorm_op(&m).map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes)
+            && m.weight.is_some()
+        {
+            self.rmsnorm_gated_op(&m).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         if let Some(m) = poem_ir::decode_res_blend(nodes) {
             self.res_blend_op(&m).map_err(crate::error::kernel)?;
             return Ok(true);

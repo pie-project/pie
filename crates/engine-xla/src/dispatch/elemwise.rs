@@ -734,79 +734,6 @@ impl Run<'_> {
                 let v = elemwise::norm::silu_scaled(l.f(), *s, x_v)?;
                 l.land(o_x, v)
             }),
-
-            // A scaleless gated norm (Muse Spark's).
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight: None,
-                head_dim,
-                eps,
-                act,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let gate_v = l.read(self.tensor(*gate))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_gated_unscaled(
-                    l.f(),
-                    x_v,
-                    gate_v,
-                    *head_dim,
-                    *eps,
-                    matches!(act, poem_ir::GateActivation::Sigmoid),
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
-            Elemwise::RmsnormGated {
-                x,
-                gate,
-                weight: Some(weight),
-                head_dim,
-                eps,
-                act,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let gate_v = l.read(self.tensor(*gate))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_gated(
-                    l.f(),
-                    x_v,
-                    gate_v,
-                    weight_v,
-                    *head_dim,
-                    *eps,
-                    matches!(act, poem_ir::GateActivation::Sigmoid),
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
-            Elemwise::RmsnormGatedBy {
-                x,
-                gate,
-                weight,
-                heads,
-                eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let gate_v = l.read(self.tensor(*gate))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_gated_by(
-                    l.f(),
-                    x_v,
-                    gate_v,
-                    weight_v,
-                    *heads,
-                    *eps,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -1230,6 +1157,70 @@ impl Run<'_> {
                 l.land(self.tensor(n.y), z)?;
             }
             Ok(())
+        })
+    }
+
+    pub(super) fn rmsnorm_gated_op(
+        &self,
+        m: &poem_ir::RmsnormGatedMatch,
+    ) -> Result<(), kernels_xla::Error> {
+        let sigmoid = matches!(m.act, poem_ir::GateActivation::Sigmoid);
+        let Some(weight) = m.weight else {
+            return crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let gate_v = l.read(self.tensor(m.gate))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::rmsnorm_gated_unscaled(
+                    l.f(),
+                    x_v,
+                    gate_v,
+                    m.head_dim,
+                    m.eps,
+                    sigmoid,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            });
+        };
+        let x_t = self.tensor(m.x);
+        if sigmoid
+            && x_t.dtype == poem_ir::Dtype::F32
+            && m.head_dim > 0
+            && x_t.width.is_multiple_of(m.head_dim)
+        {
+            return crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(x_t)?;
+                let gate_v = l.read(self.tensor(m.gate))?;
+                let weight_v = l.read(self.tensor(weight))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::rmsnorm_gated_by(
+                    l.f(),
+                    x_v,
+                    gate_v,
+                    weight_v,
+                    x_t.width / m.head_dim,
+                    m.eps,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            });
+        }
+        crate::lower::lower(self.ctx(), |l| {
+            let x_v = l.read(x_t)?;
+            let gate_v = l.read(self.tensor(m.gate))?;
+            let weight_v = l.read(self.tensor(weight))?;
+            let o_y = self.tensor(m.y);
+            let v = elemwise::norm::rmsnorm_gated(
+                l.f(),
+                x_v,
+                gate_v,
+                weight_v,
+                m.head_dim,
+                m.eps,
+                sigmoid,
+                o_y.landing(),
+            )?;
+            l.land(o_y, v)
         })
     }
 

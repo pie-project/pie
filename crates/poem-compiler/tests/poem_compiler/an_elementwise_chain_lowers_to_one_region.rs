@@ -231,14 +231,7 @@ fn an_op_no_region_lowers_ends_the_chain() {
     let t = trace(|p| {
         let a = elemwise::silu(&p.rows("x", WIDTH));
         let b = elemwise::mul(&a, &p.rows("g", WIDTH));
-        let c = elemwise::rmsnorm_gated(
-            &b,
-            &p.rows("gate", WIDTH),
-            Some(&p.weight("gw", [WIDTH])),
-            WIDTH as u32,
-            1e-6,
-            poem_ir::GateActivation::Silu,
-        );
+        let c = poem::ops::linear::matmul(&b, &p.weight("w", [WIDTH, WIDTH]));
         let d = elemwise::tanh(&c);
         let _ = elemwise::add(&d, &p.rows("z", WIDTH));
     });
@@ -247,7 +240,7 @@ fn an_op_no_region_lowers_ends_the_chain() {
     assert_eq!(
         spans,
         [vec![0, 1], vec![3, 4]],
-        "rmsnorm_gated has no region form"
+        "linear.matmul has no region form"
     );
 }
 

@@ -128,8 +128,6 @@ fn heads(name: &str) -> Option<Heads> {
     Some(match name {
         "elemwise.act" | "elemwise.rope_axes" | "gather.rows" | "gather.pack_rows"
         | "gather.unpack_rows" => Heads::of(&["x"], &[]),
-        "elemwise.rmsnorm_gated" => Heads::of(&["x", "gate"], &[]),
-        "elemwise.rmsnorm_gated_by" => Heads::of(&["x", "gate"], &["heads"]),
         // q, and k where the rotation turns one.
         "elemwise.rope" => Heads::of(&["q", "k"], &[]),
         "gather.split_qkv" => Heads::of(&["packed"], &["q_width", "kv_width"]),

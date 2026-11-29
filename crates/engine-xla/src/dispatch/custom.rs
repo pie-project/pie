@@ -1187,6 +1187,12 @@ impl DispatchFused for Run<'_> {
             self.layernorm_op(&m).map_err(crate::error::kernel)?;
             return Ok(true);
         }
+        // Standalone RmsnormGated
+        if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes) {
+            self.ctx().scope("fused.rmsnorm_gated");
+            self.rmsnorm_gated_op(&m).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
         // Standalone NormGate
         if let Some(m) = poem_ir::decode_norm_gate(nodes) {
             self.ctx().scope("fused.norm_gate");

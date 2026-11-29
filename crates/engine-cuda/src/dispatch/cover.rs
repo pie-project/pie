@@ -2224,6 +2224,17 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.rmsnorm_gated" => {
+                if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.rmsnorm_gated_op(&m))
+                    } else {
+                        self.rmsnorm_gated_op(&m)
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.norm_gate" => {
                 if let Some(m) = poem_ir::decode_norm_gate(nodes) {
                     if self.lane_shaped(m.y) {
