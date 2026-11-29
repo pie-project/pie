@@ -79,6 +79,9 @@ pub struct Pipeline {
     /// than the run-ahead window are kept, the most a program runs ahead
     /// of what it reads.
     pub(crate) written: Mutex<std::collections::VecDeque<fire::WrittenFire>>,
+    /// The rows its fires read out so far, as submitted: what its request's
+    /// output limit has left ([`::engine::fire::Lane::rows_left`]).
+    pub(crate) read_out: std::sync::atomic::AtomicU64,
 }
 
 impl Pipeline {
@@ -98,6 +101,7 @@ impl Pipeline {
             reframed: std::sync::atomic::AtomicU64::new(0),
             active: AtomicBool::new(true),
             written: Mutex::new(std::collections::VecDeque::new()),
+            read_out: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
