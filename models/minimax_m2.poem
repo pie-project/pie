@@ -4,7 +4,7 @@
 # shared expert.
 
 load("//pie/codec.poem", "kept")
-load("//lib/blocks.poem", "attention")
+load("//lib/attn.poem", "Attention")
 load("//lib/norm.poem", "rmsnorm")
 
 def spoken(name):
@@ -46,27 +46,30 @@ DIMS = {
 }
 
 def minimax_layer(d, proj, experts, kv):
-    hidden, hd = d.hidden, d.head_dim
-    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
     s = struct(
-        attn_norm = weight([hidden]),
-        q = linear(hidden, q_width, proj),
-        k = linear(hidden, kv_width, proj),
-        v = linear(hidden, kv_width, proj),
-        o = linear(q_width, hidden, proj),
-        q_norm = weight([q_width]),
-        k_norm = weight([kv_width]),
-        mlp_norm = weight([hidden]),
-        router = linear(hidden, d.experts),
+        attn_norm = weight([d.hidden]),
+        attn = Attention(
+            d.hidden,
+            d.q_heads,
+            d.kv_heads,
+            d.head_dim,
+            proj,
+            kv,
+            d.theta,
+            eps = d.norm_eps,
+            rotary_dim = d.rotary_dim,
+            qk_norm = "width",
+        ),
+        mlp_norm = weight([d.hidden]),
+        router = linear(d.hidden, d.experts),
         bias = weight([d.experts], dtype.f32),
-        gate = expert_bank(d.experts, d.inter, hidden, experts),
-        up = expert_bank(d.experts, d.inter, hidden, experts),
-        down = expert_bank(d.experts, hidden, d.inter, experts),
-        kv = kv,
+        gate = expert_bank(d.experts, d.inter, d.hidden, experts),
+        up = expert_bank(d.experts, d.inter, d.hidden, experts),
+        down = expert_bank(d.experts, d.hidden, d.inter, experts),
     )
     def layer_fwd(s, y, inputs, m, positions):
         x = rmsnorm(y, s.attn_norm, m.eps)
-        o = attention(x, inputs, m, s, positions, rotary_dim = m.rotary_dim, qk_norm = "width")
+        o = s.attn(x, inputs, positions)
         y = ops.elemwise.residual_add(o, y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
         routes, weights = ops.linear.moe_route(
@@ -105,8 +108,8 @@ def check_kept(reads, m):
         if not kept(w.gate):
             fail("`{}`: MiniMax-M2 is released FP8 and exported NVFP4; this deployment reads its experts as {}".format(w.gate.name, w.gate.dtype))
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has("model.layers.0.block_sparse_moe.e_score_correction_bias"),
         states = {
@@ -127,12 +130,12 @@ LENSES = [
             ("model.norm.weight", "final_norm"),
             ("lm_head.weight", "head"),
             ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
+            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm"),
             ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
             ("model.layers.{l}.block_sparse_moe.gate.weight", "layers.{l}.router"),
             ("model.layers.{l}.block_sparse_moe.e_score_correction_bias", "layers.{l}.bias"),

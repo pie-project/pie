@@ -108,7 +108,6 @@ fn each_lane_the_facts_list_classifies_into_its_own_class() {
             ("denoise", "denoise", 8),
             ("image.in", "image.in", 8),
             ("image.out", "image.out", 8),
-            ("encode/decode", "text", 1),
         ];
         for (name, reading, rows) in lanes {
             // A denoise lane attends its canvas through the mask its inferlet
@@ -124,12 +123,18 @@ fn each_lane_the_facts_list_classifies_into_its_own_class() {
         assert_eq!(
             distinct.len(),
             seen.len(),
-            "{deployment}: two lanes share a class: {seen:?}"
+            "{deployment}: two readings share a class: {seen:?}"
         );
+        assert_eq!(seen.len(), 4, "{deployment}: four readings");
+        // Unified `Attn::Paged` classifies single-token AR decode under the
+        // same `text` reading class (runtime regime split handles decode vs prefill).
+        let decode_req = Request::new(1, false).switched("reading", "text");
+        let decode_class = classes
+            .class_of(plan.facts.word(&decode_req) & classes.mask)
+            .unwrap_or_else(|| panic!("{deployment}: `encode/decode` has no class"));
         assert_eq!(
-            seen.len(),
-            5,
-            "{deployment}: four readings and the AR decode step"
+            decode_class, seen[0].1,
+            "{deployment}: single-token AR decode shares the `text` class"
         );
     }
 }

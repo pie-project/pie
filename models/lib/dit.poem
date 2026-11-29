@@ -1,32 +1,35 @@
-# The pieces the diffusion transformers share: a projection and its bias,
-# laid out, read and run; an adaLN projection's slices reordered;
-# and attention over rows grouped by their own permutation and offsets.
+# Building blocks shared by diffusion transformers (DiT / VAE):
+# biased projections, two-layer embedders, adaLN slice reordering,
+# and ragged attention over packed sequence groups.
 
-def linear(out, in_, banks, bias = True):
-    """A projection from `in_` to `out` and, unless `bias` is off, its bias."""
-    return struct(
-        w = weight([out, in_], banks),
-        bias = weight([out]) if bias else None,
+def biased_linear(in_dim, out_dim, dt, bias = True):
+    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
+    s = struct(
+        w = linear(in_dim, out_dim, dt),
+        bias = weight([out_dim]) if bias else None,
     )
 
-def embedder(prefix, in_, dim, banks):
-    """A two-layer timestep (or caption) embedder from `in_` to `dim`."""
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+
+    return module(s, forward)
+
+def embedder(in_dim, dim, dt):
+    """Two-layer timestep or caption embedder `in_dim -> dim -> dim`."""
     return struct(
-        linear_1 = linear(dim, in_, banks),
-        linear_2 = linear(dim, dim, banks),
+        linear_1 = biased_linear(in_dim, dim, dt),
+        linear_2 = biased_linear(dim, dim, dt),
     )
 
-def biased(reads, w, stem):
-    """The projection `w` from `stem.weight`, and its bias (if any) from
-    `stem.bias`."""
-    reads.read(w.w, stem + ".weight")
-    if w.bias != None:
-        reads.read(w.bias, stem + ".bias")
+def read_biased(reads, proj, stem):
+    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
+    reads.read(proj.w, stem + ".weight")
+    if proj.bias != None:
+        reads.read(proj.bias, stem + ".bias")
 
 def adaln_order(slices):
-    """The order a layout takes an adaLN projection's `slices` slices in
-    from a checkpoint's: each (shift, scale) pair as (scale, shift), each
-    gate where it stands."""
+    """Reorder checkpoint `(shift, scale)` adaLN pairs into `(scale, shift)`."""
     return {
         2: [1, 0],
         3: [1, 0, 2],
@@ -35,19 +38,11 @@ def adaln_order(slices):
     }[slices]
 
 def reordered(e, order, width, axis = 0):
-    """`e`'s `width`-wide slices along `axis`, taken in `order`."""
+    """Concatenate `width`-wide slices of `e` along `axis` in `order`."""
     return concat(axis, [e.slice(axis, i * width, width) for i in order])
 
-def run_linear(w, x):
-    """`x` through the projection `w`, plus its bias if it has one."""
-    y = ops.linear.matmul(x, w.w)
-    if w.bias == None:
-        return y
-    return ops.elemwise.add_bias(w.bias, y)
-
 def chunks(x, widths):
-    """`x`'s rows cut into consecutive pieces of `widths`, the last one
-    whatever remains."""
+    """Split `x` into consecutive column slices of `widths` (last takes remainder)."""
     out = []
     for width in widths[:-1]:
         head, x = ops.gather.split_rows(x, width)
@@ -56,12 +51,11 @@ def chunks(x, widths):
     return out
 
 def norm_modulate(x, scale_shift, lanes, eps):
-    """`x` layer-normed without a gain, then scaled and shifted per lane."""
+    """Scale-free layer norm followed by per-lane affine modulation."""
     return ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(x, eps), scale_shift, lanes, "scale_shift")
 
 def attend(q, k, v, rows, over, head_dim, sm_scale, mask):
-    """`q`'s rows attending `k` and `v`'s, each side grouped by its own
-    `perm` and `csr`."""
+    """Ragged attention over rows grouped by `rows.{perm,csr}` and `over.{perm,csr}`."""
     o = ops.attn.ragged(
         ops.gather.pack_rows(q, rows.perm),
         ops.gather.pack_rows(k, over.perm),

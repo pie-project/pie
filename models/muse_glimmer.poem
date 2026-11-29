@@ -1,7 +1,8 @@
 # Muse Glimmer 30B, and its eight-layer miniature, which reads the first
 # eight layers of the whole model's checkpoint.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "SwiGLU")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_plus_one")
 
 ATEM = template("atem")
@@ -54,7 +55,7 @@ FULL = 1
 def glimmer_layer(l, d, proj, kv):
     hidden, hd, iw = d.hidden, d.head_dim, d.inter
     q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(hidden)
     s = struct(
         full = l % d.full_every == d.full_every - 1,
         q = linear(hidden, q_w, proj),
@@ -71,12 +72,7 @@ def glimmer_layer(l, d, proj, kv):
         pre_ffw_norm_eps = d.norm_eps,
         post_ffw_norm = weight([hidden]),
         post_ffw_norm_eps = d.post_norm_eps,
-        mlp = struct(
-            gate = linear(hidden, iw, proj),
-            up = linear(hidden, iw, proj),
-        ),
-        inter = iw,
-        down = linear(iw, hidden, proj),
+        mlp = SwiGLU(hidden, iw, proj),
         lora_a = lora_a,
         lora_b = lora_b,
     )
@@ -97,13 +93,11 @@ def glimmer_layer(l, d, proj, kv):
         a = ops.attn.attend(q, inputs, s.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = s.full)
 
         o = s.o_proj(ops.elemwise.gate_sigmoid_mul(a, s.gate(normed)))
-        o = corrected(normed, o, s, routes)
+        o = apply_lora(normed, o, s, routes)
 
         y = ops.elemwise.residual_add(rmsnorm_plus_one(o, s.post_attn_norm, s.post_attn_norm_eps), y)
         mlp_in = rmsnorm_plus_one(y, s.pre_ffw_norm, s.pre_ffw_norm_eps)
-        gate, up = s.mlp.gate(mlp_in), s.mlp.up(mlp_in)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up)
-        return ops.elemwise.residual_add(rmsnorm_plus_one(s.down(act), s.post_ffw_norm, s.post_ffw_norm_eps), y)
+        return ops.elemwise.residual_add(rmsnorm_plus_one(s.mlp(mlp_in), s.post_ffw_norm, s.post_ffw_norm_eps), y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):
@@ -127,10 +121,10 @@ def declare(id, deploy):
 # How a Muse Glimmer checkpoint is laid out: transformers' names, the text
 # model under `model.language_model.`, and mlx_lm's, under `language_model.model.`.
 
-def glimmer_lens(name, trunk, lm_head):
+def glimmer_checkpoint(name, trunk, lm_head):
     t = lambda leaf: trunk + leaf
     n = lambda leaf: t("layers.{l}." + leaf)
-    return lens(
+    return checkpoint(
         name,
         recognizes = lambda checkpoint: has(trunk + "embed_tokens.weight"),
         quantized = "read",
@@ -149,13 +143,13 @@ def glimmer_lens(name, trunk, lm_head):
             (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
             (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
             (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
-            (n("mlp.down_proj.weight"), "layers.{l}.down"),
+            (n("mlp.down_proj.weight"), "layers.{l}.mlp.down"),
         ],
     )
 
-LENSES = [
-    glimmer_lens("huggingface", "model.language_model.", "lm_head.weight"),
-    glimmer_lens("mlx_lm", "language_model.model.", "language_model.lm_head.weight"),
+CHECKPOINTS = [
+    glimmer_checkpoint("huggingface", "model.language_model.", "lm_head.weight"),
+    glimmer_checkpoint("mlx_lm", "language_model.model.", "language_model.lm_head.weight"),
 ]
 
 # The forward of Muse Glimmer: sandwich-normed gated attention over a sliding

@@ -130,6 +130,8 @@ pub(crate) struct DeferredLeaf {
     pub(crate) dtype: Option<Precision>,
     pub(crate) values: Option<Vec<f32>>,
     pub(crate) as_linear: bool,
+    #[allocative(skip)]
+    pub(crate) turn: Option<Box<crate::Turn>>,
 }
 
 starlark_simple_value!(DeferredLeaf);
@@ -155,6 +157,22 @@ fn deferred_leaf_methods(builder: &mut MethodsBuilder) {
         let mut aliased = this.clone();
         aliased.as_linear = true;
         Ok(aliased)
+    }
+
+    /// The weight is stored against inputs turned by `H·S`, the blockwise
+    /// Hadamard of `block` over the layout's `[1, width]` sign diagonal `signs`.
+    fn turned<'v>(
+        this: &DeferredLeaf,
+        #[starlark(require = pos)] signs: Value<'v>,
+        #[starlark(require = named)] block: u32,
+    ) -> anyhow::Result<DeferredLeaf> {
+        let mut out = this.clone();
+        out.turn = Some(Box::new(crate::Turn {
+            signs: crate::star::values::weight(signs)?,
+            block,
+            origin: crate::star::paths::origin(signs),
+        }));
+        Ok(out)
     }
 }
 
@@ -182,6 +200,7 @@ impl DeferredLeaf {
         Ok(Weight {
             shard: crate::Shard::Inferred,
             values: self.values.clone(),
+            turn: self.turn.clone(),
             ..Weight::at(name, shape, stated)
         })
     }
@@ -425,6 +444,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             dtype,
             values,
             as_linear: false,
+            turn: None,
         })
     }
 
@@ -451,6 +471,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             dtype,
             values,
             as_linear: false,
+            turn: None,
         })
     }
 
@@ -477,6 +498,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             dtype,
             values: None,
             as_linear: false,
+            turn: None,
         })
     }
 }

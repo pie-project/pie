@@ -291,7 +291,7 @@ def declare(id, deploy):
         predictor = stack(PREDICTOR, per_book),
         talker_head = linear(TALKER.hidden, CODES.talker),
         books_head = expert_bank(HEADS, CODES.book, PREDICTOR.hidden, per_book),
-        route = weight([codes, HEADS], values = route(codes)),
+        route = embed(codes, HEADS, values = route(codes)),
         codec = codec_decoder(),
     )
 
@@ -350,8 +350,8 @@ def read(reads, m):
     mapped(reads, m.predictor, under("talker.code_predictor.model.", STACK))
     read_codec(reads, m.codec)
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight"),
         extra = read,
@@ -518,7 +518,7 @@ def predict(arm, m):
     p = m.predictor
     y = m.codec_embed(arm.tokens())
     y = ops.elemwise.add(y, arm.input("seed", dtype.bf16, "row", p.hidden))
-    route = ops.gather.embed(arm.tokens(), m.route, m.codes)
+    route = m.route(arm.tokens())
     y = run_stack(arm, p, y)
     head, _ = ops.linear.moe_route(route, m.route.shape[1], 1, routing.softmax())
     logits = ops.linear.moe_matmul_select(y, m.books_head, head, 1)

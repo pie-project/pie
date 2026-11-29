@@ -9,8 +9,8 @@
 # 30B-A3B-2507's, so an import reads it as that unless told `--deployment
 # qwen3-coder-30b-a3b-...`.
 
-load("//lib/adapters.poem", "banks", "corrected")
-load("//lib/blocks.poem", "attention")
+load("//lib/attn.poem", "Attention")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/norm.poem", "rmsnorm")
 
@@ -99,30 +99,22 @@ DIMS = {
 RELEASED = [dtype.e4m3tile128a8, dtype.nvfp4, dtype.nvfp4a4]
 
 def qwen3_moe_layer(d, proj, experts, kv):
-    hidden, hd = d.hidden, d.head_dim
-    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(d.hidden)
     s = struct(
-        attn_norm = weight([hidden]),
-        q = linear(hidden, q_width, proj),
-        k = linear(hidden, kv_width, proj),
-        v = linear(hidden, kv_width, proj),
-        o = linear(q_width, hidden, proj),
-        q_norm = weight([hd]),
-        k_norm = weight([hd]),
-        mlp_norm = weight([hidden]),
-        router = linear(hidden, d.experts),
-        gate = expert_bank(d.experts, d.inter, hidden, experts),
-        up = expert_bank(d.experts, d.inter, hidden, experts),
-        down = expert_bank(d.experts, hidden, d.inter, experts),
-        kv = kv,
+        attn_norm = weight([d.hidden]),
+        attn = Attention(d.hidden, d.q_heads, d.kv_heads, d.head_dim, proj, kv, d.theta, eps = d.norm_eps, qk_norm = "head"),
+        mlp_norm = weight([d.hidden]),
+        router = linear(d.hidden, d.experts),
+        gate = expert_bank(d.experts, d.inter, d.hidden, experts),
+        up = expert_bank(d.experts, d.inter, d.hidden, experts),
+        down = expert_bank(d.experts, d.hidden, d.inter, experts),
         lora_a = lora_a,
         lora_b = lora_b,
     )
     def layer_fwd(s, y, inputs, m, positions, routes):
         x = rmsnorm(y, s.attn_norm, m.eps)
-        o = attention(x, inputs, m, s, positions, qk_norm = "head")
-        y = ops.elemwise.residual_add(corrected(x, o, s, routes), y)
+        o = s.attn(x, inputs, positions)
+        y = ops.elemwise.residual_add(apply_lora(x, o, s, routes), y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
         experts, weights = ops.linear.moe_route(s.router(x), m.experts, m.top_k, routing.softmax())
         gate = ops.linear.moe_matmul_select(x, s.gate, experts, m.top_k)
@@ -162,8 +154,8 @@ def declare(id, deploy):
 # recognized by its per-head q norm and its first expert, and checked against
 # its config.
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
         states = {
@@ -184,12 +176,12 @@ LENSES = [
             ("model.norm.weight", "final_norm"),
             ("lm_head.weight", "head"),
             ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
+            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm"),
             ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
             ("model.layers.{l}.mlp.gate.weight", "layers.{l}.router"),
             ("model.layers.{l}.mlp.experts.{e}.gate_proj.weight", "layers.{l}.gate"),

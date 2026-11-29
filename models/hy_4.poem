@@ -2,7 +2,7 @@
 # six-layer, sixteen-expert miniature.
 
 load("//pie/codec.poem", "kept", "stacked_bank", read_weight = "weight")
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
 load("//lib/hyper.poem", "collapse")
 load("//lib/mtp.poem", "draft")
 load("//lib/norm.poem", "rmsnorm")
@@ -189,7 +189,7 @@ def layer_fwd(w, carried, inputs, positions, hy, routes):
     x, post_mix, comb_mix = gate(streams, w.attn_mix, hy)
     x = rmsnorm(x, w.attn_norm, w.attn_norm_eps)
     o, selection = run_attention(x, inputs, positions, w.attn, selection)
-    o = corrected(x, o, w, routes)
+    o = apply_lora(x, o, w, routes)
     streams = ops.elemwise.hc_fold(o, streams, post_mix, comb_mix)
 
     x, post_mix, comb_mix = gate(streams, w.mlp_mix, hy)
@@ -274,7 +274,7 @@ def declare(id, deploy):
         )
 
     def layer(l):
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         keys = index_keys() if ranks(l) else None
         if l < d.dense_layers:
             iw = d.dense_inter
@@ -448,7 +448,7 @@ def moe(reads, f, at):
     read_weight(reads, f.shared.up, [at("mlp.shared_experts.up_proj.weight")], quantized = "read")
     read_weight(reads, f.shared.down, [at("mlp.shared_experts.down_proj.weight")], quantized = "read")
 
-LENSES = [lens("huggingface", extra = huggingface)]
+CHECKPOINTS = [checkpoint("huggingface", extra = huggingface)]
 
 # The forward of Hy4-preview: sublayers gated out of and folded back into
 # four hyper-connected streams; latent attention over the keys the last

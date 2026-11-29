@@ -458,14 +458,14 @@ def read(reads, m, mlx = False):
 # mlx_lm.convert's checkpoint: the release's names, each layer's experts
 # stacked (`switch_mlp.fc1` their up legs, `fc2` their down) and the
 # quantized weights' scales and biases beside them
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has("backbone.embeddings.weight") and not has("backbone.embeddings.scales"),
         extra = read,
         states = STATES,
     ),
-    lens(
+    checkpoint(
         "mlx_lm",
         recognizes = lambda checkpoint: has("backbone.embeddings.scales"),
         extra = lambda reads, m: read(reads, m, mlx = True),

@@ -1,7 +1,7 @@
 # Inkling and Inkling-Small, each with its miniature of seven layers and
 # eight experts, which reads a prefix of the whole model's checkpoint.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
 load("//lib/reads.poem", "flattened")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
@@ -141,7 +141,7 @@ def layer_fwd(w, y, inputs, m, geometry, plans, routes):
         log_scaling = log_scaling,
     )
     o = w.o_proj(a)
-    o = corrected(x, o, w, routes)
+    o = apply_lora(x, o, w, routes)
     o = conv(o, w.attn_conv, w.attn_state, inputs, m)
     y = ops.elemwise.residual_add(o, y)
 
@@ -159,7 +159,7 @@ def declare(id, deploy):
     kw = d.conv_width
 
     def layer(l):
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         if (l + 1) % d.global_every == 0:
             reading, kv_heads, extent = GLOBAL, d.global_kv_heads, d.global_extent
         else:
@@ -291,7 +291,7 @@ def huggingface(reads, m):
             src(n("mlp.shared_experts.shared_w2_weight")),
         ]))
 
-LENSES = [lens("huggingface", extra = huggingface)]
+CHECKPOINTS = [checkpoint("huggingface", extra = huggingface)]
 
 # The forward of Inkling: relative-biased attention, short convolutions
 # around it and the MLP, a dense or sink-routed MLP.

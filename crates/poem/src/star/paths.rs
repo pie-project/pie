@@ -152,7 +152,13 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                     }
                 });
                 match leaf.materialize(name) {
-                    Ok(w) => {
+                    Ok(mut w) => {
+                        if let Some(t) = w.turn.as_deref_mut() {
+                            match seen.get(&same(&t.signs, t.origin)) {
+                                Some(signs) => t.signs.name = signs.clone(),
+                                None => stray = Some(path.to_string()),
+                            }
+                        }
                         let wv = heap.alloc(WeightValue(w));
                         if matches!(leaf.kind, LeafKind::ExpertBank { .. }) && !leaf.as_linear {
                             wv

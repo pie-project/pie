@@ -1,0 +1,119 @@
+# Attention building blocks shared across decoder families:
+# standard grouped-query attention (`Attention`) and multi-head latent
+# attention (`mla_attend`, `mla_named`, `pool_boundaries`).
+
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+
+def Attention(
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dt,
+        kv,
+        theta,
+        eps = 1e-5,
+        rotary_dim = None,
+        qk_norm = None,
+        biased = False):
+    """Grouped-query attention over paged `kv` (`module(s, forward)`).
+
+    `biased`: adds per-projection `q_bias`, `k_bias`, `v_bias`.
+    `qk_norm`: `"head"` (per-head RMSNorm) or `"width"` (full-width RMSNorm).
+    `rotary_dim`: rotates only that many leading dims per head (default: full).
+    """
+    q_width = q_heads * head_dim
+    kv_width = kv_heads * head_dim
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    rotation = rotary.full() if rotary_dim == None else rotary.partial(rotary_dim)
+
+    fields = dict(
+        q = linear(hidden, q_width, dt),
+        k = linear(hidden, kv_width, dt),
+        v = linear(hidden, kv_width, dt),
+        o = linear(q_width, hidden, dt),
+        kv = kv,
+    )
+    if biased:
+        fields["q_bias"] = weight([q_width])
+        fields["k_bias"] = weight([kv_width])
+        fields["v_bias"] = weight([kv_width])
+    if qk_norm == "head":
+        fields["q_norm"] = weight([head_dim])
+        fields["k_norm"] = weight([head_dim])
+    elif qk_norm == "width":
+        fields["q_norm"] = weight([q_width])
+        fields["k_norm"] = weight([kv_width])
+
+    s = struct(**fields)
+
+    def forward(s, x, inputs, positions, scaling = None):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if biased:
+            q = ops.elemwise.add_bias(s.q_bias, q)
+            k = ops.elemwise.add_bias(s.k_bias, k)
+            v = ops.elemwise.add_bias(s.v_bias, v)
+        if qk_norm == "head":
+            q = rmsnorm_per_head(q, s.q_norm, head_dim, eps)
+            k = rmsnorm_per_head(k, s.k_norm, head_dim, eps)
+        elif qk_norm == "width":
+            q = rmsnorm(q, s.q_norm, eps)
+            k = rmsnorm(k, s.k_norm, eps)
+        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
+        ops.attn.kv_append(k, v, s.kv)
+        o = ops.attn.attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = True)
+        return s.o(o)
+
+    return module(s, forward)
+
+def mla_named(a, at):
+    """`a`'s MLA weights paired with checkpoint names produced by `at`."""
+    out = [
+        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
+        (a.q_a_norm, at("self_attn.q_a_layernorm.weight")),
+        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
+        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
+        (a.kv_a_norm, at("self_attn.kv_a_layernorm.weight")),
+        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
+    ]
+    if a.gate != None:
+        out.append((a.gate, at("self_attn.g_proj.weight")))
+    out.append((a.o_proj, at("self_attn.o_proj.weight")))
+    return out
+
+def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = False):
+    """Absorbed MLA attention over latent `a.kv` (or `selection`), out through `a.o_proj`."""
+    def arm(qn, qp, lane_inputs, sel):
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(lane_inputs, a.heads, a.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(qn, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+        scored = ops.attn.attend_mla(
+            q,
+            qp,
+            lane_inputs,
+            a.kv,
+            a.heads,
+            a.kv_lora_rank,
+            a.sm_scale,
+            selection = sel,
+            prefill_only = prefill_only,
+        )
+        return ops.attn.mla_absorb_out(scored, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+
+    if selection == None and not prefill_only:
+        one = fact.single_token()
+        pre = ~one
+        o = merge([
+            arm(q_nope.on(one), q_pe.on(one), inputs.on(one), None),
+            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre), None),
+        ])
+    else:
+        o = arm(q_nope, q_pe, inputs, selection)
+    if a.gate != None:
+        o = ops.elemwise.gate_sigmoid_mul(o, a.gate(x))
+    return a.o_proj(o)
+
+def pool_boundaries(positions, row_valid, ratio):
+    """Boundary positions, requests, and RoPE positions for a `ratio`-compressed key pool."""
+    return ops.attn.pool_boundary(positions, row_valid, ratio)

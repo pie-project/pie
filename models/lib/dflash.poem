@@ -1,17 +1,5 @@
-# The weights of a DFlash block drafter: a few transformer blocks that draft
-# a block of tokens at once from taps of the trunk's residual stream.
-#
-# A head states the drafter's shape: `taps` (the trunk layers it reads),
-# `windows` (one per block, `None` attending the whole block both
-# ways), whether a windowed block also reads its own block both ways
-# (`bidirectional`), its attention and MLP widths, the `block` it drafts and the
-# `mask_token` that fills it, an optional dynamic `conv` around each block's
-# branches, and its `readout`: "argmax", or a `selector` or `markov` walk
-# over the top candidates.
-#
-# Its weights state no cuts: a package that drafts with it leaves them to the
-# compiler, which cuts the blocks' q, k, v, biases, gate and up by their heads
-# and channels and their output and down projections by their rows.
+# DFlash block drafter: transformer blocks that draft a block of tokens at once
+# from tapped trunk residual layers.
 
 load("//lib/reads.poem", "flattened")
 load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
@@ -54,30 +42,25 @@ def selector(rank, top_k):
 def markov(rank, top_k):
     return struct(kind = "markov", rank = rank, top_k = top_k)
 
-def declare(head, prefix, hidden, vocab, norm_eps, w, dense, kv, blocks_w = None):
-    """The drafter `head` describes, its weights under `prefix`, over a
-    trunk of `hidden` and `vocab` whose norms take `norm_eps`, its banks
-    stored as `w` (its blocks' projections as `blocks_w`, when given) and its
-    vectors as `dense`, each block's keys and values a state of `kv`."""
+def declare(head, hidden, vocab, norm_eps, w, kv, blocks_w = None):
+    """Declare DFlash drafter weights and KV states."""
     bw = blocks_w if blocks_w != None else w
     dq, dkv, hd = head.q_heads, head.kv_heads, head.head_dim
     inter = head.inter
 
-    def conv(l, which):
+    def dyn_conv():
         c = head.conv
         if c == None:
             return None
         return struct(
             base = weight([2 * c.taps, hidden]),
-            proj = weight([2 * c.taps * (hidden // c.group), hidden],
-                w,
-            ),
+            proj = linear(hidden, 2 * c.taps * (hidden // c.group), w),
             taps = c.taps,
             group = c.group,
         )
 
-    def block(l, window):
-        bias = lambda s, width: weight([width]) if head.attn_bias else None
+    def block(window):
+        bias = lambda width: weight([width]) if head.attn_bias else None
         return struct(
             mixer_norm = weight([hidden]),
             mixer_norm_eps = norm_eps,
@@ -88,61 +71,58 @@ def declare(head, prefix, hidden, vocab, norm_eps, w, dense, kv, blocks_w = None
                 rotary_dim = hd,
                 theta = head.theta,
                 sm_scale = f32(1.0 / f32(sqrt(hd))),
-                q_proj = weight([dq * hd, hidden], bw),
-                k_proj = weight([dkv * hd, hidden], bw),
-                v_proj = weight([dkv * hd, hidden], bw),
-                o_proj = weight([hidden, dq * hd], bw),
+                q_proj = linear(hidden, dq * hd, bw),
+                k_proj = linear(hidden, dkv * hd, bw),
+                v_proj = linear(hidden, dkv * hd, bw),
+                o_proj = linear(dq * hd, hidden, bw),
                 q_norm = weight([hd]),
                 q_norm_eps = norm_eps,
                 k_norm = weight([hd]),
                 k_norm_eps = norm_eps,
-                q_bias = bias("q_bias", dq * hd),
-                k_bias = bias("k_bias", dkv * hd),
-                v_bias = bias("v_bias", dkv * hd),
-                o_bias = bias("o_bias", hidden),
+                q_bias = bias(dq * hd),
+                k_bias = bias(dkv * hd),
+                v_bias = bias(dkv * hd),
+                o_bias = bias(hidden),
                 kv = state([tokens, 2, dkv, hd], kv),
             ),
             mlp_norm = weight([hidden]),
             mlp_norm_eps = norm_eps,
             mlp = struct(
-                gate = weight([inter, hidden], bw),
-                up = weight([inter, hidden], bw),
-                down = weight([hidden, inter], bw),
+                gate = linear(hidden, inter, bw),
+                up = linear(hidden, inter, bw),
+                down = linear(inter, hidden, bw),
                 inter = inter,
             ),
             window = window,
-            attn_conv = conv(l, "attention_conv"),
-            mlp_conv = conv(l, "mlp_conv"),
+            attn_conv = dyn_conv(),
+            mlp_conv = dyn_conv(),
         )
 
-    codebook = lambda s, rank: weight([vocab, rank])
     readout = head.readout
     if readout == "argmax":
         chooser = None
     elif readout.kind == "selector":
         chooser = struct(
             kind = "selector",
-            hidden_projection = weight([readout.rank, hidden],
-                w,
-            ),
-            pred = codebook("candidate_selector.predecessor_codebook", readout.rank),
-            succ = codebook("candidate_selector.successor_codebook", readout.rank),
+            hidden_projection = linear(hidden, readout.rank, w),
+            pred = weight([vocab, readout.rank]),
+            succ = weight([vocab, readout.rank]),
             top_k = readout.top_k,
         )
     else:
         chooser = struct(
             kind = "markov",
             hidden_projection = None,
-            pred = codebook("markov_w1", readout.rank),
-            succ = codebook("markov_w2", readout.rank),
+            pred = weight([vocab, readout.rank]),
+            succ = weight([vocab, readout.rank]),
             top_k = readout.top_k,
         )
     return struct(
         taps = head.taps,
-        fc = [weight([hidden, hidden], w) for i in range(len(head.taps))],
+        fc = [linear(hidden, hidden, w) for _ in range(len(head.taps))],
         hidden_norm = weight([hidden]),
         hidden_norm_eps = norm_eps,
-        blocks = [block(l, window) for l, window in enumerate(head.windows)],
+        blocks = [block(window) for window in head.windows],
         norm = weight([hidden]),
         norm_eps = norm_eps,
         block = head.block,
@@ -152,11 +132,8 @@ def declare(head, prefix, hidden, vocab, norm_eps, w, dense, kv, blocks_w = None
         bidirectional = head.bidirectional,
     )
 
-# How a DFlash drafter is read from a checkpoint it was imported into: under
-# `aux.`, as the drafter's own release spells it. `norm(name)` reads one of
-# its norms as the trunk's checkpoint states norms.
-
 def bind_aux(d, reads, norm):
+    """Read DFlash weights from `aux.` checkpoint namespace."""
     reads.read_expr(d.hidden_norm, norm("aux.hidden_norm.weight"))
     span = d.fc[0].shape[1]
     for i, bank in enumerate(d.fc):
@@ -195,32 +172,24 @@ def bind_aux(d, reads, norm):
         reads.read(sel.pred, "aux.markov_head.markov_w1.weight")
         reads.read(sel.succ, "aux.markov_head.markov_w2.weight")
 
-# The forward of a DFlash block drafter: it reads the trunk's tapped residual
-# stream into its blocks' kv, then drafts a masked block of rows through
-# them, its proposals read out of the trunk's own head.
-
 def block_rows(d):
+    _ = d
     return switch_is("block_draft", "on")
 
 def tap(d, layer, y, fused):
-    """`fused`, with the trunk's residual `y` after `layer` added if the
-    drafter taps it."""
+    """Accumulate tapped trunk residual `y` after `layer` into `fused`."""
     if layer not in d.taps:
         return fused
-    part = ops.linear.matmul(y, d.fc[d.taps.index(layer)])
-    if fused == None:
-        return part
-    return ops.elemwise.residual_add(part, fused)
+    part = d.fc[d.taps.index(layer)](y)
+    return part if fused == None else ops.elemwise.residual_add(part, fused)
 
 def biased(x, bias):
-    if bias == None:
-        return x
-    return ops.elemwise.add_bias(bias, x)
+    return x if bias == None else ops.elemwise.add_bias(bias, x)
 
 def conv_prepare(x, c):
     if c == None:
         return x, None
-    coeff = ops.linear.matmul(x, c.proj)
+    coeff = c.proj(x)
     return ops.ssm.dyn_conv(x, coeff, c.base, 0, c.taps, c.group), coeff
 
 def conv_finish(y, c, coeff):
@@ -229,15 +198,14 @@ def conv_finish(y, c, coeff):
     return ops.ssm.dyn_conv(y, coeff, c.base, 1, c.taps, c.group)
 
 def arm(d, inputs, fused, h_block, block_draft):
-    """The drafted block's hidden rows, from the trunk's `fused` taps and
-    the block's embedded `h_block`."""
+    """Draft block hidden states from trunk `fused` taps and embedded `h_block`."""
     h_ctx = rmsnorm_plus_one(fused, d.hidden_norm, d.hidden_norm_eps)
     ctx_positions = inputs.positions().on(~block_draft)
     for b in d.blocks:
         a = b.attn
         hd = a.head_dim
-        k = biased(ops.linear.matmul(h_ctx, a.k_proj), a.k_bias)
-        v = biased(ops.linear.matmul(h_ctx, a.v_proj), a.v_bias)
+        k = biased(a.k_proj(h_ctx), a.k_bias)
+        v = biased(a.v_proj(h_ctx), a.v_bias)
         k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
         k = ops.elemwise.rope(k, ctx_positions, hd, a.theta, rotary.partial(a.rotary_dim))
         ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
@@ -251,35 +219,26 @@ def arm(d, inputs, fused, h_block, block_draft):
         plan = ops.attn.plan(input_block, a.q_heads, a.kv_heads, hd, b.window)
         x = rmsnorm_plus_one(h, b.mixer_norm, b.mixer_norm_eps)
         x, attn_coeff = conv_prepare(x, b.attn_conv)
-        q = biased(ops.linear.matmul(x, a.q_proj), a.q_bias)
-        k = biased(ops.linear.matmul(x, a.k_proj), a.k_bias)
-        v = biased(ops.linear.matmul(x, a.v_proj), a.v_bias)
+        q = biased(a.q_proj(x), a.q_bias)
+        k = biased(a.k_proj(x), a.k_bias)
+        v = biased(a.v_proj(x), a.v_bias)
         q = rmsnorm_per_head_plus_one(q, a.q_norm, hd, a.q_norm_eps)
         k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
         q, k = ops.elemwise.rope(q, block_positions, hd, a.theta, rotary.partial(a.rotary_dim), k = k)
         ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
         causal = b.window != None and not d.bidirectional
         o = ops.attn.paged(q, plan, inputs.kv(a.kv), b.window, hd, a.kv_heads, a.sm_scale, causal = causal)
-        o = biased(ops.linear.matmul(o, a.o_proj), a.o_bias)
-        o = conv_finish(o, b.attn_conv, attn_coeff)
+        o = conv_finish(biased(a.o_proj(o), a.o_bias), b.attn_conv, attn_coeff)
         h = ops.elemwise.residual_add(o, h)
 
         x = rmsnorm_plus_one(h, b.mlp_norm, b.mlp_norm_eps)
         x, mlp_coeff = conv_prepare(x, b.mlp_conv)
-        f = ops.linear.matmul(
-            ops.linear.glu(ops.linear.matmul(x, b.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, b.mlp.up)),
-            b.mlp.down,
-        )
-        f = conv_finish(f, b.mlp_conv, mlp_coeff)
-        h = ops.elemwise.residual_add(f, h)
+        f = b.mlp.down(ops.linear.glu(b.mlp.gate(x), gating.swiglu(), up = b.mlp.up(x)))
+        h = ops.elemwise.residual_add(conv_finish(f, b.mlp_conv, mlp_coeff), h)
     return rmsnorm_plus_one(h, d.norm, d.norm_eps)
 
 def plant_readout(d, logits, inputs, read, block_draft):
-    """States the drafter on the trace and plants its proposals: the block's
-    logits, and the tokens drafted from them. `read` is the hidden state at
-    the readout rows `logits` were taken from: a fire may read out fewer of a
-    block's rows than it drafts (the verify width), and the selector walks
-    exactly the rows it has logits for."""
+    """Declare block drafter metadata and emit drafted logits and tokens."""
     block_drafter(
         logits,
         rows = d.block,
@@ -292,7 +251,7 @@ def plant_readout(d, logits, inputs, read, block_draft):
     if sel != None:
         unary, cand = ops.sampling.top_k(dlogits, sel.top_k)
         hb = read.on(block_draft)
-        hp = ops.linear.matmul(hb, sel.hidden_projection) if sel.hidden_projection != None else None
+        hp = sel.hidden_projection(hb) if sel.hidden_projection != None else None
         toks = ops.gather.gather_rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
         picks = ops.sampling.selector_walk(cand, unary, hp, toks, sel.pred, sel.succ, d.proposals_from)
     else:

@@ -38,7 +38,7 @@ def forward(m, inputs):
         o = ops.linear.lora_correct(x.on(adapted), w.lora_a, w.lora_b, routes, o.on(adapted))
         y = ops.elemwise.residual_add(o, y)
         x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
-        f = ops.linear.matmul(ops.linear.glu(ops.linear.matmul(x, w.gate), gating.swiglu(), up = ops.linear.matmul(x, w.up)), w.down)
+        f = ops.linear.matmul(ops.linear.glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
         return ops.elemwise.residual_add(f, y)
 
     y = inputs.fold_layers(m.layers, y, block)
@@ -49,15 +49,16 @@ def forward(m, inputs):
     output("logits", logits)
 
 def attention_by_hand(x, inputs, m, plan, mask, positions, scaling, w):
-    pages = inputs.kv(w.kv)
+    a = w.attn
+    pages = inputs.kv(a.kv)
     d = m.head_dim
-    q, k, v = ops.linear.matmul(x, w.q), ops.linear.matmul(x, w.k), ops.linear.matmul(x, w.v)
+    q, k, v = ops.linear.matmul(x, a.q), ops.linear.matmul(x, a.k), ops.linear.matmul(x, a.v)
     q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k, scaling = scaling)
-    ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
+    ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
 
     o = ops.attn.paged(q, plan, pages, None, d, m.kv_heads, m.sm_scale, mask = mask)
-    ops.attn.capture_scores(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, observe = 32)
-    return ops.linear.matmul(o, w.o)
+    ops.attn.capture_scores(q, inputs, a.kv, m.q_heads, m.kv_heads, d, m.sm_scale, observe = 32)
+    return ops.linear.matmul(o, a.o)
 "#;
 
 #[test]

@@ -1,7 +1,7 @@
 # Wan 2.2 TI2V 5B (its UMT5 text encoder and its VAE with it), and two
 # miniatures of its denoiser alone.
 
-load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "embedder", "norm_modulate", "reordered", "run_linear", dit_linear = "linear")
+load("//lib/dit.poem", "adaln_order", "attend", "biased_linear", "chunks", "embedder", "norm_modulate", "read_biased", "reordered")
 load("//lib/norm.poem", "rmsnorm")
 
 RAW = template("raw", stop = ["</s>"])
@@ -84,30 +84,29 @@ DIMS = {
 
 def block(d, banks):
     dim = d.dim
-    gain = lambda s: weight([dim])
     s = struct(
         table = weight([MOD_SLICES * dim], dtype.f32),
         self_attn = struct(
-            q = dit_linear(dim, dim, banks),
-            k = dit_linear(dim, dim, banks),
-            v = dit_linear(dim, dim, banks),
-            norm_q = gain("self.norm_q"),
-            norm_k = gain("self.norm_k"),
-            out = dit_linear(dim, dim, banks),
+            q = biased_linear(dim, dim, banks),
+            k = biased_linear(dim, dim, banks),
+            v = biased_linear(dim, dim, banks),
+            norm_q = weight([dim]),
+            norm_k = weight([dim]),
+            out = biased_linear(dim, dim, banks),
         ),
-        norm2 = gain("norm2"),
-        norm2_bias = gain("norm2.bias"),
+        norm2 = weight([dim]),
+        norm2_bias = weight([dim]),
         cross = struct(
-            q = dit_linear(dim, dim, banks),
-            k = dit_linear(dim, dim, banks),
-            v = dit_linear(dim, dim, banks),
-            norm_q = gain("cross.norm_q"),
-            norm_k = gain("cross.norm_k"),
-            out = dit_linear(dim, dim, banks),
+            q = biased_linear(dim, dim, banks),
+            k = biased_linear(dim, dim, banks),
+            v = biased_linear(dim, dim, banks),
+            norm_q = weight([dim]),
+            norm_k = weight([dim]),
+            out = biased_linear(dim, dim, banks),
         ),
         ffn = struct(
-            up = dit_linear(d.ffn, dim, banks),
-            down = dit_linear(dim, d.ffn, banks),
+            up = biased_linear(dim, d.ffn, banks),
+            down = biased_linear(d.ffn, dim, banks),
         ),
     )
     def block_fwd(s, x, c, e, d, vg, cg):
@@ -117,7 +116,7 @@ def block(d, banks):
 
         h = norm_modulate(x, attn_ss, vg.lanes, NORM_EPS)
         a = s.self_attn
-        q, k, v = run_linear(a.q, h), run_linear(a.k, h), run_linear(a.v, h)
+        q, k, v = a.q(h), a.k(h), a.v(h)
 
         def turn(x, gain):
             return ops.elemwise.rope_axes(
@@ -141,17 +140,17 @@ def block(d, banks):
             group_block_diagonal(),
         )
         o = ops.gather.unpack_rows(o, vg.perm)
-        x = ops.elemwise.gated_residual_add(x, attn_gate, run_linear(s.self_attn.out, o), vg.lanes)
+        x = ops.elemwise.gated_residual_add(x, attn_gate, s.self_attn.out(o), vg.lanes)
 
         hc = ops.elemwise.layernorm(x, s.norm2, s.norm2_bias, NORM_EPS)
-        cq = rmsnorm(run_linear(s.cross.q, hc), s.cross.norm_q, NORM_EPS)
-        ck, cv = run_linear(s.cross.k, c), run_linear(s.cross.v, c)
+        cq = rmsnorm(s.cross.q(hc), s.cross.norm_q, NORM_EPS)
+        ck, cv = s.cross.k(c), s.cross.v(c)
         ck = rmsnorm(ck, s.cross.norm_k, NORM_EPS)
         ca = attend(cq, ck, cv, vg, cg, hd, d.sm_scale, group_block_diagonal())
-        x = ops.elemwise.residual_add(run_linear(s.cross.out, ca), x)
+        x = ops.elemwise.residual_add(s.cross.out(ca), x)
 
         hf = norm_modulate(x, ffn_ss, vg.lanes, NORM_EPS)
-        f = run_linear(s.ffn.down, ops.elemwise.gelu(run_linear(s.ffn.up, hf), True))
+        f = s.ffn.down(ops.elemwise.gelu(s.ffn.up(hf), True))
         return ops.elemwise.gated_residual_add(x, ffn_gate, f, vg.lanes)
     return module(s, block_fwd)
 
@@ -228,15 +227,15 @@ def resnet(c_in, c_out, plane, banks):
 def mid_attention(top, banks):
     s = struct(
         norm = weight([top]),
-        qkv = dit_linear(3 * top, top, banks),
-        proj = dit_linear(top, top, banks),
+        qkv = biased_linear(top, 3 * top, banks),
+        proj = biased_linear(top, top, banks),
     )
     def mid_attn_fwd(s, x, g):
         width = s.proj.w.shape[0]
         h = rmsnorm(x, s.norm, VAE_EPS)
-        q, k, v = ops.gather.split_qkv(run_linear(s.qkv, h), width, width)
+        q, k, v = ops.gather.split_qkv(s.qkv(h), width, width)
         o = ops.attn.voxel_over(q, k, v, g, segment(frames = 1), f32(1.0 / f32(sqrt(width))))
-        return ops.elemwise.add(x, run_linear(s.proj, o))
+        return ops.elemwise.add(x, s.proj(o))
     return module(s, mid_attn_fwd)
 
 # The latent's per-channel statistics the VAE's diffusers config states and
@@ -367,14 +366,14 @@ def declare(id, deploy):
         dims = d,
         rope_axes = ROPE_AXES,
         dit = struct(
-            patch_embed = dit_linear(dim, d.patch, banks),
-            text_embed = embedder("dit.text_embed", d.text_dim, dim, banks),
-            time_embed = embedder("dit.time_embed", d.freq_dim, dim, banks),
-            time_proj = dit_linear(MOD_SLICES * dim, dim, banks),
-            head_proj = dit_linear(HEAD_SLICES * dim, dim, banks),
+            patch_embed = biased_linear(d.patch, dim, banks),
+            text_embed = embedder(d.text_dim, dim, banks),
+            time_embed = embedder(d.freq_dim, dim, banks),
+            time_proj = biased_linear(dim, MOD_SLICES * dim, banks),
+            head_proj = biased_linear(dim, HEAD_SLICES * dim, banks),
             blocks = [block(d, banks) for _ in range(d.layers)],
             head_table = weight([HEAD_SLICES * dim], dtype.f32),
-            proj_out = dit_linear(d.patch, dim, banks),
+            proj_out = biased_linear(dim, d.patch, banks),
         ),
         te = text_encoder(banks) if whole else None,
         vae = vae(dtype.bf16) if whole else None,
@@ -400,11 +399,11 @@ def generative(m):
 DIFFUSERS = "a diffusers pipeline (`dit.`/`te.`/`vae.` prefixes)"
 BARE = "a bare transformer state_dict"
 
-def lenses(m):
+def checkpoints(m):
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [lens(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
+    out = [checkpoint(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
     if m.te == None and m.vae == None:
-        out.append(lens(
+        out.append(checkpoint(
             BARE,
             recognizes = lambda checkpoint: not pipeline(checkpoint),
             extra = lambda reads, m: read(reads, m, ""),
@@ -457,10 +456,10 @@ def dit(reads, m, d, prefix):
     reads.read(m.patch_embed.bias, at("patch_embedding.bias"))
 
     cond = lambda s: at("condition_embedder." + s)
-    biased(reads, m.text_embed.linear_1, cond("text_embedder.linear_1"))
-    biased(reads, m.text_embed.linear_2, cond("text_embedder.linear_2"))
-    biased(reads, m.time_embed.linear_1, cond("time_embedder.linear_1"))
-    biased(reads, m.time_embed.linear_2, cond("time_embedder.linear_2"))
+    read_biased(reads, m.text_embed.linear_1, cond("text_embedder.linear_1"))
+    read_biased(reads, m.text_embed.linear_2, cond("text_embedder.linear_2"))
+    read_biased(reads, m.time_embed.linear_1, cond("time_embedder.linear_1"))
+    read_biased(reads, m.time_embed.linear_2, cond("time_embedder.linear_2"))
     l2 = cond("time_embedder.linear_2")
     doubled = lambda e: concat(0, [e, e])
     reads.read_over(m.head_proj.w, l2 + ".weight", doubled)
@@ -483,26 +482,26 @@ def transformer_block(reads, b, stem):
     table(reads, b.table, n("scale_shift_table"), MOD_SLICES)
 
     a = b.self_attn
-    biased(reads, a.q, n("attn1.to_q"))
-    biased(reads, a.k, n("attn1.to_k"))
-    biased(reads, a.v, n("attn1.to_v"))
+    read_biased(reads, a.q, n("attn1.to_q"))
+    read_biased(reads, a.k, n("attn1.to_k"))
+    read_biased(reads, a.v, n("attn1.to_v"))
     reads.read(a.norm_q, n("attn1.norm_q.weight"))
     reads.read(a.norm_k, n("attn1.norm_k.weight"))
-    biased(reads, a.out, n("attn1.to_out.0"))
+    read_biased(reads, a.out, n("attn1.to_out.0"))
 
     reads.read(b.norm2, n("norm2.weight"))
     reads.read(b.norm2_bias, n("norm2.bias"))
 
     c = b.cross
-    biased(reads, c.q, n("attn2.to_q"))
-    biased(reads, c.k, n("attn2.to_k"))
-    biased(reads, c.v, n("attn2.to_v"))
+    read_biased(reads, c.q, n("attn2.to_q"))
+    read_biased(reads, c.k, n("attn2.to_k"))
+    read_biased(reads, c.v, n("attn2.to_v"))
     reads.read(c.norm_q, n("attn2.norm_q.weight"))
     reads.read(c.norm_k, n("attn2.norm_k.weight"))
-    biased(reads, c.out, n("attn2.to_out.0"))
+    read_biased(reads, c.out, n("attn2.to_out.0"))
 
-    biased(reads, b.ffn.up, n("ffn.net.0.proj"))
-    biased(reads, b.ffn.down, n("ffn.net.2"))
+    read_biased(reads, b.ffn.up, n("ffn.net.0.proj"))
+    read_biased(reads, b.ffn.down, n("ffn.net.2"))
 
 def read_text_encoder(reads, te):
     at = lambda tail: "te." + tail
@@ -657,20 +656,19 @@ def denoise(arm, m):
     cg = struct(perm = ctx.row_permutation(), csr = ctx.group_indptr())
 
     t = vid.input("timestep", dtype.f32, "lane", 1)
-    h_t = ops.elemwise.silu(run_linear(
-        dit.time_embed.linear_1,
+    h_t = ops.elemwise.silu(dit.time_embed.linear_1(
         ops.elemwise.sinusoid(t, d.freq_dim, T_MAX_PERIOD, True, 1.0),
     ))
-    temb = run_linear(dit.time_embed.linear_2, h_t)
-    proj = run_linear(dit.time_proj, ops.elemwise.silu(temb))
-    head_mod = ops.elemwise.add_bias(dit.head_table, run_linear(dit.head_proj, h_t))
+    temb = dit.time_embed.linear_2(h_t)
+    proj = dit.time_proj(ops.elemwise.silu(temb))
+    head_mod = ops.elemwise.add_bias(dit.head_table, dit.head_proj(h_t))
 
     c = ctx.input("context", dtype.bf16, "row", d.text_dim, rows = CONTEXT_LEN if m.te != None else None)
-    c = run_linear(dit.text_embed.linear_2, ops.elemwise.gelu(run_linear(dit.text_embed.linear_1, c), True))
+    c = dit.text_embed.linear_2(ops.elemwise.gelu(dit.text_embed.linear_1(c), True))
 
     grid, tgrid = vid.grid(), vid.token_grid(PATCH)
     latents = vid.input("latents", dtype.bf16, "voxel", d.channels)
-    x = run_linear(dit.patch_embed, ops.conv.patchify(latents, grid, PATCH, tgrid))
+    x = dit.patch_embed(ops.conv.patchify(latents, grid, PATCH, tgrid))
 
     def step(l, b, x):
         e = ops.elemwise.add_bias(b.table, ops.elemwise.copy(proj))
@@ -678,7 +676,7 @@ def denoise(arm, m):
 
     x = arm.fold_layers(dit.blocks, x, step)
     h = norm_modulate(x, head_mod, vg.lanes, NORM_EPS)
-    velocity = ops.conv.unpatchify(run_linear(dit.proj_out, h), tgrid, PATCH, grid)
+    velocity = ops.conv.unpatchify(dit.proj_out(h), tgrid, PATCH, grid)
     output("velocity", velocity)
     return velocity
 

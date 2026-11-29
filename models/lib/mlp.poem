@@ -1,0 +1,14 @@
+# Standard feed-forward building blocks.
+
+def SwiGLU(hidden, inter, dt):
+    """SwiGLU MLP (`gate`, `up`, `down`) as a self-contained `module(s, forward)`."""
+    s = struct(
+        gate = linear(hidden, inter, dt),
+        up = linear(hidden, inter, dt),
+        down = linear(inter, hidden, dt),
+    )
+
+    def forward(s, x):
+        return s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+
+    return module(s, forward)

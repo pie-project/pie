@@ -4,7 +4,7 @@
 # as a block-diffusion text model.
 
 load("//pie/codec.poem", "nvfp4_bank", read_fused = "fused")
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
 load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_head = "head", dflash_declare = "declare")
 load("//lib/media.poem", "budget_resize")
 load("//lib/reads.poem", "flattened")
@@ -347,8 +347,7 @@ def declare(id, deploy):
     kvs = {l: kv_state(glob if full_at(l) else sliding) for l in range(d.layers) if not shared_at(l)}
 
     def layer(l):
-        norm = lambda s, length: weight([length])
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         reading = GLOBAL if full_at(l) else SLIDING
         head_dim, row_heads = (sliding.head_dim, sliding.kv_heads) if reading == SLIDING else (glob.head_dim, glob.kv_heads)
         q_w = d.q_heads * head_dim
@@ -362,22 +361,22 @@ def declare(id, deploy):
                 q = linear(hidden, q_w, proj),
                 k = linear(hidden, kv_w, proj),
                 v = linear(hidden, kv_w, proj),
-                k_norm = norm("k_norm", head_dim),
+                k_norm = weight([head_dim]),
                 k_norm_eps = d.norm_eps,
             )
         moe = None
         if d.moe != None:
             mi = d.moe.inter
             moe = struct(
-                router_norm = norm("router_norm", hidden),
+                router_norm = weight([hidden]),
                 router_norm_eps = d.norm_eps,
                 router = linear(hidden, d.moe.experts, gate),
                 per_expert_scale = weight([d.moe.experts]),
-                pre_ffw_norm_2 = norm("pre_ffw_norm_2", hidden),
+                pre_ffw_norm_2 = weight([hidden]),
                 pre_ffw_norm_2_eps = d.norm_eps,
-                post_ffw_norm_1 = norm("post_ffw_norm_1", hidden),
+                post_ffw_norm_1 = weight([hidden]),
                 post_ffw_norm_1_eps = d.norm_eps,
-                post_ffw_norm_2 = norm("post_ffw_norm_2", hidden),
+                post_ffw_norm_2 = weight([hidden]),
                 post_ffw_norm_2_eps = d.norm_eps,
                 gate = expert_bank(d.moe.experts, mi, hidden, xw),
                 up = expert_bank(d.moe.experts, mi, hidden, xw),
@@ -389,20 +388,20 @@ def declare(id, deploy):
         return struct(
             attn = struct(
                 sm_scale = d.sm_scale,
-                q_norm = norm("q_norm", head_dim),
+                q_norm = weight([head_dim]),
                 q_norm_eps = d.norm_eps,
                 kv = kvs[owner(l)],
                 banks = attn_banks,
                 reading = reading,
             ),
             o_proj = linear(q_w, hidden, proj),
-            attn_norm = norm("attn_norm", hidden),
+            attn_norm = weight([hidden]),
             attn_norm_eps = d.norm_eps,
-            post_attn_norm = norm("post_attn_norm", hidden),
+            post_attn_norm = weight([hidden]),
             post_attn_norm_eps = d.norm_eps,
-            pre_ffw_norm = norm("pre_ffw_norm", hidden),
+            pre_ffw_norm = weight([hidden]),
             pre_ffw_norm_eps = d.norm_eps,
-            post_ffw_norm = norm("post_ffw_norm", hidden),
+            post_ffw_norm = weight([hidden]),
             post_ffw_norm_eps = d.norm_eps,
             gate = linear(hidden, iw, mlp_at),
             up = linear(hidden, iw, mlp_at),
@@ -420,36 +419,34 @@ def declare(id, deploy):
         th = t.hidden
         ti = t.inter
         head_dim = t.hidden // t.heads
-        vec1 = lambda s, length: weight([length])
 
-        def clip(s, in_dim, out_dim):
+        def clip(in_dim, out_dim):
             cs = struct(
                 bank = linear(in_dim, out_dim),
                 clip = struct(
-                    in_lo = vec1(s + "_in_lo", 1),
-                    in_hi = vec1(s + "_in_hi", 1),
-                    out_lo = vec1(s + "_out_lo", 1),
-                    out_hi = vec1(s + "_out_hi", 1),
+                    in_lo = weight([1]),
+                    in_hi = weight([1]),
+                    out_lo = weight([1]),
+                    out_hi = weight([1]),
                 ) if t.clipped else None,
             )
             return module(cs, lambda c, x: clipped(x, c))
 
-        def block(l):
-            b = lambda s: "block.{}.{}".format(l, s)
+        def block():
             bs = struct(
-                attn_norm = vec1(b("attn_norm"), th),
-                post_attn_norm = vec1(b("post_attn_norm"), th),
-                pre_ffw_norm = vec1(b("pre_ffw_norm"), th),
-                post_ffw_norm = vec1(b("post_ffw_norm"), th),
-                q = clip(b("q"), th, th),
-                k = clip(b("k"), th, th),
-                v = clip(b("v"), th, th),
-                o = clip(b("o"), th, th),
-                q_norm = vec1(b("q_norm"), head_dim),
-                k_norm = vec1(b("k_norm"), head_dim),
-                gate = clip(b("gate"), th, ti),
-                up = clip(b("up"), th, ti),
-                down = clip(b("down"), ti, th),
+                attn_norm = weight([th]),
+                post_attn_norm = weight([th]),
+                pre_ffw_norm = weight([th]),
+                post_ffw_norm = weight([th]),
+                q = clip(th, th),
+                k = clip(th, th),
+                v = clip(th, th),
+                o = clip(th, th),
+                q_norm = weight([head_dim]),
+                k_norm = weight([head_dim]),
+                gate = clip(th, ti),
+                up = clip(th, ti),
+                down = clip(ti, th),
             )
             return module(bs, tower_block_fwd)
 
@@ -467,9 +464,9 @@ def declare(id, deploy):
             sm_scale = t.sm_scale,
             patch_embed = linear(t.patch_width, th),
             pos_embed = weight([2 * t.positions, th]),
-            blocks = [block(l) for l in range(t.depth)],
+            blocks = [block() for _ in range(t.depth)],
             projection = linear(th, hidden, w),
-            std = struct(bias = vec1("std_bias", th), scale = vec1("std_scale", th)) if t.standardize else None,
+            std = struct(bias = weight([th]), scale = weight([th])) if t.standardize else None,
         )
         tower = module(tower_s, lambda t, inputs: run_tower(inputs, t))
 
@@ -480,17 +477,16 @@ def declare(id, deploy):
         q_w = d.q_heads * hd
         kv_w = glob.kv_heads * hd
         iw = d.inter
-        anorm = lambda s, length: weight([length])
         draft = struct(
             fc_embed = linear(hidden, hidden, w),
             fc_hidden = linear(hidden, hidden, w),
-            attn_norm = anorm("attn_norm", hidden),
-            post_attn_norm = anorm("post_attn_norm", hidden),
-            pre_ffw_norm = anorm("pre_ffw_norm", hidden),
-            post_ffw_norm = anorm("post_ffw_norm", hidden),
+            attn_norm = weight([hidden]),
+            post_attn_norm = weight([hidden]),
+            pre_ffw_norm = weight([hidden]),
+            post_ffw_norm = weight([hidden]),
             attn = struct(
                 sm_scale = d.sm_scale,
-                q_norm = anorm("q_norm", hd),
+                q_norm = weight([hd]),
                 q_norm_eps = d.norm_eps,
                 kv = kv_state(glob),
                 banks = struct(
@@ -498,7 +494,7 @@ def declare(id, deploy):
                     q = linear(hidden, q_w, w),
                     k = linear(hidden, kv_w, w),
                     v = linear(hidden, kv_w, w),
-                    k_norm = anorm("k_norm", hd),
+                    k_norm = weight([hd]),
                     k_norm_eps = d.norm_eps,
                 ),
                 reading = GLOBAL,
@@ -523,29 +519,28 @@ def declare(id, deploy):
         ah = ASSISTANT_HIDDEN
         iw = ASSISTANT_INTER
 
-        def assistant_layer(l, reading):
-            norm = lambda s, length: weight([length])
+        def assistant_layer(reading):
             hd = sliding.head_dim if reading == SLIDING else glob.head_dim
             q_w = d.q_heads * hd
             return struct(
                 attn = struct(
                     sm_scale = d.sm_scale,
-                    q_norm = norm("q_norm", hd),
+                    q_norm = weight([hd]),
                     q_norm_eps = d.norm_eps,
                     kv = kvs[last(reading == GLOBAL)],
                     banks = struct(shared = True, q_proj = linear(ah, q_w, w)),
                     reading = reading,
                 ),
                 o_proj = linear(q_w, ah, w),
-                attn_norm = norm("attn_norm", ah),
-                post_attn_norm = norm("post_attn_norm", ah),
-                pre_ffw_norm = norm("pre_ffw_norm", ah),
-                post_ffw_norm = norm("post_ffw_norm", ah),
+                attn_norm = weight([ah]),
+                post_attn_norm = weight([ah]),
+                pre_ffw_norm = weight([ah]),
+                post_ffw_norm = weight([ah]),
                 gate = linear(ah, iw, w),
                 up = linear(ah, iw, w),
                 inter = iw,
                 down = linear(iw, ah, w),
-                scalar = norm("scalar", 1),
+                scalar = weight([1]),
             )
 
         assistant = struct(
@@ -554,7 +549,7 @@ def declare(id, deploy):
             embed = embed(d.vocab, ah, w),
             norm = weight([ah]),
             norm_eps = d.norm_eps,
-            layers = [assistant_layer(l, r) for l, r in enumerate(ASSISTANT_READINGS)],
+            layers = [assistant_layer(r) for r in ASSISTANT_READINGS],
         )
 
     emb = embed(d.vocab, hidden, dense if self_cond else w)
@@ -606,7 +601,7 @@ def declare(id, deploy):
         draft = draft,
         assistant = assistant,
         self_cond = self_cond_block,
-        dflash = dflash_declare(DFLASH_26B_A4B, "aux", hidden, d.vocab, d.norm_eps, w, dense, kv = deploy.kv) if drafter == "dflash" else None,
+        dflash = dflash_declare(DFLASH_26B_A4B, hidden, d.vocab, d.norm_eps, w, deploy.kv) if drafter == "dflash" else None,
     )
 
 # How a Gemma 4 checkpoint is laid out: transformers', mlx_lm's and GGUF's
@@ -630,14 +625,14 @@ LAYOUTS = {
     ),
 }
 
-def lenses(m):
+def checkpoints(m):
     if m.self_cond != None:
-        return [lens("diffusion", map = [], extra = lambda reads, m: safetensors(reads, m, LAYOUTS["diffusion"]))]
+        return [checkpoint("diffusion", map = [], extra = lambda reads, m: safetensors(reads, m, LAYOUTS["diffusion"]))]
     arch = text_attribute("general.architecture") or ""
     return [
-        safetensors_lens(m, "transformers"),
-        safetensors_lens(m, "mlx_lm"),
-        lens(
+        safetensors_checkpoint(m, "transformers"),
+        safetensors_checkpoint(m, "mlx_lm"),
+        checkpoint(
             "gguf",
             map = [],
             recognizes = lambda checkpoint: text_attribute("general.architecture") != None,
@@ -646,9 +641,9 @@ def lenses(m):
         ),
     ]
 
-def safetensors_lens(m, name):
+def safetensors_checkpoint(m, name):
     layout = LAYOUTS[name]
-    return lens(
+    return checkpoint(
         name,
         map = [],
         recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight"),
@@ -1033,7 +1028,7 @@ def forward(m, inputs):
         else:
             normed, a, layer_routes = attend(l, w, y, all_rows)
         o = w.o_proj(a)
-        o = corrected(normed, o, w, layer_routes)
+        o = apply_lora(normed, o, w, layer_routes)
 
         y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, w.post_attn_norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)

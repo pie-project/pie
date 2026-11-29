@@ -3,7 +3,7 @@
 
 load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "adaln_order", "attend", "chunks", "norm_modulate", "reordered")
-load("//lib/qwen3_encoder.poem", "QWEN3_4B", "encoder", "qwen3_encode", "te_read")
+load("//lib/qwen3_encoder.poem", "QWEN3_4B", "Qwen3Encoder", "te_read")
 load("//lib/vae.poem", "conv_head", "convolve", "flux_vae", "read_conv", "vae_conv", "vae_decode", "vae_encode", "vae_read")
 load("//lib/norm.poem", "rmsnorm_per_head")
 
@@ -180,12 +180,11 @@ def embedder(d, banks):
     return module(s, lambda s, x: s.linear_2(ops.elemwise.silu(s.linear_1(x))))
 
 def vae_latent():
-    bn = lambda tail: weight([IN_CHANNELS])
     return struct(
-        bn_zero = bn("zero"),
-        bn_scale = bn("scale"),
-        bn_rscale = bn("rscale"),
-        bn_mean = bn("mean"),
+        bn_zero = weight([IN_CHANNELS]),
+        bn_scale = weight([IN_CHANNELS]),
+        bn_rscale = weight([IN_CHANNELS]),
+        bn_mean = weight([IN_CHANNELS]),
         quant_conv = vae_conv(VAE_CHANNELS, 2 * VAE_CHANNELS, 1),
         post_quant_conv = vae_conv(VAE_CHANNELS, VAE_CHANNELS, 1),
     )
@@ -199,7 +198,7 @@ def declare(id, deploy):
     klein = id == "flux2-klein-4b"
     text = TEXT[id]
     taps = text.taps
-    te = encoder(text.config, taps[-1], banks, dtype.bf16)
+    te = Qwen3Encoder(text.config, taps[-1], banks, dtype.bf16)
     te_context = [
         linear(text.config.hidden, dim, banks)
         for _ in range(len(taps))
@@ -290,11 +289,11 @@ DIFFUSERS = "a diffusers pipeline (`dit.`/`te.`/`vae.` prefixes)"
 BARE = "a bare transformer state_dict"
 BN_EPS = 1e-4
 
-def lenses(m):
+def checkpoints(m):
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [lens(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
+    out = [checkpoint(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
     if m.te == None and m.vae == None:
-        out.append(lens(
+        out.append(checkpoint(
             BARE,
             recognizes = lambda checkpoint: not pipeline(checkpoint),
             extra = lambda reads, m: read(reads, m, ""),
@@ -448,7 +447,7 @@ def text(arm, m):
         if last:
             output("hidden", total[0])
 
-    qwen3_encode(arm, m.te, tap)
+    m.te(arm, tap = tap)
 
 def adaln_double(mods, dim):
     a_ss, a_gate, m_ss, m_gate = chunks(mods, [2 * dim, dim, 2 * dim, dim])

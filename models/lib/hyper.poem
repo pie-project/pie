@@ -1,13 +1,10 @@
-# Manifold hyper-connections: the residual stream carried as several streams,
-# each sublayer reading its input out of them through a mix and folding its
-# output back; and the experts a following router is predicted to take.
+# Manifold hyper-connections (mHC): multi-stream residual mixing, folding,
+# collapse, and lookahead expert route prediction.
 
 load("//lib/norm.poem", "rmsnorm")
 
 def hyper(streams, norm_eps, gate_eps, alpha, sinkhorn, single_pass = False):
-    """The streams' shape and the constants their gates are computed with;
-    under `single_pass` each sublayer's input mix is the one the previous
-    sublayer predicted."""
+    """Hyper-connection stream geometry and Sinkhorn gate constants."""
     return struct(
         streams = streams,
         norm_eps = norm_eps,
@@ -17,10 +14,8 @@ def hyper(streams, norm_eps, gate_eps, alpha, sinkhorn, single_pass = False):
         single_pass = single_pass,
     )
 
-def mix(n, name, streams, hidden, dynamic = True):
-    """A sublayer's mix `name` over `streams` streams `hidden` wide: a
-    static `base` and `scale`, and with `dynamic` a projection of the
-    normed streams added to it."""
+def mix(streams, hidden, dynamic = True):
+    """Per-sublayer mix weights over `streams` streams `hidden` wide."""
     width = 2 * streams + streams * streams
     return struct(
         scale = weight([3], dtype.f32),
@@ -29,16 +24,14 @@ def mix(n, name, streams, hidden, dynamic = True):
     )
 
 def mixes(normed, mix, hy):
-    """`mix`'s per-row mixes of the `normed` streams: its dynamic
-    projection, or with none the leading rows of the streams."""
+    """Per-row mixes of `normed` streams (dynamic projection or leading slice)."""
     if mix.dynamic != None:
         return ops.elemwise.hc_project(normed, mix.dynamic, hy.streams)
     head, _ = ops.gather.split_rows(normed, mix.base.shape[0])
     return head
 
 def gate(streams, mix, hy):
-    """The sublayer input `mix` reads out of `streams`, and the post and
-    combine mixes its output is folded back with."""
+    """Sublayer input read from `streams` plus `(post, combine)` fold mixes."""
     normed = ops.elemwise.hc_rmsnorm_f32(streams, hy.norm_eps)
     return ops.elemwise.hc_gates(
         mixes(normed, mix, hy),
@@ -52,18 +45,15 @@ def gate(streams, mix, hy):
     )
 
 def collapse(streams, head, hy):
-    """The streams collapsed into one row through the mix `head`."""
+    """Collapse `streams` back to one hidden row through `head`."""
     normed = ops.elemwise.hc_rmsnorm_f32(streams, hy.norm_eps)
     mixed = ops.elemwise.hc_project(normed, head.dynamic, hy.streams)
     return ops.elemwise.hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
 
-# How many experts the next layer's router is predicted to take.
 PREDICT_K = 16
 
 def predict_route(streams, hy, mix, norm, norm_eps, router, bias, experts):
-    """The experts a following MLP's router is predicted to take: the
-    streams through its `mix` and `norm`, scored by its `router`."""
+    """Predict the next MLP layer's top experts from `streams`."""
     x, _, _ = gate(streams, mix, hy)
     x = rmsnorm(x, norm, norm_eps)
-    logits = ops.linear.matmul(x, router)
-    return ops.linear.moe_route(logits, experts, PREDICT_K, routing.predict(), bias = bias)[0]
+    return ops.linear.moe_route(router(x), experts, PREDICT_K, routing.predict(), bias = bias)[0]

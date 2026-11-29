@@ -1,7 +1,7 @@
 # Dots3 NOTE: the text half of the released model, and its six-layer,
 # 16-expert miniature.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
 load("//lib/norm.poem", "rmsnorm")
 
 DOTS = template("dots")
@@ -118,7 +118,7 @@ def layer_fwd(w, y, inputs, routes):
         o = run_attention(x, inputs, a, select = lambda q_a: index_select(x, q_a, inputs, a.indexer))
     else:
         o = run_attention(x, inputs, a)
-    o = corrected(x, o, w, routes)
+    o = apply_lora(x, o, w, routes)
     y = ops.elemwise.residual_add(o, y)
 
     x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
@@ -132,7 +132,7 @@ def declare(id, deploy):
     index_width = d.index_heads * d.index_head_dim
 
     def layer(l):
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         if l in d.full_layers:
             a = d.full
             attn = attention(
@@ -267,7 +267,7 @@ def huggingface(reads, m):
         reads.read(f.shared.up, at("mlp.shared_experts.up_proj.weight"))
         reads.read(f.shared.down, at("mlp.shared_experts.down_proj.weight"))
 
-LENSES = [lens("huggingface", extra = huggingface)]
+CHECKPOINTS = [checkpoint("huggingface", extra = huggingface)]
 
 # The forward of Dots3 NOTE: latent attention over the keys the indexer
 # picks (full layers) or the window behind each row (sliding layers), its

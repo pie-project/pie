@@ -3,9 +3,9 @@
 # miniature; V4-Pro and its five-layer, sixteen-expert miniature; and the
 # small V4 base.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
 load("//lib/hyper.poem", "hyper", "mix", "mixes", "gate", "collapse", "predict_route")
-load("//lib/mla.poem", "boundaries")
+load("//lib/attn.poem", "pool_boundaries")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale", "rmsnorm_per_head")
 
 def held(kv):
@@ -156,8 +156,8 @@ MODELS = [
 # manifold hyper-connections, DeepSeekMoE experts; V4.1-Flash adds Compressed Sparse
 # Attention 2 (cross-layer KV and index reuse), Single-Pass mHC and Engram.
 
-def head(prefix, streams, hidden):
-    """The mix `prefix` that collapses the streams into one row."""
+def head(streams, hidden):
+    """The mix that collapses `streams` streams into one row."""
     return struct(
         base = weight([streams], dtype.f32),
         dynamic = linear(streams * hidden, streams, dtype.f32),
@@ -205,9 +205,7 @@ def base(w, kv, d):
     rows = held(kv)
 
     def layer(l):
-        n = lambda s: "layer.{}.{}".format(l, s)
-        norm = lambda s, dim: weight([dim], w)
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         ratio = d.pool[l]
         if l < d.dense_layers:
             di = d.dense_inter
@@ -236,7 +234,7 @@ def base(w, kv, d):
                 scaling = d.scaling,
             )
         s = struct(
-            attn_mix = mix(n, "attn_mix", streams, hidden, dynamic = False),
+            attn_mix = mix(streams, hidden, dynamic = False),
             attn_norm = None,
             mlp_norm = None,
             attn = struct(
@@ -245,7 +243,7 @@ def base(w, kv, d):
                 yarn = None,
                 sm_scale = f32(1.0 / f32(sqrt(d.head_dim))),
                 q_down = linear(hidden, d.q_lora, w),
-                q_norm = norm("q_norm", d.q_lora),
+                q_norm = weight([d.q_lora], w),
                 q_norm_eps = d.norm_eps,
                 q_head_norm = True,
                 q_up = linear(d.q_lora, q_w, w),
@@ -265,7 +263,7 @@ def base(w, kv, d):
                 selection = "none",
                 window_sink = None,
             ),
-            mlp_mix = mix(n, "mlp_mix", streams, hidden, dynamic = False),
+            mlp_mix = mix(streams, hidden, dynamic = False),
             mlp = module(mlp_s, lambda f, x, ids, streams, following, hy: run_mlp(x, ids, f, streams, following, hy)),
             lora_a = lora_a,
             lora_b = lora_b,
@@ -336,10 +334,10 @@ def pro_dims(layers, pool, hash, experts = 384):
         moe_inter = 3072, shared_inter = 3072, scaling = 2.5,
     )
 
-def moe_flash(n, d, experts, gate, banks, weights, dense, top_k = None):
+def moe_flash(d, experts, gate, banks, weights, top_k = None):
     """A DeepSeekMoE block of `experts` routed by `gate` (each row to
     `top_k` of them, else the model's), its routed banks stored as `banks`
-    says, its shared expert in `weights` and its router in `dense`."""
+    says, its shared expert in `weights`."""
     mi = d.moe_inter
     si = d.shared_inter
     hidden = d.hidden
@@ -377,7 +375,7 @@ def flash(w, r, kv, d, quant = None):
     idx_w = d.index_heads * d.index_head_dim
     rows = held(kv)
 
-    def compressor(prefix, ratio, entries, norm_w):
+    def compressor(ratio, entries, norm_w):
         return struct(
             wkv = linear(hidden, entries, w),
             wgate = linear(hidden, entries, w),
@@ -386,12 +384,9 @@ def flash(w, r, kv, d, quant = None):
             norm_eps = d.norm_eps,
         )
 
-    def layer_at(prefix, ratio, hash, experts, routed_banks, weights, sdense, lin = None):
-        """The layer named `prefix`."""
-        n = lambda s: "{}.{}".format(prefix, s)
+    def layer_at(ratio, hash, experts, routed_banks, weights, sdense, lin = None):
         q = lin if lin != None else weights
-        norm = lambda s, dim: weight([dim], sdense)
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         has_indexer = ratio == 4
         pool = None
         if ratio != None:
@@ -399,7 +394,7 @@ def flash(w, r, kv, d, quant = None):
             pool = struct(
                 ratio = ratio,
                 entries = state([tokens // ratio, d.head_dim], rows.pool),
-                compressor = compressor(n("compressor"), ratio, entries, kv_latent),
+                compressor = compressor(ratio, entries, kv_latent),
                 owner = True,
             )
         indexer = None
@@ -414,7 +409,7 @@ def flash(w, r, kv, d, quant = None):
                 window = d.index_window,
                 wq_b = linear(d.q_lora, idx_w, q),
                 weights_proj = linear(hidden, d.index_heads, weights),
-                compressor = compressor(n("indexer.compressor"), ratio, 2 * d.index_head_dim, d.index_head_dim),
+                compressor = compressor(ratio, 2 * d.index_head_dim, d.index_head_dim),
                 wk = None,
                 k_norm = None,
                 keys = state([tokens // ratio, d.index_head_dim], rows.keys),
@@ -425,21 +420,21 @@ def flash(w, r, kv, d, quant = None):
         else:
             gate = struct(kind = "bias", bias = weight([experts], dtype.f32))
         s = struct(
-            attn_mix = mix(n, "attn_mix", streams, hidden),
-            attn_norm = norm("attn_norm", hidden),
-            mlp_norm = norm("ffn_norm", hidden),
+            attn_mix = mix(streams, hidden),
+            attn_norm = weight([hidden], sdense),
+            mlp_norm = weight([hidden], sdense),
             attn = struct(
                 rope_dim = d.rope_dim,
                 theta = d.compress_theta if ratio != None else d.theta,
                 yarn = YARN if ratio != None else None,
                 sm_scale = f32(1.0 / f32(sqrt(d.head_dim))),
                 q_down = linear(hidden, d.q_lora, q),
-                q_norm = norm("q_norm", d.q_lora),
+                q_norm = weight([d.q_lora], sdense),
                 q_norm_eps = d.norm_eps,
                 q_head_norm = True,
                 q_up = linear(d.q_lora, q_w, q),
                 kv_down = linear(hidden, kv_latent, q),
-                kv_norm = norm("kv_norm", kv_latent),
+                kv_norm = weight([kv_latent], sdense),
                 kv_norm_eps = d.norm_eps,
                 o_down = linear(q_w // d.o_groups, o_out, weights),
                 o_up = linear(o_out, hidden, q),
@@ -451,8 +446,8 @@ def flash(w, r, kv, d, quant = None):
                 selection = "own" if has_indexer else "none",
                 window_sink = None,
             ),
-            mlp_mix = mix(n, "mlp_mix", streams, hidden),
-            mlp = moe_flash(n, d, experts, gate, routed_banks, q, sdense),
+            mlp_mix = mix(streams, hidden),
+            mlp = moe_flash(d, experts, gate, routed_banks, q),
             lora_a = lora_a,
             lora_b = lora_b,
             engram = None,
@@ -461,7 +456,6 @@ def flash(w, r, kv, d, quant = None):
 
     layers = [
         layer_at(
-            "layer.{}".format(l),
             ratio = d.pool[l],
             hash = l < d.num_hash_layers,
             experts = d.experts,
@@ -481,7 +475,6 @@ def flash(w, r, kv, d, quant = None):
             e_proj = linear(hidden, hidden, bf),
             h_proj = linear(hidden, streams * hidden, bf),
             block = layer_at(
-                "mtp.decoder",
                 ratio = None,
                 hash = False,
                 experts = DRAFT_EXPERTS,
@@ -489,7 +482,7 @@ def flash(w, r, kv, d, quant = None):
                 weights = bf,
                 sdense = bf,
             ),
-            hc_head = head("mtp.hc_head", streams, hidden),
+            hc_head = head(streams, hidden),
             norm = weight([hidden], bf),
             norm_eps = d.norm_eps,
         )
@@ -502,7 +495,7 @@ def flash(w, r, kv, d, quant = None):
         hyper = hyper(streams, d.norm_eps, d.gate_eps, d.alpha, d.sinkhorn),
         embed = embed(d.vocab, hidden, w),
         head = linear(hidden, d.vocab, w),
-        hc_head = head("hc_head", streams, hidden),
+        hc_head = head(streams, hidden),
         layers = layers,
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
@@ -633,10 +626,6 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
     index_keys = {s: state([tokens // plan.ratios[s], d.index_head_dim], rows.keys) for s in plan.kv_sources}
 
     def layer(l):
-        prefix = "layer.{}".format(l)
-        n = lambda s: "{}.{}".format(prefix, s)
-        norm = lambda s, dim: weight([dim])
-        lora_a, lora_b = banks(hidden)
         ratio = plan.ratios[l]
         csa = csa_of(plan, l)
         kv_of = None
@@ -655,7 +644,7 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
                     wkv = linear(hidden, kv_latent),
                     wgate = linear(hidden, kv_latent) if ratio > 1 else None,
                     ape = None,
-                    norm = norm("compressor.norm", kv_latent),
+                    norm = weight([kv_latent]),
                     norm_eps = d.norm_eps,
                 ) if owner else None,
                 owner = owner,
@@ -674,7 +663,7 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
                 weights_proj = linear(hidden, d.index_heads),
                 compressor = None,
                 wk = linear(kv_latent, d.index_head_dim) if owner else None,
-                k_norm = norm("indexer.k_norm", d.index_head_dim) if owner else None,
+                k_norm = weight([d.index_head_dim]) if owner else None,
                 keys = index_keys[kv_of],
                 owns_keys = owner,
             )
@@ -709,33 +698,31 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
             )
             engram = module(engram_s, lambda e, streams, ids, inputs, m: run_engram(streams, ids, inputs, m, e))
 
-        return block(prefix, l, ratio, pool, indexer, selection, engram, d.experts, d.top_k)
+        return block(l, ratio, pool, indexer, selection, engram, d.experts, d.top_k)
 
-    def block(prefix, l, ratio, pool, indexer, selection, engram, experts, top_k,
+    def block(l, ratio, pool, indexer, selection, engram, experts, top_k,
               window_sink = None):
-        """A V4.1 block under `prefix` (routed banks stored as layer `l`'s):
+        """A V4.1 block (routed banks stored as layer `l`'s):
         attention over its window's row a token and `pool`, MoE of `experts` taken
         `top_k` a row. With `window_sink`, a DSpark stage's: its rows read that
         many window positions ending at their lane's last."""
-        n = lambda s: "{}.{}".format(prefix, s)
-        norm = lambda s, dim: weight([dim])
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         s = struct(
-            attn_mix = mix(n, "attn_mix", streams, hidden),
-            attn_norm = norm("attn_norm", hidden),
-            mlp_norm = norm("ffn_norm", hidden),
+            attn_mix = mix(streams, hidden),
+            attn_norm = weight([hidden]),
+            mlp_norm = weight([hidden]),
             attn = struct(
                 rope_dim = d.rope_dim,
                 theta = d.compress_theta if ratio > 0 else d.theta,
                 yarn = YARN if ratio > 0 else None,
                 sm_scale = f32(1.0 / f32(sqrt(d.head_dim))),
                 q_down = linear(hidden, d.q_lora, q),
-                q_norm = norm("q_norm", d.q_lora),
+                q_norm = weight([d.q_lora]),
                 q_norm_eps = d.norm_eps,
                 q_head_norm = False,
                 q_up = linear(d.q_lora, q_w, q),
                 kv_down = linear(hidden, kv_latent, q),
-                kv_norm = norm("kv_norm", kv_latent),
+                kv_norm = weight([kv_latent]),
                 kv_norm_eps = d.norm_eps,
                 o_down = linear(o_in, o_out, w),
                 o_up = linear(o_out, hidden, q),
@@ -747,15 +734,13 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
                 selection = selection,
                 window_sink = window_sink,
             ),
-            mlp_mix = mix(n, "mlp_mix", streams, hidden),
+            mlp_mix = mix(streams, hidden),
             mlp = moe_flash(
-                n,
                 d,
                 experts,
                 gate = struct(kind = "bias", bias = weight([experts], dtype.f32)),
                 banks = banks_at(r, l),
                 weights = q,
-                dense = dense,
                 top_k = top_k,
             ),
             lora_a = lora_a,
@@ -771,7 +756,7 @@ def flash41(w, r, kv, d, quant = None, dspark = False):
         ds = d.dspark
         targets = plan.dspark_targets
         stages = [
-            block("dspark.{}".format(s), plan.layers + s, 0, None, None, "none", None, ds.experts,
+            block(plan.layers + s, 0, None, None, "none", None, ds.experts,
                   ds.top_k, window_sink = d.window + ds.block)
             for s in range(ds.stages)
         ]
@@ -871,16 +856,16 @@ def declare(id, deploy):
 
 AFFINE = [dtype.u4g64, dtype.u8g64, dtype.u4g32, dtype.u2g32, dtype.u2g64, dtype.u2g128]
 
-def lenses(m):
+def checkpoints(m):
     if m.hyper.single_pass:
         return [
-            lens(
+            checkpoint(
                 "a DeepSeek-V4.1 checkpoint",
                 map = [],
                 recognizes = lambda checkpoint: has("embed.weight"),
                 extra = lambda reads, m: read_v41(reads, m, False),
             ),
-            lens(
+            checkpoint(
                 "a DeepSeek-V4.1 MLX checkpoint",
                 map = [],
                 recognizes = lambda checkpoint: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
@@ -888,16 +873,16 @@ def lenses(m):
             ),
         ]
     return [
-        lens(
+        checkpoint(
             "a DeepSeek-V4 checkpoint",
             map = [],
             recognizes = lambda checkpoint: has("embed.weight"),
             extra = release,
         ),
-        lens("an artifact with an `--aux` overlay", map = [], extra = own_with_aux),
-        lens("flash mlx", map = [], extra = flash_mlx),
-        lens("huggingface", map = [], extra = huggingface),
-        lens("gguf", map = [], recognizes = lambda checkpoint: has("token_embd.weight"), extra = gguf),
+        checkpoint("an artifact with an `--aux` overlay", map = [], extra = own_with_aux),
+        checkpoint("flash mlx", map = [], extra = flash_mlx),
+        checkpoint("huggingface", map = [], extra = huggingface),
+        checkpoint("gguf", map = [], recognizes = lambda checkpoint: has("token_embd.weight"), extra = gguf),
     ]
 
 # ---------------------------------------------------------------------------
@@ -1561,7 +1546,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
         p = at.pool
         if p == None or not p.owner:
             fail("a decoder's first layer writes the pool its layers read")
-        bpos, breq, brope = boundaries(pos, inputs.row_valid(), p.ratio)
+        bpos, breq, brope = pool_boundaries(pos, inputs.row_valid(), p.ratio)
         pool_sources(m, inputs, at, x, pages, write_page, write_offset, bpos, breq, brope)
         # Every later op of the decoder reads x or what it leads to: the
         # rows of encoder-only lanes go no further.
@@ -1596,7 +1581,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
         # them across layers). A CSA2 layer reading its source's pool closes none.
         own_index = at.selection == "own" and at.indexer.compressor != None
         if not narrow and (p.owner or own_index):
-            bpos, breq, brope = boundaries(pos, row_valid, p.ratio)
+            bpos, breq, brope = pool_boundaries(pos, row_valid, p.ratio)
 
         if p.owner and not narrow:
             pool_sources(m, inputs, at, x, pages, write_page, write_offset, bpos, breq, brope)
@@ -1669,7 +1654,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
     else:
         o = at.o_down(o)
     o = at.o_up(o)
-    o = corrected(x, o, w, rows.adapters)
+    o = apply_lora(x, o, w, rows.adapters)
     if replays:
         # The correction lands on every row it is read for: a replaying
         # layer's, the decoder's (a DSpark deployment's trunk's).

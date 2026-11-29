@@ -662,11 +662,44 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         ])))
     }
 
-    /// A declarative checkpoint lens: maps checkpoint tensor patterns `map`
-    /// onto layout paths via `//pie/codec.poem`'s `mapped`, optionally guarded
+    /// A declarative checkpoint weight map: maps checkpoint tensor patterns `map`
+    /// onto model weight paths via `//pie/codec.poem`'s `mapped`, optionally guarded
     /// by `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.
+    fn checkpoint<'v>(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = named, default = UnpackList::default())] map: UnpackList<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] recognizes: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = "refuse")] quantized: &str,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let recognizes = match recognizes {
+            NoneOr::Other(f) => f,
+            NoneOr::None => Value::new_none(),
+        };
+        let states = match states {
+            NoneOr::Other(v) => v,
+            NoneOr::None => Value::new_none(),
+        };
+        let extra = match extra {
+            NoneOr::Other(f) => f,
+            NoneOr::None => Value::new_none(),
+        };
+        Ok(heap.alloc(AllocStruct([
+            ("__lens__", Value::new_bool(true)),
+            ("name", heap.alloc(name)),
+            ("map", heap.alloc(map.items)),
+            ("recognizes", recognizes),
+            ("states", states),
+            ("extra", extra),
+            ("quantized", heap.alloc(quantized)),
+        ])))
+    }
+
+    /// Backwards-compatible alias for `checkpoint(...)`.
     fn lens<'v>(
         #[starlark(require = pos)] name: &str,
         #[starlark(require = named, default = UnpackList::default())] map: UnpackList<Value<'v>>,

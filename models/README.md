@@ -7,10 +7,10 @@ live in [`lib/`](lib) and are loaded as `//lib/…`.
 | Entry | Purpose |
 |---|---|
 | `MODELS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters, declarative `schema(...)` serving recipes), and published draft heads |
-| `layout(id, deploy)` | Weights and state: each field's path (`layers.3.q`) names its parameter in the trace and its tensor in the `.zt` artifact; `state(shape, dtype)` declares what the model remembers (a first axis of `tokens` is per-token kv, otherwise a fixed slab), named by its path (`layers.3.kv`) |
+| `declare(id, deploy)` | Weights (`linear`, `embed`, `expert_bank`, `weight`), composable `module(s, forward)` blocks, and `state(shape, dtype)` declarations; each field's path (`layers.3.attn.q`, `layers.3.attn.kv`) names its parameter/state in the trace |
 | `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
-| `forward(m, inputs)` | The traced forward pass; it hands each `state(...)` handle to the ops that read and write it |
-| `formats(m)` | Checkpoint format mappings onto the declared layout |
+| `forward(m, inputs)` | The traced forward pass; calls declared `module`s and hands each `state(...)` handle to the ops that read and write it |
+| `CHECKPOINTS` / `checkpoints(m)` | Declarative `checkpoint(...)` weight mappings from external formats (HuggingFace, ModelOpt, GGUF, diffusers) onto declared model paths |
 
 Deployments follow the naming convention
 `{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-yarn{f}][-tap.{key}][-tp{n}]`.

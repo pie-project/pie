@@ -7,8 +7,9 @@
 # A u4g64 row also reads an AWQ or GPTQ int4 export (Qwen/Qwen3-8B-AWQ), its
 # codes moved as they are.
 
-load("//lib/adapters.poem", "banks", "corrected")
-load("//lib/blocks.poem", "attention", "swiglu")
+load("//lib/attn.poem", "Attention")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "SwiGLU")
 load("//lib/rope.poem", "yarn")
 load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/norm.poem", "rmsnorm")
@@ -103,31 +104,21 @@ DIMS = {
 RELEASED = [dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4]
 
 def qwen3_layer(d, proj, kv):
-    hidden, hd = d.hidden, d.head_dim
-    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(d.hidden)
     s = struct(
-        attn_norm = weight([hidden]),
-        q = linear(hidden, q_width, proj),
-        k = linear(hidden, kv_width, proj),
-        v = linear(hidden, kv_width, proj),
-        o = linear(q_width, hidden, proj),
-        q_norm = weight([hd]),
-        k_norm = weight([hd]),
-        mlp_norm = weight([hidden]),
-        gate = linear(hidden, d.inter, proj),
-        up = linear(hidden, d.inter, proj),
-        down = linear(d.inter, hidden, proj),
-        kv = kv,
+        attn_norm = weight([d.hidden]),
+        attn = Attention(d.hidden, d.q_heads, d.kv_heads, d.head_dim, proj, kv, d.theta, eps = d.norm_eps, qk_norm = "head"),
+        mlp_norm = weight([d.hidden]),
+        mlp = SwiGLU(d.hidden, d.inter, proj),
         lora_a = lora_a,
         lora_b = lora_b,
     )
     def layer_fwd(s, y, inputs, m, positions, scaling, routes):
         x = rmsnorm(y, s.attn_norm, m.eps)
-        o = attention(x, inputs, m, s, positions, scaling = scaling, qk_norm = "head")
-        y = ops.elemwise.residual_add(corrected(x, o, s, routes), y)
+        o = s.attn(x, inputs, positions, scaling = scaling)
+        y = ops.elemwise.residual_add(apply_lora(x, o, s, routes), y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
-        return ops.elemwise.residual_add(swiglu(x, s), y)
+        return ops.elemwise.residual_add(s.mlp(x), y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):
@@ -152,8 +143,7 @@ def declare(id, deploy):
             k_embed = linear(hidden, kv_width, w), k_hidden = linear(hidden, kv_width, w),
             v_embed = linear(hidden, kv_width, w), v_hidden = linear(hidden, kv_width, w),
             o = linear(q_width, hidden, w), mlp_norm = weight([hidden]),
-            gate = linear(hidden, d.inter, w), up = linear(hidden, d.inter, w),
-            down = linear(d.inter, hidden, w), norm = weight([hidden]),
+            mlp = SwiGLU(hidden, d.inter, w), norm = weight([hidden]),
             head = linear(hidden, d.vocab), kv = kv(),
         )
 
@@ -188,11 +178,13 @@ def read_mtp(reads, m):
     for i in range(3):
         reads.read(mtp.fc[i], "mtp.fc.{}.weight".format(i))
     for k in ["input_norm", "hidden_norm", "q_embed", "q_hidden", "k_embed", "k_hidden",
-              "v_embed", "v_hidden", "o", "mlp_norm", "gate", "up", "down", "norm", "head"]:
+              "v_embed", "v_hidden", "o", "mlp_norm", "norm", "head"]:
         reads.read(getattr(mtp, k), "mtp.{}.weight".format(k))
+    for k in ["gate", "up", "down"]:
+        reads.read(getattr(mtp.mlp, k), "mtp.{}.weight".format(k))
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_norm.weight") and not has("model.layers.0.mlp.experts.0.down_proj.weight"),
         states = {
@@ -211,16 +203,16 @@ LENSES = [
             ("model.norm.weight", "final_norm"),
             ("lm_head.weight", "head"),
             ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
+            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm"),
             ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
-            ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.gate"),
-            ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.up"),
-            ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.down"),
+            ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
+            ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
+            ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
         ],
         extra = read_mtp,
     ),
@@ -278,7 +270,7 @@ def draft(m, inputs, fused, logits, scaling):
     ops.attn.kv_append(k, v, mtp.kv)
     o = ops.attn.paged(q, plan_mtp, mtp.kv, None, m.head_dim, m.kv_heads, m.sm_scale)
     r1 = ops.elemwise.residual_add(mtp.o(o), fused)
-    r2 = ops.elemwise.residual_add(swiglu(rmsnorm(r1, mtp.mlp_norm, m.eps), mtp), r1)
+    r2 = ops.elemwise.residual_add(mtp.mlp(rmsnorm(r1, mtp.mlp_norm, m.eps)), r1)
     normed = rmsnorm(r2, mtp.norm, m.eps)
     proposal = ops.linear.lm_head(ops.gather.gather_rows(normed, input_mtp.readout_rows()), mtp.head)
     output("mtp.logits", proposal)

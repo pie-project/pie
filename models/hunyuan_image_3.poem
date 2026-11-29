@@ -5,7 +5,7 @@
 # The canvas rides the language model's KV lane, so the guest states its rows
 # and every row's `positions` itself; no token grid is read.
 
-load("//lib/dit.poem", "biased", "run_linear", dit_linear = "linear")
+load("//lib/dit.poem", "biased_linear", "read_biased")
 load("//lib/vae.poem", "group_norm", "read_conv", "read_group_norm")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
@@ -92,7 +92,7 @@ def resblock(c_in, c_out, emb, banks):
     s = struct(
         norm_in = group_norm(c_in),
         conv_in = conv_weights(c_out, c_in, CONV3, banks),
-        emb = dit_linear(2 * c_out, emb, banks),
+        emb = biased_linear(emb, 2 * c_out, banks),
         norm_out = group_norm(c_out),
         conv_out = conv_weights(c_out, c_out, CONV3, banks),
         skip = conv_weights(c_out, c_in, CONV1, banks) if c_in != c_out else None,
@@ -100,7 +100,7 @@ def resblock(c_in, c_out, emb, banks):
     def forward(s, x, g, temb):
         h = run_group_norm(x, g, s.norm_in, True)
         h, g1 = convolve(h, g, s.conv_in)
-        mod = run_linear(s.emb, ops.elemwise.silu(temb))
+        mod = s.emb(ops.elemwise.silu(temb))
         h = run_group_norm(h, g1, s.norm_out, False)
         h = ops.elemwise.modulate(h, mod, None, "scale_shift")
         h = ops.elemwise.silu(h)
@@ -111,10 +111,10 @@ def resblock(c_in, c_out, emb, banks):
 
 def embedder(hidden, out, banks):
     s = struct(
-        mlp_in = dit_linear(hidden, T_FREQ_DIM, banks),
-        mlp_out = dit_linear(out, hidden, banks),
+        mlp_in = biased_linear(T_FREQ_DIM, hidden, banks),
+        mlp_out = biased_linear(hidden, out, banks),
     )
-    return module(s, lambda s, t_freq: run_linear(s.mlp_out, ops.elemwise.gelu(run_linear(s.mlp_in, t_freq), True)))
+    return module(s, lambda s, t_freq: s.mlp_out(ops.elemwise.gelu(s.mlp_in(t_freq), True)))
 
 def trunk_layer(d, banks, experts, kv):
     hidden, hd = d.hidden, d.head_dim
@@ -210,7 +210,7 @@ def declare(id, deploy):
         ),
         # A column of ones over one of minus ones, the forward's spread of a
         # special token's flag into its two halves.
-        ones = weight([2 * hidden, 1], banks, values = [1.0] * hidden + [-1.0] * hidden),
+        ones = linear(1, 2 * hidden, banks, values = [1.0] * hidden + [-1.0] * hidden),
     )
 
 def generative(m):
@@ -262,13 +262,13 @@ def doubled(e):
     return concat(0, [e, e])
 
 def read_embedder(reads, e, prefix):
-    biased(reads, e.mlp_in, prefix + ".mlp.0")
-    biased(reads, e.mlp_out, prefix + ".mlp.2")
+    read_biased(reads, e.mlp_in, prefix + ".mlp.0")
+    read_biased(reads, e.mlp_out, prefix + ".mlp.2")
 
 def read_resblock(reads, r, prefix):
     read_group_norm(reads, r.norm_in, prefix + ".in_layers.0")
     read_conv(reads, r.conv_in, prefix + ".in_layers.2")
-    biased(reads, r.emb, prefix + ".emb_layers.1")
+    read_biased(reads, r.emb, prefix + ".emb_layers.1")
     read_group_norm(reads, r.norm_out, prefix + ".out_layers.0")
     read_conv(reads, r.conv_out, prefix + ".out_layers.3")
     if r.skip != None:
@@ -312,7 +312,7 @@ def read_rest(reads, m):
             for e in range(d.experts)
         ]))
 
-    biased(reads, m.timestep_emb.mlp_in, "timestep_emb.mlp.0")
+    read_biased(reads, m.timestep_emb.mlp_in, "timestep_emb.mlp.0")
     reads.read_expr(m.timestep_emb.mlp_out.w, doubled(src("timestep_emb.mlp.2.weight")))
     reads.read_expr(m.timestep_emb.mlp_out.bias, doubled(src("timestep_emb.mlp.2.bias")))
     read_embedder(reads, m.time_embed, "time_embed")
@@ -324,8 +324,8 @@ def read_rest(reads, m):
     read_group_norm(reads, m.final_layer.norm_out, "final_layer.model.1.0")
     read_conv(reads, m.final_layer.conv_out, "final_layer.model.1.2")
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "huggingface",
         map = [
             ("model.wte.weight", "embed"),
@@ -414,7 +414,7 @@ def canvas_rows(arm, m):
     freqs = ops.elemwise.sinusoid(t, m.t_freq_dim, T_MAX_PERIOD, True, 1.0)
     doubled = m.timestep_emb(freqs)
 
-    spread = ops.linear.matmul(flag, m.ones)
+    spread = m.ones(flag)
     pos, neg = ops.gather.split_rows(spread, d.hidden)
     zero = ops.elemwise.add(pos, neg)
     special = ops.elemwise.modulate(zero, doubled, lanes, "scale_shift")

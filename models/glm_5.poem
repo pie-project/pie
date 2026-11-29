@@ -4,8 +4,8 @@
 # and its seven-layer miniature.
 
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
-load("//lib/adapters.poem", "banks", "corrected")
-load("//lib/mla.poem", "attend")
+load("//lib/lora.poem", "lora_banks", "apply_lora")
+load("//lib/attn.poem", "mla_attend", "mla_named")
 load("//lib/mtp.poem", "draft")
 load("//lib/norm.poem", "rmsnorm")
 
@@ -212,7 +212,7 @@ def layer_fwd(w, carried, l, inputs, positions, routes):
         ranked = selection
         select = lambda q_a: ranked
     o, selection = run_attention(x, inputs, a, positions = positions, select = select)
-    o = corrected(x, o, w, routes)
+    o = apply_lora(x, o, w, routes)
     y = ops.elemwise.residual_add(o, y)
 
     x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
@@ -310,7 +310,7 @@ def declare(id, deploy):
         )
 
     def layer(l):
-        lora_a, lora_b = banks(hidden)
+        lora_a, lora_b = lora_banks(hidden)
         keys = index_keys() if ranks(d, l) else None
         attn = mla_at(latent(), keys)
         if l < d.dense_layers:
@@ -374,17 +374,7 @@ BF16 = raw(dtype.bf16)
 def named(a, at):
     """`a`'s weights, each beside the name `at` gives its transformers leaf,
     in the order a checkpoint lists them."""
-    out = [
-        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
-        (a.q_a_norm, at("self_attn.q_a_layernorm.weight")),
-        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
-        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
-        (a.kv_a_norm, at("self_attn.kv_a_layernorm.weight")),
-        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
-    ]
-    if a.gate != None:
-        out.append((a.gate, at("self_attn.g_proj.weight")))
-    out.append((a.o_proj, at("self_attn.o_proj.weight")))
+    out = mla_named(a, at)
     ix = a.indexer
     if ix != None:
         out.extend([
@@ -444,7 +434,7 @@ def moe(reads, at, f):
     read_weight(reads, f.shared.up, at("mlp.shared_experts.up_proj.weight"), quantized = "widen")
     read_weight(reads, f.shared.down, at("mlp.shared_experts.down_proj.weight"), quantized = "widen")
 
-LENSES = [lens("huggingface", extra = huggingface)]
+CHECKPOINTS = [checkpoint("huggingface", extra = huggingface)]
 
 # The forward of GLM-5: latent attention over the keys the indexer picks
 # (or, on a layer with none, the keys the last indexer picked), then a dense
@@ -508,7 +498,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
             a.theta,
             rotary.partial(a.qk_rope_head_dim),
         )
-    return attend(x, inputs, q_nope, q_pe, a, selection, prefill_only), selection
+    return mla_attend(x, inputs, q_nope, q_pe, a, selection, prefill_only), selection
 
 def forward(m, inputs):
     positions = inputs.positions()

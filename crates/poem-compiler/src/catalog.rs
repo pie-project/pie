@@ -622,14 +622,28 @@ impl Catalog {
             .package_of(id)
             .ok_or_else(|| format!("no package holds `{id}`"))?;
         let stated = format!("def {function}(");
-        if !package.files().any(|(_, text)| text.contains(&stated)) {
+        let has_top_level = |text: &str| {
+            text.starts_with(&stated) || text.lines().any(|line| line.starts_with(&stated))
+        };
+        if !package.files().any(|(_, text)| has_top_level(text)) {
             return Err(format!("`{id}`'s package defines no `{function}`"));
         }
+        let renamed = format!("def whole_{function}(");
         let files: Vec<(String, String)> = package
             .files()
             .map(|(name, text)| {
-                let text = if text.contains(&stated) {
-                    text.replace(&stated, &format!("def whole_{function}(")) + "\n" + source
+                let text = if has_top_level(text) {
+                    let rewritten: String = text
+                        .split_inclusive('\n')
+                        .map(|line| {
+                            if let Some(rest) = line.strip_prefix(&stated) {
+                                format!("{renamed}{rest}")
+                            } else {
+                                line.to_string()
+                            }
+                        })
+                        .collect();
+                    rewritten + "\n" + source
                 } else {
                     text.to_string()
                 };

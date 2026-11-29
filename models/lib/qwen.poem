@@ -1,55 +1,44 @@
-# What the Qwen 3.x packages share: the vision tower (its sizes, weights,
-# checkpoint reading and forward), the multimodal rope its tokens are placed
-# by, routed experts beside a gated shared one, and a draft head's attention.
+# Shared Qwen 3.x / 4.x components: VisionTower (`module(s, forward)`),
+# multimodal M-RoPE, routed+shared MoE block declaration, and gated draft attention.
 
 load("//lib/reads.poem", "flattened")
 load("//lib/norm.poem", "rmsnorm_per_head_plus_one")
 
 SMALL = struct(depth = 12, hidden = 768, heads = 12, inter = 3072)
-
 MEDIUM = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096)
-
 LARGE = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304)
 
 PATCH = 16
-
 TEMPORAL = 2
-
 PATCH_WIDTH = 3 * TEMPORAL * PATCH * PATCH
-
 MERGE = 2
-
 GRID_SIDE = 48
-
 POSITIONS = GRID_SIDE * GRID_SIDE
+CHANNELS = 3
 
-def tower(size, out, dt):
-    """`size`'s tower, merging into rows `out` wide, its weights at `dt`."""
-    th = size.hidden
-    ti = size.inter
+def VisionTower(size, out, dt):
+    """Qwen vision tower merging patches into `out`-wide rows (`module(s, forward)`)."""
+    th, ti = size.hidden, size.inter
     merged = MERGE * MERGE * th
     head_dim = th // size.heads
-    plane = lambda s, dims: weight(dims, dt)
-    vec = lambda s, length: weight([length], dt)
 
-    def block(l):
-        b = lambda s: "block.{}.{}".format(l, s)
+    def block():
         return struct(
-            norm1 = vec(b("norm1"), th),
-            norm1_bias = vec(b("norm1_bias"), th),
-            qkv = plane(b("qkv"), [3 * th, th]),
-            qkv_bias = vec(b("qkv_bias"), 3 * th),
-            proj = plane(b("proj"), [th, th]),
-            proj_bias = vec(b("proj_bias"), th),
-            norm2 = vec(b("norm2"), th),
-            norm2_bias = vec(b("norm2_bias"), th),
-            fc1 = plane(b("fc1"), [ti, th]),
-            fc1_bias = vec(b("fc1_bias"), ti),
-            fc2 = plane(b("fc2"), [th, ti]),
-            fc2_bias = vec(b("fc2_bias"), th),
+            norm1 = weight([th], dt),
+            norm1_bias = weight([th], dt),
+            qkv = linear(th, 3 * th, dt),
+            qkv_bias = weight([3 * th], dt),
+            proj = linear(th, th, dt),
+            proj_bias = weight([th], dt),
+            norm2 = weight([th], dt),
+            norm2_bias = weight([th], dt),
+            fc1 = linear(th, ti, dt),
+            fc1_bias = weight([ti], dt),
+            fc2 = linear(ti, th, dt),
+            fc2_bias = weight([th], dt),
         )
 
-    return struct(
+    s = struct(
         hidden = th,
         heads = size.heads,
         head_dim = head_dim,
@@ -62,21 +51,49 @@ def tower(size, out, dt):
         theta = 10000.0,
         norm_eps = 1e-6,
         sm_scale = f32(1.0 / f32(sqrt(head_dim))),
-        patch_embed = plane("patch_embed", [th, PATCH_WIDTH]),
-        patch_embed_bias = vec("patch_embed_bias", th),
-        pos_embed = plane("pos_embed", [POSITIONS, th]),
-        blocks = [block(l) for l in range(size.depth)],
+        patch_embed = linear(PATCH_WIDTH, th, dt),
+        patch_embed_bias = weight([th], dt),
+        pos_embed = weight([POSITIONS, th], dt),
+        blocks = [block() for _ in range(size.depth)],
         merger = struct(
-            norm = vec("merger_norm", th),
-            norm_bias = vec("merger_norm_bias", th),
-            fc1 = plane("merger_fc1", [merged, merged]),
-            fc1_bias = vec("merger_fc1_bias", merged),
-            fc2 = plane("merger_fc2", [out, merged]),
-            fc2_bias = vec("merger_fc2_bias", out),
+            norm = weight([th], dt),
+            norm_bias = weight([th], dt),
+            fc1 = linear(merged, merged, dt),
+            fc1_bias = weight([merged], dt),
+            fc2 = linear(merged, out, dt),
+            fc2_bias = weight([out], dt),
         ),
     )
 
-CHANNELS = 3
+    def forward(s, inputs):
+        d = s.head_dim
+        x = ops.gather.pixels(inputs.pixels(3 * s.patch * s.patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", s.temporal)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+
+        y = ops.elemwise.add_bias(s.patch_embed_bias, s.patch_embed(x))
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", s.grid_side)
+        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, s.positions)
+        y = ops.elemwise.residual_add(pos, y)
+
+        for b in s.blocks:
+            n = ops.elemwise.layernorm(y, b.norm1, b.norm1_bias, s.norm_eps)
+            q, k, v = ops.gather.split_qkv(ops.elemwise.add_bias(b.qkv_bias, b.qkv(n)), s.hidden, s.hidden)
+            q, k = ops.elemwise.rope(q, grid, d, s.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
+            o = ops.attn.dense(q, k, v, segments, d, s.sm_scale)
+            y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.proj_bias, b.proj(o)), y)
+
+            n = ops.elemwise.layernorm(y, b.norm2, b.norm2_bias, s.norm_eps)
+            a = ops.linear.gelu_tanh(ops.elemwise.add_bias(b.fc1_bias, b.fc1(n)))
+            y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.fc2_bias, b.fc2(a)), y)
+
+        mg = s.merger
+        n = ops.elemwise.layernorm(y, mg.norm, mg.norm_bias, s.norm_eps)
+        folded = ops.gather.merge_rows(n, s.merge)
+        a = ops.linear.gelu_tanh(ops.elemwise.add_bias(mg.fc1_bias, mg.fc1(folded)))
+        return ops.elemwise.add_bias(mg.fc2_bias, mg.fc2(a))
+
+    return module(s, forward)
 
 def read_tower(reads, t, prefix, channels_last):
     v = lambda s: prefix + s
@@ -115,84 +132,35 @@ def read_tower(reads, t, prefix, channels_last):
     ]:
         reads.read(w, v(name))
 
-def run_tower(inputs, t):
-    """The tower's merged rows for the request's patches."""
-    d = t.head_dim
-    x = ops.gather.pixels(inputs.pixels(3 * t.patch * t.patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", t.temporal)
-    segments = inputs.patch_segments()
-    grid = inputs.patch_positions()
-
-    y = ops.elemwise.add_bias(t.patch_embed_bias, ops.linear.matmul(x, t.patch_embed))
-    ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", t.grid_side)
-    pos = ops.gather.embed_weighted(ids, weights, t.pos_embed, t.positions)
-    y = ops.elemwise.residual_add(pos, y)
-
-    for b in t.blocks:
-        n = ops.elemwise.layernorm(y, b.norm1, b.norm1_bias, t.norm_eps)
-        q, k, v = ops.gather.split_qkv(ops.elemwise.add_bias(b.qkv_bias, ops.linear.matmul(n, b.qkv)), t.hidden, t.hidden)
-        q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
-        o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
-        y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.proj_bias, ops.linear.matmul(o, b.proj)), y)
-
-        n = ops.elemwise.layernorm(y, b.norm2, b.norm2_bias, t.norm_eps)
-        h = ops.elemwise.add_bias(b.fc1_bias, ops.linear.matmul(n, b.fc1))
-        a = ops.linear.gelu_tanh(h)
-        y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.fc2_bias, ops.linear.matmul(a, b.fc2)), y)
-
-    mg = t.merger
-    n = ops.elemwise.layernorm(y, mg.norm, mg.norm_bias, t.norm_eps)
-    folded = ops.gather.merge_rows(n, t.merge)
-    h = ops.elemwise.add_bias(mg.fc1_bias, ops.linear.matmul(folded, mg.fc1))
-    a = ops.linear.gelu_tanh(h)
-    return ops.elemwise.add_bias(mg.fc2_bias, ops.linear.matmul(a, mg.fc2))
-
 def scatter(y, towered, inputs):
-    """`y` with the tower's rows in place of its media tokens' embeddings."""
+    """`y` with vision tower rows scattered into media token positions."""
     imaged = y.on(fact.has(fact.Media))
     return ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
 MROPE_SECTIONS = [11, 11, 10]
 
 def positions(inputs, vision):
-    """The positions a trunk's attention rotates by: multimodal with a tower."""
+    """Positions for trunk attention (M-RoPE when vision is enabled)."""
     return inputs.mrope_positions() if vision else inputs.positions()
 
 def rope(q, k, positions, vision, rotary_dim, head_dim, theta, scaling = None):
-    if not vision:
-        return ops.elemwise.rope(
-            q,
-            positions,
-            head_dim,
-            theta,
-            rotary.partial(rotary_dim),
-            k = k,
-            scaling = scaling,
-        )
-    return ops.elemwise.rope(
-        q,
-        positions,
-        head_dim,
-        theta,
-        rotary.mrope(MROPE_SECTIONS, "interleaved", rotary_dim),
-        k = k,
-        scaling = scaling,
-    )
+    mode = rotary.mrope(MROPE_SECTIONS, "interleaved", rotary_dim) if vision else rotary.partial(rotary_dim)
+    return ops.elemwise.rope(q, positions, head_dim, theta, mode, k = k, scaling = scaling)
 
-def routed(n, hidden, m, experts, proj, gate):
-    """`m.experts` experts at `experts`, `m.top_k` routed to by a router at
-    `gate`, beside a shared expert at `proj` whose gate is at `gate`."""
+def routed(hidden, m, experts, proj, gate):
+    """Routed MoE banks + gated shared expert weights."""
     return struct(
         routed = True,
-        router = weight([m.experts, hidden], gate),
-        gate = weight([m.experts, m.inter, hidden], experts),
-        up = weight([m.experts, m.inter, hidden], experts),
-        down = weight([m.experts, hidden, m.inter], experts),
+        router = linear(hidden, m.experts, gate),
+        gate = expert_bank(m.experts, m.inter, hidden, experts),
+        up = expert_bank(m.experts, m.inter, hidden, experts),
+        down = expert_bank(m.experts, hidden, m.inter, experts),
         shared = struct(
-            gate = weight([m.shared_inter, hidden], proj),
-            up = weight([m.shared_inter, hidden], proj),
+            gate = linear(hidden, m.shared_inter, proj),
+            up = linear(hidden, m.shared_inter, proj),
         ),
-        shared_down = weight([hidden, m.shared_inter], proj),
-        shared_gate = weight([1, hidden], gate),
+        shared_down = linear(m.shared_inter, hidden, proj),
+        shared_gate = linear(hidden, 1, gate),
         experts = m.experts,
         top_k = m.top_k,
         inter = m.inter,
@@ -200,25 +168,21 @@ def routed(n, hidden, m, experts, proj, gate):
     )
 
 def draft_attn(x, inputs, plan, a, head_dim, kv_heads, rope, append = True):
-    """A draft head's gated attention over `plan`, rotating q and k by
-    `rope(q, k)`; `append` caches this step's k and v."""
+    """Gated draft attention over `plan`, rotating q and k by `rope(q, k)`."""
     d = head_dim
     pages = inputs.kv(a.kv)
-    write_page = inputs.write_page(a.kv)
-    write_offset = inputs.write_offset(a.kv)
-    q, gate = ops.gather.split_q_gate(ops.linear.matmul(x, a.qg_proj), d)
-    k = ops.linear.matmul(x, a.k_proj)
-    v = ops.linear.matmul(x, a.v_proj)
+    q, gate = ops.gather.split_q_gate(a.qg_proj(x), d)
+    k, v = a.k_proj(x), a.v_proj(x)
     q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
     k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
     q, k = rope(q, k)
     if append:
-        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
     o = ops.attn.paged(q, plan, pages, None, d, kv_heads, a.sm_scale)
-    return ops.linear.matmul(ops.elemwise.gate_sigmoid_mul(o, gate), a.o_proj)
+    return a.o_proj(ops.elemwise.gate_sigmoid_mul(o, gate))
 
 def norm_of(layout):
-    """`norm(name)`: a norm as the layout stores it, read as the forward's."""
+    """Read norm weights, subtracting 1.0 for MLX-exported `(1 + w)` checkpoints."""
     if layout.mlx:
         return lambda name: src(name).bias(-1.0)
     return lambda name: src(name)

@@ -267,8 +267,8 @@ def read(reads, m):
     read_tower(reads, m.audio)
     mapped(reads, m.text, under("thinker.", THINKER_ROWS))
 
-LENSES = [
-    lens(
+CHECKPOINTS = [
+    checkpoint(
         "transformers",
         recognizes = lambda checkpoint: has(TOWER + "conv_out.weight"),
         extra = read,

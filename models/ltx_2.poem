@@ -2,7 +2,7 @@
 # encoder and its VAE decoder; and a miniature of its transformer alone.
 
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "embedder", "reordered", "run_linear", dit_linear = "linear")
+load("//lib/dit.poem", "adaln_order", "attend", "biased_linear", "chunks", "embedder", "read_biased", "reordered")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
@@ -99,22 +99,19 @@ DIMS = {
     ),
 }
 
-def gain(width, banks):
-    return weight([width])
-
-def attention(prefix, dim, heads, head_dim, banks, ctx = None):
+def attention(dim, heads, head_dim, banks, ctx = None):
     """Self-attention, or (given the `ctx` width it attends) cross-attention,
     gated per head."""
     inner = heads * head_dim
     kv_in = dim if ctx == None else ctx
     return struct(
-        q = dit_linear(inner, dim, banks),
-        k = dit_linear(inner, kv_in, banks),
-        v = dit_linear(inner, kv_in, banks),
-        q_norm = gain(inner, banks),
-        k_norm = gain(inner, banks),
-        gate = dit_linear(heads, dim, banks),
-        out = dit_linear(dim, inner, banks),
+        q = biased_linear(dim, inner, banks),
+        k = biased_linear(kv_in, inner, banks),
+        v = biased_linear(kv_in, inner, banks),
+        q_norm = weight([inner]),
+        k_norm = weight([inner]),
+        gate = biased_linear(dim, heads, banks),
+        out = biased_linear(inner, dim, banks),
         heads = heads,
         head_dim = head_dim,
         inner = inner,
@@ -124,30 +121,30 @@ def attention(prefix, dim, heads, head_dim, banks, ctx = None):
 def ffn(dim, mult, bias, banks):
     inner = dim * mult
     s = struct(
-        up = dit_linear(inner, dim, banks, bias = bias),
-        down = dit_linear(dim, inner, banks, bias = bias),
+        up = biased_linear(dim, inner, banks, bias = bias),
+        down = biased_linear(inner, dim, banks, bias = bias),
     )
-    return module(s, lambda s, h: run_linear(s.down, ops.elemwise.gelu(run_linear(s.up, h), True)))
+    return module(s, lambda s, h: s.down(ops.elemwise.gelu(s.up(h), True)))
 
-def block(prefix, d, banks):
-    table = lambda name, slices, width: weight([slices * width], dtype.f32)
+def block(d, banks):
+    table = lambda slices, width: weight([slices * width], dtype.f32)
 
-    def side(stem, width, heads, head_dim, ctx, bias):
+    def side(width, heads, head_dim, ctx, bias):
         return struct(
-            table = table(stem + ".table", MOD_SLICES, width),
-            av_ss_table = table(stem + ".av_ss_table", AV_SS_SLICES, width),
-            av_gate_table = table(stem + ".av_gate_table", AV_GATE_SLICES, width),
-            prompt_table = table(stem + ".prompt_table", PROMPT_SLICES, width),
-            self_attn = attention(stem + ".self", width, heads, head_dim, banks),
-            cross = attention(stem + ".cross", width, heads, head_dim, banks, ctx),
+            table = table(MOD_SLICES, width),
+            av_ss_table = table(AV_SS_SLICES, width),
+            av_gate_table = table(AV_GATE_SLICES, width),
+            prompt_table = table(PROMPT_SLICES, width),
+            self_attn = attention(width, heads, head_dim, banks),
+            cross = attention(width, heads, head_dim, banks, ctx),
             ffn = ffn(width, FF_MULT, bias, banks),
         )
 
     s = struct(
-        video = side(prefix + ".video", d.dim, d.heads, d.head_dim, d.cross_dim, False),
-        audio = side(prefix + ".audio", d.audio_dim, d.audio_heads, d.audio_head_dim, d.audio_cross_dim, True),
-        a2v = attention(prefix + ".a2v", d.dim, d.audio_heads, d.audio_head_dim, banks, d.audio_dim),
-        v2a = attention(prefix + ".v2a", d.audio_dim, d.audio_heads, d.audio_head_dim, banks, d.dim),
+        video = side(d.dim, d.heads, d.head_dim, d.cross_dim, False),
+        audio = side(d.audio_dim, d.audio_heads, d.audio_head_dim, d.audio_cross_dim, True),
+        a2v = attention(d.dim, d.audio_heads, d.audio_head_dim, banks, d.audio_dim),
+        v2a = attention(d.audio_dim, d.audio_heads, d.audio_head_dim, banks, d.dim),
     )
     def block_fwd(s, xv, xa, d, mv, ma, ctx, actx, vg, ag, v_time, cg, acg):
         c = modulate(ctx, mv.prompt_ss, cg.lanes)
@@ -187,39 +184,39 @@ def block(prefix, d, banks):
         return (xv, xa)
     return module(s, block_fwd)
 
-def adaln(prefix, dim, slices, banks):
+def adaln(dim, slices, banks):
     s = struct(
-        embed = embedder(prefix + ".emb", T_FREQ_DIM, dim, banks),
-        proj = dit_linear(slices * dim, dim, banks),
+        embed = embedder(T_FREQ_DIM, dim, banks),
+        proj = biased_linear(dim, slices * dim, banks),
         slices = slices,
     )
     def adaln_fwd(s, sin):
-        h = ops.elemwise.silu(run_linear(s.embed.linear_1, sin))
-        emb = run_linear(s.embed.linear_2, h)
-        return (run_linear(s.proj, ops.elemwise.silu(emb)), h)
+        h = ops.elemwise.silu(s.embed.linear_1(sin))
+        emb = s.embed.linear_2(h)
+        return (s.proj(ops.elemwise.silu(emb)), h)
     return module(s, adaln_fwd)
 
-def stream(prefix, channels, dim, banks):
+def stream(channels, dim, banks):
     return struct(
-        patchify = dit_linear(dim, channels, banks),
-        adaln = adaln(prefix + ".adaln", dim, MOD_SLICES, banks),
-        av_ss = adaln(prefix + ".av_ss", dim, AV_SS_SLICES, banks),
-        av_gate = adaln(prefix + ".av_gate", dim, AV_GATE_SLICES, banks),
-        head_proj = dit_linear(HEAD_SLICES * dim, dim, banks),
+        patchify = biased_linear(channels, dim, banks),
+        adaln = adaln(dim, MOD_SLICES, banks),
+        av_ss = adaln(dim, AV_SS_SLICES, banks),
+        av_gate = adaln(dim, AV_GATE_SLICES, banks),
+        head_proj = biased_linear(dim, HEAD_SLICES * dim, banks),
         head_table = weight([HEAD_SLICES * dim], dtype.f32),
-        proj_out = dit_linear(channels, dim, banks),
+        proj_out = biased_linear(dim, channels, banks),
     )
 
-def connector(prefix, dim, heads, layers, banks):
+def connector(dim, heads, layers, banks):
     head_dim = dim // heads
     return struct(
         registers = weight([TEXT_LEN, dim]),
         blocks = [
             struct(
-                attn = attention("{}.block.{}.attn".format(prefix, l), dim, heads, head_dim, banks),
+                attn = attention(dim, heads, head_dim, banks),
                 ffn = ffn(dim, CONN_FF_MULT, True, banks),
             )
-            for l in range(layers)
+            for _ in range(layers)
         ],
         dim = dim,
         heads = heads,
@@ -295,7 +292,7 @@ def text_encoder(d, banks, kv):
         layers = [text_layer(l, banks, kv) for l in range(g.layers)],
         final_norm = weight([g.hidden]),
         proj = [
-            struct(linear = dit_linear(width, g.hidden * TEXT_STATES, banks), rescale = f32(sqrt(width / g.hidden)))
+            struct(linear = biased_linear(g.hidden * TEXT_STATES, width, banks), rescale = f32(sqrt(width / g.hidden)))
             for width in [d.cross_dim, d.audio_cross_dim]
         ],
     )
@@ -327,21 +324,19 @@ def vae(banks):
     for i in range(4):
         c_in, c_out = dims[i], dims[i + 1]
         stride = VAE_UP_STRIDES[i]
-        prefix = "vae.up.{}".format(i)
         up.append(struct(
             upsampler = vae_conv(c_out * stride[0] * stride[1] * stride[2], c_in, banks),
             stride = stride,
-            resnets = [vae_resnet(c_out, banks) for r in range(VAE_UP_RESNETS[i])],
+            resnets = [vae_resnet(c_out, banks) for _ in range(VAE_UP_RESNETS[i])],
         ))
-    row = lambda name: weight([VAE_Z])
     return struct(
         z = VAE_Z,
         patch = VAE_PATCH,
-        latents_mean = row("vae.latents_mean"),
-        latents_std = row("vae.latents_std"),
-        zero = row("vae.zero"),
+        latents_mean = weight([VAE_Z]),
+        latents_std = weight([VAE_Z]),
+        zero = weight([VAE_Z]),
         conv_in = vae_conv(top, VAE_Z, banks),
-        mid = [vae_resnet(top, banks) for r in range(VAE_MID_RESNETS)],
+        mid = [vae_resnet(top, banks) for _ in range(VAE_MID_RESNETS)],
         up = up,
         conv_out = vae_conv(VAE_RGB * VAE_PATCH * VAE_PATCH, dims[4], banks),
     )
@@ -382,15 +377,15 @@ def declare(id, deploy):
         rope_axes = ROPE_AXES,
         t_freq_dim = T_FREQ_DIM,
         dit = struct(
-            video = stream("dit.video", d.channels, d.dim, banks),
-            audio = stream("dit.audio", d.channels, d.audio_dim, banks),
-            prompt = adaln("dit.prompt", d.dim, PROMPT_SLICES, banks),
-            audio_prompt = adaln("dit.audio_prompt", d.audio_dim, PROMPT_SLICES, banks),
-            blocks = [block("dit.block.{}".format(i), d, banks) for i in range(d.layers)],
+            video = stream(d.channels, d.dim, banks),
+            audio = stream(d.channels, d.audio_dim, banks),
+            prompt = adaln(d.dim, PROMPT_SLICES, banks),
+            audio_prompt = adaln(d.audio_dim, PROMPT_SLICES, banks),
+            blocks = [block(d, banks) for _ in range(d.layers)],
         ),
         connectors = (
-            connector("connectors.video", d.cross_dim, d.heads, d.conn_layers, banks),
-            connector("connectors.audio", d.audio_cross_dim, d.audio_heads, d.conn_layers, banks),
+            connector(d.cross_dim, d.heads, d.conn_layers, banks),
+            connector(d.audio_cross_dim, d.audio_heads, d.conn_layers, banks),
         ),
         te = text_encoder(d, banks, deploy.kv) if flagship else None,
         vae = vae(dtype.bf16) if flagship else None,
@@ -421,8 +416,8 @@ def read(reads, m):
     if m.vae != None:
         read_vae(reads, m.vae)
 
-LENSES = [
-    lens("diffusers", extra = read),
+CHECKPOINTS = [
+    checkpoint("diffusers", extra = read),
 ]
 
 def read_vae(reads, v):
@@ -481,7 +476,7 @@ def dit(reads, m, d):
 
 def read_stream(reads, s, proj_in, time_embed, prefix, dim):
     video = prefix == ""
-    biased(reads, s.patchify, proj_in)
+    read_biased(reads, s.patchify, proj_in)
     read_adaln(reads, s.adaln, time_embed, dim, adaln_order(9))
     l2 = time_embed + ".emb.timestep_embedder.linear_2"
     rows = list(range(dim)) + list(range(dim))
@@ -492,12 +487,12 @@ def read_stream(reads, s, proj_in, time_embed, prefix, dim):
     av = "dit.av_cross_attn_{}".format("video" if video else "audio")
     read_adaln(reads, s.av_ss, av + "_scale_shift", dim, [0, 1, 2, 3])
     read_adaln(reads, s.av_gate, av + ("_a2v_gate" if video else "_v2a_gate"), dim, [0])
-    biased(reads, s.proj_out, "dit.{}proj_out".format(prefix))
+    read_biased(reads, s.proj_out, "dit.{}proj_out".format(prefix))
 
 def read_adaln(reads, head, stem, dim, order):
     emb = stem + ".emb.timestep_embedder"
-    biased(reads, head.embed.linear_1, emb + ".linear_1")
-    biased(reads, head.embed.linear_2, emb + ".linear_2")
+    read_biased(reads, head.embed.linear_1, emb + ".linear_1")
+    read_biased(reads, head.embed.linear_2, emb + ".linear_2")
     proj = stem + ".linear"
     reads.read_expr(head.proj.w, ordered(proj + ".weight", order, dim))
     reads.read_expr(head.proj.bias, ordered(proj + ".bias", order, dim))
@@ -519,17 +514,17 @@ def side(reads, s, stem, prefix, dim):
     feed_forward(reads, s.ffn, "{}.{}ff".format(stem, prefix))
 
 def read_attention(reads, a, stem):
-    biased(reads, a.q, stem + ".to_q")
-    biased(reads, a.k, stem + ".to_k")
-    biased(reads, a.v, stem + ".to_v")
+    read_biased(reads, a.q, stem + ".to_q")
+    read_biased(reads, a.k, stem + ".to_k")
+    read_biased(reads, a.v, stem + ".to_v")
     reads.read(a.q_norm, stem + ".norm_q.weight")
     reads.read(a.k_norm, stem + ".norm_k.weight")
-    biased(reads, a.gate, stem + ".to_gate_logits")
-    biased(reads, a.out, stem + ".to_out.0")
+    read_biased(reads, a.gate, stem + ".to_gate_logits")
+    read_biased(reads, a.out, stem + ".to_out.0")
 
 def feed_forward(reads, ff, stem):
-    biased(reads, ff.up, stem + ".net.0.proj")
-    biased(reads, ff.down, stem + ".net.2")
+    read_biased(reads, ff.up, stem + ".net.0.proj")
+    read_biased(reads, ff.down, stem + ".net.2")
 
 def read_connector(reads, conn, stem):
     registers = "connectors.{}_connector.learnable_registers".format(stem)
@@ -625,7 +620,7 @@ def text(arm, te):
     y, states = arm.fold_layers(te.layers, (y, [rms(y)]), step)
     states = states + [rms(rmsnorm(y, te.final_norm, g.eps))]
     x = ops.gather.concat_cols(states)
-    out = [ops.elemwise.add_bias(p.linear.bias, ops.elemwise.mul_scalar(p.rescale, ops.linear.matmul(x, p.linear.w))) for p in te.proj]
+    out = [ops.elemwise.add_bias(p.linear.bias, ops.elemwise.mul_scalar(p.rescale, p.linear.w(x))) for p in te.proj]
     output("hidden", ops.gather.concat_cols(out))
 
 def modulate(x, scale_shift, lanes):
@@ -650,7 +645,7 @@ def stream_mods(heads, t, m):
     proj9, hidden = heads.adaln(sin)
     av_ss, _ = heads.av_ss(sin)
     av_gate, _ = heads.av_gate(sin)
-    head = ops.elemwise.add_bias(heads.head_table, run_linear(heads.head_proj, hidden))
+    head = ops.elemwise.add_bias(heads.head_table, heads.head_proj(hidden))
     return struct(proj9 = proj9, av_ss = av_ss, av_gate = av_gate, head = head)
 
 def qk_norm(x, gain):
@@ -660,21 +655,21 @@ def turn(x, positions, dims, head_dim):
     return ops.elemwise.rope_axes(x, positions, dims, [ROPE_THETA] * 4, "split_ladder", head_dim, head_dim)
 
 def gate_out(o, h, a):
-    logits = run_linear(a.gate, h)
+    logits = a.gate(h)
     gated = ops.elemwise.gate_sigmoid_mul_heads(o, logits, a.head_dim, GATE_SCALE)
-    return run_linear(a.out, gated)
+    return a.out(gated)
 
 def self_attention(h, a, dims, g):
-    q, k, v = run_linear(a.q, h), run_linear(a.k, h), run_linear(a.v, h)
+    q, k, v = a.q(h), a.k(h), a.v(h)
     q = turn(qk_norm(q, a.q_norm), g.positions, dims, a.head_dim)
     k = turn(qk_norm(k, a.k_norm), g.positions, dims, a.head_dim)
     o = attend(q, k, v, g, g, a.head_dim, a.sm_scale, group_block_diagonal())
     return gate_out(o, h, a)
 
 def cross_attention(h, ctx, a, rope, qg, kg):
-    q = qk_norm(run_linear(a.q, h), a.q_norm)
-    k = qk_norm(run_linear(a.k, ctx), a.k_norm)
-    v = run_linear(a.v, ctx)
+    q = qk_norm(a.q(h), a.q_norm)
+    k = qk_norm(a.k(ctx), a.k_norm)
+    v = a.v(ctx)
     if rope != None:
         q_pos, k_pos, dims = rope
         q = turn(q, q_pos, dims, a.head_dim)
@@ -765,8 +760,8 @@ def denoise(arm, m):
     prompt_v, _ = dit.prompt(sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), m))
     prompt_a, _ = dit.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), m))
 
-    xv = run_linear(dit.video.patchify, patched(vid, d))
-    xa = run_linear(dit.audio.patchify, patched(aud, d))
+    xv = dit.video.patchify(patched(vid, d))
+    xa = dit.audio.patchify(patched(aud, d))
     ctx_rows, actx_rows = connect(ctx, video_conn, 0, m), connect(actx, audio_conn, 1, m)
     # Normed last, so each norm lies near the first block's modulate of it.
     ctx_rows, actx_rows = rms(ctx_rows), rms(actx_rows)
@@ -781,7 +776,7 @@ def denoise(arm, m):
 
     def head(x, s, mods, g):
         h = ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(x, NORM_EPS), mods.head, g.lanes, "scale_shift")
-        return run_linear(s.proj_out, h)
+        return s.proj_out(h)
 
     vv = head(xv, dit.video, mods_v, vg)
     va = head(xa, dit.audio, mods_a, ag)

@@ -231,8 +231,8 @@ def read_expert_bank(reads, w, names):
 def at(l, leaf):
     return "language_model.model.layers.{}.{}".format(l, leaf)
 
-def lenses(m):
-    return [lens(
+def checkpoints(m):
+    return [checkpoint(
         "huggingface",
         recognizes = lambda c: has("language_model.model.embed_tokens.weight"),
         extra = read,

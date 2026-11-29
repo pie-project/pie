@@ -521,7 +521,19 @@ impl Package {
                 .iter()
                 .map(crate::import::stated)
                 .collect::<Result<Vec<_>, _>>()?;
-            let listed = if let Some(lenses_fn) =
+            let listed = if let Some(cp_fn) = self
+                .entry("checkpoints")
+                .map_err(|e| illegible(format!("{e:#}")))?
+            {
+                let cp_fn = heap.access_owned_frozen_value(&cp_fn);
+                eval.eval_function(cp_fn, &[m], &[])
+                    .map_err(|e| illegible(format!("{e}")))?
+            } else if let Some(cp_val) = self
+                .entry("CHECKPOINTS")
+                .map_err(|e| illegible(format!("{e:#}")))?
+            {
+                heap.access_owned_frozen_value(&cp_val)
+            } else if let Some(lenses_fn) =
                 self.entry("lenses").map_err(|e| illegible(format!("{e:#}")))?
             {
                 let lenses_fn = heap.access_owned_frozen_value(&lenses_fn);
@@ -541,7 +553,7 @@ impl Package {
             };
             let listed: Vec<Star<'_>> = listed
                 .iterate(heap)
-                .map_err(|e| illegible(format!("`formats`/`LENSES` returned no list: {e}")))?
+                .map_err(|e| illegible(format!("`CHECKPOINTS`/`formats` returned no list: {e}")))?
                 .collect();
             let mapped_fn = self
                 .codec_symbol("mapped")

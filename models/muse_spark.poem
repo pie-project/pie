@@ -4,7 +4,7 @@
 # does, NVFP4 ones.
 
 load("//pie/codec.poem", "stacked_bank", read_fused = "fused")
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_no_scale", "rmsnorm_plus_one")
 
 ATEM = template("atem_open")
@@ -87,7 +87,7 @@ FULL = 1
 def spark_layer(l, d, w, routed, kv):
     hidden, hd, pooled, iw = d.hidden, d.head_dim, d.pooled, d.inter
     q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(hidden)
     bank = w if l in d.dense_experts else routed
     s = struct(
         full = full(l),
@@ -135,7 +135,7 @@ def spark_layer(l, d, w, routed, kv):
 
         # Each head normed, then gated, in one pass.
         a = rmsnorm_gated(a, gate, None, d, m.norm_eps, "sigmoid")
-        o = corrected(normed, s.o_proj(a), s, routes)
+        o = apply_lora(normed, s.o_proj(a), s, routes)
         y, x = ops.elemwise.norm_gate(o, None, y, s.attn_gate, m.post_norm_eps, m.gate_temperature, (s.pre_ffw_norm, m.norm_eps))
 
         f = moe(m, s, x)
@@ -223,8 +223,8 @@ def huggingface(reads, m):
             stacked_bank(reads, join([w.gate, w.up], joined(w.gate.name).name, axis = 1), gate_up, legs = 2)
             stacked_bank(reads, w.down, down)
 
-LENSES = [
-    lens("huggingface", extra = huggingface),
+CHECKPOINTS = [
+    checkpoint("huggingface", extra = huggingface),
 ]
 
 def quark_bank(reads, w, planes):

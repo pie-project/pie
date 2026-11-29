@@ -1,7 +1,7 @@
 # gpt-oss 20B (with a DFlash drafter or without), its five-layer,
 # sixteen-expert miniature, and 120B.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_declare = "declare", dflash_head = "head")
 load("//lib/norm.poem", "rmsnorm")
 
@@ -104,7 +104,7 @@ def inter(iw, tp):
 def gptoss_layer(l, d, weights, experts, router, iw, kv):
     hidden, hd = d.hidden, d.head_dim
     q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(hidden)
     s = struct(
         attn = struct(
             reading = WINDOWED if l % 2 == 0 else FULL,
@@ -176,7 +176,7 @@ def gptoss_layer(l, d, weights, experts, router, iw, kv):
         a = ops.attn.attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
                             sinks = at.sinks, mask = True, scores = r == FULL)
 
-        o = corrected(x, ops.elemwise.add_bias(at.o_bias, at.o_proj(a)), s, routes)
+        o = apply_lora(x, ops.elemwise.add_bias(at.o_bias, at.o_proj(a)), s, routes)
         y = ops.elemwise.residual_add(o, y)
 
         e = s.mlp
@@ -201,7 +201,6 @@ def declare(id, deploy):
         d = dims(deploy.layers or d.layers, deploy.experts or d.experts)
     r = roles(deploy, "weights", "experts", exact = True)
     weights, experts = r.weights, r.experts
-    dense = compute(weights)
     router = dtype.u8g64 if weights in [dtype.u4g64, dtype.u4g32] else weights
     hidden, hd = d.hidden, d.head_dim
     iw = inter(d.inter, deploy.tp)
@@ -218,7 +217,7 @@ def declare(id, deploy):
         layers = [gptoss_layer(l, d, weights, experts, router, iw, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for l in range(d.layers)],
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
-        dflash = dflash_declare(DFLASH_20B, "aux", hidden, d.vocab, d.norm_eps, weights, dense, kv = deploy.kv)
+        dflash = dflash_declare(DFLASH_20B, hidden, d.vocab, d.norm_eps, weights, kv = deploy.kv)
             if deploy.drafter == "dflash" else None,
     )
 
@@ -230,16 +229,16 @@ TRANSFORMERS = dtype.u8
 MLX = dtype.u32
 BANK_ROWS = 1
 
-def lenses(m):
+def checkpoints(m):
     codes = lambda probe, want: lambda checkpoint: has(probe) and stored(probe) == raw(want)
     return [
-        lens(
+        checkpoint(
             "transformers",
             recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", TRANSFORMERS),
             extra = lambda reads, m: read(reads, m, TRANSFORMERS),
             states = configured(m),
         ),
-        lens(
+        checkpoint(
             "mlx_lm",
             recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX),
             extra = lambda reads, m: read(reads, m, MLX),

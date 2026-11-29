@@ -291,25 +291,28 @@ pub fn window_sink(
 }
 
 pub fn mla_plan(inputs: &Input, heads: u32, kv_lora_rank: u32) -> Value {
-    let kv_indptr = inputs.kv_indptr();
-    let kv_indices = inputs.kv_indices();
-    let last_page_len = inputs.last_page_len();
-    let kv_len = inputs.kv_len();
-    let r = kv_indptr.rec();
-    let plan = r.fresh(Ty::Struct(StructKind::MlaPlan));
-    r.push(
-        Attn::MlaPlan {
-            kv_indptr: kv_indptr.id(),
-            kv_indices: kv_indices.id(),
-            last_page_len: last_page_len.id(),
-            kv_len: kv_len.id(),
-            heads,
-            kv_lora_rank,
-            plan: plan.id(),
-        },
-        &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
-    );
-    plan
+    let key = format!("attn.mla_plan {:?} {heads} {kv_lora_rank}", inputs.rows());
+    inputs.recorder().once(key, || {
+        let kv_indptr = inputs.kv_indptr();
+        let kv_indices = inputs.kv_indices();
+        let last_page_len = inputs.last_page_len();
+        let kv_len = inputs.kv_len();
+        let r = kv_indptr.rec();
+        let plan = r.fresh(Ty::Struct(StructKind::MlaPlan));
+        r.push(
+            Attn::MlaPlan {
+                kv_indptr: kv_indptr.id(),
+                kv_indices: kv_indices.id(),
+                last_page_len: last_page_len.id(),
+                kv_len: kv_len.id(),
+                heads,
+                kv_lora_rank,
+                plan: plan.id(),
+            },
+            &[&kv_indptr, &kv_indices, &last_page_len, &kv_len],
+        );
+        plan
+    })
 }
 
 /// The rope part of a `kv_a` row past its `kv_lora_rank` latent.
@@ -1325,16 +1328,12 @@ pub fn attend_mla(
 
     let pages = inputs.kv(kv);
     let rec = inputs.recorder();
-    let plan = |lanes: &Input| {
-        let key = format!("attn.mla_plan {:?} {heads} {kv_lora_rank}", lanes.rows());
-        rec.once(key, || mla_plan(lanes, heads, kv_lora_rank))
-    };
     // The arm over `rows` of the lanes (and the plan) `lanes` are.
     let arm = |decode: bool, rows: Guard, lanes: &Input| {
-        let within = |x: &Value| x.refined(Guard::and(x.cond(), rows.clone()));
+        let within = |x: &Value| x.refined(rows.clone());
         let (q, q_pe) = (within(q), within(q_pe));
         let selection = selection.map(within);
-        let p = plan(lanes);
+        let p = mla_plan(lanes, heads, kv_lora_rank);
         assert!(
             selection.is_some() || sinks.is_none(),
             "`attn.attend_mla` folds sinks into a selection's scores; no dense kernel returns \
@@ -1361,10 +1360,14 @@ pub fn attend_mla(
     } else {
         let one = rec.guard_of(&fact::single_token());
         let (decode, prefill) = (one.clone(), !one);
-        vec![
-            arm(true, decode.clone(), &inputs.refined(decode)),
-            arm(false, prefill.clone(), &inputs.refined(prefill)),
-        ]
+        let mut out = Vec::with_capacity(2);
+        if possible(q, decode.clone()) {
+            out.push(arm(true, decode.clone(), &inputs.refined(decode)));
+        }
+        if possible(q, prefill.clone()) {
+            out.push(arm(false, prefill.clone(), &inputs.refined(prefill)));
+        }
+        out
     };
     let join = |mut parts: Vec<Value>| {
         if parts.len() == 1 {

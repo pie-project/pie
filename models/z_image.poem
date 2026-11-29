@@ -2,8 +2,8 @@
 # its diffusion transformer alone.
 
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "attend", "biased", "chunks", "run_linear", dit_linear = "linear")
-load("//lib/qwen3_encoder.poem", "QWEN3_4B", "encoder", "qwen3_encode", "te_read")
+load("//lib/dit.poem", "attend", "biased_linear", "chunks", "read_biased")
+load("//lib/qwen3_encoder.poem", "QWEN3_4B", "Qwen3Encoder", "te_read")
 load("//lib/vae.poem", "flux_vae", "vae_decode", "vae_encode", "vae_read")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
@@ -72,19 +72,18 @@ DIMS = {
 
 def block(d, modulated, banks):
     dim, hd, inter = d.dim, d.head_dim, d.inter
-    norm = lambda s, width: weight([width])
     s = struct(
-        ada = dit_linear(MOD_SLICES * dim, ADALN_DIM, banks) if modulated else None,
-        attn_norm1 = norm("attn_norm1", dim),
-        attn_norm2 = norm("attn_norm2", dim),
-        ffn_norm1 = norm("ffn_norm1", dim),
-        ffn_norm2 = norm("ffn_norm2", dim),
+        ada = biased_linear(ADALN_DIM, MOD_SLICES * dim, banks) if modulated else None,
+        attn_norm1 = weight([dim]),
+        attn_norm2 = weight([dim]),
+        ffn_norm1 = weight([dim]),
+        ffn_norm2 = weight([dim]),
         attn = struct(
             q = linear(dim, dim, banks),
             k = linear(dim, dim, banks),
             v = linear(dim, dim, banks),
-            q_norm = norm("q_norm", hd),
-            k_norm = norm("k_norm", hd),
+            q_norm = weight([hd]),
+            k_norm = weight([hd]),
             out = linear(dim, dim, banks),
         ),
         mlp = struct(
@@ -168,9 +167,9 @@ def declare(id, deploy):
     if d.rope_dims[0] + d.rope_dims[1] + d.rope_dims[2] + d.rope_dims[3] != d.head_dim or d.heads * d.head_dim != d.dim:
         fail("the rotary axes cover the whole head, and heads × head_dim is the width")
     dim = d.dim
-    blocks = lambda stem, count, modulated: [
+    blocks = lambda count, modulated: [
         block(d, modulated, banks)
-        for i in range(count)
+        for _ in range(count)
     ]
     turbo = id == "z-image-turbo"
     return struct(
@@ -181,24 +180,24 @@ def declare(id, deploy):
         t_freq_dim = T_FREQ_DIM,
         rope_axes = ROPE_AXES,
         dit = struct(
-            x_embed = dit_linear(dim, PATCH_FEATURES, banks),
+            x_embed = biased_linear(PATCH_FEATURES, dim, banks),
             cap_norm = weight([d.cap_width]),
-            cap_embed = dit_linear(dim, d.cap_width, banks),
+            cap_embed = biased_linear(d.cap_width, dim, banks),
             cap_pad_mod = linear(1, 2 * dim),
             x_pad_mod = linear(1, 2 * dim),
-            t_mlp0 = dit_linear(T_MID, T_FREQ_DIM, banks),
-            t_mlp1 = dit_linear(ADALN_DIM, T_MID, banks),
+            t_mlp0 = biased_linear(T_FREQ_DIM, T_MID, banks),
+            t_mlp1 = biased_linear(T_MID, ADALN_DIM, banks),
             t_flip = weight([1], dtype.f32, values = [T_FLIP]),
             one = weight([1], dtype.f32, values = [1.0]),
             # Every rope position is offset by the origin 1 down the time axis.
             origin = weight([ROPE_AXES], dtype.f32, values = [1.0, 0.0, 0.0]),
-            noise_refiner = blocks("noise", d.refiner_layers, True),
-            context_refiner = blocks("context", d.refiner_layers, False),
-            layers = blocks("layer", d.joint_layers, True),
-            final_ada = dit_linear(dim, ADALN_DIM, banks),
-            final_linear = dit_linear(PATCH_FEATURES, dim, banks),
+            noise_refiner = blocks(d.refiner_layers, True),
+            context_refiner = blocks(d.refiner_layers, False),
+            layers = blocks(d.joint_layers, True),
+            final_ada = biased_linear(ADALN_DIM, dim, banks),
+            final_linear = biased_linear(dim, PATCH_FEATURES, banks),
         ),
-        te = encoder(QWEN3_4B, TE_LAYERS, banks, dtype.bf16) if turbo else None,
+        te = Qwen3Encoder(QWEN3_4B, TE_LAYERS, banks, dtype.bf16) if turbo else None,
         vae = flux_vae(CHANNELS, CHANNELS, vae_latent) if turbo else None,
         shift = 3.0,
         tap = deploy.tap or "",
@@ -234,11 +233,11 @@ def generative(m):
 DIFFUSERS = "a diffusers pipeline (`dit.`/`te.` prefixes)"
 BARE = "a bare transformer state_dict"
 
-def lenses(m):
+def checkpoints(m):
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [lens(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
+    out = [checkpoint(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
     if m.te == None:
-        out.append(lens(
+        out.append(checkpoint(
             BARE,
             recognizes = lambda checkpoint: not pipeline(checkpoint),
             extra = lambda reads, m: read(reads, m, ""),
@@ -277,11 +276,11 @@ def dit(reads, m, prefix):
     reads.read_expr(m.x_embed.w, src(x_embed + ".weight").gather(1, PATCH_ORDER))
     reads.read(m.x_embed.bias, x_embed + ".bias")
     reads.read(m.cap_norm, at("cap_embedder.0.weight"))
-    biased(reads, m.cap_embed, at("cap_embedder.1"))
+    read_biased(reads, m.cap_embed, at("cap_embedder.1"))
     pad_table(reads, m.cap_pad_mod, at("cap_pad_token"))
     pad_table(reads, m.x_pad_mod, at("x_pad_token"))
-    biased(reads, m.t_mlp0, at("t_embedder.mlp.0"))
-    biased(reads, m.t_mlp1, at("t_embedder.mlp.2"))
+    read_biased(reads, m.t_mlp0, at("t_embedder.mlp.0"))
+    read_biased(reads, m.t_mlp1, at("t_embedder.mlp.2"))
     for stem, blocks in [
         ("noise_refiner", m.noise_refiner),
         ("context_refiner", m.context_refiner),
@@ -289,7 +288,7 @@ def dit(reads, m, prefix):
     ]:
         for i, b in enumerate(blocks):
             transformer_block(reads, b, at("{}.{}".format(stem, i)))
-    biased(reads, m.final_ada, at("all_final_layer.2-1.adaLN_modulation.1"))
+    read_biased(reads, m.final_ada, at("all_final_layer.2-1.adaLN_modulation.1"))
     final = at("all_final_layer.2-1.linear")
     reads.read_expr(m.final_linear.w, src(final + ".weight").gather(0, PATCH_ORDER))
     reads.read_expr(m.final_linear.bias, src(final + ".bias").gather(0, PATCH_ORDER))
@@ -297,7 +296,7 @@ def dit(reads, m, prefix):
 def transformer_block(reads, b, stem):
     n = lambda s: stem + "." + s
     if b.ada != None:
-        biased(reads, b.ada, n("adaLN_modulation.0"))
+        read_biased(reads, b.ada, n("adaLN_modulation.0"))
     reads.read(b.attn_norm1, n("attention_norm1.weight"))
     reads.read(b.attn_norm2, n("attention_norm2.weight"))
     reads.read(b.ffn_norm1, n("ffn_norm1.weight"))
@@ -329,7 +328,7 @@ def forward(m, inputs):
     switch("positions", ["computed", "given"])
     reading = lambda name: inputs.on(switch_is("reading", name))
     if m.te != None:
-        qwen3_encode(reading("text"), m.te)
+        m.te(reading("text"))
     denoise(reading("denoise"), m)
     if m.vae != None:
         decode(reading("vae.decode"), m)
@@ -366,7 +365,7 @@ def refine(ctx, m, positions, pad):
     d, dit = m.dims, m.dit
     c = ctx.input("context", dtype.bf16, "row", d.cap_width, rows = CAPTION_ROWS)
     c = rmsnorm(c, dit.cap_norm, NORM_EPS)
-    c = run_linear(dit.cap_embed, c)
+    c = dit.cap_embed(c)
     c = ops.elemwise.modulate(c, dit.cap_pad_mod(pad), None, "scale_shift")
     geom = struct(positions = positions, perm = ctx.row_permutation(), csr = ctx.lane_indptr(), mask = unmasked())
     return ctx.fold_layers(dit.context_refiner, c, lambda l, b, c: b(c, None, m, geom, "")[0])
@@ -420,7 +419,7 @@ def denoise(arm, m):
     t = arm.input("timestep", dtype.f32, "lane", 1)
     u = ops.elemwise.add_bias(dit.t_flip, ops.elemwise.mul_scalar(-0.5, ops.elemwise.add(t, t)))
     temb = ops.elemwise.sinusoid(u, m.t_freq_dim, T_MAX_PERIOD, True, 1.0)
-    temb = run_linear(dit.t_mlp1, ops.elemwise.silu(run_linear(dit.t_mlp0, temb)))
+    temb = dit.t_mlp1(ops.elemwise.silu(dit.t_mlp0(temb)))
 
     img_lanes = lanes.on(image)
     img_positions = positions.on(image)
@@ -442,7 +441,7 @@ def denoise(arm, m):
     stop = lambda v: struct(tapped = tapped_velocity(v, context))
     if tap == "latents":
         return tapped_velocity(x, context)
-    x = run_linear(dit.x_embed, x)
+    x = dit.x_embed(x)
     x = ops.elemwise.modulate(x, dit.x_pad_mod(x_pad), None, "scale_shift")
     if tap == "x_linear":
         return tapped_velocity(x, context)
@@ -452,7 +451,7 @@ def denoise(arm, m):
     def refiner(l, b, x):
         if type(x) == "struct":
             return x
-        mods = adaln(run_linear(b.ada, temb_img), d.dim)
+        mods = adaln(b.ada(temb_img), d.dim)
         if l == 0 and tap in ["normed0", "scaled0"]:
             h = rmsnorm(x, b.attn_norm1, NORM_EPS)
             if tap == "scaled0":
@@ -474,7 +473,7 @@ def denoise(arm, m):
     def layer(l, b, u):
         if type(u) == "struct":
             return u
-        mods = adaln(run_linear(b.ada, temb), d.dim)
+        mods = adaln(b.ada(temb), d.dim)
         u = b(u, (mods, lanes), m, joint, "")[0]
         if tap == "layer{}".format(l):
             return struct(tapped = tapped_velocity(u.on(image), u.on(~image)))
@@ -484,12 +483,12 @@ def denoise(arm, m):
     if type(u) == "struct":
         return u.tapped
 
-    scale = run_linear(dit.final_ada, ops.elemwise.silu(temb)).on(image)
+    scale = dit.final_ada(ops.elemwise.silu(temb)).on(image)
     u = u.on(image)
     h = ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(u, FINAL_LN_EPS), scale, img_lanes, "scale")
     if tap == "final_norm":
         return tapped_velocity(h, context)
-    v = run_linear(dit.final_linear, h)
+    v = dit.final_linear(h)
     if tap == "final_linear":
         return tapped_velocity(v, context)
     if tap:

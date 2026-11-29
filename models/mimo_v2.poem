@@ -1,7 +1,8 @@
 # MiMo-V2.6: Flash (311B) and Pro (1.02T), each with an eight-expert
 # miniature; and Flash's first six layers with every expert kept.
 
-load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "SwiGLU")
 load("//lib/norm.poem", "rmsnorm")
 
 MIMO = template("mimo")
@@ -102,21 +103,9 @@ FULL = 1
 def mimo_mlp(l, d, weights, experts):
     hidden = d.hidden
     if l in d.dense:
-        di = d.dense_inter
-        s = struct(
-            routed = False,
-            inter = di,
-            gate = linear(hidden, di, weights),
-            up = linear(hidden, di, weights),
-            down = linear(di, hidden, weights),
-        )
-        def dense_fwd(s, x):
-            gate, up = s.gate(x), s.up(x)
-            return s.down(ops.linear.glu(gate, gating.swiglu(), up = up))
-        return module(s, dense_fwd)
+        return SwiGLU(hidden, d.dense_inter, weights)
     iw = d.inter
     s = struct(
-        routed = True,
         experts = d.experts,
         top_k = d.top_k,
         inter = iw,
@@ -147,7 +136,7 @@ def mimo_layer(l, d, weights, experts, unpadded, kv_dt):
     kv_w = kv_heads * PADDED
     q_qk = d.q_heads * d.qk_head_dim
     kv_kv = kv_heads * (d.qk_head_dim + d.v_head_dim)
-    lora_a, lora_b = banks(hidden)
+    lora_a, lora_b = lora_banks(hidden)
     s = struct(
         attn = struct(
             reading = reading,
@@ -194,7 +183,7 @@ def mimo_layer(l, d, weights, experts, unpadded, kv_dt):
         # Each head's values are its first half; the padding after them is
         # cut off before the output projection reads them.
         a, _ = ops.gather.split_q_gate(a, m.v_head_dim)
-        o = corrected(x, at.o_proj(a), s, routes)
+        o = apply_lora(x, at.o_proj(a), s, routes)
         y = ops.elemwise.residual_add(o, y)
 
         x = rmsnorm(y, s.mlp_norm, s.mlp_norm_eps)
@@ -262,8 +251,8 @@ def kept_legs(reads, w, names):
     one = len(names) == 1
     kept_read(reads, w, codes[0] if one else concat(0, codes), factors[0] if one else concat(0, factors), w.shape[0])
 
-def lenses(m):
-    return [lens(
+def checkpoints(m):
+    return [checkpoint(
         "huggingface",
         recognizes = lambda checkpoint: has("model.layers.0.self_attn.qkv_proj.weight"),
         extra = huggingface,
@@ -272,7 +261,7 @@ def lenses(m):
 
 def configured(m):
     """The shape a transformers configuration states of this model."""
-    routed = [w.mlp for w in m.layers if w.mlp.routed]
+    routed = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
     stated = [
         config("hidden_size", m.hidden),
         config("vocab_size", m.vocab),
@@ -304,7 +293,7 @@ def huggingface(reads, m):
         if at.sinks != None:
             reads.read(at.sinks, n("self_attn.attention_sink_bias"))
         f = w.mlp
-        if not f.routed:
+        if not hasattr(f, "router"):
             legs = [(f.gate, n("mlp.gate_proj.weight")), (f.up, n("mlp.up_proj.weight"))]
             if kept(f.gate):
                 for leg, name in legs:
