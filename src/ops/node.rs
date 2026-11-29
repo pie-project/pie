@@ -210,6 +210,11 @@ pub async fn run_node(global: GlobalArgs, args: NodeArgs) -> Result<ExitCode> {
 }
 
 pub async fn run_up(args: UpArgs) -> Result<Answer> {
+    anyhow::ensure!(
+        args.yield_ratio.is_finite() && (0.0..=1.0).contains(&args.yield_ratio),
+        "`--yield` must be a finite value in 0.0..=1.0, got {}",
+        args.yield_ratio
+    );
     let link = dial_node(args.node.as_deref()).await?;
     let name = args.name.unwrap_or_else(|| {
         args.source
@@ -297,6 +302,11 @@ pub async fn run_ps(args: PsArgs) -> Result<Answer> {
 }
 
 pub async fn run_memory(args: MemoryArgs) -> Result<Answer> {
+    anyhow::ensure!(
+        args.yield_ratio.is_finite() && (0.0..=1.0).contains(&args.yield_ratio),
+        "`--yield` must be a finite value in 0.0..=1.0, got {}",
+        args.yield_ratio
+    );
     let link = dial_node(args.node.as_deref()).await?;
     let scope = match args.shard {
         Some(id) => BudgetScope::Shard(id),
@@ -315,23 +325,40 @@ pub async fn run_memory(args: MemoryArgs) -> Result<Answer> {
     )))
 }
 
-pub async fn run_pool(global: GlobalArgs, args: PoolArgs) -> Result<ExitCode> {
+pub async fn serve_pool(
+    global: GlobalArgs,
+    listen: String,
+    gateway: String,
+    capacity_gib: usize,
+    store: worker::PoolStore,
+    id: u64,
+) -> Result<ExitCode> {
     let ctx = crate::daemon::init(
         crate::daemon::BootSpec::pool().version(env!("CARGO_PKG_VERSION")),
         global,
     )?;
-    let store = match args.dir {
-        Some(dir) => worker::PoolStore::Dir(dir),
-        None => worker::PoolStore::Memory,
-    };
-    let listen = args.listen.clone();
-    let gateway = args.gateway.clone();
-    let capacity = args.capacity_gib << 30;
-    let id = ids::WorkerId(args.id);
+    let capacity = capacity_gib << 30;
+    let id = ids::WorkerId(id);
     let task = tokio::spawn(async move {
         if let Err(error) = worker::run_pool(&listen, &gateway, capacity, store, id).await {
             tracing::error!(%error, "pool stopped");
         }
     });
     Ok(ctx.run_until_signal(async move { task.abort() }).await)
+}
+
+pub async fn run_pool(global: GlobalArgs, args: PoolArgs) -> Result<ExitCode> {
+    let store = match args.dir {
+        Some(dir) => worker::PoolStore::Dir(dir),
+        None => worker::PoolStore::Memory,
+    };
+    serve_pool(
+        global,
+        args.listen,
+        args.gateway,
+        args.capacity_gib,
+        store,
+        args.id,
+    )
+    .await
 }

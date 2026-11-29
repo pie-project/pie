@@ -1891,6 +1891,7 @@ version = "0.6.0"
 dependencies = [
  "block2",
  "checkpoint",
+ "comm",
  "engine",
  "engine-cpu",
  "engine-metal",
@@ -3735,6 +3736,7 @@ dependencies = [
  "ids",
  "libc",
  "serde",
+ "serde_json",
  "tarpc",
  "tempfile",
  "tokio",
@@ -4594,7 +4596,6 @@ dependencies = [
 name = "pool"
 version = "0.6.0"
 dependencies = [
- "libc",
  "tokio",
  "tracing",
  "transport",

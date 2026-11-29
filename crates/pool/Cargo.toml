@@ -18,9 +18,6 @@ transport = { path = "../transport", features = ["tcp"] }
 tokio = { version = "1.53", features = ["sync", "rt"] }
 tracing = "0.1"
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [features]
 # Keeps pages in an object store a NIXL storage plugin fronts.
 nixl = ["transport/nixl"]

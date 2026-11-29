@@ -121,7 +121,7 @@ fn make_gqa_mla_hybrid_shard(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
     // Boot a live pinned-DRAM Pool serving over TCP on an ephemeral loopback port.
-    let pool = pool::Pool::new_pinned(64 << 20);
+    let pool = pool::Pool::new(64 << 20);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pool_addr = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
@@ -179,9 +179,10 @@ async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
         },
         PageAxisOrder::Hnd,
     )];
-    let (plan_tp1, out_tp1) = fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_tp1, &keys)
-        .await
-        .expect("fetch resharded TP=1 from TCP pool");
+    let (plan_tp1, out_tp1, _bytes_tp1) =
+        fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_tp1, &keys)
+            .await
+            .expect("fetch resharded TP=1 from TCP pool");
     assert!(!plan_tp1.is_one_to_one_direct());
     assert_eq!(plan_tp1.hybrid_ops.len(), 2, "2 recurrent layers (2 and 5)");
     let expected_tp1 = build_shard_bytes(&dst_tp1[0], keys.len());
@@ -219,9 +220,10 @@ async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
             PageAxisOrder::Hnd,
         ),
     ];
-    let (_plan_pp2, out_pp2) = fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_pp2, &keys)
-        .await
-        .expect("fetch resharded PP=2 from TCP pool");
+    let (_plan_pp2, out_pp2, _bytes_pp2) =
+        fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_pp2, &keys)
+            .await
+            .expect("fetch resharded PP=2 from TCP pool");
     assert_eq!(
         out_pp2[&20],
         build_shard_bytes(&dst_pp2[0], keys.len()),
@@ -254,9 +256,10 @@ async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
             )
         })
         .collect();
-    let (_plan_tp4, out_tp4) = fetch_resharded_from_pool_tcp(&pool_addr, &dst_tp1, &dst_tp4, &keys)
-        .await
-        .expect("fetch resharded TP=4 from TCP pool");
+    let (_plan_tp4, out_tp4, _bytes_tp4) =
+        fetch_resharded_from_pool_tcp(&pool_addr, &dst_tp1, &dst_tp4, &keys)
+            .await
+            .expect("fetch resharded TP=4 from TCP pool");
     for shard in &dst_tp4 {
         assert_eq!(
             out_tp4[&shard.shard_id],

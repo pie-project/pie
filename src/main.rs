@@ -330,37 +330,49 @@ fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
         )
     })?;
     let engine: &str = args.engine.as_deref().unwrap_or(default_engine_name());
-    let devices: Vec<String> = if args.devices.is_empty() {
-        vec![format!("{engine}:0")]
+    let devices: Vec<toml::Value> = if args.devices.is_empty() {
+        vec![toml::Value::String(format!("{engine}:0"))]
     } else {
-        args.devices.clone()
+        args.devices
+            .iter()
+            .cloned()
+            .map(toml::Value::String)
+            .collect()
     };
     let listen = args
         .listen
         .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
-    let dev_list = devices
-        .iter()
-        .map(|d| format!("{d:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut toml = format!(
-        "[server]\nlisten = {listen:?}\n\n[model]\nname = {source:?}\nsource = {source:?}\n\n[engine]\ntype = {engine:?}\ndevice = [{dev_list}]\n",
-        listen = listen.to_string(),
-    );
+
+    let mut server = toml::Table::new();
+    server.insert("listen".into(), toml::Value::String(listen.to_string()));
+
+    let mut model = toml::Table::new();
+    model.insert("name".into(), toml::Value::String(source.to_string()));
+    model.insert("source".into(), toml::Value::String(source.to_string()));
+
+    let mut eng = toml::Table::new();
+    eng.insert("type".into(), toml::Value::String(engine.to_string()));
+    eng.insert("device".into(), toml::Value::Array(devices));
     if let Some(max_ctx) = args.max_context {
-        toml.push_str(&format!("max_context = {max_ctx}\n"));
+        eng.insert("max_context".into(), toml::Value::Integer(i64::from(max_ctx)));
     }
     if args.budget_device.is_some() || args.budget_host.is_some() {
-        toml.push_str("\n[engine.memory]\n");
+        let mut mem = toml::Table::new();
         if let Some(bytes) = args.budget_device {
-            toml.push_str(&format!("budget_device = \"{bytes}B\"\n"));
+            mem.insert("budget_device".into(), toml::Value::String(format!("{bytes}B")));
         }
         if let Some(bytes) = args.budget_host {
-            toml.push_str(&format!("budget_host = \"{bytes}B\"\n"));
-            toml.push_str("budget_disk = \"0B\"\n");
+            mem.insert("budget_host".into(), toml::Value::String(format!("{bytes}B")));
+            mem.insert("budget_disk".into(), toml::Value::String("0B".into()));
         }
+        eng.insert("memory".into(), toml::Value::Table(mem));
     }
-    Ok(toml)
+
+    let mut doc = toml::Table::new();
+    doc.insert("server".into(), toml::Value::Table(server));
+    doc.insert("model".into(), toml::Value::Table(model));
+    doc.insert("engine".into(), toml::Value::Table(eng));
+    toml::to_string(&doc).context("serialize synthesized CLI config")
 }
 
 async fn serve(
@@ -378,6 +390,9 @@ async fn serve(
     let floor_yield = args
         .yield_ratio
         .unwrap_or(runtime::policy::budgets::DEFAULT_STATIC_YIELD_RATIO);
+    if !floor_yield.is_finite() || !(0.0..=1.0).contains(&floor_yield) {
+        bail!("`--yield` must be a finite value in 0.0..=1.0, got {floor_yield}");
+    }
     runtime::policy::budgets::set_static_floor(args.budget_device, floor_yield);
 
     let ctx = pie::daemon::init(
@@ -387,7 +402,7 @@ async fn serve(
 
     // Multi-process `--dp G` / `--ep E` orchestrator (`G * E > 1`): boots controller +
     // gateway and spawns `G` fault-isolated groups of `E` coupled child runtimes
-    // bound with Linux `PR_SET_PDEATHSIG(SIGTERM)` so parent exit/SIGKILL never orphans children.
+    // watched via `PIE_WATCH_PARENT_PID` (`pidfd_open` on Linux, `EVFILT_PROC` on macOS).
     if dp.saturating_mul(ep) > 1 && args.controller.is_none() {
         return serve_multi_process(ctx, global, args, dp, ep).await;
     }
@@ -476,6 +491,12 @@ fn apply_serve_overrides(
     diag: Option<&str>,
     args: &ServeArgs,
 ) -> Result<()> {
+    if args.pp.is_some() && !args.pp_shards.is_empty() {
+        bail!("`--pp` and `--pp-shards` are mutually exclusive; stage count is derived from `--pp-shards`");
+    }
+    if args.tp.is_some() && !args.tp_shards.is_empty() {
+        bail!("`--tp` and `--tp-shards` are mutually exclusive; rank count is derived from `--tp-shards`");
+    }
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -606,16 +627,6 @@ async fn serve_multi_process(
                     node::watchdog::WATCH_PARENT_PID_ENV,
                     std::process::id().to_string(),
                 );
-            #[cfg(target_os = "linux")]
-            #[allow(unsafe_code)]
-            // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and
-            // ensures child runtimes terminate automatically if the foreground parent dies.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
-            }
             children.push(
                 cmd.spawn()
                     .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?,
@@ -637,12 +648,102 @@ async fn serve_multi_process(
 
     Ok(ctx
         .run_until_signal(async move {
-            for child in &mut children {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
+            graceful_stop_children(&mut children, std::time::Duration::from_secs(5)).await;
             gw.shutdown().await;
             ctrl.shutdown().await;
         })
         .await)
+}
+
+async fn graceful_stop_children(
+    children: &mut [tokio::process::Child],
+    grace: std::time::Duration,
+) {
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    for child in children.iter() {
+        if let Some(pid) = child.id() {
+            // SAFETY: `pid` is a live child process spawned by this orchestrator.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    for child in children.iter_mut() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_serve_args() -> ServeArgs {
+        ServeArgs {
+            model: Some("org/model-\"quoted\"\\path".into()),
+            listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
+            engine: Some("cpu".into()),
+            devices: vec!["cpu:0".into()],
+            max_context: Some(1024),
+            no_measure: true,
+            dp: None,
+            ep: None,
+            pp: None,
+            pp_shards: Vec::new(),
+            tp_shards: Vec::new(),
+            auth_token_file: None,
+            tp: None,
+            budget_device: Some(1 << 30),
+            budget_host: None,
+            yield_ratio: None,
+            controller: None,
+            gateways: Vec::new(),
+            role: None,
+            ep_group: None,
+            ep_rank: None,
+            ep_size: None,
+            offload_listen: None,
+            offload_pool: None,
+            offload_min_tokens: None,
+        }
+    }
+
+    #[test]
+    fn synthesize_cli_toml_escapes_special_characters_cleanly() {
+        let args = empty_serve_args();
+        let raw = synthesize_cli_toml(&args).expect("synthesize");
+        let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
+        assert_eq!(
+            parsed["model"]["source"].as_str(),
+            args.model.as_deref()
+        );
+    }
+
+    #[test]
+    fn apply_serve_overrides_rejects_conflicting_shard_flags() {
+        let args = empty_serve_args();
+        let raw = synthesize_cli_toml(&args).unwrap();
+        let mut cfg = worker::Config::parse_file(&raw, None).unwrap();
+
+        let mut conflict_tp = empty_serve_args();
+        conflict_tp.tp = Some(2);
+        conflict_tp.tp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
+        let err = apply_serve_overrides(&mut cfg, None, &conflict_tp)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        let mut conflict_pp = empty_serve_args();
+        conflict_pp.pp = Some(2);
+        conflict_pp.pp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
+        let err = apply_serve_overrides(&mut cfg, None, &conflict_pp)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+    }
 }

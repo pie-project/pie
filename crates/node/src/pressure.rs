@@ -16,8 +16,19 @@ use fabric::node::HostMemorySnapshot;
 /// (`memory.current`, `memory.max`, PSI `memory.pressure`), and sums RSS of
 /// `tracked_pids` (including their descendant processes).
 pub fn read_host_memory(tracked_pids: &[u32]) -> HostMemorySnapshot {
+    let snap = ProcessTreeSnapshot::capture();
+    read_host_memory_with_snapshot(tracked_pids, &snap)
+}
+
+/// Same as [`read_host_memory`] but reuses an already-captured
+/// [`ProcessTreeSnapshot`] so callers (e.g. `NodeSupervisor::ps`) scan `/proc`
+/// or `proc_listallpids` only once per request.
+pub fn read_host_memory_with_snapshot(
+    tracked_pids: &[u32],
+    snap: &ProcessTreeSnapshot,
+) -> HostMemorySnapshot {
     let (total_bytes, available_bytes) = read_meminfo().unwrap_or((0, 0));
-    let pie_rss_bytes = read_process_tree_rss_bytes(tracked_pids);
+    let pie_rss_bytes = snap.tree_rss_bytes(tracked_pids);
     let cgroup = read_cgroup_v2_memory();
     HostMemorySnapshot {
         total_bytes,
@@ -229,128 +240,142 @@ pub fn parse_status_vm_rss(status: &str) -> Option<u64> {
     None
 }
 
-/// Sums resident/physical memory footprint across `root_pids` and all their live
-/// descendant processes (`ri_phys_footprint` on macOS, `VmRSS` on Linux).
-#[cfg(not(target_os = "macos"))]
-pub fn read_process_tree_rss_bytes(root_pids: &[u32]) -> u64 {
-    if root_pids.is_empty() {
-        return 0;
-    }
-    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut rss_of: HashMap<u32, u64> = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-                continue;
-            };
-            let mut ppid = None;
-            let mut rss = 0u64;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("PPid:") {
-                    ppid = rest.split_whitespace().next().and_then(|v| v.parse().ok());
-                } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    rss = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0)
-                        * 1024;
-                }
-            }
-            if let Some(parent) = ppid {
-                children_of.entry(parent).or_default().push(pid);
-            }
-            rss_of.insert(pid, rss);
-        }
-    }
-
-    let mut visited = HashSet::new();
-    let mut stack: Vec<u32> = root_pids.to_vec();
-    let mut total = 0u64;
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        total = total.saturating_add(rss_of.get(&pid).copied().unwrap_or(0));
-        if let Some(kids) = children_of.get(&pid) {
-            stack.extend(kids.iter().copied());
-        }
-    }
-    total
+/// Point-in-time snapshot of the host's process parent/child graph (and on Linux,
+/// per-PID `VmRSS`), captured once per `ps` call to avoid `1 + N` `/proc` walks.
+#[derive(Debug, Default)]
+pub struct ProcessTreeSnapshot {
+    children_of: HashMap<u32, Vec<u32>>,
+    #[cfg(not(target_os = "macos"))]
+    rss_of: HashMap<u32, u64>,
 }
 
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+impl ProcessTreeSnapshot {
+    /// Captures the current host process tree once.
+    #[cfg(not(target_os = "macos"))]
+    pub fn capture() -> Self {
+        let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rss_of: HashMap<u32, u64> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                    continue;
+                };
+                let mut ppid = None;
+                let mut rss = 0u64;
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("PPid:") {
+                        ppid = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+                    } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                        rss = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            * 1024;
+                    }
+                }
+                if let Some(parent) = ppid {
+                    children_of.entry(parent).or_default().push(pid);
+                }
+                rss_of.insert(pid, rss);
+            }
+        }
+        Self {
+            children_of,
+            rss_of,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub fn capture() -> Self {
+        // SAFETY: `proc_listallpids(null, 0)` returns required buffer size in bytes.
+        let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let cap = if needed > 0 {
+            (needed as usize / std::mem::size_of::<libc::pid_t>()).saturating_add(256)
+        } else {
+            4096
+        };
+        let mut pids = vec![0 as libc::pid_t; cap];
+        // SAFETY: `pids` has `cap * size_of::<pid_t>()` writable bytes.
+        let written = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        let count = if written > 0 {
+            (written as usize).min(pids.len())
+        } else {
+            0
+        };
+
+        let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &raw_pid in &pids[..count] {
+            if raw_pid <= 0 {
+                continue;
+            }
+            // SAFETY: `proc_bsdinfo` is a plain C struct populated by `proc_pidinfo`.
+            let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pidinfo(
+                    raw_pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&raw mut bsd).cast(),
+                    std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+                )
+            };
+            if rc == std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
+                children_of
+                    .entry(bsd.pbi_ppid)
+                    .or_default()
+                    .push(raw_pid as u32);
+            }
+        }
+        Self { children_of }
+    }
+
+    /// Sums resident/physical memory footprint across `root_pids` and all their
+    /// live descendants using this snapshot.
+    pub fn tree_rss_bytes(&self, root_pids: &[u32]) -> u64 {
+        if root_pids.is_empty() {
+            return 0;
+        }
+        let mut visited = HashSet::new();
+        let mut stack: Vec<u32> = root_pids.to_vec();
+        let mut total = 0u64;
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let bytes = self.rss_of.get(&pid).copied().unwrap_or(0);
+            #[cfg(target_os = "macos")]
+            let bytes = read_pid_rss_bytes(pid);
+            total = total.saturating_add(bytes);
+            if let Some(kids) = self.children_of.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        total
+    }
+}
+
+/// Sums resident/physical memory footprint across `root_pids` and all their live
+/// descendant processes (`ri_phys_footprint` on macOS, `VmRSS` on Linux).
 pub fn read_process_tree_rss_bytes(root_pids: &[u32]) -> u64 {
     if root_pids.is_empty() {
         return 0;
     }
-    // Query how many PIDs exist, then fetch them with headroom.
-    // SAFETY: `proc_listallpids(null, 0)` returns required buffer size in bytes.
-    let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let cap = if needed > 0 {
-        (needed as usize / std::mem::size_of::<libc::pid_t>()).saturating_add(256)
-    } else {
-        4096
-    };
-    let mut pids = vec![0 as libc::pid_t; cap];
-    // SAFETY: `pids` has `cap * size_of::<pid_t>()` writable bytes.
-    let written = unsafe {
-        libc::proc_listallpids(
-            pids.as_mut_ptr().cast(),
-            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-        )
-    };
-    let count = if written > 0 {
-        (written as usize).min(pids.len())
-    } else {
-        0
-    };
-
-    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &raw_pid in &pids[..count] {
-        if raw_pid <= 0 {
-            continue;
-        }
-        // SAFETY: `proc_bsdinfo` is a plain C struct populated by `proc_pidinfo`.
-        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::proc_pidinfo(
-                raw_pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut bsd).cast(),
-                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
-            )
-        };
-        if rc == std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
-            children_of
-                .entry(bsd.pbi_ppid)
-                .or_default()
-                .push(raw_pid as u32);
-        }
-    }
-
-    let mut visited = HashSet::new();
-    let mut stack: Vec<u32> = root_pids.to_vec();
-    let mut total = 0u64;
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        total = total.saturating_add(read_pid_rss_bytes(pid));
-        if let Some(kids) = children_of.get(&pid) {
-            stack.extend(kids.iter().copied());
-        }
-    }
-    total
+    ProcessTreeSnapshot::capture().tree_rss_bytes(root_pids)
 }
 
 #[cfg(test)]

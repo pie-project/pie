@@ -155,7 +155,10 @@ pub async fn fetch_resharded_from_pool_tcp(
         })
         .collect();
 
-    let page_tokens = dst_layouts[0].page_tokens as usize;
+    let Some(first_dst) = dst_layouts.first() else {
+        return Ok((reshard_plan, dst_buffers, fetched_bytes));
+    };
+    let page_tokens = first_dst.page_tokens as usize;
 
     for op in &reshard_plan.ops {
         let src_pages = &fetched_src[&op.src_shard];
@@ -179,29 +182,20 @@ pub async fn fetch_resharded_from_pool_tcp(
             let src_slab = &src_page[*src_off..];
             let dst_slab = &mut dst_page[*dst_off..];
 
-            let src_plane_stride = src_heads * page_tokens * vec_bytes;
-            let dst_plane_stride = dst_heads * page_tokens * vec_bytes;
-
-            for plane in 0..planes {
-                let sp = &src_slab[plane * src_plane_stride..][..src_plane_stride];
-                let dp = &mut dst_slab[plane * dst_plane_stride..][..dst_plane_stride];
-                for dh in 0..copy_heads {
-                    let sh = src_h0 + dh;
-                    let th = dst_h0 + dh;
-                    for tok in 0..page_tokens {
-                        let s_idx = match src_layer.axis_order {
-                            PageAxisOrder::Hnd => (sh * page_tokens + tok) * vec_bytes,
-                            PageAxisOrder::Nhd => (tok * src_heads + sh) * vec_bytes,
-                        };
-                        let d_idx = match dst_layer.axis_order {
-                            PageAxisOrder::Hnd => (th * page_tokens + tok) * vec_bytes,
-                            PageAxisOrder::Nhd => (tok * dst_heads + th) * vec_bytes,
-                        };
-                        dp[d_idx..d_idx + vec_bytes]
-                            .copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
-                    }
-                }
-            }
+            copy_kv_layer_planes(
+                src_slab,
+                dst_slab,
+                planes,
+                page_tokens,
+                vec_bytes,
+                src_heads,
+                dst_heads,
+                src_h0,
+                dst_h0,
+                copy_heads,
+                src_layer.axis_order,
+                dst_layer.axis_order,
+            );
         }
     }
 
@@ -223,24 +217,118 @@ pub async fn fetch_resharded_from_pool_tcp(
     Ok((reshard_plan, dst_buffers, fetched_bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn copy_kv_layer_planes(
+    src_slab: &[u8],
+    dst_slab: &mut [u8],
+    planes: usize,
+    page_tokens: usize,
+    vec_bytes: usize,
+    src_heads: usize,
+    dst_heads: usize,
+    src_h0: usize,
+    dst_h0: usize,
+    copy_heads: usize,
+    src_order: PageAxisOrder,
+    dst_order: PageAxisOrder,
+) {
+    let src_plane_stride = src_heads * page_tokens * vec_bytes;
+    let dst_plane_stride = dst_heads * page_tokens * vec_bytes;
+
+    for plane in 0..planes {
+        let sp = &src_slab[plane * src_plane_stride..][..src_plane_stride];
+        let dp = &mut dst_slab[plane * dst_plane_stride..][..dst_plane_stride];
+        match (src_order, dst_order) {
+            (PageAxisOrder::Hnd, PageAxisOrder::Hnd) => {
+                // Heads are the outer axis: `copy_heads` consecutive heads form one contiguous span.
+                let head_stride = page_tokens * vec_bytes;
+                let span = copy_heads * head_stride;
+                let s_off = src_h0 * head_stride;
+                let d_off = dst_h0 * head_stride;
+                dp[d_off..d_off + span].copy_from_slice(&sp[s_off..s_off + span]);
+            }
+            (PageAxisOrder::Nhd, PageAxisOrder::Nhd)
+                if src_heads == dst_heads
+                    && src_h0 == 0
+                    && dst_h0 == 0
+                    && copy_heads == src_heads =>
+            {
+                dp.copy_from_slice(sp);
+            }
+            (PageAxisOrder::Nhd, PageAxisOrder::Nhd) => {
+                let row_span = copy_heads * vec_bytes;
+                for tok in 0..page_tokens {
+                    let s_off = (tok * src_heads + src_h0) * vec_bytes;
+                    let d_off = (tok * dst_heads + dst_h0) * vec_bytes;
+                    dp[d_off..d_off + row_span].copy_from_slice(&sp[s_off..s_off + row_span]);
+                }
+            }
+            _ => {
+                for dh in 0..copy_heads {
+                    let sh = src_h0 + dh;
+                    let th = dst_h0 + dh;
+                    for tok in 0..page_tokens {
+                        let s_idx = match src_order {
+                            PageAxisOrder::Hnd => (sh * page_tokens + tok) * vec_bytes,
+                            PageAxisOrder::Nhd => (tok * src_heads + sh) * vec_bytes,
+                        };
+                        let d_idx = match dst_order {
+                            PageAxisOrder::Hnd => (th * page_tokens + tok) * vec_bytes,
+                            PageAxisOrder::Nhd => (tok * dst_heads + th) * vec_bytes,
+                        };
+                        dp[d_idx..d_idx + vec_bytes]
+                            .copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared single-thread background Tokio reactor for synchronous reshard I/O
+/// wrappers, avoiding per-call runtime construction and OS thread churn.
+fn shared_io_handle() -> Result<&'static tokio::runtime::Handle, String> {
+    static HANDLE: std::sync::OnceLock<Result<tokio::runtime::Handle, String>> =
+        std::sync::OnceLock::new();
+    match HANDLE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("pie-reshard-io".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let _ = tx.send(Ok(rt.handle().clone()));
+                        rt.block_on(std::future::pending::<()>());
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("build reshard tokio runtime: {e}")));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn reshard I/O thread: {e}"))?;
+        rx.recv()
+            .map_err(|_| "reshard I/O thread exited during startup".to_string())?
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(msg) => Err(msg.clone()),
+    }
+}
+
 fn run_blocking<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>> + Send + 'static,
     T: Send + 'static,
 {
-    let builder = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("build reshard tokio runtime: {e}"))
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(move || builder()?.block_on(fut))
-            .join()
-            .map_err(|_| "reshard I/O thread panicked".to_string())?
-    } else {
-        builder()?.block_on(fut)
-    }
+    let handle = shared_io_handle()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| "reshard I/O task cancelled".to_string())?
 }
 
 /// Synchronous wrapper for [`push_shard_to_pool_tcp`] used inside shard `Backend::apply`.
@@ -277,4 +365,86 @@ pub fn fetch_resharded_from_pool_sync(
         .remove(&dst_id)
         .ok_or_else(|| format!("reshard plan produced no buffer for dst shard {dst_id}"))?;
     Ok((buf, fetched_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_resharded_handles_empty_dst_layouts_without_panicking() {
+        let src = ShardLayout {
+            shard_id: 0,
+            pp_stage: 0,
+            tp_rank: 0,
+            tp_size: 1,
+            page_tokens: 16,
+            layers: Vec::new(),
+            hybrid_boundary: None,
+        };
+        let res = fetch_resharded_from_pool_tcp("127.0.0.1:1", &[src], &[], &[[1u8; 32]]).await;
+        match res {
+            Ok((plan, out, fetched)) => {
+                assert!(plan.ops.is_empty());
+                assert!(out.is_empty());
+                assert_eq!(fetched, 0);
+            }
+            Err(e) => assert!(!e.is_empty(), "empty dst layouts returned clean error"),
+        }
+    }
+
+    #[test]
+    fn contiguous_fast_paths_match_reference_copy() {
+        let planes = 2;
+        let page_tokens = 4;
+        let vec_bytes = 8;
+        let src_heads = 4;
+        let dst_heads = 2;
+        let src_h0 = 1;
+        let dst_h0 = 0;
+        let copy_heads = 2;
+        let src: Vec<u8> = (0..(planes * src_heads * page_tokens * vec_bytes))
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+
+        for order in [PageAxisOrder::Hnd, PageAxisOrder::Nhd] {
+            let mut fast = vec![0u8; planes * dst_heads * page_tokens * vec_bytes];
+            copy_kv_layer_planes(
+                &src,
+                &mut fast,
+                planes,
+                page_tokens,
+                vec_bytes,
+                src_heads,
+                dst_heads,
+                src_h0,
+                dst_h0,
+                copy_heads,
+                order,
+                order,
+            );
+            let mut reference = vec![0u8; fast.len()];
+            let sp_stride = src_heads * page_tokens * vec_bytes;
+            let dp_stride = dst_heads * page_tokens * vec_bytes;
+            for plane in 0..planes {
+                let sp = &src[plane * sp_stride..][..sp_stride];
+                let dp = &mut reference[plane * dp_stride..][..dp_stride];
+                for dh in 0..copy_heads {
+                    for tok in 0..page_tokens {
+                        let s_idx = match order {
+                            PageAxisOrder::Hnd => ((src_h0 + dh) * page_tokens + tok) * vec_bytes,
+                            PageAxisOrder::Nhd => (tok * src_heads + src_h0 + dh) * vec_bytes,
+                        };
+                        let d_idx = match order {
+                            PageAxisOrder::Hnd => ((dst_h0 + dh) * page_tokens + tok) * vec_bytes,
+                            PageAxisOrder::Nhd => (tok * dst_heads + dst_h0 + dh) * vec_bytes,
+                        };
+                        dp[d_idx..d_idx + vec_bytes]
+                            .copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
+                    }
+                }
+            }
+            assert_eq!(fast, reference, "mismatch for {order:?}");
+        }
+    }
 }

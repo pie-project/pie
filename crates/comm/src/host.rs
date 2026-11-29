@@ -512,8 +512,18 @@ impl Drop for HostCoordinator {
             let _ = h.join();
         }
         #[cfg(unix)]
-        if let TransportAddr::Uds { socket_path, .. } = &self.addr {
+        if let TransportAddr::Uds {
+            socket_path,
+            shm_dir,
+        } = &self.addr
+        {
             let _ = fs::remove_file(socket_path);
+            if let Some(dir) = shm_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            if let Some(parent) = socket_path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
         }
     }
 }

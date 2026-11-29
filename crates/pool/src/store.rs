@@ -5,8 +5,11 @@
 
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use transport::tcp::Key;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub trait Store: Send + Sync {
     /// Keeps each blob under its key; on error, any of them may be kept.
@@ -58,11 +61,21 @@ impl Dir {
     fn write(&self, key: &Key, blob: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         let name = hex(key);
-        let tmp = self.dir.join(format!(".{name}.tmp"));
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(blob)?;
-        file.sync_data()?;
-        std::fs::rename(&tmp, self.dir.join(name))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(blob)?;
+            file.sync_data()?;
+            std::fs::rename(&tmp, self.dir.join(&name))?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res?;
         self.keys.lock().unwrap().insert(*key);
         Ok(())
     }
@@ -95,6 +108,43 @@ impl Store for Dir {
 
     fn keys(&self) -> Vec<Key> {
         self.keys.lock().unwrap().iter().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn concurrent_writes_to_same_key_do_not_race_on_tmp_file() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "pie-pool-dir-race-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        let store = Arc::new(Dir::open(dir_path.clone()).expect("open dir store"));
+        let key = [0x42u8; 32];
+
+        let mut handles = Vec::new();
+        for tid in 0..8u8 {
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..16u8 {
+                    let payload = vec![tid.wrapping_mul(17).wrapping_add(iter); 64];
+                    s.put(&[(key, payload)]).expect("concurrent dir write");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let got = store.get(&[key]).remove(0).expect("key present");
+        assert_eq!(got.len(), 64);
+        assert!(got.iter().all(|&b| b == got[0]), "no torn writes");
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }
 

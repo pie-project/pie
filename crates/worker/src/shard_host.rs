@@ -93,11 +93,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             #[cfg(all(feature = "metal", target_vendor = "apple"))]
             "metal" => {
                 let cache_dir = crate::disk::engine_cache_dir(&home);
-                let boot_doc = format!(
-                    "[metal]\nprofiles = {}\ncache = {}\nmeasure = false\n",
-                    toml::Value::String(home.join("profiles").display().to_string()),
-                    toml::Value::String(cache_dir.display().to_string()),
-                );
+                let boot_doc = crate::backend::metal_boot_doc(None, &home, &cache_dir, false);
                 let eng =
                     engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
@@ -116,11 +112,13 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                     .and_then(|d| d.split_once(':').map(|(_, i)| i))
                     .and_then(|i| i.parse().ok())
                     .unwrap_or(0);
-                let cache = cache_dir.join("vulkan-pipelines.bin");
-                let boot_doc = format!(
-                    "[vulkan]\ndevice_index = {dev_idx}\nvalidation = false\npipeline_cache = {}\nprofiles = {}\nmeasure = false\n",
-                    toml::Value::String(cache.display().to_string()),
-                    toml::Value::String(home.join("profiles").display().to_string()),
+                let boot_doc = crate::backend::vulkan_boot_doc(
+                    dev_idx,
+                    false,
+                    None,
+                    &home,
+                    &cache_dir,
+                    false,
                 );
                 let eng = engine_vulkan::open(
                     boot_doc.as_bytes(),
@@ -141,9 +139,12 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                     .and_then(|d| d.split_once(':').map(|(_, i)| i))
                     .and_then(|i| i.parse().ok())
                     .unwrap_or(0);
-                let boot_doc = format!(
-                    "[wgpu]\nadapter_index = {adapter_idx}\npower_preference = \"high-performance\"\nprofiles = {}\nmeasure = false\n",
-                    toml::Value::String(home.join("profiles").display().to_string()),
+                let boot_doc = crate::backend::wgpu_boot_doc(
+                    adapter_idx,
+                    "high-performance",
+                    None,
+                    &home,
+                    false,
                 );
                 let eng =
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)

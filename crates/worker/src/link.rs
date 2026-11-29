@@ -5,5 +5,5 @@ pub mod gateway;
 pub mod kv;
 pub mod peer;
 pub mod pool;
-pub mod reshard;
+pub use transport::reshard;
 pub mod topology;

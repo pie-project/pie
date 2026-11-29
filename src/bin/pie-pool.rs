@@ -63,10 +63,6 @@ fn param(given: &str) -> Result<(String, String), String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    let ctx = pie::daemon::init(
-        pie::daemon::BootSpec::pool().version(env!("CARGO_PKG_VERSION")),
-        cli.global,
-    )?;
     let store = match (cli.dir, cli.objects) {
         (Some(dir), _) => worker::PoolStore::Dir(dir),
         (None, Some(plugin)) => worker::PoolStore::Objects {
@@ -78,18 +74,13 @@ async fn main() -> anyhow::Result<ExitCode> {
         },
         (None, None) => worker::PoolStore::Memory,
     };
-    let task = tokio::spawn(async move {
-        if let Err(error) = worker::run_pool(
-            &cli.listen,
-            &cli.gateway,
-            cli.capacity_gib << 30,
-            store,
-            ids::WorkerId(cli.id),
-        )
-        .await
-        {
-            tracing::error!(%error, "pool stopped");
-        }
-    });
-    Ok(ctx.run_until_signal(async move { task.abort() }).await)
+    pie::ops::node::serve_pool(
+        cli.global,
+        cli.listen,
+        cli.gateway,
+        cli.capacity_gib,
+        store,
+        cli.id,
+    )
+    .await
 }

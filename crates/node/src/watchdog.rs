@@ -1,11 +1,16 @@
 //! Cross-platform parent-death watchdog preventing orphan model/shard workers.
 //!
+//! - On Linux: spawns a dedicated OS thread blocked in `poll()` on a process fd
+//!   opened via `pidfd_open(parent_pid, 0)` (zero CPU polling). Unlike
+//!   `PR_SET_PDEATHSIG`—which binds to the spawning parent *thread* and misfires
+//!   when Tokio worker threads exit—`pidfd_open` tracks the parent *process*
+//!   (TGID) reliably across multi-threaded async launchers.
 //! - On macOS: spawns a dedicated OS thread blocked in `kqueue` with
-//!   `EVFILT_PROC` + `NOTE_EXIT` watching `parent_pid` (zero CPU polling). When
-//!   the parent exits (even via `SIGKILL`), the watchdog sends `SIGTERM` to this
-//!   process group and escalates to `_exit(1)` after a brief grace window.
-//! - On Linux: installs `PR_SET_PDEATHSIG(SIGTERM)` and re-checks `getppid()` to
-//!   close the fork/exec race window.
+//!   `EVFILT_PROC` + `NOTE_EXIT` watching `parent_pid` (zero CPU polling).
+//! - On both platforms, kernel fds are owned via [`std::os::fd::OwnedFd`] so
+//!   they never leak on any return path, and when the parent exits (even via
+//!   `SIGKILL`), the watchdog sends `SIGTERM` to this process (or its process
+//!   group when it is group leader) and escalates to `_exit(1)` after 250 ms.
 
 /// Environment variable set by `NodeSupervisor` and multi-process `pie serve`
 /// launchers so spawned child processes watch their parent PID automatically.
@@ -34,7 +39,7 @@ pub fn install_parent_death_watchdog(parent_pid: u32) {
     install_macos_kqueue_watchdog(parent_pid);
 
     #[cfg(target_os = "linux")]
-    install_linux_pdeathsig(parent_pid);
+    install_linux_pidfd_watchdog(parent_pid);
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -42,60 +47,120 @@ pub fn install_parent_death_watchdog(parent_pid: u32) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn terminate_self() -> ! {
+    // SAFETY: if we lead our own process group (e.g. `NodeSupervisor` child),
+    // signal the group so grandchildren die too; otherwise signal only self so
+    // we never hit an enclosing launcher/test runner sharing our pgrp.
+    unsafe {
+        let pid = libc::getpid();
+        let target = if libc::getpgrp() == pid { 0 } else { pid };
+        libc::kill(target, libc::SIGTERM);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // SAFETY: final escalation after grace window.
+    unsafe {
+        libc::_exit(1);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn parent_is_gone(parent_pid: u32) -> bool {
+    // SAFETY: `getppid()` and `kill(pid, 0)` probe parent liveness only.
+    unsafe {
+        libc::getppid() as u32 != parent_pid
+            || (libc::kill(parent_pid as libc::pid_t, 0) != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fallback_poll_parent(parent_pid: u32) -> ! {
+    loop {
+        if parent_is_gone(parent_pid) {
+            terminate_self();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn install_linux_pdeathsig(parent_pid: u32) {
-    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` and `getppid()` are standard
-    // Linux syscalls with no pointer aliasing or lifetime hazards.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-        if libc::getppid() as u32 != parent_pid {
-            let pid = libc::getpid();
-            let target = if libc::getpgrp() == pid { 0 } else { pid };
-            libc::kill(target, libc::SIGTERM);
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            libc::_exit(1);
-        }
-    }
+fn install_linux_pidfd_watchdog(parent_pid: u32) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let _ = std::thread::Builder::new()
+        .name("pie-pdeath-pidfd".to_string())
+        .spawn(move || {
+            // SAFETY: `SYS_pidfd_open(pid, 0)` allocates a process fd tracking
+            // the parent TGID (whole process, independent of spawning thread).
+            let raw_fd = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_open,
+                    parent_pid as libc::pid_t,
+                    0 as libc::c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::ESRCH {
+                    terminate_self();
+                }
+                fallback_poll_parent(parent_pid);
+            }
+
+            // SAFETY: `raw_fd >= 0` is a freshly opened pidfd owned exclusively here.
+            let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
+
+            // Close the fork/exec race window: if the parent died and its PID was
+            // already reparented before `pidfd_open`, terminate immediately.
+            if parent_is_gone(parent_pid) {
+                drop(pidfd);
+                terminate_self();
+            }
+
+            let mut pfd = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                // SAFETY: `pfd` is a valid stack `pollfd`; timeout `-1` blocks
+                // with zero CPU polling until the parent process exits.
+                let rc = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    break;
+                }
+                if rc > 0 {
+                    break;
+                }
+            }
+            drop(pidfd);
+            terminate_self();
+        });
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn install_macos_kqueue_watchdog(parent_pid: u32) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
     let _ = std::thread::Builder::new()
         .name("pie-pdeath-kqueue".to_string())
         .spawn(move || {
-            let terminate_self = || {
-                // SAFETY: if we lead our own process group (e.g. `NodeSupervisor` child),
-                // signal the group so grandchildren die too; otherwise signal only self so
-                // we never hit an enclosing launcher/test runner sharing our pgrp.
-                unsafe {
-                    let pid = libc::getpid();
-                    let target = if libc::getpgrp() == pid { 0 } else { pid };
-                    libc::kill(target, libc::SIGTERM);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                unsafe {
-                    libc::_exit(1);
-                }
-            };
-
             // SAFETY: `kqueue()` allocates a fresh kernel event queue fd owned here.
-            let kq = unsafe { libc::kqueue() };
-            if kq < 0 {
-                // Fallback if kqueue fd creation failed: check `getppid()` / `kill(ppid, 0)`.
-                loop {
-                    // SAFETY: `getppid()` and `kill(pid, 0)` probe parent liveness only.
-                    let alive = unsafe {
-                        libc::getppid() as u32 == parent_pid
-                            && libc::kill(parent_pid as libc::pid_t, 0) == 0
-                    };
-                    if !alive {
-                        terminate_self();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
+            let raw_kq = unsafe { libc::kqueue() };
+            if raw_kq < 0 {
+                fallback_poll_parent(parent_pid);
             }
+            // SAFETY: `raw_kq >= 0` is a freshly opened kqueue fd owned exclusively here.
+            let kq = unsafe { OwnedFd::from_raw_fd(raw_kq) };
 
             let change = libc::kevent {
                 ident: parent_pid as libc::uintptr_t,
@@ -117,7 +182,7 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
             // SAFETY: `change` and `event` are valid stack `kevent` structs.
             let reg = unsafe {
                 libc::kevent(
-                    kq,
+                    kq.as_raw_fd(),
                     &raw const change,
                     1,
                     &raw mut event,
@@ -127,10 +192,7 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
             };
             if reg < 0 {
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                // SAFETY: closing our owned kqueue fd.
-                unsafe {
-                    libc::close(kq);
-                }
+                drop(kq);
                 if err == libc::ESRCH {
                     terminate_self();
                 }
@@ -138,25 +200,13 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
             }
             if reg > 0 && (event.filter == libc::EVFILT_PROC || (event.flags & libc::EV_ERROR) != 0)
             {
-                // SAFETY: closing our owned kqueue fd.
-                unsafe {
-                    libc::close(kq);
-                }
+                drop(kq);
                 terminate_self();
             }
 
             // Re-check liveness after registration to close the pre-registration window.
-            // SAFETY: `kill(parent_pid, 0)` only checks process existence.
-            let parent_gone = unsafe {
-                libc::getppid() as u32 != parent_pid
-                    || (libc::kill(parent_pid as libc::pid_t, 0) != 0
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
-            };
-            if parent_gone {
-                // SAFETY: closing our owned kqueue fd.
-                unsafe {
-                    libc::close(kq);
-                }
+            if parent_is_gone(parent_pid) {
+                drop(kq);
                 terminate_self();
             }
 
@@ -165,7 +215,7 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
                 // SAFETY: `event` is a valid stack `kevent`; null timeout waits until event.
                 let n = unsafe {
                     libc::kevent(
-                        kq,
+                        kq.as_raw_fd(),
                         std::ptr::null(),
                         0,
                         &raw mut event,
@@ -184,10 +234,7 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
                     break;
                 }
             }
-            // SAFETY: closing our owned kqueue fd.
-            unsafe {
-                libc::close(kq);
-            }
+            drop(kq);
             terminate_self();
         });
 }

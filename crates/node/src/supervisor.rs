@@ -6,7 +6,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -21,15 +21,15 @@ use tarpc::serde_transport::tcp;
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
 use tarpc::tokio_serde::formats::Bincode;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::host_share::HostShare;
-use crate::pressure::{read_host_memory, read_process_tree_rss_bytes};
+use crate::pressure::{
+    ProcessTreeSnapshot, read_host_memory_with_snapshot, read_process_tree_rss_bytes,
+};
 
 /// Configuration for [`NodeSupervisor`].
 #[derive(Debug, Clone)]
@@ -70,10 +70,39 @@ struct ManagedModel {
     started_at: Instant,
 }
 
+enum ModelSlot {
+    /// Reserved by an in-flight `up_impl` call to prevent concurrent duplicate launches.
+    Starting,
+    Running(Box<ManagedModel>),
+}
+
 struct SupervisorInner {
     config: SupervisorConfig,
-    models: BTreeMap<String, ManagedModel>,
-    share: HostShare,
+    models: BTreeMap<String, ModelSlot>,
+}
+
+/// RAII guard that releases a [`ModelSlot::Starting`] reservation if `up_impl`
+/// fails or its future is cancelled mid-startup.
+struct StartingGuard {
+    inner: Arc<Mutex<SupervisorInner>>,
+    name: Option<String>,
+}
+
+impl StartingGuard {
+    fn defuse(mut self) {
+        self.name = None;
+    }
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take() {
+            let mut guard = self.inner.lock().unwrap();
+            if matches!(guard.models.get(&name), Some(ModelSlot::Starting)) {
+                guard.models.remove(&name);
+            }
+        }
+    }
 }
 
 /// Manages multiple model processes on one host and serves [`fabric::node::Node`].
@@ -88,7 +117,6 @@ impl NodeSupervisor {
             inner: Arc::new(Mutex::new(SupervisorInner {
                 config,
                 models: BTreeMap::new(),
-                share: HostShare::new(),
             })),
         }
     }
@@ -96,8 +124,13 @@ impl NodeSupervisor {
     /// Gracefully stops and reaps every managed model process.
     pub async fn shutdown_all(&self) {
         let names: Vec<String> = {
-            let guard = self.inner.lock().await;
-            guard.models.keys().cloned().collect()
+            let guard = self.inner.lock().unwrap();
+            guard
+                .models
+                .iter()
+                .filter(|(_, slot)| matches!(slot, ModelSlot::Running(_)))
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for name in names {
             let _ = self.down_impl(&name).await;
@@ -109,13 +142,21 @@ impl NodeSupervisor {
         if name.is_empty() {
             return Err("model instance `--name` must not be empty".into());
         }
+        validate_yield_ratio(req.yield_ratio)?;
         let (pie_bin, startup_timeout) = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().unwrap();
             reap_exited_locked(&mut guard);
             if guard.models.contains_key(&name) {
-                return Err(format!("managed model `{name}` is already running"));
+                return Err(format!(
+                    "managed model `{name}` is already running or starting"
+                ));
             }
+            guard.models.insert(name.clone(), ModelSlot::Starting);
             (guard.config.pie_bin.clone(), guard.config.startup_timeout)
+        };
+        let reservation = StartingGuard {
+            inner: Arc::clone(&self.inner),
+            name: Some(name.clone()),
         };
 
         let listen_addr = match &req.listen {
@@ -166,18 +207,11 @@ impl NodeSupervisor {
         #[cfg(unix)]
         {
             // Place the child in its own process group so `down` terminates the
-            // entire `--dp`/`--ep` subtree cleanly with zero orphans.
+            // entire `--dp`/`--ep` subtree cleanly with zero orphans. Parent
+            // death is watched process-wide via `WATCH_PARENT_PID_ENV`
+            // (`pidfd_open` on Linux, `EVFILT_PROC` on macOS) rather than
+            // thread-scoped `PR_SET_PDEATHSIG`.
             cmd.process_group(0);
-        }
-        #[cfg(target_os = "linux")]
-        #[allow(unsafe_code)]
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and
-        // ensures managed children terminate if the supervisor dies abruptly.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
         }
 
         let mut child = cmd
@@ -191,22 +225,10 @@ impl NodeSupervisor {
             return Err(format!("model `{name}` failed to start: {err}"));
         }
 
+        let rss_bytes = tokio::task::spawn_blocking(move || read_process_tree_rss_bytes(&[pid]))
+            .await
+            .unwrap_or(0);
         let started_at = Instant::now();
-        let mut guard = self.inner.lock().await;
-        let all_pids: Vec<u32> = guard
-            .models
-            .values()
-            .map(|m| m.pid)
-            .chain(std::iter::once(pid))
-            .collect();
-        let mem = read_host_memory(&all_pids);
-        guard.share.register(
-            name.clone(),
-            req.budget_device_bytes,
-            req.yield_ratio,
-            &mem,
-        );
-        let rss_bytes = read_process_tree_rss_bytes(&[pid]);
         let summary = RunningModel {
             name: name.clone(),
             source: req.source.clone(),
@@ -222,101 +244,136 @@ impl NodeSupervisor {
             rss_bytes,
             uptime_secs: 0,
         };
-        guard.models.insert(
-            name,
-            ManagedModel {
-                req,
-                child,
-                pid,
-                listen_addr,
-                started_at,
-            },
-        );
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.models.insert(
+                name,
+                ModelSlot::Running(Box::new(ManagedModel {
+                    req,
+                    child,
+                    pid,
+                    listen_addr,
+                    started_at,
+                })),
+            );
+        }
+        reservation.defuse();
         Ok(summary)
     }
 
     async fn down_impl(&self, name: &str) -> Result<(), String> {
         let (mut managed, grace) = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().unwrap();
             let grace = guard.config.shutdown_grace;
-            let Some(m) = guard.models.remove(name) else {
-                return Err(format!("no managed model named `{name}`"));
+            match guard.models.get(name) {
+                Some(ModelSlot::Starting) => {
+                    return Err(format!("managed model `{name}` is still starting"));
+                }
+                None => return Err(format!("no managed model named `{name}`")),
+                Some(ModelSlot::Running(_)) => {}
+            }
+            let Some(ModelSlot::Running(m)) = guard.models.remove(name) else {
+                unreachable!("checked above");
             };
             (m, grace)
         };
         terminate_child_group(&mut managed.child, managed.pid, grace).await;
-        let mut guard = self.inner.lock().await;
-        let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
-        let mem = read_host_memory(&pids);
-        guard.share.release(name, &mem);
         Ok(())
     }
 
     async fn ps_impl(&self) -> NodeStatus {
-        let mut guard = self.inner.lock().await;
-        reap_exited_locked(&mut guard);
-        let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
-        let memory = read_host_memory(&pids);
-        guard.share.rebalance(&memory);
-        let models = guard
-            .models
-            .iter()
-            .map(|(name, m)| RunningModel {
-                name: name.clone(),
-                source: m.req.source.clone(),
-                engine: m.req.engine.clone(),
-                pids: vec![m.pid],
-                listen_addr: m.listen_addr.clone(),
-                dp: m.req.dp.max(1),
-                ep: m.req.ep.max(1),
-                pp: m.req.pp.max(1),
-                tp: m.req.tp.max(1),
-                budget_device_bytes: m.req.budget_device_bytes,
-                yield_ratio: m.req.yield_ratio,
-                rss_bytes: read_process_tree_rss_bytes(&[m.pid]),
-                uptime_secs: m.started_at.elapsed().as_secs(),
-            })
-            .collect();
+        let (node_id, hostname, entries): (NodeId, String, Vec<(u32, RunningModel)>) = {
+            let mut guard = self.inner.lock().unwrap();
+            reap_exited_locked(&mut guard);
+            let entries = guard
+                .models
+                .iter()
+                .filter_map(|(name, slot)| {
+                    let ModelSlot::Running(m) = slot else {
+                        return None;
+                    };
+                    Some((
+                        m.pid,
+                        RunningModel {
+                            name: name.clone(),
+                            source: m.req.source.clone(),
+                            engine: m.req.engine.clone(),
+                            pids: vec![m.pid],
+                            listen_addr: m.listen_addr.clone(),
+                            dp: m.req.dp.max(1),
+                            ep: m.req.ep.max(1),
+                            pp: m.req.pp.max(1),
+                            tp: m.req.tp.max(1),
+                            budget_device_bytes: m.req.budget_device_bytes,
+                            yield_ratio: m.req.yield_ratio,
+                            rss_bytes: 0,
+                            uptime_secs: m.started_at.elapsed().as_secs(),
+                        },
+                    ))
+                })
+                .collect();
+            (guard.config.node_id, guard.config.hostname.clone(), entries)
+        };
+
+        // Perform a single host process-tree & memory snapshot off the async executor.
+        let (models, memory) = tokio::task::spawn_blocking(move || {
+            let snap = ProcessTreeSnapshot::capture();
+            let pids: Vec<u32> = entries.iter().map(|(pid, _)| *pid).collect();
+            let memory = read_host_memory_with_snapshot(&pids, &snap);
+            let models = entries
+                .into_iter()
+                .map(|(pid, mut summary)| {
+                    summary.rss_bytes = snap.tree_rss_bytes(&[pid]);
+                    summary
+                })
+                .collect();
+            (models, memory)
+        })
+        .await
+        .unwrap_or_default();
+
         NodeStatus {
-            node_id: guard.config.node_id,
-            hostname: guard.config.hostname.clone(),
+            node_id,
+            hostname,
             models,
             memory,
         }
     }
 
     async fn set_memory_impl(&self, req: MemoryOverride) -> Result<(), String> {
+        validate_yield_ratio(req.yield_ratio)?;
         let listen_addr = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().unwrap();
             reap_exited_locked(&mut guard);
-            let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
-            let mem = read_host_memory(&pids);
-            guard
-                .share
-                .update(&req.name, req.device_bytes, req.yield_ratio, &mem)?;
-            let mut addr = None;
-            if let Some(m) = guard.models.get_mut(&req.name) {
-                m.req.budget_device_bytes = req.device_bytes;
-                m.req.yield_ratio = req.yield_ratio.clamp(0.0, 1.0);
-                addr = Some(m.listen_addr.clone());
+            match guard.models.get_mut(&req.name) {
+                Some(ModelSlot::Running(m)) => {
+                    m.req.budget_device_bytes = req.device_bytes;
+                    m.req.yield_ratio = req.yield_ratio;
+                    m.listen_addr.clone()
+                }
+                Some(ModelSlot::Starting) => {
+                    return Err(format!("managed model `{}` is still starting", req.name));
+                }
+                None => return Err(format!("unknown managed model `{}`", req.name)),
             }
-            addr
         };
-        if let Some(addr) = listen_addr {
-            let shard = match req.scope {
-                fabric::control::BudgetScope::Shard(id) => Some(id),
-                _ => None,
-            };
-            let _ = push_live_memory_budget(
-                &addr,
-                shard,
-                req.device_bytes,
-                req.yield_ratio.clamp(0.0, 1.0),
-            )
-            .await;
-        }
-        Ok(())
+        let shard = match req.scope {
+            fabric::control::BudgetScope::Shard(id) => Some(id),
+            _ => None,
+        };
+        push_live_memory_budget(&listen_addr, shard, req.device_bytes, req.yield_ratio)
+            .await
+            .map_err(|e| format!("push live memory budget to `{}` ({listen_addr}): {e}", req.name))
     }
+}
+
+fn validate_yield_ratio(ratio: f32) -> Result<(), String> {
+    if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+        return Err(format!(
+            "`yield_ratio` must be a finite value in 0.0..=1.0, got {ratio}"
+        ));
+    }
+    Ok(())
 }
 
 impl Node for NodeSupervisor {
@@ -347,20 +404,15 @@ impl Node for NodeSupervisor {
 
 fn reap_exited_locked(guard: &mut SupervisorInner) {
     let mut exited = Vec::new();
-    for (name, m) in &mut guard.models {
-        if let Ok(Some(_status)) = m.child.try_wait() {
+    for (name, slot) in &mut guard.models {
+        if let ModelSlot::Running(m) = slot
+            && let Ok(Some(_status)) = m.child.try_wait()
+        {
             exited.push(name.clone());
         }
     }
-    if !exited.is_empty() {
-        for name in &exited {
-            guard.models.remove(name);
-        }
-        let pids: Vec<u32> = guard.models.values().map(|m| m.pid).collect();
-        let mem = read_host_memory(&pids);
-        for name in &exited {
-            guard.share.release(name, &mem);
-        }
+    for name in &exited {
+        guard.models.remove(name);
     }
 }
 
@@ -378,24 +430,53 @@ async fn push_live_memory_budget(
     device_bytes: Option<u64>,
     yield_ratio: f32,
 ) -> io::Result<()> {
-    let device_json = match device_bytes {
-        Some(b) => b.to_string(),
-        None => "null".to_string(),
-    };
-    let shard_json = match shard {
-        Some(s) => s.to_string(),
-        None => "null".to_string(),
-    };
-    let body = format!(
-        "{{\"shard\":{shard_json},\"device_bytes\":{device_json},\"yield_ratio\":{yield_ratio},\"lease_ms\":60000}}"
-    );
+    if !yield_ratio.is_finite() || !(0.0..=1.0).contains(&yield_ratio) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid yield_ratio {yield_ratio}"),
+        ));
+    }
+    let body = serde_json::json!({
+        "shard": shard,
+        "device_bytes": device_bytes,
+        "yield_ratio": yield_ratio,
+        "lease_ms": 60_000u64,
+    })
+    .to_string();
     let req = format!(
         "POST /v1/plex/memory-budget HTTP/1.1\r\nHost: {listen_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect(listen_addr).await?;
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(listen_addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     stream.write_all(req.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response status timed out"))??;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty HTTP response from memory-budget endpoint",
+        ));
+    }
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        return Err(io::Error::other(format!(
+            "memory-budget endpoint returned HTTP status `{}`",
+            status_line.trim()
+        )));
+    }
+    Ok(())
 }
 
 async fn wait_for_ready(
@@ -465,6 +546,15 @@ pub async fn serve_unix(
         let _ = std::fs::create_dir_all(parent);
     }
     if sock_path.exists() {
+        if tokio::net::UnixStream::connect(sock_path).await.is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "node socket {} is already served by a live daemon",
+                    sock_path.display()
+                ),
+            ));
+        }
         let _ = std::fs::remove_file(sock_path);
     }
     let incoming = unix::listen(sock_path, Bincode::default).await?;
@@ -613,5 +703,77 @@ mod tests {
 
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_unix_refuses_to_unlink_live_daemon_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("live.sock");
+        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let cancel = CancellationToken::new();
+        let task = serve_unix(&sock, sup.clone(), cancel.clone())
+            .await
+            .expect("first serve_unix");
+
+        let err = serve_unix(&sock, sup.clone(), cancel.clone())
+            .await
+            .expect_err("second serve_unix must fail with AddrInUse");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn up_impl_rejects_concurrent_launch_while_starting() {
+        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        {
+            let mut guard = sup.inner.lock().unwrap();
+            guard.models.insert("dup".into(), ModelSlot::Starting);
+        }
+        let err = sup
+            .up_impl(LaunchModelRequest {
+                name: "dup".into(),
+                source: "dummy".into(),
+                engine: "cpu".into(),
+                devices: Vec::new(),
+                dp: 1,
+                ep: 1,
+                pp: 1,
+                tp: 1,
+                budget_device_bytes: None,
+                yield_ratio: 0.5,
+                listen: None,
+                max_context: None,
+                no_measure: true,
+            })
+            .await
+            .expect_err("concurrent up on reserved name must fail");
+        assert!(err.contains("already running or starting"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn push_live_memory_budget_rejects_nan_and_non_2xx_http() {
+        let nan_err = push_live_memory_budget("127.0.0.1:1", None, None, f32::NAN)
+            .await
+            .expect_err("NaN yield_ratio must be rejected");
+        assert_eq!(nan_err.kind(), io::ErrorKind::InvalidInput);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        let err = push_live_memory_budget(&addr, Some(0), Some(1024), 0.5)
+            .await
+            .expect_err("500 response must fail");
+        assert!(err.to_string().contains("500"), "{err}");
+        let _ = srv.await;
     }
 }

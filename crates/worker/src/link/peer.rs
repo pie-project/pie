@@ -50,15 +50,26 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
     }
 }
 
-/// A deployment's name without its tensor-parallel suffix: how a page is
-/// split across ranks is a layout, which the landing side converts, not a
-/// class.
+/// A deployment's name without its parallelism suffix (`-tp<N>`, `-pp<N>`, `-ep<N>`):
+/// how a page is split across ranks/stages is a layout, which the landing side converts,
+/// not a numerics class.
 fn untensored(deployment: &str) -> String {
-    match deployment.rsplit_once("-tp") {
-        Some((base, ranks)) if !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit()) => {
-            base.to_string()
+    let mut base = deployment;
+    loop {
+        let mut stripped = None;
+        for tag in ["-tp", "-pp", "-ep"] {
+            if let Some((prefix, ranks)) = base.rsplit_once(tag)
+                && !ranks.is_empty()
+                && ranks.bytes().all(|b| b.is_ascii_digit())
+            {
+                stripped = Some(prefix);
+                break;
+            }
         }
-        _ => deployment.to_string(),
+        match stripped {
+            Some(next) => base = next,
+            None => return base.to_string(),
+        }
     }
 }
 
@@ -185,7 +196,11 @@ pub fn bulk_addr(listen: &str) -> Result<String> {
         .unwrap_or(listen)
         .parse()
         .with_context(|| format!("`{listen}` is not an address and port"))?;
-    Ok(std::net::SocketAddr::new(addr.ip(), addr.port() + 1).to_string())
+    let bulk_port = addr
+        .port()
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("peer port {} overflows bulk port", addr.port()))?;
+    Ok(std::net::SocketAddr::new(addr.ip(), bulk_port).to_string())
 }
 
 static LISTEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -285,7 +300,7 @@ pub async fn serve(listen: &str, hello: Hello) -> Result<std::net::SocketAddr> {
     let server = PeerServer {
         hello: Arc::new(hello),
     };
-    let bulk = bulk_addr(listen)?;
+    let bulk = bulk_addr(&bound.to_string())?;
     let bulk_listener = tokio::net::TcpListener::bind(&bulk)
         .await
         .with_context(|| format!("bind the bulk listener at {bulk}"))?;
@@ -698,5 +713,35 @@ pub async fn report_state<C: crate::ControlLink>(control: C, worker: WorkerId) {
         // fifty times over before the next: what this worker holds is told a
         // little later, and fires keep the kv lock.
         tokio::time::sleep(REPORT_EVERY.max(walk * 50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_addr_checks_overflow_and_untensored_strips_parallel_suffixes() {
+        assert_eq!(bulk_addr("127.0.0.1:9000").unwrap(), "127.0.0.1:9001");
+        assert!(bulk_addr("127.0.0.1:65535").is_err());
+        assert_eq!(untensored("qwen3-pp2-tp4"), "qwen3");
+        assert_eq!(untensored("qwen3-ep8"), "qwen3");
+        assert_eq!(untensored("qwen3-fp8"), "qwen3-fp8");
+    }
+
+    #[tokio::test]
+    async fn serve_ephemeral_port_zero_binds_bulk_above_bound_port() {
+        let hello = Hello {
+            worker: WorkerId(1),
+            class: None,
+            format: None,
+            identity: None,
+            kv: None,
+            shard_layouts: Vec::new(),
+        };
+        let bound = serve("127.0.0.1:0", hello)
+            .await
+            .expect("ephemeral peer listener must derive bulk port from bound port");
+        assert!(bound.port() > 0);
     }
 }

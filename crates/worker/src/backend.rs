@@ -327,37 +327,101 @@ fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
     ))
 }
 
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub(crate) fn metal_boot_doc(
+    diagnostics: Option<&str>,
+    home: &Path,
+    cache_dir: &Path,
+    measure: bool,
+) -> String {
+    let mut boot_doc = "[metal]\n".to_string();
+    if let Some(words) = diagnostics {
+        boot_doc.push_str(&format!(
+            "diagnostics = {}\n",
+            toml::Value::String(words.to_string())
+        ));
+    }
+    boot_doc.push_str(&format!(
+        "profiles = {}\ncache = {}\nmeasure = {measure}\n",
+        toml::Value::String(home.join("profiles").display().to_string()),
+        toml::Value::String(cache_dir.display().to_string()),
+    ));
+    boot_doc
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn vulkan_boot_doc(
+    device_index: u32,
+    validation: bool,
+    pipeline_cache: Option<&Path>,
+    home: &Path,
+    cache_dir: &Path,
+    measure: bool,
+) -> String {
+    let cache = pipeline_cache
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cache_dir.join("vulkan-pipelines.bin"));
+    format!(
+        "[vulkan]\ndevice_index = {device_index}\nvalidation = {validation}\npipeline_cache = {}\nprofiles = {}\nmeasure = {measure}\n",
+        toml::Value::String(cache.display().to_string()),
+        toml::Value::String(home.join("profiles").display().to_string()),
+    )
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) fn wgpu_boot_doc(
+    adapter_index: u32,
+    power_preference: &str,
+    backends: Option<&str>,
+    home: &Path,
+    measure: bool,
+) -> String {
+    let mut boot_doc = format!(
+        "[wgpu]\nadapter_index = {adapter_index}\npower_preference = {}\n",
+        toml::Value::String(power_preference.to_string()),
+    );
+    if let Some(backends) = backends {
+        boot_doc.push_str(&format!(
+            "backends = {}\n",
+            toml::Value::String(backends.to_string())
+        ));
+    }
+    boot_doc.push_str(&format!(
+        "profiles = {}\nmeasure = {measure}\n",
+        toml::Value::String(home.join("profiles").display().to_string()),
+    ));
+    boot_doc
+}
+
+/// Opens a local non-CPU engine from [`EngineOptions`] and returns its
+/// `(EngineBox, Budgets, Platform, kind)`.
 #[cfg_attr(
     not(feature = "engine-cuda"),
     allow(
         unused_variables,
         unreachable_code,
-        reason = "with no `engine-*` feature `EngineOptions` is uninhabited, so \
-                  every path that takes one diverges"
+        reason = "with no `engine-*` feature `EngineOptions` has no non-CPU variants"
     )
 )]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_engine_backend(
+fn open_local_engine(
     options: &EngineOptions,
     snapshot_dir: &Path,
     home: &Path,
+    cache_dir: &Path,
     group_id: usize,
-    frames_in_flight: u8,
-    residency: engine::Residency,
     max_context: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     opened: Option<runtime::engine::EngineBox>,
-) -> Result<GroupEngine> {
-    let cache_dir = &crate::disk::engine_cache_dir(home);
-    let _ = (group_id, &opened);
-    validate_snapshot_dir(snapshot_dir)?;
-
-    let (mut backend, budgets, platform): (
-        runtime::engine::EngineBox,
-        engine::Budgets,
-        poem_ir::Platform,
-    ) = match options {
+) -> Result<(
+    runtime::engine::EngineBox,
+    engine::Budgets,
+    poem_ir::Platform,
+    &'static str,
+)> {
+    let _ = (group_id, &opened, snapshot_dir, home, cache_dir, max_context, measure, overrides);
+    match options {
         #[cfg(not(any(
             feature = "engine-cuda",
             feature = "vulkan",
@@ -379,30 +443,16 @@ pub(crate) fn create_engine_backend(
             let backend = engine_cuda::open(boot, runtime::engine::load::contract_for)
                 .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
                 .map_err(::anyhow::Error::msg)?;
-            (
+            Ok((
                 backend,
                 cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
                 poem_ir::Platform::Cuda,
-            )
+                "cuda",
+            ))
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
-            let mut boot_doc = "[metal]\n".to_string();
-            if let Some(words) = opts.diagnostics.as_deref() {
-                boot_doc.push_str(&format!(
-                    "diagnostics = {}\n",
-                    toml::Value::String(words.to_string())
-                ));
-            }
-            boot_doc.push_str(&format!(
-                "profiles = {}\n",
-                toml::Value::String(home.join("profiles").display().to_string())
-            ));
-            boot_doc.push_str(&format!(
-                "cache = {}\n",
-                toml::Value::String(cache_dir.display().to_string())
-            ));
-            boot_doc.push_str(&format!("measure = {measure}\n"));
+            let boot_doc = metal_boot_doc(opts.diagnostics.as_deref(), home, cache_dir, measure);
             let backend = opened.map_or_else(
                 || {
                     engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -412,25 +462,20 @@ pub(crate) fn create_engine_backend(
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
-            (backend, budgets, poem_ir::Platform::Metal)
+            Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
         EngineOptions::Vulkan(opts) => {
-            let mut boot_doc = format!(
-                "[vulkan]\ndevice_index = {}\nvalidation = {}\n",
-                opts.device_index, opts.validation
-            );
             // Pipelines build in seconds on a phone; they persist under
             // the engine cache unless the config names another file.
-            let cache = opts
-                .pipeline_cache
-                .clone()
-                .unwrap_or_else(|| cache_dir.join("vulkan-pipelines.bin"));
-            boot_doc.push_str(&format!(
-                "pipeline_cache = {}\nprofiles = {}\nmeasure = {measure}\n",
-                toml::Value::String(cache.display().to_string()),
-                toml::Value::String(home.join("profiles").display().to_string())
-            ));
+            let boot_doc = vulkan_boot_doc(
+                opts.device_index,
+                opts.validation,
+                opts.pipeline_cache.as_deref(),
+                home,
+                cache_dir,
+                measure,
+            );
             let backend = opened.map_or_else(
                 || {
                     engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -440,25 +485,17 @@ pub(crate) fn create_engine_backend(
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
-            (backend, budgets, poem_ir::Platform::Vulkan)
+            Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
         EngineOptions::Wgpu(opts) => {
-            let mut boot_doc = format!(
-                "[wgpu]\nadapter_index = {}\npower_preference = {}\n",
+            let boot_doc = wgpu_boot_doc(
                 opts.adapter_index,
-                toml::Value::String(opts.power_preference.clone()),
+                &opts.power_preference,
+                opts.backends.as_deref(),
+                home,
+                measure,
             );
-            if let Some(backends) = &opts.backends {
-                boot_doc.push_str(&format!(
-                    "backends = {}\n",
-                    toml::Value::String(backends.clone())
-                ));
-            }
-            boot_doc.push_str(&format!(
-                "profiles = {}\nmeasure = {measure}\n",
-                toml::Value::String(home.join("profiles").display().to_string())
-            ));
             let backend = opened.map_or_else(
                 || {
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
@@ -468,7 +505,7 @@ pub(crate) fn create_engine_backend(
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
-            (backend, budgets, poem_ir::Platform::Wgpu)
+            Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
         EngineOptions::Xla(opts) => {
@@ -498,12 +535,10 @@ pub(crate) fn create_engine_backend(
                 Ok,
             )?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
-            (backend, budgets, poem_ir::Platform::Xla)
+            Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
         EngineOptions::Cerebras(opts) => {
-            // The engine's `[cerebras]` table: compiled programs and cut tiles cache under the
-            // PIE home, as wasmtime's do.
             let mut cerebras = toml::Table::new();
             cerebras.insert("target".into(), opts.target.clone().into());
             if let Some(n) = opts.num_threads {
@@ -511,11 +546,7 @@ pub(crate) fn create_engine_backend(
             }
             cerebras.insert(
                 "cache_dir".into(),
-                crate::disk::engine_cache_dir(home)
-                    .join("cerebras")
-                    .display()
-                    .to_string()
-                    .into(),
+                cache_dir.join("cerebras").display().to_string().into(),
             );
             if let Some(cmaddr) = &opts.cmaddr {
                 cerebras.insert("cmaddr".into(), cmaddr.clone().into());
@@ -544,25 +575,67 @@ pub(crate) fn create_engine_backend(
             )
             .map_err(::anyhow::Error::msg)?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
-            (backend, budgets, poem_ir::Platform::Cerebras)
+            Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
-        EngineOptions::Cpu(opts) => {
-            return create_cpu_shard_group(
-                opts,
-                snapshot_dir,
-                home,
-                1,
-                1,
-                &[],
-                None,
-                frames_in_flight,
-                residency,
-                max_context,
-                overrides,
-            );
-        }
-    };
+        EngineOptions::Cpu(_) => anyhow::bail!("CPU engine must be opened via create_cpu_shard_group"),
+    }
+}
+
+#[cfg_attr(
+    not(feature = "engine-cuda"),
+    allow(
+        unused_variables,
+        unreachable_code,
+        reason = "with no `engine-*` feature `EngineOptions` is uninhabited, so \
+                  every path that takes one diverges"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_engine_backend(
+    options: &EngineOptions,
+    snapshot_dir: &Path,
+    home: &Path,
+    group_id: usize,
+    frames_in_flight: u8,
+    residency: engine::Residency,
+    max_context: Option<u32>,
+    measure: bool,
+    overrides: &runtime::engine::load::Overrides,
+    opened: Option<runtime::engine::EngineBox>,
+) -> Result<GroupEngine> {
+    let cache_dir = &crate::disk::engine_cache_dir(home);
+    validate_snapshot_dir(snapshot_dir)?;
+
+    #[cfg(feature = "net")]
+    #[allow(irrefutable_let_patterns)]
+    if let EngineOptions::Cpu(opts) = options {
+        return create_cpu_shard_group(
+            opts,
+            snapshot_dir,
+            home,
+            1,
+            1,
+            &[],
+            None,
+            frames_in_flight,
+            residency,
+            max_context,
+            overrides,
+        );
+    }
+
+    let (mut backend, budgets, platform, _kind) = open_local_engine(
+        options,
+        snapshot_dir,
+        home,
+        cache_dir,
+        group_id,
+        max_context,
+        measure,
+        overrides,
+        opened,
+    )?;
     #[cfg_attr(
         not(feature = "engine-cuda"),
         allow(
@@ -963,6 +1036,23 @@ pub(crate) fn create_cpu_shard_group(
     })
 }
 
+#[cfg(any(feature = "net", test))]
+fn all_loopback_endpoints(endpoints: &[String]) -> bool {
+    endpoints.iter().all(|s| {
+        s == "local"
+            || s.starts_with("127.0.0.1:")
+            || s.starts_with("[::1]:")
+            || s.starts_with("localhost:")
+    })
+}
+
+/// Whether `--tp-shards` should bind a local Unix UDS+SHM comm coordinator.
+/// Cross-host TP endpoints MUST bind TCP so remote ranks can reach the coordinator.
+#[cfg(any(feature = "net", test))]
+fn tp_uses_uds_shm(all_loopback: bool) -> bool {
+    cfg!(unix) && all_loopback
+}
+
 /// Opens a heterogeneous GPU/mixed `PP` [`shard::group::ShardGroup`] over local
 /// and/or remote TLS 1.3 [`shard::Shard::connect`] shards (`--pp-shards`).
 ///
@@ -984,7 +1074,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
 ) -> Result<GroupEngine> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::net::{Ipv4Addr, SocketAddr};
 
     use comm::{
@@ -1005,7 +1095,6 @@ pub(crate) fn create_gpu_pp_shard_group(
     if pp < 2 {
         anyhow::bail!("--pp-shards requires at least 2 stages, got {pp}");
     }
-    let _ = (group_id, measure, max_context);
     let has_remote = pp_shards.iter().any(|s| s != "local");
     let auth_token = if has_remote {
         let token_path = auth_token_file.ok_or_else(|| {
@@ -1019,12 +1108,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     // When all stages run on localhost without an explicit `--budget-device`,
     // cap each GPU stage so co-located stages (e.g. CUDA + Vulkan on one GPU)
     // do not starve each other of VRAM during sequential `Open`.
-    let all_loopback = pp_shards.iter().all(|s| {
-        s == "local"
-            || s.starts_with("127.0.0.1:")
-            || s.starts_with("[::1]:")
-            || s.starts_with("localhost:")
-    });
+    let all_loopback = all_loopback_endpoints(pp_shards);
     if all_loopback
         && residency.device.budget.is_none()
         && residency.device_kv_budget.is_none()
@@ -1072,97 +1156,6 @@ pub(crate) fn create_gpu_pp_shard_group(
         edge_coords.push(coord);
     }
 
-    let open_local_engine = || -> Result<(runtime::engine::EngineBox, engine::Budgets, String)> {
-        match options {
-            #[cfg(feature = "engine-cuda")]
-            EngineOptions::Cuda(opts) => {
-                #[cfg(feature = "cuda")]
-                ensure_nvenc_registered();
-                let boot = device_boot(opts, home, cache_dir, measure)?;
-                if opts.verbose {
-                    dump_device_boot(home, &boot, group_id, None);
-                }
-                let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
-                    .map(|e| Box::new(e) as runtime::engine::EngineBox)
-                    .map_err(::anyhow::Error::msg)?;
-                let b = cuda_budgets(max_context, declared_context(snapshot_dir, overrides));
-                Ok((eng, b, "cuda".to_string()))
-            }
-            #[cfg(feature = "vulkan")]
-            EngineOptions::Vulkan(opts) => {
-                let mut boot_doc = format!(
-                    "[vulkan]\ndevice_index = {}\nvalidation = {}\n",
-                    opts.device_index, opts.validation
-                );
-                let cache = opts
-                    .pipeline_cache
-                    .clone()
-                    .unwrap_or_else(|| cache_dir.join("vulkan-pipelines.bin"));
-                boot_doc.push_str(&format!(
-                    "pipeline_cache = {}\nprofiles = {}\nmeasure = {measure}\n",
-                    toml::Value::String(cache.display().to_string()),
-                    toml::Value::String(home.join("profiles").display().to_string())
-                ));
-                let eng = engine_vulkan::open(
-                    boot_doc.as_bytes(),
-                    runtime::engine::load::contract_for,
-                )
-                .map(|e| Box::new(e) as runtime::engine::EngineBox)
-                .map_err(::anyhow::Error::msg)?;
-                let b = ceiling_budgets(eng.as_ref(), max_context)?;
-                Ok((eng, b, "vulkan".to_string()))
-            }
-            #[cfg(feature = "wgpu")]
-            EngineOptions::Wgpu(opts) => {
-                let mut boot_doc = format!(
-                    "[wgpu]\nadapter_index = {}\npower_preference = {}\n",
-                    opts.adapter_index,
-                    toml::Value::String(opts.power_preference.clone()),
-                );
-                if let Some(backends) = &opts.backends {
-                    boot_doc.push_str(&format!(
-                        "backends = {}\n",
-                        toml::Value::String(backends.clone())
-                    ));
-                }
-                boot_doc.push_str(&format!(
-                    "profiles = {}\nmeasure = {measure}\n",
-                    toml::Value::String(home.join("profiles").display().to_string())
-                ));
-                let eng = engine_wgpu::open(
-                    boot_doc.as_bytes(),
-                    runtime::engine::load::contract_for,
-                )
-                .map(|e| Box::new(e) as runtime::engine::EngineBox)
-                .map_err(::anyhow::Error::msg)?;
-                let b = ceiling_budgets(eng.as_ref(), max_context)?;
-                Ok((eng, b, "wgpu".to_string()))
-            }
-            #[cfg(all(feature = "metal", target_vendor = "apple"))]
-            EngineOptions::Metal(opts) => {
-                let mut boot_doc = "[metal]\n".to_string();
-                if let Some(words) = opts.diagnostics.as_deref() {
-                    boot_doc.push_str(&format!(
-                        "diagnostics = {}\n",
-                        toml::Value::String(words.to_string())
-                    ));
-                }
-                boot_doc.push_str(&format!(
-                    "profiles = {}\ncache = {}\nmeasure = {measure}\n",
-                    toml::Value::String(home.join("profiles").display().to_string()),
-                    toml::Value::String(cache_dir.display().to_string()),
-                ));
-                let eng =
-                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|e| Box::new(e) as runtime::engine::EngineBox)
-                        .map_err(::anyhow::Error::msg)?;
-                let b = ceiling_budgets(eng.as_ref(), max_context)?;
-                Ok((eng, b, "metal".to_string()))
-            }
-            _ => anyhow::bail!("--pp-shards local GPU stage requires cuda, metal, vulkan, or wgpu"),
-        }
-    };
-
     let mut shards = BTreeMap::new();
     let mut stage_kinds: Vec<String> = Vec::with_capacity(pp as usize);
     let mut stage_budgets: Vec<engine::Budgets> = Vec::with_capacity(pp as usize);
@@ -1170,13 +1163,32 @@ pub(crate) fn create_gpu_pp_shard_group(
     for (s_idx, endpoint) in pp_shards.iter().enumerate() {
         let shard_id = s_idx as u32;
         if endpoint == "local" {
-            let (eng, b, kind) = open_local_engine()?;
+            let (eng, b, platform, kind) = open_local_engine(
+                options,
+                snapshot_dir,
+                home,
+                cache_dir,
+                group_id,
+                max_context,
+                measure,
+                overrides,
+                None,
+            )?;
+            if !matches!(
+                platform,
+                poem_ir::Platform::Cuda
+                    | poem_ir::Platform::Metal
+                    | poem_ir::Platform::Vulkan
+                    | poem_ir::Platform::Wgpu
+            ) {
+                anyhow::bail!("--pp-shards local GPU stage requires cuda, metal, vulkan, or wgpu");
+            }
             let mut adapter = shard::EngineBackendAdapter::from_box(eng);
             if let Some(tok) = &auth_token {
                 adapter = adapter.with_auth_token(tok.clone());
             }
             shards.insert(shard_id, shard::Shard::local(Box::new(adapter)));
-            stage_kinds.push(kind);
+            stage_kinds.push(kind.to_string());
             stage_budgets.push(b);
         } else {
             let tok = auth_token.as_ref().expect("validated auth token");
@@ -1215,15 +1227,9 @@ pub(crate) fn create_gpu_pp_shard_group(
     // Homogeneous same-node multi-process CUDA PP uses `CudaIpc` GPU-to-GPU transport
     // by default (including `OverlayFeedback` `CommId(200)` for 0-host-sync graph replay);
     // remote cross-node or heterogeneous (e.g. CUDA + Vulkan) PP uses `HostBridge` (`Tcp`).
-    let all_loopback_pp = pp_shards.iter().all(|s| {
-        s == "local"
-            || s.starts_with("127.0.0.1:")
-            || s.starts_with("[::1]:")
-            || s.starts_with("localhost:")
-    });
     let distinct_processes_pp = pp_shards.iter().filter(|s| *s == "local").count() <= 1;
     let pp_transport =
-        if all_loopback_pp && distinct_processes_pp && stage_kinds.iter().all(|k| k == "cuda") {
+        if all_loopback && distinct_processes_pp && stage_kinds.iter().all(|k| k == "cuda") {
             CommTransportKind::CudaIpc
         } else {
             CommTransportKind::Tcp
@@ -1253,8 +1259,10 @@ pub(crate) fn create_gpu_pp_shard_group(
         None
     };
 
-    // Build projected stage plans tailored to each stage's actual backend platform.
+    // Build projected stage plans tailored to each stage's actual backend platform,
+    // caching `project_all_stages` per platform so homogeneous PP compiles once.
     let mesh_plan = MeshPlan::new(pp, 1, 1);
+    let mut projected_by_platform = HashMap::new();
     let mut stages_plan = Vec::with_capacity(pp as usize);
     let mut shard_plans = BTreeMap::new();
     let mut deployment = String::new();
@@ -1275,22 +1283,28 @@ pub(crate) fn create_gpu_pp_shard_group(
             // engine-metal explicitly refuses non-zero `host_kv_budget`.
             stage_res.host_kv_budget = None;
         }
-        let base_req = load_request(
-            snapshot_dir,
-            cache_dir,
-            stage_budgets[s as usize].clone(),
-            stage_res,
-            platform,
-            frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
-            overrides,
-        )?;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            projected_by_platform.entry(platform)
+        {
+            let base_req = load_request(
+                snapshot_dir,
+                cache_dir,
+                stage_budgets[s as usize].clone(),
+                stage_res.clone(),
+                platform,
+                frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+                overrides,
+            )?;
+            let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
+            let projected = project_all_stages(&base_req.trace, &mesh_plan)
+                .map_err(|e| anyhow!("project_all_stages(pp={pp}, stage={s}, {kind}): {e}"))?;
+            entry.insert((base_req, global_analysis, projected));
+        }
+        let (base_req, global_analysis, projected) = &projected_by_platform[&platform];
         if s + 1 == pp {
             deployment = base_req.trace.name.clone();
             whole_facts = Some(base_req.trace.facts.clone());
         }
-        let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
-        let projected = project_all_stages(&base_req.trace, &mesh_plan)
-            .map_err(|e| anyhow!("project_all_stages(pp={pp}, stage={s}, {kind}): {e}"))?;
         let ps = projected
             .iter()
             .find(|p| p.stage.pp_stage == s)
@@ -1371,7 +1385,9 @@ pub(crate) fn create_gpu_pp_shard_group(
                 auth,
             });
         }
-        let mut req = base_req;
+        let mut req = base_req.clone();
+        req.budgets = stage_budgets[s as usize].clone();
+        req.residency = stage_res;
         req.trace = ps.trace.clone();
         shard_plans.insert(
             s,
@@ -1388,7 +1404,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                 },
                 request: req,
                 comm: comm_cfg,
-                global_analysis,
+                global_analysis: global_analysis.clone(),
             },
         );
     }
@@ -1493,12 +1509,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     };
 
     // Cap per-rank VRAM budget when co-locating multiple TP processes on loopback.
-    let all_loopback = tp_shards.iter().all(|s| {
-        s == "local"
-            || s.starts_with("127.0.0.1:")
-            || s.starts_with("[::1]:")
-            || s.starts_with("localhost:")
-    });
+    let all_loopback = all_loopback_endpoints(tp_shards);
     if all_loopback
         && residency.device.budget.is_none()
         && residency.device_kv_budget.is_none()
@@ -1511,53 +1522,55 @@ pub(crate) fn create_gpu_tp_shard_group(
     if let Some(tok) = &auth_token {
         policy = policy.with_shared_secret("shard-auth", tok.clone());
     }
-    #[cfg(unix)]
-    let (tp_coord, tp_transport, tp_addr_str) = {
-        let base_dir = std::env::temp_dir().join(format!(
-            "pie-tp-shm-{}-{group_id}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        let sock_path = base_dir.join("tp.sock");
-        let shm_dir = base_dir.join("shm");
-        let coord = HostCoordinator::bind_uds(&sock_path, Some(shm_dir), policy, None)
-            .map_err(|e| anyhow!("bind GPU TP UDS+SHM comm coordinator: {e}"))?;
-        let addr_str = comm::format_transport_addr(coord.addr());
-        (coord, CommTransportKind::Shm, addr_str)
-    };
-    #[cfg(not(unix))]
-    let (tp_coord, tp_transport, tp_addr_str) = {
-        use std::net::{Ipv4Addr, SocketAddr};
-        let coord = HostCoordinator::bind_tcp(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            policy,
-            None,
-        )
-        .map_err(|e| anyhow!("bind GPU TP TCP comm coordinator: {e}"))?;
-        let addr_str = comm::format_transport_addr(coord.addr());
-        (coord, CommTransportKind::Tcp, addr_str)
-    };
-
-    let open_local_engine = || -> Result<(runtime::engine::EngineBox, engine::Budgets, String)> {
-        match options {
-            #[cfg(feature = "engine-cuda")]
-            EngineOptions::Cuda(opts) => {
-                #[cfg(feature = "cuda")]
-                ensure_nvenc_registered();
-                let boot = device_boot(opts, home, cache_dir, measure)?;
-                if opts.verbose {
-                    dump_device_boot(home, &boot, group_id, None);
-                }
-                let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
-                    .map(|e| Box::new(e) as runtime::engine::EngineBox)
-                    .map_err(::anyhow::Error::msg)?;
-                let b = cuda_budgets(max_context, declared_context(snapshot_dir, overrides));
-                Ok((eng, b, "cuda".to_string()))
-            }
-            _ => anyhow::bail!("--tp-shards local GPU rank currently requires cuda"),
+    let (tp_coord, tp_transport, tp_addr_str) = if tp_uses_uds_shm(all_loopback) {
+        #[cfg(unix)]
+        {
+            let base_dir = std::env::temp_dir().join(format!(
+                "pie-tp-shm-{}-{group_id}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let sock_path = base_dir.join("tp.sock");
+            let shm_dir = base_dir.join("shm");
+            let coord = HostCoordinator::bind_uds(&sock_path, Some(shm_dir), policy, None)
+                .map_err(|e| anyhow!("bind GPU TP UDS+SHM comm coordinator: {e}"))?;
+            let addr_str = comm::format_transport_addr(coord.addr());
+            (coord, CommTransportKind::Shm, addr_str)
         }
+        #[cfg(not(unix))]
+        unreachable!("tp_uses_uds_shm is false on non-unix")
+    } else {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let bind_addr: SocketAddr = std::env::var("PIE_TP_COMM_BIND")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| {
+                let ip = if all_loopback {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                };
+                SocketAddr::from((ip, 0))
+            });
+        let coord = HostCoordinator::bind_tcp(bind_addr, policy, None)
+            .map_err(|e| anyhow!("bind GPU TP TCP comm coordinator on {bind_addr}: {e}"))?;
+        let comm::TransportAddr::Tcp(bound) = coord.addr() else {
+            unreachable!("bind_tcp always returns TransportAddr::Tcp");
+        };
+        let advertised = std::env::var("PIE_TP_COMM_ADVERTISE")
+            .ok()
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+            .map(|adv| {
+                if adv.port() == 0 {
+                    SocketAddr::new(adv.ip(), bound.port())
+                } else {
+                    adv
+                }
+            })
+            .unwrap_or(*bound);
+        (coord, CommTransportKind::Tcp, advertised.to_string())
     };
 
     let mut shards = BTreeMap::new();
@@ -1567,13 +1580,26 @@ pub(crate) fn create_gpu_tp_shard_group(
     for (t_idx, endpoint) in tp_shards.iter().enumerate() {
         let shard_id = t_idx as u32;
         if endpoint == "local" {
-            let (eng, b, kind) = open_local_engine()?;
+            let (eng, b, platform, kind) = open_local_engine(
+                options,
+                snapshot_dir,
+                home,
+                cache_dir,
+                group_id,
+                max_context,
+                measure,
+                overrides,
+                None,
+            )?;
+            if platform != poem_ir::Platform::Cuda {
+                anyhow::bail!("--tp-shards local GPU rank currently requires cuda");
+            }
             let mut adapter = shard::EngineBackendAdapter::from_box(eng);
             if let Some(tok) = &auth_token {
                 adapter = adapter.with_auth_token(tok.clone());
             }
             shards.insert(shard_id, shard::Shard::local(Box::new(adapter)));
-            rank_kinds.push(kind);
+            rank_kinds.push(kind.to_string());
             rank_budgets.push(b);
         } else {
             let tok = auth_token.as_ref().expect("validated auth token");
@@ -1978,5 +2004,15 @@ mod topology_tests {
     fn topology_rejects_zero_tp() {
         let err = calculate_topology(4, 0).unwrap_err().to_string();
         assert!(err.contains("must be > 0"), "got: {err}");
+    }
+
+    #[test]
+    fn cross_host_tp_shards_do_not_use_local_uds_shm() {
+        let local = vec!["local".to_string(), "127.0.0.1:9100".to_string()];
+        let remote = vec!["local".to_string(), "10.0.0.2:9100".to_string()];
+        assert!(all_loopback_endpoints(&local));
+        assert!(!all_loopback_endpoints(&remote));
+        assert!(!tp_uses_uds_shm(all_loopback_endpoints(&remote)));
+        assert_eq!(tp_uses_uds_shm(all_loopback_endpoints(&local)), cfg!(unix));
     }
 }

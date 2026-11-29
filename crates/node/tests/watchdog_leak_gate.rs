@@ -308,3 +308,52 @@ async fn supervisor_twenty_up_down_cycles_zero_orphans_bounded_footprint() {
     cancel.cancel();
     let _ = task.await;
 }
+
+/// P0 regression test: spawning a watched child from a short-lived worker thread
+/// (e.g. a Tokio worker thread that exits while the parent process stays alive)
+/// MUST NOT spuriously terminate the child (the classic Linux `PR_SET_PDEATHSIG`
+/// thread-exit footgun).
+#[test]
+fn parent_death_watchdog_survives_spawning_thread_exit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pid_file = tmp.path().join("thread_child.pid");
+    let exe = std::env::current_exe().expect("current_exe");
+    let my_pid = std::process::id();
+
+    let pid_file_spawn = pid_file.clone();
+    let mut child = std::thread::spawn(move || {
+        Command::new(&exe)
+            .args(["pdeath_helper_entry", "--exact", "--nocapture"])
+            .env("PIE_TEST_PDEATH_ROLE", "grandchild")
+            .env("PIE_TEST_PDEATH_PPID", my_pid.to_string())
+            .env("PIE_TEST_PDEATH_PID_FILE", &pid_file_spawn)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child from short-lived thread")
+    })
+    .join()
+    .expect("spawning thread exited cleanly");
+
+    // Wait for child to install the watchdog and write its PID.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&pid_file).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "child never wrote pid file after spawning thread exited"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Give time for any spurious thread-death signal to arrive (PR_SET_PDEATHSIG
+    // delivers SIGTERM immediately when the spawning thread exits).
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "child died spuriously when spawning thread exited while parent process remained alive"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
