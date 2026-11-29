@@ -316,7 +316,7 @@ pub struct Shell {
     /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
-    /// Per record (its first slot ref), the slot its last fold froze it
+    /// Per record (its first fixed slot ref), the slot its last fold froze it
     /// through where the runtime's stated `folded` may not know it yet: a
     /// device-counted fold is learned at settle, and a fire staged before
     /// that states the length before it. A fire replays from the larger;
@@ -2367,7 +2367,6 @@ impl Shell {
             return Ok(());
         }
         let mut frame = self.device.frame()?;
-        self.pools.copy_state(&mut frame, state)?;
         if !rings.is_empty() {
             // A ring piece is one chunk's run of window slots (the slot refs
             // `windowed_pages` reads it by): copied slot by slot, of the
@@ -2386,6 +2385,7 @@ impl Shell {
                 self.pools.copy_window_slots(&mut frame, k, &copies)?;
             }
         }
+        self.copy_fixed_slots(&mut frame, state)?;
         self.grafted = Some(frame.commit_async(None)?);
         Ok(())
     }
@@ -2884,6 +2884,8 @@ pub struct Prepared<'a> {
     /// The fresh state records its lanes begin, zeroed at the head of its
     /// command buffer.
     zeroed: Vec<Vec<u32>>,
+    /// The record key for each state generated at a snapshot row.
+    snapshot_records: Vec<u32>,
     /// What the fire reports where it settles: each port-placed reporting
     /// lane's written end.
     ends: Vec<engine::KvWrites>,
@@ -3253,6 +3255,11 @@ impl engine::frame::Shell for Shell {
             }
         };
 
+        // The runtime already knows each snapshot's boundary. Its kernels
+        // generate state at that row, so no earlier occupant's fold follows it.
+        for key in prepared.snapshot_records {
+            self.frozen_ahead.remove(&key);
+        }
         self.handles.rewind();
 
         Ok(Enqueued {

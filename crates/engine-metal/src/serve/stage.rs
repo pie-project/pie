@@ -961,6 +961,7 @@ impl Shell {
         // own and then those slots (`kernels_metal::ssm::Snapshots`).
         let snap_bands: Vec<Vec<i32>> = Vec::new();
         let snap_slots = 0u32;
+        let snapshot_records = Vec::new();
         let request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
         let masks: Vec<crate::mask::LaneMask<'_>> = Vec::with_capacity(lanes.len());
         let mut adapter_routes: Vec<i32> = Vec::new();
@@ -1018,6 +1019,7 @@ impl Shell {
             rs_active,
             snap_bands,
             snap_slots,
+            snapshot_records,
             request_of_token,
             masks,
             adapter_routes,
@@ -1070,6 +1072,7 @@ impl Shell {
             rs_active,
             snap_bands,
             snap_slots,
+            snapshot_records,
             request_of_token,
             masks,
             adapter_routes,
@@ -1993,6 +1996,7 @@ impl Shell {
             beam,
             beam_check,
             zeroed,
+            snapshot_records,
             capture_rows,
             ends,
             lanes,
@@ -2869,6 +2873,7 @@ impl Shell {
             rs_active,
             snap_bands,
             snap_slots,
+            snapshot_records,
             request_of_token,
             masks,
             adapter_routes,
@@ -3131,6 +3136,7 @@ impl Shell {
                         .map(|(_, refs)| refs.as_slice())
                         .unwrap_or_default();
                     let record = self.pools.record(Some(fixed), lane.slot)?;
+                    snapshot_records.extend(self.pools.record_key(Some(fixed), lane.slot)?);
                     *snap_slots = record
                         .iter()
                         .map(|&id| id.saturating_add(1))
@@ -3176,7 +3182,7 @@ impl Shell {
         // Where the record stands: the stated frozen length, or past it
         // where this engine's last fold of the record froze more than
         // the runtime has yet been told.
-        let held_key = record.first().copied();
+        let held_key = self.pools.record_key(seated.record, lane.slot)?;
         if fresh && let Some(key) = held_key {
             self.frozen_ahead.remove(&key);
         }
@@ -3569,6 +3575,7 @@ struct LaneAccum<'i, 'a> {
     rs_active: bool,
     snap_bands: Vec<Vec<i32>>,
     snap_slots: u32,
+    snapshot_records: Vec<u32>,
     request_of_token: Vec<i32>,
     masks: Vec<crate::mask::LaneMask<'i>>,
     adapter_routes: Vec<i32>,
