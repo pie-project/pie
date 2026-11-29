@@ -144,53 +144,122 @@ fn find_hc_collapse_eps(nodes: &[Node]) -> f32 {
 }
 
 fn find_hc_gates_attrs(nodes: &[Node]) -> (u32, f32, f32, u32, bool) {
-    // Locate the hc_gates slice by finding the `Iota { width: stream_count }`
-    // preceded by `Fill(0.0)` at `i - 8` and followed by gate_eps & alpha `Fill`s.
+    // Locate `pre_idx = iota(m)`, then scan structurally for `pre_sig + gate_eps`
+    // and `post_sig * alpha` (either `Act { scale }` or `Fill + Binary(Mul)`).
     let mut stream_count = 4u32;
     let mut gate_eps = 1e-6f32;
     let mut alpha = 2.0f32;
-    for i in 8..nodes.len() {
-        if let Operation::Elemwise(Elemwise::Iota { width, .. }) = &nodes[i].op
-            && matches!(nodes[i - 8].op, Operation::Elemwise(Elemwise::Fill { .. }))
-            && i + 15 < nodes.len()
-            && let Operation::Elemwise(Elemwise::Fill { value: ge, .. }) = &nodes[i + 8].op
-            && let Operation::Elemwise(Elemwise::Fill { value: a, .. }) = &nodes[i + 15].op
-        {
-            stream_count = *width;
-            gate_eps = *ge;
-            alpha = *a;
-            let tail = &nodes[i + 16..];
-            let has_eq = tail.iter().any(|n| {
+    for (i, node) in nodes.iter().enumerate() {
+        let Operation::Elemwise(Elemwise::Iota { width, .. }) = &node.op else {
+            continue;
+        };
+        let rest = &nodes[i + 1..];
+        let mut sigs = rest.iter().enumerate().filter_map(|(k, n)| {
+            matches!(
+                n.op,
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Sigmoid,
+                    ..
+                })
+            )
+            .then_some(k)
+        });
+        let (Some(sig1), Some(sig2)) = (sigs.next(), sigs.next()) else {
+            continue;
+        };
+        let Some(Operation::Elemwise(Elemwise::Fill { value: ge, .. })) =
+            rest.get(sig1 + 1).map(|n| &n.op)
+        else {
+            continue;
+        };
+        let Some((a, tail_start)) = (match rest.get(sig2 + 1).map(|n| &n.op) {
+            Some(Operation::Elemwise(Elemwise::Act {
+                act: poem_ir::ActFn::Identity,
+                scale: Some(a),
+                ..
+            })) => Some((*a, sig2 + 2)),
+            Some(Operation::Elemwise(Elemwise::Fill { value: a, .. })) => Some((*a, sig2 + 2)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        stream_count = *width;
+        gate_eps = *ge;
+        alpha = a;
+        let tail = &rest[tail_start..];
+        let has_eq = tail.iter().any(|n| {
+            matches!(
+                n.op,
+                Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Eq,
+                    ..
+                })
+            )
+        });
+        if has_eq {
+            return (stream_count, gate_eps, alpha, 0, false);
+        }
+        let divs = tail
+            .iter()
+            .filter(|n| {
                 matches!(
                     n.op,
                     Operation::Elemwise(Elemwise::Binary {
-                        op: poem_ir::BinaryOp::Eq,
+                        op: poem_ir::BinaryOp::Div,
                         ..
                     })
                 )
-            });
-            if has_eq {
-                return (stream_count, gate_eps, alpha, 0, false);
-            }
-            let divs = tail
-                .iter()
-                .filter(|n| {
-                    matches!(
-                        n.op,
-                        Operation::Elemwise(Elemwise::Binary {
-                            op: poem_ir::BinaryOp::Div,
-                            ..
-                        })
-                    )
-                })
-                .count();
-            // `gates(comb=true)` emits 1 softmax div + 1 col_norm div +
-            // 2 * (sinkhorn - 1) divs = 2 * sinkhorn total divs.
-            let sinkhorn = (divs / 2).max(1) as u32;
-            return (stream_count, gate_eps, alpha, sinkhorn, true);
-        }
+            })
+            .count();
+        // `gates(comb=true)` emits 1 softmax div + 1 col_norm div +
+        // 2 * (sinkhorn - 1) divs = 2 * sinkhorn total divs.
+        let sinkhorn = (divs / 2).max(1) as u32;
+        return (stream_count, gate_eps, alpha, sinkhorn, true);
     }
     (stream_count, gate_eps, alpha, 20, true)
+}
+
+fn find_index_rope_attrs(nodes: &[Node]) -> (u32, u32, f32) {
+    let fill_val = |vid: ValueId| -> Option<f32> {
+        nodes.iter().find_map(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Fill { value, y, .. }) if *y == vid => Some(*value),
+            _ => None,
+        })
+    };
+    let head_dim = nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Binary {
+                y,
+                op: poem_ir::BinaryOp::Mod,
+                ..
+            }) => fill_val(*y).map(|v| v as u32),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let theta = nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Binary {
+                x,
+                op: poem_ir::BinaryOp::Pow,
+                ..
+            }) => fill_val(*x),
+            _ => None,
+        })
+        .unwrap_or(10_000.0);
+    let rope_dim = nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            Operation::Elemwise(Elemwise::Binary {
+                y,
+                op: poem_ir::BinaryOp::Lt,
+                ..
+            }) => fill_val(*y).map(|v| v as u32),
+            _ => None,
+        })
+        .unwrap_or(0);
+    (head_dim, rope_dim, theta)
 }
 
 fn matmul_opt_scales(op: &Operation) -> (Option<ValueId>, Option<ValueId>, Option<ActQuant>) {
@@ -1189,18 +1258,7 @@ pub(super) fn bind_call_builtin(
             )
         }
         "fused.index_rope" => {
-            let head_dim = match &nodes[1].op {
-                Operation::Elemwise(Elemwise::Fill { value, .. }) => *value as u32,
-                _ => 0,
-            };
-            let theta = match &nodes[9].op {
-                Operation::Elemwise(Elemwise::Fill { value, .. }) => *value,
-                _ => 10_000.0,
-            };
-            let rope_dim = match &nodes[26].op {
-                Operation::Elemwise(Elemwise::Fill { value, .. }) => *value as u32,
-                _ => 0,
-            };
+            let (head_dim, rope_dim, theta) = find_index_rope_attrs(&nodes);
             let q_w = m.width("q").unwrap_or(u64::from(head_dim)) as u32;
             let heads = q_w.checked_div(head_dim).unwrap_or(0);
             build(
@@ -1218,14 +1276,7 @@ pub(super) fn bind_call_builtin(
         }
         "fused.index_layernorm_rope" => {
             let (l_len, lm) = poem_ir::decode_layernorm_prefix(&nodes).expect("index_layernorm");
-            let theta = match &nodes[l_len + 9].op {
-                Operation::Elemwise(Elemwise::Fill { value, .. }) => *value,
-                _ => 10_000.0,
-            };
-            let rope_dim = match &nodes[l_len + 26].op {
-                Operation::Elemwise(Elemwise::Fill { value, .. }) => *value as u32,
-                _ => 0,
-            };
+            let (_head_dim, rope_dim, theta) = find_index_rope_attrs(&nodes[l_len..]);
             build(
                 sym,
                 alt,

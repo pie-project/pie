@@ -10,33 +10,23 @@ _LOG2_E = 1.4426950408889634
 
 def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     """Merges two `(output, base-2 lse)` attention streams with finite guards."""
-    a = ops.elemwise.cast(o1, dtype.f32)
-    b = ops.elemwise.cast(o2, dtype.f32)
-    big = ops.elemwise.fill(lse1, 3.0e38)
-    f1 = ops.elemwise.lt(ops.elemwise.abs(lse1), big)
-    f2 = ops.elemwise.lt(ops.elemwise.abs(lse2), big)
-    mx = ops.elemwise.max(lse1, lse2)
-    ln2 = ops.elemwise.fill(lse1, _LN_2)
-    w1 = ops.elemwise.exp(ops.elemwise.mul(ops.elemwise.sub(lse1, mx), ln2))
-    w2 = ops.elemwise.exp(ops.elemwise.mul(ops.elemwise.sub(lse2, mx), ln2))
-    total = ops.elemwise.add(w1, w2)
-    inv = ops.elemwise.recip(total)
-    nw1 = ops.elemwise.mul(w1, inv)
-    nw2 = ops.elemwise.mul(w2, inv)
-    merged = ops.elemwise.add(ops.elemwise.mul(a, nw1), ops.elemwise.mul(b, nw2))
-    ov1 = ops.elemwise.select(f1, merged, b)
-    o = ops.elemwise.cast(ops.elemwise.select(f2, ov1, a), o1.dtype())
-    log2e = ops.elemwise.fill(lse1, _LOG2_E)
-    lm = ops.elemwise.add(mx, ops.elemwise.mul(ops.elemwise.log(total), log2e))
-    lv1 = ops.elemwise.select(f1, lm, lse2)
-    lse = ops.elemwise.select(f2, lv1, lse1)
+    a, b = o1.cast(dtype.f32), o2.cast(dtype.f32)
+    big = lse1.fill(3.0e38)
+    f1, f2 = lse1.abs().lt(big), lse2.abs().lt(big)
+    mx = lse1.max(lse2)
+    ln2 = lse1.fill(_LN_2)
+    w1, w2 = ((lse1 - mx) * ln2).exp(), ((lse2 - mx) * ln2).exp()
+    total = w1 + w2
+    inv = total.recip()
+    merged = a * (w1 * inv) + b * (w2 * inv)
+    o = f2.select(f1.select(merged, b), a).cast(o1.dtype())
+    lm = mx + total.log() * lse1.fill(_LOG2_E)
+    lse = f2.select(f1.select(lm, lse2), lse1)
     return (o, lse)
 
 def logit_softcap(x, cap):
     """Softcaps logits via `cap * tanh(x / cap)`."""
-    scaled = ops.elemwise.mul_scalar(1.0 / cap, x)
-    t = ops.elemwise.tanh(scaled)
-    return ops.elemwise.mul_scalar(cap, t)
+    return ops.elemwise.mul_scalar(cap, ops.elemwise.mul_scalar(1.0 / cap, x).tanh())
 
 def mla_latents(kv_a, norm, eps, kv_lora_rank):
     """Splits `kv_a` into RMS-normed compressed latent `kv_c` and `k_pe`."""
@@ -53,31 +43,18 @@ def mla_latents_rope(kv_a, positions, norm, eps, kv_lora_rank, rope_dim, theta):
 
 def index_rope(q, positions, heads, head_dim, rope_dim, theta):
     """Interleaved RoPE over leading `rope_dim` channels of `heads` indexer heads."""
-    total = heads * head_dim
-    cols = ops.elemwise.iota(q, total)
-    hd_f = ops.elemwise.fill(q, head_dim)
-    in_head = ops.elemwise.mod(cols, hd_f)
-    two = ops.elemwise.fill(q, 2.0)
-    pair = ops.elemwise.floor(ops.elemwise.div(in_head, two))
-    odd = ops.elemwise.mod(in_head, two)
-    neg_scale = ops.elemwise.fill(q, (-2.0 / rope_dim) if rope_dim != 0 else float("-inf"))
-    exp_arg = ops.elemwise.mul(pair, neg_scale)
-    theta_v = ops.elemwise.fill(q, theta)
-    inv_freq = ops.elemwise.pow(theta_v, exp_arg)
-    pos_f = ops.elemwise.cast(positions, dtype.f32)
-    ang = ops.elemwise.mul(pos_f, inv_freq)
-    c = ops.elemwise.cos(ang)
-    s = ops.elemwise.sin(ang)
-    one = ops.elemwise.fill(q, 1.0)
-    mate_col = ops.elemwise.select(odd, ops.elemwise.sub(cols, one), ops.elemwise.add(cols, one))
-    qf = ops.elemwise.cast(q, dtype.f32)
-    mv = ops.elemwise.peer(qf, mate_col)
-    qc = ops.elemwise.mul(qf, c)
-    ms = ops.elemwise.mul(mv, s)
-    turned = ops.elemwise.select(odd, ops.elemwise.add(qc, ms), ops.elemwise.sub(qc, ms))
-    rd_f = ops.elemwise.fill(q, rope_dim)
-    in_rope = ops.elemwise.lt(in_head, rd_f)
-    return ops.elemwise.cast(ops.elemwise.select(in_rope, turned, qf), q.dtype())
+    cols = q.iota(heads * head_dim)
+    in_head = cols % head_dim
+    pair = in_head // 2.0
+    odd = in_head % 2.0
+    neg_scale = (-2.0 / rope_dim) if rope_dim != 0 else float("-inf")
+    inv_freq = q.fill(theta).pow(pair * neg_scale)
+    ang = positions.cast(dtype.f32) * inv_freq
+    mate_col = odd.select(cols - 1.0, cols + 1.0)
+    qf = q.cast(dtype.f32)
+    qc, ms = qf * ang.cos(), qf.peer(mate_col) * ang.sin()
+    turned = odd.select(qc + ms, qc - ms)
+    return in_head.lt(rope_dim).select(turned, qf).cast(q.dtype())
 
 def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
     """LayerNorm followed by single-head interleaved indexer RoPE."""

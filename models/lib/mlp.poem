@@ -30,49 +30,33 @@ def glu(x, act, intermediate = None, up = None, weights = None, limit = None):
         if intermediate != None and intermediate != x.width():
             fail("glu: gate width {} does not match intermediate {}".format(x.width(), intermediate))
         gate, up_val = x, up
-    gf = ops.elemwise.cast(gate, dtype.f32)
-    uf = ops.elemwise.cast(up_val, dtype.f32)
+    gf, uf = gate.cast(dtype.f32), up_val.cast(dtype.f32)
     if limit != None:
-        hi = ops.elemwise.fill(gf, limit)
-        gf = ops.elemwise.min(gf, hi)
-        lo = ops.elemwise.fill(uf, -limit)
-        uf = ops.elemwise.min(ops.elemwise.max(uf, lo), hi)
+        hi = gf.fill(limit)
+        gf = gf.min(hi)
+        uf = uf.max(-limit).min(hi)
     kind = act.kind
     if kind == "swiglu":
-        gated = ops.elemwise.unary_silu(gf)
-        up_eff = uf
+        gated, up_eff = gf.silu(), uf
     elif kind == "geglu_tanh":
-        gated = ops.elemwise.unary_gelu(gf, True)
-        up_eff = uf
+        gated, up_eff = gf.gelu(True), uf
     elif kind == "swiglu_alpha":
-        a = ops.elemwise.fill(gf, act.alpha)
-        ga = ops.elemwise.mul(gf, a)
-        s = ops.elemwise.sigmoid(ga)
-        gated = ops.elemwise.mul(gf, s)
-        one = ops.elemwise.fill(uf, 1.0)
-        up_eff = ops.elemwise.add(uf, one)
+        gated = gf * (gf * act.alpha).sigmoid()
+        up_eff = uf + 1.0
     elif kind == "situ":
-        b = ops.elemwise.fill(gf, act.beta)
-        ib = ops.elemwise.fill(gf, 1.0 / act.beta)
-        gb = ops.elemwise.mul(gf, ib)
-        t = ops.elemwise.tanh(gb)
-        bt = ops.elemwise.mul(b, t)
-        s = ops.elemwise.sigmoid(gf)
-        gated = ops.elemwise.mul(bt, s)
+        b = gf.fill(act.beta)
+        gated = (b * (gf * (1.0 / act.beta)).tanh()) * gf.sigmoid()
         if act.up_cap != None:
-            c = ops.elemwise.fill(uf, act.up_cap)
-            ic = ops.elemwise.fill(uf, 1.0 / act.up_cap)
-            uc = ops.elemwise.mul(uf, ic)
-            ut = ops.elemwise.tanh(uc)
-            up_eff = ops.elemwise.mul(c, ut)
+            c = uf.fill(act.up_cap)
+            up_eff = c * (uf * (1.0 / act.up_cap)).tanh()
         else:
             up_eff = uf
     else:
         fail("glu: unknown gating kind `{}`".format(kind))
-    prod = ops.elemwise.mul(gated, up_eff)
+    prod = gated * up_eff
     if weights != None:
-        prod = ops.elemwise.mul(prod, weights)
-    return ops.elemwise.cast(prod, x.dtype())
+        prod = prod * weights
+    return prod.cast(x.dtype())
 
 def gelu_tanh(x):
     """Tanh-approximated GELU activation."""
@@ -80,23 +64,15 @@ def gelu_tanh(x):
 
 def relu2(x):
     """Squared ReLU `max(x, 0)^2` in F32."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    zero = ops.elemwise.fill(xf, 0.0)
-    r = ops.elemwise.max(xf, zero)
-    return ops.elemwise.cast(ops.elemwise.mul(r, r), x.dtype())
+    r = x.cast(dtype.f32).max(0.0)
+    return (r * r).cast(x.dtype())
 
 def moe_bias_sum(x, bias, routes, weights):
     """Adds route-weighted per-expert bias rows into `x`."""
     b = ops.gather.embed_weighted(routes, weights, bias, bias.shape[0])
-    xf = ops.elemwise.cast(x, dtype.f32)
-    bf = ops.elemwise.cast(b, dtype.f32)
-    return ops.elemwise.cast(ops.elemwise.add(xf, bf), x.dtype())
+    return (x.cast(dtype.f32) + b.cast(dtype.f32)).cast(x.dtype())
 
 def moe_sigmoid_gate_add(routed, shared, gate):
     """Adds `sigmoid(gate) * shared` into `routed` in F32."""
-    rf = ops.elemwise.cast(routed, dtype.f32)
-    sf = ops.elemwise.cast(shared, dtype.f32)
-    gf = ops.elemwise.cast(gate, dtype.f32)
-    sig = ops.elemwise.sigmoid(gf)
-    gs = ops.elemwise.mul(sig, sf)
-    return ops.elemwise.cast(ops.elemwise.add(rf, gs), routed.dtype())
+    rf, sf, gf = routed.cast(dtype.f32), shared.cast(dtype.f32), gate.cast(dtype.f32)
+    return (rf + gf.sigmoid() * sf).cast(routed.dtype())

@@ -1,34 +1,24 @@
 # Canonical normalization helpers shared by every model package and fusion
 # pattern (`load("//lib/norm.poem", ...)`).
 #
-# Expressed purely over 1:1 IR elementwise primitives (`cast`, `mul`, `add`,
-# `sub`, `max`, `div`, `neg`, `rsqrt`, `sigmoid`, `unary_silu`, `reduce_*`,
-# `fill`, `weight_val`) — zero Rust-side composite desugaring.
+# Expressed purely over 1:1 IR elementwise primitives — zero Rust-side composite
+# desugaring.
 
 def _fill_inv(like, denom):
-    if like.is_pattern():
-        return ops.elemwise.fill_any(like)
-    return ops.elemwise.fill(like, 1.0 / denom)
+    return like.fill_any() if like.is_pattern() else like.fill(1.0 / denom)
 
 def _rmsnorm_inner(x, weight, plus_one, head_dim, eps):
-    xf = ops.elemwise.cast(x, dtype.f32)
-    sq = ops.elemwise.mul(xf, xf)
+    xf = x.cast(dtype.f32)
+    sq = xf * xf
     if head_dim == None:
-        ss = ops.elemwise.reduce_sum_row(sq)
-        denom = x.width()
+        ss, denom = sq.sum_row(), x.width()
     else:
-        ss = ops.elemwise.reduce_sum_head(sq, head_dim)
-        denom = head_dim
-    inv_w = _fill_inv(ss, denom)
-    ms = ops.elemwise.mul(ss, inv_w)
-    eps_v = ops.elemwise.fill(ms, eps)
-    r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
-    out = ops.elemwise.mul(xf, r)
+        ss, denom = sq.sum_head(head_dim), head_dim
+    out = xf * (ss * _fill_inv(ss, denom) + eps).rsqrt()
     if weight != None:
-        wv = ops.elemwise.weight_val(x, weight)
-        scaled = ops.elemwise.mul(out, wv)
-        out = ops.elemwise.add(out, scaled) if plus_one else scaled
-    return ops.elemwise.cast(out, x.dtype())
+        scaled = out * x.weight(weight)
+        out = (out + scaled) if plus_one else scaled
+    return out.cast(x.dtype())
 
 def rmsnorm(x, weight, eps):
     """Row-wise RMSNorm with multiplicative gain `weight`."""
@@ -57,51 +47,37 @@ def rmsnorm_grouped_plus_one(x, weight, group, eps):
 def rmsnorm_gated(x, gate, weight, head_dim, eps, act):
     """Per-head/row RMSNorm gated by `act(gate)` (`"silu"` or `"sigmoid"`)."""
     d = x.width() if head_dim == 0 else head_dim
-    xf = ops.elemwise.cast(x, dtype.f32)
-    sq = ops.elemwise.mul(xf, xf)
-    ss = ops.elemwise.reduce_sum_head(sq, d)
-    inv_d = _fill_inv(ss, d)
-    ms = ops.elemwise.mul(ss, inv_d)
-    eps_v = ops.elemwise.fill(ms, eps)
-    r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
-    n = ops.elemwise.mul(xf, r)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_head(d)
+    n = xf * (ss * _fill_inv(ss, d) + eps).rsqrt()
     if weight != None:
-        wv = ops.elemwise.weight_val(x, weight)
-        wf = wv if wv.dtype() == dtype.f32 else ops.elemwise.cast(wv, dtype.f32)
-        n = ops.elemwise.mul(n, wf)
-    gf = ops.elemwise.cast(gate, dtype.f32)
+        wv = x.weight(weight)
+        wf = wv if wv.dtype() == dtype.f32 else wv.cast(dtype.f32)
+        n = n * wf
+    gf = gate.cast(dtype.f32)
     if act == "silu":
-        g = ops.elemwise.unary_silu(gf)
+        g = gf.silu()
     elif act == "sigmoid":
-        g = ops.elemwise.sigmoid(gf)
+        g = gf.sigmoid()
     else:
         fail("rmsnorm_gated: unknown gate activation `{}`".format(act))
-    return ops.elemwise.cast(ops.elemwise.mul(n, g), gate.dtype())
+    return (n * g).cast(gate.dtype())
 
 def rmsnorm_gated_by(x, gate, weight, heads, eps):
     """Per-head RMSNorm gated by `sigmoid(gate)` over `heads`."""
-    head_dim = x.width() // heads
-    return rmsnorm_gated(x, gate, weight, head_dim, eps, "sigmoid")
+    return rmsnorm_gated(x, gate, weight, x.width() // heads, eps, "sigmoid")
 
 def _layernorm_inner(x, weight, bias, eps):
-    xf = ops.elemwise.cast(x, dtype.f32)
+    xf = x.cast(dtype.f32)
     inv_w = _fill_inv(xf, x.width())
-    s = ops.elemwise.reduce_sum_row(xf)
-    mean = ops.elemwise.mul(s, inv_w)
-    d = ops.elemwise.sub(xf, mean)
-    sq = ops.elemwise.mul(d, d)
-    var_sum = ops.elemwise.reduce_sum_row(sq)
-    var = ops.elemwise.mul(var_sum, inv_w)
-    eps_v = ops.elemwise.fill(var, eps)
-    r = ops.elemwise.rsqrt(ops.elemwise.add(var, eps_v))
-    out = ops.elemwise.mul(d, r)
+    d = xf - xf.sum_row() * inv_w
+    var = (d * d).sum_row() * inv_w
+    out = d * (var + eps).rsqrt()
     if weight != None:
-        wf = ops.elemwise.cast(ops.elemwise.weight_val(x, weight), dtype.f32)
-        out = ops.elemwise.mul(out, wf)
+        out = out * x.weight(weight).cast(dtype.f32)
     if bias != None:
-        bf = ops.elemwise.cast(ops.elemwise.weight_val(x, bias), dtype.f32)
-        out = ops.elemwise.add(out, bf)
-    return ops.elemwise.cast(out, x.dtype())
+        out = out + x.weight(bias).cast(dtype.f32)
+    return out.cast(x.dtype())
 
 def layernorm_no_scale(x, eps):
     """Row-wise LayerNorm without affine weight or bias."""
@@ -113,46 +89,23 @@ def layernorm(x, weight, bias, eps):
 
 def standardize(x, bias, scale):
     """Affine standardization `(x - bias) * scale` in F32."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    bv = ops.elemwise.weight_val(x, bias)
-    sv = ops.elemwise.weight_val(x, scale)
-    return ops.elemwise.cast(ops.elemwise.mul(ops.elemwise.sub(xf, bv), sv), x.dtype())
+    return ((x.cast(dtype.f32) - x.weight(bias)) * x.weight(scale)).cast(x.dtype())
 
 def norm_gate(x, scale, res, gate, eps, temperature, next = None, next_plus_one = True):
     """Post-norm and residual gate (`Muse Spark`), with optional fused next pre-norm."""
-    if scale != None:
-        xf = ops.elemwise.cast(x, dtype.f32)
-        sf = ops.elemwise.cast(ops.elemwise.weight_val(x, scale), dtype.f32)
-        u = ops.elemwise.cast(ops.elemwise.mul(xf, sf), x.dtype())
-    else:
-        u = x
-    uf = ops.elemwise.cast(u, dtype.f32)
-    sq = ops.elemwise.mul(uf, uf)
-    ss = ops.elemwise.reduce_sum_row(sq)
-    inv_w = ops.elemwise.fill(ss, 1.0 / x.width())
-    ms = ops.elemwise.mul(ss, inv_w)
-    eps_v = ops.elemwise.fill(ms, eps)
-    r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
-    n = ops.elemwise.cast(ops.elemwise.mul(uf, r), x.dtype())
+    u = (x.cast(dtype.f32) * x.weight(scale).cast(dtype.f32)).cast(x.dtype()) if scale != None else x
+    uf = u.cast(dtype.f32)
+    ss = (uf * uf).sum_row()
+    n = (uf * (ss * ss.fill(1.0 / x.width()) + eps).rsqrt()).cast(x.dtype())
     if res == None and gate == None:
         y = n
     elif res != None and gate != None:
-        nf = ops.elemwise.cast(n, dtype.f32)
-        rf = ops.elemwise.cast(res, dtype.f32)
-        g = ops.elemwise.weight_val(x, gate)
-        t_v = ops.elemwise.fill(nf, temperature)
-        w = ops.elemwise.div(g, t_v)
-        beta = ops.elemwise.sigmoid(w)
-        sig_neg = ops.elemwise.sigmoid(ops.elemwise.neg(w))
-        one = ops.elemwise.fill(beta, 1.0)
-        a2_raw = ops.elemwise.mul(sig_neg, ops.elemwise.add(one, beta))
-        floor_v = ops.elemwise.fill(a2_raw, 1e-3)
-        a2 = ops.elemwise.max(a2_raw, floor_v)
-        alpha = ops.elemwise.mul(a2, ops.elemwise.rsqrt(a2))
-        y = ops.elemwise.cast(
-            ops.elemwise.add(ops.elemwise.mul(alpha, rf), ops.elemwise.mul(beta, nf)),
-            x.dtype(),
-        )
+        nf, rf = n.cast(dtype.f32), res.cast(dtype.f32)
+        w = x.weight(gate) / nf.fill(temperature)
+        beta = w.sigmoid()
+        a2 = ((-w).sigmoid() * (1.0 + beta)).max(1e-3)
+        alpha = a2 * a2.rsqrt()
+        y = (alpha * rf + beta * nf).cast(x.dtype())
     else:
         fail("norm_gate: `res` and `gate` must be given together")
     if next != None:

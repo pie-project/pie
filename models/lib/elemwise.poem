@@ -3,84 +3,61 @@
 
 def residual_add(x, y):
     """Residual sum `y + x` accumulated in F32 and rounded to `y`'s dtype."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    yf = ops.elemwise.cast(y, dtype.f32)
-    return ops.elemwise.cast(ops.elemwise.add(yf, xf), y.dtype())
+    xf, yf = x.cast(dtype.f32), y.cast(dtype.f32)
+    return (yf + xf).cast(y.dtype())
 
 def copy(x):
     """Materialized copy of `x` preserving its dtype."""
-    return ops.elemwise.cast(x, x.dtype())
+    return x.cast(x.dtype())
 
 def add_bias(bias, out):
     """Adds a 1D `bias` weight to `out` in F32 and rounds back to `out`'s dtype."""
-    xf = ops.elemwise.cast(out, dtype.f32)
-    b = ops.elemwise.weight_val(xf, bias)
-    return ops.elemwise.cast(ops.elemwise.add(xf, b), out.dtype())
+    xf = out.cast(dtype.f32)
+    return (xf + xf.weight(bias)).cast(out.dtype())
 
 def clamp(x, lo, hi):
     """Clamps `x` elementwise into `[lo, hi]` in F32."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    lo_v = ops.elemwise.fill(x, lo)
-    hi_v = ops.elemwise.fill(x, hi)
-    return ops.elemwise.cast(ops.elemwise.min(ops.elemwise.max(xf, lo_v), hi_v), x.dtype())
+    return x.cast(dtype.f32).max(lo).min(hi).cast(x.dtype())
 
 def clamp_learned(x, lo, hi):
     """Clamps `x` elementwise between per-channel learned weights `[lo, hi]`."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    lo_v = ops.elemwise.weight_val(x, lo)
-    hi_v = ops.elemwise.weight_val(x, hi)
-    return ops.elemwise.cast(ops.elemwise.min(ops.elemwise.max(xf, lo_v), hi_v), x.dtype())
+    return x.cast(dtype.f32).max(x.weight(lo)).min(x.weight(hi)).cast(x.dtype())
 
 def snake(x, alpha, beta):
     """Snake activation `x + sin^2(x * exp(alpha)) / (exp(beta) + 1e-9)`."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    zero_a = ops.elemwise.fill(x, 0.0)
-    a = ops.elemwise.exp(ops.elemwise.add(zero_a, ops.elemwise.weight_val(x, alpha)))
-    zero_b = ops.elemwise.fill(x, 0.0)
-    b = ops.elemwise.exp(ops.elemwise.add(zero_b, ops.elemwise.weight_val(x, beta)))
-    eps = ops.elemwise.fill(x, 1e-9)
-    s = ops.elemwise.sin(ops.elemwise.mul(xf, a))
-    s2 = ops.elemwise.mul(s, s)
-    denom = ops.elemwise.add(b, eps)
-    return ops.elemwise.cast(ops.elemwise.add(xf, ops.elemwise.div(s2, denom)), x.dtype())
+    xf = x.cast(dtype.f32)
+    a = (x.fill(0.0) + x.weight(alpha)).exp()
+    b = (x.fill(0.0) + x.weight(beta)).exp()
+    s = (xf * a).sin()
+    return (xf + (s * s) / (b + 1e-9)).cast(x.dtype())
 
 def res_blend(prefix, blocks, norm, eps, proj):
     """Attention-style softmax residual blend across `blocks` + `prefix`."""
-    wf = ops.elemwise.cast(ops.elemwise.weight_val(prefix, norm), dtype.f32)
-    pf = ops.elemwise.cast(ops.elemwise.weight_val(prefix, proj), dtype.f32)
-    width = prefix.width()
-    candidates = [ops.elemwise.cast(b, dtype.f32) for b in blocks]
-    candidates.append(ops.elemwise.cast(prefix, dtype.f32))
-    inv_w = ops.elemwise.fill(candidates[0], 1.0 / width)
-    eps_v = ops.elemwise.fill(candidates[0], eps)
+    wf = prefix.weight(norm).cast(dtype.f32)
+    pf = prefix.weight(proj).cast(dtype.f32)
+    candidates = [b.cast(dtype.f32) for b in blocks] + [prefix.cast(dtype.f32)]
+    inv_w = candidates[0].fill(1.0 / prefix.width())
+    eps_v = candidates[0].fill(eps)
     logits = []
     for xf in candidates:
-        sq = ops.elemwise.mul(xf, xf)
-        ss = ops.elemwise.reduce_sum_row(sq)
-        ms = ops.elemwise.mul(ss, inv_w)
-        r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
-        dot = ops.elemwise.reduce_sum_row(ops.elemwise.mul(ops.elemwise.mul(xf, wf), pf))
-        logits.append(ops.elemwise.mul(dot, r))
+        r = ((xf * xf).sum_row() * inv_w + eps_v).rsqrt()
+        logits.append((xf * wf * pf).sum_row() * r)
     most = logits[0]
     for l in logits[1:]:
-        most = ops.elemwise.max(most, l)
-    exps = [ops.elemwise.exp(ops.elemwise.sub(l, most)) for l in logits]
+        most = most.max(l)
+    exps = [(l - most).exp() for l in logits]
     s = exps[0]
     for e in exps[1:]:
-        s = ops.elemwise.add(s, e)
+        s = s + e
     blend = None
     for xf, e in zip(candidates, exps):
-        share = ops.elemwise.div(e, s)
-        term = ops.elemwise.mul(share, xf)
-        blend = term if blend == None else ops.elemwise.add(blend, term)
-    return ops.elemwise.cast(blend, prefix.dtype())
+        term = (e / s) * xf
+        blend = term if blend == None else blend + term
+    return blend.cast(prefix.dtype())
 
 def gate_sigmoid_mul(x, gate):
     """Elementwise sigmoid gate `x * sigmoid(gate)` in F32."""
-    xf = ops.elemwise.cast(x, dtype.f32)
-    gf = ops.elemwise.cast(gate, dtype.f32)
-    g = ops.elemwise.sigmoid(gf)
-    return ops.elemwise.cast(ops.elemwise.mul(xf, g), x.dtype())
+    return (x.cast(dtype.f32) * gate.cast(dtype.f32).sigmoid()).cast(x.dtype())
 
 def gate_sigmoid_mul_heads(x, gate, head_dim, scale):
     """Per-head sigmoid gate `x * (scale * sigmoid(gate))`."""
@@ -88,64 +65,39 @@ def gate_sigmoid_mul_heads(x, gate, head_dim, scale):
         fail("gate_sigmoid_mul_heads: width {} not divisible by head_dim {}".format(x.width(), head_dim))
     if gate.width() != x.width() // head_dim:
         fail("gate_sigmoid_mul_heads: expected {} head gates, got {}".format(x.width() // head_dim, gate.width()))
-    xf = ops.elemwise.cast(x, dtype.f32)
-    gf = ops.elemwise.cast(gate, dtype.f32)
-    s = ops.elemwise.sigmoid(gf)
-    sc = ops.elemwise.fill(s, scale)
-    g = ops.elemwise.mul(s, sc)
-    return ops.elemwise.cast(ops.elemwise.mul(xf, g), x.dtype())
+    xf, gf = x.cast(dtype.f32), gate.cast(dtype.f32)
+    return (xf * (gf.sigmoid() * scale)).cast(x.dtype())
 
 def ple_gate(key, query, value, streams):
     """Per-layer-embedding stream gate over `streams` copies of `value`."""
     h = value.width()
-    total = h * streams
-    kf = ops.elemwise.cast(key, dtype.f32)
-    qf = ops.elemwise.cast(query, dtype.f32)
-    prod = ops.elemwise.mul(kf, qf)
-    dot = ops.elemwise.reduce_sum_head(prod, h)
-    inv_sqrt_h = ops.elemwise.fill(dot, 1.0 / sqrt(h))
-    d = ops.elemwise.mul(dot, inv_sqrt_h)
-    eps = ops.elemwise.fill(dot, 1e-6)
-    mag = ops.elemwise.unary_sqrt(ops.elemwise.max(ops.elemwise.abs(d), eps))
-    g = ops.elemwise.sigmoid(ops.elemwise.mul(ops.elemwise.sign(d), mag))
-    cols = ops.elemwise.iota(key, total)
-    h_fill = ops.elemwise.fill(key, h)
-    v_idx = ops.elemwise.mod(cols, h_fill)
-    v_rep = ops.elemwise.peer(value, v_idx)
-    return ops.elemwise.cast(ops.elemwise.mul(ops.elemwise.cast(v_rep, dtype.f32), g), value.dtype())
+    dot = (key.cast(dtype.f32) * query.cast(dtype.f32)).sum_head(h)
+    d = dot * (1.0 / sqrt(h))
+    g = (d.sign() * d.abs().max(1e-6).sqrt()).sigmoid()
+    v_rep = value.peer(key.iota(h * streams) % h)
+    return (v_rep.cast(dtype.f32) * g).cast(value.dtype())
 
 def modulate(x, m, lane_of_row, form):
     """AdaLN modulation (`"scale_shift"`, `"scale"`, or `"tanh_gate"`)."""
     m_rows = ops.gather.gather_rows(m, lane_of_row) if lane_of_row != None else m
-    xf = ops.elemwise.cast(x, dtype.f32)
+    xf = x.cast(dtype.f32)
     if form == "scale_shift":
         sc, sh = ops.gather.split_rows(m_rows, x.width())
-        scf = ops.elemwise.cast(sc, dtype.f32)
-        shf = ops.elemwise.cast(sh, dtype.f32)
-        one = ops.elemwise.fill(xf, 1.0)
-        grown = ops.elemwise.add(scf, one)
-        out = ops.elemwise.add(ops.elemwise.mul(xf, grown), shf)
+        scf, shf = sc.cast(dtype.f32), sh.cast(dtype.f32)
+        out = xf * (scf + xf.fill(1.0)) + shf
     elif form == "scale":
-        scf = ops.elemwise.cast(m_rows, dtype.f32)
-        one = ops.elemwise.fill(xf, 1.0)
-        grown = ops.elemwise.add(scf, one)
-        out = ops.elemwise.mul(xf, grown)
+        out = xf * (m_rows.cast(dtype.f32) + xf.fill(1.0))
     elif form == "tanh_gate":
-        mf = ops.elemwise.cast(m_rows, dtype.f32)
-        t = ops.elemwise.tanh(mf)
-        out = ops.elemwise.mul(xf, t)
+        out = xf * m_rows.cast(dtype.f32).tanh()
     else:
         fail("modulate: unknown form `{}`".format(form))
-    return ops.elemwise.cast(out, x.dtype())
+    return out.cast(x.dtype())
 
 def gated_residual_add(r_in, g, y, lane_of_row):
     """Gated residual sum `r_in + g * y` (with optional per-lane broadcast of `g`)."""
     g_rows = ops.gather.gather_rows(g, lane_of_row) if lane_of_row != None else g
-    rf = ops.elemwise.cast(r_in, dtype.f32)
-    gf = ops.elemwise.cast(g_rows, dtype.f32)
-    yf = ops.elemwise.cast(y, dtype.f32)
-    scaled = ops.elemwise.mul(gf, yf)
-    return ops.elemwise.cast(ops.elemwise.add(rf, scaled), r_in.dtype())
+    rf, gf, yf = r_in.cast(dtype.f32), g_rows.cast(dtype.f32), y.cast(dtype.f32)
+    return (rf + gf * yf).cast(r_in.dtype())
 
 _HADAMARD_STAGES = {64: 6, 128: 7, 256: 8, 512: 9, 1024: 10}
 
@@ -156,23 +108,16 @@ def hadamard(x, block, signs = None):
     w = x.width()
     if w % block != 0:
         fail("hadamard: row width {} not divisible by block {}".format(w, block))
-    cur = ops.elemwise.cast(x, dtype.f32)
+    cur = x.cast(dtype.f32)
     if signs != None:
-        cur = ops.elemwise.mul(cur, signs)
-    cols = ops.elemwise.iota(x, w)
-    stages = _HADAMARD_STAGES[block]
-    for stage in range(stages):
+        cur = cur * signs
+    cols = x.iota(w)
+    for stage in range(_HADAMARD_STAGES[block]):
         half = 1 << stage
-        stride = half << 1
-        half_f = ops.elemwise.fill(x, half)
-        stride_f = ops.elemwise.fill(x, stride)
-        in_stride = ops.elemwise.mod(cols, stride_f)
-        upper = ops.elemwise.ge(in_stride, half_f)
-        mate = ops.elemwise.select(upper, ops.elemwise.sub(cols, half_f), ops.elemwise.add(cols, half_f))
-        pv = ops.elemwise.peer(cur, mate)
-        cur = ops.elemwise.select(upper, ops.elemwise.sub(pv, cur), ops.elemwise.add(cur, pv))
-    inv = ops.elemwise.fill(x, 1.0 / sqrt(block))
-    return ops.elemwise.cast(ops.elemwise.mul(cur, inv), x.dtype())
+        upper = (cols % (half << 1)).ge(half)
+        pv = cur.peer(upper.select(cols - half, cols + half))
+        cur = upper.select(pv - cur, cur + pv)
+    return (cur * (1.0 / sqrt(block))).cast(x.dtype())
 
 def hadamard_plain(x, block):
     """Pure blockwise Hadamard transform without a sign diagonal."""
@@ -180,4 +125,4 @@ def hadamard_plain(x, block):
 
 def hadamard_signed(x, block, signs):
     """Randomized Hadamard `H · (S · x)` with ±1 sign diagonal weight `signs`."""
-    return hadamard(x, block, ops.elemwise.weight_val(x, signs))
+    return hadamard(x, block, x.weight(signs))

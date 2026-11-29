@@ -1068,4 +1068,75 @@ def checkpoints(m):
         assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.w"));
         assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.bias"));
     }
+
+    #[test]
+    fn value_operators_and_methods_match_elemwise_ir() {
+        let make = |body: &str| {
+            format!(
+                r#"
+SPECS = [spec(
+    "op-test",
+    template = template("chatml", stop = ["<|im_end|>"]),
+    tokenizer = tokenizer(markers = [["<|im_end|>"]]),
+    vocab = 32,
+    layers = 1,
+    hidden = 16,
+    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+)]
+def model(c, deploy):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dtype.bf16),
+        head = linear(c.hidden, c.vocab, dtype.bf16),
+    )
+    def forward(s, inputs):
+        x = s.embed(inputs.tokens())
+{body}
+        output("logits", s.head(ops.gather.gather_rows(y, inputs.readout_rows())))
+    return module(s, forward)
+def checkpoints(m):
+    return []
+"#
+            )
+        };
+        let sugar = make(
+            r#"        a = (2.0 * x).cast(dtype.f32)
+        b = (1.0 + a - 0.5) / 2.0
+        cols = a.iota(16)
+        idx = (cols // 2.0) + (cols % 2.0)
+        z = (-b).abs().lt(3.0).select(b.exp() + b.sigmoid(), b.tanh())
+        y = (z * (idx * 0.25 + 1.0)).cast(dtype.bf16)"#,
+        );
+        let raw = make(
+            r#"        a = ops.elemwise.cast(ops.elemwise.mul_scalar(2.0, x), dtype.f32)
+        b0 = ops.elemwise.add(ops.elemwise.fill(a, 1.0), a)
+        b1 = ops.elemwise.sub(b0, ops.elemwise.fill(b0, 0.5))
+        b = ops.elemwise.div(b1, ops.elemwise.fill(b1, 2.0))
+        cols = ops.elemwise.iota(a, 16)
+        q = ops.elemwise.floor(ops.elemwise.div(cols, ops.elemwise.fill(cols, 2.0)))
+        r = ops.elemwise.mod(cols, ops.elemwise.fill(cols, 2.0))
+        idx = ops.elemwise.add(q, r)
+        nb = ops.elemwise.neg(b)
+        ab = ops.elemwise.abs(nb)
+        cond = ops.elemwise.lt(ab, ops.elemwise.fill(ab, 3.0))
+        t = ops.elemwise.add(ops.elemwise.exp(b), ops.elemwise.sigmoid(b))
+        f = ops.elemwise.tanh(b)
+        z = ops.elemwise.select(cond, t, f)
+        idx_s = ops.elemwise.mul(idx, ops.elemwise.fill(idx, 0.25))
+        idx_p = ops.elemwise.add(idx_s, ops.elemwise.fill(idx_s, 1.0))
+        y = ops.elemwise.cast(ops.elemwise.mul(z, idx_p), dtype.bf16)"#,
+        );
+        let d = deploy_bf16();
+        let t_sugar = Package::new("op_sugar", &[("m.poem", &sugar)])
+            .unwrap()
+            .trace("op-test", &d, "op-test", Platform::Cuda)
+            .unwrap();
+        let t_raw = Package::new("op_raw", &[("m.poem", &raw)])
+            .unwrap()
+            .trace("op-test", &d, "op-test", Platform::Cuda)
+            .unwrap();
+        assert_eq!(t_sugar.nodes.len(), t_raw.nodes.len());
+        for (a, b) in t_sugar.nodes.iter().zip(&t_raw.nodes) {
+            assert_eq!(format!("{:?}", a.op), format!("{:?}", b.op));
+        }
+    }
 }

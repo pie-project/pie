@@ -50,14 +50,9 @@ def _pat_rmsnorm(kind):
 
 def _pat_rmsnorm_bare_row(p):
     x = p.rows("x", W)
-    xf = ops.elemwise.cast(x, dtype.f32)
-    sq = ops.elemwise.mul(xf, xf)
-    ss = ops.elemwise.reduce_sum_row(sq)
-    inv_w = ops.elemwise.fill(ss, p.any_f32())
-    ms = ops.elemwise.mul(ss, inv_w)
-    eps_v = ops.elemwise.fill(ms, p.f32("eps"))
-    r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
-    y = ops.elemwise.cast(ops.elemwise.mul(xf, r), dtype.bf16)
+    xf = x.cast(dtype.f32)
+    ss = (xf * xf).sum_row()
+    y = (xf * (ss * ss.fill(p.any_f32()) + p.f32("eps")).rsqrt()).cast(dtype.bf16)
     p.export("y", y)
 
 pattern_def(

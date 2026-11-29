@@ -16,12 +16,14 @@ use starlark::environment::{GlobalsBuilder, Methods, MethodsBuilder};
 use starlark::eval::Evaluator;
 use starlark::starlark_simple_value;
 use starlark::values::ValueLike;
+use starlark::values::float::UnpackFloat;
 use starlark::values::list::UnpackList;
 use starlark::values::none::{NoneOr, NoneType};
-use starlark::values::{Heap, NoSerialize, StarlarkValue, Value as Star};
+use starlark::values::{Heap, NoSerialize, StarlarkValue, UnpackValue, Value as Star, ValueError};
 use starlark_derive::{starlark_module, starlark_value};
 
-use crate::star::values::{PredicateValue, predicate};
+use crate::ops::elemwise as ew;
+use crate::star::values::{DtypeValue, PredicateValue, predicate, weight};
 
 /// The DSL values a forward handles, by place.
 #[derive(Default)]
@@ -79,23 +81,175 @@ pub(crate) fn held(handle: ValueHandle) -> Value {
     with(|t| t.values[handle.0 as usize].clone())
 }
 
+fn unpack_scalar(v: Star<'_>) -> Option<f32> {
+    UnpackFloat::unpack_value_opt(v).map(|f| f.0 as f32)
+}
+
+enum Operand {
+    Val(Value),
+    Scalar(f32),
+}
+
+fn unpack_operand(v: Star<'_>) -> Option<Operand> {
+    if let Some(h) = v.downcast_ref::<ValueHandle>() {
+        return Some(Operand::Val(held(*h)));
+    }
+    unpack_scalar(v).map(Operand::Scalar)
+}
+
+fn operand_value(like: &Value, v: Star<'_>, op: &str) -> anyhow::Result<Value> {
+    match unpack_operand(v) {
+        Some(Operand::Val(y)) => Ok(y),
+        Some(Operand::Scalar(s)) => dsl(op, || ew::fill(like, s)),
+        None => anyhow::bail!(
+            "{op}: expected a value or number, got {}",
+            v.get_type()
+        ),
+    }
+}
+
+fn bin_op<'v>(
+    lhs: &ValueHandle,
+    rhs: Star<'v>,
+    op_name: &'static str,
+    f: fn(&Value, &Value) -> Value,
+    heap: Heap<'v>,
+) -> Option<starlark::Result<Star<'v>>> {
+    let rhs = unpack_operand(rhs)?;
+    let x = held(*lhs);
+    Some(
+        dsl(op_name, move || match rhs {
+            Operand::Val(y) => f(&x, &y),
+            Operand::Scalar(s) => {
+                let c = ew::fill(&x, s);
+                f(&x, &c)
+            }
+        })
+        .map(|y| heap.alloc(hold(y)))
+        .map_err(starlark::Error::new_other),
+    )
+}
+
+fn bin_method(
+    this: &ValueHandle,
+    other: Star<'_>,
+    op_name: &'static str,
+    f: fn(&Value, &Value) -> Value,
+) -> anyhow::Result<ValueHandle> {
+    let x = held(*this);
+    let y = operand_value(&x, other, op_name)?;
+    dsl(op_name, || f(&x, &y)).map(hold)
+}
+
+fn unary_method(
+    this: &ValueHandle,
+    op_name: &'static str,
+    f: fn(&Value) -> Value,
+) -> anyhow::Result<ValueHandle> {
+    let x = held(*this);
+    dsl(op_name, || f(&x)).map(hold)
+}
+
 #[starlark_value(type = "value")]
 impl<'v> StarlarkValue<'v> for ValueHandle {
     fn get_methods() -> Option<&'static Methods> {
         Some(VALUE_METHODS_STATICS.methods())
     }
 
-    fn mul(&self, rhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
-        let by = rhs.unpack_i32().map(f64::from).or_else(|| {
-            rhs.downcast_ref::<starlark::values::float::StarlarkFloat>()
-                .map(|f| f.0)
-        })?;
+    fn plus(&self, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        Ok(heap.alloc(*self))
+    }
+
+    fn minus(&self, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        let x = held(*self);
+        dsl("neg", move || ew::neg(&x))
+            .map(|y| heap.alloc(hold(y)))
+            .map_err(starlark::Error::new_other)
+    }
+
+    fn add(&self, rhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
+        bin_op(self, rhs, "add", ew::add, heap)
+    }
+
+    fn radd(&self, lhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
+        let s = unpack_scalar(lhs)?;
         let x = held(*self);
         Some(
-            dsl("a value scaled", move || x * by as f32)
-                .map(|y| heap.alloc(hold(y)))
-                .map_err(starlark::Error::new_other),
+            dsl("add", move || {
+                let c = ew::fill(&x, s);
+                ew::add(&c, &x)
+            })
+            .map(|y| heap.alloc(hold(y)))
+            .map_err(starlark::Error::new_other),
         )
+    }
+
+    fn sub(&self, rhs: Star<'v>, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        bin_op(self, rhs, "sub", ew::sub, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "-", rhs))
+    }
+
+    fn mul(&self, rhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
+        let rhs = unpack_operand(rhs)?;
+        let x = held(*self);
+        Some(
+            dsl("mul", move || match rhs {
+                Operand::Val(y) => ew::mul(&x, &y),
+                Operand::Scalar(s) if x.dtype() == crate::Dtype::F32 => {
+                    let c = ew::fill(&x, s);
+                    ew::mul(&x, &c)
+                }
+                Operand::Scalar(s) => x * s,
+            })
+            .map(|y| heap.alloc(hold(y)))
+            .map_err(starlark::Error::new_other),
+        )
+    }
+
+    fn rmul(&self, lhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
+        let s = unpack_scalar(lhs)?;
+        let x = held(*self);
+        Some(
+            dsl("mul", move || {
+                if x.dtype() == crate::Dtype::F32 {
+                    let c = ew::fill(&x, s);
+                    ew::mul(&c, &x)
+                } else {
+                    x * s
+                }
+            })
+            .map(|y| heap.alloc(hold(y)))
+            .map_err(starlark::Error::new_other),
+        )
+    }
+
+    fn div(&self, rhs: Star<'v>, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        bin_op(self, rhs, "div", ew::div, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "/", rhs))
+    }
+
+    fn floor_div(&self, rhs: Star<'v>, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        let Some(rhs_op) = unpack_operand(rhs) else {
+            return ValueError::unsupported_with(self, "//", rhs);
+        };
+        let x = held(*self);
+        dsl("floor_div", move || {
+            let q = match rhs_op {
+                Operand::Val(y) => ew::div(&x, &y),
+                Operand::Scalar(s) => {
+                    let c = ew::fill(&x, s);
+                    ew::div(&x, &c)
+                }
+            };
+            ew::floor(&q)
+        })
+        .map(|y| heap.alloc(hold(y)))
+        .map_err(starlark::Error::new_other)
+    }
+
+    fn percent(&self, rhs: Star<'v>, heap: Heap<'v>) -> starlark::Result<Star<'v>> {
+        bin_op(self, rhs, "mod", ew::mod_, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "%", rhs))
     }
 }
 
@@ -115,9 +269,9 @@ fn value_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The element dtype of this value.
-    fn dtype(this: &ValueHandle) -> anyhow::Result<crate::star::values::DtypeValue> {
+    fn dtype(this: &ValueHandle) -> anyhow::Result<DtypeValue> {
         let x = held(*this);
-        dsl("dtype", || crate::star::values::DtypeValue(x.dtype()))
+        dsl("dtype", || DtypeValue(x.dtype()))
     }
 
     /// Whether this value is being traced inside an algebraic fusion pattern.
@@ -172,6 +326,257 @@ fn value_methods(builder: &mut MethodsBuilder) {
         let (arms, rest) = dsl("partition", || parted(&x, cases))?;
         let arms: Vec<Star<'v>> = arms.into_iter().map(|a| heap.alloc(hold(a))).collect();
         Ok(heap.alloc((heap.alloc(arms), hold(rest))))
+    }
+
+    /// Cast this value to `dtype`.
+    fn cast(
+        this: &ValueHandle,
+        #[starlark(require = pos)] to: &DtypeValue,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        let dt = to.0;
+        dsl("cast", || ew::cast(&x, dt)).map(hold)
+    }
+
+    /// Constant f32 scalar broadcast over this value's rows (`[rows, 1]`).
+    fn fill(
+        this: &ValueHandle,
+        #[starlark(require = pos)] value: UnpackFloat,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("fill", || ew::fill(&x, value.0 as f32)).map(hold)
+    }
+
+    /// Wildcard f32 scalar for fusion pattern tracing over this value's rows.
+    fn fill_any(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "fill_any", ew::fill_any)
+    }
+
+    /// Column indices `0..width` as f32 over this value's rows.
+    fn iota(
+        this: &ValueHandle,
+        #[starlark(require = pos)] width: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("iota", || ew::iota(&x, width)).map(hold)
+    }
+
+    /// Lift a layout weight into a trace value on this value's recorder.
+    fn weight(
+        this: &ValueHandle,
+        #[starlark(require = pos)] w: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        let w = weight(w)?;
+        dsl("weight", || x.rec().weight_value(&w)).map(hold)
+    }
+
+    /// In-row gather `y[r, c] = x[r, u32(at[r, c])]`.
+    fn peer(
+        this: &ValueHandle,
+        #[starlark(require = pos)] at: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, at, "peer", ew::peer)
+    }
+
+    /// Elementwise ternary `this != 0 ? when_true : when_false`.
+    fn select(
+        this: &ValueHandle,
+        #[starlark(require = pos)] when_true: Star<'_>,
+        #[starlark(require = pos)] when_false: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        let cond = held(*this);
+        let a = operand_value(&cond, when_true, "select")?;
+        let b = operand_value(&cond, when_false, "select")?;
+        dsl("select", || ew::select(&cond, &a, &b)).map(hold)
+    }
+
+    /// Elementwise `exp(x)`.
+    fn exp(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "exp", ew::exp)
+    }
+
+    /// Elementwise natural log `ln(x)`.
+    fn log(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "log", ew::log)
+    }
+
+    /// Elementwise reciprocal `1 / x`.
+    fn recip(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "recip", ew::recip)
+    }
+
+    /// Elementwise `sin(x)`.
+    fn sin(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "sin", ew::sin)
+    }
+
+    /// Elementwise `cos(x)`.
+    fn cos(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "cos", ew::cos)
+    }
+
+    /// Elementwise `1 / sqrt(x)`.
+    fn rsqrt(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "rsqrt", ew::rsqrt)
+    }
+
+    /// Elementwise `sqrt(x)` (pure-math `UnaryOp::Sqrt`).
+    fn sqrt(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "sqrt", ew::unary_sqrt)
+    }
+
+    /// Elementwise `floor(x)`.
+    fn floor(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "floor", ew::floor)
+    }
+
+    /// Elementwise `|x|`.
+    fn abs(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "abs", ew::abs)
+    }
+
+    /// Elementwise `sign(x)`.
+    fn sign(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "sign", ew::sign)
+    }
+
+    /// Elementwise `sigmoid(x)`.
+    fn sigmoid(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "sigmoid", ew::sigmoid)
+    }
+
+    /// Elementwise `tanh(x)`.
+    fn tanh(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "tanh", ew::tanh)
+    }
+
+    /// Elementwise `silu(x)` (pure-math `UnaryOp::Silu`).
+    fn silu(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "silu", ew::unary_silu)
+    }
+
+    /// Elementwise `gelu(x)` (pure-math `UnaryOp::Gelu`).
+    fn gelu(
+        this: &ValueHandle,
+        #[starlark(require = pos, default = true)] tanh: bool,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("gelu", || ew::unary_gelu(&x, tanh)).map(hold)
+    }
+
+    /// Elementwise `max(this, other)`.
+    fn max(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "max", ew::max)
+    }
+
+    /// Elementwise `min(this, other)`.
+    fn min(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "min", ew::min)
+    }
+
+    /// Elementwise `pow(this, other)`.
+    fn pow(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "pow", ew::pow)
+    }
+
+    /// Elementwise `this < other` (as 0.0 / 1.0 f32).
+    fn lt(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "lt", ew::lt)
+    }
+
+    /// Elementwise `this <= other` (as 0.0 / 1.0 f32).
+    fn le(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "le", ew::le)
+    }
+
+    /// Elementwise `this > other` (as 0.0 / 1.0 f32).
+    fn gt(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "gt", ew::gt)
+    }
+
+    /// Elementwise `this >= other` (as 0.0 / 1.0 f32).
+    fn ge(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "ge", ew::ge)
+    }
+
+    /// Elementwise `this == other` (as 0.0 / 1.0 f32).
+    fn eq(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "eq", ew::eq)
+    }
+
+    /// Elementwise `this != other` (as 0.0 / 1.0 f32).
+    fn ne(
+        this: &ValueHandle,
+        #[starlark(require = pos)] other: Star<'_>,
+    ) -> anyhow::Result<ValueHandle> {
+        bin_method(this, other, "ne", ew::ne)
+    }
+
+    /// Row-wise sum reduction (`[rows, 1]` f32).
+    fn sum_row(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "sum_row", ew::reduce_sum_row)
+    }
+
+    /// Row-wise max reduction (`[rows, 1]` f32).
+    fn max_row(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "max_row", ew::reduce_max_row)
+    }
+
+    /// Row-wise min reduction (`[rows, 1]` f32).
+    fn min_row(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "min_row", ew::reduce_min_row)
+    }
+
+    /// Per-head sum reduction over groups of `head_dim` elements (`[rows, W / head_dim]` f32).
+    fn sum_head(
+        this: &ValueHandle,
+        #[starlark(require = pos)] head_dim: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("sum_head", || ew::reduce_sum_head(&x, head_dim)).map(hold)
+    }
+
+    /// Per-head max reduction over groups of `head_dim` elements (`[rows, W / head_dim]` f32).
+    fn max_head(
+        this: &ValueHandle,
+        #[starlark(require = pos)] head_dim: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("max_head", || ew::reduce_max_head(&x, head_dim)).map(hold)
+    }
+
+    /// Strided sum reduction across groups separated by `stride` (`[rows, stride]` f32).
+    fn sum_stride(
+        this: &ValueHandle,
+        #[starlark(require = pos)] stride: u32,
+    ) -> anyhow::Result<ValueHandle> {
+        let x = held(*this);
+        dsl("sum_stride", || ew::reduce_sum_stride(&x, stride)).map(hold)
     }
 }
 

@@ -163,7 +163,7 @@ pub fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
         && a_in == a
         && z0 == af
         && ez_in == z
-        && f1 == z
+        && (f1 == z || f1 == ez)
         && *v1 == 1.0
         && p0 == ez
         && p1 == one
