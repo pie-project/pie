@@ -1,8 +1,10 @@
 //! `crates/shard`: Value-stream `Shard` protocol endpoints (`Shard::local`,
-//! `Shard::local_opened`, and `Shard::loopback`) bridging [`engine::wire::Backend`]
+//! `Shard::loopback`, and `Shard::connect`) bridging [`engine::wire::Backend`]
 //! implementations and [`engine::Engine`] consumers.
 
 pub mod adapter;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod dispatch;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
@@ -17,17 +19,14 @@ use std::sync::{Arc, Mutex};
 use engine::adapter::AdapterRegistration;
 use engine::caps::DeviceFacts;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use engine::chunk::{
-    ChunkTable, Evacuation, PoisonQueue, ShapeId, SlotCopy, WeightResidency, WeightUses,
-};
 use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
-use engine::load::{FireCeiling, LoadRequest, Loaded, Reload, Reloaded};
+use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
 };
-use engine::transfer::{KvCopy, KvHandle, StateCopy};
+use engine::transfer::KvHandle;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, ShardCoord,
     ShardEvent, ShardFacts, ShardHandshake, ShardLoadPlan, ShardMutation, StepControl, StepPacket,
@@ -35,8 +34,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    LandingSink, Peers, Pool, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, Tiers,
-    VmMemory, WeightCache,
+    Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, VmMemory,
 };
 
 pub use adapter::EngineBackendAdapter;
@@ -56,7 +54,6 @@ enum Transport {
 struct EventBridge {
     completion: Option<CompletionSink>,
     taps: Option<TapSink>,
-    landed: Option<LandingSink>,
     evicted: Option<EvictionSink>,
     capacity: Option<CapacitySink>,
     custom: Option<EventSink>,
@@ -157,26 +154,6 @@ impl Shard {
         }
     }
 
-    /// Creates a zero-thread inline `Shard` that is already opened (`wasm32`-clean).
-    pub fn local_opened(mut backend: Box<dyn Backend>, facts: ShardFacts) -> Self {
-        let kind_static = intern_kind(&facts.kind);
-        let committed_covers = backend.committed_covers_static();
-        let bridge = Arc::new(Mutex::new(EventBridge::default()));
-        let bridge_cb = Arc::clone(&bridge);
-        backend.set_event_sink(Arc::new(move |ev| dispatch_event(&bridge_cb, ev)));
-        Self {
-            transport: Mutex::new(Transport::Local(backend)),
-            kind_static,
-            committed_covers,
-            facts: Some(facts),
-            next_frame_id: 1,
-            bridge,
-            cache: Mutex::new(QueryCache::default()),
-            piggyback_channels: false,
-            pending_inbound: Mutex::new(Vec::new()),
-        }
-    }
-
     /// Creates a loopback `Shard` running `backend` on a dedicated worker thread
     /// with recycled-buffer compact binary wire framing, async FIFO `Fire`
     /// pipelining, and piggybacked `inbound_cells`/`outbound_cells`.
@@ -239,26 +216,43 @@ impl Shard {
     /// Applies a batch of declarative [`ShardMutation`]s in order, flushing any
     /// buffered piggybacked inbound channel cells ahead of the batch to preserve FIFO order.
     pub fn apply(&self, mut mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        // Acquire transport lock BEFORE draining `pending_inbound` so concurrent
+        // callers cannot reorder piggybacked channel cells across batches.
+        let mut transport = self.transport.lock().unwrap();
         let pending = std::mem::take(&mut *self.pending_inbound.lock().unwrap());
         let flushed = pending.len();
-        if flushed > 0 {
+        let backup = if flushed > 0 {
             let mut combined = Vec::with_capacity(flushed + mutations.len());
-            for (instance, channel, cell) in pending {
+            for (instance, channel, cell) in &pending {
                 combined.push(ShardMutation::PublishChannel {
-                    instance,
-                    channel,
-                    cell,
+                    instance: *instance,
+                    channel: *channel,
+                    cell: cell.clone(),
                 });
             }
             combined.append(&mut mutations);
             mutations = combined;
-        }
-        let mut ack = match &mut *self.transport.lock().unwrap() {
-            Transport::Local(b) => b.apply(mutations)?,
+            Some(pending)
+        } else {
+            None
+        };
+        let res = match &mut *transport {
+            Transport::Local(b) => b.apply(mutations),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(c) => c.apply(mutations)?,
+            Transport::Loopback(c) => c.apply(mutations),
             #[cfg(not(target_arch = "wasm32"))]
-            Transport::Remote(c) => c.apply(mutations)?,
+            Transport::Remote(c) => c.apply(mutations),
+        };
+        let mut ack = match res {
+            Ok(ack) => ack,
+            Err(err) => {
+                if let Some(mut saved) = backup {
+                    let mut guard = self.pending_inbound.lock().unwrap();
+                    saved.append(&mut *guard);
+                    *guard = saved;
+                }
+                return Err(err);
+            }
         };
         if flushed > 0 && ack.results.len() >= flushed {
             ack.results.drain(0..flushed);
@@ -336,7 +330,7 @@ impl Shard {
 }
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
-    let (completion, taps, landed, evicted, capacity, custom) = {
+    let (completion, taps, evicted, capacity, custom) = {
         let mut guard = bridge.lock().unwrap();
         if let ShardEvent::StepSettled {
             outbound_cells,
@@ -358,7 +352,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         (
             guard.completion.clone(),
             guard.taps.clone(),
-            guard.landed.clone(),
             guard.evicted.clone(),
             guard.capacity.clone(),
             guard.custom.clone(),
@@ -376,11 +369,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         ShardEvent::Tapped(tapped) => {
             if let Some(cb) = taps {
                 cb(tapped);
-            }
-        }
-        ShardEvent::CopyLanded { token, landing } => {
-            if let Some(cb) = landed {
-                cb(token, landing);
             }
         }
         ShardEvent::EvictedDroppable { kind, pages } => {
@@ -405,7 +393,7 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                 });
             }
         }
-        ShardEvent::Fault(_) => {}
+        ShardEvent::CopyLanded { .. } | ShardEvent::Fault(_) => {}
     }
 }
 
@@ -565,27 +553,6 @@ impl Engine for Shard {
             .as_ref()
             .is_some_and(|f| f.supports_channels)
             .then_some(self as &dyn Channels)
-    }
-
-    fn pool(&mut self) -> Option<&mut dyn Pool> {
-        self.facts
-            .as_ref()
-            .is_some_and(|f| f.supports_pool)
-            .then_some(self as &mut dyn Pool)
-    }
-
-    fn weights(&mut self) -> Option<&mut dyn WeightCache> {
-        self.facts
-            .as_ref()
-            .is_some_and(|f| f.supports_weights)
-            .then_some(self as &mut dyn WeightCache)
-    }
-
-    fn tiers(&mut self) -> Option<&mut dyn Tiers> {
-        self.facts
-            .as_ref()
-            .is_some_and(|f| f.supports_tiers)
-            .then_some(self as &mut dyn Tiers)
     }
 
     fn peers(&mut self) -> Option<&mut dyn Peers> {
@@ -904,154 +871,13 @@ impl Channels for Shard {
     }
 }
 
-impl Pool for Shard {
-    fn commit(&mut self, segments: u32) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::CommitSegments(segments))?;
-        Ok(())
-    }
-
-    fn release(&mut self, segments: u32) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::ReleaseSegments(segments))?;
-        Ok(())
-    }
-
-    fn commit_span(&mut self, segments: u32) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::CommitSpan(segments))?;
-        Ok(())
-    }
-
-    fn release_span(&mut self, segments: u32) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::ReleaseSpan(segments))?;
-        Ok(())
-    }
-
-    fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::SetRung { from, to })?;
-        Ok(())
-    }
-
-    fn evacuate(&mut self, evacuation: &Evacuation) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::Evacuate(evacuation.clone()))?;
-        Ok(())
-    }
-
-    fn chunk_table(&self) -> Result<ChunkTable> {
-        match self.apply_single(ShardMutation::ChunkTable)? {
-            ApplyResult::ChunkTable(table) => Ok(table),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for ChunkTable: {other:?}"
-            ))),
-        }
-    }
-
-    fn poison_queue(&mut self, queue: PoisonQueue) {
-        match &mut *self.transport.lock().unwrap() {
-            Transport::Local(b) => b.set_poison_queue(queue),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) | Transport::Remote(_) => {}
-        }
-    }
-}
-
-impl WeightCache for Shard {
-    fn set_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
-        match self.apply_single(ShardMutation::SetWeightResidency(residency.clone()))? {
-            ApplyResult::U64(bytes) => Ok(bytes),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for SetWeightResidency: {other:?}"
-            ))),
-        }
-    }
-
-    fn uses(&mut self) -> Result<WeightUses> {
-        match self.apply_single(ShardMutation::WeightUses)? {
-            ApplyResult::WeightUses(uses) => Ok(uses),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for WeightUses: {other:?}"
-            ))),
-        }
-    }
-
-    fn reload(&mut self, reload: &Reload) -> Result<Reloaded> {
-        match self.apply_single(ShardMutation::ReloadWeights(reload.clone()))? {
-            ApplyResult::Reloaded(reloaded) => Ok(reloaded),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for ReloadWeights: {other:?}"
-            ))),
-        }
-    }
-}
-
-impl Tiers for Shard {
-    fn copy(&mut self, copy: &SlotCopy) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::CopySlots(copy.clone()))?;
-        Ok(())
-    }
-
-    fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> Result<bool> {
-        match self.apply_single(ShardMutation::CopySlotsLanding {
-            copy: copy.clone(),
-            token,
-        })? {
-            ApplyResult::Bool(done) => Ok(done),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for CopySlotsLanding: {other:?}"
-            ))),
-        }
-    }
-
-    fn on_landed(&mut self, sink: LandingSink) {
-        self.bridge.lock().unwrap().landed = Some(sink);
-    }
-
-    fn settle(&mut self) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::SettleTiers)?;
-        Ok(())
-    }
-
-    fn read(&mut self, slots: &[(ShapeId, Vec<u32>)]) -> Result<Vec<u8>> {
-        match self.apply_single(ShardMutation::ReadTierSlots(slots.to_vec()))? {
-            ApplyResult::Bytes(bytes) => Ok(bytes),
-            other => Err(Error::Invalid(format!(
-                "unexpected ApplyResult for ReadTierSlots: {other:?}"
-            ))),
-        }
-    }
-
-    fn write(&mut self, slots: &[(ShapeId, Vec<u32>)], bytes: &[u8]) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::WriteTierSlots {
-            slots: slots.to_vec(),
-            bytes: bytes.to_vec(),
-        })?;
-        Ok(())
-    }
-
-    fn copy_kv(&mut self, copy: &KvCopy) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::CopyKv(copy.clone()))?;
-        Ok(())
-    }
-
-    fn copy_state(&mut self, copy: &StateCopy) -> Result<()> {
-        let _ = self.apply_single(ShardMutation::CopyState(copy.clone()))?;
-        Ok(())
-    }
-}
-
 impl Peers for Shard {
     fn export(&self) -> Option<KvHandle> {
-        match &*self.transport.lock().unwrap() {
-            Transport::Local(b) => b.export_kv_handle(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) | Transport::Remote(_) => None,
-        }
+        None
     }
 
     fn layout(&self) -> Option<state::PageLayout> {
-        match &*self.transport.lock().unwrap() {
-            Transport::Local(b) => b.peer_layout(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Loopback(_) | Transport::Remote(_) => None,
-        }
+        None
     }
 
     fn read(&mut self, slots: &[u32]) -> Result<Vec<u8>> {
@@ -1389,9 +1215,6 @@ mod tests {
                 disk_kv_tier: false,
                 supports_programs: false,
                 supports_channels: false,
-                supports_pool: false,
-                supports_tiers: false,
-                supports_weights: false,
                 supports_peers: false,
                 supports_taps: false,
                 supports_vm_memory: false,
@@ -1588,5 +1411,69 @@ mod tests {
     #[test]
     fn shard_loopback_wire_serialization_round_trip() {
         exercise_shard(Shard::loopback(Box::new(MockBackend::new())));
+    }
+
+    #[test]
+    fn shard_apply_preserves_pending_inbound_on_error() {
+        struct FailOnceBackend {
+            fail_next: bool,
+            published: Vec<(InstanceId, u32, Vec<u8>)>,
+        }
+        impl Backend for FailOnceBackend {
+            fn kind(&self) -> &str {
+                "cpu"
+            }
+            fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+                Err(Error::unsupported("cpu", "open"))
+            }
+            fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(Error::Device("transient failure".into()));
+                }
+                let mut results = Vec::with_capacity(mutations.len());
+                for m in mutations {
+                    match m {
+                        ShardMutation::PublishChannel {
+                            instance,
+                            channel,
+                            cell,
+                        } => {
+                            self.published.push((instance, channel, cell));
+                            results.push(ApplyResult::Bool(true));
+                        }
+                        _ => results.push(ApplyResult::Unit),
+                    }
+                }
+                Ok(ApplyAck { results })
+            }
+            fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+                Ok(FrameAck {
+                    frame_id: packet.frame_id,
+                    steps: Vec::new(),
+                    refused: Vec::new(),
+                })
+            }
+        }
+
+        let shard = Shard::local(Box::new(FailOnceBackend {
+            fail_next: true,
+            published: Vec::new(),
+        }));
+        shard
+            .pending_inbound
+            .lock()
+            .unwrap()
+            .push((InstanceId(7), 2, vec![1, 2, 3, 4]));
+
+        assert!(shard.apply(vec![ShardMutation::LiveTallies]).is_err());
+        // Failed apply MUST restore the buffered piggybacked inbound cell!
+        assert_eq!(shard.pending_inbound.lock().unwrap().len(), 1);
+
+        let ack = shard
+            .apply(vec![ShardMutation::LiveTallies])
+            .expect("retry succeeds");
+        assert_eq!(ack.results.len(), 1);
+        assert!(shard.pending_inbound.lock().unwrap().is_empty());
     }
 }

@@ -22,7 +22,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    Peers, Pool, Programs, TapGroups, TapSink, Tapped, Taps, Tiers, VmMemory, WeightCache,
+    Peers, Programs, TapGroups, TapSink, Tapped, Taps, VmMemory,
 };
 
 use crate::Shard;
@@ -1398,18 +1398,6 @@ impl Engine for ShardGroup {
         self.eta_shard().channels_ref()
     }
 
-    fn pool(&mut self) -> Option<&mut dyn Pool> {
-        self.eta_shard_mut().pool()
-    }
-
-    fn weights(&mut self) -> Option<&mut dyn WeightCache> {
-        self.eta_shard_mut().weights()
-    }
-
-    fn tiers(&mut self) -> Option<&mut dyn Tiers> {
-        self.eta_shard_mut().tiers()
-    }
-
     fn peers(&mut self) -> Option<&mut dyn Peers> {
         if self.spec.is_solo() {
             self.eta_shard_mut().peers()
@@ -1707,7 +1695,9 @@ impl Taps for ShardGroup {
 impl Drop for ShardGroup {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.shards.len() > 1
+        if !std::thread::panicking()
+            && self.shards.len() > 1
+            && self.events.lock().is_ok_and(|ev| ev.faults.is_empty())
             && let Ok(all) = self.per_shard_live()
         {
             for (shard_id, (kind, tallies)) in all {

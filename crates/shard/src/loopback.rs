@@ -21,7 +21,10 @@ use engine::wire::{
     ApplyAck, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts, ShardLoadPlan,
     ShardMutation, WireError, WireRequest, WireResponse,
 };
-use engine::{StepDone, StepOutcome};
+
+use crate::dispatch::{
+    dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply,
+};
 
 enum WorkerMsg {
     /// Synchronous cold-path RPC (`Open`, `Apply`, `DrainEvents`) using named framing.
@@ -40,8 +43,6 @@ pub(crate) struct LoopbackClient {
     recycle_rx: Receiver<Vec<u8>>,
     /// Returns consumed reply buffers back to the worker for zero-alloc reuse.
     reply_recycle_tx: Sender<Vec<u8>>,
-    /// Client-side buffer stash for zero-alloc reuse.
-    resp_stash: Vec<Vec<u8>>,
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
     worker: Option<JoinHandle<()>>,
@@ -69,18 +70,23 @@ impl LoopbackClient {
             let decoded = {
                 let mut scratch = ev_buf.lock().unwrap();
                 scratch.clear();
-                if rmp_serde::encode::write(&mut *scratch, &event).is_ok() {
-                    rmp_serde::from_slice::<ShardEvent>(&scratch).ok()
-                } else {
-                    None
+                match rmp_serde::encode::write(&mut *scratch, &event) {
+                    Ok(()) => rmp_serde::from_slice::<ShardEvent>(&scratch)
+                        .map_err(|e| format!("loopback event decode failed: {e}")),
+                    Err(e) => Err(format!("loopback event encode failed: {e}")),
                 }
             };
-            if let Some(ev) = decoded {
-                if let Some(cb) = sink_for_ev.lock().unwrap().as_ref().cloned() {
-                    cb(ev);
-                } else {
-                    events_for_ev.lock().unwrap().push(ev);
+            let ev = match decoded {
+                Ok(ev) => ev,
+                Err(reason) => {
+                    tracing::error!("{reason}");
+                    ShardEvent::Fault(reason)
                 }
+            };
+            if let Some(cb) = sink_for_ev.lock().unwrap().as_ref().cloned() {
+                cb(ev);
+            } else {
+                events_for_ev.lock().unwrap().push(ev);
             }
         });
         let ev_dispatch_worker = Arc::clone(&dispatch_event);
@@ -109,23 +115,7 @@ impl LoopbackClient {
                 while let Ok(msg) = req_rx.recv() {
                     match msg {
                         WorkerMsg::Sync { buf } => {
-                            let response = match rmp_serde::from_slice::<WireRequest>(&buf) {
-                                Ok(WireRequest::Open(plan)) => WireResponse::Opened(
-                                    backend.open(*plan).map(Box::new).map_err(WireError::from),
-                                ),
-                                Ok(WireRequest::Apply(mutations)) => WireResponse::Applied(
-                                    backend.apply(mutations).map_err(WireError::from),
-                                ),
-                                Ok(WireRequest::Fire(packet)) => {
-                                    WireResponse::Fired(backend.fire(packet).map_err(WireError::from))
-                                }
-                                Ok(WireRequest::DrainEvents) => {
-                                    WireResponse::Events(backend.drain_events())
-                                }
-                                Err(err) => WireResponse::Applied(Err(WireError::Invalid(format!(
-                                    "loopback decode failed: {err}"
-                                )))),
-                            };
+                            let (response, _) = dispatch_sync(backend.as_mut(), &buf);
                             let _ = recycle_tx.send(buf);
                             let mut reply_buf = take_reply_buf();
                             if let Err(err) =
@@ -142,57 +132,17 @@ impl LoopbackClient {
                             let _ = reply_tx.send(reply_buf);
                         }
                         WorkerMsg::SyncFire { buf } => {
-                            let res: std::result::Result<FrameAck, WireError> =
-                                match rmp_serde::from_slice::<FramePacket>(&buf) {
-                                    Ok(packet) => backend.fire(packet).map_err(WireError::from),
-                                    Err(err) => Err(WireError::Invalid(format!(
-                                        "loopback fire decode failed: {err}"
-                                    ))),
-                                };
+                            let res = dispatch_sync_fire(backend.as_mut(), &buf);
                             let _ = recycle_tx.send(buf);
                             let mut reply_buf = take_reply_buf();
-                            if let Err(err) = rmp_serde::encode::write(&mut reply_buf, &res) {
-                                reply_buf.clear();
-                                let fallback: std::result::Result<FrameAck, WireError> = Err(
-                                    WireError::Invalid(format!("loopback fire encode failed: {err}")),
-                                );
-                                let _ = rmp_serde::encode::write(&mut reply_buf, &fallback);
-                            }
+                            encode_sync_fire_reply(&res, &mut reply_buf);
                             let _ = reply_tx.send(reply_buf);
                         }
                         WorkerMsg::AsyncFire { buf } => {
-                            let decoded = rmp_serde::from_slice::<FramePacket>(&buf);
+                            dispatch_async_fire(backend.as_mut(), &buf, |ev| {
+                                ev_dispatch_worker(ev)
+                            });
                             let _ = recycle_tx.send(buf);
-                            if let Ok(packet) = decoded {
-                                let frame_id = packet.frame_id;
-                                let step_lanes: Vec<u32> = packet
-                                    .steps
-                                    .iter()
-                                    .map(|s| u32::try_from(s.step.lanes.len()).unwrap_or(u32::MAX))
-                                    .collect();
-                                if let Err(err) = backend.fire(packet) {
-                                    let reason = err.to_string();
-                                    for (step_idx, lanes) in step_lanes.into_iter().enumerate() {
-                                        let outcome = match &err {
-                                            Error::Lanes(faults) => StepOutcome {
-                                                wrote: Vec::new(),
-                                                faulted: faults.clone(),
-                                                beam_common: Vec::new(),
-                                            },
-                                            _ => StepOutcome::lost(lanes, reason.clone()),
-                                        };
-                                        ev_dispatch_worker(ShardEvent::StepSettled {
-                                            done: StepDone {
-                                                frame: frame_id,
-                                                step: u32::try_from(step_idx).unwrap_or(u32::MAX),
-                                            },
-                                            outcome,
-                                            outbound_cells: Vec::new(),
-                                            outbound_drained: false,
-                                        });
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -204,7 +154,6 @@ impl LoopbackClient {
             reply_rx,
             recycle_rx,
             reply_recycle_tx,
-            resp_stash: Vec::with_capacity(4),
             sink,
             events,
             worker: Some(worker),
@@ -217,7 +166,6 @@ impl LoopbackClient {
         let mut buf = self
             .recycle_rx
             .try_recv()
-            .or_else(|_| self.resp_stash.pop().ok_or(()))
             .unwrap_or_else(|_| Vec::with_capacity(4096));
         buf.clear();
         buf

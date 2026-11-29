@@ -12,16 +12,14 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency, WeightUses};
 use crate::engine::{Landing, LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
 use crate::error::{Error, Result};
 use crate::fire::{FireTicket, FrameId, Masking, Readout, Step};
-use crate::load::{FireCeiling, LoadRequest, Loaded, Reload, Reloaded};
+use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
 };
-use crate::transfer::{KvCopy, KvHandle, StateCopy};
 
 /// Current wire protocol version verified during `Open(ShardLoadPlan)` and TLS handshake.
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
@@ -239,15 +237,6 @@ impl PipelineRole {
 )]
 pub struct CohortId(pub u32);
 
-/// Value-only addressable peer transfer endpoint for sharded P/D and Pool handoff.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PeerTransferEndpoint {
-    pub shard_id: u32,
-    pub node_id: String,
-    pub address: String,
-    pub transport: comm::CommTransportKind,
-}
-
 /// Layer and shard assignment for one pipeline stage inside a [`ShardGroupPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageAssignment {
@@ -371,9 +360,6 @@ pub struct ShardFacts {
     pub disk_kv_tier: bool,
     pub supports_programs: bool,
     pub supports_channels: bool,
-    pub supports_pool: bool,
-    pub supports_tiers: bool,
-    pub supports_weights: bool,
     pub supports_peers: bool,
     pub supports_taps: bool,
     /// True when the shard autonomously owns physical chunks, segments, rungs,
@@ -885,33 +871,7 @@ pub enum ShardMutation {
         channel: u32,
     },
 
-    // --- Phase 0a #1709 Pool / Tiers / Weights / Peers Adapter Verbs ---
-    CommitSegments(u32),
-    ReleaseSegments(u32),
-    CommitSpan(u32),
-    ReleaseSpan(u32),
-    SetRung {
-        from: u32,
-        to: u32,
-    },
-    Evacuate(Evacuation),
-    ChunkTable,
-    SetWeightResidency(WeightResidency),
-    WeightUses,
-    ReloadWeights(Reload),
-    CopySlots(SlotCopy),
-    CopySlotsLanding {
-        copy: SlotCopy,
-        token: u64,
-    },
-    SettleTiers,
-    ReadTierSlots(Vec<(ShapeId, Vec<u32>)>),
-    WriteTierSlots {
-        slots: Vec<(ShapeId, Vec<u32>)>,
-        bytes: Vec<u8>,
-    },
-    CopyKv(KvCopy),
-    CopyState(StateCopy),
+    // --- Peer KV & Pool Transfers ---
     ReadPeerKv(Vec<u32>),
     WritePeerKv {
         slots: Vec<u32>,
@@ -1002,9 +962,6 @@ pub enum ApplyResult {
     BoundInstance(BoundInstance),
     RingFacts(Option<RingFacts>),
     RegisteredChannel(RegisteredChannel),
-    ChunkTable(ChunkTable),
-    WeightUses(WeightUses),
-    Reloaded(Reloaded),
     SettledFrame(Vec<FireTicket>),
     StepControl(Box<StepControl>),
     LiveTallies(Vec<(String, u64)>),
@@ -1148,9 +1105,16 @@ fn static_known_kind(s: &str) -> &'static str {
 fn static_known_resource(s: &str) -> &'static str {
     match s {
         "kv_pages" => "kv_pages",
+        "rs_buffer" => "rs_buffer",
+        "window_buffer" => "window_buffer",
+        "records" => "records",
         "state_slots" => "state_slots",
         "segments" => "segments",
         "chunks" => "chunks",
+        "contiguous_chunks" => "contiguous_chunks",
+        "scratch_chunks" => "scratch_chunks",
+        "channel_ring" => "channel_ring",
+        "page_slots" => "page_slots",
         "device" => "device",
         "host" => "host",
         "disk" => "disk",
@@ -1158,46 +1122,50 @@ fn static_known_resource(s: &str) -> &'static str {
     }
 }
 
+fn static_known_verb(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "register_program" => "register_program",
+        "prewarm_programs" => "prewarm_programs",
+        "close_program" => "close_program",
+        "program_facts" => "program_facts",
+        "adapter_key" => "adapter_key",
+        "fire_facts" => "fire_facts",
+        "guest_state" => "guest_state",
+        "standing_after" => "standing_after",
+        "rebind_slots" => "rebind_slots",
+        "bind_instance" => "bind_instance",
+        "close_instance" => "close_instance",
+        "beam_list" => "beam_list",
+        "register_adapter" => "register_adapter",
+        "ring_facts" => "ring_facts",
+        "register_channel" => "register_channel",
+        "close_channel" => "close_channel",
+        "publish_channel" => "publish_channel",
+        "take_channel" => "take_channel",
+        "read_host_kv" => "read_host_kv",
+        "write_host_kv" => "write_host_kv",
+        "export_kv_to_pool" => "export_kv_to_pool",
+        "import_kv_from_pool" => "import_kv_from_pool",
+        "commit_segments" => "commit_segments",
+        "release_segments" => "release_segments",
+        "evacuate" => "evacuate",
+        "copy_slots" => "copy_slots",
+        "copy_kv" => "copy_kv",
+        "copy_state" => "copy_state",
+        "weight_residency" => "weight_residency",
+        "weight_uses" => "weight_uses",
+        _ => return None,
+    })
+}
+
 impl WireError {
     #[must_use]
     pub fn into_engine_error(self) -> Error {
         match self {
-            WireError::Unsupported { verb, engine } => {
-                // Keep exact verb string when unmatched via Invalid? No, map well-known verbs
-                // or preserve descriptive detail on Unsupported/Invalid.
-                match verb.as_str() {
-                    "register_program" => {
-                        Error::unsupported(static_known_kind(&engine), "register_program")
-                    }
-                    "register_channel" => {
-                        Error::unsupported(static_known_kind(&engine), "register_channel")
-                    }
-                    "register_adapter" => {
-                        Error::unsupported(static_known_kind(&engine), "register_adapter")
-                    }
-                    "bind_instance" => {
-                        Error::unsupported(static_known_kind(&engine), "bind_instance")
-                    }
-                    "close_instance" => {
-                        Error::unsupported(static_known_kind(&engine), "close_instance")
-                    }
-                    "commit_segments" => {
-                        Error::unsupported(static_known_kind(&engine), "commit_segments")
-                    }
-                    "release_segments" => {
-                        Error::unsupported(static_known_kind(&engine), "release_segments")
-                    }
-                    "evacuate" => Error::unsupported(static_known_kind(&engine), "evacuate"),
-                    "copy_slots" => Error::unsupported(static_known_kind(&engine), "copy_slots"),
-                    "copy_kv" => Error::unsupported(static_known_kind(&engine), "copy_kv"),
-                    "copy_state" => Error::unsupported(static_known_kind(&engine), "copy_state"),
-                    "weight_residency" => {
-                        Error::unsupported(static_known_kind(&engine), "weight_residency")
-                    }
-                    "weight_uses" => Error::unsupported(static_known_kind(&engine), "weight_uses"),
-                    _ => Error::Invalid(format!("the {engine} engine does not serve `{verb}`")),
-                }
-            }
+            WireError::Unsupported { verb, engine } => match static_known_verb(&verb) {
+                Some(v) => Error::unsupported(static_known_kind(&engine), v),
+                None => Error::Invalid(format!("the {engine} engine does not serve `{verb}`")),
+            },
             WireError::Invalid(s) => Error::Invalid(s),
             WireError::Closed { what, id } => {
                 let what = match what.as_str() {
@@ -1267,21 +1235,9 @@ pub trait Backend: Send {
         None
     }
 
-    fn export_kv_handle(&self) -> Option<KvHandle> {
-        None
-    }
-
-    fn peer_layout(&self) -> Option<state::PageLayout> {
-        None
-    }
-
     /// Static committed host covers (matches [`crate::Engine::committed_covers`]).
     fn committed_covers_static(&self) -> &'static [&'static str] {
         &[]
-    }
-
-    fn set_poison_queue(&mut self, queue: crate::chunk::PoisonQueue) {
-        let _ = queue;
     }
 
     /// Enables or disables piggybacking host-reader channel cells onto
@@ -1297,7 +1253,6 @@ pub trait Backend: Send {
 pub enum WireRequest {
     Open(Box<ShardLoadPlan>),
     Apply(Vec<ShardMutation>),
-    Fire(FramePacket),
     DrainEvents,
 }
 
@@ -1306,7 +1261,6 @@ pub enum WireRequest {
 pub enum WireResponse {
     Opened(std::result::Result<Box<ShardFacts>, WireError>),
     Applied(std::result::Result<ApplyAck, WireError>),
-    Fired(std::result::Result<FrameAck, WireError>),
     Events(Vec<ShardEvent>),
 }
 

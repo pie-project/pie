@@ -22,8 +22,8 @@ use std::io;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -34,7 +34,6 @@ use engine::wire::{
     ApplyAck, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts, ShardHandshake,
     ShardLoadPlan, ShardMutation, WireError, WireRequest, WireResponse,
 };
-use engine::{StepDone, StepOutcome};
 use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -47,8 +46,48 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::dispatch::{
+    dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply,
+};
+
 /// Default headless shard teardown watchdog grace before POSIX `_exit(2)`.
 pub const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum time a server waits for TLS 1.3 + `ClientHello` handshake before dropping a client.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time `RemoteClient::drop` waits for graceful TLS shutdown flush before aborting I/O.
+const DROP_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+/// Single shared background Tokio I/O runtime handle for all `RemoteClient` connections.
+fn shared_remote_runtime() -> Result<&'static tokio::runtime::Handle> {
+    static RT: OnceLock<std::result::Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    match RT.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<std::result::Result<tokio::runtime::Handle, String>>();
+        thread::Builder::new()
+            .name("pie-shard-remote-io".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("build shard remote tokio rt: {e}")));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(rt.handle().clone()));
+                rt.block_on(std::future::pending::<()>());
+            })
+            .map_err(|e| format!("spawn shard remote io thread: {e}"))?;
+        rx.recv()
+            .map_err(|_| "shard remote io thread exited during init".to_string())?
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(msg) => Err(Error::Load(msg.clone())),
+    }
+}
 
 /// Maximum single wire frame length (256 MiB to accommodate large trace loads).
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -433,18 +472,22 @@ pub(crate) struct RemoteClient {
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
     disconnected: Arc<AtomicBool>,
-    io_thread: Option<JoinHandle<()>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    done_rx: Option<Receiver<()>>,
+    io_task: Option<tokio::task::JoinHandle<()>>,
     live: engine::live::Live,
 }
 
 impl RemoteClient {
     pub(crate) fn connect(addr: &str, cfg: RemoteConnectConfig) -> Result<Self> {
+        let rt = shared_remote_runtime()?;
         let tls_cfg = build_client_tls_config(cfg.expected_cert_sha256)?;
         let addr_owned = addr.to_string();
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<ClientOutMsg>();
         let (reply_tx, reply_rx) = mpsc::channel::<ClientInReply>();
-        let (init_tx, init_rx) =
-            mpsc::channel::<Result<(String, ProtocolVersion)>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(String, ProtocolVersion)>>();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let sink: Arc<Mutex<Option<EventSink>>> = Arc::new(Mutex::new(None));
         let events: Arc<Mutex<Vec<ShardEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let disconnected = Arc::new(AtomicBool::new(false));
@@ -454,131 +497,148 @@ impl RemoteClient {
         let disc_io = Arc::clone(&disconnected);
         let addr_io = addr_owned.clone();
 
-        let io_thread = thread::Builder::new()
-            .name(format!("pie-shard-remote-{addr_owned}"))
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(Error::Load(format!(
-                            "build shard remote tokio rt: {e}"
+        let io_task = rt.spawn(async move {
+            let tcp = match tokio::time::timeout(
+                cfg.connect_timeout,
+                TcpStream::connect(&addr_io),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = init_tx.send(Err(Error::Disconnected(format!(
+                        "connect to remote shard {addr_io}: {e}"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+                Err(_) => {
+                    let _ = init_tx.send(Err(Error::Disconnected(format!(
+                        "timed out connecting to remote shard {addr_io}"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+
+            let connector = TlsConnector::from(tls_cfg);
+            let server_name =
+                ServerName::try_from("pie-shard.local").expect("static valid DNS name");
+            let mut tls = match tokio::time::timeout(
+                cfg.connect_timeout,
+                connector.connect(server_name, tcp),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = init_tx.send(Err(Error::Load(format!(
+                        "TLS 1.3 handshake with remote shard {addr_io} failed: {e}"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+                Err(_) => {
+                    let _ = init_tx.send(Err(Error::Disconnected(format!(
+                        "TLS 1.3 handshake with remote shard {addr_io} timed out"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+
+            let proto_ver = tls
+                .get_ref()
+                .1
+                .protocol_version()
+                .unwrap_or(ProtocolVersion::Unknown(0));
+            if proto_ver != ProtocolVersion::TLSv1_3 {
+                let _ = init_tx.send(Err(Error::Load(format!(
+                    "remote shard {addr_io} did not negotiate TLS 1.3 (got {proto_ver:?})"
+                ))));
+                let _ = done_tx.send(());
+                return;
+            }
+
+            let hello = ClientHello {
+                handshake: cfg.handshake.clone(),
+                auth_token: cfg.auth_token.clone(),
+            };
+            match tokio::time::timeout(cfg.connect_timeout, write_msg(&mut tls, &hello)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = init_tx.send(Err(Error::Disconnected(format!(
+                        "send shard handshake to {addr_io}: {e}"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+                Err(_) => {
+                    let _ = init_tx.send(Err(Error::Disconnected(format!(
+                        "send shard handshake to {addr_io} timed out"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+            }
+            let resp: ServerHello =
+                match tokio::time::timeout(cfg.connect_timeout, read_msg(&mut tls)).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        let _ = init_tx.send(Err(Error::Disconnected(format!(
+                            "read shard handshake reply from {addr_io}: {e}"
                         ))));
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = init_tx.send(Err(Error::Disconnected(format!(
+                            "read shard handshake reply from {addr_io} timed out"
+                        ))));
+                        let _ = done_tx.send(());
                         return;
                     }
                 };
-                rt.block_on(async move {
-                    let tcp = match tokio::time::timeout(
-                        cfg.connect_timeout,
-                        TcpStream::connect(&addr_io),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            let _ = init_tx.send(Err(Error::Disconnected(format!(
-                                "connect to remote shard {addr_io}: {e}"
-                            ))));
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = init_tx.send(Err(Error::Disconnected(format!(
-                                "timed out connecting to remote shard {addr_io}"
-                            ))));
-                            return;
-                        }
-                    };
-                    let _ = tcp.set_nodelay(true);
+            let backend_kind = match resp {
+                ServerHello::Accepted { backend_kind } => backend_kind,
+                ServerHello::Rejected { code, reason } => {
+                    let _ = init_tx.send(Err(Error::Load(format!(
+                        "remote shard {addr_io} rejected ({code:?}): {reason}"
+                    ))));
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
 
-                    let connector = TlsConnector::from(tls_cfg);
-                    let server_name = ServerName::try_from("pie-shard.local")
-                        .expect("static valid DNS name");
-                    let mut tls = match tokio::time::timeout(
-                        cfg.connect_timeout,
-                        connector.connect(server_name, tcp),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            let _ = init_tx.send(Err(Error::Load(format!(
-                                "TLS 1.3 handshake with remote shard {addr_io} failed: {e}"
-                            ))));
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = init_tx.send(Err(Error::Disconnected(format!(
-                                "TLS 1.3 handshake with remote shard {addr_io} timed out"
-                            ))));
-                            return;
-                        }
-                    };
+            let _ = init_tx.send(Ok((backend_kind, proto_ver)));
 
-                    let proto_ver = tls
-                        .get_ref()
-                        .1
-                        .protocol_version()
-                        .unwrap_or(ProtocolVersion::Unknown(0));
-                    if proto_ver != ProtocolVersion::TLSv1_3 {
-                        let _ = init_tx.send(Err(Error::Load(format!(
-                            "remote shard {addr_io} did not negotiate TLS 1.3 (got {proto_ver:?})"
-                        ))));
-                        return;
-                    }
-
-                    let hello = ClientHello {
-                        handshake: cfg.handshake.clone(),
-                        auth_token: cfg.auth_token.clone(),
-                    };
-                    if let Err(e) = write_msg(&mut tls, &hello).await {
-                        let _ = init_tx.send(Err(Error::Disconnected(format!(
-                            "send shard handshake to {addr_io}: {e}"
-                        ))));
-                        return;
-                    }
-                    let resp: ServerHello = match read_msg(&mut tls).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(Error::Disconnected(format!(
-                                "read shard handshake reply from {addr_io}: {e}"
-                            ))));
-                            return;
-                        }
-                    };
-                    let backend_kind = match resp {
-                        ServerHello::Accepted { backend_kind } => backend_kind,
-                        ServerHello::Rejected { code, reason } => {
-                            let _ = init_tx.send(Err(Error::Load(format!(
-                                "remote shard {addr_io} rejected ({code:?}): {reason}"
-                            ))));
-                            return;
-                        }
-                    };
-
-                    let _ = init_tx.send(Ok((backend_kind, proto_ver)));
-
-                    let (mut rd, mut wr) = tokio::io::split(tls);
-                    let write_task = tokio::spawn(async move {
-                        while let Some(msg) = out_rx.recv().await {
-                            match msg {
-                                ClientOutMsg::Frame { tag, payload } => {
-                                    if write_tagged_frame(&mut wr, tag, &payload).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                ClientOutMsg::Shutdown => {
-                                    let _ = write_tagged_frame(&mut wr, TAG_SHUTDOWN, &[]).await;
-                                    let _ = wr.shutdown().await;
-                                    break;
-                                }
+            let (mut rd, mut wr) = tokio::io::split(tls);
+            let mut write_task = tokio::spawn(async move {
+                while let Some(msg) = out_rx.recv().await {
+                    match msg {
+                        ClientOutMsg::Frame { tag, payload } => {
+                            if write_tagged_frame(&mut wr, tag, &payload).await.is_err() {
+                                break;
                             }
                         }
-                    });
+                        ClientOutMsg::Shutdown => {
+                            let _ = write_tagged_frame(&mut wr, TAG_SHUTDOWN, &[]).await;
+                            let _ = wr.shutdown().await;
+                            break;
+                        }
+                    }
+                }
+            });
 
-                    loop {
-                        match read_tagged_frame(&mut rd).await {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                    frame = read_tagged_frame(&mut rd) => {
+                        match frame {
                             Ok((TAG_SYNC_RESP, payload)) => {
                                 let _ = reply_tx.send(ClientInReply::Sync(payload));
                             }
@@ -586,11 +646,20 @@ impl RemoteClient {
                                 let _ = reply_tx.send(ClientInReply::Fire(payload));
                             }
                             Ok((TAG_EVENT, payload)) => {
-                                if let Ok(ev) = rmp_serde::from_slice::<ShardEvent>(&payload) {
-                                    if let Some(cb) = sink_io.lock().unwrap().as_ref().cloned() {
-                                        cb(ev);
-                                    } else {
-                                        events_io.lock().unwrap().push(ev);
+                                match rmp_serde::from_slice::<ShardEvent>(&payload) {
+                                    Ok(ev) => {
+                                        if let Some(cb) = sink_io.lock().unwrap().as_ref().cloned() {
+                                            cb(ev);
+                                        } else {
+                                            events_io.lock().unwrap().push(ev);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let reason = format!(
+                                            "remote shard {addr_io} sent malformed ShardEvent: {e}"
+                                        );
+                                        tracing::warn!("{reason}");
+                                        emit_fault(&sink_io, &events_io, reason);
                                     }
                                 }
                             }
@@ -612,15 +681,22 @@ impl RemoteClient {
                             }
                         }
                     }
+                }
+            }
 
-                    write_task.abort();
-                });
-            })
-            .map_err(|e| Error::Load(format!("spawn shard remote io thread: {e}")))?;
+            // Allow a bounded flush of TAG_SHUTDOWN when shutting down cleanly.
+            if tokio::time::timeout(Duration::from_millis(150), &mut write_task)
+                .await
+                .is_err()
+            {
+                write_task.abort();
+            }
+            let _ = done_tx.send(());
+        });
 
         let (backend_kind, _tls_version) = init_rx
             .recv()
-            .map_err(|_| Error::Disconnected("shard remote io thread exited during handshake".into()))??;
+            .map_err(|_| Error::Disconnected("shard remote io task exited during handshake".into()))??;
 
         Ok(Self {
             addr: addr_owned,
@@ -632,7 +708,9 @@ impl RemoteClient {
             sink,
             events,
             disconnected,
-            io_thread: Some(io_thread),
+            shutdown_tx: Some(shutdown_tx),
+            done_rx: Some(done_rx),
+            io_task: Some(io_task),
             live: engine::live::Live::default(),
         })
     }
@@ -778,8 +856,14 @@ impl RemoteClient {
 impl Drop for RemoteClient {
     fn drop(&mut self) {
         let _ = self.out_tx.send(ClientOutMsg::Shutdown);
-        if let Some(handle) = self.io_thread.take() {
-            let _ = handle.join();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(done_rx) = self.done_rx.take()
+            && done_rx.recv_timeout(DROP_SHUTDOWN_GRACE).is_err()
+            && let Some(task) = self.io_task.take()
+        {
+            task.abort();
         }
     }
 }
@@ -809,7 +893,6 @@ pub struct ShardServer {
     bound_addr: SocketAddr,
     cert_sha256: [u8; 32],
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    fatal_rx: Receiver<String>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -827,7 +910,6 @@ impl ShardServer {
             .map_err(|e| Error::Load(format!("shard listener local_addr: {e}")))?;
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let (fatal_tx, fatal_rx) = mpsc::channel::<String>();
 
         let thread = thread::Builder::new()
             .name(format!("pie-shard-server-{bound_addr}"))
@@ -865,7 +947,6 @@ impl ShardServer {
                                         let acceptor = acceptor.clone();
                                         let factory = Arc::clone(&factory);
                                         let cfg = Arc::clone(&cfg);
-                                        let fatal_tx = fatal_tx.clone();
                                         tokio::spawn(async move {
                                             handle_connection(
                                                 stream,
@@ -873,7 +954,6 @@ impl ShardServer {
                                                 acceptor,
                                                 factory,
                                                 cfg,
-                                                fatal_tx,
                                             )
                                             .await;
                                         });
@@ -893,7 +973,6 @@ impl ShardServer {
             bound_addr,
             cert_sha256,
             shutdown_tx: Some(shutdown_tx),
-            fatal_rx,
             thread: Some(thread),
         })
     }
@@ -906,17 +985,6 @@ impl ShardServer {
     #[must_use]
     pub fn cert_sha256(&self) -> [u8; 32] {
         self.cert_sha256
-    }
-
-    /// Blocks until an active coordinator disconnects fatally (or returns `None`
-    /// if the server shuts down cleanly).
-    pub fn wait_fatal_disconnect(&self) -> Option<String> {
-        self.fatal_rx.recv().ok()
-    }
-
-    /// Non-blocking check for fatal coordinator disconnect notifications.
-    pub fn try_fatal_disconnect(&self) -> Option<String> {
-        self.fatal_rx.try_recv().ok()
     }
 
     pub fn shutdown(mut self) {
@@ -953,23 +1021,31 @@ async fn handle_connection(
     acceptor: TlsAcceptor,
     factory: BackendFactory,
     cfg: Arc<RemoteServerConfig>,
-    fatal_tx: Sender<String>,
 ) {
-    let mut tls = match acceptor.accept(stream).await {
-        Ok(s) => s,
-        Err(e) => {
+    let mut tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             tracing::warn!(%peer_addr, %e, "shard TLS 1.3 handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(%peer_addr, "shard TLS 1.3 handshake timed out");
             return;
         }
     };
 
-    let hello: ClientHello = match read_msg(&mut tls).await {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!(%peer_addr, %e, "shard client hello read failed");
-            return;
-        }
-    };
+    let hello: ClientHello =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut tls)).await {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                tracing::warn!(%peer_addr, %e, "shard client hello read failed");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(%peer_addr, "shard client hello timed out");
+                return;
+            }
+        };
 
     if !ct_eq(hello.auth_token.as_bytes(), cfg.auth_token.as_bytes()) {
         tracing::warn!(%peer_addr, "shard rejected connection: invalid auth token");
@@ -1053,27 +1129,10 @@ async fn handle_connection(
             while let Ok(msg) = req_rx.recv() {
                 match msg {
                     ServerWorkerReq::Sync(buf) => {
-                        let response = match rmp_serde::from_slice::<WireRequest>(&buf) {
-                            Ok(WireRequest::Open(plan)) => {
-                                let res = backend.open(*plan).map(Box::new).map_err(WireError::from);
-                                if res.is_ok() {
-                                    opened_worker.store(true, Ordering::Release);
-                                }
-                                WireResponse::Opened(res)
-                            }
-                            Ok(WireRequest::Apply(mutations)) => WireResponse::Applied(
-                                backend.apply(mutations).map_err(WireError::from),
-                            ),
-                            Ok(WireRequest::Fire(packet)) => {
-                                WireResponse::Fired(backend.fire(packet).map_err(WireError::from))
-                            }
-                            Ok(WireRequest::DrainEvents) => {
-                                WireResponse::Events(backend.drain_events())
-                            }
-                            Err(err) => WireResponse::Applied(Err(WireError::Invalid(format!(
-                                "remote shard decode failed: {err}"
-                            )))),
-                        };
+                        let (response, opened_ok) = dispatch_sync(backend.as_mut(), &buf);
+                        if opened_ok {
+                            opened_worker.store(true, Ordering::Release);
+                        }
                         let payload = rmp_serde::to_vec_named(&response).unwrap_or_else(|e| {
                             rmp_serde::to_vec_named(&WireResponse::Applied(Err(
                                 WireError::Invalid(format!("remote shard encode failed: {e}")),
@@ -1085,52 +1144,19 @@ async fn handle_connection(
                         }
                     }
                     ServerWorkerReq::SyncFire(buf) => {
-                        let res: std::result::Result<FrameAck, WireError> =
-                            match rmp_serde::from_slice::<FramePacket>(&buf) {
-                                Ok(packet) => backend.fire(packet).map_err(WireError::from),
-                                Err(err) => Err(WireError::Invalid(format!(
-                                    "remote fire decode failed: {err}"
-                                ))),
-                            };
-                        let payload = rmp_serde::to_vec(&res).unwrap_or_default();
+                        let res = dispatch_sync_fire(backend.as_mut(), &buf);
+                        let mut payload = Vec::new();
+                        encode_sync_fire_reply(&res, &mut payload);
                         if resp_tx.send((TAG_FIRE_RESP, payload)).is_err() {
                             break;
                         }
                     }
                     ServerWorkerReq::AsyncFire(buf) => {
-                        if let Ok(packet) = rmp_serde::from_slice::<FramePacket>(&buf) {
-                            let frame_id = packet.frame_id;
-                            let step_lanes: Vec<u32> = packet
-                                .steps
-                                .iter()
-                                .map(|s| u32::try_from(s.step.lanes.len()).unwrap_or(u32::MAX))
-                                .collect();
-                            if let Err(err) = backend.fire(packet) {
-                                let reason = err.to_string();
-                                for (step_idx, lanes) in step_lanes.into_iter().enumerate() {
-                                    let outcome = match &err {
-                                        Error::Lanes(faults) => StepOutcome {
-                                            wrote: Vec::new(),
-                                            faulted: faults.clone(),
-                                            beam_common: Vec::new(),
-                                        },
-                                        _ => StepOutcome::lost(lanes, reason.clone()),
-                                    };
-                                    let ev = ShardEvent::StepSettled {
-                                        done: StepDone {
-                                            frame: frame_id,
-                                            step: u32::try_from(step_idx).unwrap_or(u32::MAX),
-                                        },
-                                        outcome,
-                                        outbound_cells: Vec::new(),
-                                        outbound_drained: false,
-                                    };
-                                    if let Ok(payload) = rmp_serde::to_vec(&ev) {
-                                        let _ = ev_tx_err.send((TAG_EVENT, payload));
-                                    }
-                                }
+                        dispatch_async_fire(backend.as_mut(), &buf, |ev| {
+                            if let Ok(payload) = rmp_serde::to_vec(&ev) {
+                                let _ = ev_tx_err.send((TAG_EVENT, payload));
                             }
-                        }
+                        });
                     }
                     ServerWorkerReq::Close => break,
                 }
@@ -1182,9 +1208,7 @@ async fn handle_connection(
     write_task.abort();
 
     if !clean_shutdown && opened_flag.load(Ordering::Acquire) {
-        let reason = format!("coordinator {peer_addr} disconnected unexpectedly");
         tracing::error!(%peer_addr, abort_grace_ms = cfg.abort_grace.as_millis() as u64, "fatal coordinator disconnect; arming ABORT_GRACE watchdog");
-        let _ = fatal_tx.send(reason);
         if cfg.exit_on_fatal_disconnect {
             // Arm POSIX `_exit(2)` watchdog: if backend teardown hangs on a blocked
             // collective or GPU context, `_exit(2)` fires strictly within `abort_grace`.
@@ -1290,11 +1314,57 @@ mod tests {
         assert_eq!(client.tls_version(), ProtocolVersion::TLSv1_3);
         assert_eq!(client.backend_kind(), "cpu");
         let ack = client
-            .apply(vec![ShardMutation::SettleTiers])
+            .apply(vec![ShardMutation::LiveTallies])
             .expect("apply over TLS 1.3");
         assert_eq!(ack.results.len(), 1);
 
         drop(client);
         server.shutdown();
+    }
+
+    #[test]
+    fn remote_client_drop_is_bounded_on_wedged_peer() {
+        // Peer completes TLS 1.3 + ServerHello then stalls forever without closing
+        // the TCP socket. `RemoteClient::drop` MUST return promptly instead of hanging.
+        let (tls_cfg, cert_sha256) = build_server_tls_config().expect("server tls cfg");
+        let std_listener =
+            StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind wedged peer");
+        let addr = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt = shared_remote_runtime().unwrap();
+        let peer_task = rt.spawn(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let acceptor = TlsAcceptor::from(tls_cfg);
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut tls) = acceptor.accept(stream).await
+                && let Ok(_hello) = read_msg::<_, ClientHello>(&mut tls).await
+            {
+                let _ = write_msg(
+                    &mut tls,
+                    &ServerHello::Accepted {
+                        backend_kind: "cpu".into(),
+                    },
+                )
+                .await;
+                // Hold the TLS socket open without reading or closing until test finishes.
+                let _ = release_rx.await;
+            }
+        });
+
+        let mut cfg = RemoteConnectConfig::new("wedged-token");
+        cfg.expected_cert_sha256 = Some(cert_sha256);
+        let client = RemoteClient::connect(&addr.to_string(), cfg).expect("connect wedged peer");
+        let t0 = std::time::Instant::now();
+        drop(client);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "RemoteClient::drop hung on wedged peer ({elapsed:?})"
+        );
+
+        let _ = release_tx.send(());
+        peer_task.abort();
     }
 }

@@ -11,7 +11,7 @@ use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::program::InstanceId;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts,
-    ShardLoadPlan, ShardMutation, StepControl,
+    ShardLoadPlan, ShardMutation,
 };
 use engine::{Engine, StepDone, StepOutcome};
 use eta_ir::container::HostRole;
@@ -149,8 +149,6 @@ pub struct EngineBackendAdapter {
     /// so explicit `SettleFrame` calls in sync test harnesses retrieve readouts
     /// while long-running async `pie serve` never leaks tickets.
     pending_tickets: VecDeque<(FrameId, FrameTicket)>,
-    /// Last `StepControl` staged per `WaveSlot` (`0..W`).
-    wave_controls: BTreeMap<u32, StepControl>,
     /// Autonomous Phase 0b physical pool controller (`VmPool`).
     vm_pool: crate::vm_pool::VmPool,
     /// Optional local shared secret passed to host-bridged `comm` channels.
@@ -185,7 +183,6 @@ impl EngineBackendAdapter {
             frame_map: Arc::new(Mutex::new(FrameIdMap::default())),
             mirrors: Arc::new(Mutex::new(MirrorRegistry::default())),
             pending_tickets: VecDeque::new(),
-            wave_controls: BTreeMap::new(),
             vm_pool: crate::vm_pool::VmPool::new(),
             auth_token: None,
             checkpoint_override: None,
@@ -226,12 +223,6 @@ impl EngineBackendAdapter {
         self.inner.as_mut()
     }
 
-    /// Returns the most recent [`StepControl`] staged on `wave_slot`.
-    #[must_use]
-    pub fn last_control(&self, wave_slot: u32) -> Option<&StepControl> {
-        self.wave_controls.get(&wave_slot)
-    }
-
     fn emit(&self, event: ShardEvent) {
         if let Some(sink) = self.sink.lock().unwrap().as_ref().cloned() {
             sink(event);
@@ -270,18 +261,6 @@ impl EngineBackendAdapter {
             let events = Arc::clone(&events);
             taps.subscribe(Arc::new(move |tapped| {
                 let ev = ShardEvent::Tapped(tapped);
-                if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
-                    cb(ev);
-                } else {
-                    events.lock().unwrap().push(ev);
-                }
-            }));
-        }
-        if let Some(tiers) = self.inner.tiers() {
-            let sink = Arc::clone(&sink);
-            let events = Arc::clone(&events);
-            tiers.on_landed(Arc::new(move |token, landing| {
-                let ev = ShardEvent::CopyLanded { token, landing };
                 if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
                     cb(ev);
                 } else {
@@ -511,136 +490,6 @@ impl EngineBackendAdapter {
                     .ok_or_else(|| Error::unsupported(kind, "take_channel"))?;
                 Ok(ApplyResult::OptBytes(channels.take(instance, channel)?))
             }
-            ShardMutation::CommitSegments(segments) => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "commit_segments"))?;
-                pool.commit(segments)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::ReleaseSegments(segments) => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "release_segments"))?;
-                pool.release(segments)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CommitSpan(segments) => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "commit_span"))?;
-                pool.commit_span(segments)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::ReleaseSpan(segments) => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "release_span"))?;
-                pool.release_span(segments)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::SetRung { from, to } => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "set_rung"))?;
-                pool.set_rung(from, to)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::Evacuate(evacuation) => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "evacuate"))?;
-                pool.evacuate(&evacuation)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::ChunkTable => {
-                let pool = self
-                    .inner
-                    .pool()
-                    .ok_or_else(|| Error::unsupported(kind, "chunk_table"))?;
-                Ok(ApplyResult::ChunkTable(pool.chunk_table()?))
-            }
-            ShardMutation::SetWeightResidency(residency) => {
-                let weights = self
-                    .inner
-                    .weights()
-                    .ok_or_else(|| Error::unsupported(kind, "weight_residency"))?;
-                Ok(ApplyResult::U64(weights.set_residency(&residency)?))
-            }
-            ShardMutation::WeightUses => {
-                let weights = self
-                    .inner
-                    .weights()
-                    .ok_or_else(|| Error::unsupported(kind, "weight_uses"))?;
-                Ok(ApplyResult::WeightUses(weights.uses()?))
-            }
-            ShardMutation::ReloadWeights(reload) => {
-                let weights = self
-                    .inner
-                    .weights()
-                    .ok_or_else(|| Error::unsupported(kind, "reload_weights"))?;
-                Ok(ApplyResult::Reloaded(weights.reload(&reload)?))
-            }
-            ShardMutation::CopySlots(copy) => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "copy_slots"))?;
-                tiers.copy(&copy)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CopySlotsLanding { copy, token } => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "copy_slots"))?;
-                Ok(ApplyResult::Bool(tiers.copy_landing(&copy, token)?))
-            }
-            ShardMutation::SettleTiers => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "settle_tiers"))?;
-                tiers.settle()?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::ReadTierSlots(slots) => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "read_tier_slots"))?;
-                Ok(ApplyResult::Bytes(tiers.read(&slots)?))
-            }
-            ShardMutation::WriteTierSlots { slots, bytes } => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "write_tier_slots"))?;
-                tiers.write(&slots, &bytes)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CopyKv(copy) => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "copy_kv"))?;
-                tiers.copy_kv(&copy)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CopyState(copy) => {
-                let tiers = self
-                    .inner
-                    .tiers()
-                    .ok_or_else(|| Error::unsupported(kind, "copy_state"))?;
-                tiers.copy_state(&copy)?;
-                Ok(ApplyResult::Unit)
-            }
             ShardMutation::ReadPeerKv(slots) => {
                 let peers = self
                     .inner
@@ -666,7 +515,7 @@ impl EngineBackendAdapter {
                     let layout = self.shard_layout.clone().ok_or_else(|| {
                         Error::Invalid("ExportKvToPool before Open (missing shard_layout)".into())
                     })?;
-                    let phys_pages: Vec<u32> = if self.vm_pool.is_active() {
+                    let phys_pages: Vec<u32> = if self.vm_pool.is_initialized() {
                         pages
                             .iter()
                             .map(|&p| self.vm_pool.translate_kv_page(p))
@@ -708,7 +557,7 @@ impl EngineBackendAdapter {
                     let layout = self.shard_layout.clone().ok_or_else(|| {
                         Error::Invalid("ImportKvFromPool before Open (missing shard_layout)".into())
                     })?;
-                    let phys_pages: Vec<u32> = if self.vm_pool.is_active() {
+                    let phys_pages: Vec<u32> = if self.vm_pool.is_initialized() {
                         local_pages
                             .iter()
                             .map(|&p| self.vm_pool.translate_kv_page(p))
@@ -760,7 +609,7 @@ impl EngineBackendAdapter {
             }
             ShardMutation::ResolveStepControl { step, control } => {
                 let mut translated = step;
-                if self.vm_pool.is_active() {
+                if self.vm_pool.is_initialized() {
                     self.vm_pool.translate_step(&mut translated)?;
                 }
                 let resolved = self.inner.resolve_step_control(&translated, control)?;
@@ -974,9 +823,6 @@ impl Backend for EngineBackendAdapter {
 
         let supports_programs = self.inner.programs_ref().is_some();
         let supports_channels = self.inner.channels_ref().is_some();
-        let supports_pool = !vm_active && self.inner.pool().is_some();
-        let supports_tiers = !vm_active && self.inner.tiers().is_some();
-        let supports_weights = !vm_active && self.inner.weights().is_some();
         let supports_peers = self.inner.peers().is_some();
         let supports_taps = self.inner.taps().is_some();
         let supports_vm_memory = vm_active;
@@ -997,9 +843,6 @@ impl Backend for EngineBackendAdapter {
             disk_kv_tier,
             supports_programs,
             supports_channels,
-            supports_pool,
-            supports_tiers,
-            supports_weights,
             supports_peers,
             supports_taps,
             supports_vm_memory,
@@ -1048,7 +891,7 @@ impl Backend for EngineBackendAdapter {
                     }
                 }
             }
-            if self.vm_pool.is_active() {
+            if self.vm_pool.is_initialized() {
                 self.vm_pool.translate_step(&mut step_pkt.step)?;
             }
             if step_pkt.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
@@ -1080,8 +923,6 @@ impl Backend for EngineBackendAdapter {
                     .ok_or_else(|| Error::unsupported(kind, "publish_channel"))?;
                 let _ = channels.publish(instance, channel, &cell)?;
             }
-            self.wave_controls
-                .insert(packet.wave_slot.0, step_pkt.control.into_base());
             steps.push(step_pkt.step);
         }
 
@@ -1175,22 +1016,8 @@ impl Backend for EngineBackendAdapter {
         self.inner.host_room()
     }
 
-    fn export_kv_handle(&self) -> Option<engine::KvHandle> {
-        None
-    }
-
-    fn peer_layout(&self) -> Option<state::PageLayout> {
-        None
-    }
-
     fn committed_covers_static(&self) -> &'static [&'static str] {
         self.inner.committed_covers()
-    }
-
-    fn set_poison_queue(&mut self, queue: engine::chunk::PoisonQueue) {
-        if let Some(pool) = self.inner.pool() {
-            pool.poison_queue(queue);
-        }
     }
 
     fn set_piggyback_channels(&mut self, enabled: bool) {
