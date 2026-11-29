@@ -3,7 +3,7 @@ use poem_exec::{DispatchFused, KernelError};
 use crate::run::Run;
 
 /// The cover symbols this backend's dispatch turns away: every one but the
-/// two it fires.
+/// ones it fires.
 #[allow(dead_code)]
 pub(crate) fn refuses_symbol(symbol: &str) -> bool {
     !matches!(
@@ -34,6 +34,13 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.moe_bias_sum"
             | "fused.add_bias"
             | "fused.gdn_gates"
+            | "fused.residual_add"
+            | "fused.glu"
+            | "fused.layernorm"
+            | "fused.rmsnorm_gated"
+            | "fused.rmsnorm"
+            | "fused.norm_gate"
+            | "fused.res_blend"
     )
 }
 
@@ -384,30 +391,79 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // Snake
+        // Snake: [Cast, Fill, Add(alpha), Exp, Fill, Add(beta), Exp, Fill(eps),
+        // Mul, Sin, Mul, Add, Div, Add, Cast]. Every op is pinned: a 15-node
+        // ResidualAddRmsnorm has the same Cast/Binary/Cast skeleton.
         if let [
             poem_ir::Node {
                 op: Operation::Elemwise(Elemwise::Cast { x, .. }),
                 ..
             },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        y: alpha,
+                        op: poem_ir::BinaryOp::Add,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Exp,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        y: beta,
+                        op: poem_ir::BinaryOp::Add,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Exp,
+                        ..
+                    }),
+                ..
+            },
+            poem_ir::Node {
+                op: Operation::Elemwise(Elemwise::Fill { .. }),
+                ..
+            },
             _,
             poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { y: alpha, .. }),
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        op: poem_ir::UnaryOp::Sin,
+                        ..
+                    }),
                 ..
             },
             _,
             _,
             poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { y: beta, .. }),
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Div,
+                        ..
+                    }),
                 ..
             },
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
             _,
             poem_ir::Node {
                 op: Operation::Elemwise(Elemwise::Cast { y, .. }),
