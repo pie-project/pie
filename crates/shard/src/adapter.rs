@@ -50,9 +50,11 @@ impl MirrorRegistry {
         }
         let mut cells = Vec::new();
         let mut all_mirrored = true;
+        let mut mirrored_readers = 0usize;
         for (&instance, ch_ids) in &self.instances {
             for (dense, ch_id) in ch_ids.iter().enumerate() {
                 let Some((role, mirror)) = self.channels.get(ch_id) else {
+                    all_mirrored = false;
                     continue;
                 };
                 if *role != HostRole::Reader {
@@ -67,6 +69,7 @@ impl MirrorRegistry {
                     all_mirrored = false;
                     continue;
                 }
+                mirrored_readers += 1;
                 let cap1 = u64::from(mirror.capacity).saturating_add(1);
                 let cell_bytes = mirror.cell_bytes as usize;
                 let mut head = words[HEAD_WORD].load(Ordering::Acquire);
@@ -80,36 +83,57 @@ impl MirrorRegistry {
                 }
             }
         }
-        (cells, all_mirrored)
+        // Only claim all outbound cells were drained when at least one host-reader
+        // mirror was actually observed and every instance channel was mirrored.
+        // Backends without HostMirror (e.g. Metal private channels) must fall back
+        // to `TakeChannel` over the shard transport.
+        (cells, all_mirrored && mirrored_readers > 0)
     }
 }
 
 /// Shared mapping between client-assigned `FrameId`s (for async FIFO pipelined
-/// `Fire`) and the underlying engine's own `FrameId`s.
+/// `Fire` and sync engines that invoke `Completion::on_complete`) and the
+/// underlying engine's own `FrameId`s.
 #[derive(Default)]
 struct FrameIdMap {
-    /// Queued `(client_frame_id, step_count)` pushed strictly BEFORE `inner.submit`.
-    pending_submit: VecDeque<(FrameId, u32)>,
-    /// Active `engine_frame_id -> (client_frame_id, step_count)`.
-    engine_to_client: BTreeMap<FrameId, (FrameId, u32)>,
+    /// Queued `(client_frame_id, step_count, track_sync_emitted)` pushed strictly BEFORE `inner.submit`.
+    pending_submit: VecDeque<(FrameId, u32, bool)>,
+    /// Active `engine_frame_id -> (client_frame_id, step_count, track_sync_emitted)`.
+    engine_to_client: BTreeMap<FrameId, (FrameId, u32, bool)>,
+    /// Count of `StepSettled` events already emitted by `on_complete` for a
+    /// synchronous frame so `fire()` does not emit duplicates.
+    emitted_sync_steps: BTreeMap<FrameId, u32>,
 }
 
 impl FrameIdMap {
     fn resolve(&mut self, engine_frame: FrameId, step: u32) -> FrameId {
-        if let Some(&(client_frame, steps)) = self.engine_to_client.get(&engine_frame) {
+        if let Some(&(client_frame, steps, track)) = self.engine_to_client.get(&engine_frame) {
             if step.saturating_add(1) >= steps {
                 self.engine_to_client.remove(&engine_frame);
             }
+            if track {
+                *self.emitted_sync_steps.entry(client_frame).or_insert(0) += 1;
+            }
             return client_frame;
         }
-        if let Some((client_frame, steps)) = self.pending_submit.pop_front() {
+        if let Some((client_frame, steps, track)) = self.pending_submit.pop_front() {
             if step.saturating_add(1) < steps {
                 self.engine_to_client
-                    .insert(engine_frame, (client_frame, steps));
+                    .insert(engine_frame, (client_frame, steps, track));
+            }
+            if track {
+                *self.emitted_sync_steps.entry(client_frame).or_insert(0) += 1;
             }
             return client_frame;
         }
         engine_frame
+    }
+
+    fn finish_sync_frame(&mut self, client_frame: FrameId) -> u32 {
+        self.pending_submit.retain(|(cf, _, _)| *cf != client_frame);
+        self.engine_to_client
+            .retain(|_, (cf, _, _)| *cf != client_frame);
+        self.emitted_sync_steps.remove(&client_frame).unwrap_or(0)
     }
 }
 
@@ -142,6 +166,7 @@ pub struct EngineBackendAdapter {
     /// Canonical per-shard layout computed at `Open` for direct `Shard -> Pool -> Shard` P/D.
     shard_layout: Option<state::ShardLayout>,
     asynchronous: bool,
+    has_completion: bool,
     page_size: u32,
 }
 
@@ -168,6 +193,7 @@ impl EngineBackendAdapter {
             stated_steps: engine::StatedSteps::default(),
             shard_layout: None,
             asynchronous: false,
+            has_completion: false,
             page_size: 16,
         }
     }
@@ -933,10 +959,12 @@ impl Backend for EngineBackendAdapter {
             .collect();
         let skips_measuring = self.inner.skips_measuring();
         let measured_at_load = self.inner.measured_at_load();
+        let has_completion = self.inner.completion().is_some();
         let asynchronous = self
             .inner
             .completion()
             .is_some_and(|completion| completion.asynchronous());
+        self.has_completion = has_completion;
         self.asynchronous = asynchronous;
         let disk_kv_tier = if vm_active {
             false
@@ -1057,12 +1085,12 @@ impl Backend for EngineBackendAdapter {
             steps.push(step_pkt.step);
         }
 
-        if self.asynchronous {
-            self.frame_map
-                .lock()
-                .unwrap()
-                .pending_submit
-                .push_back((client_frame_id, step_count));
+        if self.has_completion {
+            self.frame_map.lock().unwrap().pending_submit.push_back((
+                client_frame_id,
+                step_count,
+                !self.asynchronous,
+            ));
         }
 
         let step_shapes: Vec<Option<engine::FireShape>> = if self.multi_shard {
@@ -1082,7 +1110,7 @@ impl Backend for EngineBackendAdapter {
                 ticket
             }
             Err(err) => {
-                if self.asynchronous {
+                if self.has_completion {
                     self.frame_map.lock().unwrap().pending_submit.pop_back();
                 }
                 return Err(err);
@@ -1102,7 +1130,15 @@ impl Backend for EngineBackendAdapter {
         } else {
             let mut ticket = ticket;
             self.inner.settle_frame(&mut ticket)?;
-            for step_idx in 0..ack.steps.len() {
+            let already_emitted = if self.has_completion {
+                self.frame_map
+                    .lock()
+                    .unwrap()
+                    .finish_sync_frame(client_frame_id)
+            } else {
+                0
+            };
+            for step_idx in (already_emitted as usize)..ack.steps.len() {
                 let (outbound_cells, outbound_drained) =
                     self.mirrors.lock().unwrap().drain_outbound();
                 self.emit(ShardEvent::StepSettled {
