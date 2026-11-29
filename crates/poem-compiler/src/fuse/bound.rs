@@ -511,7 +511,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
         "fused.ple_gate" => {
             let hidden = m.f32("h") as u32;
             let key_w = m.width("key").unwrap_or(u64::from(hidden)) as u32;
-            let streams = if hidden > 0 { key_w / hidden } else { 1 };
+            let streams = key_w.checked_div(hidden).unwrap_or(1);
             build(
                 sym,
                 alt,
@@ -635,7 +635,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
                 })
                 .unwrap_or(1);
             let streams_w = m.width("streams").unwrap_or(u64::from(hidden)) as u32;
-            let streams = if hidden > 0 { streams_w / hidden } else { 4 };
+            let streams = streams_w.checked_div(hidden).unwrap_or(4);
             build(
                 sym,
                 alt,
@@ -679,7 +679,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
                 })
                 .unwrap_or(1);
             let normed_w = m.width("normed").unwrap_or(u64::from(hidden)) as u32;
-            let streams = if hidden > 0 { normed_w / hidden } else { 4 };
+            let streams = normed_w.checked_div(hidden).unwrap_or(4);
             build(
                 sym,
                 alt,
@@ -691,7 +691,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
         "fused.hc_inject" => {
             let hidden = m.f32("h") as u32;
             let hyper_w = m.width("hyper").unwrap_or(u64::from(hidden)) as u32;
-            let streams = if hidden > 0 { hyper_w / hidden } else { 4 };
+            let streams = hyper_w.checked_div(hidden).unwrap_or(4);
             build(
                 sym,
                 alt,
@@ -1162,7 +1162,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
         "fused.merge_lse" => {
             let heads = m.width("lse1").unwrap_or(1) as u32;
             let o_w = m.width("o1").unwrap_or(u64::from(heads)) as u32;
-            let head_dim = if heads > 0 { o_w / heads } else { 0 };
+            let head_dim = o_w.checked_div(heads).unwrap_or(0);
             build(
                 sym,
                 alt,
@@ -1190,7 +1190,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
                 _ => 0,
             };
             let q_w = m.width("q").unwrap_or(u64::from(head_dim)) as u32;
-            let heads = if head_dim > 0 { q_w / head_dim } else { 0 };
+            let heads = q_w.checked_div(head_dim).unwrap_or(0);
             build(
                 sym,
                 alt,
