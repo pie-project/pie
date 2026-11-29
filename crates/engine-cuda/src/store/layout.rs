@@ -1026,13 +1026,7 @@ impl RingShape {
             .layers
             .iter()
             .zip(&windowed.region.layer_bytes)
-            .map(|(layer, &bytes)| {
-                let row = layer.rows.iter().find_map(|row| match row {
-                    RowId::Cache(row) => Some(*row),
-                    _ => None,
-                });
-                (layer.layer.or(row).unwrap_or(0), layer.window, bytes)
-            })
+            .map(|(layer, &bytes)| (layer.layer, layer.window, bytes))
             .collect();
         Ok(Some(RingShape {
             slot: SlotShape {

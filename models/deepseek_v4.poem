@@ -1322,7 +1322,7 @@ def dspark_keys(m, rows, taps):
     inputs = rows.inputs
     main = ops.linear.matmul(ops.gather.concat_cols(taps), ds.main_proj)
     main = ops.elemwise.rmsnorm(main, ds.main_norm, hy.norm_eps)
-    for st in ds.stages:
+    def append(_l, st, _carried):
         at = st.attn
         plane = ops.linear.matmul(main, at.kv_down)
         plane = ops.elemwise.rmsnorm(plane, at.kv_norm, at.kv_norm_eps)
@@ -1334,6 +1334,8 @@ def dspark_keys(m, rows, taps):
             inputs.write_page(at.kv),
             inputs.write_offset(at.kv),
         )
+
+    inputs.fold_layers(ds.stages, None, append, base = len(m.layers))
 
 def dspark_block(m, whole, rows, ends):
     """A drafted block's rows (its anchor, then noise tokens) through the
@@ -1354,9 +1356,11 @@ def dspark_block(m, whole, rows, ends):
         replay_plan = None,
         ends = ends.on(switch_is("block_draft", "on")),
     )
-    trail = NO_TRAIL
-    for st in ds.stages:
-        streams, trail = layer(m, block_rows, st, streams, trail)
+    def stage(_l, st, carried):
+        streams, trail = carried
+        return layer(m, block_rows, st, streams, trail)
+
+    streams, trail = drafted.fold_layers(ds.stages, (streams, NO_TRAIL), stage, base = len(m.layers))
     y = premix(streams, trail.mix, m)
     return ops.elemwise.rmsnorm(y, ds.norm, hy.norm_eps)
 
@@ -1409,7 +1413,10 @@ def draft(m, rows, streams, logits):
         floor = None,
         replay_plan = None,
     )
-    out, _ = layer(m, draft_rows, mtp.block, fused, NO_TRAIL)
+    def block(_l, w, h):
+        return layer(m, draft_rows, w, h, NO_TRAIL)
+
+    out, _ = drafted.fold_layers([mtp.block], fused, block, base = len(m.layers))
     y = ops.elemwise.rmsnorm(collapse(out, mtp.hc_head, hy), mtp.norm, mtp.norm_eps)
     proposal = ops.linear.lm_head(ops.gather.gather_rows(y, drafted.readout_rows()), m.head)
     output("mtp.logits", proposal)
