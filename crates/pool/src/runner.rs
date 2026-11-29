@@ -83,19 +83,36 @@ pub enum PoolStore {
 
 impl PoolStore {
     fn open(self, capacity: usize, agent: &str) -> Result<crate::Pool> {
-        let store: Arc<dyn crate::Store> = match self {
-            PoolStore::Memory => return Ok(crate::Pool::new(capacity)),
-            PoolStore::Dir(dir) => Arc::new(
-                crate::Dir::open(dir.clone())
-                    .with_context(|| format!("open the pool's directory {}", dir.display()))?,
-            ),
+        let pool = match self {
+            PoolStore::Memory => crate::Pool::new(capacity),
+            PoolStore::Dir(dir) => {
+                let store: Arc<dyn crate::Store> = Arc::new(
+                    crate::Dir::open(dir.clone())
+                        .with_context(|| format!("open the pool's directory {}", dir.display()))?,
+                );
+                crate::Pool::with_store(capacity, store)
+            }
             PoolStore::Objects {
                 plugin,
                 params,
                 prefix,
-            } => objects(agent, &plugin, &params, prefix)?,
+            } => {
+                let store = objects(agent, &plugin, &params, prefix)?;
+                crate::Pool::with_store(capacity, store)
+            }
         };
-        Ok(crate::Pool::with_store(capacity, store))
+        #[cfg(feature = "nixl")]
+        let pool = match pool.clone().with_nixl_rdma(&format!("{agent}-rdma")) {
+            Ok(rdma_pool) => {
+                tracing::info!(%agent, capacity, "pool registered pinned-DRAM slab with NIXL RDMA");
+                rdma_pool
+            }
+            Err(error) => {
+                tracing::warn!(%agent, %error, "NIXL RDMA slab unavailable; pool serving TCP only");
+                pool
+            }
+        };
+        Ok(pool)
     }
 }
 

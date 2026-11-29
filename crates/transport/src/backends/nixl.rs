@@ -15,7 +15,8 @@ use engine::{DeviceReach, KvHandle, MemoryDomain};
 use ffi::{
     nixl_capi_agent_t, nixl_capi_backend_t, nixl_capi_create_agent, nixl_capi_create_backend,
     nixl_capi_create_reg_dlist, nixl_capi_create_xfer_dlist, nixl_capi_create_xfer_req,
-    nixl_capi_destroy_agent, nixl_capi_destroy_backend, nixl_capi_destroy_reg_dlist,
+    nixl_capi_deregister_mem, nixl_capi_destroy_agent, nixl_capi_destroy_backend,
+    nixl_capi_destroy_reg_dlist,
     nixl_capi_destroy_xfer_dlist, nixl_capi_destroy_xfer_req, nixl_capi_get_local_md,
     nixl_capi_get_plugin_params, nixl_capi_get_xfer_status, nixl_capi_load_remote_md,
     nixl_capi_mem_list_t, nixl_capi_mem_type_t, nixl_capi_mem_type_t_NIXL_CAPI_MEM_DRAM,
@@ -205,6 +206,338 @@ impl NixlBackend {
             },
         );
         Ok(TransferId(id))
+    }
+
+    /// Registers a flat contiguous host-DRAM or peer-reachable VRAM slab directly
+    /// with this NIXL agent (for Pool pinned-DRAM slabs and sharded P/D staging).
+    ///
+    /// # Safety
+    /// The caller must keep `[base, base + len)` allocated and at a stable
+    /// virtual address until [`Self::deregister_raw_region`] or agent drop.
+    pub unsafe fn register_raw_region(
+        &self,
+        base: *const u8,
+        len: usize,
+        domain: MemoryDomain,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (kind, device) = segment(domain)?;
+        let g = self.inner.lock().unwrap();
+        let mut dl: nixl_capi_reg_dlist_t = ptr::null_mut();
+        let st = unsafe { nixl_capi_create_reg_dlist(kind, &mut dl) };
+        if st != OK {
+            return Err(err("create_reg_dlist(raw)", st));
+        }
+        let st = unsafe {
+            nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0)
+        };
+        if st != OK {
+            unsafe { nixl_capi_destroy_reg_dlist(dl) };
+            return Err(err("reg_dlist_add_desc(raw)", st));
+        }
+        let st = unsafe { nixl_capi_register_mem(g.agent, dl, ptr::null_mut()) };
+        unsafe { nixl_capi_destroy_reg_dlist(dl) };
+        if st != OK {
+            return Err(err("register_mem(raw)", st));
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper registering a host-DRAM slab (`NIXL_CAPI_MEM_DRAM`).
+    ///
+    /// # Safety
+    /// Same lifetime contract as [`Self::register_raw_region`].
+    pub unsafe fn register_dram_region(&self, base: *const u8, len: usize) -> Result<()> {
+        // SAFETY: forwarded directly to `register_raw_region` under identical preconditions.
+        unsafe { self.register_raw_region(base, len, MemoryDomain::HostPinned) }
+    }
+
+    /// Deregisters a raw region previously registered via [`Self::register_raw_region`].
+    ///
+    /// # Safety
+    /// Must match a live registration with no in-flight NIXL transfer touching it.
+    pub unsafe fn deregister_raw_region(
+        &self,
+        base: *const u8,
+        len: usize,
+        domain: MemoryDomain,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (kind, device) = segment(domain)?;
+        let g = self.inner.lock().unwrap();
+        let mut dl: nixl_capi_reg_dlist_t = ptr::null_mut();
+        let st = unsafe { nixl_capi_create_reg_dlist(kind, &mut dl) };
+        if st != OK {
+            return Err(err("create_reg_dlist(dereg)", st));
+        }
+        let st = unsafe {
+            nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0)
+        };
+        if st != OK {
+            unsafe { nixl_capi_destroy_reg_dlist(dl) };
+            return Err(err("reg_dlist_add_desc(dereg)", st));
+        }
+        let st = unsafe { nixl_capi_deregister_mem(g.agent, dl, ptr::null_mut()) };
+        unsafe { nixl_capi_destroy_reg_dlist(dl) };
+        if st != OK {
+            return Err(err("deregister_mem(raw)", st));
+        }
+        Ok(())
+    }
+
+    /// Loads a peer's serialized NIXL metadata and returns its remote agent name.
+    pub fn load_remote_agent_md(&self, metadata: &[u8]) -> Result<CString> {
+        let g = self.inner.lock().unwrap();
+        let mut rname: *mut c_char = ptr::null_mut();
+        let st = unsafe {
+            nixl_capi_load_remote_md(
+                g.agent,
+                metadata.as_ptr() as *const c_void,
+                metadata.len(),
+                &mut rname,
+            )
+        };
+        if st != OK {
+            return Err(err("load_remote_md(raw)", st));
+        }
+        Ok(unsafe { CStr::from_ptr(rname) }.to_owned())
+    }
+
+    /// Executes one blocking 1-sided raw byte-range RDMA `WRITE` or `READ`
+    /// between a registered local region and a remote peer's registered region.
+    ///
+    /// # Safety
+    /// Both `[local_addr, local_addr + len)` and `[remote_addr, remote_addr + len)`
+    /// must be registered with their respective NIXL agents and remain live until
+    /// this call returns.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn raw_xfer_blocking(
+        &self,
+        is_write: bool,
+        local_addr: usize,
+        local_domain: MemoryDomain,
+        remote_agent: &CStr,
+        remote_addr: usize,
+        remote_domain: MemoryDomain,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (lkind, ldev) = segment(local_domain)?;
+        let (rkind, rdev) = segment(remote_domain)?;
+        let op = if is_write { WRITE } else { READ };
+        let g = self.inner.lock().unwrap();
+
+        let mut local_dl: nixl_capi_xfer_dlist_t = ptr::null_mut();
+        let st = unsafe { nixl_capi_create_xfer_dlist(lkind, &mut local_dl) };
+        if st != OK {
+            return Err(err("create_xfer_dlist(raw local)", st));
+        }
+        let st = unsafe { nixl_capi_xfer_dlist_add_desc(local_dl, local_addr, len, ldev) };
+        if st != OK {
+            unsafe { nixl_capi_destroy_xfer_dlist(local_dl) };
+            return Err(err("xfer_dlist_add_desc(raw local)", st));
+        }
+
+        let mut remote_dl: nixl_capi_xfer_dlist_t = ptr::null_mut();
+        let st = unsafe { nixl_capi_create_xfer_dlist(rkind, &mut remote_dl) };
+        if st != OK {
+            unsafe { nixl_capi_destroy_xfer_dlist(local_dl) };
+            return Err(err("create_xfer_dlist(raw remote)", st));
+        }
+        let st = unsafe { nixl_capi_xfer_dlist_add_desc(remote_dl, remote_addr, len, rdev) };
+        if st != OK {
+            unsafe {
+                nixl_capi_destroy_xfer_dlist(local_dl);
+                nixl_capi_destroy_xfer_dlist(remote_dl);
+            }
+            return Err(err("xfer_dlist_add_desc(raw remote)", st));
+        }
+
+        let mut req: nixl_capi_xfer_req_t = ptr::null_mut();
+        let st = unsafe {
+            nixl_capi_create_xfer_req(
+                g.agent,
+                op,
+                local_dl,
+                remote_dl,
+                remote_agent.as_ptr(),
+                &mut req,
+                ptr::null_mut(),
+            )
+        };
+        unsafe {
+            nixl_capi_destroy_xfer_dlist(local_dl);
+            nixl_capi_destroy_xfer_dlist(remote_dl);
+        }
+        if st != OK {
+            return Err(err("create_xfer_req(raw)", st));
+        }
+
+        let st = unsafe { nixl_capi_post_xfer_req(g.agent, req, ptr::null_mut()) };
+        if st != OK && st != INPROG {
+            unsafe {
+                nixl_capi_release_xfer_req(g.agent, req);
+                nixl_capi_destroy_xfer_req(req);
+            }
+            return Err(err("post_xfer_req(raw)", st));
+        }
+
+        let final_st = loop {
+            let st = unsafe { nixl_capi_get_xfer_status(g.agent, req) };
+            if st != INPROG {
+                break st;
+            }
+            std::thread::yield_now();
+        };
+        unsafe {
+            nixl_capi_release_xfer_req(g.agent, req);
+            nixl_capi_destroy_xfer_req(req);
+        }
+        if final_st != OK {
+            return Err(err("get_xfer_status(raw)", final_st));
+        }
+        Ok(())
+    }
+}
+
+/// Process-wide NIXL RDMA byte mover for direct Shard ↔ Pool pinned-DRAM I/O.
+#[cfg(feature = "tcp")]
+pub struct NixlByteMover {
+    backend: NixlBackend,
+    peers: Mutex<HashMap<[u8; 32], CString>>,
+}
+
+#[cfg(feature = "tcp")]
+impl NixlByteMover {
+    pub fn new(agent_name: &str) -> Result<Self> {
+        Ok(Self {
+            backend: NixlBackend::new(agent_name)?,
+            peers: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Returns a process-shared NIXL mover if UCX/NIXL initializes cleanly.
+    pub fn global() -> Option<&'static Self> {
+        static GLOBAL: std::sync::OnceLock<Option<NixlByteMover>> = std::sync::OnceLock::new();
+        GLOBAL
+            .get_or_init(|| {
+                let name = format!("pie-shard-rdma-{}", std::process::id());
+                match Self::new(&name) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "NIXL shard mover unavailable; falling back to TCP");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn peer_agent(&self, remote_metadata: &[u8]) -> std::result::Result<CString, String> {
+        let key = *blake3::hash(remote_metadata).as_bytes();
+        if let Some(existing) = self.peers.lock().unwrap().get(&key) {
+            return Ok(existing.clone());
+        }
+        let loaded = self
+            .backend
+            .load_remote_agent_md(remote_metadata)
+            .map_err(|e| e.to_string())?;
+        self.peers.lock().unwrap().insert(key, loaded.clone());
+        Ok(loaded)
+    }
+}
+
+#[cfg(feature = "tcp")]
+impl crate::reshard::RdmaByteMover for NixlByteMover {
+    fn rdma_write(
+        &self,
+        remote_metadata: &[u8],
+        local_bytes: &[u8],
+        remote_addr: u64,
+    ) -> std::result::Result<(), String> {
+        if local_bytes.is_empty() {
+            return Ok(());
+        }
+        let peer = self.peer_agent(remote_metadata)?;
+        // SAFETY: `local_bytes` stays live and unmoved for the duration of this blocking xfer.
+        unsafe {
+            self.backend
+                .register_raw_region(
+                    local_bytes.as_ptr(),
+                    local_bytes.len(),
+                    MemoryDomain::HostPinned,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let res = unsafe {
+            self.backend
+                .raw_xfer_blocking(
+                    true,
+                    local_bytes.as_ptr() as usize,
+                    MemoryDomain::HostPinned,
+                    &peer,
+                    remote_addr as usize,
+                    MemoryDomain::HostPinned,
+                    local_bytes.len(),
+                )
+                .map_err(|e| e.to_string())
+        };
+        let _ = unsafe {
+            self.backend.deregister_raw_region(
+                local_bytes.as_ptr(),
+                local_bytes.len(),
+                MemoryDomain::HostPinned,
+            )
+        };
+        res
+    }
+
+    fn rdma_read(
+        &self,
+        remote_metadata: &[u8],
+        remote_addr: u64,
+        local_dst: &mut [u8],
+    ) -> std::result::Result<(), String> {
+        if local_dst.is_empty() {
+            return Ok(());
+        }
+        let peer = self.peer_agent(remote_metadata)?;
+        unsafe {
+            self.backend
+                .register_raw_region(
+                    local_dst.as_ptr(),
+                    local_dst.len(),
+                    MemoryDomain::HostPinned,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let res = unsafe {
+            self.backend
+                .raw_xfer_blocking(
+                    false,
+                    local_dst.as_mut_ptr() as usize,
+                    MemoryDomain::HostPinned,
+                    &peer,
+                    remote_addr as usize,
+                    MemoryDomain::HostPinned,
+                    local_dst.len(),
+                )
+                .map_err(|e| e.to_string())
+        };
+        let _ = unsafe {
+            self.backend.deregister_raw_region(
+                local_dst.as_ptr(),
+                local_dst.len(),
+                MemoryDomain::HostPinned,
+            )
+        };
+        res
     }
 }
 

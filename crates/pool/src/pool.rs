@@ -13,14 +13,132 @@ use std::sync::{Arc, Mutex};
 
 use crate::store::Store;
 
-use transport::tcp::{Answer, Key, Pages, Source, Stream, Taken};
+use transport::tcp::{
+    Answer, Key, Pages, RdmaPoolInfo, RdmaReadLease, RdmaReservation, Source, Stream, Taken,
+};
+
+enum PageStorage {
+    Heap(Vec<u8>),
+    Slab { offset: usize, len: usize },
+}
+
+impl PageStorage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Heap(v) => v.len(),
+            Self::Slab { len, .. } => *len,
+        }
+    }
+}
 
 struct Page {
-    bytes: Vec<u8>,
+    storage: PageStorage,
     meta: Arc<Vec<u8>>,
     /// The page's tokens' hashes; empty when it came without them.
     slots: Vec<Key>,
     used: u64,
+}
+
+/// Fixed-address contiguous host-DRAM slab backing 1-sided Shard ↔ Pool RDMA.
+struct RdmaSlab {
+    /// Declared before `buf` so the NIXL agent is destroyed before `buf` frees.
+    #[cfg(feature = "nixl")]
+    _nixl: Option<transport::NixlBackend>,
+    buf: Box<[u8]>,
+    base_addr: u64,
+    /// Maximally coalesced free spans (`offset -> byte_len`).
+    free: BTreeMap<usize, usize>,
+    agent_metadata: Vec<u8>,
+}
+
+impl RdmaSlab {
+    fn new(capacity: usize, agent_metadata: Vec<u8>) -> Self {
+        let buf = vec![0u8; capacity].into_boxed_slice();
+        let base_addr = buf.as_ptr() as u64;
+        let mut free = BTreeMap::new();
+        if capacity > 0 {
+            free.insert(0, capacity);
+        }
+        Self {
+            #[cfg(feature = "nixl")]
+            _nixl: None,
+            buf,
+            base_addr,
+            free,
+            agent_metadata,
+        }
+    }
+
+    #[cfg(feature = "nixl")]
+    fn with_nixl(capacity: usize, agent_name: &str) -> Result<Self, String> {
+        use transport::Transport as _;
+        let buf = vec![0u8; capacity].into_boxed_slice();
+        let base_addr = buf.as_ptr() as u64;
+        let nixl = transport::NixlBackend::new(agent_name).map_err(|e| e.to_string())?;
+        #[allow(unsafe_code)]
+        // SAFETY: `buf` is a fixed-size boxed slice owned by this `RdmaSlab` and
+        // declared after `_nixl`, so its virtual address stays live until after
+        // `NixlBackend::drop` finishes.
+        unsafe {
+            nixl.register_dram_region(buf.as_ptr(), buf.len())
+                .map_err(|e| e.to_string())?;
+        }
+        let agent_metadata = nixl.local_metadata().map_err(|e| e.to_string())?;
+        let mut free = BTreeMap::new();
+        if capacity > 0 {
+            free.insert(0, capacity);
+        }
+        Ok(Self {
+            _nixl: Some(nixl),
+            buf,
+            base_addr,
+            free,
+            agent_metadata,
+        })
+    }
+
+    fn alloc(&mut self, len: usize) -> Option<usize> {
+        if len == 0 {
+            return Some(0);
+        }
+        let (&start, &avail) = self.free.iter().find(|&(_, &avail)| avail >= len)?;
+        self.free.remove(&start);
+        if avail > len {
+            self.free.insert(start + len, avail - len);
+        }
+        Some(start)
+    }
+
+    fn free(&mut self, mut offset: usize, mut len: usize) {
+        if len == 0 {
+            return;
+        }
+        if let Some((&prev_start, &prev_len)) = self.free.range(..offset).next_back()
+            && prev_start + prev_len == offset
+        {
+            self.free.remove(&prev_start);
+            offset = prev_start;
+            len += prev_len;
+        }
+        if let Some(next_len) = self.free.remove(&(offset + len)) {
+            len += next_len;
+        }
+        self.free.insert(offset, len);
+    }
+
+    fn info(&self) -> RdmaPoolInfo {
+        RdmaPoolInfo {
+            base_addr: self.base_addr,
+            len: self.buf.len() as u64,
+            agent_metadata: self.agent_metadata.clone(),
+        }
+    }
+}
+
+struct WriteReservation {
+    keys: Vec<Key>,
+    from: usize,
+    allocs: Vec<(usize, usize)>,
 }
 
 /// The key the runs are kept under in a store: no page's, which are
@@ -39,9 +157,18 @@ struct Inner {
     runs: HashMap<Key, Vec<Key>>,
     clock: u64,
     bytes: usize,
+    slab: Option<RdmaSlab>,
+    reservations: HashMap<u64, WriteReservation>,
+    read_leases: HashMap<u64, Vec<Key>>,
+    pinned_counts: HashMap<Key, usize>,
+    next_handle_id: u64,
 }
 
 impl Inner {
+    fn is_pinned(&self, key: &Key) -> bool {
+        self.pinned_counts.get(key).copied().unwrap_or(0) > 0
+    }
+
     fn touch(&mut self, key: &Key) {
         self.clock += 1;
         let clock = self.clock;
@@ -55,7 +182,47 @@ impl Inner {
     fn remove(&mut self, key: &Key) {
         if let Some(page) = self.pages.remove(key) {
             self.order.remove(&page.used);
-            self.bytes -= page.bytes.len();
+            self.bytes -= page.storage.len();
+            if let PageStorage::Slab { offset, len } = page.storage
+                && let Some(slab) = self.slab.as_mut()
+            {
+                slab.free(offset, len);
+            }
+        }
+    }
+
+    fn evict_one_unpinned(&mut self, protected: &HashSet<Key>) -> bool {
+        let going = self
+            .order
+            .values()
+            .find(|k| !protected.contains(*k) && !self.is_pinned(k))
+            .copied();
+        match going {
+            Some(k) => {
+                self.remove(&k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn alloc_slab_with_evict(&mut self, len: usize, protected: &HashSet<Key>) -> Option<usize> {
+        loop {
+            if let Some(off) = self.slab.as_mut()?.alloc(len) {
+                return Some(off);
+            }
+            if !self.evict_one_unpinned(protected) {
+                return None;
+            }
+        }
+    }
+
+    fn page_bytes<'a>(&'a self, page: &'a Page) -> &'a [u8] {
+        match &page.storage {
+            PageStorage::Heap(v) => v.as_slice(),
+            PageStorage::Slab { offset, len } => {
+                &self.slab.as_ref().expect("slab page without slab").buf[*offset..*offset + *len]
+            }
         }
     }
 }
@@ -165,6 +332,302 @@ impl Pool {
         pool
     }
 
+    /// Attaches a fixed-address contiguous host-DRAM slab to this empty pool
+    /// for 1-sided Shard ↔ Pool RDMA transfers.
+    pub fn with_rdma_slab(self, agent_metadata: Vec<u8>) -> Self {
+        self.inner.lock().unwrap().slab = Some(RdmaSlab::new(self.capacity, agent_metadata));
+        self
+    }
+
+    /// Attaches a NIXL-registered pinned-DRAM slab (`NIXL_CAPI_MEM_DRAM`) to
+    /// this empty pool for direct Shard ↔ Pool RDMA.
+    #[cfg(feature = "nixl")]
+    pub fn with_nixl_rdma(self, agent_name: &str) -> Result<Self, String> {
+        let slab = RdmaSlab::with_nixl(self.capacity, agent_name)?;
+        self.inner.lock().unwrap().slab = Some(slab);
+        Ok(self)
+    }
+
+    /// Returns the advertised RDMA slab descriptor, if an RDMA slab is attached.
+    pub fn rdma_info(&self) -> Option<RdmaPoolInfo> {
+        self.inner.lock().unwrap().slab.as_ref().map(RdmaSlab::info)
+    }
+
+    /// Reserves pinned-DRAM byte offsets inside the Pool's RDMA slab for a
+    /// 1-sided RDMA `WRITE` of `keys[from..]`.
+    pub fn rdma_reserve_put(
+        &self,
+        keys: Vec<Key>,
+        from: usize,
+        page_bytes: usize,
+    ) -> Result<RdmaReservation, String> {
+        let sent = keys.get(from..).ok_or("the pages start past their run")?;
+        let total = page_bytes
+            .checked_mul(sent.len())
+            .ok_or("RDMA reservation byte size overflow")?;
+        if total > self.capacity {
+            return Err(format!("{total} bytes are more than this pool holds"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.slab.is_none() {
+            return Err("RDMA is not enabled on this pool".into());
+        }
+        let protected: HashSet<Key> = sent.iter().copied().collect();
+        let mut allocs = Vec::with_capacity(sent.len());
+        for _ in 0..sent.len() {
+            if let Some(off) = inner.alloc_slab_with_evict(page_bytes, &protected) {
+                allocs.push((off, page_bytes));
+            } else {
+                if let Some(slab) = inner.slab.as_mut() {
+                    for (off, len) in allocs {
+                        slab.free(off, len);
+                    }
+                }
+                return Err("pool RDMA slab has insufficient free space (pages pinned)".into());
+            }
+        }
+        let info = inner.slab.as_ref().unwrap().info();
+        inner.next_handle_id += 1;
+        let reservation_id = inner.next_handle_id;
+        let offsets = allocs.iter().map(|(off, _)| *off as u64).collect();
+        inner.reservations.insert(
+            reservation_id,
+            WriteReservation {
+                keys,
+                from,
+                allocs,
+            },
+        );
+        Ok(RdmaReservation {
+            reservation_id,
+            base_addr: info.base_addr,
+            offsets,
+            agent_metadata: info.agent_metadata,
+        })
+    }
+
+    /// Commits a reserved RDMA `WRITE` after the Shard's 1-sided transfer has
+    /// completed, publishing the pages into the Pool index with zero host copy.
+    pub fn rdma_commit_put(
+        &self,
+        reservation_id: u64,
+        meta: Vec<u8>,
+        slots: Vec<Key>,
+    ) -> Result<(), String> {
+        let res = self
+            .inner
+            .lock()
+            .unwrap()
+            .reservations
+            .remove(&reservation_id)
+            .ok_or_else(|| format!("unknown RDMA write reservation {reservation_id}"))?;
+        let count = res.allocs.len();
+        let per_page = slots.len().checked_div(count).unwrap_or(0);
+        if per_page * count != slots.len() {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(slab) = inner.slab.as_mut() {
+                for (off, len) in res.allocs {
+                    slab.free(off, len);
+                }
+            }
+            return Err("the tokens' hashes do not split into the pages".into());
+        }
+        let slots_of = |at: usize| &slots[at * per_page..(at + 1) * per_page];
+
+        // Persist to backing store if one is configured (copying outside lock).
+        let store_blobs: Vec<(Key, Vec<u8>)> = if self.store.is_some() {
+            let inner = self.inner.lock().unwrap();
+            let slab = inner.slab.as_ref().ok_or("RDMA slab missing")?;
+            res.keys[res.from..]
+                .iter()
+                .zip(&res.allocs)
+                .enumerate()
+                .map(|(at, (key, &(off, len)))| {
+                    (*key, encode(&meta, slots_of(at), &slab.buf[off..off + len]))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(store) = &self.store {
+            store
+                .put(&store_blobs)
+                .map_err(|e| format!("keeping RDMA pages in the pool's store: {e}"))?;
+        }
+
+        let meta_arc = Arc::new(meta);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for (at, (key, (off, len))) in res.keys[res.from..]
+                .iter()
+                .zip(res.allocs.into_iter())
+                .enumerate()
+            {
+                if inner.is_pinned(key) && inner.pages.contains_key(key) {
+                    if let Some(slab) = inner.slab.as_mut() {
+                        slab.free(off, len);
+                    }
+                    inner.touch(key);
+                    continue;
+                }
+                inner.remove(key);
+                inner.clock += 1;
+                let used = inner.clock;
+                inner.bytes += len;
+                inner.order.insert(used, *key);
+                inner.pages.insert(
+                    *key,
+                    Page {
+                        storage: PageStorage::Slab { offset: off, len },
+                        meta: meta_arc.clone(),
+                        slots: slots_of(at).to_vec(),
+                        used,
+                    },
+                );
+            }
+        }
+
+        if let Some(last) = res.keys.last() {
+            let held: HashSet<Key> = self.keys().into_iter().collect();
+            let blob = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.runs.insert(*last, res.keys.clone());
+                inner
+                    .runs
+                    .retain(|_, run| run.iter().all(|key| held.contains(key)));
+                encode_runs(inner.runs.values())
+            };
+            if let Some(store) = &self.store {
+                store
+                    .put(&[(RUNS, blob)])
+                    .map_err(|e| format!("keeping the pool's runs in its store: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquires a pinned-DRAM read lease for `keys[from..]`, preventing LRU
+    /// eviction of those slab spans until [`Self::rdma_release_get`] is called.
+    pub fn rdma_locate_get(&self, keys: &[Key], from: usize) -> Result<RdmaReadLease, String> {
+        let want = keys.get(from..).ok_or("past the run")?;
+        // Promote any cold backing-store pages into memory first.
+        let missing: Vec<Key> = {
+            let inner = self.inner.lock().unwrap();
+            if inner.slab.is_none() {
+                return Err("RDMA is not enabled on this pool".into());
+            }
+            want.iter()
+                .filter(|k| !inner.pages.contains_key(*k))
+                .copied()
+                .collect()
+        };
+        let mut stored: HashMap<Key, Vec<u8>> = match (&self.store, missing.is_empty()) {
+            (Some(store), false) => missing
+                .iter()
+                .zip(store.get(&missing))
+                .filter_map(|(key, blob)| Some((*key, blob?)))
+                .collect(),
+            _ => HashMap::new(),
+        };
+
+        let protected: HashSet<Key> = want.iter().copied().collect();
+        let mut inner = self.inner.lock().unwrap();
+        for (at, key) in want.iter().enumerate() {
+            if !inner.pages.contains_key(key) {
+                let (page_meta, page_slots, bytes) = stored
+                    .remove(key)
+                    .as_deref()
+                    .and_then(decode)
+                    .ok_or_else(|| format!("page {} of the run is not here", from + at))?;
+                let off = inner
+                    .alloc_slab_with_evict(bytes.len(), &protected)
+                    .ok_or("pool RDMA slab full while promoting store page")?;
+                inner.slab.as_mut().unwrap().buf[off..off + bytes.len()].copy_from_slice(&bytes);
+                inner.clock += 1;
+                let used = inner.clock;
+                let len = bytes.len();
+                inner.bytes += len;
+                inner.order.insert(used, *key);
+                inner.pages.insert(
+                    *key,
+                    Page {
+                        storage: PageStorage::Slab { offset: off, len },
+                        meta: Arc::new(page_meta),
+                        slots: page_slots,
+                        used,
+                    },
+                );
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(want.len());
+        let mut page_bytes: Option<usize> = None;
+        let mut meta: Option<Arc<Vec<u8>>> = None;
+        let mut slots: Option<Vec<Key>> = Some(Vec::new());
+        for (at, key) in want.iter().enumerate() {
+            let page = inner
+                .pages
+                .get(key)
+                .ok_or_else(|| format!("page {} of the run is not here", from + at))?;
+            let PageStorage::Slab { offset, len } = page.storage else {
+                return Err("page is not resident in RDMA slab".into());
+            };
+            match page_bytes {
+                Some(pb) if pb != len => {
+                    return Err("the run's pages have mismatched byte lengths".into());
+                }
+                Some(_) => {}
+                None => page_bytes = Some(len),
+            }
+            match &meta {
+                Some(m) if **m != *page.meta => {
+                    return Err("the run's pages are laid out differently".into());
+                }
+                Some(_) => {}
+                None => meta = Some(page.meta.clone()),
+            }
+            match (&mut slots, page.slots.is_empty()) {
+                (Some(all), false) => all.extend_from_slice(&page.slots),
+                _ => slots = None,
+            }
+            offsets.push(offset as u64);
+        }
+
+        for key in want {
+            inner.touch(key);
+            *inner.pinned_counts.entry(*key).or_insert(0) += 1;
+        }
+        inner.next_handle_id += 1;
+        let lease_id = inner.next_handle_id;
+        inner.read_leases.insert(lease_id, want.to_vec());
+        let info = inner.slab.as_ref().unwrap().info();
+        Ok(RdmaReadLease {
+            lease_id,
+            base_addr: info.base_addr,
+            page_bytes: page_bytes.unwrap_or(0) as u64,
+            offsets,
+            meta: meta.map(|m| (*m).clone()).unwrap_or_default(),
+            slots: slots.unwrap_or_default(),
+            agent_metadata: info.agent_metadata,
+        })
+    }
+
+    /// Releases a pinned-DRAM read lease once the 1-sided RDMA `READ` finishes.
+    pub fn rdma_release_get(&self, lease_id: u64) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(keys) = inner.read_leases.remove(&lease_id) {
+            for key in keys {
+                if let Some(count) = inner.pinned_counts.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inner.pinned_counts.remove(&key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps `pages`, those of `keys[from..]`, as [`Self::put`],
     /// and the run `keys` (from token 0) whole: one of
     /// [`Self::runs`] while every page of it is here.
@@ -234,33 +697,46 @@ impl Pool {
             if bytes.len() > self.capacity {
                 continue;
             }
-            // Room is not made from the pages this put keeps.
-            while inner.bytes + bytes.len() > self.capacity {
-                let going = inner
-                    .order
-                    .values()
-                    .find(|key| !sent.contains(*key))
-                    .copied();
-                match going {
-                    Some(going) => inner.remove(&going),
-                    None => break,
+            let storage = if inner.slab.is_some() {
+                match inner.alloc_slab_with_evict(bytes.len(), &sent) {
+                    Some(offset) => {
+                        inner.slab.as_mut().unwrap().buf[offset..offset + bytes.len()]
+                            .copy_from_slice(bytes);
+                        PageStorage::Slab {
+                            offset,
+                            len: bytes.len(),
+                        }
+                    }
+                    None => {
+                        if self.store.is_none() {
+                            return Err("this pool holds no more than the pages it was sent".into());
+                        }
+                        continue;
+                    }
                 }
-            }
-            if inner.bytes + bytes.len() > self.capacity {
-                if self.store.is_none() {
-                    return Err("this pool holds no more than the pages it was sent".into());
+            } else {
+                // Room is not made from the pages this put keeps.
+                while inner.bytes + bytes.len() > self.capacity {
+                    if !inner.evict_one_unpinned(&sent) {
+                        break;
+                    }
                 }
-                continue;
-            }
+                if inner.bytes + bytes.len() > self.capacity {
+                    if self.store.is_none() {
+                        return Err("this pool holds no more than the pages it was sent".into());
+                    }
+                    continue;
+                }
+                PageStorage::Heap(bytes.to_vec())
+            };
             inner.clock += 1;
             let used = inner.clock;
-            let buf = bytes.to_vec();
-            inner.bytes += buf.len();
+            inner.bytes += storage.len();
             inner.order.insert(used, *key);
             inner.pages.insert(
                 *key,
                 Page {
-                    bytes: buf,
+                    storage,
                     meta: meta.clone(),
                     slots: slots_of(at).to_vec(),
                     used,
@@ -308,7 +784,7 @@ impl Pool {
                     Some(_) => {}
                     None => meta = Some(page.meta.clone()),
                 }
-                data.extend_from_slice(&page.bytes);
+                data.extend_from_slice(inner.page_bytes(page));
             } else {
                 let (page_meta, page_slots, bytes) = stored
                     .remove(key)
@@ -390,6 +866,36 @@ impl Source for Pool {
                 .await
                 .map_err(|e| e.to_string())?
         })
+    }
+
+    fn rdma_info(&self) -> Option<RdmaPoolInfo> {
+        Pool::rdma_info(self)
+    }
+
+    fn rdma_reserve_put(
+        &self,
+        keys: Vec<Key>,
+        from: u32,
+        page_bytes: u64,
+    ) -> Result<RdmaReservation, String> {
+        Pool::rdma_reserve_put(self, keys, from as usize, page_bytes as usize)
+    }
+
+    fn rdma_commit_put(
+        &self,
+        reservation_id: u64,
+        meta: Vec<u8>,
+        slots: Vec<Key>,
+    ) -> Result<(), String> {
+        Pool::rdma_commit_put(self, reservation_id, meta, slots)
+    }
+
+    fn rdma_locate_get(&self, keys: Vec<Key>, from: u32) -> Result<RdmaReadLease, String> {
+        Pool::rdma_locate_get(self, &keys, from as usize)
+    }
+
+    fn rdma_release_get(&self, lease_id: u64) -> Result<(), String> {
+        Pool::rdma_release_get(self, lease_id)
     }
 }
 
@@ -533,5 +1039,52 @@ mod tests {
         let got = pool.get(&keys, 0).unwrap();
         assert_eq!(got.count, 2);
         assert!(got.slots.is_empty(), "half a run's hashes name nothing");
+    }
+
+    #[test]
+    fn rdma_slab_reserve_commit_locate_pin_eviction_and_tcp_interop() {
+        let pool = Pool::new(24).with_rdma_slab(b"mock-nixl-agent-md".to_vec());
+        let info = pool.rdma_info().expect("rdma slab advertised");
+        assert_eq!(info.len, 24);
+        assert_eq!(info.agent_metadata, b"mock-nixl-agent-md");
+
+        let k1 = [[1u8; 32], [2u8; 32]];
+        let res = pool.rdma_reserve_put(k1.to_vec(), 0, 8).unwrap();
+        assert_eq!(res.offsets.len(), 2);
+        #[allow(unsafe_code)]
+        // SAFETY: `res.offsets` were just reserved inside the live `pool`'s fixed-size
+        // RDMA slab and are exclusively owned by this reservation until `rdma_commit_put`.
+        unsafe {
+            let p0 = (res.base_addr + res.offsets[0]) as *mut u8;
+            let p1 = (res.base_addr + res.offsets[1]) as *mut u8;
+            std::ptr::copy_nonoverlapping([0x11u8; 8].as_ptr(), p0, 8);
+            std::ptr::copy_nonoverlapping([0x22u8; 8].as_ptr(), p1, 8);
+        }
+        pool.rdma_commit_put(res.reservation_id, b"layout".to_vec(), Vec::new())
+            .unwrap();
+        assert_eq!(pool.bytes(), 16);
+
+        // Interop: pages committed via 1-sided RDMA are immediately readable via TCP `get`.
+        let via_get = pool.get(&k1, 0).unwrap();
+        assert_eq!(via_get.data, [[0x11u8; 8], [0x22u8; 8]].concat());
+
+        // Pin k1 via RDMA read lease: evicting k1 must be blocked while leased!
+        let lease = pool.rdma_locate_get(&k1, 0).unwrap();
+        assert_eq!(lease.page_bytes, 8);
+        assert_eq!(lease.offsets.len(), 2);
+        assert!(
+            pool.rdma_reserve_put(vec![[3u8; 32], [4u8; 32]], 0, 8)
+                .is_err(),
+            "pinned pages must not be evicted while RDMA read lease is active"
+        );
+
+        // Release lease -> LRU eviction + slab coalescing frees space for new pages!
+        pool.rdma_release_get(lease.lease_id).unwrap();
+        let res2 = pool
+            .rdma_reserve_put(vec![[3u8; 32], [4u8; 32]], 0, 8)
+            .unwrap();
+        pool.rdma_commit_put(res2.reservation_id, b"layout".to_vec(), Vec::new())
+            .unwrap();
+        assert!(pool.rdma_locate_get(&[[3u8; 32], [4u8; 32]], 0).is_ok());
     }
 }
