@@ -237,14 +237,11 @@ impl Shell {
         if moves.is_empty() {
             return Ok(());
         }
-        let cursors = moves
-            .iter()
-            .map(|&(src, dst)| (dst, self.frozen_ahead.get(&src).copied()))
-            .collect::<Vec<_>>();
         self.pools
             .copy_shape(frame, crate::store::layout::FIXED, moves)?;
-        for (dst, ahead) in cursors {
-            match ahead {
+        // Follow the blits' move order: a later source can be an earlier destination.
+        for &(src, dst) in moves {
+            match self.frozen_ahead.get(&src).copied() {
                 Some(at) => self.frozen_ahead.insert(dst, at),
                 None => self.frozen_ahead.remove(&dst),
             };
