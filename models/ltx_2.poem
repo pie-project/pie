@@ -1,9 +1,36 @@
 # LTX-2.5, an audio-video diffusion transformer, with its Gemma 4 text
 # encoder and its VAE decoder; and a miniature of its transformer alone.
 
+load(
+    "//lib/dit.poem",
+    "adaln_order",
+    "attend",
+    "biased_linear",
+    "chunks",
+    "embedder",
+    "read_biased",
+    "reordered",
+)
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "copy",
+    "gate_sigmoid_mul_heads",
+    "gated_residual_add",
+    _modulate = "modulate",
+    "residual_add",
+)
+load("//lib/mlp.poem", "gating", "glu")
+load(
+    "//lib/norm.poem",
+    "layernorm_no_scale",
+    "rmsnorm",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "standardize",
+)
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "adaln_order", "attend", "biased_linear", "chunks", "embedder", "read_biased", "reordered")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -151,19 +178,19 @@ def block(d, banks):
         ac = modulate(actx, ma.prompt_ss, acg.lanes)
         hv = norm_modulate(xv, mv.m.msa_ss, vg.lanes)
         ov = self_attention(hv, s.video.self_attn, d.rope_dims, vg)
-        xv = ops.elemwise.gated_residual_add(xv, mv.m.msa_gate, ov, vg.lanes)
+        xv = gated_residual_add(xv, mv.m.msa_gate, ov, vg.lanes)
 
         ha = norm_modulate(xa, ma.m.msa_ss, ag.lanes)
         oa = self_attention(ha, s.audio.self_attn, d.audio_rope_dims, ag)
-        xa = ops.elemwise.gated_residual_add(xa, ma.m.msa_gate, oa, ag.lanes)
+        xa = gated_residual_add(xa, ma.m.msa_gate, oa, ag.lanes)
 
         hv = norm_modulate(xv, mv.m.q_ss, vg.lanes)
         ov = cross_attention(hv, c, s.video.cross, None, vg, cg)
-        xv = ops.elemwise.gated_residual_add(xv, mv.m.q_gate, ov, vg.lanes)
+        xv = gated_residual_add(xv, mv.m.q_gate, ov, vg.lanes)
 
         ha = norm_modulate(xa, ma.m.q_ss, ag.lanes)
         oa = cross_attention(ha, ac, s.audio.cross, None, ag, acg)
-        xa = ops.elemwise.gated_residual_add(xa, ma.m.q_gate, oa, ag.lanes)
+        xa = gated_residual_add(xa, ma.m.q_gate, oa, ag.lanes)
 
         nv = rms(xv)
         na = rms(xa)
@@ -172,12 +199,12 @@ def block(d, banks):
         q_in = modulate(nv, mv.av.a2v_ss, vg.lanes)
         kv_in = modulate(na, ma.av.a2v_ss, ag.lanes)
         o = cross_attention(q_in, kv_in, s.a2v, (v_time, ag.positions, av_dims), vg, ag)
-        xv = ops.elemwise.gated_residual_add(xv, mv.av_gate, o, vg.lanes)
+        xv = gated_residual_add(xv, mv.av_gate, o, vg.lanes)
 
         q_in = modulate(na, ma.av.v2a_ss, ag.lanes)
         kv_in = modulate(nv, mv.av.v2a_ss, vg.lanes)
         o = cross_attention(q_in, kv_in, s.v2a, (ag.positions, v_time, av_dims), ag, vg)
-        xa = ops.elemwise.gated_residual_add(xa, ma.av_gate, o, ag.lanes)
+        xa = gated_residual_add(xa, ma.av_gate, o, ag.lanes)
 
         xv = ff_sublayer(xv, s.video.ffn, mv.m.mlp_ss, mv.m.mlp_gate, vg.lanes)
         xa = ff_sublayer(xa, s.audio.ffn, ma.m.mlp_ss, ma.m.mlp_gate, ag.lanes)
@@ -276,10 +303,10 @@ def text_layer(l, banks, kv):
         pages = arm.kv(s.kv)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
         o = ops.attn.paged(q, plans[0 if a.window else 1], pages, a.window, a.head_dim, a.kv_heads, 1.0)
-        y = ops.elemwise.residual_add(rmsnorm(s.o(o), s.post_attn_norm, g.eps), y)
+        y = residual_add(rmsnorm(s.o(o), s.post_attn_norm, g.eps), y)
         h = rmsnorm(y, s.pre_ffw_norm, g.eps)
-        f = s.down(ops.linear.glu(s.gate(h), gating.geglu_tanh(), up = s.up(h)))
-        y = ops.elemwise.residual_add(rmsnorm(f, s.post_ffw_norm, g.eps), y)
+        f = s.down(glu(s.gate(h), gating.geglu_tanh(), up = s.up(h)))
+        y = residual_add(rmsnorm(f, s.post_ffw_norm, g.eps), y)
         return ops.elemwise.scale(s.scalar, y)
     return module(s, layer_fwd)
 
@@ -620,11 +647,11 @@ def text(arm, te):
     y, states = arm.fold_layers(te.layers, (y, [rms(y)]), step)
     states = states + [rms(rmsnorm(y, te.final_norm, g.eps))]
     x = ops.gather.concat_cols(states)
-    out = [ops.elemwise.add_bias(p.linear.bias, ops.elemwise.mul_scalar(p.rescale, p.linear.w(x))) for p in te.proj]
+    out = [add_bias(p.linear.bias, ops.elemwise.mul_scalar(p.rescale, p.linear.w(x))) for p in te.proj]
     output("hidden", ops.gather.concat_cols(out))
 
 def modulate(x, scale_shift, lanes):
-    return ops.elemwise.modulate(x, scale_shift, lanes, "scale_shift")
+    return _modulate(x, scale_shift, lanes, "scale_shift")
 
 def norm_modulate(x, scale_shift, lanes):
     return modulate(rms(x), scale_shift, lanes)
@@ -645,7 +672,7 @@ def stream_mods(heads, t, m):
     proj9, hidden = heads.adaln(sin)
     av_ss, _ = heads.av_ss(sin)
     av_gate, _ = heads.av_gate(sin)
-    head = ops.elemwise.add_bias(heads.head_table, heads.head_proj(hidden))
+    head = add_bias(heads.head_table, heads.head_proj(hidden))
     return struct(proj9 = proj9, av_ss = av_ss, av_gate = av_gate, head = head)
 
 def qk_norm(x, gain):
@@ -656,7 +683,7 @@ def turn(x, positions, dims, head_dim):
 
 def gate_out(o, h, a):
     logits = a.gate(h)
-    gated = ops.elemwise.gate_sigmoid_mul_heads(o, logits, a.head_dim, GATE_SCALE)
+    gated = gate_sigmoid_mul_heads(o, logits, a.head_dim, GATE_SCALE)
     return a.out(gated)
 
 def self_attention(h, a, dims, g):
@@ -679,10 +706,10 @@ def cross_attention(h, ctx, a, rope, qg, kg):
 
 def ff_sublayer(x, ff, ss, gate, lanes):
     h = norm_modulate(x, ss, lanes)
-    return ops.elemwise.gated_residual_add(x, gate, ff(h), lanes)
+    return gated_residual_add(x, gate, ff(h), lanes)
 
 def table_add(table, v):
-    return ops.elemwise.add_bias(table, ops.elemwise.copy(v))
+    return add_bias(table, copy(v))
 
 def block_mods(side, s, prompt, dim):
     m = adaln_block(table_add(side.table, s.proj9), dim)
@@ -693,8 +720,8 @@ def block_mods(side, s, prompt, dim):
 
 def causal_mid(index, k, start, end):
     """Twice the midpoint of latent index `i`'s causal span `[max(k·i + 1 - k, 0), k·(i + 1) + 1 - k)`."""
-    first = ops.elemwise.clamp(ops.elemwise.add_bias(start, ops.elemwise.mul_scalar(float(k), ops.elemwise.copy(index))), 0.0, 3.0e38)
-    last = ops.elemwise.add_bias(end, ops.elemwise.mul_scalar(float(k), ops.elemwise.copy(index)))
+    first = clamp(add_bias(start, ops.elemwise.mul_scalar(float(k), copy(index))), 0.0, 3.0e38)
+    last = add_bias(end, ops.elemwise.mul_scalar(float(k), copy(index)))
     return ops.elemwise.add(first, last)
 
 def video_positions(rows, m):
@@ -708,9 +735,9 @@ def video_positions(rows, m):
     span = causal_mid(t, VAE_TEMPORAL_COMPRESSION, c.video_start, c.video_end)
     fps = ops.gather.gather_rows(rows.input("fps", dtype.f32, "lane", 1), rows.request_of_token())
     t = ops.elemwise.mul_scalar(f32(0.5 * HALF_PI * 2.0 / ROPE_BASE_T), ops.elemwise.div(span, fps))
-    t = ops.elemwise.add_bias(c.minus_half_pi, t)
+    t = add_bias(c.minus_half_pi, t)
     scale = f32(HALF_PI * 2.0 * float(VAE_SPATIAL_COMPRESSION) / ROPE_BASE_HW)
-    hw = ops.elemwise.add_bias(c.hw_bias, ops.elemwise.mul_scalar(scale, hw))
+    hw = add_bias(c.hw_bias, ops.elemwise.mul_scalar(scale, hw))
     return merge([stated, ops.gather.concat_cols([t, hw])])
 
 def audio_positions(rows, m):
@@ -722,7 +749,7 @@ def audio_positions(rows, m):
     c = m.rope
     span = causal_mid(f, AUDIO_COMPRESSION, c.audio_start, c.audio_end)
     t = ops.elemwise.mul_scalar(f32(0.5 * AUDIO_HOP_SECONDS * HALF_PI * 2.0 / ROPE_BASE_T), span)
-    return merge([stated, ops.elemwise.add_bias(c.minus_half_pi, t)])
+    return merge([stated, add_bias(c.minus_half_pi, t)])
 
 def patched(rows, d):
     latents = rows.input("latents", dtype.bf16, "voxel", d.channels)
@@ -775,7 +802,7 @@ def denoise(arm, m):
     xv, xa = arm.fold_layers(dit.blocks, (xv, xa), step)
 
     def head(x, s, mods, g):
-        h = ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(x, NORM_EPS), mods.head, g.lanes, "scale_shift")
+        h = _modulate(layernorm_no_scale(x, NORM_EPS), mods.head, g.lanes, "scale_shift")
         return s.proj_out(h)
 
     vv = head(xv, dit.video, mods_v, vg)
@@ -792,7 +819,7 @@ def text_positions(arm, m, j):
     given = switch_is("positions", "given")
     stated = arm.on(given).input("text_positions", dtype.f32, "row", 1)
     t = ops.elemwise.mul_scalar(f32(HALF_PI * 2.0 / CONN_ROPE_BASE), j.on(~given))
-    return merge([stated, ops.elemwise.add_bias(m.rope.minus_half_pi, t)])
+    return merge([stated, add_bias(m.rope.minus_half_pi, t)])
 
 def connect(arm, conn, side, m):
     """`conn` over its `side` of the text reading's rows: each row past the
@@ -801,22 +828,22 @@ def connect(arm, conn, side, m):
     d = m.dims
     j, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(PATCH), arm.positions(), 0), 1)
     g = struct(
-        positions = text_positions(arm, m, ops.elemwise.copy(j)),
+        positions = text_positions(arm, m, copy(j)),
         perm = arm.row_permutation(),
         csr = arm.lane_indptr(),
     )
     length = ops.gather.gather_rows(arm.input("length", dtype.f32, "lane", 1), arm.request_of_token())
-    pad = ops.elemwise.add_bias(m.rope.one, ops.elemwise.add(j, ops.elemwise.mul_scalar(-1.0, length)))
-    pad = ops.elemwise.clamp(pad, 0.0, 1.0)
+    pad = add_bias(m.rope.one, ops.elemwise.add(j, ops.elemwise.mul_scalar(-1.0, length)))
+    pad = clamp(pad, 0.0, 1.0)
     x = arm.input("context", dtype.bf16, "row", d.cross_dim + d.audio_cross_dim, rows = TEXT_LEN)
     x = ops.gather.split_rows(x, d.cross_dim)[side]
-    h = ops.elemwise.residual_add(ops.gather.embed_weighted(arm.positions(), pad, conn.registers, TEXT_LEN), x)
+    h = residual_add(ops.gather.embed_weighted(arm.positions(), pad, conn.registers, TEXT_LEN), x)
 
     def step(l, b, h):
         n = rms(h)
         o = self_attention(n, b.attn, conn.rope_dims, g)
-        h = ops.elemwise.residual_add(o, h)
-        return ops.elemwise.residual_add(b.ffn(rms(h)), h)
+        h = residual_add(o, h)
+        return residual_add(b.ffn(rms(h)), h)
 
     return arm.fold_layers(conn.blocks, h, step)
 
@@ -829,9 +856,9 @@ def norm_silu(x):
 
 def vae_decode(arm, vae):
     g = arm.grid()
-    z = ops.elemwise.copy(arm.input("latents", dtype.bf16, "voxel", vae.z))
-    z = ops.elemwise.standardize(z, vae.zero, vae.latents_std)
-    z = ops.elemwise.add_bias(vae.latents_mean, z)
+    z = copy(arm.input("latents", dtype.bf16, "voxel", vae.z))
+    z = standardize(z, vae.zero, vae.latents_std)
+    z = add_bias(vae.latents_mean, z)
 
     x, _ = vconv(z, g, vae.conv_in)
     for r in vae.mid:

@@ -17,6 +17,10 @@ fn traced(forward: &str) -> poem_ir::Trace {
 /// Llama 3's forward with its dispatch written by hand, its attention plans
 /// made after the embedding rather than before it.
 const PLANS_LATER: &str = r#"
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "rmsnorm")
+
 def forward(m, inputs):
     mask = inputs.mask()
     positions = inputs.positions()
@@ -32,17 +36,17 @@ def forward(m, inputs):
     routes = inputs.adapter_routes()
 
     def block(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
+        x = rmsnorm(y, w.attn_norm, m.eps)
         o = attention_by_hand(x, inputs, m, plan, mask, positions, scaling, w)
         adapted = fact.has(fact.Adapter)
         o = ops.linear.lora_correct(x.on(adapted), w.lora_a, w.lora_b, routes, o.on(adapted))
-        y = ops.elemwise.residual_add(o, y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
-        f = ops.linear.matmul(ops.linear.glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
-        return ops.elemwise.residual_add(f, y)
+        y = residual_add(o, y)
+        x = rmsnorm(y, w.mlp_norm, m.eps)
+        f = ops.linear.matmul(glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
+        return residual_add(f, y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
+    x = rmsnorm(y, m.final_norm, m.eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     logits = ops.linear.lm_head(x, m.head)
     draft_self(logits)
@@ -79,8 +83,8 @@ fn a_trace_is_the_same_whatever_order_it_was_recorded_in() {
 
     // The final norm at another epsilon is another computation.
     let unlike = traced(&PLANS_LATER.replace(
-        "x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)",
-        "x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps * 2.0)",
+        "x = rmsnorm(y, m.final_norm, m.eps)",
+        "x = rmsnorm(y, m.final_norm, m.eps * 2.0)",
     ));
     let why = canon::difference(&stock, &unlike).expect("a changed op is a changed trace");
     assert!(

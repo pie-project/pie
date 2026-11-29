@@ -79,7 +79,7 @@ fn a_misused_op_is_an_error_at_the_scripts_line() {
     let forward = r#"
 def forward(m, inputs):
     x = ops.gather.embed(inputs.tokens(), m.embed, 16)
-    y = ops.elemwise.residual_add(x.on(fact.drafts()), x.on(~fact.drafts()))
+    y = ops.elemwise.add(x.on(fact.drafts()), x.on(~fact.drafts()))
     return ops.linear.lm_head(y, m.head)
 "#;
     let why = package(MODEL, forward)

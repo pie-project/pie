@@ -1,7 +1,173 @@
 # Manifold hyper-connections (mHC): multi-stream residual mixing, folding,
-# collapse, and lookahead expert route prediction.
+# collapse, injection, and lookahead expert route prediction — expressed purely
+# over 1:1 IR primitives.
 
 load("//lib/norm.poem", "rmsnorm")
+
+def hc_expand(x, streams):
+    """Repeats `x` across `streams` concatenated residual streams."""
+    return ops.gather.concat_cols([x for _ in range(streams)])
+
+def hc_rmsnorm_f32(streams, eps):
+    """Row-wise unscaled RMSNorm returning F32 (for hyper-connection gate input)."""
+    xf = ops.elemwise.cast(streams, dtype.f32)
+    sq = ops.elemwise.mul(xf, xf)
+    ss = ops.elemwise.reduce_sum_row(sq)
+    inv_w = ops.elemwise.fill_any(ss) if streams.is_pattern() else ops.elemwise.fill(ss, 1.0 / streams.width())
+    ms = ops.elemwise.mul(ss, inv_w)
+    eps_v = ops.elemwise.fill(ss, eps)
+    r = ops.elemwise.rsqrt(ops.elemwise.add(ms, eps_v))
+    return ops.elemwise.mul(xf, r)
+
+def hc_project(normed, dynamic, stream_count):
+    """Dynamic F32 projection from `stream_count` normed streams to mix logits."""
+    mix_hc = 2 * stream_count + stream_count * stream_count
+    out_dim = dynamic.shape[0]
+    if out_dim != mix_hc and out_dim != 2 * stream_count and out_dim != stream_count:
+        fail("hc_project: `{}` lands {} rows; expected {}, {}, or {}".format(
+            dynamic.name, out_dim, mix_hc, 2 * stream_count, stream_count,
+        ))
+    return ops.linear.matmul_f32(normed, dynamic)
+
+def _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn, comb):
+    m = stream_count
+    h = streams.width() // m
+    zero_s = ops.elemwise.fill(normed, 0.0)
+    scale_row = ops.elemwise.add(zero_s, ops.elemwise.weight_val(normed, scale))
+    zero_b = ops.elemwise.fill(normed, 0.0)
+    base_row = ops.elemwise.add(zero_b, ops.elemwise.weight_val(normed, base))
+    idx0 = ops.elemwise.fill(normed, 0.0)
+    s0 = ops.elemwise.peer(scale_row, idx0)
+    idx1 = ops.elemwise.fill(normed, 1.0)
+    s1 = ops.elemwise.peer(scale_row, idx1)
+    pre_idx = ops.elemwise.iota(normed, m)
+    m_f = ops.elemwise.fill(normed, m)
+    post_idx = ops.elemwise.add(pre_idx, m_f)
+    pre_m = ops.elemwise.peer(normed, pre_idx)
+    pre_scaled = ops.elemwise.mul(pre_m, s0)
+    pre_b = ops.elemwise.peer(base_row, pre_idx)
+    pre_logits = ops.elemwise.add(pre_scaled, pre_b)
+    pre_sig = ops.elemwise.sigmoid(pre_logits)
+    eps_v = ops.elemwise.fill(normed, gate_eps)
+    pre = ops.elemwise.add(pre_sig, eps_v)
+    post_m = ops.elemwise.peer(normed, post_idx)
+    post_scaled_m = ops.elemwise.mul(post_m, s1)
+    post_b = ops.elemwise.peer(base_row, post_idx)
+    post_logits = ops.elemwise.add(post_scaled_m, post_b)
+    post_sig = ops.elemwise.sigmoid(post_logits)
+    alpha_v = ops.elemwise.fill(normed, alpha)
+    post_scaled = ops.elemwise.mul(post_sig, alpha_v)
+    mm_idx = ops.elemwise.iota(normed, m * m)
+    col_j = ops.elemwise.mod(mm_idx, m_f)
+    if not comb:
+        post_mix = ops.elemwise.add(post_scaled, eps_v)
+        row_i = ops.elemwise.floor(ops.elemwise.div(mm_idx, m_f))
+        comb_mix = ops.elemwise.eq(row_i, col_j)
+    else:
+        idx2 = ops.elemwise.fill(normed, 2.0)
+        s2 = ops.elemwise.peer(scale_row, idx2)
+        two_m = ops.elemwise.fill(normed, 2 * m)
+        comb_idx = ops.elemwise.add(mm_idx, two_m)
+        comb_m = ops.elemwise.peer(normed, comb_idx)
+        comb_scaled = ops.elemwise.mul(comb_m, s2)
+        comb_b = ops.elemwise.peer(base_row, comb_idx)
+        comb_logits = ops.elemwise.add(comb_scaled, comb_b)
+        rmax = ops.elemwise.reduce_max_head(comb_logits, m)
+        ce = ops.elemwise.exp(ops.elemwise.sub(comb_logits, rmax))
+        rsum = ops.elemwise.reduce_sum_head(ce, m)
+        c = ops.elemwise.add(ops.elemwise.div(ce, rsum), eps_v)
+
+        def col_norm(cur):
+            cs = ops.elemwise.reduce_sum_stride(cur, m)
+            cs_eps = ops.elemwise.add(cs, eps_v)
+            cs_rep = ops.elemwise.peer(cs_eps, col_j)
+            return ops.elemwise.div(cur, cs_rep)
+
+        def row_norm(cur):
+            rs = ops.elemwise.reduce_sum_head(cur, m)
+            rs_eps = ops.elemwise.add(rs, eps_v)
+            return ops.elemwise.div(cur, rs_eps)
+
+        c = col_norm(c)
+        iters = sinkhorn if sinkhorn > 1 else 1
+        for _ in range(1, iters):
+            c = row_norm(c)
+            c = col_norm(c)
+        post_mix = post_scaled
+        comb_mix = c
+    sf = ops.elemwise.cast(streams, dtype.f32)
+    weighted = ops.elemwise.mul(sf, pre)
+    summed = ops.elemwise.reduce_sum_stride(weighted, h)
+    x = ops.elemwise.cast(summed, streams.dtype())
+    return (x, post_mix, comb_mix)
+
+def hc_gates(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn):
+    """Manifold hyper-connection Sinkhorn gates returning `(x, post_mix, comb_mix)`."""
+    return _hc_gates_inner(normed, streams, scale, base, stream_count, gate_eps, alpha, sinkhorn, True)
+
+def hc_gates_independent(mixes, streams, scale, base, stream_count, gate_eps, alpha):
+    """Independent hyper-connection gates (identity combine matrix)."""
+    return _hc_gates_inner(mixes, streams, scale, base, stream_count, gate_eps, alpha, 0, False)
+
+def hc_collapse(mixes, streams, scale, base, stream_count, hc_eps):
+    """Collapses `stream_count` streams back into one hidden row."""
+    h = streams.width() // stream_count
+    s_w = ops.elemwise.weight_val(mixes, scale)
+    b_w = ops.elemwise.weight_val(mixes, base)
+    logits = ops.elemwise.add(ops.elemwise.mul(mixes, s_w), b_w)
+    sig = ops.elemwise.sigmoid(logits)
+    eps_v = ops.elemwise.fill(logits, hc_eps)
+    g = ops.elemwise.add(sig, eps_v)
+    sf = ops.elemwise.cast(streams, dtype.f32)
+    weighted = ops.elemwise.mul(sf, g)
+    summed = ops.elemwise.reduce_sum_stride(weighted, h)
+    return ops.elemwise.cast(summed, streams.dtype())
+
+def hc_fold(x, streams, post_mix, comb_mix):
+    """Folds sublayer output `x` back into `streams` via `post_mix` and `comb_mix`."""
+    h = x.width()
+    total = streams.width()
+    m = total // h
+    xf = ops.elemwise.cast(x, dtype.f32)
+    sf = ops.elemwise.cast(streams, dtype.f32)
+    cols = ops.elemwise.iota(streams, total)
+    h_v = ops.elemwise.fill(streams, h)
+    j = ops.elemwise.floor(ops.elemwise.div(cols, h_v))
+    k = ops.elemwise.mod(cols, h_v)
+    acc = ops.elemwise.mul(ops.elemwise.peer(post_mix, j), ops.elemwise.peer(xf, k))
+    for i in range(m):
+        c_off = ops.elemwise.fill(streams, i * m)
+        c_idx = ops.elemwise.add(c_off, j)
+        s_off = ops.elemwise.fill(streams, i * h)
+        s_idx = ops.elemwise.add(s_off, k)
+        term = ops.elemwise.mul(ops.elemwise.peer(comb_mix, c_idx), ops.elemwise.peer(sf, s_idx))
+        acc = ops.elemwise.add(acc, term)
+    return ops.elemwise.cast(acc, streams.dtype())
+
+def hc_mix(gates, normed, streams):
+    """Weighted average of `streams` normed streams gated by `sigmoid(gates)`."""
+    h = normed.width() // streams
+    gf = ops.elemwise.cast(gates, dtype.f32)
+    g = ops.elemwise.sigmoid(gf)
+    nf = ops.elemwise.cast(normed, dtype.f32)
+    w = ops.elemwise.mul(nf, g)
+    s = ops.elemwise.reduce_sum_stride(w, h)
+    inv_m = ops.elemwise.fill(s, 1.0 / streams)
+    return ops.elemwise.cast(ops.elemwise.mul(s, inv_m), normed.dtype())
+
+def hc_inject(o, gates, streams, hyper):
+    """Injects sublayer output `o` into `streams`-wide `hyper` residual via `gates`."""
+    h = o.width()
+    total = h * streams
+    cols = ops.elemwise.iota(hyper, total)
+    h_fill = ops.elemwise.fill(hyper, h)
+    o_idx = ops.elemwise.mod(cols, h_fill)
+    o_rep = ops.elemwise.peer(o, o_idx)
+    inv_m = ops.elemwise.fill(gates, 1.0 / streams)
+    two = ops.elemwise.fill(gates, 2.0)
+    g = ops.elemwise.mul(ops.elemwise.sigmoid(ops.elemwise.mul(ops.elemwise.cast(gates, dtype.f32), inv_m)), two)
+    add_term = ops.elemwise.mul(ops.elemwise.cast(o_rep, dtype.f32), g)
+    return ops.elemwise.cast(ops.elemwise.add(ops.elemwise.cast(hyper, dtype.f32), add_term), hyper.dtype())
 
 def hyper(streams, norm_eps, gate_eps, alpha, sinkhorn, single_pass = False):
     """Hyper-connection stream geometry and Sinkhorn gate constants."""
@@ -26,14 +192,14 @@ def mix(streams, hidden, dynamic = True):
 def mixes(normed, mix, hy):
     """Per-row mixes of `normed` streams (dynamic projection or leading slice)."""
     if mix.dynamic != None:
-        return ops.elemwise.hc_project(normed, mix.dynamic, hy.streams)
+        return hc_project(normed, mix.dynamic, hy.streams)
     head, _ = ops.gather.split_rows(normed, mix.base.shape[0])
     return head
 
 def gate(streams, mix, hy):
     """Sublayer input read from `streams` plus `(post, combine)` fold mixes."""
-    normed = ops.elemwise.hc_rmsnorm_f32(streams, hy.norm_eps)
-    return ops.elemwise.hc_gates(
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
+    return hc_gates(
         mixes(normed, mix, hy),
         streams,
         mix.scale,
@@ -46,9 +212,9 @@ def gate(streams, mix, hy):
 
 def collapse(streams, head, hy):
     """Collapse `streams` back to one hidden row through `head`."""
-    normed = ops.elemwise.hc_rmsnorm_f32(streams, hy.norm_eps)
-    mixed = ops.elemwise.hc_project(normed, head.dynamic, hy.streams)
-    return ops.elemwise.hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
+    mixed = hc_project(normed, head.dynamic, hy.streams)
+    return hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
 
 PREDICT_K = 16
 

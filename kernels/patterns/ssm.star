@@ -1,5 +1,7 @@
 # Shared algebraic fusion patterns for State-Space Models (GDN / Mamba).
 
+load("//lib/ssm.poem", "gdn_gates")
+
 W = 64
 
 # ---------------------------------------------------------------------------
@@ -7,7 +9,7 @@ W = 64
 # ---------------------------------------------------------------------------
 def _pat_gdn_gates(p):
     p.free("width")
-    gates = ops.ssm.gdn_gates(
+    gates = gdn_gates(
         p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
     )
     p.export("gates", gates)
@@ -37,7 +39,7 @@ def _pat_gdn_step(p):
         p.u32("dilation"),
     )
     p.name("conv", conv)
-    gates = ops.ssm.gdn_gates(
+    gates = gdn_gates(
         p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
     )
     p.name("gates", gates)

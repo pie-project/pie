@@ -1,5 +1,14 @@
 # Shared algebraic fusion patterns for Attention, RoPE, MLA, Pool, and Indexers.
 
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse")
+load(
+    "//lib/norm.poem",
+    "rmsnorm",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+)
+
 W = 64
 
 # ---------------------------------------------------------------------------
@@ -34,15 +43,15 @@ def _pat_qkv(norms, rope):
             return
         eps = p.f32("eps")
         if norms == "weighted_v":
-            q = ops.elemwise.rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
-            k = ops.elemwise.rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
-            v = ops.elemwise.rmsnorm_no_scale(v, d, eps)
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+            v = rmsnorm_no_scale(v, d, eps)
         elif norms == "weighted":
-            q = ops.elemwise.rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
-            k = ops.elemwise.rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
+            q = rmsnorm_per_head(q, p.weight("q_norm", [1]), d, eps)
+            k = rmsnorm_per_head(k, p.weight("k_norm", [1]), d, eps)
         else:
-            q = ops.elemwise.rmsnorm_no_scale(q, d, eps)
-            k = ops.elemwise.rmsnorm_no_scale(k, d, eps)
+            q = rmsnorm_no_scale(q, d, eps)
+            k = rmsnorm_no_scale(k, d, eps)
         if rope == 1:
             q, k = ops.elemwise.rope(q, positions, d, p.f32("theta"), rotary.full(interleaved = False), k = k)
         elif rope == 2:
@@ -100,9 +109,9 @@ def _pat_q_gate(written):
         else:
             p.name("q", q)
         p.export("gate", gate)
-        qn = ops.elemwise.rmsnorm_per_head_plus_one(q, p.weight("q_norm", [1]), d, 1e-5)
+        qn = rmsnorm_per_head_plus_one(q, p.weight("q_norm", [1]), d, 1e-5)
         p.name("qn", qn)
-        kn = ops.elemwise.rmsnorm_per_head_plus_one(p.rows("k", W), p.weight("k_norm", [1]), d, 1e-5)
+        kn = rmsnorm_per_head_plus_one(p.rows("k", W), p.weight("k_norm", [1]), d, 1e-5)
         p.name("kn", kn)
         q_out, k_out = ops.elemwise.rope(
             qn,
@@ -144,7 +153,7 @@ def _pat_norm_rope_first(p):
     p.free("value")
     positions = p.indices("positions")
     d = p.u32("head_dim")
-    y = ops.elemwise.rmsnorm_per_head(p.rows("x", W), p.weight("weight", [W]), d, 1e-5)
+    y = rmsnorm_per_head(p.rows("x", W), p.weight("weight", [W]), d, 1e-5)
     p.name("y", y)
     q_out = ops.elemwise.rope(
         y, positions, d, p.f32("theta"), rotary.partial(p.u32("rotary_dim"), span = p.u32("span"))
@@ -166,7 +175,7 @@ def _pat_norm_rope_last_bare(p):
     p.free("inverse")
     p.free("yarn")
     d = p.u32("head_dim")
-    y = ops.elemwise.rmsnorm_no_scale(p.rows("x", W), d, 1e-5)
+    y = rmsnorm_no_scale(p.rows("x", W), d, 1e-5)
     p.name("y", y)
     q_out = ops.elemwise.rope(
         y, p.indices("positions"), d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
@@ -181,7 +190,7 @@ def _pat_norm_rope_last_scaled(p):
     d = p.u32("head_dim")
     x = p.rows("x", W)
     p.require("x", req(cols_eq_attr = "head_dim"))
-    y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
     p.name("y", y)
     q_out = ops.elemwise.rope(
         y, p.indices("positions"), d, p.f32("theta"), rotary.last(p.u32("rotary_dim"))
@@ -209,13 +218,13 @@ def _pat_norm_rope_pair(p):
     rotary_dim = p.u32("rotary_dim")
     d = p.u32("head_dim")
     theta = p.f32("theta")
-    qn = ops.elemwise.rmsnorm_no_scale(p.rows("q", W), d, 1e-5)
+    qn = rmsnorm_no_scale(p.rows("q", W), d, 1e-5)
     p.name("q_y", qn)
     q = ops.elemwise.rope(qn, positions, d, theta, rotary.last(rotary_dim))
     p.export("q_out", q)
     kv = p.rows("kv", W)
     p.require("kv", req(cols_eq_attr = "head_dim"))
-    kn = ops.elemwise.rmsnorm(kv, p.weight("weight", [W]), 1e-5)
+    kn = rmsnorm(kv, p.weight("weight", [W]), 1e-5)
     k = ops.elemwise.rope(kn, positions, d, theta, rotary.last(rotary_dim))
     p.name("kv_y", k)
     ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
@@ -240,7 +249,7 @@ def _pat_norm_rope_last_append(u8_cache):
         positions = p.indices("positions")
         x = p.rows("x", W)
         p.require("x", req(cols_eq_attr = "head_dim"))
-        y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+        y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
         k = ops.elemwise.rope(
             y, positions, p.u32("head_dim"), p.f32("theta"), rotary.last(p.u32("rotary_dim"))
         )
@@ -306,7 +315,7 @@ def _pat_index_layernorm_rope(p):
     p.free("width")
     k = p.rows("k", W)
     positions = p.indices("positions")
-    y = ops.attn.index_layernorm_rope(
+    y = index_layernorm_rope(
         k, positions, p.weight("weight", [W]), 1e-5, p.weight("bias", [W]), 32, 10000.0
     )
     p.export("k_out", y)
@@ -327,7 +336,7 @@ def _pat_index_rope(p):
     p.free("width")
     q = p.rows("q", 4 * W)
     positions = p.indices("positions")
-    y = ops.attn.index_rope(q, positions, 4, W, 32, 10000.0)
+    y = index_rope(q, positions, 4, W, 32, 10000.0)
     p.export("q_out", y)
 
 pattern_def(
@@ -373,7 +382,7 @@ def _pat_pool_attention(selected, rotated, floored):
             )
         p.name("po", po)
         p.name("plse", plse)
-        mo, mlse = ops.attn.merge_lse(o, lse, po, plse, heads, d)
+        mo, mlse = merge_lse(o, lse, po, plse, heads, d)
         p.name("mo", mo)
         p.name("mlse", mlse)
         out = ops.attn.sink(mo, mlse, p.weight("sink", [W]), d)
@@ -434,7 +443,7 @@ def _pat_pool_compress(biased, stated):
             bpos, breq, pages, ape, p.u32("head_dim"), p.u32("ratio"), dtype.bf16
         )
         p.name("gathered", gathered)
-        latent = ops.elemwise.rmsnorm(gathered, p.weight("weight", [1]), 1e-5)
+        latent = rmsnorm(gathered, p.weight("weight", [1]), 1e-5)
         p.name("latent", latent)
         rotated = ops.elemwise.rope(
             latent, p.indices("brope"), p.u32("head_dim"), p.f32("theta"), rotary.last(p.u32("rotary_dim"))
@@ -496,7 +505,7 @@ def _pat_merge_lse(p):
     lse1 = p.tensor("lse1", ["tokens", 4], dtype.f32)
     o2 = p.rows("o2", 4 * W)
     lse2 = p.tensor("lse2", ["tokens", 4], dtype.f32)
-    o, lse = ops.attn.merge_lse(o1, lse1, o2, lse2, 4, W)
+    o, lse = merge_lse(o1, lse1, o2, lse2, 4, W)
     p.export("o", o)
     p.export("lse", lse)
 
@@ -554,7 +563,7 @@ def _pat_mla_latents(p):
     p.free("value")
     kv_c_raw, k_pe = ops.gather.split_rows(p.rows("kv_a", 2 * W), W)
     p.name("kv_c_raw", kv_c_raw)
-    kv_c = ops.elemwise.rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
     p.export("kv_c", kv_c)
     p.export("k_pe", k_pe)
 
@@ -576,7 +585,7 @@ def _pat_mla_latents_rope(p):
     kv_c_raw, k_pe_raw = ops.gather.split_rows(p.rows("kv_a", 2 * W), W)
     p.name("kv_c_raw", kv_c_raw)
     p.name("k_pe_raw", k_pe_raw)
-    kv_c = ops.elemwise.rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
+    kv_c = rmsnorm(kv_c_raw, p.weight("weight", [W]), 1e-5)
     d = p.u32("rope_dim")
     k_pe = ops.elemwise.rope(
         k_pe_raw, p.indices("positions"), d, p.f32("theta"), rotary.partial(d, span = W // 2)

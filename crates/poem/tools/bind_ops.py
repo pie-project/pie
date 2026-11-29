@@ -45,16 +45,13 @@ PARAMS = {
     "&[u64]": ("Vec<u64>", "&{}"),
     "&[Value]": ("Vec<Value>", "&{}"),
     "&[&Value]": ("Vec<Value>", "&{}.iter().collect::<Vec<_>>()"),
-    "GateActivation": ("GateActivation", "{}"),
     "RopeForm": ("RopeForm", "{}"),
     "MropeForm": ("MropeForm", "{}"),
     "PixelOrder": ("PixelOrder", "{}"),
     "TapKind": ("TapKind", "{}"),
-    "ModulateForm": ("ModulateForm", "{}"),
     "Option<Yarn>": ("Option<Yarn>", "{}"),
     "Option<RopeScaling>": ("Option<RopeScaling>", "{}"),
     "Turn": ("Turn", "{}"),
-    "GluAct": ("GluAct", "{}"),
     "RouteScore": ("RouteScore", "{}"),
     "Conv": ("Conv", "{}"),
     "VoxelSegment": ("VoxelSegment", "{}"),
@@ -70,8 +67,6 @@ PARAMS = {
 # Parameters naming a row by text in Rust, by op: a package passes the
 # `state(...)` handle the layout holds, never the name.
 ROW_NAMED = {
-    "attn::attend": "kv",
-    "attn::attend_mla": "kv",
     "attn::capture_scores": "kv",
     "attn::score_capture": "kv",
     "inputs::kv": "name",
@@ -80,7 +75,7 @@ ROW_NAMED = {
     "inputs::write_page": "row",
 }
 # Parameters a package may leave out, by name, and what they then pass.
-DEFAULTED = {"per_head": ("bool", "false"), "prefill_only": ("bool", "false"), "mask": ("bool", "false"), "scores": ("bool", "false"), "whole": ("bool", "false"), "lse": ("bool", "false"), "causal": ("bool", "true")}
+DEFAULTED = {"per_head": ("bool", "false"), "mask": ("bool", "false"), "scores": ("bool", "false"), "whole": ("bool", "false"), "lse": ("bool", "false"), "causal": ("bool", "true")}
 RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, Value)", "()", "RaggedMask", "ValueId"}
 
 # Bound by hand in `src/star/ops_by_hand.rs`, not here: their parameters or
@@ -90,7 +85,6 @@ BY_HAND = {
     "attn::kv_append",
     "conv::conv3d",
     "conv::upsample_nearest",
-    "elemwise::norm_gate",
     "gather::gather_rows",
     "gather::reshape",
     "gather::slice",

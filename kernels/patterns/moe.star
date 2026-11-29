@@ -1,5 +1,8 @@
 # Shared algebraic fusion patterns for Mixture-of-Experts (MoE) MLPs.
 
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum", "moe_sigmoid_gate_add", "relu2")
+load("//lib/norm.poem", "norm_gate")
+
 W = 64
 
 def _moe_select(p, x, bank_name, bias_name, routes, kind):
@@ -25,19 +28,19 @@ def _moe_select(p, x, bank_name, bias_name, routes, kind):
 def _moe_glu(packed, glu_kind):
     half = W // 2
     if glu_kind == 0:
-        return ops.linear.glu(packed, gating.swiglu(), half, None, None, None)
+        return glu(packed, gating.swiglu(), half, None, None, None)
     elif glu_kind == 1:
-        return ops.linear.glu(packed, gating.swiglu(), half, None, None, 7.0)
+        return glu(packed, gating.swiglu(), half, None, None, 7.0)
     elif glu_kind == 3:
-        return ops.linear.glu(packed, gating.geglu_tanh(), half, None, None, None)
+        return glu(packed, gating.geglu_tanh(), half, None, None, None)
     elif glu_kind == 4:
-        return ops.linear.glu(packed, gating.situ(2.0, up_cap = None), half, None, None, None)
+        return glu(packed, gating.situ(2.0, up_cap = None), half, None, None, None)
     elif glu_kind == 6:
-        return ops.linear.glu(packed, gating.situ(2.0, up_cap = 10.0), half, None, None, None)
+        return glu(packed, gating.situ(2.0, up_cap = 10.0), half, None, None, None)
     elif glu_kind == 5:
-        return ops.linear.relu2(packed)
+        return relu2(packed)
     else:
-        return ops.linear.glu(packed, gating.swiglu_alpha(1.702), half, None, None, 7.0)
+        return glu(packed, gating.swiglu_alpha(1.702), half, None, None, 7.0)
 
 # ---------------------------------------------------------------------------
 # 1. fused.moe_mega
@@ -53,7 +56,7 @@ def _pat_moe_mega(w4a8, first, clamped, gated):
         kind = 4 if w4a8 else 0
         packed = _moe_select(p, x, "bank", "bias", routes, kind)
         p.name("packed", packed)
-        hidden = ops.linear.glu(
+        hidden = glu(
             packed,
             gating.swiglu(),
             W // 2,
@@ -70,7 +73,7 @@ def _pat_moe_mega(w4a8, first, clamped, gated):
         summed = ops.linear.moe_weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = ops.linear.moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
             p.export("y", y)
         else:
             p.export("y", summed)
@@ -111,13 +114,13 @@ def _pat_moe_experts(sel_kind, down_kind, glu_kind, gated, normed):
         p.name("routed", routed)
         if normed:
             scale = p.weight("route_scale", [W])
-            routed = ops.elemwise.norm_gate(routed, scale, None, None, 1e-5, 1.0, None)
+            routed = norm_gate(routed, scale, None, None, 1e-5, 1.0, None)
             p.name("normed", routed)
         weights = p.tensor("weights", ["tokens", W], dtype.f32)
         summed = ops.linear.moe_weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = ops.linear.moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
             p.export("y", y)
         else:
             p.export("y", summed)
@@ -132,7 +135,7 @@ def _pat_moe_experts_dsv4(p):
     packed = _moe_select(p, x, "bank", "bias", routes, 4)
     p.name("packed", packed)
     weights = p.tensor("weights", ["tokens", W], dtype.f32)
-    hidden = ops.linear.glu(packed, gating.swiglu(), W // 2, None, weights, 7.0)
+    hidden = glu(packed, gating.swiglu(), W // 2, None, weights, 7.0)
     p.name("hidden", hidden)
     routed = _moe_select(p, hidden, "down", "down_bias", routes, 4)
     p.name("routed", routed)
@@ -167,7 +170,7 @@ def _pat_moe_select_glu(sel_kind, glu_kind):
         packed = _moe_select(p, x, "bank", "bias", routes, sel_kind)
         p.name("packed", packed)
         if glu_kind == 4:
-            y = ops.linear.relu2(packed)
+            y = relu2(packed)
         else:
             y = _moe_glu(packed, glu_kind)
         p.export("y", y)
@@ -191,7 +194,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_moe_sigmoid_gate_add(gate_w):
     def trace(p):
-        y = ops.linear.moe_sigmoid_gate_add(
+        y = moe_sigmoid_gate_add(
             p.rows("routed", W), p.rows("shared", W), p.rows("gate", gate_w)
         )
         p.export("y", y)
@@ -214,7 +217,7 @@ def _pat_moe_bias_sum(p):
     bias = p.weight("bias", [W, W])
     routes = p.tensor("routes", ["tokens", W], dtype.i32)
     weights = p.tensor("weights", ["tokens", W], dtype.f32)
-    p.export("y", ops.linear.moe_bias_sum(x, bias, routes, weights))
+    p.export("y", moe_bias_sum(x, bias, routes, weights))
 
 pattern_def(
     symbol = "fused.moe_bias_sum",

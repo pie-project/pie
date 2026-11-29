@@ -10,8 +10,9 @@
 # `--deployment glm46-…`.
 
 load("//lib/attn.poem", "Attention")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/mlp.poem", "SwiGLU")
+load("//lib/mlp.poem", "SwiGLU", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
 
 GLM45 = template("glm45")
@@ -118,7 +119,7 @@ def glm_mlp(l, d, mlp_w, experts):
                 up = linear(hidden, iw, mlp_w),
                 down = linear(iw, hidden, dtype.bf16),
             )
-            return module(s, lambda s, x: s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x))))
+            return module(s, lambda s, x: s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x))))
         return SwiGLU(hidden, iw, mlp_w)
     iw, sw = d.inter, d.shared_inter
     s = struct(
@@ -142,9 +143,9 @@ def glm_mlp(l, d, mlp_w, experts):
         )
         shared = s.shared(x)
         gate = ops.linear.moe_matmul_select(x, s.gate, routes, s.top_k)
-        act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, s.top_k))
+        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, s.top_k))
         routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, s.top_k), weights)
-        return ops.elemwise.residual_add(shared, routed)
+        return residual_add(shared, routed)
     return module(s, routed_fwd)
 
 def glm_layer(l, d, proj, experts, mlp_w, kv):
@@ -172,9 +173,9 @@ def glm_layer(l, d, proj, experts, mlp_w, kv):
     def layer_fwd(s, y, inputs, m, positions, routes):
         x = rmsnorm(y, s.attn_norm, m.eps)
         o = s.attn(x, inputs, positions)
-        y = ops.elemwise.residual_add(apply_lora(x, o, s, routes), y)
+        y = residual_add(apply_lora(x, o, s, routes), y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
-        return ops.elemwise.residual_add(s.mlp(x), y)
+        return residual_add(s.mlp(x), y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):

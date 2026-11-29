@@ -2,14 +2,29 @@
 # Evaluated at compile time by `crates/poem-compiler/build.rs` into static Rust
 # `PatternSpec` tables (zero `.piepack`, zero runtime Starlark on `wasm32`).
 
+load("//lib/elemwise.poem", "gated_residual_add", "res_blend", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load(
+    "//lib/norm.poem",
+    "layernorm",
+    "layernorm_no_scale",
+    "norm_gate",
+    "rmsnorm",
+    "rmsnorm_gated",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+)
+
 W = 64
 
 def _norm(p, x, wname, plus_one):
     w = p.weight(wname, [W])
     eps = p.any_f32()
     if plus_one:
-        return ops.elemwise.rmsnorm_plus_one(x, w, eps)
-    return ops.elemwise.rmsnorm(x, w, eps)
+        return rmsnorm_plus_one(x, w, eps)
+    return rmsnorm(x, w, eps)
 
 # ---------------------------------------------------------------------------
 # 1. fused.rmsnorm (Row / Per-Head / Grouped, plus_one / scaled / bare)
@@ -21,15 +36,15 @@ def _pat_rmsnorm(kind):
         x = p.rows("x", W)
         eps = p.f32("eps")
         if kind == "plus_one_row":
-            y = ops.elemwise.rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
+            y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
         elif kind == "plus_one_head":
-            y = ops.elemwise.rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
         elif kind == "scaled_row":
-            y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), eps)
+            y = rmsnorm(x, p.weight("weight", [W]), eps)
         elif kind == "scaled_head":
-            y = ops.elemwise.rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
         else:
-            y = ops.elemwise.rmsnorm_no_scale(x, p.u32("d"), eps)
+            y = rmsnorm_no_scale(x, p.u32("d"), eps)
         p.export("y", y)
     return trace
 
@@ -70,7 +85,7 @@ def _pat_rmsnorm_gated(weighted, act):
         x = p.rows("x", W)
         gate = p.rows("gate", W)
         w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
-        y = ops.elemwise.rmsnorm_gated(x, gate, w, W, 1e-5, act)
+        y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
         p.export("y", y)
     return trace
 
@@ -95,9 +110,9 @@ def _pat_layernorm(weighted):
         p.free("value")
         x = p.rows("x", W)
         if weighted:
-            y = ops.elemwise.layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
+            y = layernorm(x, p.weight("weight", [W]), p.weight("bias", [W]), 1e-5)
         else:
-            y = ops.elemwise.layernorm_no_scale(x, 1e-5)
+            y = layernorm_no_scale(x, 1e-5)
         p.export("y", y)
     return trace
 
@@ -121,13 +136,13 @@ def _pat_norm_gate(scaled, gated, next_plus_one):
         gate = p.weight("gate", [W], precision = dtype.f32) if gated else None
         if next_plus_one != None:
             next_w = p.weight("next_weight", [W])
-            y, z = ops.elemwise.norm_gate(
+            y, z = norm_gate(
                 x, scale, res, gate, 1e-5, 1.0, (next_w, 1e-5), next_plus_one = next_plus_one
             )
             p.export("y", y)
             p.export("z", z)
         else:
-            y = ops.elemwise.norm_gate(x, scale, res, gate, 1e-5, 1.0, None)
+            y = norm_gate(x, scale, res, gate, 1e-5, 1.0, None)
             p.export("y", y)
     return trace
 
@@ -157,10 +172,10 @@ def _pat_res_blend(k, with_norm):
         p.free("value")
         prefix = p.rows("prefix", W)
         blocks = [p.rows(name, W) for name in _BLOCK_NAMES[:k]]
-        h = ops.elemwise.res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
+        h = res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
         if with_norm:
             p.name("h", h)
-            y = ops.elemwise.rmsnorm(h, p.weight("weight", [W]), 1e-5)
+            y = rmsnorm(h, p.weight("weight", [W]), 1e-5)
             p.export("y", y)
         else:
             p.export("y", h)
@@ -190,18 +205,18 @@ def _pat_res_add_gated_lane(p):
     g = p.tensor("g", ["lanes", W], dtype.f32)
     x = p.rows("x", W)
     lanes = p.indices("lane_of_row")
-    p.export("y_out", ops.elemwise.gated_residual_add(r_in, g, x, lanes))
+    p.export("y_out", gated_residual_add(r_in, g, x, lanes))
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
     g = p.rows("g", W)
     x = p.rows("x", W)
-    p.export("y_out", ops.elemwise.gated_residual_add(r_in, g, x, None))
+    p.export("y_out", gated_residual_add(r_in, g, x, None))
 
 def _pat_res_add_plain(p):
     x = p.rows("x", W)
     y = p.rows("y", W)
-    p.export("y_out", ops.elemwise.residual_add(x, y))
+    p.export("y_out", residual_add(x, y))
 
 pattern_def(
     symbol = "fused.residual_add",
@@ -217,7 +232,7 @@ pattern_def(
 def _pat_residual_add_rmsnorm(plus_one):
     def trace(p):
         p.free("value")
-        y_out = ops.elemwise.residual_add(p.rows("x", W), p.rows("y", W))
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
         p.export("y_out", y_out)
         out = _norm(p, y_out, "weight", plus_one)
         p.export("out", out)
@@ -239,9 +254,9 @@ def _pat_rmsnorm_residual_add(scaled, post_plus_one):
         p.free("value")
         x = p.rows("x", W)
         y = p.rows("y", W)
-        t = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+        t = rmsnorm(x, p.weight("weight", [W]), 1e-5)
         p.export("t", t)
-        y_out = ops.elemwise.residual_add(t, y)
+        y_out = residual_add(t, y)
         p.export("y_out", y_out)
         row = y_out
         if scaled:
@@ -274,7 +289,7 @@ pattern_def(
 def _pat_residual_add_rmsnorm_matmul(plus_one):
     def trace(p):
         p.free("value")
-        y_out = ops.elemwise.residual_add(p.rows("x", W), p.rows("y", W))
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
         p.export("y_out", y_out)
         out = _norm(p, y_out, "weight", plus_one)
         p.export("out", out)
@@ -297,13 +312,13 @@ def _pat_residual_add_rmsnorm_mlp(plus_one):
     def trace(p):
         p.free("value")
         p.free("width")
-        y_out = ops.elemwise.residual_add(p.rows("x", W), p.rows("y", W))
+        y_out = residual_add(p.rows("x", W), p.rows("y", W))
         p.export("y_out", y_out)
         out = _norm(p, y_out, "weight", plus_one)
         p.export("out", out)
         packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
         p.name("packed", packed)
-        h = ops.linear.glu(packed, gating.swiglu(), W, None, None, None)
+        h = glu(packed, gating.swiglu(), W, None, None, None)
         p.name("h", h)
         z = ops.linear.matmul(h, p.weight("down", [W, W]))
         p.export("z", z)

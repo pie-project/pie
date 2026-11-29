@@ -1,6 +1,7 @@
 # DeepSeek-V3-style MTP draft head: embeds the argmax token, fuses with trunk
 # hidden state, runs one model layer, and projects through the trunk's lm_head.
 
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/norm.poem", "rmsnorm")
 
 def draft(m, inputs, hidden, positions, logits, layer):
@@ -13,7 +14,7 @@ def draft(m, inputs, hidden, positions, logits, layer):
 
     e = rmsnorm(m.embed(token), mtp.enorm, mtp.norm_eps)
     h = rmsnorm(hidden, mtp.hnorm, mtp.norm_eps)
-    fused = ops.elemwise.residual_add(mtp.e_proj(e), mtp.h_proj(h))
+    fused = residual_add(mtp.e_proj(e), mtp.h_proj(h))
     r = layer(m, fused, drafted, positions)
     proposal = ops.linear.lm_head(rmsnorm(r, mtp.norm, mtp.norm_eps), m.head)
     output("mtp.logits", proposal)

@@ -4,15 +4,45 @@
 # import reads either as Qwen3.5 unless told `--deployment ornith15-397b-...`. Ternary-Bonsai 27B and the test geometries are unlisted models of
 # it that tests trace and import by id.
 
-load("//pie/codec.poem", "bank", "kept", read_fused = "fused", read_weight = "weight")
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", "markov", "selector", dflash_declare = "declare", dflash_head = "head")
+load("//lib/attn.poem", "attend")
+load(
+    "//lib/dflash.poem",
+    "arm",
+    "bind_aux",
+    "block_rows",
+    dflash_declare = "declare",
+    dflash_head = "head",
+    "markov",
+    "plant_readout",
+    "selector",
+    "tap",
+)
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "hadamard_plain", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/media.poem", "smart_resize")
-load("//lib/qwen.poem", "SMALL", "MEDIUM", "LARGE", "PATCH", "MERGE", "VisionTower", "read_tower", "scatter", "positions", "rope", "routed", "draft_attn", "norm_of")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
+load(
+    "//lib/qwen.poem",
+    "LARGE",
+    "MEDIUM",
+    "MERGE",
+    "PATCH",
+    "SMALL",
+    "VisionTower",
+    "draft_attn",
+    "norm_of",
+    "positions",
+    "read_tower",
+    "rope",
+    "routed",
+    "scatter",
+)
 load("//lib/reads.poem", "squeezed")
 load("//lib/rope.poem", "yarn")
-load("//lib/spoken.poem", "QWEN_STOP", "QWEN_VISION", "QWEN_AUDIO")
-load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
+load("//lib/spoken.poem", "QWEN_AUDIO", "QWEN_STOP", "QWEN_VISION")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", "bank", read_fused = "fused", "kept", read_weight = "weight")
 
 # Qwen 3.5, 3.6 and 3.8 templates end a thinking request's prompt inside an open `<think>`.
 THINKING_CUE = "<think>\n"
@@ -1191,21 +1221,21 @@ def run_moe(x, f):
     )
 
     gate = ops.linear.moe_matmul_select(x, f.gate, experts, f.top_k)
-    hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k))
+    hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, experts, f.top_k), weights)
     gate, up = f.shared.gate(x), f.shared.up(x)
-    shared = f.shared_down(ops.linear.glu(gate, gating.swiglu(), up = up))
-    return ops.linear.moe_sigmoid_gate_add(routed, shared, f.shared_gate(x))
+    shared = f.shared_down(glu(gate, gating.swiglu(), up = up))
+    return moe_sigmoid_gate_add(routed, shared, f.shared_gate(x))
 
 def layer_fwd(w, l, carried, m, inputs, trunk_inputs, dr, routes):
     y, fused = carried
     x = rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
     o = w.attn(x, inputs, m, trunk_inputs) if w.attn != None else w.gdn(x, inputs)
     o = apply_lora(x, o, w, routes)
-    y = ops.elemwise.residual_add(o, y)
+    y = residual_add(o, y)
 
     x = rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
-    y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
+    y = residual_add(mlp(x, w.mlp), y)
     if dr != None:
         fused = tap(dr, l, y, fused)
     return (y, fused)
@@ -1256,7 +1286,7 @@ def forward(m, inputs):
 def mlp(x, f):
     if not f.routed:
         gate, up = f.gate(x), f.up(x)
-        h = ops.linear.glu(gate, gating.swiglu(), up = up)
+        h = glu(gate, gating.swiglu(), up = up)
         return f.down(h)
     return run_moe(x, f)
 
@@ -1272,17 +1302,17 @@ def draft(m, inputs, x, logits, head):
         pre = mtp.pre_fc
         e = rmsnorm_plus_one(e, pre.embedding, pre.eps)
         hidden = rmsnorm_plus_one(hidden, pre.hidden, pre.eps)
-    dy = ops.elemwise.residual_add(mtp.fc_embed(e), mtp.fc_hidden(hidden))
+    dy = residual_add(mtp.fc_embed(e), mtp.fc_hidden(hidden))
 
     nx = rmsnorm_plus_one(dy, mtp.mixer_norm, mtp.mixer_norm_eps)
     a = mtp.attn
     o = draft_attn(nx, input_draft, plan, a, m.head_dim, m.kv_heads, lambda q, k: rope(q, k, dpos, False, a.rotary_dim, m.head_dim, a.theta, rope_scaling(m.rope)))
-    dy = ops.elemwise.residual_add(o, dy)
+    dy = residual_add(o, dy)
 
     nx = rmsnorm_plus_one(dy, mtp.mlp_norm, mtp.mlp_norm_eps)
     gate, up = mtp.mlp.gate(nx), mtp.mlp.up(nx)
-    f = mtp.mlp.down(ops.linear.glu(gate, gating.swiglu(), up = up))
-    dy = ops.elemwise.residual_add(f, dy)
+    f = mtp.mlp.down(glu(gate, gating.swiglu(), up = up))
+    dy = residual_add(f, dy)
 
     read = rmsnorm_plus_one(dy, mtp.norm, mtp.norm_eps) if mtp.norm != None else dy
     proposal = ops.linear.lm_head(read, head)
@@ -1314,16 +1344,16 @@ def attn_mixer(x, inputs, m, lanes, a):
     # KV rotation: K and V are cached turned by a Hadamard, Q turned to keep
     # the scores, and the output turned back once more.
     if m.rotate_kv:
-        q = ops.elemwise.hadamard_plain(q, d)
-        k = ops.elemwise.hadamard_plain(k, d)
-        v = ops.elemwise.hadamard_plain(v, d)
+        q = hadamard_plain(q, d)
+        k = hadamard_plain(k, d)
+        v = hadamard_plain(v, d)
     ops.attn.kv_append(k, v, pages, write_page, write_offset)
 
     # Each lane by its kind; a lane capturing scores reads them out too.
-    o = ops.attn.attend(q, lanes, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True, scores = True)
+    o = attend(q, lanes, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True, scores = True)
     if m.rotate_kv:
-        o = ops.elemwise.hadamard_plain(o, d)
-    return a.o_proj(ops.elemwise.gate_sigmoid_mul(o, gate))
+        o = hadamard_plain(o, d)
+    return a.o_proj(gate_sigmoid_mul(o, gate))
 
 def gdn_mixer(x, inputs, g):
     conv_state = inputs.state(g.conv_state)
@@ -1334,7 +1364,7 @@ def gdn_mixer(x, inputs, g):
     ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
 
     qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
-    gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+    gates = gdn_gates(ba, g.dt_bias, g.a_log)
     core = ops.ssm.gated_delta(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
     o = rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
     return g.out_proj(o)

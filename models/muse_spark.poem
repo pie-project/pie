@@ -3,9 +3,11 @@
 # layers' kept bf16), NVFP4 served against bf16 activations or, as vLLM
 # does, NVFP4 ones.
 
-load("//pie/codec.poem", "stacked_bank", read_fused = "fused")
+load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_no_scale", "rmsnorm_plus_one")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "norm_gate", "rmsnorm_gated", "rmsnorm_no_scale", "rmsnorm_plus_one")
+load("//pie/codec.poem", read_fused = "fused", "stacked_bank")
 
 ATEM = template("atem_open")
 
@@ -131,17 +133,17 @@ def spark_layer(l, d, w, routed, kv):
         ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
 
         # Each lane by its kind; a full layer's scores are read out.
-        a = ops.attn.attend(q, inputs, s.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = s.full)
+        a = attend(q, inputs, s.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = s.full)
 
         # Each head normed, then gated, in one pass.
         a = rmsnorm_gated(a, gate, None, d, m.norm_eps, "sigmoid")
         o = apply_lora(normed, s.o_proj(a), s, routes)
-        y, x = ops.elemwise.norm_gate(o, None, y, s.attn_gate, m.post_norm_eps, m.gate_temperature, (s.pre_ffw_norm, m.norm_eps))
+        y, x = norm_gate(o, None, y, s.attn_gate, m.post_norm_eps, m.gate_temperature, (s.pre_ffw_norm, m.norm_eps))
 
         f = moe(m, s, x)
         last = l + 1 == len(m.layers)
         after = (m.final_norm, m.final_norm_eps) if last else (m.layers[l + 1].attn_norm, m.norm_eps)
-        return ops.elemwise.norm_gate(f, s.post_ffw_scale, y, s.ffw_gate, m.post_norm_eps, m.gate_temperature, after, not last)
+        return norm_gate(f, s.post_ffw_scale, y, s.ffw_gate, m.post_norm_eps, m.gate_temperature, after, not last)
     return module(s, layer_fwd)
 
 def declare(id, deploy):
@@ -266,8 +268,8 @@ def moe(m, w, x):
     h = rmsnorm_plus_one(w.pool(x), w.pool_norm, m.norm_eps)
 
     gate = ops.linear.moe_matmul_select(h, w.gate, routes, m.top_k)
-    act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(h, w.up, routes, m.top_k))
-    out = ops.elemwise.norm_gate(ops.linear.moe_matmul_select(act, w.down, routes, m.top_k), w.expert_scale, None, None, m.post_norm_eps, 1.0)
+    act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(h, w.up, routes, m.top_k))
+    out = norm_gate(ops.linear.moe_matmul_select(act, w.down, routes, m.top_k), w.expert_scale, None, None, m.post_norm_eps, 1.0)
     return w.unpool(ops.linear.moe_weighted_sum(out, weights))
 
 def forward(m, inputs):
@@ -281,4 +283,4 @@ def forward(m, inputs):
     first = rmsnorm_plus_one(y, m.layers[0].attn_norm, m.norm_eps)
     _, x = inputs.fold_layers(m.layers, (y, first), lambda l, layer, carried: layer(l, carried, inputs, m, positions, windows, routes))
     x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.attn.logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))
+    output("logits", logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))

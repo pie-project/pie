@@ -556,16 +556,18 @@ mod tests {
 
     #[test]
     fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
+        let elemwise_lib = include_str!("../../../../models/lib/elemwise.poem");
         let norm_lib = include_str!("../../../../models/lib/norm.poem");
         let pat_src = r#"
-load("//lib/norm.poem", "rmsnorm")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
 
 def pat_res_rmsnorm(plus_one):
     def trace(p):
         p.free("value")
         x, y, w = p.rows("x"), p.rows("y"), p.weight("weight")
-        s = p.export("y_out", ops.elemwise.residual_add(x, y))
-        out = ops.elemwise.rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
+        s = p.export("y_out", residual_add(x, y))
+        out = rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
         p.export("out", out)
         p.const_bool("plus_one", plus_one)
     return trace
@@ -573,7 +575,7 @@ def pat_res_rmsnorm(plus_one):
 def pat_res_add():
     def trace(p):
         x, y = p.rows("x"), p.rows("y")
-        p.export("y_out", ops.elemwise.residual_add(x, y))
+        p.export("y_out", residual_add(x, y))
     return trace
 
 pattern_def(
@@ -613,7 +615,10 @@ optim(
         let patterns = poem::star::pattern::eval_pattern_source(
             "norm.star",
             pat_src,
-            &[("//lib/norm.poem", norm_lib)],
+            &[
+                ("//lib/elemwise.poem", elemwise_lib),
+                ("//lib/norm.poem", norm_lib),
+            ],
         )
         .expect("eval patterns");
         let specs = poem::star::pattern::eval_optim_source("optim.star", optim_src)

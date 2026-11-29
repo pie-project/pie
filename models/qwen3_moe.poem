@@ -10,9 +10,11 @@
 # qwen3-coder-30b-a3b-...`.
 
 load("//lib/attn.poem", "Attention")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/spoken.poem", "QWEN_STOP")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
+load("//lib/spoken.poem", "QWEN_STOP")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 # Qwen3-Coder: no thinking block, its calls XML.
@@ -114,12 +116,12 @@ def qwen3_moe_layer(d, proj, experts, kv):
     def layer_fwd(s, y, inputs, m, positions, routes):
         x = rmsnorm(y, s.attn_norm, m.eps)
         o = s.attn(x, inputs, positions)
-        y = ops.elemwise.residual_add(apply_lora(x, o, s, routes), y)
+        y = residual_add(apply_lora(x, o, s, routes), y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
         experts, weights = ops.linear.moe_route(s.router(x), m.experts, m.top_k, routing.softmax())
         gate = ops.linear.moe_matmul_select(x, s.gate, experts, m.top_k)
-        hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, experts, m.top_k))
-        return ops.elemwise.residual_add(
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, experts, m.top_k))
+        return residual_add(
             ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, experts, m.top_k), weights),
             y,
         )

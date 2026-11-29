@@ -123,6 +123,12 @@ fn main() {
          pub(crate) const BUILTIN_PATTERNS_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/builtin_patterns.bin\"));\n\n",
     );
 
+    generated.push_str("#[cfg(not(target_arch = \"wasm32\"))]\npub(crate) const BUILTIN_MODEL_LIBS: &[(&str, &str)] = &[\n");
+    for (name, src) in &libs_owned {
+        generated.push_str(&format!("    ({name:?}, {src:?}),\n"));
+    }
+    generated.push_str("];\n\n");
+
     for (&target, specs) in &backend_specs {
         let fname = format!("builtin_specs_{target}.bin");
         let bytes = rmp_serde::to_vec_named(specs).expect("encode builtin specs");

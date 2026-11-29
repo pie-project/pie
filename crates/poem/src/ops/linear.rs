@@ -1,5 +1,6 @@
 use super::*;
-use poem_ir::{GluAct, RouteScore};
+pub use super::compat::linear::glu;
+use poem_ir::RouteScore;
 
 /// `act . w^T`; a weight whose precision quantizes its activations has
 /// them quantized first.
@@ -124,98 +125,6 @@ pub fn lm_head(act: &Value, w: &Weight) -> Value {
         &[act],
     );
     y
-}
-
-/// A gated linear unit, `gating(gate) · up`: over `x`'s `[gate | up]` rows
-/// (`intermediate` columns of each), or `x` the gate and `up` its own plane;
-/// clamped at `limit` where stated, each row times its route's weight
-/// before it rounds where `weights` is given.
-pub fn glu(
-    x: &Value,
-    gating: GluAct,
-    intermediate: Option<u32>,
-    up: Option<&Value>,
-    weights: Option<&Value>,
-    limit: Option<f32>,
-) -> Value {
-    use crate::ops::{elemwise, gather};
-    let (gate, up_val) = match up {
-        None => {
-            let intermediate =
-                intermediate.expect("a packed gated unit states its intermediate width");
-            gather::split_rows(x, intermediate)
-        }
-        Some(u) => {
-            let width = u32::try_from(x.width()).expect("a gate plane is narrower than 2^32");
-            assert!(
-                intermediate.is_none_or(|i| i == width),
-                "a gate plane {width} wide is its own intermediate width"
-            );
-            (x.clone(), u.clone())
-        }
-    };
-    let mut gf = elemwise::cast(&gate, Dtype::F32);
-    let mut uf = elemwise::cast(&up_val, Dtype::F32);
-    if let Some(lim) = limit {
-        let hi = elemwise::fill(&gf, lim);
-        gf = elemwise::min(&gf, &hi);
-        let lo = elemwise::fill(&uf, -lim);
-        let uf1 = elemwise::max(&uf, &lo);
-        uf = elemwise::min(&uf1, &hi);
-    }
-    let gated = match gating {
-        GluAct::Swiglu => elemwise::unary(&gf, poem_ir::UnaryOp::Silu),
-        GluAct::GegluTanh => elemwise::unary(&gf, poem_ir::UnaryOp::Gelu { tanh: true }),
-        GluAct::SwigluAlpha { alpha } => {
-            let a = elemwise::fill(&gf, alpha);
-            let ga = elemwise::mul(&gf, &a);
-            let s = elemwise::sigmoid(&ga);
-            elemwise::mul(&gf, &s)
-        }
-        GluAct::Situ { beta, .. } => {
-            let b = elemwise::fill(&gf, beta);
-            let ib = elemwise::fill(&gf, 1.0 / beta);
-            let gb = elemwise::mul(&gf, &ib);
-            let t = elemwise::tanh(&gb);
-            let bt = elemwise::mul(&b, &t);
-            let s = elemwise::sigmoid(&gf);
-            elemwise::mul(&bt, &s)
-        }
-    };
-    let up_eff = match gating {
-        GluAct::SwigluAlpha { .. } => {
-            let one = elemwise::fill(&uf, 1.0);
-            elemwise::add(&uf, &one)
-        }
-        GluAct::Situ {
-            up_cap: Some(cap), ..
-        } => {
-            let c = elemwise::fill(&uf, cap);
-            let ic = elemwise::fill(&uf, 1.0 / cap);
-            let uc = elemwise::mul(&uf, &ic);
-            let ut = elemwise::tanh(&uc);
-            elemwise::mul(&c, &ut)
-        }
-        _ => uf,
-    };
-    let mut prod = elemwise::mul(&gated, &up_eff);
-    if let Some(w) = weights {
-        prod = elemwise::mul(&prod, w);
-    }
-    elemwise::cast(&prod, x.dtype())
-}
-
-pub fn gelu_tanh(x: &Value) -> Value {
-    crate::ops::elemwise::gelu(x, true)
-}
-
-pub fn relu2(x: &Value) -> Value {
-    use crate::ops::elemwise;
-    let xf = elemwise::cast(x, Dtype::F32);
-    let zero = elemwise::fill(&xf, 0.0);
-    let r = elemwise::max(&xf, &zero);
-    let sq = elemwise::mul(&r, &r);
-    elemwise::cast(&sq, x.dtype())
 }
 
 /// A token's `top_k` of `experts`, scored of `logits` as `routing` says:
@@ -387,31 +296,6 @@ pub fn moe_sum_add(routed: &Value, shared: &Value) -> Value {
         &[routed, shared],
     );
     y
-}
-
-pub fn moe_bias_sum(x: &Value, bias: &Weight, routes: &Value, weights: &Value) -> Value {
-    use crate::ops::{elemwise, gather};
-    let b = gather::embed_weighted(
-        routes,
-        weights,
-        bias,
-        u32::try_from(bias.dim(0)).expect("expert count fits u32"),
-    );
-    let xf = elemwise::cast(x, Dtype::F32);
-    let bf = elemwise::cast(&b, Dtype::F32);
-    let sum = elemwise::add(&xf, &bf);
-    elemwise::cast(&sum, x.dtype())
-}
-
-pub fn moe_sigmoid_gate_add(routed: &Value, shared: &Value, gate: &Value) -> Value {
-    use crate::ops::elemwise;
-    let rf = elemwise::cast(routed, Dtype::F32);
-    let sf = elemwise::cast(shared, Dtype::F32);
-    let gf = elemwise::cast(gate, Dtype::F32);
-    let sig = elemwise::sigmoid(&gf);
-    let gs = elemwise::mul(&sig, &sf);
-    let sum = elemwise::add(&rf, &gs);
-    elemwise::cast(&sum, routed.dtype())
 }
 
 pub fn lora_correct(

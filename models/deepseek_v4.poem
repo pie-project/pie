@@ -3,10 +3,30 @@
 # miniature; V4-Pro and its five-layer, sixteen-expert miniature; and the
 # small V4 base.
 
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/hyper.poem", "hyper", "mix", "mixes", "gate", "collapse", "predict_route")
-load("//lib/attn.poem", "pool_boundaries")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale", "rmsnorm_per_head")
+load("//lib/attn.poem", "merge_lse", "pool_boundaries")
+load("//lib/elemwise.poem", "ple_gate", "residual_add")
+load(
+    "//lib/hyper.poem",
+    "collapse",
+    "gate",
+    "hc_expand",
+    "hc_fold",
+    "hc_gates",
+    "hc_rmsnorm_f32",
+    "hyper",
+    "mix",
+    "mixes",
+    "predict_route",
+)
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
+load(
+    "//lib/norm.poem",
+    "rmsnorm",
+    "rmsnorm_grouped_plus_one",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+)
 
 def held(kv):
     """What a deployment's kv keeps DeepSeek's rows as: the window's, the
@@ -1310,8 +1330,8 @@ def summed(streams, hidden, count):
     y, rest = ops.gather.split_rows(streams, hidden)
     for _ in range(1, count - 1):
         stream, rest = ops.gather.split_rows(rest, hidden)
-        y = ops.elemwise.residual_add(stream, y)
-    return ops.elemwise.residual_add(rest, y)
+        y = residual_add(stream, y)
+    return residual_add(rest, y)
 
 # The dtype the forward computes in on every deployment.
 ACT = dtype.bf16
@@ -1355,7 +1375,7 @@ def forward(m, inputs):
     ids = inputs.tokens()
     if ds != None:
         ids = ids.on(~switch_is("block_draft", "on"))
-    streams = ops.elemwise.hc_expand(m.embed(ids), hy.streams)
+    streams = hc_expand(m.embed(ids), hy.streams)
     adapters = inputs.adapter_routes()
     floor = None
     replay_plan = None
@@ -1432,7 +1452,7 @@ def dspark_block(m, whole, rows, ends):
     hy = m.hyper
     drafted = whole.on(switch_is("block_draft", "on"))
     ids = drafted.tokens()
-    streams = ops.elemwise.hc_expand(m.embed(ids), hy.streams)
+    streams = hc_expand(m.embed(ids), hy.streams)
     block_rows = struct(
         inputs = drafted,
         plan = None,
@@ -1483,11 +1503,11 @@ def draft(m, rows, streams, logits):
 
     e = m.embed(token)
     e = rmsnorm(e, mtp.enorm, mtp.norm_eps)
-    e = ops.elemwise.hc_expand(mtp.e_proj(e), hy.streams)
+    e = hc_expand(mtp.e_proj(e), hy.streams)
     h = rmsnorm_per_head(hidden, mtp.hnorm, m.hidden, mtp.norm_eps)
     routes = ops.linear.group_routes(h, hy.streams)
     h = ops.linear.matmul_grouped(h, mtp.h_proj, routes, hy.streams)
-    fused = ops.elemwise.residual_add(e, h)
+    fused = residual_add(e, h)
 
     draft_rows = struct(
         inputs = drafted,
@@ -1624,7 +1644,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
             )
         else:
             po, plse = ops.attn.pool_lse(q, pos, request_of_token, entries, p.ratio, m.heads, m.head_dim, at.sm_scale)
-        o, lse = ops.attn.merge_lse(o, lse, po, plse, m.heads, m.head_dim)
+        o, lse = merge_lse(o, lse, po, plse, m.heads, m.head_dim)
     elif at.window_sink != None:
         # A DSpark stage: every row of a block reads the window that ends
         # at the block's last, the whole block bidirectionally, its sinks in.
@@ -1661,14 +1681,14 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
         if m.dspark != None:
             o = o.on(~switch_is("block_draft", "on"))
         o = o.on(~fact.encode())
-    streams = ops.elemwise.hc_fold(o, streams, post_mix, comb_mix)
+    streams = hc_fold(o, streams, post_mix, comb_mix)
 
     x, post_mix, comb_mix, mix = sublayer_input(streams, w.mlp_mix, m, mix)
     if w.mlp_norm != None:
         x = rmsnorm(x, w.mlp_norm, hy.norm_eps)
     # The next layer's predicted experts, where the backend streams them.
     f = w.mlp(x, rows.ids, streams, following if inputs.route_hints() else None, hy)
-    streams = ops.elemwise.hc_fold(f, streams, post_mix, comb_mix)
+    streams = hc_fold(f, streams, post_mix, comb_mix)
     return streams, struct(mix = mix, selection = selection)
 
 def pool_sources(m, inputs, at, x, pages, write_page, write_offset, bpos, breq, brope):
@@ -1708,9 +1728,9 @@ def sublayer_input(streams, mix, m, prev):
     if not hy.single_pass:
         x, post_mix, comb_mix = gate(streams, mix, hy)
         return x, post_mix, comb_mix, prev
-    normed = ops.elemwise.hc_rmsnorm_f32(streams, hy.norm_eps)
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
     mixed = mixes(normed, mix, hy)
-    _, post_mix, comb_mix = ops.elemwise.hc_gates(mixed, streams, mix.scale, mix.base, hy.streams,
+    _, post_mix, comb_mix = hc_gates(mixed, streams, mix.scale, mix.base, hy.streams,
                                                   hy.gate_eps, hy.alpha, hy.sinkhorn)
     x = premix(streams, prev, m)
     return x, post_mix, comb_mix, struct(mixes = mixed, scale = mix.scale, base = mix.base)
@@ -1718,7 +1738,7 @@ def sublayer_input(streams, mix, m, prev):
 def premix(streams, prev, m):
     hy = m.hyper
     if prev != None:
-        x, _, _ = ops.elemwise.hc_gates(prev.mixes, streams, prev.scale, prev.base, hy.streams,
+        x, _, _ = hc_gates(prev.mixes, streams, prev.scale, prev.base, hy.streams,
                                         hy.gate_eps, hy.alpha, hy.sinkhorn)
         return x
     return ops.gather.split_rows(streams, m.hidden)[0]
@@ -1737,8 +1757,8 @@ def run_engram(streams, ids, inputs, m, e):
     key, value = ops.gather.split_rows(kv, hy.streams * m.hidden)
     key = rmsnorm_grouped_plus_one(key, e.k_weight, m.hidden, e.eps)
     query = rmsnorm_grouped_plus_one(streams, e.q_weight, m.hidden, e.eps)
-    gated = ops.elemwise.ple_gate(key, query, value, hy.streams)
-    return ops.elemwise.residual_add(gated, streams)
+    gated = ple_gate(key, query, value, hy.streams)
+    return residual_add(gated, streams)
 
 def predict_next(streams, following, hy):
     if following == None:
@@ -1754,7 +1774,7 @@ def predict_next(streams, following, hy):
 
 def run_mlp(x, ids, f, streams, following, hy):
     if f.kind == "dense":
-        return f.down(ops.linear.glu(f.gate(x), gating.swiglu(), up = f.up(x), limit = f.limit))
+        return f.down(glu(f.gate(x), gating.swiglu(), up = f.up(x), limit = f.limit))
     if f.kind == "routed":
         routes, weights = ops.linear.moe_route(
             f.router(x),
@@ -1765,7 +1785,7 @@ def run_mlp(x, ids, f, streams, following, hy):
         )
         gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
         up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up, limit = f.limit)
+        act = glu(gate, gating.swiglu(), up = up, limit = f.limit)
         return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
     if f.gate.kind == "bias":
         hint = predict_next(streams, following, hy)
@@ -1787,12 +1807,12 @@ def run_mlp(x, ids, f, streams, following, hy):
             ids = ids,
             table = f.gate.tid2eid,
         )
-    shared = f.shared_down(ops.linear.glu(f.shared_gate(x), gating.swiglu(), up = f.shared_up(x), limit = f.limit))
+    shared = f.shared_down(glu(f.shared_gate(x), gating.swiglu(), up = f.shared_up(x), limit = f.limit))
 
     if f.down.precision != f.down.dtype:
         # DeepSeek's expert weighs its activations before its down leg
         # quantizes them, and sums its routes and the shared expert in f32.
-        act = ops.linear.glu(
+        act = glu(
             ops.linear.moe_matmul_select(x, f.gate_up.gate, routes, f.top_k),
             gating.swiglu(),
             up = ops.linear.moe_matmul_select(x, f.gate_up.up, routes, f.top_k),
@@ -1800,14 +1820,14 @@ def run_mlp(x, ids, f, streams, following, hy):
             limit = f.limit,
         )
         return ops.linear.moe_sum_add(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), shared)
-    act = ops.linear.glu(
+    act = glu(
         ops.linear.moe_matmul_select(x, f.gate_up.gate, routes, f.top_k),
         gating.swiglu(),
         up = ops.linear.moe_matmul_select(x, f.gate_up.up, routes, f.top_k),
         limit = f.limit,
     )
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
-    return ops.elemwise.residual_add(shared, routed)
+    return residual_add(shared, routed)
 
 def indexer(x, q_a, ix, positions, bpos, breq, brope, keys, write_page, write_offset):
     c = ix.compressor

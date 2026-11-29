@@ -83,45 +83,6 @@ pub(crate) static OPS: &[Op] = &[
         },
     },
     Op {
-        module: "elemwise",
-        name: "norm_gate",
-        params: &[
-            "x",
-            "scale",
-            "res",
-            "gate",
-            "eps",
-            "temperature",
-            "next",
-            "next_plus_one",
-        ],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let scale: Option<Weight> = a.next()?;
-            let res: Option<Value> = a.next()?;
-            let gate: Option<Weight> = a.next()?;
-            let eps: f32 = a.next()?;
-            let temperature: f32 = a.next()?;
-            let next: Option<(Weight, f32)> = a.next()?;
-            let plus_one: Option<bool> = a.next()?;
-            let joined = match (&res, &gate) {
-                (Some(stream), Some(gate)) => Some((stream, gate)),
-                (None, None) => None,
-                _ => anyhow::bail!("`elemwise.norm_gate` takes a residual and its gate together"),
-            };
-            let next = next
-                .as_ref()
-                .map(|(w, e)| (w, *e, plus_one.unwrap_or(true)));
-            let (y, z) = dsl("elemwise.norm_gate", || {
-                ops::elemwise::norm_gate(&x, scale.as_ref(), joined, eps, temperature, next)
-            })?;
-            match z {
-                Some(z) => result(heap, (y, z)),
-                None => result(heap, y),
-            }
-        },
-    },
-    Op {
         module: "gather",
         name: "split_qkv_padded",
         params: &[

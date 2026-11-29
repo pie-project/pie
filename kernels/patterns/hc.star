@@ -1,5 +1,18 @@
 # Shared algebraic fusion patterns for Hyper-Connections (mHC / Engram).
 
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_fold",
+    "hc_gates",
+    "hc_gates_independent",
+    "hc_inject",
+    "hc_mix",
+    "hc_project",
+    "hc_rmsnorm_f32",
+)
+load("//lib/norm.poem", "rmsnorm")
+
 W = 64
 
 # ---------------------------------------------------------------------------
@@ -9,24 +22,24 @@ def _pat_hc_fold_pre(p):
     p.free("value")
     p.free("width")
     p.free("axis")
-    streams = ops.elemwise.hc_fold(
+    streams = hc_fold(
         p.rows("x", W),
         p.rows("residual", 4 * W),
         p.rows("post_in", 4),
         p.rows("comb_in", 16),
     )
     p.export("folded", streams)
-    normed = ops.elemwise.hc_rmsnorm_f32(streams, p.f32("mix_eps"))
+    normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
     p.name("normed", normed)
-    mixes = ops.elemwise.hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
+    mixes = hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
     p.name("mixes", mixes)
-    x, post, comb = ops.elemwise.hc_gates(
+    x, post, comb = hc_gates(
         mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
     )
     p.name("pre", x)
     p.export("post", post)
     p.export("comb", comb)
-    y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
     p.export("y", y)
 
 pattern_def(
@@ -45,17 +58,17 @@ def _pat_hc_pre(p):
     p.free("width")
     p.free("axis")
     streams = p.rows("streams", 4 * W)
-    normed = ops.elemwise.hc_rmsnorm_f32(streams, p.f32("mix_eps"))
+    normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
     p.name("normed", normed)
-    mixes = ops.elemwise.hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
+    mixes = hc_project(normed, p.weight("plane", [24, 4 * W]), 4)
     p.name("mixes", mixes)
-    x, post, comb = ops.elemwise.hc_gates(
+    x, post, comb = hc_gates(
         mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
     )
     p.name("x", x)
     p.export("post", post)
     p.export("comb", comb)
-    y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
     p.export("y", y)
 
 pattern_def(
@@ -75,13 +88,13 @@ def _pat_hc_gates_norm(p):
     p.free("axis")
     mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
     streams = p.rows("streams", 4 * W)
-    x, post, comb = ops.elemwise.hc_gates(
+    x, post, comb = hc_gates(
         mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
     )
     p.name("x", x)
     p.export("post", post)
     p.export("comb", comb)
-    y = ops.elemwise.rmsnorm(x, p.weight("weight", [W]), 1e-5)
+    y = rmsnorm(x, p.weight("weight", [W]), 1e-5)
     p.export("y", y)
 
 pattern_def(
@@ -101,7 +114,7 @@ def _pat_hc_gates_combined(p):
     p.free("axis")
     mixes = p.tensor("mixes", ["tokens", 24], dtype.f32)
     streams = p.rows("streams", 4 * W)
-    x, post, comb = ops.elemwise.hc_gates(
+    x, post, comb = hc_gates(
         mixes, streams, p.weight("scale", [3]), p.weight("base", [24]), 4, 1e-6, 2.0, 20
     )
     p.export("x", x)
@@ -114,7 +127,7 @@ def _pat_hc_gates_independent(p):
     p.free("axis")
     mixes = p.tensor("mixes", ["tokens", 8], dtype.f32)
     streams = p.rows("streams", 4 * W)
-    x, post, comb = ops.elemwise.hc_gates_independent(
+    x, post, comb = hc_gates_independent(
         mixes, streams, p.weight("scale", [2]), p.weight("base", [8]), 4, 1e-6, 2.0
     )
     p.export("x", x)
@@ -134,8 +147,8 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_hc_norm_project(p):
     p.free("value")
-    normed = ops.elemwise.hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
-    mixes = ops.elemwise.hc_project(normed, p.weight("weight", [24, W]), 4)
+    normed = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    mixes = hc_project(normed, p.weight("weight", [24, W]), 4)
     p.export("mixes", mixes)
 
 pattern_def(
@@ -148,9 +161,9 @@ pattern_def(
 
 def _pat_hc_prenorm_project(p):
     p.free("value")
-    normed = ops.elemwise.hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    normed = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
     p.name("normed", normed)
-    mixes = ops.elemwise.hc_project(normed, p.weight("weight", [24, W]), 4)
+    mixes = hc_project(normed, p.weight("weight", [24, W]), 4)
     p.export("mixes", mixes)
 
 pattern_def(
@@ -166,7 +179,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_hc_rmsnorm_f32(p):
     p.free("value")
-    y = ops.elemwise.hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
+    y = hc_rmsnorm_f32(p.rows("streams", W), p.f32("eps"))
     p.export("y", y)
 
 pattern_def(
@@ -185,7 +198,7 @@ def _pat_hc_collapse(p):
     p.free("value")
     mixes = p.tensor("mixes", ["tokens", 4], dtype.f32)
     streams = p.rows("streams", 4 * W)
-    y = ops.elemwise.hc_collapse(
+    y = hc_collapse(
         mixes, streams, p.weight("scale", [1]), p.weight("base", [4]), 4, p.f32("hc_eps")
     )
     p.export("y", y)
@@ -204,7 +217,7 @@ pattern_def(
 def _pat_hc_fold(p):
     p.free("value")
     p.free("width")
-    y = ops.elemwise.hc_fold(
+    y = hc_fold(
         p.rows("x", W),
         p.rows("streams", 4 * W),
         p.rows("post_mix", 4),
@@ -228,7 +241,7 @@ def _pat_hc_mix(p):
     p.free("value")
     gates = p.rows("gates", 4 * W)
     normed = p.rows("normed", 4 * W)
-    y = ops.elemwise.hc_mix(gates, normed, 4)
+    y = hc_mix(gates, normed, 4)
     p.export("y", y)
 
 pattern_def(
@@ -248,7 +261,7 @@ def _pat_hc_inject(p):
     o = p.rows("o", W)
     gates = p.rows("gates", 4)
     hyper = p.rows("hyper", 4 * W)
-    y = ops.elemwise.hc_inject(o, gates, 4, hyper)
+    y = hc_inject(o, gates, 4, hyper)
     p.export("y", y)
 
 pattern_def(

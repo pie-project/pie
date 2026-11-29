@@ -7,8 +7,11 @@
 # bf16. Nemotron-3 Nano: the same mixers, its experts on the residual itself,
 # and its six-layer miniature.
 
-load("//pie/codec.poem", read_weight = "weight", released = "bank")
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "relu2")
 load("//lib/norm.poem", "rmsnorm")
+load("//pie/codec.poem", released = "bank", read_weight = "weight")
 
 STOP = ["<|im_end|>"]
 CHATML = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", stop = STOP)
@@ -200,7 +203,7 @@ def layer_fwd(w, y, inputs, m):
         o = attention(x, inputs, m, w.attn)
     else:
         o = moe(x, m, w.moe)
-    return ops.elemwise.residual_add(o, y)
+    return residual_add(o, y)
 
 def declare(id, deploy):
     if DIMS[id].latent == None:
@@ -514,7 +517,7 @@ def attention(x, inputs, m, a):
 
     # Each lane by its kind; a lane may bring its own mask. A lane capturing
     # scores reads them out too.
-    o = ops.attn.attend(q, inputs, a.kv, m.heads, m.kv_heads, d, m.sm_scale, mask = True, scores = True)
+    o = attend(q, inputs, a.kv, m.heads, m.kv_heads, d, m.sm_scale, mask = True, scores = True)
     return a.o(o)
 
 def moe(x, m, f):
@@ -528,10 +531,10 @@ def moe(x, m, f):
     # Super's and Ultra's experts read the residual squeezed to the latent
     # width; Nano's read it whole.
     z = f.down_latent(x) if f.down_latent != None else x
-    hidden = ops.linear.relu2(ops.linear.moe_matmul_select(z, f.up, routes, m.top_k))
+    hidden = relu2(ops.linear.moe_matmul_select(z, f.up, routes, m.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, routes, m.top_k), weights)
-    shared = f.shared_down(ops.linear.relu2(f.shared_up(x)))
+    shared = f.shared_down(relu2(f.shared_up(x)))
     if f.up_latent != None:
         routed = f.up_latent(routed)
-    return ops.elemwise.residual_add(routed, shared)
+    return residual_add(routed, shared)
 

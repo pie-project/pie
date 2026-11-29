@@ -3,12 +3,14 @@
 # engines), and `kimik3`, a small fixture of its architecture (2048 wide, 64
 # experts).
 
-load("//pie/codec.poem", read_fused = "fused")
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/kda.poem", "KDA", "kda_qkv", "kda_conv", "kda_gate")
-load("//lib/attn.poem", "mla_named", "mla_attend")
-load("//lib/reads.poem", "product")
+load("//lib/attn.poem", "mla_attend", "mla_latents", "mla_named")
+load("//lib/elemwise.poem", _res_blend = "res_blend", "residual_add")
+load("//lib/kda.poem", "KDA", "kda_conv", "kda_gate", "kda_qkv")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
+load("//lib/reads.poem", "product")
+load("//pie/codec.poem", read_fused = "fused")
 
 KIMI = template("kimi")
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "[EOS]"]])
@@ -618,9 +620,9 @@ def layer_fwd(w, l, carried, m, inputs, plan, every, routes):
     if b != None:
         if every:
             if blocks:
-                h = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
+                h = _res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
         else:
-            y = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
+            y = _res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
             blocks = blocks + [y]
             h = y
 
@@ -634,12 +636,12 @@ def layer_fwd(w, l, carried, m, inputs, plan, every, routes):
     x = rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
     o = w.mixer(x, inputs, plan) if w.mixer.mla else w.mixer(x, inputs)
     o = apply_lora(x, o, w, routes)
-    y = o if fresh else ops.elemwise.residual_add(o, y)
+    y = o if fresh else residual_add(o, y)
 
     r = w.mlp_res
-    h = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
+    h = _res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
     x = rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
-    y = ops.elemwise.residual_add(w.mlp(x), y)
+    y = residual_add(w.mlp(x), y)
     return (y, blocks)
 
 def forward(m, inputs):
@@ -657,7 +659,7 @@ def forward(m, inputs):
     )
     r = m.output_res
     if r != None and blocks:
-        y = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj)
+        y = _res_blend(y, blocks, r.norm, r.norm_eps, r.proj)
     x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
@@ -665,7 +667,7 @@ def forward(m, inputs):
 def run_mlp(x, f):
     if not f.routed:
         gate, up = f.gate(x), f.up(x)
-        act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
+        act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
         return f.down(act)
     logits = f.router(x)
     if f.bias != None:
@@ -687,7 +689,7 @@ def run_mlp(x, f):
     z = lat.down(x) if lat != None else x
     gate = ops.linear.moe_matmul_select(z, f.gate, routes, f.top_k)
     up = ops.linear.moe_matmul_select(z, f.up, routes, f.top_k)
-    act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
+    act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
     routed = ops.linear.moe_weighted_sum(
         ops.linear.moe_matmul_select(act, f.down, routes, f.top_k),
         weights,
@@ -697,8 +699,8 @@ def run_mlp(x, f):
         routed = lat.up(r)
     s = f.shared
     gate, up = s.gate(x), s.up(x)
-    act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-    return ops.elemwise.residual_add(s.down(act), routed)
+    act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
+    return residual_add(s.down(act), routed)
 
 def mla_mixer(x, inputs, plan, a):
     """Latent attention over every cached key, its rope part unrotated."""
@@ -706,7 +708,7 @@ def mla_mixer(x, inputs, plan, a):
     write_page = inputs.write_page(a.kv)
     write_offset = inputs.write_offset(a.kv)
     q_a = rmsnorm(a.q_a_proj(x), a.q_a_norm, a.q_a_norm_eps)
-    kv_c, k_pe = ops.attn.mla_latents(
+    kv_c, k_pe = mla_latents(
         a.kv_a_proj(x),
         a.kv_a_norm,
         a.kv_a_norm_eps,

@@ -1,8 +1,20 @@
 # Wan 2.2 TI2V 5B (its UMT5 text encoder and its VAE with it), and two
 # miniatures of its denoiser alone.
 
-load("//lib/dit.poem", "adaln_order", "attend", "biased_linear", "chunks", "embedder", "norm_modulate", "read_biased", "reordered")
-load("//lib/norm.poem", "rmsnorm")
+load(
+    "//lib/dit.poem",
+    "adaln_order",
+    "attend",
+    "biased_linear",
+    "chunks",
+    "embedder",
+    "norm_modulate",
+    "read_biased",
+    "reordered",
+)
+load("//lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "layernorm", "rmsnorm", "standardize")
 
 RAW = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["</s>", "<pad>", "<unk>"]], pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3})
@@ -140,18 +152,18 @@ def block(d, banks):
             group_block_diagonal(),
         )
         o = ops.gather.unpack_rows(o, vg.perm)
-        x = ops.elemwise.gated_residual_add(x, attn_gate, s.self_attn.out(o), vg.lanes)
+        x = gated_residual_add(x, attn_gate, s.self_attn.out(o), vg.lanes)
 
-        hc = ops.elemwise.layernorm(x, s.norm2, s.norm2_bias, NORM_EPS)
+        hc = layernorm(x, s.norm2, s.norm2_bias, NORM_EPS)
         cq = rmsnorm(s.cross.q(hc), s.cross.norm_q, NORM_EPS)
         ck, cv = s.cross.k(c), s.cross.v(c)
         ck = rmsnorm(ck, s.cross.norm_k, NORM_EPS)
         ca = attend(cq, ck, cv, vg, cg, hd, d.sm_scale, group_block_diagonal())
-        x = ops.elemwise.residual_add(s.cross.out(ca), x)
+        x = residual_add(s.cross.out(ca), x)
 
         hf = norm_modulate(x, ffn_ss, vg.lanes, NORM_EPS)
         f = s.ffn.down(ops.elemwise.gelu(s.ffn.up(hf), True))
-        return ops.elemwise.gated_residual_add(x, ffn_gate, f, vg.lanes)
+        return gated_residual_add(x, ffn_gate, f, vg.lanes)
     return module(s, block_fwd)
 
 def text_layer(banks):
@@ -172,11 +184,11 @@ def text_layer(banks):
         table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, te.max_tokens, te.buckets, TE_MAX_DISTANCE, True)
         x = rmsnorm(y, s.attn_norm, TE_EPS)
         o = attend(s.q(x), s.k(x), s.v(x), rows, rows, te.head_dim, 1.0, ops.attn.relative_bias(table, te.max_tokens))
-        y = ops.elemwise.residual_add(s.o(o), y)
+        y = residual_add(s.o(o), y)
 
         x = rmsnorm(y, s.ffn_norm, TE_EPS)
-        act = ops.linear.glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
-        return ops.elemwise.residual_add(s.wo(act), y)
+        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
+        return residual_add(s.wo(act), y)
     return module(s, layer_fwd)
 
 def text_encoder(banks):
@@ -661,7 +673,7 @@ def denoise(arm, m):
     ))
     temb = dit.time_embed.linear_2(h_t)
     proj = dit.time_proj(ops.elemwise.silu(temb))
-    head_mod = ops.elemwise.add_bias(dit.head_table, dit.head_proj(h_t))
+    head_mod = add_bias(dit.head_table, dit.head_proj(h_t))
 
     c = ctx.input("context", dtype.bf16, "row", d.text_dim, rows = CONTEXT_LEN if m.te != None else None)
     c = dit.text_embed.linear_2(ops.elemwise.gelu(dit.text_embed.linear_1(c), True))
@@ -671,7 +683,7 @@ def denoise(arm, m):
     x = dit.patch_embed(ops.conv.patchify(latents, grid, PATCH, tgrid))
 
     def step(l, b, x):
-        e = ops.elemwise.add_bias(b.table, ops.elemwise.copy(proj))
+        e = add_bias(b.table, copy(proj))
         return b(x, c, e, d, vg, cg)
 
     x = arm.fold_layers(dit.blocks, x, step)
@@ -692,8 +704,8 @@ def norm_silu(x, gain):
 
 def vae_decode(arm, vae, first):
     g0 = arm.grid()
-    z = ops.elemwise.copy(arm.input("latents", dtype.bf16, "voxel", vae.z))
-    z = ops.elemwise.standardize(z, vae.denorm_bias, vae.denorm_scale)
+    z = copy(arm.input("latents", dtype.bf16, "voxel", vae.z))
+    z = standardize(z, vae.denorm_bias, vae.denorm_scale)
     z, g = vconv(z, g0, vae.post_quant, arm)
     x, _ = vconv(z, g, vae.conv_in, arm)
 
@@ -724,7 +736,7 @@ def vae_decode(arm, vae, first):
     x = norm_silu(x, vae.norm_out)
     y, gy = vconv(x, g, vae.conv_out, arm)
     pixels, gp = ops.conv.pixel_shuffle(y, gy, [1, vae.patch, vae.patch])
-    pixels = ops.elemwise.clamp(pixels, -1.0, 1.0)
+    pixels = clamp(pixels, -1.0, 1.0)
     output("pixels", pixels, grid = gp)
     return pixels
 
@@ -766,6 +778,6 @@ def vae_encode(arm, vae, first):
     x = norm_silu(x, e.norm_out)
     h, gh = vconv(x, g, e.conv_out, arm)
     z, gz = vconv(h, gh, e.quant, arm)
-    z = ops.elemwise.standardize(z, e.norm_bias, e.norm_scale)
+    z = standardize(z, e.norm_bias, e.norm_scale)
     output("pixels", z, grid = gz)
     return z

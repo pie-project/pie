@@ -1,8 +1,10 @@
 # DFlash block drafter: transformer blocks that draft a block of tokens at once
 # from tapped trunk residual layers.
 
-load("//lib/reads.poem", "flattened")
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
+load("//lib/reads.poem", "flattened")
 
 def head(
         taps,
@@ -181,10 +183,10 @@ def tap(d, layer, y, fused):
     if layer not in d.taps:
         return fused
     part = d.fc[d.taps.index(layer)](y)
-    return part if fused == None else ops.elemwise.residual_add(part, fused)
+    return part if fused == None else residual_add(part, fused)
 
 def biased(x, bias):
-    return x if bias == None else ops.elemwise.add_bias(bias, x)
+    return x if bias == None else add_bias(bias, x)
 
 def conv_prepare(x, c):
     if c == None:
@@ -229,12 +231,12 @@ def arm(d, inputs, fused, h_block, block_draft):
         causal = b.window != None and not d.bidirectional
         o = ops.attn.paged(q, plan, inputs.kv(a.kv), b.window, hd, a.kv_heads, a.sm_scale, causal = causal)
         o = conv_finish(biased(a.o_proj(o), a.o_bias), b.attn_conv, attn_coeff)
-        h = ops.elemwise.residual_add(o, h)
+        h = residual_add(o, h)
 
         x = rmsnorm_plus_one(h, b.mlp_norm, b.mlp_norm_eps)
         x, mlp_coeff = conv_prepare(x, b.mlp_conv)
-        f = b.mlp.down(ops.linear.glu(b.mlp.gate(x), gating.swiglu(), up = b.mlp.up(x)))
-        h = ops.elemwise.residual_add(conv_finish(f, b.mlp_conv, mlp_coeff), h)
+        f = b.mlp.down(glu(b.mlp.gate(x), gating.swiglu(), up = b.mlp.up(x)))
+        h = residual_add(conv_finish(f, b.mlp_conv, mlp_coeff), h)
     return rmsnorm_plus_one(h, d.norm, d.norm_eps)
 
 def plant_readout(d, logits, inputs, read, block_draft):

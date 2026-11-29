@@ -7,14 +7,37 @@
 # bf16 checkpoint's import picks one it can write. Its indexer's projection,
 # four heads scored as one selection, stays whole across tensor-parallel ranks.
 
-load("//pie/codec.poem", "nvfp4_bank", read_fused = "fused")
+load("//lib/attn.poem", "attend", "pool_boundaries")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
+load("//lib/hyper.poem", "hc_expand", "hc_inject", "hc_mix")
 load("//lib/media.poem", "smart_resize")
-load("//lib/attn.poem", "pool_boundaries")
-load("//lib/qwen.poem", "LARGE", "PATCH", "MERGE", "VisionTower", "read_tower", "scatter", "positions", "rope", "routed", "draft_attn", "norm_of")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load(
+    "//lib/norm.poem",
+    "rmsnorm_gated",
+    "rmsnorm_grouped_plus_one",
+    "rmsnorm_per_head_plus_one",
+    "rmsnorm_plus_one",
+)
+load(
+    "//lib/qwen.poem",
+    "LARGE",
+    "MERGE",
+    "PATCH",
+    "VisionTower",
+    "draft_attn",
+    "norm_of",
+    "positions",
+    "read_tower",
+    "rope",
+    "routed",
+    "scatter",
+)
 load("//lib/reads.poem", "product", "squeezed")
 load("//lib/rope.poem", "yarn")
-load("//lib/spoken.poem", "QWEN_STOP", "QWEN_VISION", "QWEN_AUDIO")
-load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
+load("//lib/spoken.poem", "QWEN_AUDIO", "QWEN_STOP", "QWEN_VISION")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", read_fused = "fused", "nvfp4_bank")
 
 # Flash-Next ships Qwen3.8's template word for word.
 CHATML_QWEN38 = template("chatml", thinking = True, preserve_thinking = True, reasoning_effort = True, tools = True, xml_tools = True, generation_suffix = "<think>\n", stop = QWEN_STOP)
@@ -704,11 +727,11 @@ def moe(x, f):
     )
 
     gate = ops.linear.moe_matmul_select(x, f.gate, experts, f.top_k)
-    hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k))
+    hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, experts, f.top_k), weights)
     gate, up = f.shared.gate(x), f.shared.up(x)
-    shared = f.shared_down(ops.linear.glu(gate, gating.swiglu(), up = up))
-    return ops.linear.moe_sigmoid_gate_add(routed, shared, f.shared_gate(x))
+    shared = f.shared_down(glu(gate, gating.swiglu(), up = up))
+    return moe_sigmoid_gate_add(routed, shared, f.shared_gate(x))
 
 def block_fwd(w, y, inputs, m):
     x, normed = mix_in(y, w.attn_res, m)
@@ -724,11 +747,11 @@ def forward(m, inputs):
     narrow = m.embed(ids)
     if towered != None:
         narrow = scatter(narrow, towered, inputs)
-    y = ops.elemwise.hc_expand(narrow, m.streams)
+    y = hc_expand(narrow, m.streams)
 
     for l, w in enumerate(m.layers):
         if m.ple.layer == l:
-            y = ops.elemwise.residual_add(m.ple(y, ids, inputs, m), y)
+            y = residual_add(m.ple(y, ids, inputs, m), y)
         y = w(y, inputs, m)
 
     x, _ = mix_in(y, m.mixer, m)
@@ -751,11 +774,11 @@ def forward(m, inputs):
         for step in range(mtp.depth):
             e = m.embed(token)
             e = rmsnorm_plus_one(e, mtp.norm_embed, mtp.eps)
-            e = ops.elemwise.hc_expand(mtp.fc_embed(e), m.streams)
+            e = hc_expand(mtp.fc_embed(e), m.streams)
             h = rmsnorm_grouped_plus_one(hidden, mtp.norm_hidden, m.hidden, mtp.eps)
             routes = ops.linear.group_routes(h, m.streams)
             h = ops.linear.matmul_grouped(h, mtp.fc_hidden, routes, m.streams)
-            r = ops.elemwise.residual_add(e, h)
+            r = residual_add(e, h)
 
             x, normed = mix_in(r, w.attn_res, m)
             o = draft_attn(x, input_mtp, plan_mtp, a, m.head_dim, m.kv_heads, lambda q, k: rotate(q, k, dpos, m, a), append = step == 0)
@@ -779,10 +802,10 @@ def forward(m, inputs):
 def mix_in(y, res, m):
     normed = rmsnorm_grouped_plus_one(y, res.norm, m.hidden, res.eps)
     mix = res.up(ops.elemwise.silu_scaled(f32(1.0 / f32(m.streams)), res.down(normed)))
-    return (ops.elemwise.hc_mix(mix, normed, m.streams), normed)
+    return (hc_mix(mix, normed, m.streams), normed)
 
 def inject(o, normed, res, m, y):
-    return ops.elemwise.hc_inject(o, res.inject(normed), m.streams, y)
+    return hc_inject(o, res.inject(normed), m.streams, y)
 
 def run_ple(y, ids, inputs, m, p):
     ids_state = inputs.state(p.ids_state)
@@ -796,13 +819,13 @@ def run_ple(y, ids, inputs, m, p):
     key = rmsnorm_grouped_plus_one(p.key_proj(e), p.norm_key, m.hidden, p.eps)
     query = rmsnorm_grouped_plus_one(y, p.norm_query, m.hidden, p.eps)
     value = p.value_proj(e)
-    gated = ops.elemwise.ple_gate(key, query, value, m.streams)
+    gated = ple_gate(key, query, value, m.streams)
 
     normed = rmsnorm_grouped_plus_one(gated, p.norm_conv, m.hidden, p.eps)
     conv = ops.ssm.causal_conv1d_dilated(
         normed, p.conv, conv_state, p.conv_kernel, p.dilation
     )
-    return ops.elemwise.residual_add(conv, gated)
+    return residual_add(conv, gated)
 
 def rotate(q, k, positions, m, a):
     return rope(q, k, positions, m.tower != None, a.rotary_dim, m.head_dim, a.theta, rope_scaling(m.rope))
@@ -842,9 +865,9 @@ def attn_mixer(x, inputs, m, a, ix):
 
     # Each lane by its kind; decode and prefill lanes read the key blocks
     # the selector picked.
-    o = ops.attn.attend(q, inputs, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True,
+    o = attend(q, inputs, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True,
                         selection = qsa_select(x, inputs, m, a, ix), ratio = ix.ratio, scores = True)
-    return a.o_proj(ops.elemwise.gate_sigmoid_mul(o, gate))
+    return a.o_proj(gate_sigmoid_mul(o, gate))
 
 def gdn_mixer(x, inputs, g):
     conv_state = inputs.state(g.conv_state)
@@ -854,7 +877,7 @@ def gdn_mixer(x, inputs, g):
     # The gates read each v head's beta and alpha side by side.
     ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
     qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
-    gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+    gates = gdn_gates(ba, g.dt_bias, g.a_log)
     o = ops.ssm.gated_delta(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
     o = rmsnorm_gated(o, z, g.norm, g.v_dim, g.norm_eps, "sigmoid")
     return g.out_proj(o)

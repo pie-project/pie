@@ -1,11 +1,23 @@
 # FLUX.2 [klein] 4B, with its Qwen3 text encoder and its VAE, and a miniature
 # of its transformer alone.
 
-load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "adaln_order", "attend", "chunks", "norm_modulate", "reordered")
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "rmsnorm_per_head", "standardize")
 load("//lib/qwen3_encoder.poem", "QWEN3_4B", "Qwen3Encoder", "te_read")
-load("//lib/vae.poem", "conv_head", "convolve", "flux_vae", "read_conv", "vae_conv", "vae_decode", "vae_encode", "vae_read")
-load("//lib/norm.poem", "rmsnorm_per_head")
+load("//lib/spoken.poem", "QWEN_STOP")
+load(
+    "//lib/vae.poem",
+    "conv_head",
+    "convolve",
+    "flux_vae",
+    "read_conv",
+    "vae_conv",
+    "vae_decode",
+    "vae_encode",
+    "vae_read",
+)
 
 NO_THINKING = template("chatml", thinking = True, generation_suffix = "<think>\n\n</think>\n\n", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -127,8 +139,8 @@ def swiglu(d, banks):
     )
     def forward(s, x, mods, lanes):
         h = norm_modulate(x, mods.scale_shift, lanes, NORM_EPS)
-        h = ops.linear.glu(s.linear_in(h), gating.swiglu(), d.inter)
-        return ops.elemwise.gated_residual_add(x, mods.gate, s.linear_out(h), lanes)
+        h = glu(s.linear_in(h), gating.swiglu(), d.inter)
+        return gated_residual_add(x, mods.gate, s.linear_out(h), lanes)
     return module(s, forward)
 
 def side(d, banks):
@@ -146,8 +158,8 @@ def double_block(d, banks):
         iq, ik, iv = heads(img, s.img.attn, mod_img.attn, lanes_img, pos_img)
         o = attention(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
         o_txt, o_img = o.on(text), o.on(~text)
-        txt = ops.elemwise.gated_residual_add(txt, mod_txt.attn.gate, s.txt.attn.out(o_txt), lanes_txt)
-        img = ops.elemwise.gated_residual_add(img, mod_img.attn.gate, s.img.attn.out(o_img), lanes_img)
+        txt = gated_residual_add(txt, mod_txt.attn.gate, s.txt.attn.out(o_txt), lanes_txt)
+        img = gated_residual_add(img, mod_img.attn.gate, s.img.attn.out(o_img), lanes_img)
         txt = s.txt.ff(txt, mod_txt.mlp, lanes_txt)
         img = s.img.ff(img, mod_img.mlp, lanes_img)
         return (txt, img)
@@ -168,8 +180,8 @@ def single_block(d, banks):
         q, k, v = ops.gather.split_qkv(qkv, dim, dim)
         o = attention(turn(q, s.q_norm, positions, hd), turn(k, s.k_norm, positions, hd), v)
         a = s.out_attn(o)
-        f = s.out_mlp(ops.linear.glu(mlp, gating.swiglu(), inter))
-        return ops.elemwise.gated_residual_add(x, mod_single.gate, ops.elemwise.residual_add(a, f), lanes)
+        f = s.out_mlp(glu(mlp, gating.swiglu(), inter))
+        return gated_residual_add(x, mod_single.gate, residual_add(a, f), lanes)
     return module(s, forward)
 
 def embedder(d, banks):
@@ -443,7 +455,7 @@ def text(arm, m):
                 output("hidden", rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows))
             return
         part = m.te_context[i](y)
-        total[0] = part if total[0] == None else ops.elemwise.residual_add(part, total[0])
+        total[0] = part if total[0] == None else residual_add(part, total[0])
         if last:
             output("hidden", total[0])
 
@@ -479,7 +491,7 @@ def turn_positions(arm, m):
     ref = arm.on(reference)
     k = ref.input("reference", dtype.f32, "lane", 1)
     # 10 · (k + 1): `k + k` makes the value the scale owns.
-    shift = ops.elemwise.add_bias(
+    shift = add_bias(
         m.reference_shift,
         ops.elemwise.mul_scalar(f32(REFERENCE_TIME_STRIDE / 2.0), ops.elemwise.add(k, k)),
     )
@@ -561,8 +573,8 @@ def decode(arm, m):
     z = arm.input("latents", dtype.bf16, "voxel", VAE_CHANNELS)
     # The batch norm is per packed channel; the pack is also the input's fresh copy.
     z, grid = ops.conv.pixel_unshuffle(z, grid, [1, m.pack, m.pack])
-    z = ops.elemwise.standardize(z, lat.bn_zero, lat.bn_scale)
-    z = ops.elemwise.add_bias(lat.bn_mean, z)
+    z = standardize(z, lat.bn_zero, lat.bn_scale)
+    z = add_bias(lat.bn_mean, z)
     z, grid = ops.conv.pixel_shuffle(z, grid, [1, m.pack, m.pack])
     z = convolve(z, grid, lat.post_quant_conv)
     return vae_decode(m.vae, z, grid)
@@ -572,7 +584,7 @@ def encode(arm, m):
     h, grid = vae_encode(m.vae, arm)
     mean = convolve(h, grid, lat.quant_conv)
     packed, grid = ops.conv.pixel_unshuffle(mean, grid, [1, m.pack, m.pack])
-    z = ops.elemwise.standardize(packed, lat.bn_mean, lat.bn_rscale)
+    z = standardize(packed, lat.bn_mean, lat.bn_rscale)
     z, grid = ops.conv.pixel_shuffle(z, grid, [1, m.pack, m.pack])
     output("pixels", z, grid = grid)
     return z

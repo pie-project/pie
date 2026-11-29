@@ -1,9 +1,12 @@
 # Qwen3-ASR: a Whisper-style audio encoder in front of a dense Qwen3 that
 # writes the transcript.
 
-load("//pie/codec.poem", "mapped")
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head")
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//pie/codec.poem", "mapped")
 
 CHATML = template("chatml", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "<asr_text>"]])
@@ -38,7 +41,7 @@ def affine(in_, out, banks, bias = True):
     )
     def forward(s, x):
         y = s.w(x)
-        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+        return y if s.bias == None else add_bias(s.bias, y)
     return module(s, forward)
 
 def norm(c):
@@ -46,7 +49,7 @@ def norm(c):
         weight = weight([c], dtype.bf16),
         bias = weight([c], dtype.bf16),
     )
-    return module(s, lambda s, x, eps: ops.elemwise.layernorm(x, s.weight, s.bias, eps))
+    return module(s, lambda s, x, eps: layernorm(x, s.weight, s.bias, eps))
 
 TAPS3 = 9
 
@@ -105,8 +108,8 @@ def tower_layer(a, dense):
         for h in range(a.heads):
             each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), a.sm_scale)
             part = s.out[h](each)
-            o = part if o == None else ops.elemwise.residual_add(part, o)
-        y = ops.elemwise.add(ops.elemwise.add_bias(s.out_bias, o), y)
+            o = part if o == None else residual_add(part, o)
+        y = ops.elemwise.add(add_bias(s.out_bias, o), y)
         n = s.mlp_norm(y, a.eps)
         f = s.fc2(ops.elemwise.gelu(s.fc1(n), False))
         return ops.elemwise.add(f, y)
@@ -157,11 +160,11 @@ def thinker_layer(c, banks):
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, t.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.attend(q, arm, s.kv, t.q_heads, t.kv_heads, hd, t.sm_scale)
-        y = ops.elemwise.residual_add(s.o(o), y)
+        o = attend(q, arm, s.kv, t.q_heads, t.kv_heads, hd, t.sm_scale)
+        y = residual_add(s.o(o), y)
         x = rmsnorm(y, s.mlp_norm, t.eps)
-        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
-        return ops.elemwise.residual_add(f, y)
+        f = s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return residual_add(f, y)
     return module(s, layer_fwd)
 
 def thinker(c, banks):

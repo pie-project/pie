@@ -3,9 +3,11 @@
 # head rotated; every layer routed experts picked by a biased sigmoid, no
 # shared expert.
 
-load("//pie/codec.poem", "kept")
 load("//lib/attn.poem", "Attention")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
+load("//pie/codec.poem", "kept")
 
 def spoken(name):
     return template("minimax2", identity = "You are a helpful assistant. Your name is {} and is built by MiniMax.".format(name))
@@ -70,7 +72,7 @@ def minimax_layer(d, proj, experts, kv):
     def layer_fwd(s, y, inputs, m, positions):
         x = rmsnorm(y, s.attn_norm, m.eps)
         o = s.attn(x, inputs, positions)
-        y = ops.elemwise.residual_add(o, y)
+        y = residual_add(o, y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
         routes, weights = ops.linear.moe_route(
             s.router(x), m.experts, m.top_k,
@@ -78,8 +80,8 @@ def minimax_layer(d, proj, experts, kv):
             bias = s.bias,
         )
         gate = ops.linear.moe_matmul_select(x, s.gate, routes, m.top_k)
-        act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, m.top_k))
-        return ops.elemwise.residual_add(
+        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, m.top_k))
+        return residual_add(
             ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, m.top_k), weights),
             y,
         )

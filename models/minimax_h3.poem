@@ -2,10 +2,20 @@
 # Qwen3-VL text encoder it reads captions through; and its miniature, which
 # carries no text encoder.
 
-load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "adaln_order", "attend", "biased_linear", "chunks", "read_biased", "reordered")
-load("//lib/qwen3_encoder.poem", "Qwen3Encoder", "te_read")
+load(
+    "//lib/dit.poem",
+    "adaln_order",
+    "attend",
+    "biased_linear",
+    "chunks",
+    "read_biased",
+    "reordered",
+)
+load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/qwen3_encoder.poem", "Qwen3Encoder", "te_read")
+load("//lib/spoken.poem", "QWEN_STOP")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -95,18 +105,18 @@ def mlp(d, banks):
 
 def refine_fwd(b, x, m, geom):
     h = rmsnorm(x, b.norm1, NORM_EPS)
-    x = ops.elemwise.residual_add(run_attention(h, b.attn, m, geom, None), x)
+    x = residual_add(run_attention(h, b.attn, m, geom, None), x)
     h = rmsnorm(x, b.norm2, NORM_EPS)
-    return ops.elemwise.residual_add(run_mlp(h, b.mlp, m.dims), x)
+    return residual_add(run_mlp(h, b.mlp, m.dims), x)
 
 def denoise_fwd(b, x, m, sides, lanes, joint, positions):
     d = m.dims
     mods = merge([b.adaln[MODALITY[s.stream]](s.stemb) for s in sides])
     attn_ss, attn_gate, mlp_ss, mlp_gate = chunks(mods, [2 * d.dim, d.dim, 2 * d.dim, d.dim])
-    h = ops.elemwise.modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
-    x = ops.elemwise.gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
-    h = ops.elemwise.modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
-    return ops.elemwise.gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
+    h = modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
+    x = gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
+    h = modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
+    return gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
 
 def block(d, banks, modulated):
     """A refiner block, or (`modulated`) a denoiser block with an adaLN
@@ -311,7 +321,7 @@ def run_attention(x, a, m, g, positions):
     return a.out(o)
 
 def run_mlp(x, f, d):
-    return f.fc2(ops.linear.glu(f.fc1(x), gating.swiglu(), d.inter))
+    return f.fc2(glu(f.fc1(x), gating.swiglu(), d.inter))
 
 def refine(arm, m):
     d = m.dims
@@ -339,20 +349,20 @@ GRID_CENTRE = 16.0
 FRAME_TICKS = 17.0 / 3.0
 
 # In-place ops must be the last read of their operand; `fresh` copies first.
-fresh = ops.elemwise.copy
+fresh = copy
 
 def frames_time(k, m):
     """`5/3 · Σ_{f<k} FRAMES[f mod 5]`, the ticks `k` latent frames cover."""
     c = m.rope
-    five = ops.elemwise.add_bias(c.five, ops.elemwise.mul_scalar(0.0, fresh(k)))
-    tail = ops.elemwise.mod(ops.elemwise.add_bias(c.four, fresh(k)), five)
-    return ops.elemwise.add(ops.elemwise.mul_scalar(FRAME_TICKS, fresh(k)), ops.elemwise.add_bias(c.minus_four, tail))
+    five = add_bias(c.five, ops.elemwise.mul_scalar(0.0, fresh(k)))
+    tail = ops.elemwise.mod(add_bias(c.four, fresh(k)), five)
+    return ops.elemwise.add(ops.elemwise.mul_scalar(FRAME_TICKS, fresh(k)), add_bias(c.minus_four, tail))
 
 def grid_axis(cell, n, area, m):
     """A cell on an aspect-normalised axis of `n` cells: `16 + 16 · (2·cell −
     n) / √area`."""
     span = ops.elemwise.add(ops.elemwise.mul_scalar(2.0, fresh(cell)), ops.elemwise.mul_scalar(-1.0, fresh(n)))
-    return ops.elemwise.add_bias(m.rope.centre, ops.elemwise.mul_scalar(GRID_CENTRE, ops.elemwise.div(span, area)))
+    return add_bias(m.rope.centre, ops.elemwise.mul_scalar(GRID_CENTRE, ops.elemwise.div(span, area)))
 
 def turn_positions(arm, m, streams):
     text, video, audio, reference = streams
@@ -377,7 +387,7 @@ def turn_positions(arm, m, streams):
     w = grid_axis(j, nw, area, m)
     video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k, m)), h, w])
 
-    last = ops.elemwise.add_bias(m.rope.minus_span, frames_time(v_frames, m))
+    last = add_bias(m.rope.minus_span, frames_time(v_frames, m))
     reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
 
     ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
@@ -433,7 +443,7 @@ def denoise(arm, m):
     x = arm.fold_layers(dit.blocks, x, lambda l, b, x: b(x, m, sides, lanes, joint, positions))
 
     final_mod = merge([dit.final_adaln(s.stemb) for s in sides])
-    h = ops.elemwise.modulate(rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")
+    h = modulate(rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")
     rest = h.on(~switch_is("stream", "context"))
     h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
     h_audio = rest.on(switch_is("stream", "audio"))

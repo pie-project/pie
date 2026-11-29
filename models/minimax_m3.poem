@@ -1,8 +1,19 @@
 # MiniMax-M3, its language model, and a six-layer, eight-expert miniature
 # of it: three dense layers and three sparse.
 
-load("//pie/codec.poem", "bank", "kept", "land", "nvfp4_packed_bank", "nvfp4_packed_widened", read_weight = "weight")
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
+load(
+    "//pie/codec.poem",
+    "bank",
+    "kept",
+    "land",
+    "nvfp4_packed_bank",
+    "nvfp4_packed_widened",
+    read_weight = "weight",
+)
 
 MINIMAX = template("minimax")
 TOKENIZER = tokenizer(markers = [["[e~[", "]~b]", "]~!b[", "]<]minimax[>[", "<mm:think>", "</mm:think>"]])
@@ -167,10 +178,10 @@ def routed(d, mix):
 def layer_fwd(w, y, inputs, m):
     x = rmsnorm_plus_one(y, w.attn_norm, m.norm_eps)
     o = attn_mixer(x, inputs, m, w.attn, w.indexer)
-    y = ops.elemwise.residual_add(o, y)
+    y = residual_add(o, y)
     x = rmsnorm_plus_one(y, w.mlp_norm, m.norm_eps)
     f = moe(x, w.mlp) if w.mlp != None else swiglu_oai(x, w.dense)
-    return ops.elemwise.residual_add(f, y)
+    return residual_add(f, y)
 
 def declare(id, deploy):
     mixed = deploy.weights == [MX8, NV4]
@@ -307,7 +318,7 @@ def forward(m, inputs):
 
 def swiglu_oai(x, f):
     gate, up = f.gate(x), f.up(x)
-    act = ops.linear.glu(gate, gating.swiglu_alpha(f.alpha), up = up, limit = f.limit)
+    act = glu(gate, gating.swiglu_alpha(f.alpha), up = up, limit = f.limit)
     return f.down(act)
 
 def moe(x, f):
@@ -321,9 +332,9 @@ def moe(x, f):
     )
 
     gate = ops.linear.moe_matmul_select(x, f.gate, experts, f.top_k)
-    act = ops.linear.glu(gate, gating.swiglu_alpha(f.alpha), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k), limit = f.limit)
+    act = glu(gate, gating.swiglu_alpha(f.alpha), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k), limit = f.limit)
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, experts, f.top_k), weights)
-    return ops.elemwise.residual_add(swiglu_oai(x, f.shared), routed)
+    return residual_add(swiglu_oai(x, f.shared), routed)
 
 def select_blocks(x, inputs, a, ix):
     """Each row's blocks, `ix.top_k` for each kv head."""
@@ -351,6 +362,6 @@ def attn_mixer(x, inputs, m, a, ix):
     # Each lane by its kind; on a sparse layer decode and prefill lanes read
     # the key blocks the indexer picked, one pick a head.
     selection = select_blocks(x, inputs, a, ix) if ix != None else None
-    o = ops.attn.attend(q, inputs, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True,
+    o = attend(q, inputs, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True,
                         selection = selection, ratio = ix.block if ix != None else None, per_head = True, scores = True)
     return a.o_proj(o)

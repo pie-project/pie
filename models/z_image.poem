@@ -1,11 +1,13 @@
 # Z-Image Turbo, with its Qwen3 text encoder and its VAE, and a miniature of
 # its diffusion transformer alone.
 
-load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "attend", "biased_linear", "chunks", "read_biased")
+load("//lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "layernorm_no_scale", "rmsnorm", "rmsnorm_per_head", "standardize")
 load("//lib/qwen3_encoder.poem", "QWEN3_4B", "Qwen3Encoder", "te_read")
+load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/vae.poem", "flux_vae", "vae_decode", "vae_encode", "vae_read")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -105,7 +107,7 @@ def block(d, modulated, banks):
 
         h = rmsnorm(x, s.attn_norm1, NORM_EPS)
         if mods != None:
-            h = ops.elemwise.modulate(h, mods[0].scale_msa, mods[1], "scale")
+            h = modulate(h, mods[0].scale_msa, mods[1], "scale")
         q, k, v = s.attn.q(h), s.attn.k(h), s.attn.v(h)
 
         def turn(x, gain):
@@ -131,22 +133,22 @@ def block(d, modulated, banks):
         o = rmsnorm(o, s.attn_norm2, NORM_EPS)
         at("b0.norm2", o)
         if mods != None:
-            x = ops.elemwise.gated_residual_add(x, mods[0].gate_msa, o, mods[1])
+            x = gated_residual_add(x, mods[0].gate_msa, o, mods[1])
         else:
-            x = ops.elemwise.residual_add(o, x)
+            x = residual_add(o, x)
         at("b0.res1", x)
 
         h = rmsnorm(x, s.ffn_norm1, NORM_EPS)
         if mods != None:
-            h = ops.elemwise.modulate(h, mods[0].scale_mlp, mods[1], "scale")
-        f = s.mlp.down(ops.linear.glu(s.mlp.gate(h), gating.swiglu(), up = s.mlp.up(h)))
+            h = modulate(h, mods[0].scale_mlp, mods[1], "scale")
+        f = s.mlp.down(glu(s.mlp.gate(h), gating.swiglu(), up = s.mlp.up(h)))
         at("b0.ffn", f)
         f = rmsnorm(f, s.ffn_norm2, NORM_EPS)
         at("b0.ffn_norm2", f)
         if mods != None:
-            out = ops.elemwise.gated_residual_add(x, mods[0].gate_mlp, f, mods[1])
+            out = gated_residual_add(x, mods[0].gate_mlp, f, mods[1])
         else:
-            out = ops.elemwise.residual_add(f, x)
+            out = residual_add(f, x)
         at("b0.res2", out)
         return (out, hit[0])
     return module(s, block_fwd)
@@ -343,7 +345,7 @@ def turn_positions(arm, computed):
 def cells(arm, dit):
     """`(1 + t, h, w)` on a patch, `(1 + j, 0, 0)` on any other row; size zeros off every clip."""
     cell, size = ops.gather.split_rows(ops.conv.cells(arm.token_grid(PATCH_BOX), arm.positions(), 0), ROPE_AXES)
-    return ops.elemwise.add_bias(dit.origin, cell), size
+    return add_bias(dit.origin, cell), size
 
 def caption_positions(arm, dit):
     return cells(arm, dit)[0]
@@ -357,7 +359,7 @@ def padded_caption(arm, dit):
     """The caption positions and each row's pad flag: 1 past the lane's `length`."""
     t, hw = ops.gather.split_rows(caption_positions(arm, dit), 1)
     length = ops.gather.gather_rows(arm.input("length", dtype.f32, "lane", 1), arm.request_of_token())
-    pad = ops.elemwise.clamp(ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, length)), 0.0, 1.0)
+    pad = clamp(ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, length)), 0.0, 1.0)
     t = ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, ops.elemwise.mul(t, pad)))
     return ops.gather.concat_cols([t, hw]), pad
 
@@ -366,7 +368,7 @@ def refine(ctx, m, positions, pad):
     c = ctx.input("context", dtype.bf16, "row", d.cap_width, rows = CAPTION_ROWS)
     c = rmsnorm(c, dit.cap_norm, NORM_EPS)
     c = dit.cap_embed(c)
-    c = ops.elemwise.modulate(c, dit.cap_pad_mod(pad), None, "scale_shift")
+    c = modulate(c, dit.cap_pad_mod(pad), None, "scale_shift")
     geom = struct(positions = positions, perm = ctx.row_permutation(), csr = ctx.lane_indptr(), mask = unmasked())
     return ctx.fold_layers(dit.context_refiner, c, lambda l, b, c: b(c, None, m, geom, "")[0])
 
@@ -399,7 +401,7 @@ def denoise(arm, m):
     # An image row sits at `(1 + T, h, w)` after its group's T padded caption rows.
     cell, size = cells(img, dit)
     frames, _ = ops.gather.split_rows(size, 1)
-    x_pad = ops.elemwise.clamp(ops.elemwise.add_bias(dit.one, ops.elemwise.mul_scalar(-1.0, frames)), 0.0, 1.0)
+    x_pad = clamp(add_bias(dit.one, ops.elemwise.mul_scalar(-1.0, frames)), 0.0, 1.0)
     follow = ops.gather.group_rows(ctx.group_indptr(), arm.group_of_lane(), lanes)
     t_col, hw = ops.gather.split_rows(cell, 1)
     t_col = ops.elemwise.add(t_col, follow.on(image))
@@ -417,7 +419,7 @@ def denoise(arm, m):
     # 1000 - t. An in-place op cannot write a runtime input, so `t + t`
     # makes the value the scale owns, the scale halving it back.
     t = arm.input("timestep", dtype.f32, "lane", 1)
-    u = ops.elemwise.add_bias(dit.t_flip, ops.elemwise.mul_scalar(-0.5, ops.elemwise.add(t, t)))
+    u = add_bias(dit.t_flip, ops.elemwise.mul_scalar(-0.5, ops.elemwise.add(t, t)))
     temb = ops.elemwise.sinusoid(u, m.t_freq_dim, T_MAX_PERIOD, True, 1.0)
     temb = dit.t_mlp1(ops.elemwise.silu(dit.t_mlp0(temb)))
 
@@ -442,7 +444,7 @@ def denoise(arm, m):
     if tap == "latents":
         return tapped_velocity(x, context)
     x = dit.x_embed(x)
-    x = ops.elemwise.modulate(x, dit.x_pad_mod(x_pad), None, "scale_shift")
+    x = modulate(x, dit.x_pad_mod(x_pad), None, "scale_shift")
     if tap == "x_linear":
         return tapped_velocity(x, context)
     if tap == "x_embed":
@@ -455,7 +457,7 @@ def denoise(arm, m):
         if l == 0 and tap in ["normed0", "scaled0"]:
             h = rmsnorm(x, b.attn_norm1, NORM_EPS)
             if tap == "scaled0":
-                h = ops.elemwise.modulate(h, mods.scale_msa, img_lanes, "scale")
+                h = modulate(h, mods.scale_msa, img_lanes, "scale")
             return stop(h)
         x, hit = b(x, (mods, img_lanes), m, own, tap if l == 0 else "")
         if hit != None:
@@ -485,7 +487,7 @@ def denoise(arm, m):
 
     scale = dit.final_ada(ops.elemwise.silu(temb)).on(image)
     u = u.on(image)
-    h = ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(u, FINAL_LN_EPS), scale, img_lanes, "scale")
+    h = modulate(layernorm_no_scale(u, FINAL_LN_EPS), scale, img_lanes, "scale")
     if tap == "final_norm":
         return tapped_velocity(h, context)
     v = dit.final_linear(h)
@@ -502,12 +504,12 @@ def decode(arm, m):
     z = arm.input("latents", dtype.bf16, "voxel", m.channels)
     # z / s + shift, `z + z` owned (as above) and its halving folded into 1 / s.
     scale = f32(0.5 * f32(1.0 / f32(SCALING_FACTOR)))
-    z = ops.elemwise.add_bias(m.vae.latent.shift, ops.elemwise.mul_scalar(scale, ops.elemwise.add(z, z)))
+    z = add_bias(m.vae.latent.shift, ops.elemwise.mul_scalar(scale, ops.elemwise.add(z, z)))
     return vae_decode(m.vae, z, grid)
 
 def encode(arm, m):
     mean, grid = vae_encode(m.vae, arm)
     # (mean - shift) * s: the latent the denoiser reads and `decode` takes.
-    z = ops.elemwise.standardize(mean, m.vae.latent.shift, m.vae.latent.scale)
+    z = standardize(mean, m.vae.latent.shift, m.vae.latent.scale)
     output("pixels", z, grid = grid)
     return z

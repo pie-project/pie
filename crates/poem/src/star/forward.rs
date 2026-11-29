@@ -114,6 +114,39 @@ fn value_methods(builder: &mut MethodsBuilder) {
         dsl("width", || x.width())
     }
 
+    /// The element dtype of this value.
+    fn dtype(this: &ValueHandle) -> anyhow::Result<crate::star::values::DtypeValue> {
+        let x = held(*this);
+        dsl("dtype", || crate::star::values::DtypeValue(x.dtype()))
+    }
+
+    /// Whether this value is being traced inside an algebraic fusion pattern.
+    fn is_pattern(this: &ValueHandle) -> anyhow::Result<bool> {
+        let x = held(*this);
+        dsl("is_pattern", || x.rec().is_pattern())
+    }
+
+    /// Whether any row of this value can satisfy `fact` (or its own guard when
+    /// `fact` is `None`).
+    fn possible(
+        this: &ValueHandle,
+        #[starlark(require = pos, default = NoneOr::None)] fact: NoneOr<Star<'_>>,
+    ) -> anyhow::Result<bool> {
+        let x = held(*this);
+        let p = match fact {
+            NoneOr::None => None,
+            NoneOr::Other(v) => Some(predicate(v)?),
+        };
+        dsl("possible", || {
+            use poem_ir::Guard;
+            let guard = match p {
+                Some(pred) => Guard::and(x.cond(), x.rec().guard_of(&pred)),
+                None => x.cond(),
+            };
+            !guard.implies(&!Guard::Always)
+        })
+    }
+
     /// The rows of this value `fact` holds for.
     fn on(
         this: &ValueHandle,
@@ -498,7 +531,6 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
     builder.namespace("fact", facts);
     crate::star::bind::wholes(builder);
     builder.namespace("rotary", crate::star::bind::rotary);
-    builder.namespace("gating", crate::star::bind::gating);
     builder.namespace("routing", crate::star::bind::routing);
 }
 

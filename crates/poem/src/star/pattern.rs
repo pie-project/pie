@@ -1155,16 +1155,18 @@ mod tests {
 
     #[test]
     fn star_pattern_traces_real_poem_norm_lib_and_captures_consts() {
+        let elemwise_lib = include_str!("../../../../models/lib/elemwise.poem");
         let norm_lib = include_str!("../../../../models/lib/norm.poem");
         let pat_src = r#"
-load("//lib/norm.poem", "rmsnorm")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
 
 def pat_res_rmsnorm(plus_one):
     def trace(p):
         p.free("value")
         x, y, w = p.rows("x"), p.rows("y"), p.weight("weight")
-        s = p.export("y_out", ops.elemwise.residual_add(x, y))
-        out = ops.elemwise.rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
+        s = p.export("y_out", residual_add(x, y))
+        out = rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
         p.export("out", out)
         p.const_bool("plus_one", plus_one)
     return trace
@@ -1177,8 +1179,15 @@ pattern_def(
     attrs = ["plus_one", "eps"],
 )
 "#;
-        let specs = eval_pattern_source("norm.star", pat_src, &[("//lib/norm.poem", norm_lib)])
-            .expect("eval pattern");
+        let specs = eval_pattern_source(
+            "norm.star",
+            pat_src,
+            &[
+                ("//lib/elemwise.poem", elemwise_lib),
+                ("//lib/norm.poem", norm_lib),
+            ],
+        )
+        .expect("eval pattern");
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].symbol, "fused.residual_add_rmsnorm");
         assert_eq!(specs[0].alts.len(), 2);

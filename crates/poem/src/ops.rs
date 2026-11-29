@@ -1,12 +1,13 @@
 use crate::declare::Weight;
 use crate::record::{Recorder, Value};
 use poem_ir::{
-    ActQuant, Attn, Collective, Dim, Dtype, Elemwise, GateActivation, Gather, IndexScore, Linear,
-    MropeForm, PixelOrder, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind, Ty, ValueId,
+    ActQuant, Attn, Collective, Dim, Dtype, Elemwise, Gather, IndexScore, Linear, MropeForm,
+    PixelOrder, RaggedMask, RopeForm, Sampling, Ssm, StructKind, TapKind, Ty, ValueId,
 };
 
 pub mod attn;
 pub mod collective;
+pub(crate) mod compat;
 pub mod conv;
 pub mod elemwise;
 pub mod extern_op;

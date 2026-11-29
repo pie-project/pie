@@ -1,8 +1,10 @@
 # Shared Qwen 3.x / 4.x components: VisionTower (`module(s, forward)`),
 # multimodal M-RoPE, routed+shared MoE block declaration, and gated draft attention.
 
+load("//lib/elemwise.poem", "add_bias", "gate_sigmoid_mul", "residual_add")
+load("//lib/mlp.poem", "gelu_tanh")
+load("//lib/norm.poem", "layernorm", "rmsnorm_per_head_plus_one")
 load("//lib/reads.poem", "flattened")
-load("//lib/norm.poem", "rmsnorm_per_head_plus_one")
 
 SMALL = struct(depth = 12, hidden = 768, heads = 12, inter = 3072)
 MEDIUM = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096)
@@ -71,27 +73,27 @@ def VisionTower(size, out, dt):
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
 
-        y = ops.elemwise.add_bias(s.patch_embed_bias, s.patch_embed(x))
+        y = add_bias(s.patch_embed_bias, s.patch_embed(x))
         ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", s.grid_side)
         pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, s.positions)
-        y = ops.elemwise.residual_add(pos, y)
+        y = residual_add(pos, y)
 
         for b in s.blocks:
-            n = ops.elemwise.layernorm(y, b.norm1, b.norm1_bias, s.norm_eps)
-            q, k, v = ops.gather.split_qkv(ops.elemwise.add_bias(b.qkv_bias, b.qkv(n)), s.hidden, s.hidden)
+            n = layernorm(y, b.norm1, b.norm1_bias, s.norm_eps)
+            q, k, v = ops.gather.split_qkv(add_bias(b.qkv_bias, b.qkv(n)), s.hidden, s.hidden)
             q, k = ops.elemwise.rope(q, grid, d, s.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
             o = ops.attn.dense(q, k, v, segments, d, s.sm_scale)
-            y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.proj_bias, b.proj(o)), y)
+            y = residual_add(add_bias(b.proj_bias, b.proj(o)), y)
 
-            n = ops.elemwise.layernorm(y, b.norm2, b.norm2_bias, s.norm_eps)
-            a = ops.linear.gelu_tanh(ops.elemwise.add_bias(b.fc1_bias, b.fc1(n)))
-            y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.fc2_bias, b.fc2(a)), y)
+            n = layernorm(y, b.norm2, b.norm2_bias, s.norm_eps)
+            a = gelu_tanh(add_bias(b.fc1_bias, b.fc1(n)))
+            y = residual_add(add_bias(b.fc2_bias, b.fc2(a)), y)
 
         mg = s.merger
-        n = ops.elemwise.layernorm(y, mg.norm, mg.norm_bias, s.norm_eps)
+        n = layernorm(y, mg.norm, mg.norm_bias, s.norm_eps)
         folded = ops.gather.merge_rows(n, s.merge)
-        a = ops.linear.gelu_tanh(ops.elemwise.add_bias(mg.fc1_bias, mg.fc1(folded)))
-        return ops.elemwise.add_bias(mg.fc2_bias, mg.fc2(a))
+        a = gelu_tanh(add_bias(mg.fc1_bias, mg.fc1(folded)))
+        return add_bias(mg.fc2_bias, mg.fc2(a))
 
     return module(s, forward)
 
@@ -179,7 +181,7 @@ def draft_attn(x, inputs, plan, a, head_dim, kv_heads, rope, append = True):
     if append:
         ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
     o = ops.attn.paged(q, plan, pages, None, d, kv_heads, a.sm_scale)
-    return a.o_proj(ops.elemwise.gate_sigmoid_mul(o, gate))
+    return a.o_proj(gate_sigmoid_mul(o, gate))
 
 def norm_of(layout):
     """Read norm weights, subtracting 1.0 for MLX-exported `(1 + w)` checkpoints."""

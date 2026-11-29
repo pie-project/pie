@@ -1,7 +1,10 @@
 # Dots3 NOTE: the text half of the released model, and its six-layer,
 # 16-expert miniature.
 
-load("//lib/lora.poem", "lora_banks", "apply_lora")
+load("//lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
+load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
 
 DOTS = template("dots")
@@ -119,10 +122,10 @@ def layer_fwd(w, y, inputs, routes):
     else:
         o = run_attention(x, inputs, a)
     o = apply_lora(x, o, w, routes)
-    y = ops.elemwise.residual_add(o, y)
+    y = residual_add(o, y)
 
     x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-    return ops.elemwise.residual_add(mlp(x, w.mlp), y)
+    return residual_add(mlp(x, w.mlp), y)
 
 def declare(id, deploy):
     r = roles(deploy, "weights", "experts")
@@ -294,7 +297,7 @@ def run_attention(x, inputs, a, select = None):
 
     selection = select(q_a) if select != None else None
 
-    kv_c, k_pe = ops.attn.mla_latents(kv_a, a.kv_a_norm, a.norm_eps, a.kv_lora_rank)
+    kv_c, k_pe = mla_latents(kv_a, a.kv_a_norm, a.norm_eps, a.kv_lora_rank)
     k_pe = rope(rmsnorm(k_pe, a.k_pe_norm, a.norm_eps), positions, a)
     ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
@@ -303,11 +306,11 @@ def run_attention(x, inputs, a, select = None):
     q = ops.attn.mla_absorb_q(q_nope, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
 
     # A selection's lanes read the keys it picked; the rest their window.
-    scored = ops.attn.attend_mla(q, q_pe, inputs, a.kv, a.heads, a.kv_lora_rank, a.sm_scale,
+    scored = attend_mla(q, q_pe, inputs, a.kv, a.heads, a.kv_lora_rank, a.sm_scale,
                                  window = a.window, selection = selection)
 
     o = ops.attn.mla_absorb_out(scored, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
-    o = ops.elemwise.gate_sigmoid_mul_heads(o, a.gate(x), a.v_head_dim, 1.0)
+    o = gate_sigmoid_mul_heads(o, a.gate(x), a.v_head_dim, 1.0)
     return a.o_proj(o)
 
 def forward(m, inputs):
@@ -321,7 +324,7 @@ def forward(m, inputs):
 def mlp(x, f):
     if not f.routed:
         gate, up = f.gate(x), f.up(x)
-        return f.down(ops.linear.glu(gate, gating.swiglu(), up = up))
+        return f.down(glu(gate, gating.swiglu(), up = up))
     routes, weights = ops.linear.moe_route(
         f.router(x),
         f.experts,
@@ -331,19 +334,19 @@ def mlp(x, f):
     )
 
     gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
-    act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
+    act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
     s = f.shared
     gate, up = s.gate(x), s.up(x)
-    shared = s.down(ops.linear.glu(gate, gating.swiglu(), up = up))
-    return ops.elemwise.residual_add(shared, routed)
+    shared = s.down(glu(gate, gating.swiglu(), up = up))
+    return residual_add(shared, routed)
 
 def index_select(x, q_a, inputs, ix):
     keys = inputs.kv(ix.keys)
     positions = inputs.positions()
     write_page = inputs.write_page(ix.keys)
     write_offset = inputs.write_offset(ix.keys)
-    k = ops.attn.index_layernorm_rope(
+    k = index_layernorm_rope(
         ix.k_proj(x),
         positions,
         ix.k_norm,
@@ -353,7 +356,7 @@ def index_select(x, q_a, inputs, ix):
         ix.theta,
     )
     ops.attn.index_kv_append(k, keys, write_page, write_offset)
-    q = ops.attn.index_rope(
+    q = index_rope(
         ix.q_proj(q_a),
         positions,
         ix.heads,

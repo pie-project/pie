@@ -1,8 +1,20 @@
 # gpt-oss 20B (with a DFlash drafter or without), its five-layer,
 # sixteen-expert miniature, and 120B.
 
+load("//lib/attn.poem", "attend")
+load(
+    "//lib/dflash.poem",
+    "arm",
+    "bind_aux",
+    "block_rows",
+    dflash_declare = "declare",
+    dflash_head = "head",
+    "plant_readout",
+    "tap",
+)
+load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_declare = "declare", dflash_head = "head")
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("//lib/norm.poem", "rmsnorm")
 
 HARMONY = template("harmony")
@@ -149,9 +161,9 @@ def gptoss_layer(l, d, weights, experts, router, iw, kv):
         write_offset = inputs.write_offset(at.kv)
 
         x = rmsnorm(y, s.attn_norm, s.attn_norm_eps)
-        q = ops.elemwise.add_bias(at.q_bias, at.q(x))
-        k = ops.elemwise.add_bias(at.k_bias, at.k(x))
-        v = ops.elemwise.add_bias(at.v_bias, at.v(x))
+        q = add_bias(at.q_bias, at.q(x))
+        k = add_bias(at.k_bias, at.k(x))
+        v = add_bias(at.v_bias, at.v(x))
 
         rope = m.rope
         q, k = ops.elemwise.rope(
@@ -173,24 +185,24 @@ def gptoss_layer(l, d, weights, experts, router, iw, kv):
         win = m.window if r == WINDOWED else None
         # Each lane by its kind, the sinks folded in; a full layer's scores
         # are read out.
-        a = ops.attn.attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
+        a = attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
                             sinks = at.sinks, mask = True, scores = r == FULL)
 
-        o = apply_lora(x, ops.elemwise.add_bias(at.o_bias, at.o_proj(a)), s, routes)
-        y = ops.elemwise.residual_add(o, y)
+        o = apply_lora(x, add_bias(at.o_bias, at.o_proj(a)), s, routes)
+        y = residual_add(o, y)
 
         e = s.mlp
         x = rmsnorm(y, s.mlp_norm, s.mlp_norm_eps)
         experts, weights = ops.linear.moe_route(
-            ops.elemwise.add_bias(e.router_bias, e.router(x)),
+            add_bias(e.router_bias, e.router(x)),
             e.experts, e.top_k, routing.softmax(),
         )
         gate = ops.linear.moe_matmul_select(x, e.gate, experts, e.top_k, bias = e.gate_bias)
         up = ops.linear.moe_matmul_select(x, e.up, experts, e.top_k, bias = e.up_bias)
-        act = ops.linear.glu(gate, gating.swiglu_alpha(e.swiglu_alpha), up = up, limit = e.swiglu_limit)
+        act = glu(gate, gating.swiglu_alpha(e.swiglu_alpha), up = up, limit = e.swiglu_limit)
         routed = ops.linear.moe_matmul_select(act, e.down, experts, e.top_k)
-        f = ops.linear.moe_bias_sum(ops.linear.moe_weighted_sum(routed, weights), e.down_bias, experts, weights)
-        return ops.elemwise.residual_add(f, y)
+        f = moe_bias_sum(ops.linear.moe_weighted_sum(routed, weights), e.down_bias, experts, weights)
+        return residual_add(f, y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):

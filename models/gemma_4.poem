@@ -3,12 +3,30 @@
 # head or vision tower), E2B and E4B's miniatures; and DiffusionGemma, 26B-A4B
 # as a block-diffusion text model.
 
-load("//pie/codec.poem", "nvfp4_bank", read_fused = "fused")
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_head = "head", dflash_declare = "declare")
+load("//lib/attn.poem", _attend = "attend", "logit_softcap")
+load(
+    "//lib/dflash.poem",
+    "arm",
+    "bind_aux",
+    "block_rows",
+    dflash_declare = "declare",
+    dflash_head = "head",
+    "plant_readout",
+    "tap",
+)
+load("//lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/media.poem", "budget_resize")
+load("//lib/mlp.poem", "gating", "glu")
+load(
+    "//lib/norm.poem",
+    "rmsnorm",
+    "rmsnorm_no_scale",
+    "rmsnorm_per_head",
+    _standardize = "standardize",
+)
 load("//lib/reads.poem", "flattened")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
+load("//pie/codec.poem", read_fused = "fused", "nvfp4_bank")
 
 GEMMA = template("gemma")
 # 26B-A4B and 31B: an unthinking turn's cue closes an empty thought channel
@@ -956,9 +974,9 @@ def forward(m, inputs):
             m.vocab,
         ) * root
         normed = rmsnorm(soft, sc.pre_norm, sc.norm_eps)
-        act = ops.linear.glu(sc.gate(normed), gating.geglu_tanh(), up = sc.up(normed))
+        act = glu(sc.gate(normed), gating.geglu_tanh(), up = sc.up(normed))
         signal = sc.down(act)
-        den = rmsnorm_no_scale(ops.elemwise.residual_add(den, signal), m.hidden, sc.norm_eps)
+        den = rmsnorm_no_scale(residual_add(den, signal), m.hidden, sc.norm_eps)
         y = merge([den, enc])
 
     h_block = None
@@ -1008,7 +1026,7 @@ def forward(m, inputs):
         # or capture scores); a global layer's scores are read out.
         lanes = trunk_inputs.on(~read) if all_rows else trunk_inputs
         causal = ~switch_is("mode", "denoise") if m.self_cond != None else None
-        a = ops.attn.attend(q, lanes, at.kv, m.q_heads, kv_heads, d, at.sm_scale, window = win,
+        a = _attend(q, lanes, at.kv, m.q_heads, kv_heads, d, at.sm_scale, window = win,
                             causal = causal, mask = True, scores = at.reading != SLIDING)
         return normed, a, routes
 
@@ -1030,9 +1048,9 @@ def forward(m, inputs):
         o = w.o_proj(a)
         o = apply_lora(normed, o, w, layer_routes)
 
-        y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, w.post_attn_norm_eps), y)
+        y = residual_add(rmsnorm(o, w.post_attn_norm, w.post_attn_norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
-        act = ops.linear.glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
+        act = glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
         f = w.down(act)
         if w.moe != None:
             x = w.moe
@@ -1047,21 +1065,21 @@ def forward(m, inputs):
             moe_in = rmsnorm(y, x.pre_ffw_norm_2, x.pre_ffw_norm_2_eps)
             gate = ops.linear.moe_matmul_select(moe_in, x.gate, experts, x.top_k)
             up = ops.linear.moe_matmul_select(moe_in, x.up, experts, x.top_k)
-            hidden = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
+            hidden = glu(gate, gating.geglu_tanh(), up = up)
             routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, x.down, experts, x.top_k), weights)
             h2 = rmsnorm(routed, x.post_ffw_norm_2, x.post_ffw_norm_2_eps)
-            f = ops.elemwise.residual_add(h1, h2)
-        y = ops.elemwise.residual_add(rmsnorm(f, w.post_ffw_norm, w.post_ffw_norm_eps), y)
+            f = residual_add(h1, h2)
+        y = residual_add(rmsnorm(f, w.post_ffw_norm, w.post_ffw_norm_eps), y)
 
         if relay != None:
             ple = m.ple
             lp = ple.per_layer[l]
             layer_ids, layer_relay = (ro.ids, ro.relay) if readouts else (ids, relay)
             table = lp.table(layer_ids) * f32(sqrt(ple.dim))
-            mixed = ops.elemwise.residual_add(table, ops.gather.select(layer_relay, l, ple.dim)) * FRAC_1_SQRT_2
-            gated = ops.linear.glu(lp.gate(y), gating.geglu_tanh(), up = mixed)
+            mixed = residual_add(table, ops.gather.select(layer_relay, l, ple.dim)) * FRAC_1_SQRT_2
+            gated = glu(lp.gate(y), gating.geglu_tanh(), up = mixed)
             out = rmsnorm(lp.proj(gated), lp.norm, lp.norm_eps)
-            y = ops.elemwise.scale(lp.scalar, ops.elemwise.residual_add(out, y))
+            y = ops.elemwise.scale(lp.scalar, residual_add(out, y))
 
         if w.scalar != None:
             y = ops.elemwise.scale(w.scalar, y)
@@ -1092,7 +1110,7 @@ def forward(m, inputs):
         x = merge([hb, x])
     if not split:
         x = ops.gather.gather_rows(x, inputs.readout_rows())
-    logits = ops.attn.logit_softcap(ops.linear.lm_head(x, m.embed), m.softcap)
+    logits = logit_softcap(ops.linear.lm_head(x, m.embed), m.softcap)
     if dr != None:
         plant_readout(dr, logits, inputs, x, block_rows(dr))
 
@@ -1112,7 +1130,7 @@ def eagle_draft(m, inputs, x, logits, root):
     dlogits = logits.on(fact.drafts())
     chosen = ops.sampling.argmax([dlogits])
     e = m.embed(chosen) * root
-    dy = ops.elemwise.residual_add(a.fc_embed(e), a.fc_hidden(dx))
+    dy = residual_add(a.fc_embed(e), a.fc_hidden(dx))
 
     normed = rmsnorm(dy, a.attn_norm, a.norm_eps)
     at = a.attn
@@ -1122,13 +1140,13 @@ def eagle_draft(m, inputs, x, logits, root):
                     at.banks.k_norm, at.banks.k_norm_eps, pages)
     o = ops.attn.paged(q, plan_draft, pages, None, hd, m.glob.kv_heads, at.sm_scale)
     o = a.o_proj(o)
-    dy = ops.elemwise.residual_add(rmsnorm(o, a.post_attn_norm, a.norm_eps), dy)
+    dy = residual_add(rmsnorm(o, a.post_attn_norm, a.norm_eps), dy)
     mlp_in = rmsnorm(dy, a.pre_ffw_norm, a.norm_eps)
-    act = ops.linear.glu(a.gate(mlp_in), gating.geglu_tanh(), up = a.up(mlp_in))
+    act = glu(a.gate(mlp_in), gating.geglu_tanh(), up = a.up(mlp_in))
     f = a.down(act)
-    dy = ops.elemwise.residual_add(rmsnorm(f, a.post_ffw_norm, a.norm_eps), dy)
+    dy = residual_add(rmsnorm(f, a.post_ffw_norm, a.norm_eps), dy)
 
-    draft = ops.attn.logit_softcap(ops.linear.lm_head(rmsnorm(dy, m.final_norm, m.final_norm_eps), m.embed), m.softcap)
+    draft = logit_softcap(ops.linear.lm_head(rmsnorm(dy, m.final_norm, m.final_norm_eps), m.embed), m.softcap)
     output("mtp.logits", draft)
     output("mtp.drafts", ops.sampling.argmax([draft]))
     draft_depth(1)
@@ -1154,11 +1172,11 @@ def assistant_draft(m, inputs, positions, x, logits, root):
         q = q_only(normed, dpos, m, at, d, at.banks.q_proj)
         o = ops.attn.paged(q, plan_draft[at.reading], pages, win, d, kv_heads, at.sm_scale)
         o = w.o_proj(o)
-        y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, a.norm_eps), y)
+        y = residual_add(rmsnorm(o, w.post_attn_norm, a.norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, a.norm_eps)
-        act = ops.linear.glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
+        act = glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
         f = w.down(act)
-        y = ops.elemwise.residual_add(rmsnorm(f, w.post_ffw_norm, a.norm_eps), y)
+        y = residual_add(rmsnorm(f, w.post_ffw_norm, a.norm_eps), y)
         y = ops.elemwise.scale(w.scalar, y)
     draft = ops.linear.lm_head(rmsnorm(y, a.norm, a.norm_eps), a.embed)
     output("mtp.logits", draft)
@@ -1169,8 +1187,8 @@ def clipped(x, c):
     if c.clip == None:
         return c.bank(x)
     k = c.clip
-    held = ops.elemwise.clamp_learned(ops.elemwise.copy(x), k.in_lo, k.in_hi)
-    return ops.elemwise.clamp_learned(c.bank(held), k.out_lo, k.out_hi)
+    held = clamp_learned(copy(x), k.in_lo, k.in_hi)
+    return clamp_learned(c.bank(held), k.out_lo, k.out_hi)
 
 def tower_block_fwd(b, y, t, segments, grid):
     d = t.head_dim
@@ -1180,11 +1198,11 @@ def tower_block_fwd(b, y, t, segments, grid):
     v = rmsnorm_no_scale(b.v(n), d, t.norm_eps)
     q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "split", d), k = k)
     o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
-    y = ops.elemwise.residual_add(rmsnorm(b.o(o), b.post_attn_norm, t.norm_eps), y)
+    y = residual_add(rmsnorm(b.o(o), b.post_attn_norm, t.norm_eps), y)
 
     n = rmsnorm(y, b.pre_ffw_norm, t.norm_eps)
-    act = ops.linear.glu(b.gate(n), gating.geglu_tanh(), up = b.up(n))
-    return ops.elemwise.residual_add(rmsnorm(b.down(act), b.post_ffw_norm, t.norm_eps), y)
+    act = glu(b.gate(n), gating.geglu_tanh(), up = b.up(n))
+    return residual_add(rmsnorm(b.down(act), b.post_ffw_norm, t.norm_eps), y)
 
 def run_tower(inputs, t):
     x = ops.gather.pixels(inputs.pixels(3 * t.patch * t.patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "hwc", 1)
@@ -1194,14 +1212,14 @@ def run_tower(inputs, t):
     y = t.patch_embed(x)
     ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "axes", t.grid_side)
     pos = ops.gather.embed_weighted(ids, weights, t.pos_embed, t.positions)
-    y = ops.elemwise.residual_add(pos, y)
+    y = residual_add(pos, y)
 
     for b in t.blocks:
         y = b(y, t, segments, grid)
 
     pooled = ops.gather.pool_rows(y, t.pool) * f32(sqrt(t.hidden))
     if t.std != None:
-        pooled = ops.elemwise.standardize(pooled, t.std.bias, t.std.scale)
+        pooled = _standardize(pooled, t.std.bias, t.std.scale)
     return t.projection(pooled)
 
 def qkv_unfused(x, pos, inputs, m, at, d, kv_heads, banks, k_norm, k_norm_eps, pages):

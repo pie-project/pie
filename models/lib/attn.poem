@@ -1,8 +1,216 @@
 # Attention building blocks shared across decoder families:
-# standard grouped-query attention (`Attention`) and multi-head latent
-# attention (`mla_attend`, `mla_named`, `pool_boundaries`).
+# paged attention (`attend`, `attend_mla`, `merge_lse`, `logit_softcap`),
+# MLA/indexer helpers (`mla_latents`, `mla_latents_rope`, `index_layernorm_rope`,
+# `index_rope`), standard GQA (`Attention`), and `mla_attend`.
 
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/elemwise.poem", "add_bias", "gate_sigmoid_mul")
+load("//lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head")
+
+_LN_2 = 0.6931471805599453
+_LOG2_E = 1.4426950408889634
+
+def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
+    """Merges two `(output, base-2 lse)` attention streams with finite guards."""
+    a = ops.elemwise.cast(o1, dtype.f32)
+    b = ops.elemwise.cast(o2, dtype.f32)
+    big = ops.elemwise.fill(lse1, 3.0e38)
+    f1 = ops.elemwise.lt(ops.elemwise.abs(lse1), big)
+    f2 = ops.elemwise.lt(ops.elemwise.abs(lse2), big)
+    mx = ops.elemwise.max(lse1, lse2)
+    ln2 = ops.elemwise.fill(lse1, _LN_2)
+    w1 = ops.elemwise.exp(ops.elemwise.mul(ops.elemwise.sub(lse1, mx), ln2))
+    w2 = ops.elemwise.exp(ops.elemwise.mul(ops.elemwise.sub(lse2, mx), ln2))
+    total = ops.elemwise.add(w1, w2)
+    inv = ops.elemwise.recip(total)
+    nw1 = ops.elemwise.mul(w1, inv)
+    nw2 = ops.elemwise.mul(w2, inv)
+    merged = ops.elemwise.add(ops.elemwise.mul(a, nw1), ops.elemwise.mul(b, nw2))
+    ov1 = ops.elemwise.select(f1, merged, b)
+    o = ops.elemwise.cast(ops.elemwise.select(f2, ov1, a), o1.dtype())
+    log2e = ops.elemwise.fill(lse1, _LOG2_E)
+    lm = ops.elemwise.add(mx, ops.elemwise.mul(ops.elemwise.log(total), log2e))
+    lv1 = ops.elemwise.select(f1, lm, lse2)
+    lse = ops.elemwise.select(f2, lv1, lse1)
+    return (o, lse)
+
+def logit_softcap(x, cap):
+    """Softcaps logits via `cap * tanh(x / cap)`."""
+    scaled = ops.elemwise.mul_scalar(1.0 / cap, x)
+    t = ops.elemwise.tanh(scaled)
+    return ops.elemwise.mul_scalar(cap, t)
+
+def mla_latents(kv_a, norm, eps, kv_lora_rank):
+    """Splits `kv_a` into RMS-normed compressed latent `kv_c` and `k_pe`."""
+    kv_c_raw, k_pe = ops.gather.split_rows(kv_a, kv_lora_rank)
+    kv_c = rmsnorm(kv_c_raw, norm, eps)
+    return (kv_c, k_pe)
+
+def mla_latents_rope(kv_a, positions, norm, eps, kv_lora_rank, rope_dim, theta):
+    """Splits `kv_a` into RMS-normed `kv_c` and partial-RoPE-rotated `k_pe`."""
+    kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, kv_lora_rank)
+    kv_c = rmsnorm(kv_c_raw, norm, eps)
+    k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, theta, rotary.partial(rope_dim))
+    return (kv_c, k_pe)
+
+def index_rope(q, positions, heads, head_dim, rope_dim, theta):
+    """Interleaved RoPE over leading `rope_dim` channels of `heads` indexer heads."""
+    total = heads * head_dim
+    cols = ops.elemwise.iota(q, total)
+    hd_f = ops.elemwise.fill(q, head_dim)
+    in_head = ops.elemwise.mod(cols, hd_f)
+    two = ops.elemwise.fill(q, 2.0)
+    pair = ops.elemwise.floor(ops.elemwise.div(in_head, two))
+    odd = ops.elemwise.mod(in_head, two)
+    neg_scale = ops.elemwise.fill(q, (-2.0 / rope_dim) if rope_dim != 0 else float("-inf"))
+    exp_arg = ops.elemwise.mul(pair, neg_scale)
+    theta_v = ops.elemwise.fill(q, theta)
+    inv_freq = ops.elemwise.pow(theta_v, exp_arg)
+    pos_f = ops.elemwise.cast(positions, dtype.f32)
+    ang = ops.elemwise.mul(pos_f, inv_freq)
+    c = ops.elemwise.cos(ang)
+    s = ops.elemwise.sin(ang)
+    one = ops.elemwise.fill(q, 1.0)
+    mate_col = ops.elemwise.select(odd, ops.elemwise.sub(cols, one), ops.elemwise.add(cols, one))
+    qf = ops.elemwise.cast(q, dtype.f32)
+    mv = ops.elemwise.peer(qf, mate_col)
+    qc = ops.elemwise.mul(qf, c)
+    ms = ops.elemwise.mul(mv, s)
+    turned = ops.elemwise.select(odd, ops.elemwise.add(qc, ms), ops.elemwise.sub(qc, ms))
+    rd_f = ops.elemwise.fill(q, rope_dim)
+    in_rope = ops.elemwise.lt(in_head, rd_f)
+    return ops.elemwise.cast(ops.elemwise.select(in_rope, turned, qf), q.dtype())
+
+def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
+    """LayerNorm followed by single-head interleaved indexer RoPE."""
+    normed = layernorm(k, norm, bias, eps)
+    return index_rope(normed, positions, 1, k.width(), rope_dim, theta)
+
+def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head):
+    use_lse = sinks != None and selection == None
+    res = ops.attn.paged(
+        q, p, pages, window, head_dim, kv_heads, sm_scale,
+        lse = use_lse,
+        mask = mask,
+        causal = causal,
+        selection = selection,
+        ratio = ratio if selection != None else None,
+        per_head = per_head and selection != None,
+    )
+    if use_lse:
+        o, lse = res
+        return ops.attn.sink(o, lse, sinks, head_dim)
+    return res
+
+def attend(
+        q,
+        inputs,
+        kv,
+        q_heads,
+        kv_heads,
+        head_dim,
+        sm_scale,
+        window = None,
+        sinks = None,
+        causal = None,
+        mask = False,
+        selection = None,
+        ratio = None,
+        per_head = False,
+        scores = False):
+    """Unified paged attention with optional non-causal arm, sinks, selection, and score capture."""
+    if selection != None and sinks != None:
+        fail("attend: attends a selection without sinks; no kernel folds both")
+    if selection != None and ratio == None:
+        fail("attend: `selection` requires `ratio`")
+    pages = inputs.kv(kv)
+    wide = (~causal) if causal != None else None
+    arms = []
+    if wide != None:
+        q_arms, q_rest = q.partition([wide])
+        q_wide = q_arms[0]
+        in_arms, in_rest = inputs.partition([wide])
+        in_wide = in_arms[0]
+        if q_wide.possible():
+            p = ops.attn.plan(in_wide, q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q_wide, p, pages, window, head_dim, kv_heads, sm_scale, sinks, None, False, None, None, False))
+        masks = inputs.whole_mask() if mask else None
+        if q_rest.possible():
+            p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
+            sel = selection.partition([wide])[1] if selection != None else None
+            arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, sel, ratio, per_head))
+    else:
+        masks = inputs.whole_mask() if mask else None
+        if q.possible():
+            p = ops.attn.plan(inputs, q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, selection, ratio, per_head))
+    o = arms[0] if len(arms) == 1 else merge(arms)
+    if scores:
+        ops.attn.capture_scores(q, inputs, kv, q_heads, kv_heads, head_dim, sm_scale, 32)
+    return o
+
+def attend_mla(
+        q,
+        q_pe,
+        inputs,
+        kv,
+        heads,
+        kv_lora_rank,
+        sm_scale,
+        window = None,
+        selection = None,
+        sinks = None,
+        prefill_only = False):
+    """Absorbed MLA paged attention over single-token decode and multi-token prefill arms."""
+    pages = inputs.kv(kv)
+    if selection == None and sinks != None:
+        fail("attend_mla: sinks require a selection")
+    eff_window = None if selection != None else window
+
+    def run_arm(decode, qa, qpa, la, sa):
+        p = ops.attn.mla_plan(la, heads, kv_lora_rank)
+        if decode:
+            return ops.attn.mla_decode(
+                qa, p, qpa, pages, heads, kv_lora_rank, sm_scale,
+                window = eff_window,
+                lse = sinks != None,
+                selection = sa,
+            )
+        return ops.attn.mla_prefill(
+            qa, p, qpa, pages, heads, kv_lora_rank, sm_scale,
+            window = eff_window,
+            lse = sinks != None,
+            selection = sa,
+        )
+
+    arms = []
+    if prefill_only:
+        arms.append(run_arm(False, q, q_pe, inputs, selection))
+    else:
+        one = fact.single_token()
+        pre = ~one
+        if q.possible(one):
+            arms.append(run_arm(
+                True,
+                q.on(one),
+                q_pe.on(one),
+                inputs.on(one),
+                selection.on(one) if selection != None else None,
+            ))
+        if q.possible(pre):
+            arms.append(run_arm(
+                False,
+                q.on(pre),
+                q_pe.on(pre),
+                inputs.on(pre),
+                selection.on(pre) if selection != None else None,
+            ))
+    if sinks != None:
+        outs = [a[0] for a in arms]
+        lses = [a[1] for a in arms]
+        scored = outs[0] if len(outs) == 1 else merge(outs)
+        lse = lses[0] if len(lses) == 1 else merge(lses)
+        return ops.attn.sink(scored, lse, sinks, kv_lora_rank)
+    return arms[0] if len(arms) == 1 else merge(arms)
 
 def Attention(
         hidden,
@@ -50,9 +258,9 @@ def Attention(
     def forward(s, x, inputs, positions, scaling = None):
         q, k, v = s.q(x), s.k(x), s.v(x)
         if biased:
-            q = ops.elemwise.add_bias(s.q_bias, q)
-            k = ops.elemwise.add_bias(s.k_bias, k)
-            v = ops.elemwise.add_bias(s.v_bias, v)
+            q = add_bias(s.q_bias, q)
+            k = add_bias(s.k_bias, k)
+            v = add_bias(s.v_bias, v)
         if qk_norm == "head":
             q = rmsnorm_per_head(q, s.q_norm, head_dim, eps)
             k = rmsnorm_per_head(k, s.k_norm, head_dim, eps)
@@ -61,7 +269,7 @@ def Attention(
             k = rmsnorm(k, s.k_norm, eps)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
         ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = True)
+        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = True)
         return s.o(o)
 
     return module(s, forward)
@@ -88,7 +296,7 @@ def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = Fals
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
         ops.attn.mla_plan(lane_inputs, a.heads, a.kv_lora_rank)
         q = ops.attn.mla_absorb_q(qn, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
-        scored = ops.attn.attend_mla(
+        scored = attend_mla(
             q,
             qp,
             lane_inputs,
@@ -111,7 +319,7 @@ def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = Fals
     else:
         o = arm(q_nope, q_pe, inputs, selection)
     if a.gate != None:
-        o = ops.elemwise.gate_sigmoid_mul(o, a.gate(x))
+        o = gate_sigmoid_mul(o, a.gate(x))
     return a.o_proj(o)
 
 def pool_boundaries(positions, row_valid, ratio):

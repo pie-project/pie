@@ -1,9 +1,11 @@
 # Inkling and Inkling-Small, each with its miniature of seven layers and
 # eight experts, which reads a prefix of the whole model's checkpoint.
 
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/reads.poem", "flattened")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/reads.poem", "flattened")
 
 INKLING = template("inkling")
 TOKENIZER = tokenizer(markers = [
@@ -143,11 +145,11 @@ def layer_fwd(w, y, inputs, m, geometry, plans, routes):
     o = w.o_proj(a)
     o = apply_lora(x, o, w, routes)
     o = conv(o, w.attn_conv, w.attn_state, inputs, m)
-    y = ops.elemwise.residual_add(o, y)
+    y = residual_add(o, y)
 
     x = rmsnorm(y, w.mlp_norm, m.norm_eps)
     f = conv(mlp(x, w.mlp), w.mlp_conv, w.mlp_state, inputs, m)
-    return ops.elemwise.residual_add(f, y)
+    return residual_add(f, y)
 
 def declare(id, deploy):
     d = DIMS[id]
@@ -321,7 +323,7 @@ def forward(m, inputs):
 def mlp(x, f):
     if not f.routed:
         gate, up = f.gate(x), f.up(x)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up)
+        act = glu(gate, gating.swiglu(), up = up)
         return ops.elemwise.scale(f.scale, f.down(act))
     fan = f.top_k + f.sink
     routes, weights = ops.linear.moe_route(
@@ -333,7 +335,7 @@ def mlp(x, f):
         scale = f.scale,
     )
     gate = ops.linear.moe_matmul_select(x, f.gate, routes, fan)
-    hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, fan))
+    hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, fan))
     return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, routes, fan), weights)
 
 def conv(v, weight, state, inputs, m):

@@ -1,4 +1,5 @@
 use super::*;
+pub use super::compat::ssm::gdn_gates;
 
 pub fn causal_conv1d(
     x: &Value,
@@ -74,32 +75,6 @@ pub fn dyn_conv(
         &[x, coeff],
     );
     y
-}
-
-pub fn gdn_gates(ba: &Value, dt_bias: &Weight, a_log: &Weight) -> Value {
-    use crate::ops::{elemwise, gather};
-    let vh = u32::try_from(ba.width() / 2).expect("value head count fits u32");
-    let (b, a) = gather::split_rows(ba, vh);
-    let bf = elemwise::cast(&b, Dtype::F32);
-    let af = elemwise::cast(&a, Dtype::F32);
-    let db = elemwise::weight_val(&af, dt_bias);
-    let al = elemwise::weight_val(&af, a_log);
-    let z = elemwise::add(&af, &db);
-    let ez = elemwise::exp(&z);
-    let one = elemwise::fill(&z, 1.0);
-    let ez1 = elemwise::add(&ez, &one);
-    let sp_raw = elemwise::log(&ez1);
-    let twenty = elemwise::fill(&z, 20.0);
-    let over = elemwise::gt(&z, &twenty);
-    let sp = elemwise::select(&over, &z, &sp_raw);
-    let zero = elemwise::fill(&af, 0.0);
-    let zero_af = elemwise::mul(&af, &zero);
-    let al_row = elemwise::add(&zero_af, &al);
-    let exp_al = elemwise::exp(&al_row);
-    let g_pos = elemwise::mul(&exp_al, &sp);
-    let g = elemwise::neg(&g_pos);
-    let beta = elemwise::sigmoid(&bf);
-    gather::concat_cols(&[&g, &beta])
 }
 
 pub fn gated_delta(

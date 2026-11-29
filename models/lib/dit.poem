@@ -2,6 +2,9 @@
 # biased projections, two-layer embedders, adaLN slice reordering,
 # and ragged attention over packed sequence groups.
 
+load("//lib/elemwise.poem", "add_bias", "modulate")
+load("//lib/norm.poem", "layernorm_no_scale")
+
 def biased_linear(in_dim, out_dim, dt, bias = True):
     """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
     s = struct(
@@ -11,7 +14,7 @@ def biased_linear(in_dim, out_dim, dt, bias = True):
 
     def forward(s, x):
         y = s.w(x)
-        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+        return y if s.bias == None else add_bias(s.bias, y)
 
     return module(s, forward)
 
@@ -52,7 +55,7 @@ def chunks(x, widths):
 
 def norm_modulate(x, scale_shift, lanes, eps):
     """Scale-free layer norm followed by per-lane affine modulation."""
-    return ops.elemwise.modulate(ops.elemwise.layernorm_no_scale(x, eps), scale_shift, lanes, "scale_shift")
+    return modulate(layernorm_no_scale(x, eps), scale_shift, lanes, "scale_shift")
 
 def attend(q, k, v, rows, over, head_dim, sm_scale, mask):
     """Ragged attention over rows grouped by `rows.{perm,csr}` and `over.{perm,csr}`."""

@@ -228,7 +228,11 @@ pub fn try_overlay_user_dir(
             let src = std::fs::read_to_string(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let fname = path.file_name().unwrap().to_string_lossy();
-            let user_pats = poem::star::pattern::eval_pattern_source(&fname, &src, &[])
+            let user_pats = poem::star::pattern::eval_pattern_source(
+                &fname,
+                &src,
+                generated::BUILTIN_MODEL_LIBS,
+            )
                 .map_err(|e| format!("{}: {e:#}", path.display()))?;
             for p in user_pats {
                 let key = (p.symbol.clone(), p.form.clone());

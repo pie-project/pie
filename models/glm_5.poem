@@ -3,11 +3,21 @@
 # four, the rest reusing their selection), with or without its draft head,
 # and its seven-layer miniature.
 
-load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/attn.poem", "mla_attend", "mla_named")
+load(
+    "//lib/attn.poem",
+    "index_layernorm_rope",
+    "index_rope",
+    "mla_attend",
+    "mla_latents",
+    "mla_latents_rope",
+    "mla_named",
+)
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/mtp.poem", "draft")
 load("//lib/norm.poem", "rmsnorm")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
 
 STOP = ["<|im_end|>", "<|endoftext|>", "<|user|>", "<|assistant|>"]
 CHATML = template("chatml", thinking = True, tools = True, stop = STOP)
@@ -213,10 +223,10 @@ def layer_fwd(w, carried, l, inputs, positions, routes):
         select = lambda q_a: ranked
     o, selection = run_attention(x, inputs, a, positions = positions, select = select)
     o = apply_lora(x, o, w, routes)
-    y = ops.elemwise.residual_add(o, y)
+    y = residual_add(o, y)
 
     x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-    return ops.elemwise.residual_add(mlp(x, w.mlp), y), selection
+    return residual_add(mlp(x, w.mlp), y), selection
 
 def declare(id, deploy):
     d = DIMS[id]
@@ -459,7 +469,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
     selection = select(q_a) if select != None else None
 
     if a.theta != None and a.interleaved:
-        kv_c, k_pe = ops.attn.mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
+        kv_c, k_pe = mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
         k_pe = ops.elemwise.rope(
             k_pe,
             positions,
@@ -468,7 +478,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
             rotary.last(a.qk_rope_head_dim, interleaved = True),
         )
     elif a.theta != None:
-        kv_c, k_pe = ops.attn.mla_latents_rope(
+        kv_c, k_pe = mla_latents_rope(
             kv_a,
             positions,
             a.kv_a_norm,
@@ -478,7 +488,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
             a.theta,
         )
     else:
-        kv_c, k_pe = ops.attn.mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
+        kv_c, k_pe = mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
     ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
     q_nope, q_pe = ops.attn.mla_split_q_b(q_b, a.heads, a.qk_nope_head_dim, a.qk_rope_head_dim)
@@ -519,14 +529,14 @@ def draft_layer(m, fused, drafted, positions):
     keys = index_keys(x, drafted, positions, mtp.attn.indexer)
     select = lambda q_a: index_select(x, q_a, keys, positions, mtp.attn.indexer)
     o, _ = run_attention(x, drafted, mtp.attn, positions = positions, select = select, prefill_only = True)
-    r = ops.elemwise.residual_add(o, fused)
+    r = residual_add(o, fused)
     x = rmsnorm(r, mtp.mlp_norm, mtp.norm_eps)
-    return ops.elemwise.residual_add(mlp(x, mtp.mlp), r)
+    return residual_add(mlp(x, mtp.mlp), r)
 
 def mlp(x, f):
     if not f.routed:
         gate, up = f.gate(x), f.up(x)
-        return f.down(ops.linear.glu(gate, gating.swiglu(), up = up))
+        return f.down(glu(gate, gating.swiglu(), up = up))
     logits = f.router(x)
     if f.bias != None:
         routes, weights = ops.linear.moe_route(
@@ -545,12 +555,12 @@ def mlp(x, f):
         )
 
     gate, up = f.shared.gate(x), f.shared.up(x)
-    act = ops.linear.glu(gate, gating.swiglu(), up = up)
+    act = glu(gate, gating.swiglu(), up = up)
     shared = f.shared.down(act)
     gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
-    act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
+    act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
-    return ops.elemwise.residual_add(shared, routed)
+    return residual_add(shared, routed)
 
 def index_keys(x, inputs, positions, ix):
     """The indexer's keys of the rows `x` landed in its cache, ahead of the
@@ -558,7 +568,7 @@ def index_keys(x, inputs, positions, ix):
     keys = inputs.kv(ix.keys)
     write_page = inputs.write_page(ix.keys)
     write_offset = inputs.write_offset(ix.keys)
-    k = ops.attn.index_layernorm_rope(
+    k = index_layernorm_rope(
         ix.k_proj(x),
         positions,
         ix.k_norm,
@@ -571,7 +581,7 @@ def index_keys(x, inputs, positions, ix):
     return keys
 
 def index_select(x, q_a, keys, positions, ix):
-    q = ops.attn.index_rope(
+    q = index_rope(
         ix.q_proj(q_a),
         positions,
         ix.heads,

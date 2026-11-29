@@ -5,6 +5,7 @@
 # 70B's four-layer miniature.
 
 load("//lib/attn.poem", "Attention")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "SwiGLU")
 load("//lib/norm.poem", "rmsnorm")
@@ -68,9 +69,9 @@ def llama_layer(d, proj, kv):
     def layer_fwd(s, y, inputs, m, positions, scaling, routes):
         x = rmsnorm(y, s.attn_norm, m.eps)
         o = s.attn(x, inputs, positions, scaling = scaling)
-        y = ops.elemwise.residual_add(apply_lora(x, o, s, routes), y)
+        y = residual_add(apply_lora(x, o, s, routes), y)
         x = rmsnorm(y, s.mlp_norm, m.eps)
-        return ops.elemwise.residual_add(s.mlp(x), y)
+        return residual_add(s.mlp(x), y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):
@@ -168,7 +169,7 @@ def tap(mtp, layer, y, fused):
     if mtp == None or layer not in mtp.taps:
         return fused
     part = mtp.fc[mtp.taps.index(layer)](y.on(fact.drafts()))
-    return part if fused == None else ops.elemwise.residual_add(part, fused)
+    return part if fused == None else residual_add(part, fused)
 
 def forward(m, inputs):
     positions = inputs.positions()
@@ -210,14 +211,14 @@ def draft(m, inputs, fused, logits, scaling):
     token = ops.sampling.argmax([logits.on(fact.drafts())])
     e = rmsnorm(mtp.embed(token), mtp.input_norm, m.eps)
     h = rmsnorm(fused, mtp.hidden_norm, m.eps)
-    q = ops.elemwise.residual_add(mtp.q_embed(e), mtp.q_hidden(h))
-    k = ops.elemwise.residual_add(mtp.k_embed(e), mtp.k_hidden(h))
-    v = ops.elemwise.residual_add(mtp.v_embed(e), mtp.v_hidden(h))
+    q = residual_add(mtp.q_embed(e), mtp.q_hidden(h))
+    k = residual_add(mtp.k_embed(e), mtp.k_hidden(h))
+    v = residual_add(mtp.v_embed(e), mtp.v_hidden(h))
     q, k = ops.elemwise.rope(q, dpos, m.head_dim, 10000.0, rotary.full(), k = k)
     ops.attn.kv_append(k, v, mtp.kv)
     o = ops.attn.paged(q, plan_mtp, mtp.kv, None, m.head_dim, m.kv_heads, m.sm_scale)
-    r1 = ops.elemwise.residual_add(mtp.o(o), fused)
-    r2 = ops.elemwise.residual_add(mtp.mlp(rmsnorm(r1, mtp.mlp_norm, m.eps)), r1)
+    r1 = residual_add(mtp.o(o), fused)
+    r2 = residual_add(mtp.mlp(rmsnorm(r1, mtp.mlp_norm, m.eps)), r1)
     normed = rmsnorm(r2, mtp.norm, m.eps)
     proposal = ops.linear.lm_head(ops.gather.gather_rows(normed, input_mtp.readout_rows()), mtp.head)
     output("mtp.logits", proposal)

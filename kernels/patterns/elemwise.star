@@ -1,12 +1,28 @@
 # Shared algebraic fusion patterns for elementwise and pointwise kernels.
 
+load(
+    "//lib/elemwise.poem",
+    "add_bias",
+    "clamp",
+    "clamp_learned",
+    "gate_sigmoid_mul",
+    "gate_sigmoid_mul_heads",
+    "hadamard_plain",
+    "hadamard_signed",
+    "modulate",
+    "ple_gate",
+    "snake",
+)
+load("//lib/mlp.poem", "relu2")
+load("//lib/norm.poem", "standardize")
+
 W = 64
 
 # ---------------------------------------------------------------------------
 # 1. fused.add_bias
 # ---------------------------------------------------------------------------
 def _pat_add_bias(p):
-    y_out = ops.elemwise.add_bias(p.weight("bias", [W]), p.rows("out", W))
+    y_out = add_bias(p.weight("bias", [W]), p.rows("out", W))
     p.export("y_out", y_out)
 
 pattern_def(
@@ -22,12 +38,12 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_clamp_fixed(p):
     x = p.rows("x", W)
-    y = ops.elemwise.clamp(x, p.f32("lo"), p.f32("hi"))
+    y = clamp(x, p.f32("lo"), p.f32("hi"))
     p.export("y", y)
 
 def _pat_clamp_learned(p):
     x = p.rows("x", W)
-    y = ops.elemwise.clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
     p.export("y", y)
 
 pattern_def(
@@ -43,7 +59,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_standardize(p):
     x = p.rows("x", W)
-    y = ops.elemwise.standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
+    y = standardize(x, p.weight("bias", [W]), p.weight("scale", [W]))
     p.export("y", y)
 
 pattern_def(
@@ -59,7 +75,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_snake(p):
     x = p.rows("x", W)
-    y = ops.elemwise.snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
+    y = snake(x, p.weight("alpha", [W]), p.weight("beta", [W]))
     p.export("y", y)
 
 pattern_def(
@@ -80,7 +96,7 @@ def _pat_ple_gate(p):
     key = p.rows("key", 4 * W)
     query = p.rows("query", 4 * W)
     value = p.rows("value", W)
-    y = ops.elemwise.ple_gate(key, query, value, 4)
+    y = ple_gate(key, query, value, 4)
     p.export("y", y)
 
 pattern_def(
@@ -100,9 +116,9 @@ def _pat_hadamard(block, signed):
         p.free("value")
         x = p.rows("x", block)
         if signed:
-            y = ops.elemwise.hadamard_signed(x, block, p.weight("signs", [1, block]))
+            y = hadamard_signed(x, block, p.weight("signs", [1, block]))
         else:
-            y = ops.elemwise.hadamard_plain(x, block)
+            y = hadamard_plain(x, block)
         p.export("y", y)
     return trace
 
@@ -125,13 +141,13 @@ pattern_def(
 def _pat_gate_sigmoid_plain(p):
     x = p.rows("x", W)
     gate = p.rows("gate", W)
-    p.export("y", ops.elemwise.gate_sigmoid_mul(x, gate))
+    p.export("y", gate_sigmoid_mul(x, gate))
 
 def _pat_gate_sigmoid_heads(p):
     p.free("value")
     x = p.rows("x", 4 * W)
     gate = p.rows("gate", W)
-    p.export("y", ops.elemwise.gate_sigmoid_mul_heads(x, gate, 4, 1.0))
+    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
 
 pattern_def(
     symbol = "fused.gate_sigmoid_mul",
@@ -155,7 +171,7 @@ def _pat_modulate(form, slices, by_lane):
         else:
             m = p.rows("m", m_width)
             lanes = None
-        y = ops.elemwise.modulate(x, m, lanes, form)
+        y = modulate(x, m, lanes, form)
         p.export("y", y)
     return trace
 
@@ -197,7 +213,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_relu2(p):
     x = p.rows("x", W)
-    p.export("y", ops.linear.relu2(x))
+    p.export("y", relu2(x))
 
 pattern_def(
     symbol = "fused.relu2",

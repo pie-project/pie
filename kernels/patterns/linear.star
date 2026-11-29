@@ -1,5 +1,8 @@
 # Shared algebraic fusion patterns for dense linear projections and GLUs.
 
+load("//lib/elemwise.poem", "add_bias")
+load("//lib/mlp.poem", "gating", "glu")
+
 W = 64
 
 # ---------------------------------------------------------------------------
@@ -9,7 +12,7 @@ def _pat_matmul_swiglu_matmul(p):
     p.free("width")
     packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
     p.name("packed", packed)
-    h = ops.linear.glu(packed, gating.swiglu(), W, None, None, None)
+    h = glu(packed, gating.swiglu(), W, None, None, None)
     p.name("h", h)
     y = ops.linear.matmul(h, p.weight("down", [W, W]))
     p.export("y", y)
@@ -31,7 +34,7 @@ def _pat_matmul_glu(act):
         p.free("value")
         packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
         p.name("packed", packed)
-        y = ops.linear.glu(packed, act, W, None, None, None)
+        y = glu(packed, act, W, None, None, None)
         p.export("y", y)
     return trace
 
@@ -71,7 +74,7 @@ def _pat_glu(act, act_kind, packed, weighted, limit):
             up = p.rows("up", W)
             inter = None
         w = p.tensor("weights", ["tokens", 2], dtype.f32) if weighted else None
-        y = ops.linear.glu(x, act, inter, up, w, limit)
+        y = glu(x, act, inter, up, w, limit)
         p.export("y", y)
     return trace
 
@@ -129,7 +132,7 @@ pattern_def(
 def _pat_matmul_bias(p):
     y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
     p.name("y", y)
-    y_out = ops.elemwise.add_bias(p.weight("bias", [W]), y)
+    y_out = add_bias(p.weight("bias", [W]), y)
     p.export("y_out", y_out)
 
 pattern_def(

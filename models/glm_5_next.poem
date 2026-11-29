@@ -1,15 +1,26 @@
 # GLM-5.3-Flash, with its vision tower and multi-token draft head or
 # without, and its eight-layer, 32-expert miniature.
 
-load("//pie/codec.poem", "bank", "dequantized", "kept", read_weight = "weight", landed = "land")
-load("//lib/lora.poem", "lora_banks", "apply_lora")
-load("//lib/hyper.poem", "hyper", "mix", "gate", "predict_route")
-load("//lib/kda.poem", "KDA", "kda_qkv", "kda_conv", "kda_gate")
+load(
+    "//lib/attn.poem",
+    "index_layernorm_rope",
+    "index_rope",
+    "mla_attend",
+    "mla_latents",
+    "mla_latents_rope",
+    "mla_named",
+    "pool_boundaries",
+)
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/hyper.poem", "gate", "hc_expand", "hc_fold", "hyper", "mix", "predict_route")
+load("//lib/kda.poem", "KDA", "kda_conv", "kda_gate", "kda_qkv")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/media.poem", "smart_resize")
-load("//lib/attn.poem", "mla_named", "mla_attend", "pool_boundaries")
+load("//lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("//lib/mtp.poem", "draft")
-load("//lib/reads.poem", "product", "flattened")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head")
+load("//lib/reads.poem", "flattened", "product")
+load("//pie/codec.poem", "bank", "dequantized", "kept", landed = "land", read_weight = "weight")
 
 GLM = template("glm")
 TOKENIZER = tokenizer(
@@ -637,8 +648,8 @@ def summed(streams, hidden, count):
     y, rest = ops.gather.split_rows(streams, hidden)
     for _ in range(1, count - 1):
         stream, rest = ops.gather.split_rows(rest, hidden)
-        y = ops.elemwise.residual_add(stream, y)
-    return ops.elemwise.residual_add(rest, y) * f32(1.0 / count)
+        y = residual_add(stream, y)
+    return residual_add(rest, y) * f32(1.0 / count)
 
 def run_attention(x, inputs, a, positions = None, select = None, prefill_only = False):
     """Latent attention of the rows `x`. `select(q_a)`, if given, picks the
@@ -656,7 +667,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
     selection = select(q_a) if select != None else None
 
     if a.theta != None:
-        kv_c, k_pe = ops.attn.mla_latents_rope(
+        kv_c, k_pe = mla_latents_rope(
             kv_a,
             positions,
             a.kv_a_norm,
@@ -666,7 +677,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
             a.theta,
         )
     else:
-        kv_c, k_pe = ops.attn.mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
+        kv_c, k_pe = mla_latents(kv_a, a.kv_a_norm, a.kv_a_norm_eps, a.kv_lora_rank)
     ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
     q_nope, q_pe = ops.attn.mla_split_q_b(q_b, a.heads, a.qk_nope_head_dim, a.qk_rope_head_dim)
@@ -688,7 +699,7 @@ def layer_fwd(w, l, streams, m, inputs, positions, hy, routes):
     else:
         o = w.mixer(x, inputs)
     o = apply_lora(x, o, w, routes)
-    streams = ops.elemwise.hc_fold(o, streams, post_mix, comb_mix)
+    streams = hc_fold(o, streams, post_mix, comb_mix)
 
     x, post_mix, comb_mix = gate(streams, w.mlp_mix, hy)
     x = rmsnorm(x, w.mlp_norm, w.mlp_norm_eps)
@@ -696,7 +707,7 @@ def layer_fwd(w, l, streams, m, inputs, positions, hy, routes):
     # The next layer's predicted experts, where the backend streams them.
     hint = predict_next(streams, following, hy) if inputs.route_hints() else None
     f = w.mlp(x, hint)
-    return ops.elemwise.hc_fold(f, streams, post_mix, comb_mix)
+    return hc_fold(f, streams, post_mix, comb_mix)
 
 def forward(m, inputs):
     hy = m.hyper
@@ -706,7 +717,7 @@ def forward(m, inputs):
     if towered != None:
         imaged = narrow.on(fact.has(fact.Media))
         narrow = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-    streams = ops.elemwise.hc_expand(narrow, hy.streams)
+    streams = hc_expand(narrow, hy.streams)
     routes = inputs.adapter_routes()
 
     streams = inputs.fold_layers(
@@ -728,9 +739,9 @@ def draft_layer(m, fused, drafted, positions):
     mtp = m.mtp
     x = rmsnorm(fused, mtp.mixer_norm, mtp.mixer_norm_eps)
     o = mtp.attn(x, drafted, positions, m.act, prefill_only = True)
-    r = ops.elemwise.residual_add(o, fused)
+    r = residual_add(o, fused)
     x = rmsnorm(r, mtp.mlp_norm, mtp.mlp_norm_eps)
-    return ops.elemwise.residual_add(mtp.mlp(x, None), r)
+    return residual_add(mtp.mlp(x, None), r)
 
 def predict_next(streams, following, hy):
     if following == None or not following.mlp.routed:
@@ -750,7 +761,7 @@ def predict_next(streams, following, hy):
 def run_mlp(x, f, hint):
     if not f.routed:
         return f.down(
-            ops.linear.glu(f.gate(x), gating.swiglu(), up = f.up(x), limit = f.limit),
+            glu(f.gate(x), gating.swiglu(), up = f.up(x), limit = f.limit),
         )
     # The release routes at f32: its logits are never rounded to bf16.
     routes, weights = ops.linear.moe_route(
@@ -763,11 +774,11 @@ def run_mlp(x, f, hint):
     )
     gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
     up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k)
-    act = ops.linear.glu(gate, gating.swiglu(), up = up, limit = f.limit)
+    act = glu(gate, gating.swiglu(), up = up, limit = f.limit)
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
     s = f.shared
-    act = ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x), limit = f.limit)
-    return ops.elemwise.residual_add(s.down(act), routed)
+    act = glu(s.gate(x), gating.swiglu(), up = s.up(x), limit = f.limit)
+    return residual_add(s.down(act), routed)
 
 def mla_mixer(x, inputs, positions, act, a, prefill_only = False):
     """Latent attention over the keys the indexer picks: its rows split into
@@ -782,7 +793,7 @@ def index_select(x, q_a, inputs, positions, act, ix):
     write_offset = inputs.write_offset(ix.keys)
     row_valid = inputs.row_valid()
 
-    state_kv = ops.attn.index_layernorm_rope(
+    state_kv = index_layernorm_rope(
         ix.wk(x),
         positions,
         ix.k_norm,
@@ -798,7 +809,7 @@ def index_select(x, q_a, inputs, positions, act, ix):
     k = ops.attn.pool_gather(bpos, breq, keys, ix.kpool_ape, ix.head_dim, ix.kpool, act)
     ops.attn.pool_kv_append(k, bpos, breq, keys, write_page, write_offset)
 
-    q = ops.attn.index_rope(
+    q = index_rope(
         ix.wq_b(q_a),
         positions,
         ix.heads,
@@ -824,7 +835,7 @@ def tower_block_fwd(b, y, t, segments, grid):
     d = t.head_dim
     n = rmsnorm(y, b.norm1, t.norm_eps)
     q, k, v = ops.gather.split_qkv(
-        ops.elemwise.add_bias(b.qkv_bias, b.qkv(n)),
+        add_bias(b.qkv_bias, b.qkv(n)),
         t.hidden,
         t.hidden,
     )
@@ -832,27 +843,27 @@ def tower_block_fwd(b, y, t, segments, grid):
     k = rmsnorm_per_head(k, b.k_norm, d, t.norm_eps)
     q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
     o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
-    y = ops.elemwise.residual_add(ops.elemwise.add_bias(b.proj_bias, b.proj(o)), y)
+    y = residual_add(add_bias(b.proj_bias, b.proj(o)), y)
     n = rmsnorm(y, b.norm2, t.norm_eps)
-    gate = ops.elemwise.add_bias(b.gate_bias, b.gate(n))
-    up = ops.elemwise.add_bias(b.up_bias, b.up(n))
-    a = ops.linear.glu(gate, gating.swiglu(), up = up, limit = t.limit)
-    return ops.elemwise.residual_add(ops.elemwise.add_bias(b.down_bias, b.down(a)), y)
+    gate = add_bias(b.gate_bias, b.gate(n))
+    up = add_bias(b.up_bias, b.up(n))
+    a = glu(gate, gating.swiglu(), up = up, limit = t.limit)
+    return residual_add(add_bias(b.down_bias, b.down(a)), y)
 
 def run_tower(inputs, t):
     x = ops.gather.pixels(inputs.pixels(3 * t.patch * t.patch), [0.48145466, 0.4578275, 0.40821073], [0.26862954, 0.26130258, 0.27577711], "chw", t.temporal)
     segments = inputs.patch_segments()
     grid = inputs.patch_positions()
-    y = ops.elemwise.add_bias(t.patch_embed_bias, t.patch_embed(x))
+    y = add_bias(t.patch_embed_bias, t.patch_embed(x))
     for b in t.blocks:
         y = b(y, t, segments, grid)
     y = rmsnorm(y, t.post_norm, t.norm_eps)
     folded = ops.gather.merge_rows(y, t.merge)
-    y = ops.elemwise.add_bias(t.downsample_bias, t.downsample(folded))
+    y = add_bias(t.downsample_bias, t.downsample(folded))
     mg = t.merger
     p = mg.proj(y)
-    n = ops.elemwise.layernorm(p, mg.norm, mg.norm_bias, t.norm_eps)
-    g = ops.linear.gelu_tanh(n)
-    a = ops.linear.glu(mg.gate(g), gating.swiglu(), up = mg.up(g), limit = t.limit)
+    n = layernorm(p, mg.norm, mg.norm_bias, t.norm_eps)
+    g = gelu_tanh(n)
+    a = glu(mg.gate(g), gating.swiglu(), up = mg.up(g), limit = t.limit)
     return mg.down(a)
 

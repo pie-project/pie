@@ -6,8 +6,10 @@
 # and every row's `positions` itself; no token grid is read.
 
 load("//lib/dit.poem", "biased_linear", "read_biased")
-load("//lib/vae.poem", "group_norm", "read_conv", "read_group_norm")
+load("//lib/elemwise.poem", "modulate", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/vae.poem", "group_norm", "read_conv", "read_group_norm")
 
 STOP = ["<|endoftext|>", "</answer>"]
 LINES = template("lines", stop = STOP, bos = "<|startoftext|>", eos = "<|endoftext|>")
@@ -102,7 +104,7 @@ def resblock(c_in, c_out, emb, banks):
         h, g1 = convolve(h, g, s.conv_in)
         mod = s.emb(ops.elemwise.silu(temb))
         h = run_group_norm(h, g1, s.norm_out, False)
-        h = ops.elemwise.modulate(h, mod, None, "scale_shift")
+        h = modulate(h, mod, None, "scale_shift")
         h = ops.elemwise.silu(h)
         h, _ = convolve(h, g1, s.conv_out)
         skip = convolve(x, g, s.skip)[0] if s.skip != None else x
@@ -159,10 +161,10 @@ def trunk_layer(d, banks, experts, kv):
         if first:
             y = ops.elemwise.add(o, y)
         else:
-            y = ops.elemwise.residual_add(o, y)
+            y = residual_add(o, y)
 
         n = rmsnorm(y, s.mlp_norm, NORM_EPS)
-        return ops.elemwise.residual_add(moe(n, s, m), y)
+        return residual_add(moe(n, s, m), y)
     return module(s, layer_fwd)
 
 def declare(id, deploy):
@@ -399,10 +401,10 @@ def moe(x, w, m):
         routing.softmax(),
     )
 
-    act = ops.linear.glu(ops.linear.moe_matmul_select(x, w.experts_gate_up, routes, d.top_k), gating.swiglu(), d.moe_inter)
+    act = glu(ops.linear.moe_matmul_select(x, w.experts_gate_up, routes, d.top_k), gating.swiglu(), d.moe_inter)
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, w.experts_down, routes, d.top_k), weights)
-    shared = w.shared_down(ops.linear.glu(w.shared.gate(x), gating.swiglu(), up = w.shared.up(x)))
-    return ops.elemwise.residual_add(shared, routed)
+    shared = w.shared_down(glu(w.shared.gate(x), gating.swiglu(), up = w.shared.up(x)))
+    return residual_add(shared, routed)
 
 def canvas_rows(arm, m):
     d = m.dims
@@ -417,9 +419,9 @@ def canvas_rows(arm, m):
     spread = m.ones(flag)
     pos, neg = ops.gather.split_rows(spread, d.hidden)
     zero = ops.elemwise.add(pos, neg)
-    special = ops.elemwise.modulate(zero, doubled, lanes, "scale_shift")
+    special = modulate(zero, doubled, lanes, "scale_shift")
 
-    kept = ops.elemwise.modulate(u, neg, None, "scale")
+    kept = modulate(u, neg, None, "scale")
     return ops.elemwise.add(kept, ops.elemwise.mul(special, pos))
 
 def convolve(x, g, c):

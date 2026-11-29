@@ -196,7 +196,8 @@ impl Input {
 
     /// Every lane's own mask, over every row: what a masked arm reads,
     /// whichever rows it runs on.
-    pub(crate) fn whole_mask(&self) -> Value {
+    #[must_use]
+    pub fn whole_mask(&self) -> Value {
         Input {
             rec: self.rec.clone(),
             caches: self.caches.clone(),

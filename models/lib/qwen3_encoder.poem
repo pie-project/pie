@@ -1,5 +1,7 @@
 # Qwen3 text encoder shared by image and video diffusion models (`module(s, forward)`).
 
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 QWEN3_4B = struct(
@@ -63,10 +65,10 @@ def Qwen3Encoder(c, layers, dt, kv):
             q, k = ops.elemwise.rope(q, positions, s.head_dim, s.theta, rotary.full(), k = k)
             ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
             o = ops.attn.paged(q, plan, pages, None, s.head_dim, s.kv_heads, s.sm_scale)
-            y = ops.elemwise.residual_add(w.o(o), y)
+            y = residual_add(w.o(o), y)
             x = rmsnorm(y, w.mlp_norm, s.eps)
-            y = ops.elemwise.residual_add(
-                w.down(ops.linear.glu(w.gate(x), gating.swiglu(), up = w.up(x))),
+            y = residual_add(
+                w.down(glu(w.gate(x), gating.swiglu(), up = w.up(x))),
                 y,
             )
             if tap != None:

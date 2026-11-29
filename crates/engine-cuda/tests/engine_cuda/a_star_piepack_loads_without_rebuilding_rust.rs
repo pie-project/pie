@@ -32,13 +32,16 @@ impl Drop for Scratch {
 }
 
 const USER_PATTERN_STAR: &str = r#"
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
+
 def _pat_custom_res_norm(plus_one):
     def trace(p):
         x, y, w = p.rows("x", 64), p.rows("y", 64), p.weight("weight", [64])
         eps = p.f32("eps")
-        s = ops.elemwise.residual_add(x, y)
+        s = residual_add(x, y)
         p.export("y_out", s)
-        out = ops.elemwise.rmsnorm_plus_one(s, w, eps) if plus_one else ops.elemwise.rmsnorm(s, w, eps)
+        out = rmsnorm_plus_one(s, w, eps) if plus_one else rmsnorm(s, w, eps)
         p.export("out", out)
         p.const_bool("plus_one", plus_one)
     return trace

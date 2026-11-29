@@ -3,9 +3,12 @@
 # the frames into 24 kHz audio. A deployment's second dtype, if it states
 # one, is the predictor's: it runs fifteen times a frame, the talker once.
 
-load("//pie/codec.poem", "mapped")
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "add_bias", "copy", "residual_add", _snake = "snake")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head", "standardize")
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//pie/codec.poem", "mapped")
 
 CHATML = template("chatml", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<tts_pad>", "<tts_text_bos>", "<tts_text_eod>"]])
@@ -42,7 +45,7 @@ def affine(in_, out, banks, bias = True):
     )
     def forward(s, x):
         y = s.w(x)
-        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+        return y if s.bias == None else add_bias(s.bias, y)
     return module(s, forward)
 
 TALKER = struct(hidden = 1024, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 3072, theta = 1000000.0, eps = 1e-6, layers = 28)
@@ -100,11 +103,11 @@ def stack_layer(c, banks):
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, st.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.attend(q, arm, s.kv, st.q_heads, st.kv_heads, hd, st.sm_scale)
-        y = ops.elemwise.residual_add(s.o(o), y)
+        o = attend(q, arm, s.kv, st.q_heads, st.kv_heads, hd, st.sm_scale)
+        y = residual_add(s.o(o), y)
         x = rmsnorm(y, s.mlp_norm, st.eps)
-        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
-        return ops.elemwise.residual_add(f, y)
+        f = s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return residual_add(f, y)
     return module(s, layer_fwd)
 
 def stack(c, banks):
@@ -133,7 +136,7 @@ def causal_conv(c_out, c_in, taps, depthwise = False):
 
 def snake(c):
     s = struct(alpha = weight([c], dtype.f32), beta = weight([c], dtype.f32))
-    return module(s, lambda s, x: ops.elemwise.snake(x, s.alpha, s.beta))
+    return module(s, lambda s, x: _snake(x, s.alpha, s.beta))
 
 def codec_layer(c, dense):
     hd = c.head_dim
@@ -155,11 +158,11 @@ def codec_layer(c, dense):
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.attend(q, arm, s.kv, d.heads, d.heads, hd, d.sm_scale, window = d.window)
-        y = ops.elemwise.residual_add(s.o(o), y)
+        o = attend(q, arm, s.kv, d.heads, d.heads, hd, d.sm_scale, window = d.window)
+        y = residual_add(s.o(o), y)
         x = rmsnorm(y, s.mlp_norm, d.eps)
-        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
-        return ops.elemwise.residual_add(f, y)
+        f = s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return residual_add(f, y)
     return module(s, layer_fwd)
 
 def codec_upsampler(c, u, dense):
@@ -178,13 +181,13 @@ def codec_upsampler(c, u, dense):
         gamma = weight([c.pre], dense),
     )
     def forward(s, x, grid):
-        x = ops.elemwise.add_bias(s.bias, s.w(x))
+        x = add_bias(s.bias, s.w(x))
         x, grid = ops.conv.pixel_shuffle(x, grid, [s.r, 1, 1])
         h = run_causal_conv(x, grid, s.dw, 7, depthwise = True)
-        h = ops.elemwise.layernorm(h, s.norm, s.norm_bias, 1e-6)
-        h = ops.elemwise.add_bias(s.fc1_bias, s.fc1(h))
+        h = layernorm(h, s.norm, s.norm_bias, 1e-6)
+        h = add_bias(s.fc1_bias, s.fc1(h))
         h = ops.elemwise.gelu(h, False)
-        h = ops.elemwise.standardize(s.fc2(h), s.fc2_bias, s.gamma)
+        h = standardize(s.fc2(h), s.fc2_bias, s.gamma)
         return (ops.elemwise.add(x, h), grid)
     return module(s, forward)
 
@@ -213,10 +216,10 @@ def codec_block(c, i, dense):
         x = run_causal_conv(x, grid, s.up, 2)
         x, grid = ops.conv.pixel_shuffle(x, grid, [s.r, 1, 1])
         for unit in s.units:
-            h = unit.snake1(ops.elemwise.copy(x))
+            h = unit.snake1(copy(x))
             h = run_causal_conv(h, grid, unit.conv1, 7, dilation = unit.dilation)
             h = unit.snake2(h)
-            h = ops.elemwise.add_bias(unit.conv2_bias, unit.conv2(h))
+            h = add_bias(unit.conv2_bias, unit.conv2(h))
             x = ops.elemwise.add(x, h)
         return (x, grid)
     return module(s, forward)
@@ -539,11 +542,11 @@ def prenet(arm, d):
     """A frame a row, each beside the two before it (the causal conv's
     taps), through the input projection and the sliding window transformer."""
     positions = arm.positions()
-    y = ops.elemwise.add_bias(d.pre_bias, d.pre(arm.input("taps", dtype.bf16, "row", 3 * d.latent)))
-    y = ops.elemwise.add_bias(d.input_bias, d.input(y))
+    y = add_bias(d.pre_bias, d.pre(arm.input("taps", dtype.bf16, "row", 3 * d.latent)))
+    y = add_bias(d.input_bias, d.input(y))
     y = arm.fold_layers(d.layers, y, lambda l, layer, y: layer(y, arm, d, positions))
     y = rmsnorm(y, d.norm, d.eps)
-    y = ops.elemwise.add_bias(d.output_bias, d.output(y))
+    y = add_bias(d.output_bias, d.output(y))
     y = ops.gather.gather_rows(y, arm.readout_rows())
     output("hidden", y)
     return y
