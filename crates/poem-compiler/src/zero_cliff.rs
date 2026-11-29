@@ -422,6 +422,8 @@ mod tests {
                 role: "awq.linear".into(),
                 nodes: 0..2,
             }],
+            banks: Vec::new(),
+            ragged_axes: Vec::new(),
         }
     }
 

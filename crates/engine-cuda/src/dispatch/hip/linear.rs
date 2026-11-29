@@ -363,7 +363,9 @@ impl Run<'_> {
             Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
                 self.linear_matmul(op)
             }
-            Linear::BatchedMatmul { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::BatchedMatmul { .. } | Linear::MatmulIndexed { .. } => {
+                Err(kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::MoeSelect { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),

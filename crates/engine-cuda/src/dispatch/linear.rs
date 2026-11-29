@@ -506,6 +506,9 @@ impl Run<'_> {
                 *extent,
                 &mut self.tensor(*y),
             ),
+            Linear::MatmulIndexed { .. } => {
+                Err(kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Linear::BatchedMatmul {
                 act,
                 w,

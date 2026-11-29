@@ -137,6 +137,11 @@ fn hash_ty(mut h: u64, ty: &Ty) -> u64 {
                         h = fnv_mix(h, &k.to_le_bytes());
                     }
                     Dim::ContextPages => h = fnv_mix(h, &[16]),
+                    Dim::Ragged { axis, num, den } => {
+                        h = fnv_mix(h, &[17, axis.0]);
+                        h = fnv_mix(h, &num.to_le_bytes());
+                        h = fnv_mix(h, &den.to_le_bytes());
+                    }
                 }
             }
             h

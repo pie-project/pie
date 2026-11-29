@@ -161,7 +161,7 @@ impl Shape {
             .map(|decl| match decl.def {
                 Def::Op(UNCLAIMED) => Kind::Any,
                 Def::Op(_) => Kind::Computed,
-                Def::Weight(_) => Kind::Weight,
+                Def::Weight(_) | Def::Bank(_) => Kind::Weight,
                 Def::Cache(_) => Kind::Cache,
                 Def::Input(_) | Def::Merge(_) => {
                     panic!("a pattern's holes are values, weights and caches")

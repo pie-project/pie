@@ -128,6 +128,7 @@ impl Keys {
         let text = match &decl.def {
             Def::Input(input) => format!("in {input:?} {:?}", decl.ty),
             Def::Weight(w) => format!("weight {}", t.params[*w as usize].name),
+            Def::Bank(b) => format!("bank {}", t.banks[*b as usize].name),
             Def::Cache(c) => format!("cache {}", cache_name(&t.caches[*c as usize])),
             Def::Op(_) => match producer.get(&id) {
                 Some(&(n, k)) => {

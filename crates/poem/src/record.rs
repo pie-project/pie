@@ -72,6 +72,8 @@ impl Recorder {
                 inputs: Vec::new(),
                 covers: Vec::new(),
                 cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
             })),
             at: Rc::new(Cell::new(None)),
             once: Rc::default(),

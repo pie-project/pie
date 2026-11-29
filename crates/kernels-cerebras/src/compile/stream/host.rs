@@ -807,7 +807,7 @@ fn of_step(
     memo.insert(v.0, false);
     let r = match &trace.values[v.0 as usize].def {
         Def::Input(i) => hit(i),
-        Def::Weight(_) | Def::Cache(_) => false,
+        Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => false,
         Def::Merge(arms) => arms.iter().any(|&(a, _)| of_step(trace, a, hit, memo)),
         Def::Op(n) => {
             let mut ins = Vec::new();

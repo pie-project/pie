@@ -1881,6 +1881,9 @@ impl<'c> Run<'c> {
             }
             Dim::Clips => lane(0),
             Dim::ClipsPlus(k) => lane(k),
+            Dim::Ragged { num, den, .. } => {
+                poem_ir::value::scaled_span(num, den, span.row_offset, span.rows)
+            }
         };
         if skip == 0 && keep >= handle.rows {
             return handle;
@@ -2213,7 +2216,7 @@ impl<'c> Run<'c> {
                     )
                 })
             }
-            Def::Weight(w) => {
+            Def::Weight(w) | Def::Bank(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle) | WeightRow::Ordered(handle)) => handle,

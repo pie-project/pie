@@ -46,11 +46,12 @@ pub use ops::{
 pub use poem_ir_macros::Op;
 pub use request::Request;
 pub use trace::{
-    BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl, KvRows, LaneClass,
-    LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement, ParamSource,
-    Platform, RowCount, Shard, Trace,
+    BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
+    KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
+    ParamSource, Platform, RaggedAxisDecl, RowCount, Shard, Trace, UnpinMode,
 };
 pub use value::{
-    BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis, PerAxis, RowAxis,
-    RuntimeInput, SCALES, Selection, StructKind, TILED_BAND, TILED_STEP, Ty, ValueDecl, ValueId,
+    AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,
+    MAX_RAGGED_AXES, PerAxis, RowAxis, RuntimeInput, SCALES, Selection, StructKind, TILED_BAND,
+    TILED_STEP, Ty, ValueDecl, ValueId,
 };

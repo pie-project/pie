@@ -118,6 +118,26 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+    /// Guard-cloned paged attention restricted strictly to readout rows
+    /// (`g_ro = arm_guard & ~has(Mask) & ~scores`), lowered via 1-token ragged
+    /// prefill respecting `(readout_pos, readout_lane)` causal/window bounds.
+    PagedReadout {
+        #[input]
+        q: ValueId,
+        #[input(CACHE)]
+        cache: ValueId,
+        #[input(I32)]
+        readout_pos: ValueId,
+        #[input(I32)]
+        readout_lane: ValueId,
+        window: Option<u32>,
+        head_dim: u32,
+        kv_heads: u32,
+        causal: bool,
+        sm_scale: f32,
+        #[output]
+        o: ValueId,
+    },
     Ragged {
         #[input]
         q: ValueId,

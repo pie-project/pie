@@ -250,7 +250,7 @@ impl Pass {
 
     fn dist(&self, v: ValueId) -> Result<Dist, String> {
         match &self.trace.values[v.0 as usize].def {
-            Def::Input(_) | Def::Weight(_) | Def::Cache(_) => Ok(Dist::Whole),
+            Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => Ok(Dist::Whole),
             Def::Op(_) => self.dists[v.0 as usize]
                 .clone()
                 .ok_or_else(|| format!("value {} is read before it is made", v.0)),

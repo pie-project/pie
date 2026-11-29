@@ -713,6 +713,9 @@ impl<'c, B: Backend> Run<'c, B> {
             }
             Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
             Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
+            Some(&Dim::Ragged { num, den, .. }) => {
+                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
+            }
         })
     }
 
@@ -968,7 +971,7 @@ impl<'c, B: Backend> Run<'c, B> {
                     )
                 })
             }
-            Def::Weight(w) => {
+            Def::Weight(w) | Def::Bank(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle)) => handle,

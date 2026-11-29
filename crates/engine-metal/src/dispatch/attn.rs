@@ -1075,7 +1075,8 @@ impl Run<'_> {
             | Attn::Prefill { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
-            | Attn::PoolLse { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            | Attn::PoolLse { .. }
+            | Attn::PagedReadout { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
         }
     }
 }

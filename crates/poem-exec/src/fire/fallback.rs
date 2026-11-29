@@ -181,7 +181,13 @@ fn copyable_operand(trace: &Trace, id: poem_ir::ValueId, read: bool, carries: Ca
                 Some(Dim::ContextTimes(_) | Dim::ContextPages) => false,
                 Some(Dim::Readouts) => false,
                 Some(Dim::Patches | Dim::Images | Dim::ImagesPlus(_)) => false,
-                Some(Dim::Voxels | Dim::VoxelsScaled(..) | Dim::Clips | Dim::ClipsPlus(_)) => false,
+                Some(
+                    Dim::Voxels
+                    | Dim::VoxelsScaled(..)
+                    | Dim::Ragged { .. }
+                    | Dim::Clips
+                    | Dim::ClipsPlus(_),
+                ) => false,
             },
         },
     }

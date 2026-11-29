@@ -39,6 +39,11 @@ impl RowExpr {
             Dim::ImagesPlus(k) => RowExpr::ImagesPlus(k),
             Dim::Voxels => RowExpr::Voxels(1, 1),
             Dim::VoxelsScaled(n, d) => RowExpr::Voxels(n, d),
+            Dim::Ragged { axis, num, den } => match axis.0 {
+                1 => RowExpr::Patches,
+                2 => RowExpr::Voxels(num, den),
+                _ => RowExpr::Tokens,
+            },
             Dim::Clips => RowExpr::Clips,
             Dim::ClipsPlus(k) => RowExpr::ClipsPlus(k),
             // Some of the fire's lanes: at most its lanes.
@@ -716,7 +721,7 @@ fn rectangles(
             }
             match &decl.def {
                 Def::Input(which) => Ok(Placement::Runtime(*which)),
-                Def::Weight(i) => Ok(Placement::Param(*i)),
+                Def::Weight(i) | Def::Bank(i) => Ok(Placement::Param(*i)),
                 Def::Cache(i) => Ok(Placement::Cache(*i)),
                 Def::Op(_) | Def::Merge(_) => match &decl.ty {
                     Ty::Struct(kind) => Ok(Placement::Struct(*kind)),
@@ -787,6 +792,7 @@ fn rect(shape: &[Dim]) -> Result<(RowExpr, u64), Unrectangled> {
             | Dim::ImagesPlus(_)
             | Dim::Voxels
             | Dim::VoxelsScaled(..)
+            | Dim::Ragged { .. }
             | Dim::Clips
             | Dim::ClipsPlus(_)
             | Dim::Readouts

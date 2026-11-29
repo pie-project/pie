@@ -1301,7 +1301,8 @@ impl<B: Backend> Run<'_, B> {
             | Attn::Prefill { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
-            | Attn::PoolLse { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            | Attn::PoolLse { .. }
+            | Attn::PagedReadout { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
         }
     }
 }

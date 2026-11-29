@@ -1382,7 +1382,8 @@ impl Run<'_> {
             | Attn::Prefill { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
-            | Attn::PoolLse { .. } => Err(kernels_cuda::Error::Unsupported {
+            | Attn::PoolLse { .. }
+            | Attn::PagedReadout { .. } => Err(kernels_cuda::Error::Unsupported {
                 op: poem_ir::Operands::name(op),
             }),
         }

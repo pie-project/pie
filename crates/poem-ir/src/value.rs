@@ -8,6 +8,20 @@ pub struct ValueId(pub u32);
 pub use dtype::Dtype;
 pub use dtype::{BIASES, GLOBAL_SCALES, INPUT_SCALES, SCALES, TILED_BAND, TILED_STEP};
 
+/// Hard ceiling on model-declared named ragged row axes (Poem v3.5 §6.2).
+pub const MAX_RAGGED_AXES: usize = 8;
+
+/// Named ragged row axis identifier (`0..MAX_RAGGED_AXES`), generalizing the
+/// fixed `Tokens`/`Patches`/`Voxels` axes to model-declared modalities (`audio`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AxisId(pub u8);
+
+impl AxisId {
+    pub const TOKENS: Self = Self(0);
+    pub const PATCHES: Self = Self(1);
+    pub const VOXELS: Self = Self(2);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Dim {
     Const(u64),
@@ -23,6 +37,13 @@ pub enum Dim {
     VoxelsScaled(u32, u32),
     Clips,
     ClipsPlus(u32),
+    /// Named ragged axis with rational stride `num / den` (e.g. `WindowState.chunk`
+    /// with width `B` produces `Dim::Ragged { axis, num: 1, den: B }`).
+    Ragged {
+        axis: AxisId,
+        num: u32,
+        den: u32,
+    },
     /// The lanes of a fire whose requests capture attention scores, in lane
     /// order and nothing between them. A value of this many rows is no
     /// arena value: each capturing lane's row lies in its reading program's
@@ -126,6 +147,11 @@ impl Dim {
             Dim::Voxels | Dim::VoxelsScaled(..) | Dim::Clips | Dim::ClipsPlus(_) => {
                 Some(RowAxis::Voxels)
             }
+            Dim::Ragged { axis, .. } => Some(match axis.0 {
+                1 => RowAxis::Patches,
+                2 => RowAxis::Voxels,
+                _ => RowAxis::Tokens,
+            }),
         }
     }
 
@@ -394,6 +420,10 @@ impl Ty {
 pub enum Def {
     Input(RuntimeInput),
     Weight(u32),
+    /// Multi-slot indexed bank (Tier-2 streamed MoE experts or dynamic
+    /// Multi-LoRA/DoRA/Steering bundles, Poem v3.5 §3). Static model weights
+    /// remain `Def::Weight`.
+    Bank(u32),
     Cache(u32),
     Op(u32),
     Merge(Vec<(ValueId, Guard)>),

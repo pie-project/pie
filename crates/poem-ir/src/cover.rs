@@ -717,6 +717,8 @@ mod tests {
             inputs: vec![],
             covers: vec![],
             cover_hints: Vec::new(),
+            banks: Vec::new(),
+            ragged_axes: Vec::new(),
         }
     }
 

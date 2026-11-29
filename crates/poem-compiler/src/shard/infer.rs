@@ -431,7 +431,7 @@ impl<'r, 't> Walk<'r, 't> {
 
     fn held(&mut self, v: ValueId) -> Held {
         match &self.trace().values[v.0 as usize].def {
-            Def::Input(_) | Def::Weight(_) | Def::Cache(_) => Held::Whole,
+            Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => Held::Whole,
             Def::Op(_) => self.held[v.0 as usize].clone().unwrap_or(Held::Whole),
             Def::Merge(arms) => {
                 let helds: Vec<Held> = arms.iter().map(|(arm, _)| self.held(*arm)).collect();

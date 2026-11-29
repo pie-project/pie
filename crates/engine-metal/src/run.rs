@@ -1637,6 +1637,9 @@ impl<'c> Run<'c> {
             }
             Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
             Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
+            Some(&Dim::Ragged { num, den, .. }) => {
+                poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
+            }
         };
         self.slice(handle, skip, keep)
     }
@@ -1858,7 +1861,7 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Geometry { kind }) => {
                 self.geometry_of(at, *kind, self.table_of(*kind))?
             }
-            Def::Weight(w) => {
+            Def::Weight(w) | Def::Bank(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle)) => handle,

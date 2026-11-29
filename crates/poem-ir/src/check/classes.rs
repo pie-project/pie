@@ -187,7 +187,7 @@ pub fn fact_width(trace: &Trace) -> usize {
         .iter()
         .filter_map(|decl| match &decl.def {
             Def::Merge(arms) => Some(arms),
-            Def::Op(_) | Def::Input(_) | Def::Weight(_) | Def::Cache(_) => None,
+            Def::Op(_) | Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => None,
         })
         .flatten()
         .map(|(_, cond)| cond);
@@ -333,7 +333,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             }
             walk.value[id.0 as usize] = true;
             match &decl.def {
-                Def::Input(_) | Def::Weight(_) | Def::Cache(_) => {}
+                Def::Input(_) | Def::Weight(_) | Def::Bank(_) | Def::Cache(_) => {}
                 Def::Op(i) => {
                     let i = *i as usize;
                     if trace.nodes.get(i).is_some_and(|n| n.guard.holds(word)) {
@@ -482,7 +482,8 @@ fn writes_cache(op: &Operation) -> bool {
             }
             | Attn::PoolLse {
                 selection: Some(_), ..
-            } => false,
+            }
+            | Attn::PagedReadout { .. } => false,
         },
         Operation::Conv(op) => match op {
             Conv::Conv3d { cache, .. } => cache.is_some(),
@@ -601,6 +602,8 @@ mod tests {
                     inputs: Vec::new(),
                     covers: Vec::new(),
                     cover_hints: Vec::new(),
+                    banks: Vec::new(),
+                    ragged_axes: Vec::new(),
                 },
                 inputs: 0,
             }

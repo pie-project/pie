@@ -253,6 +253,8 @@ mod tests {
             inputs: Vec::new(),
             covers: Vec::new(),
             cover_hints: Vec::new(),
+            banks: Vec::new(),
+            ragged_axes: Vec::new(),
         };
         let mut add_val = |def: Def, rows: Dim, width: u64, dtype: Dtype| -> ValueId {
             let id = ValueId(trace.values.len() as u32);

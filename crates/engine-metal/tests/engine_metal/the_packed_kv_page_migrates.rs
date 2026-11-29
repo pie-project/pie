@@ -174,6 +174,8 @@ fn migrate_case(rig: &mut Rig, head_dim: usize) {
         inputs: Vec::new(),
         covers: Vec::new(),
         cover_hints: Vec::new(),
+        banks: Vec::new(),
+        ragged_axes: Vec::new(),
         name: String::from("kv_migrate_probe"),
         platform: Platform::Metal,
         params: Vec::new(),

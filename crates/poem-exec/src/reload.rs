@@ -484,6 +484,9 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers,
+            cover_hints: vec![],
+            banks: vec![],
+            ragged_axes: vec![],
         }
     }
 

@@ -8,6 +8,74 @@ use eta_ir::op::tags;
 
 pub const LORA: &str = "lora";
 
+/// Compacted active segments for a single `Def::Bank` adapter site produced by
+/// the step prologue (Poem v3.5 §3.2).
+///
+/// Dispatch MUST check [`ActiveSiteSegments::should_launch`] and skip the site
+/// completely (`0` empty kernel launches) whenever `active_tokens == 0` or
+/// `active_rank == 0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveSiteSegments {
+    pub site_name: String,
+    /// Distinct active bundle/slot ids present at this site in the current fire.
+    pub slot_ids: Vec<i32>,
+    /// Maximum active adapter rank across active slots at this site (`0` = inactive).
+    pub active_rank: u32,
+    /// Compacted token row indices belonging to active slots.
+    pub token_indices: Vec<u32>,
+    /// CSR indptr (`len == slot_ids.len() + 1`) partitioning `token_indices` per slot.
+    pub seg_indptr: Vec<u32>,
+}
+
+impl ActiveSiteSegments {
+    /// Returns `true` iff at least one active token targets a nonzero-rank slot
+    /// at this site; `false` triggers an unconditional 0-launch skip.
+    #[must_use]
+    pub fn should_launch(&self) -> bool {
+        !self.token_indices.is_empty() && self.active_rank > 0
+    }
+
+    /// Compacts per-token `token_slot_ids` (`< 0` = unadapted trunk lane) and
+    /// per-slot `slot_rank` lookup into CSR active segments for one site.
+    #[must_use]
+    pub fn compact(
+        site_name: impl Into<String>,
+        token_slot_ids: &[i32],
+        slot_rank: impl Fn(i32) -> u32,
+    ) -> Self {
+        let mut by_slot: std::collections::BTreeMap<i32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut active_rank = 0u32;
+        for (tok, &slot) in token_slot_ids.iter().enumerate() {
+            if slot < 0 {
+                continue;
+            }
+            let r = slot_rank(slot);
+            if r == 0 {
+                continue;
+            }
+            active_rank = active_rank.max(r);
+            by_slot.entry(slot).or_default().push(tok as u32);
+        }
+        let mut slot_ids = Vec::with_capacity(by_slot.len());
+        let mut token_indices = Vec::new();
+        let mut seg_indptr = Vec::with_capacity(by_slot.len() + 1);
+        seg_indptr.push(0);
+        for (slot, toks) in by_slot {
+            slot_ids.push(slot);
+            token_indices.extend(toks);
+            seg_indptr.push(token_indices.len() as u32);
+        }
+        Self {
+            site_name: site_name.into(),
+            slot_ids,
+            active_rank,
+            token_indices,
+            seg_indptr,
+        }
+    }
+}
+
 /// A bank seat declared by a model's registered adapter parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankSeat {
@@ -519,5 +587,34 @@ mod tests {
         let sink = sink_of(&package).unwrap().unwrap();
         assert_eq!(sink.site().unwrap(), Some(Site::O));
         assert_eq!(sink.planes, vec![(Role::A, 4), (Role::B, 5)]);
+    }
+
+    #[test]
+    fn active_site_segments_skips_inactive_sites_and_compacts_multi_bundle_lanes() {
+        // 1. 1,120 sites with all unadapted trunk lanes (`slot_id = -1`) -> 0 launches!
+        let trunk_only = vec![-1i32; 32];
+        let mut launches = 0usize;
+        for site_idx in 0..1120 {
+            let seg = ActiveSiteSegments::compact(format!("layers.{site_idx}.q"), &trunk_only, |_| 16);
+            if seg.should_launch() {
+                launches += 1;
+            }
+        }
+        assert_eq!(launches, 0, "inactive sites must emit 0 kernel launches");
+
+        // 2. Mixed batch: lanes with bundle 0 (rank 16), bundle 1 (rank 0 at this site),
+        //    bundle 2 (rank 8), and trunk (-1) -> compacts strictly active slots 0 & 2!
+        let mixed = vec![-1, 0, 1, 2, -1, 0, 2];
+        let seg = ActiveSiteSegments::compact("layers.0.o", &mixed, |slot| match slot {
+            0 => 16,
+            1 => 0,
+            2 => 8,
+            _ => 0,
+        });
+        assert!(seg.should_launch());
+        assert_eq!(seg.active_rank, 16);
+        assert_eq!(seg.slot_ids, vec![0, 2]);
+        assert_eq!(seg.token_indices, vec![1, 5, 3, 6]);
+        assert_eq!(seg.seg_indptr, vec![0, 2, 4]);
     }
 }

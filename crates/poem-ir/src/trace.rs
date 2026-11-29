@@ -271,6 +271,43 @@ pub struct Node {
     pub layer: Option<u32>,
 }
 
+/// Semantic role of a multi-slot [`Def::Bank`] (Poem v3.5 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BankKind {
+    /// Tier-2 streamed MoE expert collection.
+    MoeExperts,
+    /// Dynamic Multi-LoRA / DoRA / VeRA / IA3 / Steering adapter bundle.
+    AdapterBundle,
+}
+
+/// Chunk-pool residency / unpin policy for a [`BankDecl`] (`CleanBacked` pages
+/// are excluded from `RsStore` zeroing/CoW and reloadable from clean storage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UnpinMode {
+    Pinned,
+    #[default]
+    CleanBacked,
+}
+
+/// Multi-slot indexed weight bank declared in [`Trace::banks`] and referenced
+/// by [`Def::Bank`]. Static weights remain in [`Trace::params`] / [`Def::Weight`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankDecl {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub dtype: Dtype,
+    pub shard: Shard,
+    pub kind: BankKind,
+    pub unpin: UnpinMode,
+}
+
+/// Model-declared named ragged row axis (`0..MAX_RAGGED_AXES`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RaggedAxisDecl {
+    pub id: crate::AxisId,
+    pub name: String,
+}
+
 /// Provenance hint emitted by a Stage-0 scheme `module` tagging its contiguous
 /// node span with an expected `.piepack` Cover role for $O(1)$ anchoring and
 /// pinpoint miss diagnostics.
@@ -304,6 +341,12 @@ pub struct Trace {
     /// Provenance hints attached by Stage-0 scheme modules (Poem v3.5 §5.2).
     #[serde(default)]
     pub cover_hints: Vec<CoverHint>,
+    /// Multi-slot indexed banks referenced by [`Def::Bank`] (Poem v3.5 §3).
+    #[serde(default)]
+    pub banks: Vec<BankDecl>,
+    /// Model-declared named ragged row axes (`AxisId(u8)`, Poem v3.5 §6.2).
+    #[serde(default)]
+    pub ragged_axes: Vec<RaggedAxisDecl>,
 }
 
 impl Trace {

@@ -419,6 +419,22 @@ pub fn check(trace: &Trace) -> Result<(), Vec<Fault>> {
                     }
                 }
             }
+            Def::Bank(k) => {
+                if *k as usize >= trace.banks.len() {
+                    faults.push(Fault::WeightOutOfRange {
+                        id,
+                        index: *k,
+                        len: trace.banks.len(),
+                    });
+                }
+                if let Ty::Tensor { shape, .. } = &decl.ty {
+                    for (axis, &dim) in shape.iter().enumerate() {
+                        if !matches!(dim, Dim::Const(_)) {
+                            faults.push(Fault::SymbolicWeight { id, axis, dim });
+                        }
+                    }
+                }
+            }
             Def::Cache(k) => {
                 if *k as usize >= trace.caches.len() {
                     faults.push(Fault::CacheOutOfRange {
@@ -584,7 +600,7 @@ impl DefKind {
     fn of(def: &Def) -> Self {
         match def {
             Def::Input(_) => DefKind::Input,
-            Def::Weight(k) => DefKind::Weight(*k),
+            Def::Weight(k) | Def::Bank(k) => DefKind::Weight(*k),
             Def::Cache(k) => DefKind::Cache(*k),
             Def::Op(i) => DefKind::Op(*i),
             Def::Merge(_) => DefKind::Merge,
@@ -649,6 +665,7 @@ impl Display for D {
             Dim::Capturing => f.write_str("capturing"),
             Dim::ContextTimes(k) => write!(f, "context*{k}"),
             Dim::ContextPages => f.write_str("context-pages"),
+            Dim::Ragged { axis, num, den } => write!(f, "axis({})*{num}/{den}", axis.0),
         }
     }
 }
