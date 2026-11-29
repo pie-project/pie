@@ -29,9 +29,12 @@ fn budget() -> Budget {
 }
 
 fn trace() -> Trace {
-    poem_compiler::catalog::deployment(DEPLOYMENT)
+    let mut trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
-        .trace(Platform::Cuda)
+        .trace(Platform::Cuda);
+    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        .expect("regime desugar restores the decode/prefill axis");
+    trace
 }
 
 fn bake(trace: &Trace, profile: &DeviceProfile) -> CompiledModel {
@@ -132,6 +135,7 @@ fn payload(op: &Operation) -> usize {
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
         Operation::Conv(op) => address(op),
+        Operation::Extern(op) => address(op),
     }
 }
 

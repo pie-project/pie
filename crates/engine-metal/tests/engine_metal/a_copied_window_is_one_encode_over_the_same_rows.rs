@@ -28,10 +28,12 @@ fn profile() -> DeviceProfile {
 }
 
 fn baked() -> (Trace, CompiledModel) {
-    let trace = poem_compiler::catalog::deployments()
+    let mut trace = poem_compiler::catalog::deployments()
         .find(|row| row.name.starts_with(SERVED))
         .unwrap_or_else(|| panic!("the catalog no longer names a {SERVED} text"))
         .trace(Platform::Metal);
+    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        .expect("regime desugar restores the decode/prefill axis");
     let compiled = compile(&trace, &budget(), &profile()).expect("the served text bakes");
     (trace, compiled)
 }

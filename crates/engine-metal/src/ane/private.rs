@@ -314,7 +314,8 @@ fn projection_site(
     };
     let mut layers = BTreeMap::new();
     for p in projections {
-        keys.insert(p.key.0, Key::Projection(index, p.layer));
+        keys.entry(p.key.0)
+            .or_insert(Key::Projection(index, p.layer));
         let scale = banks::staging(device, handles, shape.ane, 1, Dtype::F16, keep)?;
         layers.insert(
             p.layer,

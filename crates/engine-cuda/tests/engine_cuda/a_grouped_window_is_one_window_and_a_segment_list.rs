@@ -41,9 +41,11 @@ fn arms() -> (DeviceProfile, DeviceProfile) {
 }
 
 fn deployment() -> (Trace, CompiledModel, CompiledModel) {
-    let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
+    let mut trace = poem_compiler::catalog::deployment(DEPLOYMENT)
         .unwrap_or_else(|| panic!("`{DEPLOYMENT}` is in the catalog"))
         .trace(Platform::Cuda);
+    poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+        .expect("regime desugar restores the decode/prefill axis");
     let (split, grouped) = arms();
     let split = compile(&trace, &budget(), &split).expect("the split arm bakes");
     let grouped = compile(&trace, &budget(), &grouped).expect("the grouped arm bakes");

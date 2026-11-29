@@ -138,8 +138,41 @@ mod tests {
             &catalog,
             &std::collections::BTreeMap::new(),
         );
-        poem_compiler::compile(&covered, &budget, &profile)
+        let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile)
             .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover");
+        // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
+        // (including dead outputs like `x = v212` or `post`/`comb`) must receive
+        // a concrete Arena slot rather than `Placement::Elided`.
+        let hc_gates_covers: Vec<_> = covered
+            .covers
+            .iter()
+            .filter(|c| {
+                c.candidates.iter().any(|cand| {
+                    cand.call
+                        .as_ref()
+                        .is_some_and(|b| b.symbol == "fused.hc_gates")
+                })
+            })
+            .collect();
+        assert!(
+            !hc_gates_covers.is_empty(),
+            "expected fused.hc_gates covers on dsv41-flash-mini-bf16-mxfp4-kv-bf16"
+        );
+        for cover in &hc_gates_covers {
+            for cand in &cover.candidates {
+                if let Some(call) = &cand.call {
+                    for &out in call.outs.iter().flatten() {
+                        assert!(
+                            !matches!(
+                                dsv41_compiled.arena.placements[out.0 as usize],
+                                poem_compiler::Placement::Elided
+                            ),
+                            "fused.hc_gates output {out:?} was elided and has no arena slot"
+                        );
+                    }
+                }
+            }
+        }
 
         let qwen = poem_compiler::catalog::deployments()
             .into_iter()
@@ -184,5 +217,55 @@ mod tests {
             res_covers.len(),
             "every fused.residual_add_rmsnorm cover must keep its residual stream in-place"
         );
+    }
+
+    /// F3 regression: under non-destructive `Cover`, `ane::banks::mlps` claims
+    /// dense SwiGLU `(gate_up, down)` weights and `ane::banks::is_claimed_by_mlp`
+    /// excludes them from `ane::banks::projections` so `Key::Projection` never
+    /// overwrites `Key::Mlp` in `ane::private::Private::keys`.
+    #[test]
+    fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
+        let catalog = super::catalog();
+        let row = poem_compiler::catalog::deployment("qwen35-d0.8b-u4g64-kv-bf16")
+            .expect("qwen35-d0.8b-u4g64-kv-bf16 in catalog");
+        let covered = poem_compiler::fuse::select::annotate_specs(
+            row.trace(poem_ir::Platform::Metal),
+            &catalog,
+            &std::collections::BTreeMap::new(),
+        );
+        let mlp_keys = crate::ane::banks_mlp_weight_keys(&covered);
+        assert_eq!(
+            mlp_keys.len(),
+            24,
+            "qwen35-d0.8b has 24 dense SwiGLU MLPs eligible for ANE splitting"
+        );
+        let claimed: Vec<_> = mlp_keys.iter().map(|&(g, d, _)| (g, d)).collect();
+        let cover_gate_ups: std::collections::BTreeSet<_> = covered
+            .covers
+            .iter()
+            .flat_map(|c| c.candidates.iter())
+            .filter_map(|cand| cand.call.as_ref())
+            .filter(|call| call.symbol == "fused.matmul_swiglu_matmul")
+            .map(|call| call.req_in(1))
+            .collect();
+        assert_eq!(
+            cover_gate_ups.len(),
+            24,
+            "all 24 MLPs must be covered by fused.matmul_swiglu_matmul"
+        );
+        for &(gate_up, down, _) in &mlp_keys {
+            assert!(
+                cover_gate_ups.contains(&gate_up),
+                "MLP gate_up {gate_up:?} must match a fused.matmul_swiglu_matmul cover"
+            );
+            assert!(
+                crate::ane::banks_is_claimed_by_mlp(gate_up, &claimed),
+                "MLP gate_up {gate_up:?} must be excluded from plain projections"
+            );
+            assert!(
+                crate::ane::banks_is_claimed_by_mlp(down, &claimed),
+                "MLP down {down:?} must be excluded from plain projections"
+            );
+        }
     }
 }

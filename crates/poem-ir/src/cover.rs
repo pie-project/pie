@@ -808,6 +808,20 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
         if !is_class_total(cover, classes) {
             continue;
         }
+        // Any value explicitly bound as an output in a realization's `BoundCall`
+        // may be written unconditionally by the fused kernel (e.g. `fused.hc_gates`
+        // writes `(x, post_mix, comb_mix)` even when one output is unread
+        // downstream), so it must keep an Arena slot unless aliased in-place.
+        let mut call_outs: Vec<ValueId> = Vec::new();
+        for cand in &cover.candidates {
+            if let Some(call) = &cand.call {
+                for v in call.outs.iter().flatten() {
+                    if !cand.aliases.iter().any(|&(out, _)| out == *v) && !call_outs.contains(v) {
+                        call_outs.push(*v);
+                    }
+                }
+            }
+        }
         let span = &cover.span;
         let mut outs_buf = Vec::new();
         for j in span.start..span.end {
@@ -818,7 +832,11 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
             node.op.outputs(&mut outs_buf);
             for &v in &outs_buf {
                 let idx = v.0 as usize;
-                if idx >= trace.values.len() || escaped[idx] || cover.outs.contains(&v) {
+                if idx >= trace.values.len()
+                    || escaped[idx]
+                    || cover.outs.contains(&v)
+                    || call_outs.contains(&v)
+                {
                     continue;
                 }
                 let all_readers_inside = readers[idx]
@@ -1311,6 +1329,51 @@ mod tests {
         assert!(
             verify_laminar(&dup_covers, 4).is_err(),
             "verify_laminar must reject duplicate overlapping cover spans"
+        );
+    }
+
+    #[test]
+    fn dead_non_aliased_bound_call_outputs_are_not_elided() {
+        let mut trace = dummy_trace_with_residual_and_norm();
+        let classes = resolve_classes(&trace).expect("classes");
+        // v2 is defined at node 0 and only read inside span 0..2 (not in cover.outs).
+        // When a BoundCall lists v2 as a non-aliased output, the fused kernel writes
+        // it unconditionally so it must keep an Arena slot (not be elided).
+        trace.covers = vec![Cover {
+            span: 0..2,
+            children: vec![],
+            ins: vec![ValueId(0), ValueId(1)],
+            outs: vec![ValueId(3)],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Unconditional,
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::Pack(BindingId(0)),
+                may_decline: false,
+                scratch: Default::default(),
+                aliases: vec![],
+                layout_reqs: vec![],
+                synth: None,
+                call: Some(BoundCall {
+                    symbol: "fused.hc_gates".into(),
+                    alt: 0,
+                    ins: vec![Some(ValueId(0)), Some(ValueId(1))].into(),
+                    outs: vec![Some(ValueId(2)), Some(ValueId(3))].into(),
+                    attrs: vec![].into(),
+                }),
+                cost_us: 1.0,
+            }],
+        }];
+        assert!(
+            !elided_values(&trace, &classes)[2],
+            "non-aliased dead BoundCall output must keep an arena slot"
+        );
+
+        // When v2 IS in-place aliased onto v1 (e.g. residual_add_rmsnorm last layer),
+        // it may still be elided so backends fold directly into v1.
+        trace.covers[0].candidates[0].aliases = vec![(ValueId(2), ValueId(1))];
+        assert!(
+            elided_values(&trace, &classes)[2],
+            "aliased dead BoundCall output remains elidable"
         );
     }
 }

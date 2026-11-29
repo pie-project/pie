@@ -9,6 +9,10 @@ mod banks;
 mod private;
 
 pub use banks::Split;
+#[cfg(test)]
+pub(crate) use banks::{
+    is_claimed_by_mlp as banks_is_claimed_by_mlp, mlp_weight_keys as banks_mlp_weight_keys,
+};
 #[cfg(target_vendor = "apple")]
 pub use private::Private as Ane;
 
@@ -153,7 +157,7 @@ pub fn load(
         };
         let projections = match projection_split {
             AneProjections::Gpu => Vec::new(),
-            AneProjections::Share { .. } => banks::projections(trace, weights, min_columns),
+            AneProjections::Share { .. } => banks::projections(trace, weights, min_columns, &mlps),
         };
         if (mlps.is_empty() && projections.is_empty()) || kernels_metal::ane::available().is_err() {
             return Ok(None);

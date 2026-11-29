@@ -25,6 +25,8 @@ pub struct Mlp {
     pub layer: u32,
     /// The op's `gate_up` value, which is how a dispatch names the layer.
     pub key: poem_ir::ValueId,
+    /// The op's `down` weight value, also owned by this MLP split.
+    pub down_key: poem_ir::ValueId,
     pub gate_up: Bank,
     pub down: Bank,
     pub intermediate: u32,
@@ -50,11 +52,12 @@ fn q4_bank(
     }
 }
 
-/// Every dense SwiGLU MLP whose weights are affine 4-bit planes in groups
-/// of 64.
-pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Mlp> {
+/// Every dense SwiGLU MLP's `(gate_up, down, intermediate)` weight ids in
+/// `trace`, in trace order.
+pub(crate) fn mlp_weight_keys(
+    trace: &poem_ir::Trace,
+) -> Vec<(poem_ir::ValueId, poem_ir::ValueId, u32)> {
     use poem_ir::{GluAct, Linear, Operation};
-    let bank = |id| q4_bank(trace, weights, id);
     let mut found = Vec::new();
     for at in 0..trace.nodes.len() {
         let Operation::Linear(Linear::Matmul {
@@ -102,18 +105,33 @@ pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Ml
         }
     }
     found
+}
+
+/// Every dense SwiGLU MLP whose weights are affine 4-bit planes in groups
+/// of 64.
+pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Mlp> {
+    let bank = |id| q4_bank(trace, weights, id);
+    mlp_weight_keys(trace)
         .into_iter()
         .enumerate()
         .filter_map(|(layer, (gate_up, down, intermediate))| {
             Some(Mlp {
                 layer: layer as u32,
                 key: gate_up,
+                down_key: down,
                 gate_up: bank(gate_up)?,
                 down: bank(down)?,
                 intermediate,
             })
         })
         .collect()
+}
+
+/// Returns `true` if `w` belongs to an MLP already claimed for ANE MLP
+/// splitting (`gate_up` or `down`), so plain projection splitting must not
+/// claim it or overwrite `Key::Mlp` in `Private::keys`.
+pub(crate) fn is_claimed_by_mlp(w: poem_ir::ValueId, claimed: &[(poem_ir::ValueId, poem_ir::ValueId)]) -> bool {
+    claimed.iter().any(|&(gate_up, down)| w == gate_up || w == down)
 }
 
 /// A plain projection the Neural Engine may take trailing columns of.
@@ -126,14 +144,17 @@ pub struct Projection {
 }
 
 /// Every `linear.matmul` over an affine 4-bit bank of at least `min_columns`
-/// columns (`kernel.ane.min_columns`), grouped by `(contraction, columns)`
-/// and numbered within the group.
+/// columns (`kernel.ane.min_columns`) not already claimed by `mlps`, grouped by
+/// `(contraction, columns)` and numbered within the group.
 #[cfg(target_vendor = "apple")]
 pub fn projections(
     trace: &poem_ir::Trace,
     weights: &crate::weights::Weights,
     min_columns: u32,
+    mlps: &[Mlp],
 ) -> Vec<((u32, u32), Vec<Projection>)> {
+    let claimed: Vec<(poem_ir::ValueId, poem_ir::ValueId)> =
+        mlps.iter().map(|m| (m.key, m.down_key)).collect();
     let mut groups: Vec<((u32, u32), Vec<Projection>)> = Vec::new();
     for node in &trace.nodes {
         let poem_ir::Operation::Linear(poem_ir::Linear::Matmul {
@@ -145,6 +166,12 @@ pub fn projections(
         else {
             continue;
         };
+        // Non-destructive `Cover` keeps the primitive `gate_up`/`down` matmuls
+        // in `trace.nodes`; skip weights already owned by `mlps` so projection
+        // sites never duplicate them or overwrite `Key::Mlp`.
+        if is_claimed_by_mlp(*w, &claimed) {
+            continue;
+        }
         let Some(bank) = q4_bank(trace, weights, *w) else {
             continue;
         };
