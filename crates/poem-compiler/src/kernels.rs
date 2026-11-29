@@ -6,6 +6,7 @@
 //! On native targets, user drop-ins under `$PIE_HOME/kernels/` are parsed once
 //! at startup and overlaid on top (restart-only activation; no file-watcher).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -242,18 +243,109 @@ pub fn try_overlay_user_dir(
         let src = std::fs::read_to_string(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
+        let base_dir = path.parent().unwrap_or(dir);
         let user_specs = poem::star::pattern::eval_optim_source(&fname, &src)
             .map_err(|e| format!("{}: {e:#}", path.display()))?;
-        for s in user_specs {
+        for mut s in user_specs {
             if s.target != canonical_target && s.target != target && s.target != "any" {
                 continue;
             }
+            resolve_and_hash_impl(base_dir, &mut s)?;
             let key = (s.symbol.clone(), s.form.clone());
             if let Some(&idx) = spec_idx.get(&key) {
                 specs[idx] = s;
             } else {
                 spec_idx.insert(key, specs.len());
                 specs.push(s);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves relative file paths in `spec.impl_` against `base_dir`, loads
+/// Layer-1 binary/MLIR payloads, and updates `spec.impl_hash` with the BLAKE3
+/// digest of the resolved binary/library bytes for TP/EP consensus.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) -> Result<(), String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(spec.target.as_bytes());
+    hasher.update(b":");
+    hasher.update(spec.symbol.as_bytes());
+    hasher.update(b":");
+    hasher.update(spec.form.as_bytes());
+    resolve_impl_rec(base_dir, &mut spec.impl_, &mut hasher)?;
+    spec.impl_hash = *hasher.finalize().as_bytes();
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_impl_rec(
+    base_dir: &std::path::Path,
+    kimpl: &mut poem_ir::KernelImpl,
+    hasher: &mut blake3::Hasher,
+) -> Result<(), String> {
+    match kimpl {
+        poem_ir::KernelImpl::Builtin => {
+            hasher.update(b":builtin");
+        }
+        poem_ir::KernelImpl::CudaLaunch(g)
+        | poem_ir::KernelImpl::RocmLaunch(g)
+        | poem_ir::KernelImpl::MetalLaunch(g)
+        | poem_ir::KernelImpl::GpuLaunch(g) => {
+            let resolved = resolve_path(base_dir, &g.binary);
+            let bytes = std::fs::read(&resolved).map_err(|e| {
+                format!(
+                    "failed to read Layer-1 kernel binary `{}`: {e}",
+                    resolved.display()
+                )
+            })?;
+            hasher.update(b":launch:");
+            hasher.update(&bytes);
+            g.binary = resolved.to_string_lossy().into_owned();
+            g.binary_bytes = bytes;
+        }
+        poem_ir::KernelImpl::MosaicCall(m) => {
+            let resolved = resolve_path(base_dir, &m.mlir_path);
+            let body = std::fs::read_to_string(&resolved).map_err(|e| {
+                format!(
+                    "failed to read Mosaic MLIR `{}`: {e}",
+                    resolved.display()
+                )
+            })?;
+            hasher.update(b":mosaic:");
+            hasher.update(body.as_bytes());
+            m.mlir_path = resolved.to_string_lossy().into_owned();
+            m.mlir_body = body;
+        }
+        poem_ir::KernelImpl::SoPlugin { library, entry, .. } => {
+            let resolved = resolve_path(base_dir, library);
+            let bytes = std::fs::read(&resolved).map_err(|e| {
+                format!(
+                    "failed to read Layer-2 plugin library `{}`: {e}",
+                    resolved.display()
+                )
+            })?;
+            hasher.update(b":so:");
+            hasher.update(entry.as_bytes());
+            hasher.update(&bytes);
+            *library = resolved.to_string_lossy().into_owned();
+        }
+        poem_ir::KernelImpl::ByBucketRows(arms) => {
+            hasher.update(b":buckets:");
+            for arm in arms {
+                hasher.update(&arm.max_rows.unwrap_or(u32::MAX).to_le_bytes());
+                resolve_impl_rec(base_dir, &mut arm.impl_, hasher)?;
             }
         }
     }

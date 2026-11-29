@@ -1826,6 +1826,7 @@ dependencies = [
  "memmap2",
  "pie-eta-dsl",
  "pie-eta-ir",
+ "pie-kernel-abi",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",
@@ -4341,6 +4342,7 @@ dependencies = [
 name = "pie-poem-compiler"
 version = "0.6.0"
 dependencies = [
+ "blake3",
  "chat-template",
  "checkpoint",
  "pie-poem",

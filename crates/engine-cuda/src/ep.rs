@@ -290,7 +290,7 @@ impl Seats {
     /// token `bucket`. A slot the wire cannot hold keeps its arena rows, and
     /// the arm that writes it refuses.
     pub fn seat(&self, wire: &Wire, bucket: u32, slots: &mut SlotTable) {
-        for (cell, seat) in slots.0.iter_mut().zip(&self.0) {
+        for (cell, seat) in slots.slots.iter_mut().zip(&self.0) {
             let (Some(slot), Some(seat)) = (cell.as_mut(), seat) else {
                 continue;
             };

@@ -318,6 +318,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         &locked_benefits,
     );
     let specs = catalog.specs;
+    let packs = crate::plugins::LoadedPacks::load(&device, &boot.trace, &catalog.patterns, &specs)?;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
@@ -767,6 +768,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         regions,
         anchored,
         specs,
+        packs,
         keys,
         products,
         landing,
@@ -800,6 +802,7 @@ impl Shell {
             regions: folded,
             anchored,
             specs,
+            packs,
             keys,
             products,
             landing,
@@ -1530,6 +1533,7 @@ impl Shell {
             compiled,
             regions,
             specs,
+            packs,
             ep: None,
             keys,
             products,
@@ -2052,6 +2056,8 @@ pub(super) struct Baked {
     pub(super) anchored: std::collections::BTreeMap<u64, poem_loop::Anchored>,
     /// The active [`poem_ir::KernelSpec`] table on this shard.
     pub(super) specs: Vec<poem_ir::KernelSpec>,
+    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins.
+    pub(super) packs: crate::plugins::LoadedPacks,
     /// The budget asked before the card cut its tokens at the asked lanes.
     /// What this load's stored measurements are keyed by.
     pub(super) keys: crate::stored::Keys,

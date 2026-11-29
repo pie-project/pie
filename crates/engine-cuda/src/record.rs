@@ -1095,6 +1095,7 @@ impl Bodies {
                         nth += 1;
                         if launch {
                             crate::serve::btrace::mark("pre_launch");
+                            exec.patch_live(at.descriptor.rows, 0)?;
                             exec.launch(at.stream)?;
                             crate::serve::btrace::mark("launch");
                         } else {

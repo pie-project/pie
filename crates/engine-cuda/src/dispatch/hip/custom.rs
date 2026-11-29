@@ -27,9 +27,9 @@ impl DispatchFused for Run<'_> {
         &mut self,
         trace: &poem_ir::Trace,
         cover: &poem_ir::Cover,
-        _rows: u32,
+        rows: u32,
     ) -> Result<bool, KernelError> {
-        self.dispatch_cover(trace, cover)
+        self.dispatch_cover(trace, cover, rows)
     }
 }
 

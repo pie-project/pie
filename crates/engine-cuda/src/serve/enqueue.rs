@@ -173,6 +173,7 @@ impl Shell {
             trace: &self.trace,
             compiled: &self.compiled,
             regions: &self.regions,
+            packs: &self.packs,
             ep: self.ep.as_ref(),
             weights: &self.weights,
             arena: &self.arena,
@@ -271,6 +272,7 @@ struct FireCtx<'a> {
     trace: &'a Trace,
     compiled: &'a CompiledModel,
     regions: &'a crate::synth::Regions,
+    packs: &'a crate::plugins::LoadedPacks,
     ep: Option<&'a crate::ep::EpRank>,
     weights: &'a Weights,
     arena: &'a Arena,
@@ -708,7 +710,7 @@ impl FireCtx<'_> {
                 .seat(ep.wire(), p.composition.bucket(), &mut slots);
         }
         for land in &p.merge_lands {
-            let Some(column) = slots.0[land.merge.0 as usize] else {
+            let Some(column) = slots.slots[land.merge.0 as usize] else {
                 return Err(Fault::Unbound {
                     what: format!(
                         "value {}, a merge over a guest input, which the carve gave no rectangle",
@@ -964,7 +966,13 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .regions(self.regions)
+        .packs(self.packs)
         .ep(self.ep);
+        self.packs.prepare_step(
+            p.descriptor.rows,
+            p.descriptor.bucket,
+            self.device.stream(),
+        )?;
         if let Some(body) = self.device.conditional_ctx() {
             run = run.conditional(body, &stream);
         }
@@ -1212,7 +1220,7 @@ impl FireCtx<'_> {
             }
         };
         let plane_of = |value: poem_ir::ValueId, name: &str| -> Result<kernels_cuda::Tensor> {
-            slots.0[value.0 as usize].ok_or_else(|| Fault::Unbound {
+            slots.slots[value.0 as usize].ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "value {}, of output `{name}`, which the carve gave no rectangle",
                     value.0

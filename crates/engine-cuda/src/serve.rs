@@ -104,6 +104,8 @@ pub struct Shell {
     regions: crate::synth::Regions,
     /// Active [`poem_ir::KernelSpec`] table for non-destructive `Cover` dispatch and plan consensus.
     specs: Vec<poem_ir::KernelSpec>,
+    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins for this Shell.
+    packs: crate::plugins::LoadedPacks,
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,

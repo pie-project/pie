@@ -13,8 +13,9 @@ use std::sync::LazyLock;
 
 use allocative::Allocative;
 use poem_ir::{
-    BindingAbi, Dim, Dtype, KernelSpec, KernelStage, LayoutReq, PatternAlt, PatternSpec, RowSource,
-    StructKind, TensorReq,
+    BindingAbi, BucketArm, Dim, DimExpr, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec,
+    KernelStage, LaunchArg, LaunchPass, LayoutReq, MosaicSpec, PatternAlt, PatternSpec, RowSource,
+    ScratchSpec, StructKind, TensorReq,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module};
@@ -298,6 +299,195 @@ impl fmt::Display for TensorReqValue {
 #[starlark_value(type = "tensor_req")]
 impl<'v> StarlarkValue<'v> for TensorReqValue {}
 
+/// Declarative 4-lifetime scratch & step-plan budget constructed by `scratch(...)`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct ScratchSpecValue(#[allocative(skip)] pub ScratchSpec);
+starlark_simple_value!(ScratchSpecValue);
+impl fmt::Display for ScratchSpecValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+#[starlark_value(type = "scratch_spec")]
+impl<'v> StarlarkValue<'v> for ScratchSpecValue {}
+
+/// Declarative grid/block dimension expression (`DimExpr`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct DimExprValue(#[allocative(skip)] pub DimExpr);
+starlark_simple_value!(DimExprValue);
+impl fmt::Display for DimExprValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+#[starlark_value(type = "dim_expr")]
+impl<'v> StarlarkValue<'v> for DimExprValue {}
+
+/// Declarative kernel launch argument expression (`LaunchArg`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct LaunchArgValue(#[allocative(skip)] pub LaunchArg);
+starlark_simple_value!(LaunchArgValue);
+impl fmt::Display for LaunchArgValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+#[starlark_value(type = "launch_arg")]
+impl<'v> StarlarkValue<'v> for LaunchArgValue {}
+
+/// One declarative launch pass (`LaunchPass`) inside a multi-pass Layer-1 kernel.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct LaunchPassValue(#[allocative(skip)] pub LaunchPass);
+starlark_simple_value!(LaunchPassValue);
+impl fmt::Display for LaunchPassValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+#[starlark_value(type = "launch_pass")]
+impl<'v> StarlarkValue<'v> for LaunchPassValue {}
+
+/// Declarative backend realization (`KernelImpl`) constructed by `cuda_launch`,
+/// `so_plugin`, `wgsl_launch`, `spv_launch`, `mosaic_call`, or `by_bucket_rows`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct KernelImplValue(#[allocative(skip)] pub KernelImpl);
+starlark_simple_value!(KernelImplValue);
+impl fmt::Display for KernelImplValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+#[starlark_value(type = "kernel_impl")]
+impl<'v> StarlarkValue<'v> for KernelImplValue {}
+
+fn unpack_dim_expr<'v>(v: Star<'v>) -> anyhow::Result<DimExpr> {
+    if let Some(d) = v.downcast_ref::<DimExprValue>() {
+        return Ok(d.0.clone());
+    }
+    if let Some(n) = v.unpack_i32() {
+        return Ok(DimExpr::Const(
+            u32::try_from(n).map_err(|_| anyhow::anyhow!("dim must be >= 0"))?,
+        ));
+    }
+    anyhow::bail!("expected int or dim expr, got {}", v.get_type())
+}
+
+fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[DimExpr; 3]> {
+    if let Some(tup) = starlark::values::tuple::TupleRef::from_value(v) {
+        let items = tup.content();
+        return match items.len() {
+            1 => Ok([unpack_dim_expr(items[0])?, DimExpr::Const(1), DimExpr::Const(1)]),
+            2 => Ok([
+                unpack_dim_expr(items[0])?,
+                unpack_dim_expr(items[1])?,
+                DimExpr::Const(1),
+            ]),
+            3 => Ok([
+                unpack_dim_expr(items[0])?,
+                unpack_dim_expr(items[1])?,
+                unpack_dim_expr(items[2])?,
+            ]),
+            n => anyhow::bail!("grid/block tuple must have 1..=3 dims, got {n}"),
+        };
+    }
+    if let Some(list) = starlark::values::list::ListRef::from_value(v) {
+        let items = list.content();
+        return match items.len() {
+            1 => Ok([unpack_dim_expr(items[0])?, DimExpr::Const(1), DimExpr::Const(1)]),
+            2 => Ok([
+                unpack_dim_expr(items[0])?,
+                unpack_dim_expr(items[1])?,
+                DimExpr::Const(1),
+            ]),
+            3 => Ok([
+                unpack_dim_expr(items[0])?,
+                unpack_dim_expr(items[1])?,
+                unpack_dim_expr(items[2])?,
+            ]),
+            n => anyhow::bail!("grid/block list must have 1..=3 dims, got {n}"),
+        };
+    }
+    Ok([unpack_dim_expr(v)?, DimExpr::Const(1), DimExpr::Const(1)])
+}
+
+fn unpack_launch_args<'v>(args: NoneOr<UnpackList<Star<'v>>>) -> anyhow::Result<Vec<LaunchArg>> {
+    match args {
+        NoneOr::None => Ok(Vec::new()),
+        NoneOr::Other(list) => list
+            .items
+            .into_iter()
+            .map(|v| {
+                v.downcast_ref::<LaunchArgValue>()
+                    .map(|a| a.0.clone())
+                    .ok_or_else(|| anyhow::anyhow!("launch arg must be a LaunchArg helper, got {}", v.get_type()))
+            })
+            .collect(),
+    }
+}
+
+fn unpack_scratch<'v>(v: NoneOr<Star<'v>>) -> anyhow::Result<ScratchSpec> {
+    match v {
+        NoneOr::None => Ok(ScratchSpec::default()),
+        NoneOr::Other(s) => s
+            .downcast_ref::<ScratchSpecValue>()
+            .map(|x| x.0.clone())
+            .ok_or_else(|| anyhow::anyhow!("`scratch` must be `scratch(...)`, got {}", s.get_type())),
+    }
+}
+
+fn build_generic_launch<'v>(
+    binary: &str,
+    entry: NoneOr<&str>,
+    grid: NoneOr<Star<'v>>,
+    block: NoneOr<Star<'v>>,
+    max_dynamic_smem: i32,
+    shared_mem_bytes: i32,
+    args: NoneOr<UnpackList<Star<'v>>>,
+    passes: NoneOr<UnpackList<Star<'v>>>,
+    scratch: NoneOr<Star<'v>>,
+) -> anyhow::Result<GenericLaunchSpec> {
+    let scratch = unpack_scratch(scratch)?;
+    let pass_list = match passes {
+        NoneOr::Other(list) => list
+            .items
+            .into_iter()
+            .map(|v| {
+                v.downcast_ref::<LaunchPassValue>()
+                    .map(|p| p.0.clone())
+                    .ok_or_else(|| anyhow::anyhow!("`passes` element must be `launch_pass(...)`"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        NoneOr::None => {
+            let entry = entry
+                .into_option()
+                .ok_or_else(|| anyhow::anyhow!("single-pass launch requires `entry`"))?
+                .to_owned();
+            let grid = match grid {
+                NoneOr::Other(g) => unpack_dim3(g)?,
+                NoneOr::None => [DimExpr::LiveRowsCeilDiv(1), DimExpr::Const(1), DimExpr::Const(1)],
+            };
+            let block = match block {
+                NoneOr::Other(b) => unpack_dim3(b)?,
+                NoneOr::None => [DimExpr::Const(256), DimExpr::Const(1), DimExpr::Const(1)],
+            };
+            vec![LaunchPass {
+                entry,
+                grid,
+                block,
+                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
+                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+                args: unpack_launch_args(args)?,
+            }]
+        }
+    };
+    Ok(GenericLaunchSpec {
+        binary: binary.to_owned(),
+        binary_bytes: Vec::new(),
+        passes: pass_list,
+        scratch,
+    })
+}
+
 fn unpack_dtype<'v>(v: Star<'v>) -> anyhow::Result<Dtype> {
     if let Some(d) = v.downcast_ref::<DtypeValue>() {
         return Ok(d.0);
@@ -358,6 +548,277 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     const COL_MAJOR: &str = "col_major";
     const U4G64_TILED: &str = "u4g64_tiled";
     const DEVICE_RESIDENT: &str = "device_resident";
+    const OTHERWISE: NoneType = NoneType;
+
+    /// Relative path helper (`file("my_kernel.cubin")`) resolved against the
+    /// enclosing `.star` manifest directory during `$PIE_HOME/kernels/` overlay.
+    fn file(#[starlark(require = pos)] rel_path: &str) -> anyhow::Result<String> {
+        Ok(rel_path.to_owned())
+    }
+
+    /// Declares static 4-lifetime scratch and per-step plan budgets.
+    fn scratch(
+        #[starlark(default = 0)] ephemeral: i32,
+        #[starlark(default = 0)] ephemeral_per_row: i32,
+        #[starlark(default = 0)] zeroed: i32,
+        #[starlark(default = 0)] step_plan_host: i32,
+        #[starlark(default = 0)] step_plan_device: i32,
+        #[starlark(default = NoneOr::None)] shared_plan_key: NoneOr<String>,
+    ) -> anyhow::Result<ScratchSpecValue> {
+        Ok(ScratchSpecValue(ScratchSpec {
+            ephemeral_bytes: u64::try_from(ephemeral).map_err(|_| anyhow::anyhow!("negative scratch"))?,
+            ephemeral_per_row_bytes: u64::try_from(ephemeral_per_row)
+                .map_err(|_| anyhow::anyhow!("negative ephemeral_per_row"))?,
+            zeroed_bytes: u64::try_from(zeroed).map_err(|_| anyhow::anyhow!("negative zeroed"))?,
+            step_plan_host_bytes: u64::try_from(step_plan_host)
+                .map_err(|_| anyhow::anyhow!("negative step_plan_host"))?,
+            step_plan_device_bytes: u64::try_from(step_plan_device)
+                .map_err(|_| anyhow::anyhow!("negative step_plan_device"))?,
+            shared_plan_key: shared_plan_key.into_option(),
+        }))
+    }
+
+    // ---- DimExpr helpers ----
+    fn live_rows_div(#[starlark(default = 1)] div: i32) -> anyhow::Result<DimExprValue> {
+        Ok(DimExprValue(DimExpr::LiveRowsCeilDiv(u32::try_from(div)?.max(1))))
+    }
+    fn bucket_rows_div(#[starlark(default = 1)] div: i32) -> anyhow::Result<DimExprValue> {
+        Ok(DimExprValue(DimExpr::BucketRowsCeilDiv(u32::try_from(div)?.max(1))))
+    }
+    fn cols_div(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = 1)] div: i32,
+    ) -> anyhow::Result<DimExprValue> {
+        Ok(DimExprValue(DimExpr::ColsCeilDiv {
+            slot: slot.to_owned(),
+            div: u32::try_from(div)?.max(1),
+        }))
+    }
+    fn attr_div(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(default = 1)] div: i32,
+    ) -> anyhow::Result<DimExprValue> {
+        Ok(DimExprValue(DimExpr::AttrCeilDiv {
+            name: name.to_owned(),
+            div: u32::try_from(div)?.max(1),
+        }))
+    }
+    fn sm_mul(#[starlark(default = 1)] mult: i32) -> anyhow::Result<DimExprValue> {
+        Ok(DimExprValue(DimExpr::SmCountMul(u32::try_from(mult)?.max(1))))
+    }
+
+    // ---- LaunchArg helpers ----
+    fn offset_ptr(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::InPtr {
+            slot: slot.to_owned(),
+            offset_by_window: true,
+        }))
+    }
+    fn in_ptr(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::InPtr {
+            slot: slot.to_owned(),
+            offset_by_window: false,
+        }))
+    }
+    fn mut_offset_ptr(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::OutPtr {
+            slot: slot.to_owned(),
+            offset_by_window: true,
+        }))
+    }
+    fn out_ptr(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::OutPtr {
+            slot: slot.to_owned(),
+            offset_by_window: false,
+        }))
+    }
+    fn live_rows() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::LiveRows))
+    }
+    fn bucket_rows() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::BucketRows))
+    }
+    fn device_window_ptr() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::DeviceWindowPtr))
+    }
+    fn attr(#[starlark(require = pos)] name: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Attr {
+            name: name.to_owned(),
+        }))
+    }
+    fn cols(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Cols {
+            slot: slot.to_owned(),
+        }))
+    }
+    fn stride(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Stride {
+            slot: slot.to_owned(),
+        }))
+    }
+    fn scratch_ptr() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ScratchPtr))
+    }
+    fn zeroed_scratch_ptr() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ZeroedScratchPtr))
+    }
+    fn null_ptr() -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::NullPtr))
+    }
+    fn u32_val(#[starlark(require = pos)] v: i32) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ConstU32(u32::try_from(v)?)))
+    }
+    fn i32_val(#[starlark(require = pos)] v: i32) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ConstI32(v)))
+    }
+    fn f32_val(#[starlark(require = pos)] v: UnpackFloat) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ConstF32(v.0 as f32)))
+    }
+    fn u64_val(#[starlark(require = pos)] v: i32) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ConstU64(u64::try_from(v)?)))
+    }
+
+    // ---- LaunchPass & KernelImpl constructors ----
+    fn launch_pass<'v>(
+        entry: &str,
+        grid: Star<'v>,
+        block: Star<'v>,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = 0)] max_dynamic_smem: i32,
+        #[starlark(default = 0)] shared_mem_bytes: i32,
+    ) -> anyhow::Result<LaunchPassValue> {
+        Ok(LaunchPassValue(LaunchPass {
+            entry: entry.to_owned(),
+            grid: unpack_dim3(grid)?,
+            block: unpack_dim3(block)?,
+            max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
+            shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+            args: unpack_launch_args(args)?,
+        }))
+    }
+
+    fn cuda_launch<'v>(
+        binary: &str,
+        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
+        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
+        #[starlark(default = 0)] max_dynamic_smem: i32,
+        #[starlark(default = 0)] shared_mem_bytes: i32,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::CudaLaunch(build_generic_launch(
+            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
+        )?)))
+    }
+
+    fn rocm_launch<'v>(
+        binary: &str,
+        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
+        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
+        #[starlark(default = 0)] max_dynamic_smem: i32,
+        #[starlark(default = 0)] shared_mem_bytes: i32,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::RocmLaunch(build_generic_launch(
+            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
+        )?)))
+    }
+
+    fn metal_launch<'v>(
+        binary: &str,
+        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
+        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
+        #[starlark(default = 0)] max_dynamic_smem: i32,
+        #[starlark(default = 0)] shared_mem_bytes: i32,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::MetalLaunch(build_generic_launch(
+            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
+        )?)))
+    }
+
+    fn wgsl_launch<'v>(
+        binary: &str,
+        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
+        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::GpuLaunch(build_generic_launch(
+            binary, entry, grid, block, 0, 0, args, passes, scratch,
+        )?)))
+    }
+
+    fn spv_launch<'v>(
+        binary: &str,
+        #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,
+        #[starlark(default = NoneOr::None)] grid: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] block: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::GpuLaunch(build_generic_launch(
+            binary, entry, grid, block, 0, 0, args, passes, scratch,
+        )?)))
+    }
+
+    fn mosaic_call(
+        mlir: &str,
+        #[starlark(default = "tpu_custom_call")] call_target: &str,
+        #[starlark(default = false)] has_side_effect: bool,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::MosaicCall(MosaicSpec {
+            mlir_path: mlir.to_owned(),
+            mlir_body: String::new(),
+            call_target: call_target.to_owned(),
+            has_side_effect,
+        })))
+    }
+
+    fn so_plugin<'v>(
+        library: &str,
+        entry: &str,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<KernelImplValue> {
+        Ok(KernelImplValue(KernelImpl::SoPlugin {
+            library: library.to_owned(),
+            entry: entry.to_owned(),
+            scratch: unpack_scratch(scratch)?,
+        }))
+    }
+
+    fn by_bucket_rows<'v>(
+        #[starlark(require = pos)] arms: UnpackList<(NoneOr<i32>, Star<'v>)>,
+    ) -> anyhow::Result<KernelImplValue> {
+        let mut parsed = Vec::with_capacity(arms.items.len());
+        for (max_r, impl_val) in arms.items {
+            let max_rows = match max_r {
+                NoneOr::None => None,
+                NoneOr::Other(n) => Some(u32::try_from(n).map_err(|_| anyhow::anyhow!("negative max_rows"))?),
+            };
+            let kimpl = impl_val
+                .downcast_ref::<KernelImplValue>()
+                .ok_or_else(|| anyhow::anyhow!("by_bucket_rows arm impl must be a KernelImpl"))?
+                .0
+                .clone();
+            parsed.push(BucketArm {
+                max_rows,
+                impl_: Box::new(kimpl),
+            });
+        }
+        Ok(KernelImplValue(KernelImpl::ByBucketRows(parsed)))
+    }
 
     fn pattern_def<'v>(
         symbol: &str,
@@ -457,6 +918,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] inplace: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
+        #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let stage = parse_stage(stage)?;
         let abi = match abi {
@@ -494,7 +957,18 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
-        let may_decline = may_decline.into_option().unwrap_or(!unconditional);
+        let scratch = unpack_scratch(scratch)?;
+        let impl_ = match r#impl {
+            NoneOr::None => KernelImpl::Builtin,
+            NoneOr::Other(v) => v
+                .downcast_ref::<KernelImplValue>()
+                .ok_or_else(|| anyhow::anyhow!("`impl` must be a kernel impl constructor"))?
+                .0
+                .clone(),
+        };
+        let may_decline = may_decline
+            .into_option()
+            .unwrap_or(!(unconditional || impl_.is_exhaustive_bucket_table()));
         let impl_hash = *blake3::hash(format!("{target}:{symbol}:{form}").as_bytes()).as_bytes();
         COLLECTED_SPECS.with(|list| {
             list.borrow_mut().push(KernelSpec {
@@ -511,8 +985,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 inplace,
                 layout_reqs,
                 require,
-                scratch: poem_ir::ScratchSpec::default(),
-                impl_: poem_ir::KernelImpl::Builtin,
+                scratch,
+                impl_,
                 impl_hash,
             });
         });
@@ -734,5 +1208,48 @@ optim(
         assert_eq!(specs[0].require.len(), 1);
         assert_eq!(specs[0].require[0].1.dtype, Some(Dtype::Bf16));
         assert_eq!(specs[0].require[0].1.max_cols, Some(8192));
+    }
+
+    #[test]
+    fn star_optim_parses_layer1_layer2_and_by_bucket_rows() {
+        let src = r#"
+optim(
+    symbol = "acme.custom_rmsnorm",
+    target = "cuda",
+    impl = by_bucket_rows([
+        (64, cuda_launch(
+            binary = file("decode_norm.ptx"),
+            entry = "decode_norm_kernel",
+            grid = (live_rows_div(1), 1, 1),
+            block = (256, 1, 1),
+            max_dynamic_smem = 65536,
+            args = [offset_ptr("x"), in_ptr("w"), mut_offset_ptr("out"), live_rows(), cols("x"), attr("eps"), scratch_ptr()],
+            scratch = scratch(ephemeral = 4096, zeroed = 256),
+        )),
+        (OTHERWISE, so_plugin(
+            library = file("libprefill_norm.so"),
+            entry = "pie_kernel_prefill_norm",
+            scratch = scratch(ephemeral_per_row = 128, shared_plan_key = "norm_plan"),
+        )),
+    ]),
+)
+"#;
+        let specs = eval_optim_source("optim.star", src).expect("eval optim");
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].may_decline, "exhaustive by_bucket_rows defaults to may_decline = false");
+        let KernelImpl::ByBucketRows(arms) = &specs[0].impl_ else {
+            panic!("expected ByBucketRows");
+        };
+        assert_eq!(arms.len(), 2);
+        assert_eq!(arms[0].max_rows, Some(64));
+        assert_eq!(arms[1].max_rows, None);
+        let KernelImpl::CudaLaunch(g) = arms[0].impl_.as_ref() else {
+            panic!("expected CudaLaunch");
+        };
+        assert_eq!(g.binary, "decode_norm.ptx");
+        assert_eq!(g.passes[0].max_dynamic_smem, 65536);
+        assert_eq!(g.passes[0].args.len(), 7);
+        assert_eq!(g.scratch.ephemeral_bytes, 4096);
+        assert_eq!(g.scratch.zeroed_bytes, 256);
     }
 }

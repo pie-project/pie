@@ -311,7 +311,15 @@ pub fn carve(base: u64, map: &ArenaMap, rows: poem_compiler::FireRows) -> Result
             rect.dtype,
         )));
     }
-    Ok(SlotTable(cells))
+    let cover_scratch = map
+        .cover_scratch
+        .iter()
+        .map(|s| (s.cover, base + s.offset, s.bytes))
+        .collect();
+    Ok(SlotTable {
+        slots: cells,
+        cover_scratch,
+    })
 }
 
 #[cfg(test)]
@@ -390,7 +398,7 @@ mod tests {
             poem_compiler::FireRows::text_only(64, 4),
         )
         .expect("a fire at the arena's own ceilings carves");
-        for handle in slots.0.iter().flatten() {
+        for handle in slots.slots.iter().flatten() {
             let end = handle.ptr
                 + handle.elements() * poem_compiler::arena::elem_bytes(handle.dtype).unwrap_or(0);
             assert!(
@@ -437,6 +445,6 @@ mod tests {
         );
         let slots = carve(0, &map, poem_compiler::FireRows::text_only(64, MAX_LANES))
             .expect("the laid lanes carve");
-        assert_eq!(slots.0.iter().flatten().count(), 2);
+        assert_eq!(slots.slots.iter().flatten().count(), 2);
     }
 }

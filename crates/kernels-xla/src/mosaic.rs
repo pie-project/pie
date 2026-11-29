@@ -1512,6 +1512,22 @@ fn float_lit(x: f64, elem: Elem) -> Built<String> {
     })
 }
 
+/// Formats a `libtpu` `@tpu_custom_call` JSON `backend_config` payload for a
+/// drop-in Layer-1 `.mosaic.mlir` module (`KernelImpl::MosaicCall`).
+#[must_use]
+pub fn emit_external_mlir_config(mlir_body: &str, vmem_bytes: u64) -> String {
+    let body_b64 = base64(mlir_body.as_bytes());
+    if vmem_bytes > 0 {
+        format!(
+            "{{\"custom_call_config\": {{\"body\": \"{body_b64}\", \"serialization_format\": 1, \"needs_layout_passes\": true}}, \"scoped_memory_configs\": [{{\"memory_space\": 1, \"offset\": 0, \"size\": {vmem_bytes}}}]}}"
+        )
+    } else {
+        format!(
+            "{{\"custom_call_config\": {{\"body\": \"{body_b64}\", \"serialization_format\": 1, \"needs_layout_passes\": true}}}}"
+        )
+    }
+}
+
 /// Standard base64 with padding.
 #[must_use]
 pub fn base64(bytes: &[u8]) -> String {
@@ -1599,5 +1615,15 @@ mod tests {
                 .starts_with("{\"custom_call_config\": {\"body\": \"")
         );
         assert_eq!(c.operands.len(), 2);
+    }
+
+    #[test]
+    fn external_mosaic_mlir_config_embeds_base64_and_scoped_vmem() {
+        let cfg = emit_external_mlir_config("module attributes {stable_mosaic.version = 17 : i32} {}", 16384);
+        assert!(cfg.contains("\"serialization_format\": 1"));
+        assert!(cfg.contains("\"needs_layout_passes\": true"));
+        assert!(cfg.contains("\"scoped_memory_configs\": [{\"memory_space\": 1, \"offset\": 0, \"size\": 16384}]"));
+        let plain = emit_external_mlir_config("module {}", 0);
+        assert!(!plain.contains("scoped_memory_configs"));
     }
 }

@@ -31,6 +31,7 @@ impl Run<'_> {
         &mut self,
         trace: &Trace,
         cover: &Cover,
+        rows: u32,
     ) -> Result<bool, KernelError> {
         let start = cover.span.start as usize;
         let end = cover.span.end as usize;
@@ -40,6 +41,11 @@ impl Run<'_> {
         if nodes.is_empty() {
             return Ok(false);
         }
+        let cover_id = trace
+            .covers
+            .iter()
+            .position(|c| c.span == cover.span)
+            .map_or(poem_ir::CoverId(0), |i| poem_ir::CoverId(i as u32));
         // Mirror `Run::enter` so EP received-row state is accurate for the cover.
         self.enter(&nodes[0]);
         let capturing = crate::device::alloc::is_capturing(self.ctx().stream());
@@ -49,6 +55,9 @@ impl Run<'_> {
             // inside a captured CUDA Graph; fall back to the next CaptureSafe
             // candidate or descend the laminar tree.
             if capturing && cand.mode == poem_ir::ExecCapability::EagerOnly {
+                continue;
+            }
+            if !cand.guard.matches_rows(rows) {
                 continue;
             }
             match cand.binding {
@@ -90,6 +99,16 @@ impl Run<'_> {
                     return Ok(true);
                 }
                 Binding::Pack(_) => {
+                    // Try Layer-1 binary launch or Layer-2 `.so`/static plugin first!
+                    if let Some(packs) = self.loaded_packs()
+                        && let Some(ran) = packs.try_dispatch(self, cover_id, cand, rows)?
+                    {
+                        if ran {
+                            self.walked(&nodes[0]);
+                            return Ok(true);
+                        }
+                        continue;
+                    }
                     if let Some(call) = cand.call.as_ref()
                         && self.try_pack_cover(call.symbol.as_str(), call, nodes)?
                     {

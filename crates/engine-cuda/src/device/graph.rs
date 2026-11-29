@@ -1,17 +1,109 @@
 #![allow(unsafe_code)]
 use core::ffi::c_void;
+use std::cell::RefCell;
 
 use crate::error::{Fault, Result};
+
+/// One parameter slot inside a captured Layer-1 kernel node that can be
+/// re-patched before `cudaGraphLaunch` via `cuGraphExecKernelNodeSetParams`.
+#[derive(Debug, Clone)]
+pub enum PatchParam {
+    /// Static 4-byte scalar (`u32`, `i32`, `f32`).
+    Fixed4([u8; 4]),
+    /// Static 8-byte pointer/scalar (`u64`).
+    Fixed8([u8; 8]),
+    /// Host `live_rows: u32` patched per replay.
+    LiveRows,
+    /// Base device pointer shifted by `offset_rows * row_stride_bytes` per replay.
+    OffsetPtr { base: u64, row_stride_bytes: u64 },
+}
+
+/// Recorded Layer-1 kernel node captured inside a [`Graph`] whose params/grid
+/// depend on per-fire `live_rows` or `offset_rows`.
+#[derive(Debug, Clone)]
+pub struct PatchableKernelNode {
+    /// Opaque `CUgraphNode` handle captured during `Graph::capture`.
+    pub node: *mut c_void,
+    /// Opaque `CUfunction` handle.
+    pub func: *mut c_void,
+    /// `(div, fixed)` per grid axis: when `div > 0`, `ceil_div(live_rows, div)`, else `fixed`.
+    pub grid_live_div: [u32; 3],
+    pub grid_fixed: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_mem_bytes: u32,
+    pub params: Vec<PatchParam>,
+}
+
+// SAFETY: `CUgraphNode` and `CUfunction` are driver handles managed exclusively
+// under the owning `Shell` thread / context.
+unsafe impl Send for PatchableKernelNode {}
+
+thread_local! {
+    static CAPTURE_PATCHES: RefCell<Option<Vec<PatchableKernelNode>>> = const { RefCell::new(None) };
+}
+
+/// Records a captured Layer-1 kernel node into the active `Graph::capture`, if any.
+pub fn record_patchable_kernel_node(entry: PatchableKernelNode) {
+    CAPTURE_PATCHES.with(|slot| {
+        if let Some(list) = slot.borrow_mut().as_mut() {
+            list.push(entry);
+        }
+    });
+}
+
+/// Returns the current capturing `CUgraph` and its node list on `stream`,
+/// or `None` if `stream` is not capturing.
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+pub fn capture_graph_nodes(stream: *mut c_void) -> Option<(crate::device::dr::CUgraph, Vec<crate::device::dr::CUgraphNode>)> {
+    use crate::device::dr;
+    let mut status = dr::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    let mut id: u64 = 0;
+    let mut graph: dr::CUgraph = core::ptr::null_mut();
+    // SAFETY: local out-params; `stream` is live.
+    let code = unsafe {
+        dr::cuStreamGetCaptureInfo_v3(
+            stream.cast(),
+            &raw mut status,
+            &raw mut id,
+            &raw mut graph,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if code != dr::CUresult::CUDA_SUCCESS
+        || status != dr::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
+        || graph.is_null()
+    {
+        return None;
+    }
+    let mut count: usize = 0;
+    let c1 = unsafe { dr::cuGraphGetNodes(graph, core::ptr::null_mut(), &raw mut count) };
+    if c1 != dr::CUresult::CUDA_SUCCESS {
+        return None;
+    }
+    let mut nodes = vec![core::ptr::null_mut(); count];
+    if count > 0 {
+        let c2 = unsafe { dr::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &raw mut count) };
+        if c2 != dr::CUresult::CUDA_SUCCESS {
+            return None;
+        }
+        nodes.truncate(count);
+    }
+    Some((graph, nodes))
+}
 
 #[derive(Debug)]
 pub struct Graph {
     raw: *mut c_void,
+    patches: Vec<PatchableKernelNode>,
 }
 
 #[derive(Debug)]
 pub struct GraphExec {
     raw: *mut c_void,
     nodes: usize,
+    patches: Vec<PatchableKernelNode>,
 }
 
 impl Graph {
@@ -36,7 +128,11 @@ impl Graph {
                 }
             })?;
 
+            let prev_patches = CAPTURE_PATCHES.with(|s| s.borrow_mut().replace(Vec::new()));
             let walked = body();
+            let patches = CAPTURE_PATCHES
+                .with(|s| std::mem::replace(&mut *s.borrow_mut(), prev_patches))
+                .unwrap_or_default();
 
             let mut raw: rt::cudaGraph_t = core::ptr::null_mut();
             let ended = crate::device::held::end_capture(stream, || {
@@ -50,7 +146,10 @@ impl Graph {
                 }
             });
 
-            let graph = (!raw.is_null()).then(|| Graph { raw: raw.cast() });
+            let graph = (!raw.is_null()).then(|| Graph {
+                raw: raw.cast(),
+                patches,
+            });
             walked?;
             ended?;
             graph.ok_or(Fault::Device {
@@ -156,6 +255,7 @@ impl Graph {
             let exec = GraphExec {
                 raw: raw.cast(),
                 nodes: self.nodes().unwrap_or(0),
+                patches: self.patches.clone(),
             };
             // SAFETY: the exec was just created and the stream is the shell's.
             unsafe {
@@ -191,6 +291,94 @@ impl GraphExec {
         {
             let _ = stream;
             Err(Fault::Runtimeless)
+        }
+    }
+
+    #[must_use]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// Patches every recorded Layer-1 kernel node in this [`GraphExec`] with
+    /// fresh `(live_rows, offset_rows)` via `cuGraphExecKernelNodeSetParams`
+    /// before launching the graph!
+    pub fn patch_live(&self, live_rows: u32, offset_rows: u32) -> Result<()> {
+        if self.patches.is_empty() {
+            return Ok(());
+        }
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        {
+            use crate::device::dr;
+            for entry in &self.patches {
+                let mut storage8: Vec<u64> = Vec::with_capacity(entry.params.len());
+                for p in &entry.params {
+                    let word = match *p {
+                        PatchParam::Fixed4(b) => u64::from(u32::from_le_bytes(b)),
+                        PatchParam::Fixed8(b) => u64::from_le_bytes(b),
+                        PatchParam::LiveRows => u64::from(live_rows),
+                        PatchParam::OffsetPtr {
+                            base,
+                            row_stride_bytes,
+                        } => base.wrapping_add(u64::from(offset_rows) * row_stride_bytes),
+                    };
+                    storage8.push(word);
+                }
+                let mut ptrs: Vec<*mut c_void> = storage8
+                    .iter_mut()
+                    .map(|w| (w as *mut u64).cast::<c_void>())
+                    .collect();
+                let gx = if entry.grid_live_div[0] > 0 {
+                    live_rows.max(1).div_ceil(entry.grid_live_div[0])
+                } else {
+                    entry.grid_fixed[0]
+                };
+                let gy = if entry.grid_live_div[1] > 0 {
+                    live_rows.max(1).div_ceil(entry.grid_live_div[1])
+                } else {
+                    entry.grid_fixed[1]
+                };
+                let gz = if entry.grid_live_div[2] > 0 {
+                    live_rows.max(1).div_ceil(entry.grid_live_div[2])
+                } else {
+                    entry.grid_fixed[2]
+                };
+                let params = dr::CUDA_KERNEL_NODE_PARAMS {
+                    func: entry.func.cast(),
+                    gridDimX: gx,
+                    gridDimY: gy,
+                    gridDimZ: gz,
+                    blockDimX: entry.block[0],
+                    blockDimY: entry.block[1],
+                    blockDimZ: entry.block[2],
+                    sharedMemBytes: entry.shared_mem_bytes,
+                    kernelParams: ptrs.as_mut_ptr(),
+                    extra: core::ptr::null_mut(),
+                    kern: core::ptr::null_mut(),
+                    ctx: core::ptr::null_mut(),
+                };
+                // SAFETY: `self.raw`, `entry.node`, and `entry.func` are live
+                // handles owned by this `GraphExec` / `LoadedPacks`; `storage8`
+                // and `ptrs` outlive the driver call.
+                let code = unsafe {
+                    dr::cuGraphExecKernelNodeSetParams_v2(
+                        self.raw.cast(),
+                        entry.node.cast(),
+                        &raw const params,
+                    )
+                };
+                if code != dr::CUresult::CUDA_SUCCESS {
+                    return Err(Fault::Device {
+                        call: "cuGraphExecKernelNodeSetParams",
+                        code: code as i32,
+                    });
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        {
+            let _ = (live_rows, offset_rows);
+            Ok(())
         }
     }
 

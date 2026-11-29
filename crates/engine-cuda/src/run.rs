@@ -55,7 +55,29 @@ pub struct WeightTable(
 );
 
 #[derive(Clone, Debug, Default)]
-pub struct SlotTable(pub Vec<Option<Tensor>>);
+pub struct SlotTable {
+    pub slots: Vec<Option<Tensor>>,
+    /// Per-cover statically carved ephemeral Arena scratch `(cover_id, dev_ptr, bytes)`.
+    pub cover_scratch: Vec<(poem_ir::CoverId, u64, u64)>,
+}
+
+impl SlotTable {
+    #[must_use]
+    pub fn from_slots(slots: Vec<Option<Tensor>>) -> Self {
+        Self {
+            slots,
+            cover_scratch: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn cover_scratch(&self, id: poem_ir::CoverId) -> (u64, u64) {
+        self.cover_scratch
+            .iter()
+            .find(|(cid, _, _)| *cid == id)
+            .map_or((0, 0), |&(_, ptr, bytes)| (ptr, bytes))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum CachePool {
@@ -678,6 +700,9 @@ pub struct Run<'c> {
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
+    /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins for this Shell.
+    packs: Option<&'c crate::plugins::LoadedPacks>,
+
     /// This rank's expert-parallel group, where the trace dispatches.
     ep: Option<&'c crate::ep::EpRank>,
 
@@ -782,6 +807,7 @@ impl<'c> Run<'c> {
             tapping: None,
             expert: &[],
             regions: &crate::synth::NONE,
+            packs: None,
             ep: None,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
@@ -802,6 +828,20 @@ impl<'c> Run<'c> {
     pub(crate) fn forget_fp8_rows(&mut self) {
         self.fp8_rows.clear();
         self.fp8_holds.clear();
+    }
+
+    #[must_use]
+    pub fn packs(mut self, packs: &'c crate::plugins::LoadedPacks) -> Self {
+        self.packs = Some(packs);
+        self
+    }
+
+    pub(crate) fn loaded_packs(&self) -> Option<&'c crate::plugins::LoadedPacks> {
+        self.packs
+    }
+
+    pub(crate) fn cover_scratch(&self, id: poem_ir::CoverId) -> (u64, u64) {
+        self.arena.cover_scratch(id)
     }
 
     /// Whether `y`, a routed GLU's rows, lands as its e4m3 1x128 read-back: its one
@@ -2052,7 +2092,7 @@ impl<'c> Run<'c> {
     pub(crate) fn resolvable(&self, id: ValueId) -> bool {
         let at = id.0 as usize;
         match self.values.get(at).map(|decl| &decl.def) {
-            Some(Def::Op(_) | Def::Merge(_)) => self.arena.0.get(at).copied().flatten().is_some(),
+            Some(Def::Op(_) | Def::Merge(_)) => self.arena.slots.get(at).copied().flatten().is_some(),
             Some(Def::Weight(w)) => matches!(
                 self.weights.0.get(*w as usize).copied().flatten(),
                 Some(WeightRow::Dense(_) | WeightRow::Ordered(_))
@@ -2232,7 +2272,7 @@ impl<'c> Run<'c> {
                 }
             }
             Def::Op(_) | Def::Merge(_) => {
-                self.arena.0.get(at).copied().flatten().unwrap_or_else(|| {
+                self.arena.slots.get(at).copied().flatten().unwrap_or_else(|| {
                     panic!("value {at} has no arena slot, which the compiler should have cut")
                 })
             }

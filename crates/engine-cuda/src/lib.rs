@@ -27,6 +27,7 @@ pub(crate) mod landing_ring;
 pub mod lockstep;
 pub mod mask;
 pub mod narrow;
+pub mod plugins;
 pub mod program;
 pub mod rates;
 pub mod record;

@@ -160,7 +160,14 @@ impl Shell {
         // 5. Stage the new schedule transactionally: park existing armed CUDA
         //    Graph bodies and swap every field while retaining the previous
         //    state so any re-arm failure rolls back cleanly to 100% pre-reload.
+        let next_packs = crate::plugins::LoadedPacks::load(
+            &self.device,
+            &proposed_trace,
+            poem_compiler::kernels::builtin_patterns(),
+            &proposed_specs,
+        )?;
         let old_specs = std::mem::replace(&mut self.specs, proposed_specs);
+        let old_packs = std::mem::replace(&mut self.packs, next_packs);
         let old_trace = std::mem::replace(&mut self.trace, proposed_trace);
         let old_compiled = std::mem::replace(&mut self.compiled, proposed_compiled);
         let old_regions = std::mem::replace(&mut self.regions, proposed_regions);
@@ -184,6 +191,7 @@ impl Shell {
             if let Err(fault) = self.rearm_bucket(bucket) {
                 let _ = self.device.synchronize();
                 self.specs = old_specs;
+                self.packs = old_packs;
                 self.trace = old_trace;
                 self.compiled = old_compiled;
                 self.regions = old_regions;
