@@ -296,7 +296,7 @@ fn bench_vulkan<'a>(
     Ok(Box::new(bench))
 }
 
-#[cfg(feature = "wgpu")]
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 fn bench_wgpu<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
@@ -773,8 +773,14 @@ pub fn backends() -> Vec<Backend> {
         probe: engine_wgpu::chip::probe,
         resolve: engine_wgpu::chip::resolve_facts,
         tune: None,
+        #[cfg(not(target_arch = "wasm32"))]
         rates: Some(|req, say| engine_wgpu::check::rated(req.profiles, say)),
+        #[cfg(target_arch = "wasm32")]
+        rates: None,
+        #[cfg(not(target_arch = "wasm32"))]
         bench: Some(bench_wgpu),
+        #[cfg(target_arch = "wasm32")]
+        bench: None,
     });
     #[cfg(feature = "xla")]
     out.push(Backend {

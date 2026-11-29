@@ -31,7 +31,7 @@ use starlark_derive::{starlark_module, starlark_value};
 
 use crate::declare::Precision;
 use crate::pattern::Pattern;
-use crate::star::forward::{CacheHandle, TRAIL, Trail, ValueHandle, held, hold};
+use crate::star::forward::{CacheHandle, TRAIL, ValueHandle, held, hold};
 use crate::star::values::{DtypeValue, PrecisionValue, WeightValue};
 
 thread_local! {
@@ -1000,7 +1000,7 @@ fn trace_star_alt<'v>(
 ) -> anyhow::Result<PatternAlt> {
     let pat = Rc::new(Pattern::new_active());
     let prev_pat = ACTIVE_PATTERN.with(|slot| slot.borrow_mut().replace(Rc::clone(&pat)));
-    let prev_trail = TRAIL.with(|t| std::mem::replace(&mut *t.borrow_mut(), Trail::default()));
+    let prev_trail = TRAIL.with(|t| std::mem::take(&mut *t.borrow_mut()));
     let handle = eval.heap().alloc(PatternHandle);
     let res = eval.eval_function(cb, &[handle], &[]);
     TRAIL.with(|t| *t.borrow_mut() = prev_trail);

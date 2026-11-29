@@ -2196,6 +2196,7 @@ pub(super) enum GluOrRelu2 {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(super) struct MoeGateAddSpec {
     pub(super) routed: ValueId,
     pub(super) shared: ValueId,

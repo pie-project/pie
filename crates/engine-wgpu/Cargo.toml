@@ -19,7 +19,7 @@ kernels-slang = { path = "../kernels-slang" }
 engine = { path = "../engine" }
 engine-gpu = { path = "../engine-gpu" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
-poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", default-features = false }
 profile = { package = "pie-profile", path = "../profile" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
 eta-exec = { path = "../eta-exec" }
@@ -35,6 +35,7 @@ naga = { version = "30", default-features = false, features = ["wgsl-in", "wgsl-
 # backend: on wgpu's Metal backend a large first submission never completes,
 # so a load there is refused by name.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["star"] }
 wgpu = { version = "30", default-features = false, features = [
     "wgsl",
     "vulkan",

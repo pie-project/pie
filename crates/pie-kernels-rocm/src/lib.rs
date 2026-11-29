@@ -29,6 +29,7 @@ unsafe fn slice_of<'a, T>(ptr: *const T, len: u32) -> &'a [T] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
+        // SAFETY: caller guarantees `ptr` points to `len` initialized `T` values.
         unsafe { core::slice::from_raw_parts(ptr, len as usize) }
     }
 }
@@ -52,6 +53,7 @@ unsafe fn borrowed_ctx(handles: &PieBackendHandles) -> Option<Ctx> {
     if handles.backend_kind != PieBackendKind::Rocm as u32 || handles.stream.is_null() {
         return None;
     }
+    // SAFETY: `handles.stream` is a live HIP stream borrowed for this enqueue call.
     Some(unsafe { Ctx::on(handles.stream) })
 }
 
@@ -60,18 +62,23 @@ unsafe extern "C" fn enqueue_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
         if raw.is_null() {
             return PieStatus::InvalidArg;
         }
+        // SAFETY: caller guarantees `raw` points to a valid `PieEnqueueCtx`.
         let ctx = unsafe { &*raw };
         if ctx.handles.is_null() {
             return PieStatus::InvalidArg;
         }
+        // SAFETY: `ctx.handles` is non-null and points to valid backend handles.
         let Some(kctx) = (unsafe { borrowed_ctx(&*ctx.handles) }) else {
             return PieStatus::InvalidArg;
         };
         if ctx.live_rows == 0 {
             return PieStatus::Ok;
         }
+        // SAFETY: `ctx.ins`/`outs`/`attrs` point to `n_*` elements for this call.
         let ins = unsafe { slice_of(ctx.ins, ctx.n_ins) };
+        // SAFETY: `ctx.outs` points to `ctx.n_outs` valid tensor views.
         let outs = unsafe { slice_of(ctx.outs, ctx.n_outs) };
+        // SAFETY: `ctx.attrs` points to `ctx.n_attrs` valid attributes.
         let attrs = unsafe { slice_of(ctx.attrs, ctx.n_attrs) };
         let rows = Some(ctx.live_rows);
         let (Some(x), Some(w), Some(mut y)) = (
@@ -85,6 +92,7 @@ unsafe extern "C" fn enqueue_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
         let eps = attrs.get(1).and_then(PieAttr::as_f32).unwrap_or(1e-6);
         let axis = attrs.get(2).and_then(|a| {
             if a.tag == pie_kernel_abi::PieAttrTag::Str as u32 && !a.str_ptr.is_null() {
+                // SAFETY: `a.str_ptr` points to `a.str_len` UTF-8 bytes for this call.
                 let bytes = unsafe {
                     core::slice::from_raw_parts(a.str_ptr.cast::<u8>(), a.str_len as usize)
                 };

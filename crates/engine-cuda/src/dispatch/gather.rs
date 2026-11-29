@@ -430,20 +430,40 @@ impl Run<'_> {
                 offset,
                 width,
                 y,
-            } => gather::slice(
-                self.ctx(),
-                self.tensor(*x),
-                *offset,
-                *width,
-                &mut self.tensor(*y),
-            ),
-            Gather::Transpose { x, dims, perm, y } => gather::transpose(
-                self.ctx(),
-                self.tensor(*x),
-                dims,
-                perm,
-                &mut self.tensor(*y),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    gather::slice(
+                        self.ctx(),
+                        self.tensor(*x),
+                        *offset,
+                        *width,
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(feature = "rocm")]
+                {
+                    let _ = (x, offset, width, y);
+                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                }
+            }
+            Gather::Transpose { x, dims, perm, y } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    gather::transpose(
+                        self.ctx(),
+                        self.tensor(*x),
+                        dims,
+                        perm,
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(feature = "rocm")]
+                {
+                    let _ = (x, dims, perm, y);
+                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                }
+            }
             Gather::CodebookLut { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }

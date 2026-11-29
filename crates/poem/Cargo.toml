@@ -12,6 +12,10 @@ repository = "https://github.com/pie-project/pie"
 name = "poem"
 path = "src/lib.rs"
 
+[features]
+default = ["star"]
+star = ["dep:starlark", "dep:allocative", "dep:starlark_derive"]
+
 [dependencies]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 checkpoint = { path = "../checkpoint" }
@@ -20,11 +24,9 @@ anyhow = "1"
 blake3 = "1.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-starlark = "0.14.2"
-allocative = "0.3.6"
-starlark_derive = "0.14.2"
+starlark = { version = "0.14.2", optional = true }
+allocative = { version = "0.3.6", optional = true }
+starlark_derive = { version = "0.14.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

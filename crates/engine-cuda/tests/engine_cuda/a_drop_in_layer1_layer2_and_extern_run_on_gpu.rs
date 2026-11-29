@@ -58,6 +58,7 @@ impl EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         #[allow(unsafe_code)]
+        // SAFETY: integration tests run single-threaded under `--test-threads=1`.
         unsafe {
             match &self.prev {
                 Some(v) => std::env::set_var("PIE_HOME", v),
@@ -627,6 +628,7 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
     let mut fn_clean: dr::CUfunction = core::ptr::null_mut();
     let mut fn_buggy: dr::CUfunction = core::ptr::null_mut();
     #[allow(unsafe_code)]
+    // SAFETY: `image` is a NUL-terminated PTX string and CUDA context is current on this thread.
     unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, image.as_ptr().cast()),
@@ -666,10 +668,12 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
                     .copy_from_slice(h_in_payload);
                 let full_out_poison = vec![f32::from_bits(POISON_F32_BITS); total_f32s];
                 #[allow(unsafe_code)]
+                // SAFETY: `full_in` holds `total_f32s` initialized `f32`s (`total_bytes` bytes).
                 let in_bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(full_in.as_ptr().cast(), total_bytes)
                 };
                 #[allow(unsafe_code)]
+                // SAFETY: `full_out_poison` holds `total_f32s` initialized `f32`s (`total_bytes` bytes).
                 let out_poison_bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(full_out_poison.as_ptr().cast(), total_bytes)
                 };
@@ -704,6 +708,7 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
                     numAttrs: 0,
                 };
                 #[allow(unsafe_code)]
+                // SAFETY: `func`, `cfg`, and `params` reference live device allocations and stack scalars.
                 unsafe {
                     assert_eq!(
                         dr::cuLaunchKernelEx(
@@ -719,6 +724,7 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
                 let mut readback = vec![0u8; total_bytes];
                 d_out.read(0, &mut readback).expect("readback");
                 #[allow(unsafe_code)]
+                // SAFETY: `readback` has `total_bytes == total_f32s * 4` bytes and `f32` read is aligned via `read_unaligned`/alloc alignment.
                 let out_f32: &[f32] = unsafe {
                     std::slice::from_raw_parts(readback.as_ptr().cast(), total_f32s)
                 };
@@ -747,6 +753,7 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
     );
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded above and all launches on it have synchronized.
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }

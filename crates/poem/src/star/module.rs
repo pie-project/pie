@@ -658,7 +658,7 @@ LENSES = [
         for l in 0..2 {
             writer
                 .add(
-                    &format!("layers.{l}.o.weight"),
+                    format!("layers.{l}.o.weight"),
                     vec![16, 16],
                     ztensor::Leaf::BF16,
                     &vec![0u8; 16 * 16 * 2],
@@ -666,7 +666,7 @@ LENSES = [
                 .unwrap();
             writer
                 .add(
-                    &format!("layers.{l}.q.weight"),
+                    format!("layers.{l}.q.weight"),
                     vec![16, 16],
                     ztensor::Leaf::BF16,
                     &vec![0u8; 16 * 16 * 2],

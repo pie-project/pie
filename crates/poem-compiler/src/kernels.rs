@@ -6,7 +6,7 @@
 //! On native targets, user drop-ins under `$PIE_HOME/kernels/` are parsed once
 //! at startup and overlaid on top (restart-only activation; no file-watcher).
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -99,11 +99,11 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     if reference_floor_enabled() {
         return empty_catalog();
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
     {
         builtin_catalog(target)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
     {
         let mut patterns = builtin_patterns().to_vec();
         let mut specs = builtin_specs(target).to_vec();
@@ -181,7 +181,7 @@ pub fn catalog_for_forms(pairs: &[(&str, &str)]) -> CompiledCatalog {
 /// Overlays user drop-in `.star` manifests from `dir` (`patterns/*.star` and
 /// `<target>/*.star` or `*.star`) onto `(patterns, specs)` — user entries
 /// supersede built-ins on matching `(symbol, form)`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 pub fn overlay_user_dir(
     dir: &std::path::Path,
     target: &str,
@@ -193,7 +193,7 @@ pub fn overlay_user_dir(
 
 /// Like [`overlay_user_dir`], returning an error if any drop-in `.star` fails
 /// to read or evaluate.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 pub fn try_overlay_user_dir(
     dir: &std::path::Path,
     target: &str,
@@ -294,7 +294,7 @@ pub fn try_overlay_user_dir(
 /// Resolves relative file paths in `spec.impl_` against `base_dir`, loads
 /// Layer-1 binary/MLIR payloads, and updates `spec.impl_hash` with the BLAKE3
 /// digest of the resolved binary/library bytes for TP/EP consensus.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) -> Result<(), String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(spec.target.as_bytes());
@@ -307,7 +307,7 @@ fn resolve_and_hash_impl(base_dir: &std::path::Path, spec: &mut KernelSpec) -> R
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 fn resolve_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(rel);
     if p.is_absolute() {
@@ -317,7 +317,7 @@ fn resolve_path(base_dir: &std::path::Path, rel: &str) -> std::path::PathBuf {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 fn resolve_impl_rec(
     base_dir: &std::path::Path,
     kimpl: &mut poem_ir::KernelImpl,

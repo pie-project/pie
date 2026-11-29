@@ -420,7 +420,7 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
             if sp != mr || like != xf || *value != 1.0 {
                 continue;
             }
-            let lane_of_row = Some(*lanes);
+            let lanes = *lanes;
             modulates += 1;
             let width = match ty(*x) {
                 Ty::Tensor { shape, dtype } => {
@@ -441,7 +441,6 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                 },
                 "{deployment}: a per-lane f32 scale/shift pair as wide as its rows"
             );
-            let lanes = lane_of_row.expect("every modulation here is per lane");
             assert_eq!(
                 plan.values[lanes.0 as usize].def,
                 Def::Input(RuntimeInput::Geometry {

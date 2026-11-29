@@ -10,7 +10,7 @@ pub mod ops;
 pub mod pattern;
 mod record;
 pub mod rope;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "star")]
 #[allow(
     unsafe_code,
     reason = "starlark 0.14's `ProvidesStaticType` derive emits an `unsafe impl`"

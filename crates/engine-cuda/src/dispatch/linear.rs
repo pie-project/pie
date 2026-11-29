@@ -971,6 +971,7 @@ impl Run<'_> {
         }
     }
 
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(super) fn relu2_op(
         &mut self,
         x: ValueId,
@@ -1202,6 +1203,7 @@ impl Run<'_> {
         }
     }
 
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     pub(super) fn moe_sigmoid_gate_add_op(
         &mut self,
         ga: super::cover::MoeGateAddSpec,

@@ -7,6 +7,7 @@
 //!
 //! `cargo run --release -p pie-poem-compiler --example plan_snapshot -- [--dump DIR] > manifest.tsv`
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 

@@ -482,7 +482,7 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
             if sp != mr || like != xf || *value != 1.0 {
                 continue;
             }
-            let lane_of_row = Some(*lanes);
+            let lanes = *lanes;
             seen += 1;
             assert_eq!(
                 ty(*x),
@@ -500,7 +500,6 @@ fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {
                 },
                 "{deployment}"
             );
-            let lanes = lane_of_row.expect("every modulation here is per lane");
             assert_eq!(
                 plan.values[lanes.0 as usize].def,
                 Def::Input(RuntimeInput::Geometry {

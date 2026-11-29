@@ -82,7 +82,14 @@ impl engine_gpu::backend::Context<Api> for Context {
     }
 
     fn binds_overlap(&self) -> bool {
-        !crate::device::pipelines::exact_views(self.core().one_segment())
+        #[cfg(feature = "wgpu")]
+        {
+            !crate::device::pipelines::exact_views(self.core().one_segment())
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            false
+        }
     }
 
     fn name(&self) -> &str {

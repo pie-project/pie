@@ -34,6 +34,7 @@ pub struct RecordedCall {
 /// Records a kernel and its argument widths touched during a size-only walk so
 /// the caller can compile every unique kernel in one parallel chunked
 /// [`crate::jit::load_batch`] and verify ABI arity/widths before arming.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn record_call(
     op: &'static str,
     kernel: &'static crate::jit::Kernel,

@@ -18,10 +18,12 @@ unsafe extern "C" fn enqueue_metal_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
         if raw.is_null() {
             return PieStatus::InvalidArg;
         }
+        // SAFETY: caller guarantees `raw` points to a valid `PieEnqueueCtx` for this call.
         let ctx = unsafe { &*raw };
         if ctx.handles.is_null() {
             return PieStatus::InvalidArg;
         }
+        // SAFETY: `ctx.handles` is non-null and valid for the duration of `enqueue`.
         let handles = unsafe { &*ctx.handles };
         if handles.backend_kind != PieBackendKind::Metal as u32 {
             return PieStatus::InvalidArg;

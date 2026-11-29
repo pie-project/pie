@@ -159,6 +159,7 @@ async fn run() -> anyhow::Result<ExitCode> {
     if let Command::Serve(args) = &cli.command {
         if args.no_kernels {
             #[allow(unsafe_code)]
+            // SAFETY: called once at CLI startup before spawning any worker threads.
             unsafe {
                 std::env::set_var("PIE_NO_KERNELS", "1");
             }

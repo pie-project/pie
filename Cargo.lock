@@ -4407,7 +4407,6 @@ dependencies = [
  "blake3",
  "pie-dtype",
  "pie-poem-ir-macros",
- "postcard",
  "serde",
 ]
 

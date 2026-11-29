@@ -29,9 +29,23 @@ use pie_kernel_abi::{
 };
 use poem_exec::KernelError;
 use poem_ir::{
-    Binding, BoundAttr, BoundCall, CoverId, DimExpr, Dtype, ExecCapability, GenericLaunchSpec,
-    KernelImpl, KernelSpec, LaunchArg, PatternSpec, Realization, Trace, ValueId,
+    Binding, BoundAttr, BoundCall, CoverId, Dtype, ExecCapability, GenericLaunchSpec, KernelImpl,
+    KernelSpec, PatternSpec, Realization, Trace,
 };
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+use poem_ir::{DimExpr, LaunchArg, ValueId};
+
+/// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
+fn blas_handle(ctx: &kernels_cuda::Ctx, op: &'static str) -> *mut c_void {
+    #[cfg(not(feature = "rocm"))]
+    {
+        ctx.cublas(op).unwrap_or(core::ptr::null_mut())
+    }
+    #[cfg(feature = "rocm")]
+    {
+        ctx.blas(op).unwrap_or(core::ptr::null_mut())
+    }
+}
 
 use crate::device::Context;
 use crate::device::alloc::{Buffer, Pinned};
@@ -49,6 +63,7 @@ pub struct DeviceMeta {
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
 /// name into positional `BoundCall` indices.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(all(feature = "cuda", not(feature = "rocm"))), allow(dead_code))]
 struct SlotNames {
     ins: Vec<String>,
     outs: Vec<String>,
@@ -120,6 +135,8 @@ pub struct LoadedPacks {
 // SAFETY: `LoadedPacks` is owned by a single `Shell` (bound to one CUDA device thread)
 // and all driver handles / plugin pointers are freed on `Drop`.
 unsafe impl Send for LoadedPacks {}
+// SAFETY: shared references to `LoadedPacks` only read immutable lookup tables and
+// pass raw device handles to the stream-serialized engine dispatch path.
 unsafe impl Sync for LoadedPacks {}
 
 impl Default for LoadedPacks {
@@ -200,7 +217,7 @@ impl LoadedPacks {
             let Some(spec) = specs.get(spec_idx) else {
                 continue;
             };
-            packs.prepare_impl_at_load(device, spec_idx, spec, &spec.impl_)?;
+            packs.prepare_impl_at_load(spec_idx, spec, &spec.impl_)?;
         }
 
         // Phase-1 `plan()` + Capture-Policing Gate for every cover backed by a Layer-2 `.so` plugin.
@@ -242,7 +259,6 @@ impl LoadedPacks {
 
     fn prepare_impl_at_load(
         &mut self,
-        device: &Context,
         spec_idx: usize,
         spec: &KernelSpec,
         kimpl: &KernelImpl,
@@ -251,7 +267,7 @@ impl LoadedPacks {
             KernelImpl::Builtin => Ok(()),
             KernelImpl::ByBucketRows(arms) => {
                 for arm in arms {
-                    self.prepare_impl_at_load(device, spec_idx, spec, &arm.impl_)?;
+                    self.prepare_impl_at_load(spec_idx, spec, &arm.impl_)?;
                 }
                 Ok(())
             }
@@ -343,6 +359,7 @@ impl LoadedPacks {
                 let fcode =
                     unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
                 if fcode != dr::CUresult::CUDA_SUCCESS {
+                    // SAFETY: unloading the module we just loaded on failure before returning.
                     unsafe {
                         let _ = dr::cuModuleUnload(module);
                     }
@@ -362,6 +379,7 @@ impl LoadedPacks {
                         )
                     };
                     if acode != dr::CUresult::CUDA_SUCCESS {
+                        // SAFETY: unloading the module we just loaded on failure before returning.
                         unsafe {
                             let _ = dr::cuModuleUnload(module);
                         }
@@ -469,10 +487,7 @@ impl LoadedPacks {
                     };
                     let handles = self.build_handles(
                         device.stream(),
-                        device
-                            .ctx()
-                            .cublas("plugin.plan")
-                            .unwrap_or(core::ptr::null_mut()),
+                        blas_handle(device.ctx(), "plugin.plan"),
                         &raw const comm,
                     );
                     let req = PiePlanRequest {
@@ -700,6 +715,7 @@ impl LoadedPacks {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_cuda_launch(
         &self,
         run: &mut Run<'_>,
@@ -882,6 +898,7 @@ impl LoadedPacks {
                     for node in after {
                         if !prev.contains(&node) {
                             let mut nty = dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                            // SAFETY: `node` was returned by `cuGraphGetNodes` on the active capture graph.
                             let ok_ty = unsafe { dr::cuGraphNodeGetType(node, &raw mut nty) }
                                 == dr::CUresult::CUDA_SUCCESS
                                 && nty == dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL;
@@ -987,7 +1004,7 @@ impl LoadedPacks {
         };
         let handles = self.build_handles(
             run.ctx().stream(),
-            run.ctx().cublas("so_plugin").unwrap_or(core::ptr::null_mut()),
+            blas_handle(run.ctx(), "so_plugin"),
             &raw const comm,
         );
         let ctx = PieEnqueueCtx {
@@ -1098,6 +1115,7 @@ fn verify_plugin_capture_safety(
         // SAFETY: ends the capture started above and destroys any resulting graph.
         let end_code = unsafe { rt::cudaStreamEndCapture(stream.cast(), &raw mut graph) };
         if !graph.is_null() {
+            // SAFETY: `graph` is a non-null graph returned by `cudaStreamEndCapture`.
             unsafe {
                 let _ = rt::cudaGraphDestroy(graph);
             }
@@ -1127,7 +1145,7 @@ fn verify_plugin_capture_safety(
     }
 }
 
-fn select_arm<'a>(kimpl: &'a KernelImpl, rows: u32) -> &'a KernelImpl {
+fn select_arm(kimpl: &KernelImpl, rows: u32) -> &KernelImpl {
     match kimpl {
         KernelImpl::ByBucketRows(arms) => {
             for arm in arms {

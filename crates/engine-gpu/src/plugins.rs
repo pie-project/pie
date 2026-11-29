@@ -49,7 +49,7 @@ pub fn detect_shader_format(spec: &GenericLaunchSpec) -> Result<ShaderFormat, St
             spec.binary_bytes[3],
         ]);
         if magic == SPIRV_MAGIC {
-            if spec.binary_bytes.len() % 4 != 0 {
+            if !spec.binary_bytes.len().is_multiple_of(4) {
                 return Err(format!(
                     "SPIR-V binary `{}` byte length {} is not a multiple of 4",
                     spec.binary,

@@ -328,10 +328,14 @@ mod tests {
             if c.n_ins != 1 || c.n_outs != 1 {
                 return PieStatus::InvalidArg;
             }
+            // SAFETY: `c.ins`/`c.outs` point to valid single-element views in this unit test.
             let inp = unsafe { &*c.ins };
+            // SAFETY: `c.outs` points to a valid output view for this call.
             let out = unsafe { &*c.outs };
             let n = (inp.rows as usize) * (inp.cols as usize);
+            // SAFETY: `inp.ptr` points to `n` host `f32` elements owned by the test.
             let src = unsafe { core::slice::from_raw_parts(inp.ptr as *const f32, n) };
+            // SAFETY: `out.ptr` points to `n` non-overlapping mutable host `f32` elements.
             let dst = unsafe { core::slice::from_raw_parts_mut(out.ptr as *mut f32, n) };
             for (d, &s) in dst.iter_mut().zip(src) {
                 *d = s + 1.0;
@@ -375,6 +379,7 @@ mod tests {
             handles: &handles,
         };
         // SAFETY: `req` references valid stack data.
+        // SAFETY: `req` holds valid pointers and null-terminated symbol name for the duration of `plan`.
         let plan = unsafe { plugin.plan(&req) }.expect("plan ok");
         assert_eq!(plan.ephemeral_scratch_bytes, 4096);
         assert_eq!(plan.shared_plan_key, 0x1234_5678);
@@ -422,6 +427,7 @@ mod tests {
             handles: &handles,
         };
         // SAFETY: `ctx` points to valid stack buffers.
+        // SAFETY: `ctx` references live stack input/output slices and handles for this call.
         assert_eq!(unsafe { plugin.enqueue(&ctx) }, PieStatus::Ok);
         assert_eq!(dst, [2.0, 3.0, 4.0, 5.0]);
     }
@@ -519,6 +525,7 @@ const PieKernelVtable* pie_test_vtable(void) {
             max_bucket_rows: 16,
             handles: &handles,
         };
+        // SAFETY: `req` holds valid pointers and null-terminated symbol name for the duration of `plan`.
         let plan = unsafe { plugin.plan(&req) }.expect("plan ok");
         assert_eq!(plan.ephemeral_scratch_bytes, 2048);
         assert_eq!(plan.zeroed_scratch_bytes, 256);
@@ -566,6 +573,7 @@ const PieKernelVtable* pie_test_vtable(void) {
             device_plan_bytes: 0,
             handles: &handles,
         };
+        // SAFETY: `ctx` references live stack input/output slices and handles for this call.
         assert_eq!(unsafe { plugin.enqueue(&ctx) }, PieStatus::Ok);
         assert_eq!(dst, [6.0, -9.0, 13.5, 1.5]);
 

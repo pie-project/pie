@@ -81,9 +81,15 @@ unsafe fn borrowed_ctx(handles: &PieBackendHandles) -> Option<Ctx> {
     Some(ctx)
 }
 
-unsafe fn unpack_ctx<'a>(
-    raw: *const PieEnqueueCtx,
-) -> Result<(&'a PieEnqueueCtx, Ctx, &'a [PieTensorView], &'a [PieTensorView], &'a [PieAttr]), PieStatus> {
+type UnpackedCtx<'a> = (
+    &'a PieEnqueueCtx,
+    Ctx,
+    &'a [PieTensorView],
+    &'a [PieTensorView],
+    &'a [PieAttr],
+);
+
+unsafe fn unpack_ctx<'a>(raw: *const PieEnqueueCtx) -> Result<UnpackedCtx<'a>, PieStatus> {
     if raw.is_null() {
         return Err(PieStatus::InvalidArg);
     }
@@ -94,9 +100,13 @@ unsafe fn unpack_ctx<'a>(
     }
     // SAFETY: `ctx.handles` is non-null by check above.
     let handles = unsafe { &*ctx.handles };
+    // SAFETY: `handles` carries a live CUDA stream borrowed for this call.
     let kctx = unsafe { borrowed_ctx(handles) }.ok_or(PieStatus::InvalidArg)?;
+    // SAFETY: `ctx.ins` points to `ctx.n_ins` initialized tensor views.
     let ins = unsafe { slice_of(ctx.ins, ctx.n_ins) };
+    // SAFETY: `ctx.outs` points to `ctx.n_outs` initialized tensor views.
     let outs = unsafe { slice_of(ctx.outs, ctx.n_outs) };
+    // SAFETY: `ctx.attrs` points to `ctx.n_attrs` initialized attributes.
     let attrs = unsafe { slice_of(ctx.attrs, ctx.n_attrs) };
     Ok((ctx, kctx, ins, outs, attrs))
 }
@@ -107,6 +117,7 @@ unsafe fn unpack_ctx<'a>(
 
 unsafe extern "C" fn enqueue_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
     ffi_guard!({
+        // SAFETY: `raw` is the C-ABI enqueue context pointer passed by the engine.
         let Ok((ctx, kctx, ins, outs, attrs)) = (unsafe { unpack_ctx(raw) }) else {
             return PieStatus::InvalidArg;
         };
@@ -176,6 +187,7 @@ pub extern "C" fn pie_kernel_rmsnorm() -> *const PieKernelVtable {
 
 unsafe extern "C" fn enqueue_residual_add(raw: *const PieEnqueueCtx) -> i32 {
     ffi_guard!({
+        // SAFETY: `raw` is the C-ABI enqueue context pointer passed by the engine.
         let Ok((ctx, kctx, ins, outs, _attrs)) = (unsafe { unpack_ctx(raw) }) else {
             return PieStatus::InvalidArg;
         };
@@ -223,6 +235,7 @@ pub extern "C" fn pie_kernel_residual_add() -> *const PieKernelVtable {
 
 unsafe extern "C" fn enqueue_residual_add_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
     ffi_guard!({
+        // SAFETY: `raw` is the C-ABI enqueue context pointer passed by the engine.
         let Ok((ctx, kctx, ins, outs, attrs)) = (unsafe { unpack_ctx(raw) }) else {
             return PieStatus::InvalidArg;
         };
@@ -275,6 +288,7 @@ pub extern "C" fn pie_kernel_residual_add_rmsnorm() -> *const PieKernelVtable {
 
 unsafe extern "C" fn enqueue_softcap(raw: *const PieEnqueueCtx) -> i32 {
     ffi_guard!({
+        // SAFETY: `raw` is the C-ABI enqueue context pointer passed by the engine.
         let Ok((ctx, kctx, ins, outs, attrs)) = (unsafe { unpack_ctx(raw) }) else {
             return PieStatus::InvalidArg;
         };

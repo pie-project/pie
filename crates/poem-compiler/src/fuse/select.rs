@@ -114,10 +114,10 @@ pub(super) fn check_tensor_reqs(
         if req.contiguous && !views.is_contiguous(v) {
             return false;
         }
-        if let Some(want_dt) = req.dtype {
-            if m.dtype(slot) != Some(want_dt) {
-                return false;
-            }
+        if let Some(want_dt) = req.dtype
+            && m.dtype(slot) != Some(want_dt)
+        {
+            return false;
         }
         if let Some(align) = req.align_cols {
             let Some(w) = m.width(slot) else {

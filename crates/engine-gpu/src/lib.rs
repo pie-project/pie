@@ -15,6 +15,7 @@ pub mod arena;
 pub mod backend;
 pub mod beam;
 pub mod books;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod check;
 pub mod chunks;
 pub mod clock;

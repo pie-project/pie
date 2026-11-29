@@ -1,5 +1,6 @@
 pub mod api;
 pub mod boot;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod check;
 pub mod chip;
 pub mod device;

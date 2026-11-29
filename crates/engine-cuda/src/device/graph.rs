@@ -78,12 +78,14 @@ pub fn capture_graph_nodes(stream: *mut c_void) -> Option<(crate::device::dr::CU
         return None;
     }
     let mut count: usize = 0;
+    // SAFETY: `graph` is the active capture graph; null node pointer queries node count.
     let c1 = unsafe { dr::cuGraphGetNodes(graph, core::ptr::null_mut(), &raw mut count) };
     if c1 != dr::CUresult::CUDA_SUCCESS {
         return None;
     }
     let mut nodes = vec![core::ptr::null_mut(); count];
     if count > 0 {
+        // SAFETY: `nodes` has capacity `count` for `cuGraphGetNodes` to fill.
         let c2 = unsafe { dr::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &raw mut count) };
         if c2 != dr::CUresult::CUDA_SUCCESS {
             return None;
@@ -96,6 +98,7 @@ pub fn capture_graph_nodes(stream: *mut c_void) -> Option<(crate::device::dr::CU
 #[derive(Debug)]
 pub struct Graph {
     raw: *mut c_void,
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     patches: Vec<PatchableKernelNode>,
 }
 
@@ -104,6 +107,7 @@ pub struct GraphExec {
     raw: *mut c_void,
     /// Keeps the template `CUgraph` alive when `patches` is non-empty so
     /// every `CUgraphNode` handle remains valid for `cuGraphExecKernelNodeSetParams_v2`.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))]
     template_graph: *mut c_void,
     nodes: usize,
     patches: Vec<PatchableKernelNode>,
@@ -239,6 +243,7 @@ impl Graph {
         }
     }
 
+    #[cfg_attr(not(feature = "device"), allow(unused_mut))]
     pub fn instantiate(mut self, stream: *mut c_void) -> Result<GraphExec> {
         #[cfg(feature = "device")]
         {
