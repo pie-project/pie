@@ -18,6 +18,7 @@ pub mod cover;
 pub mod flags;
 pub mod rules;
 mod search;
+pub mod select;
 
 use poem::pattern::Template;
 use poem_ir::{Dim, Dtype, Operation, Trace, Ty, ValueId};

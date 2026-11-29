@@ -148,7 +148,7 @@ pub fn cluster_and_attach(
 ///   recomputing boundary I/O.
 /// - Returns `(cover_id, Some(new_pos))` if nodes were permuted, or
 ///   `(cover_id, None)` on the contiguous fast path.
-fn cluster_and_attach_in_place(
+pub(super) fn cluster_and_attach_in_place(
     trace: &mut Trace,
     uses: &mut Uses,
     matched: &BTreeSet<usize>,

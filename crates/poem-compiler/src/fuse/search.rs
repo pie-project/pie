@@ -18,13 +18,13 @@ pub(super) struct Shape {
     trees: Vec<Tree>,
     kinds: Vec<Kind>,
     tags: Vec<OpTag>,
-    anchor_op: &'static str,
-    anchor_tag: OpTag,
+    pub(super) anchor_op: &'static str,
+    pub(super) anchor_tag: OpTag,
     steps: Vec<Step>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OpTag {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum OpTag {
     None,
     Binary(poem_ir::BinaryOp),
     Unary(std::mem::Discriminant<poem_ir::UnaryOp>),
@@ -32,7 +32,7 @@ enum OpTag {
     Reduce(poem_ir::ReduceOp),
 }
 
-fn op_tag(op: &Operation) -> OpTag {
+pub(super) fn op_tag(op: &Operation) -> OpTag {
     match op {
         Operation::Elemwise(poem_ir::Elemwise::Binary { op, .. }) => OpTag::Binary(*op),
         Operation::Elemwise(poem_ir::Elemwise::Unary { op, .. }) => {
@@ -233,6 +233,14 @@ impl Shape {
             .iter()
             .position(|(_, attr)| *attr == sentinel)
     }
+
+    fn is_any_wildcard(tree: &Tree) -> bool {
+        match tree {
+            Tree::F32(bits) => *bits == Attr::ANY_F32,
+            Tree::Int(n) => u32::try_from(*n).ok() == Some(Attr::ANY_U32),
+            _ => false,
+        }
+    }
 }
 
 fn operands(op: &Operation, sink: &mut BTreeSet<ValueId>) {
@@ -303,7 +311,13 @@ pub(super) struct Binding {
     pub(super) nodes: Vec<Option<usize>>,
 }
 
-pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
+pub(super) fn matched_with(
+    trace: &Trace,
+    uses: &Uses,
+    shape: &Shape,
+    at: usize,
+    mut admits: impl FnMut(&Match) -> bool,
+) -> Option<Binding> {
     let op = &trace.nodes[at].op;
     if op.name() != shape.anchor_op || op_tag(op) != shape.anchor_tag {
         return None;
@@ -318,7 +332,7 @@ pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
             && keeps_order(trace, binding)
-            && (rule.when)(&Match {
+            && admits(&Match {
                 trace,
                 shape,
                 binding,
@@ -329,6 +343,10 @@ pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at
         ok
     });
     found
+}
+
+pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
+    matched_with(trace, uses, shape, at, |m| (rule.when)(m))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,6 +456,9 @@ fn extend(
 }
 
 fn unify(trace: &Trace, shape: &Shape, p: &Tree, t: &Tree, b: &mut Binding) -> bool {
+    if Shape::is_any_wildcard(p) {
+        return true;
+    }
     if let Some(attr) = shape.attr(p) {
         return match &b.attrs[attr] {
             Some(seen) => seen == t,
@@ -456,7 +477,7 @@ fn unify(trace: &Trace, shape: &Shape, p: &Tree, t: &Tree, b: &mut Binding) -> b
             let def = &trace.values[tv.0 as usize].def;
             let fits = match shape.kinds[pv] {
                 Kind::Any => true,
-                Kind::Weight => matches!(def, Def::Weight(_)),
+                Kind::Weight => matches!(def, Def::Weight(_) | Def::Bank(_)),
                 Kind::Cache => matches!(def, Def::Cache(_)),
                 Kind::Computed => matches!(def, Def::Op(_)),
             };
@@ -472,7 +493,9 @@ fn unify(trace: &Trace, shape: &Shape, p: &Tree, t: &Tree, b: &mut Binding) -> b
         (Tree::Struct(ps), Tree::Struct(ts)) => {
             ps.len() == ts.len()
                 && ps.iter().zip(ts).all(|((pk, pv), (tk, tv))| {
-                    pk == tk && (shape.template.free.contains(pk) || unify(trace, shape, pv, tv, b))
+                    pk == tk
+                        && (shape.template.free.iter().any(|f| f.as_ref() == *pk)
+                            || unify(trace, shape, pv, tv, b))
                 })
         }
         (Tree::Variant(pn, p), Tree::Variant(tn, t)) => pn == tn && unify(trace, shape, p, t, b),

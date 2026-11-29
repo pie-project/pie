@@ -25,6 +25,7 @@ pub mod temporal;
 pub mod tile;
 mod tree;
 pub mod unit;
+pub mod view_layout;
 pub mod zero_cliff;
 
 #[cfg(test)]

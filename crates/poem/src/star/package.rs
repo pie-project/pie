@@ -19,7 +19,7 @@ use crate::star::manifest::Manifest;
 
 /// The globals every file of a package is evaluated with: Starlark's own
 /// library, and every stage's builtins.
-fn globals() -> &'static Globals {
+pub(crate) fn globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         base()
             .with(crate::star::manifest::manifest)
@@ -37,7 +37,7 @@ fn globals() -> &'static Globals {
 
 /// What every stage may use: Starlark's own library with structs, the
 /// dtypes and float rounding.
-fn base() -> GlobalsBuilder {
+pub(crate) fn base() -> GlobalsBuilder {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::StructType,
         LibraryExtension::Map,

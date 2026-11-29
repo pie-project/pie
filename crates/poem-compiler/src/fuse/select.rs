@@ -1,0 +1,475 @@
+//! Single-Pass Multi-Pattern Search, Declarative `TensorReq` Admission,
+//! Maximal-Munch Laminar Selection, and Bottom-Up Topological Clustering (N6.0).
+//!
+//! Replaces sequential per-rule passes and `.when(...)` closures with:
+//! 1. One `(anchor_op, anchor_tag)` index over all active [`PatternSpec`]s.
+//! 2. Pre-`CoverSelect` [`ViewLayout`] contiguity + [`TensorReq`] checking.
+//! 3. Maximal-Munch priority ranking (`(tuned_benefit, matched.len(), priority)`)
+//!    with automatic laminar nesting (`A ⊂ B` fallback covers).
+//! 4. Bottom-up (`Innermost -> Outermost`) topological clustering so nested
+//!    child covers stay strictly contiguous when enclosing parents cluster.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use poem::pattern::Template;
+use poem_ir::{
+    Binding, BindingId, BoundAttr, BoundCall, CacheRow, Def, KernelSpec, LayoutReq, Operands,
+    PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
+};
+
+use super::cover::cluster_and_attach_in_place;
+use super::search::{self, OpTag, Shape, Uses};
+use super::Match;
+use crate::tree::Tree;
+use crate::view_layout::ViewLayout;
+
+/// One compiled pattern alternative paired with its backend [`KernelSpec`].
+struct CompiledAlt {
+    spec_idx: usize,
+    alt_idx: u8,
+    shape: Shape,
+}
+
+/// Active pattern + backend spec catalog indexed by `(anchor_op, anchor_tag)`.
+pub struct CompiledCatalog {
+    pub patterns: Vec<PatternSpec>,
+    pub specs: Vec<KernelSpec>,
+    alts: Vec<CompiledAlt>,
+    by_anchor: HashMap<(&'static str, OpTag), Vec<usize>>,
+}
+
+impl CompiledCatalog {
+    /// Compiles `patterns` paired with backend `specs` into a single-pass
+    /// anchor-indexed catalog.
+    #[must_use]
+    pub fn compile(patterns: Vec<PatternSpec>, specs: Vec<KernelSpec>) -> Self {
+        let mut pat_by_key: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (i, p) in patterns.iter().enumerate() {
+            pat_by_key.insert((p.symbol.as_str(), p.form.as_str()), i);
+        }
+        let mut alts = Vec::new();
+        let mut by_anchor: HashMap<(&'static str, OpTag), Vec<usize>> = HashMap::new();
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            let Some(&pat_idx) = pat_by_key
+                .get(&(spec.symbol.as_str(), spec.form.as_str()))
+                .or_else(|| pat_by_key.get(&(spec.symbol.as_str(), "")))
+            else {
+                continue;
+            };
+            for (alt_idx, alt) in patterns[pat_idx].alts.iter().enumerate() {
+                let shape = Shape::new(Template::from_pattern_alt(alt.clone()));
+                let key = (shape.anchor_op, shape.anchor_tag);
+                let id = alts.len();
+                alts.push(CompiledAlt {
+                    spec_idx,
+                    alt_idx: alt_idx as u8,
+                    shape,
+                });
+                by_anchor.entry(key).or_default().push(id);
+            }
+        }
+        Self {
+            patterns,
+            specs,
+            alts,
+            by_anchor,
+        }
+    }
+}
+
+/// Validates all declarative [`TensorReq`] constraints for a candidate match.
+pub(super) fn check_tensor_reqs(
+    trace: &Trace,
+    views: &ViewLayout,
+    m: &Match,
+    reqs: &[(String, TensorReq)],
+) -> bool {
+    for (slot, req) in reqs {
+        let Some(v) = m.get(slot) else {
+            continue;
+        };
+        let decl = &trace.values[v.0 as usize];
+        if req.contiguous && !views.is_contiguous(v) {
+            return false;
+        }
+        if let Some(want_dt) = req.dtype {
+            if m.dtype(slot) != Some(want_dt) {
+                return false;
+            }
+        }
+        if let Some(align) = req.align_cols {
+            let Some(w) = m.width(slot) else {
+                return false;
+            };
+            if w % u64::from(align) != 0 {
+                return false;
+            }
+        }
+        if let Some(max_c) = req.max_cols {
+            let Some(w) = m.width(slot) else {
+                return false;
+            };
+            if w > u64::from(max_c) {
+                return false;
+            }
+        }
+        if let Some(attr_name) = &req.cols_eq_attr {
+            let Some(attr_val) = m.get_u32(attr_name) else {
+                return false;
+            };
+            if m.width(slot) != Some(u64::from(attr_val)) {
+                return false;
+            }
+        }
+        if let Some(attr_name) = &req.cols_mod_attr {
+            let Some(attr_val) = m.get_u32(attr_name) else {
+                return false;
+            };
+            if attr_val == 0
+                || m.width(slot)
+                    .is_none_or(|w| w % u64::from(attr_val) != 0)
+            {
+                return false;
+            }
+        }
+        if let Some(want_cache_dt) = req.cache_dtype {
+            let ok = match decl.def {
+                Def::Cache(row) => matches!(
+                    trace.caches.get(row as usize),
+                    Some(CacheRow::Kv { dtype, .. }) if *dtype == want_cache_dt
+                ),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Builds a [`BoundCall`] directly from a [`PatternSpec`] + matched [`Match`].
+fn build_spec_bound_call(pat: &PatternSpec, alt: u8, m: &Match) -> BoundCall {
+    let ins: Vec<Option<ValueId>> = pat.ins.iter().map(|slot| m.get(slot)).collect();
+    let outs: Vec<Option<ValueId>> = pat.outs.iter().map(|slot| m.get(slot)).collect();
+    let attrs: Vec<BoundAttr> = pat
+        .attrs
+        .iter()
+        .map(|name| {
+            // 1. Check compile-time consts stamped via `p.const_*` on this alt.
+            if let Some((_, val)) = m
+                .shape
+                .template
+                .consts
+                .iter()
+                .find(|(k, _)| k.as_ref() == name.as_str())
+            {
+                return val.clone();
+            }
+            // 2. Check bound wildcard attrs (`p.f32`, `p.u32`).
+            if let Some(tree) = m.attr(name) {
+                return match tree {
+                    Tree::F32(bits) => BoundAttr::F32(f32::from_bits(*bits)),
+                    Tree::Int(n) => u32::try_from(*n)
+                        .map(BoundAttr::U32)
+                        .unwrap_or(BoundAttr::I32(*n as i32)),
+                    Tree::Bool(b) => BoundAttr::Bool(*b),
+                    _ => BoundAttr::None,
+                };
+            }
+            BoundAttr::None
+        })
+        .collect();
+    BoundCall {
+        symbol: pat.symbol.clone(),
+        alt,
+        ins: ins.into_boxed_slice(),
+        outs: outs.into_boxed_slice(),
+        attrs: attrs.into_boxed_slice(),
+    }
+}
+
+struct Candidate {
+    spec_idx: usize,
+    matched: BTreeSet<usize>,
+    call: BoundCall,
+    aliases: Vec<(ValueId, ValueId)>,
+    layout_reqs: Vec<(u8, LayoutReq)>,
+    rank_key: (i64, usize, u32),
+}
+
+/// Runs single-pass multi-pattern search, maximal-munch laminar selection,
+/// and bottom-up (`Innermost -> Outermost`) topological clustering over `trace`.
+#[must_use]
+pub fn annotate_specs(
+    mut trace: Trace,
+    catalog: &CompiledCatalog,
+    locked_benefits: &BTreeMap<String, i64>,
+) -> Trace {
+    let views = ViewLayout::analyze(&trace);
+    let mut uses = Uses::of(&trace);
+
+    // 1. Single-pass multi-pattern enumeration over the immutable Trace.
+    let mut pat_by_key: BTreeMap<(&str, &str), &PatternSpec> = BTreeMap::new();
+    for p in &catalog.patterns {
+        pat_by_key.insert((p.symbol.as_str(), p.form.as_str()), p);
+    }
+
+    let mut raw: Vec<Candidate> = Vec::new();
+    for at in 0..trace.nodes.len() {
+        let op = &trace.nodes[at].op;
+        let key = (op.name(), search::op_tag(op));
+        let Some(alt_ids) = catalog.by_anchor.get(&key) else {
+            continue;
+        };
+        for &aid in alt_ids {
+            let ca = &catalog.alts[aid];
+            let spec = &catalog.specs[ca.spec_idx];
+            let Some(&pat) = pat_by_key
+                .get(&(spec.symbol.as_str(), spec.form.as_str()))
+                .or_else(|| pat_by_key.get(&(spec.symbol.as_str(), "")))
+            else {
+                continue;
+            };
+            let Some(binding) = search::matched_with(&trace, &uses, &ca.shape, at, |m| {
+                check_tensor_reqs(&trace, &views, m, &spec.require)
+            }) else {
+                continue;
+            };
+            let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
+            let m = Match {
+                trace: &trace,
+                shape: &ca.shape,
+                binding: &binding,
+            };
+            let call = build_spec_bound_call(pat, ca.alt_idx, &m);
+            let aliases: Vec<(ValueId, ValueId)> = if spec.forbids_aliasing {
+                Vec::new()
+            } else {
+                spec.inplace
+                    .iter()
+                    .filter_map(|(out_slot, in_slot)| Some((m.get(out_slot)?, m.get(in_slot)?)))
+                    .collect()
+            };
+            let layout_reqs: Vec<(u8, LayoutReq)> = spec
+                .layout_reqs
+                .iter()
+                .filter_map(|(in_slot, req)| {
+                    let idx = pat.ins.iter().position(|s| s == in_slot)?;
+                    Some((u8::try_from(idx).ok()?, *req))
+                })
+                .collect();
+            let benefit = locked_benefits.get(&spec.symbol).copied().unwrap_or(0);
+            let priority = spec.priority.max(pat.priority);
+            raw.push(Candidate {
+                spec_idx: ca.spec_idx,
+                matched,
+                call,
+                aliases,
+                layout_reqs,
+                rank_key: (benefit, binding.nodes.len(), priority),
+            });
+        }
+    }
+
+    // 2. Maximal-Munch Priority selection preserving laminar nesting
+    //    (A ∩ B = ∅, A ⊂ B, or B ⊂ A; highest rank_key wins boundary overlaps).
+    raw.sort_by(|a, b| {
+        b.rank_key
+            .cmp(&a.rank_key)
+            .then_with(|| a.matched.first().cmp(&b.matched.first()))
+    });
+
+    let mut chosen: Vec<Candidate> = Vec::new();
+    for cand in raw {
+        let same_span_same_sym = chosen
+            .iter()
+            .any(|c| c.matched == cand.matched && c.call.symbol == cand.call.symbol);
+        if same_span_same_sym {
+            continue;
+        }
+        let laminar_ok = chosen.iter().all(|c| {
+            let disjoint = cand.matched.is_disjoint(&c.matched);
+            let sub = cand.matched.is_subset(&c.matched);
+            let sup = c.matched.is_subset(&cand.matched);
+            disjoint || sub || sup
+        });
+        if !laminar_ok {
+            continue;
+        }
+        // Do not nest an outer candidate over an already-chosen unconditional cover.
+        let wraps_unconditional = chosen.iter().any(|c| {
+            c.matched.is_subset(&cand.matched)
+                && c.matched != cand.matched
+                && catalog.specs[c.spec_idx].unconditional
+        });
+        if wraps_unconditional {
+            continue;
+        }
+        chosen.push(cand);
+    }
+
+    // 3. Bottom-Up (`Innermost -> Outermost`) topological clustering:
+    //    cluster smallest `matched.len()` covers FIRST so every nested child
+    //    cover is a contiguous `Range<u32>` before its enclosing parent clusters.
+    chosen.sort_by(|a, b| {
+        a.matched
+            .len()
+            .cmp(&b.matched.len())
+            .then_with(|| b.rank_key.cmp(&a.rank_key))
+    });
+
+    let mut cur_pos: Vec<usize> = (0..trace.nodes.len()).collect();
+    for cand in chosen {
+        let spec = &catalog.specs[cand.spec_idx];
+        let remapped: BTreeSet<usize> = cand.matched.iter().map(|&old| cur_pos[old]).collect();
+        let realization = Realization {
+            guard: if spec.unconditional {
+                RealizeGuard::Unconditional
+            } else {
+                RealizeGuard::Dynamic { batch_dep: true }
+            },
+            mode: spec.abi.infer_capability(),
+            binding: Binding::Pack(BindingId(cand.spec_idx as u32)),
+            aliases: cand.aliases,
+            layout_reqs: cand.layout_reqs,
+            synth: None,
+            call: Some(cand.call),
+            cost_us: spec.cost_us,
+        };
+        if let Some((_, Some(new_pos))) =
+            cluster_and_attach_in_place(&mut trace, &mut uses, &remapped, realization, None)
+        {
+            for p in &mut cur_pos {
+                *p = new_pos[*p] as usize;
+            }
+        }
+    }
+
+    trace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
+
+    struct ResidualNormModel;
+
+    impl ForwardHybrid for ResidualNormModel {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let w = Weight::sym("w", [64], Dtype::Bf16);
+            let sum = ops::elemwise::residual_add(&x, &y);
+            let out = ops::elemwise::rmsnorm(&sum, &w, 1e-6);
+            poem::output("out", &out, None);
+        }
+    }
+
+    #[test]
+    fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
+        let norm_lib = include_str!("../../../../models/lib/norm.poem");
+        let pat_src = r#"
+load("//lib/norm.poem", "rmsnorm")
+
+def pat_res_rmsnorm(plus_one):
+    def trace(p):
+        p.free("value")
+        x, y, w = p.rows("x"), p.rows("y"), p.weight("weight")
+        s = p.export("y_out", ops.elemwise.residual_add(x, y))
+        out = ops.elemwise.rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
+        p.export("out", out)
+        p.const_bool("plus_one", plus_one)
+    return trace
+
+def pat_res_add():
+    def trace(p):
+        x, y = p.rows("x"), p.rows("y")
+        p.export("y_out", ops.elemwise.residual_add(x, y))
+    return trace
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm",
+    patterns = [pat_res_rmsnorm(False), pat_res_rmsnorm(True)],
+    ins = ["x", "y", "weight"],
+    outs = ["y_out", "out"],
+    attrs = ["plus_one"],
+    priority = 100,
+)
+
+pattern_def(
+    symbol = "fused.residual_add",
+    patterns = [pat_res_add()],
+    ins = ["x", "y"],
+    outs = ["y_out"],
+    attrs = [],
+    priority = 50,
+)
+"#;
+        let optim_src = r#"
+optim(
+    symbol = "fused.residual_add_rmsnorm",
+    target = "cuda",
+    unconditional = False,
+    inplace = {"y_out": "y"},
+    require = {"x": req(dtype = dtype.bf16, contiguous = True, max_cols = 8192)},
+)
+optim(
+    symbol = "fused.residual_add",
+    target = "cuda",
+    unconditional = False,
+    inplace = {"y_out": "y"},
+    require = {"x": req(dtype = dtype.bf16, contiguous = True)},
+)
+"#;
+        let patterns = poem::star::pattern::eval_pattern_source(
+            "norm.star",
+            pat_src,
+            &[("//lib/norm.poem", norm_lib)],
+        )
+        .expect("eval patterns");
+        let specs = poem::star::pattern::eval_optim_source("optim.star", optim_src)
+            .expect("eval optim");
+        let catalog = CompiledCatalog::compile(patterns, specs);
+
+        let trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);
+        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
+
+        assert_eq!(
+            poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()),
+            Ok(())
+        );
+        // Bottom-up clustering yields nested child `residual_add` (0..4) inside
+        // parent `residual_add_rmsnorm` (0..15)!
+        assert_eq!(fused.covers.len(), 2);
+        let parent = fused
+            .covers
+            .iter()
+            .find(|c| c.span == (0..15))
+            .expect("parent cover 0..15");
+        let child = fused
+            .covers
+            .iter()
+            .find(|c| c.span == (0..4))
+            .expect("nested child cover 0..4");
+        assert_eq!(parent.children.len(), 1);
+        assert_eq!(
+            parent.candidates[0].call.as_ref().unwrap().symbol,
+            "fused.residual_add_rmsnorm"
+        );
+        assert_eq!(
+            parent.candidates[0].call.as_ref().unwrap().attr(0),
+            &BoundAttr::Bool(false)
+        );
+        assert_eq!(
+            child.candidates[0].call.as_ref().unwrap().symbol,
+            "fused.residual_add"
+        );
+        assert_eq!(parent.candidates[0].aliases.len(), 1);
+    }
+}

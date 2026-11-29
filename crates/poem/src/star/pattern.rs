@@ -1,0 +1,641 @@
+//! Starlark Pattern-by-Tracing (`pattern_def`) and backend optimization specs
+//! (`optim`, `req`) for `kernels/patterns/*.star` and `kernels/<backend>/optim.star`.
+//!
+//! Evaluated at compile time by `build.rs` (producing static Rust `KernelSpec`
+//! and `PatternSpec` tables with zero runtime Starlark dependency on `wasm32`)
+//! and at native startup for `$PIE_HOME/kernels/` user drop-ins.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+use allocative::Allocative;
+use poem_ir::{
+    BindingAbi, Dim, Dtype, KernelSpec, LayoutReq, PatternAlt, PatternSpec, RowSource, StructKind,
+    TensorReq,
+};
+use starlark::any::ProvidesStaticType;
+use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module};
+use starlark::eval::{Evaluator, ReturnFileLoader};
+use starlark::starlark_simple_value;
+use starlark::syntax::{AstModule, Dialect};
+use starlark::values::dict::UnpackDictEntries;
+use starlark::values::float::UnpackFloat;
+use starlark::values::list::UnpackList;
+use starlark::values::none::{NoneOr, NoneType};
+use starlark::values::{NoSerialize, StarlarkValue, Value as Star, ValueLike};
+use starlark_derive::{starlark_module, starlark_value};
+
+use crate::declare::Precision;
+use crate::pattern::Pattern;
+use crate::star::forward::{CacheHandle, TRAIL, Trail, ValueHandle, held, hold};
+use crate::star::values::{DtypeValue, PrecisionValue, WeightValue};
+
+thread_local! {
+    static ACTIVE_PATTERN: RefCell<Option<Rc<Pattern>>> = const { RefCell::new(None) };
+    static COLLECTED_PATTERNS: RefCell<Vec<PatternSpec>> = const { RefCell::new(Vec::new()) };
+    static COLLECTED_SPECS: RefCell<Vec<KernelSpec>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_active<R>(f: impl FnOnce(&Pattern) -> R) -> anyhow::Result<R> {
+    ACTIVE_PATTERN.with(|slot| {
+        let borrow = slot.borrow();
+        let p = borrow
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("pattern hole method called outside `pattern_def`"))?;
+        Ok(f(p))
+    })
+}
+
+/// Handle passed to each `def trace(p):` callback inside `pattern_def(...)`.
+#[derive(Debug, Clone, Copy, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct PatternHandle;
+
+starlark_simple_value!(PatternHandle);
+
+impl fmt::Display for PatternHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("pattern")
+    }
+}
+
+#[starlark_value(type = "pattern")]
+impl<'v> StarlarkValue<'v> for PatternHandle {
+    fn get_methods() -> Option<&'static Methods> {
+        static RES: starlark::environment::MethodsStatic =
+            starlark::environment::MethodsStatic::new("pattern", pattern_methods);
+        Some(RES.methods())
+    }
+}
+
+#[allow(unused_variables)]
+#[starlark_module]
+fn pattern_methods(builder: &mut MethodsBuilder) {
+    fn rows(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(default = 64)] width: i32,
+    ) -> anyhow::Result<ValueHandle> {
+        let w = u64::try_from(width).map_err(|_| anyhow::anyhow!("width must be >= 0"))?;
+        let v = with_active(|p| p.rows(name.to_owned(), w))?;
+        Ok(hold(v))
+    }
+
+    fn tensor<'v>(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
+        #[starlark(require = pos)] dt: Star<'v>,
+    ) -> anyhow::Result<ValueHandle> {
+        let dtype = unpack_dtype(dt)?;
+        let mut dims = Vec::with_capacity(shape.items.len());
+        for item in shape.items {
+            if let Some(s) = item.unpack_str() {
+                match s {
+                    "tokens" => dims.push(Dim::Tokens),
+                    "lanes" => dims.push(Dim::Lanes),
+                    "tokens2" => dims.push(Dim::TokensTimes(2)),
+                    other => anyhow::bail!("unknown pattern dim `{other}`"),
+                }
+            } else if let Some(n) = item.unpack_i32() {
+                dims.push(Dim::Const(u64::try_from(n)?));
+            } else {
+                anyhow::bail!("pattern dim must be int or dim name");
+            }
+        }
+        let v = with_active(|p| p.tensor(name.to_owned(), dims, dtype))?;
+        Ok(hold(v))
+    }
+
+    fn indices(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<ValueHandle> {
+        let v = with_active(|p| p.indices(name.to_owned()))?;
+        Ok(hold(v))
+    }
+
+    fn attn_plan(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<ValueHandle> {
+        let v = with_active(|p| p.struct_(name.to_owned(), StructKind::AttnPlan))?;
+        Ok(hold(v))
+    }
+
+    fn mla_plan(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<ValueHandle> {
+        let v = with_active(|p| p.struct_(name.to_owned(), StructKind::MlaPlan))?;
+        Ok(hold(v))
+    }
+
+    fn weight<'v>(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(default = NoneOr::None)] shape: NoneOr<UnpackList<i32>>,
+        #[starlark(default = NoneOr::None)] precision: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<WeightValue> {
+        let dims: Vec<u64> = match shape {
+            NoneOr::None => vec![64],
+            NoneOr::Other(list) => list
+                .items
+                .into_iter()
+                .map(|n| u64::try_from(n).map_err(|_| anyhow::anyhow!("negative dim")))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let w = match precision {
+            NoneOr::None => with_active(|p| p.weight(name.to_owned(), dims))?,
+            NoneOr::Other(p_val) => {
+                let prec = unpack_precision(p_val)?;
+                with_active(|p| p.weight_at(name.to_owned(), dims, prec))?
+            }
+        };
+        Ok(WeightValue(w))
+    }
+
+    fn cache(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<CacheHandle> {
+        let id = with_active(|p| p.cache(name.to_owned()))?;
+        Ok(CacheHandle(id))
+    }
+
+    fn state(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<CacheHandle> {
+        let id = with_active(|p| p.cache(name.to_owned()))?;
+        Ok(CacheHandle(id))
+    }
+
+    fn f32(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<f64> {
+        let v = with_active(|p| p.f32(name.to_owned()))?;
+        Ok(f64::from(v))
+    }
+
+    fn u32(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+    ) -> anyhow::Result<i32> {
+        let v = with_active(|p| p.u32(name.to_owned()))?;
+        Ok(v as i32)
+    }
+
+    fn any_f32(#[starlark(this)] _this: &PatternHandle) -> anyhow::Result<f64> {
+        let v = with_active(Pattern::any_f32)?;
+        Ok(f64::from(v))
+    }
+
+    fn any_u32(#[starlark(this)] _this: &PatternHandle) -> anyhow::Result<i32> {
+        let v = with_active(Pattern::any_u32)?;
+        Ok(v as i32)
+    }
+
+    fn free(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] field: &str,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.free(field.to_owned()))?;
+        Ok(NoneType)
+    }
+
+    fn name(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] v: &ValueHandle,
+    ) -> anyhow::Result<ValueHandle> {
+        let val = held(*v);
+        with_active(|p| p.name(name.to_owned(), &val))?;
+        Ok(*v)
+    }
+
+    fn export(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] v: &ValueHandle,
+    ) -> anyhow::Result<ValueHandle> {
+        let val = held(*v);
+        with_active(|p| p.export(name.to_owned(), &val))?;
+        Ok(*v)
+    }
+
+    fn const_bool(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] value: bool,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.const_bool(name.to_owned(), value))?;
+        Ok(NoneType)
+    }
+
+    fn const_u32(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] value: i32,
+    ) -> anyhow::Result<NoneType> {
+        let v = u32::try_from(value)?;
+        with_active(|p| p.const_u32(name.to_owned(), v))?;
+        Ok(NoneType)
+    }
+
+    fn const_f32(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] value: UnpackFloat,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.const_f32(name.to_owned(), value.0 as f32))?;
+        Ok(NoneType)
+    }
+
+    fn const_str(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = pos)] value: &str,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.const_str(name.to_owned(), value.to_owned()))?;
+        Ok(NoneType)
+    }
+}
+
+/// Declarative physical tensor requirement constructed by `req(...)` in `optim.star`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct TensorReqValue(#[allocative(skip)] pub TensorReq);
+
+starlark_simple_value!(TensorReqValue);
+
+impl fmt::Display for TensorReqValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+#[starlark_value(type = "tensor_req")]
+impl<'v> StarlarkValue<'v> for TensorReqValue {}
+
+fn unpack_dtype<'v>(v: Star<'v>) -> anyhow::Result<Dtype> {
+    if let Some(d) = v.downcast_ref::<DtypeValue>() {
+        return Ok(d.0);
+    }
+    if let Some(p) = v.downcast_ref::<PrecisionValue>() {
+        return Ok(p.0.dtype);
+    }
+    anyhow::bail!("expected dtype, got {}", v.get_type())
+}
+
+fn unpack_precision<'v>(v: Star<'v>) -> anyhow::Result<Precision> {
+    if let Some(p) = v.downcast_ref::<PrecisionValue>() {
+        return Ok(p.0);
+    }
+    if let Some(d) = v.downcast_ref::<DtypeValue>() {
+        return Ok(Precision::of(d.0));
+    }
+    anyhow::bail!("expected dtype or precision, got {}", v.get_type())
+}
+
+fn parse_row_source(token: &str) -> anyhow::Result<RowSource> {
+    match token {
+        "tensor_or_scalar" => Ok(RowSource::TensorOrScalar),
+        "bucket_rows" => Ok(RowSource::BucketRows),
+        "device_window_ptr" => Ok(RowSource::DeviceWindowPtr),
+        "host_live_rows" => Ok(RowSource::HostLiveRows),
+        other => anyhow::bail!("unknown ABI row token `{other}`"),
+    }
+}
+
+fn parse_layout_req(token: &str) -> anyhow::Result<LayoutReq> {
+    match token {
+        "natural" => Ok(LayoutReq::Natural),
+        "col_major" => Ok(LayoutReq::ColMajor),
+        "u4g64_tiled" => Ok(LayoutReq::U4g64Tiled),
+        "device_resident" => Ok(LayoutReq::DeviceResident),
+        other => anyhow::bail!("unknown layout requirement `{other}`"),
+    }
+}
+
+#[starlark_module]
+fn pattern_globals(builder: &mut GlobalsBuilder) {
+    const BUCKET_ROWS: &str = "bucket_rows";
+    const DEVICE_WINDOW_PTR: &str = "device_window_ptr";
+    const HOST_LIVE_ROWS: &str = "host_live_rows";
+    const TENSOR_OR_SCALAR: &str = "tensor_or_scalar";
+
+    const NATURAL: &str = "natural";
+    const COL_MAJOR: &str = "col_major";
+    const U4G64_TILED: &str = "u4g64_tiled";
+    const DEVICE_RESIDENT: &str = "device_resident";
+
+    fn pattern_def<'v>(
+        symbol: &str,
+        patterns: UnpackList<Star<'v>>,
+        #[starlark(default = NoneOr::None)] ins: NoneOr<UnpackList<String>>,
+        #[starlark(default = NoneOr::None)] outs: NoneOr<UnpackList<String>>,
+        #[starlark(default = NoneOr::None)] attrs: NoneOr<UnpackList<String>>,
+        #[starlark(default = "")] form: &str,
+        #[starlark(default = 0)] priority: i32,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        let mut alts: Vec<PatternAlt> = Vec::with_capacity(patterns.items.len());
+        for cb in patterns.items {
+            alts.push(trace_star_alt(cb, eval)?);
+        }
+        COLLECTED_PATTERNS.with(|list| {
+            list.borrow_mut().push(PatternSpec {
+                symbol: symbol.to_owned(),
+                form: form.to_owned(),
+                priority: u32::try_from(priority).unwrap_or(0),
+                ins: match ins {
+                    NoneOr::None => Vec::new(),
+                    NoneOr::Other(l) => l.items,
+                },
+                outs: match outs {
+                    NoneOr::None => Vec::new(),
+                    NoneOr::Other(l) => l.items,
+                },
+                attrs: match attrs {
+                    NoneOr::None => Vec::new(),
+                    NoneOr::Other(l) => l.items,
+                },
+                alts,
+            });
+        });
+        Ok(NoneType)
+    }
+
+    fn req<'v>(
+        #[starlark(default = NoneOr::None)] dtype: NoneOr<Star<'v>>,
+        #[starlark(default = true)] contiguous: bool,
+        #[starlark(default = NoneOr::None)] align_cols: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] max_cols: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] cols_eq_attr: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] cols_mod_attr: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] cache_dtype: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<TensorReqValue> {
+        Ok(TensorReqValue(TensorReq {
+            dtype: match dtype {
+                NoneOr::None => None,
+                NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+            contiguous,
+            align_cols: match align_cols {
+                NoneOr::None => None,
+                NoneOr::Other(n) => Some(u32::try_from(n)?),
+            },
+            max_cols: match max_cols {
+                NoneOr::None => None,
+                NoneOr::Other(n) => Some(u32::try_from(n)?),
+            },
+            cols_eq_attr: cols_eq_attr.into_option(),
+            cols_mod_attr: cols_mod_attr.into_option(),
+            cache_dtype: match cache_dtype {
+                NoneOr::None => None,
+                NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+        }))
+    }
+
+    fn optim<'v>(
+        symbol: &str,
+        #[starlark(default = "cuda")] target: &str,
+        #[starlark(default = "")] form: &str,
+        #[starlark(default = 0)] priority: i32,
+        #[starlark(default = false)] unconditional: bool,
+        #[starlark(default = false)] forbids_aliasing: bool,
+        #[starlark(default = NoneOr::None)] abi: NoneOr<UnpackList<String>>,
+        #[starlark(default = UnpackFloat(20.0))] cost_us: UnpackFloat,
+        #[starlark(default = NoneOr::None)] inplace: NoneOr<UnpackDictEntries<String, String>>,
+        #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
+        #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
+    ) -> anyhow::Result<NoneType> {
+        let abi = match abi {
+            NoneOr::None => BindingAbi::capture_safe(),
+            NoneOr::Other(tokens) => BindingAbi::from_params(
+                tokens
+                    .items
+                    .iter()
+                    .map(|t| parse_row_source(t))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            ),
+        };
+        let inplace = match inplace {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d.entries,
+        };
+        let layout_reqs = match layout {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d
+                .entries
+                .into_iter()
+                .map(|(slot, tok)| Ok((slot, parse_layout_req(&tok)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let require = match require {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d
+                .entries
+                .into_iter()
+                .map(|(slot, val)| {
+                    let r = val
+                        .downcast_ref::<TensorReqValue>()
+                        .ok_or_else(|| anyhow::anyhow!("`require[{slot}]` must be `req(...)`"))?;
+                    Ok((slot, r.0.clone()))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let impl_hash = *blake3::hash(format!("{target}:{symbol}:{form}").as_bytes()).as_bytes();
+        COLLECTED_SPECS.with(|list| {
+            list.borrow_mut().push(KernelSpec {
+                symbol: symbol.to_owned(),
+                form: form.to_owned(),
+                target: target.to_owned(),
+                priority: u32::try_from(priority).unwrap_or(0),
+                abi,
+                cost_us: cost_us.0 as f32,
+                unconditional,
+                forbids_aliasing,
+                inplace,
+                layout_reqs,
+                require,
+                impl_hash,
+            });
+        });
+        Ok(NoneType)
+    }
+}
+
+fn trace_star_alt<'v>(
+    cb: Star<'v>,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> anyhow::Result<PatternAlt> {
+    let pat = Rc::new(Pattern::new_active());
+    let prev_pat = ACTIVE_PATTERN.with(|slot| slot.borrow_mut().replace(Rc::clone(&pat)));
+    let prev_trail = TRAIL.with(|t| std::mem::replace(&mut *t.borrow_mut(), Trail::default()));
+    let handle = eval.heap().alloc(PatternHandle);
+    let res = eval.eval_function(cb, &[handle], &[]);
+    TRAIL.with(|t| *t.borrow_mut() = prev_trail);
+    ACTIVE_PATTERN.with(|slot| *slot.borrow_mut() = prev_pat);
+    res.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let owned = Rc::try_unwrap(pat)
+        .map_err(|_| anyhow::anyhow!("pattern handle escaped `pattern_def` callback"))?;
+    Ok(owned.finish().to_pattern_alt())
+}
+
+fn pattern_eval_globals() -> &'static Globals {
+    static ALL: LazyLock<Globals> = LazyLock::new(|| {
+        crate::star::package::base()
+            .with(crate::star::manifest::manifest)
+            .with(crate::star::layout::layout)
+            .with(crate::star::module::globals)
+            .with(crate::star::state::globals)
+            .with(crate::star::forward::forward)
+            .with(crate::star::forward::ops)
+            .with(pattern_globals)
+            .build()
+    });
+    &ALL
+}
+
+/// Evaluates a Starlark pattern file (`kernels/patterns/*.star`) with optional
+/// `//lib/*.poem` libraries available for `load(...)`, returning all declared
+/// [`PatternSpec`]s.
+pub fn eval_pattern_source(
+    filename: &str,
+    source: &str,
+    libs: &[(&str, &str)],
+) -> anyhow::Result<Vec<PatternSpec>> {
+    let globals = pattern_eval_globals();
+    let mut frozen_libs: BTreeMap<String, FrozenModule> = BTreeMap::new();
+    for &(lib_name, lib_src) in libs {
+        let ast = AstModule::parse(lib_name, lib_src.to_owned(), &Dialect::Standard)
+            .map_err(|e| anyhow::anyhow!("{lib_name}: {e}"))?;
+        let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
+            {
+                let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect();
+                let loader = ReturnFileLoader {
+                    modules: &loader_map,
+                };
+                let mut eval = Evaluator::new(&module);
+                eval.set_loader(&loader);
+                eval.eval_module(ast, globals)
+                    .map_err(|e| anyhow::anyhow!("{lib_name}: {e:?}"))?;
+            }
+            module
+                .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
+                    lib_name.to_owned(),
+                )))
+                .map_err(|e| anyhow::anyhow!("{lib_name}: {e:?}"))
+        })?;
+        frozen_libs.insert(lib_name.to_owned(), frozen);
+    }
+
+    let prev = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)
+        .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+    let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
+        let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let loader = ReturnFileLoader {
+            modules: &loader_map,
+        };
+        let mut eval = Evaluator::new(&module);
+        eval.set_loader(&loader);
+        eval.eval_module(ast, globals)
+            .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+        Ok(())
+    });
+    let collected = COLLECTED_PATTERNS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
+    eval_res?;
+    Ok(collected)
+}
+
+/// Evaluates a Starlark backend optimization manifest (`kernels/<backend>/optim.star`),
+/// returning all declared [`KernelSpec`]s.
+pub fn eval_optim_source(filename: &str, source: &str) -> anyhow::Result<Vec<KernelSpec>> {
+    let globals = pattern_eval_globals();
+    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)
+        .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+    let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
+        let mut eval = Evaluator::new(&module);
+        eval.eval_module(ast, globals)
+            .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+        Ok(())
+    });
+    let collected = COLLECTED_SPECS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
+    eval_res?;
+    Ok(collected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn star_pattern_traces_real_poem_norm_lib_and_captures_consts() {
+        let norm_lib = include_str!("../../../../models/lib/norm.poem");
+        let pat_src = r#"
+load("//lib/norm.poem", "rmsnorm")
+
+def pat_res_rmsnorm(plus_one):
+    def trace(p):
+        p.free("value")
+        x, y, w = p.rows("x"), p.rows("y"), p.weight("weight")
+        s = p.export("y_out", ops.elemwise.residual_add(x, y))
+        out = ops.elemwise.rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
+        p.export("out", out)
+        p.const_bool("plus_one", plus_one)
+    return trace
+
+pattern_def(
+    symbol = "fused.residual_add_rmsnorm",
+    patterns = [pat_res_rmsnorm(False), pat_res_rmsnorm(True)],
+    ins = ["x", "y", "weight"],
+    outs = ["y_out", "out"],
+    attrs = ["plus_one", "eps"],
+)
+"#;
+        let specs = eval_pattern_source("norm.star", pat_src, &[("//lib/norm.poem", norm_lib)])
+            .expect("eval pattern");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].symbol, "fused.residual_add_rmsnorm");
+        assert_eq!(specs[0].alts.len(), 2);
+        assert_eq!(specs[0].alts[0].trace.nodes.len(), 15);
+        assert_eq!(specs[0].alts[1].trace.nodes.len(), 16);
+        assert_eq!(
+            specs[0].alts[1].consts,
+            vec![("plus_one".to_string(), poem_ir::BoundAttr::Bool(true))]
+        );
+    }
+
+    #[test]
+    fn star_optim_declares_tensor_reqs_inplace_and_layout() {
+        let src = r#"
+optim(
+    symbol = "fused.residual_add_rmsnorm",
+    target = "cuda",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    require = {"x": req(dtype = dtype.bf16, contiguous = True, align_cols = 16, max_cols = 8192)},
+)
+"#;
+        let specs = eval_optim_source("optim.star", src).expect("eval optim");
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].unconditional);
+        assert_eq!(specs[0].inplace, vec![("y_out".into(), "y".into())]);
+        assert_eq!(specs[0].require.len(), 1);
+        assert_eq!(specs[0].require[0].1.dtype, Some(Dtype::Bf16));
+        assert_eq!(specs[0].require[0].1.max_cols, Some(8192));
+    }
+}

@@ -310,7 +310,7 @@ pub fn res_blend_rmsnorm() -> Rule {
             let prefix = p.rows("prefix", W);
             let blocks: Vec<poem::Value> = RES_BLEND_BLOCKS[..k]
                 .iter()
-                .map(|name| p.rows(name, W))
+                .map(|name| p.rows(*name, W))
                 .collect();
             let h = elemwise::res_blend(
                 &prefix,
@@ -335,7 +335,7 @@ pub fn res_blend() -> Rule {
             let prefix = p.rows("prefix", W);
             let blocks: Vec<poem::Value> = RES_BLEND_BLOCKS[..k]
                 .iter()
-                .map(|name| p.rows(name, W))
+                .map(|name| p.rows(*name, W))
                 .collect();
             let y = elemwise::res_blend(
                 &prefix,

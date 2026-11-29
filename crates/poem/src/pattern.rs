@@ -1,10 +1,11 @@
 //! Fusion patterns written by example: a pattern is a small trace of the ops a
 //! model writes, over named holes, which the compiler matches against a model's
-//! trace and replaces with one fused op.
+//! trace and annotates with a non-destructive `Cover` + `BoundCall`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
-use poem_ir::{CacheRow, Def, Dim, Dtype, Platform, Trace, Ty, ValueId};
+use poem_ir::{BoundAttr, CacheRow, Def, Dim, Dtype, PatternAlt, Platform, StructKind, Trace, Ty, ValueId};
 
 use crate::declare::{Precision, Weight};
 use crate::record::{Recorder, Value};
@@ -21,21 +22,89 @@ pub enum Attr {
 impl Attr {
     const F32_BASE: u32 = 0x7fc0_5000;
     const U32_BASE: u32 = 0x7a5a_0000;
+    /// Anonymous wildcard `f32` (matches any `f32` without binding or unifying).
+    pub const ANY_F32: u32 = 0x7fc0_5fff;
+    /// Anonymous wildcard `u32` (matches any `u32` without binding or unifying).
+    pub const ANY_U32: u32 = 0x7a5a_ffff;
 }
 
 #[derive(Clone, Debug)]
 pub struct Template {
     pub trace: Trace,
-    pub names: Vec<(&'static str, ValueId)>,
+    pub names: Vec<(Cow<'static, str>, ValueId)>,
     pub exports: Vec<ValueId>,
-    pub attrs: Vec<(&'static str, Attr)>,
-    pub free: Vec<&'static str>,
+    pub attrs: Vec<(Cow<'static, str>, Attr)>,
+    pub consts: Vec<(Cow<'static, str>, BoundAttr)>,
+    pub free: Vec<Cow<'static, str>>,
 }
 
 impl Template {
     #[must_use]
     pub fn value(&self, name: &str) -> Option<ValueId> {
-        self.names.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        self.names
+            .iter()
+            .find(|(n, _)| n.as_ref() == name)
+            .map(|(_, v)| *v)
+    }
+
+    #[must_use]
+    pub fn to_pattern_alt(&self) -> PatternAlt {
+        PatternAlt {
+            trace: self.trace.clone(),
+            names: self
+                .names
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect(),
+            exports: self.exports.clone(),
+            attrs: self
+                .attrs
+                .iter()
+                .map(|(k, a)| match *a {
+                    Attr::F32(bits) => (k.to_string(), true, bits),
+                    Attr::U32(val) => (k.to_string(), false, val),
+                })
+                .collect(),
+            consts: self
+                .consts
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            free: self.free.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_pattern_alt(alt: PatternAlt) -> Self {
+        Self {
+            trace: alt.trace,
+            names: alt
+                .names
+                .into_iter()
+                .map(|(k, v)| (Cow::Owned(k), v))
+                .collect(),
+            exports: alt.exports,
+            attrs: alt
+                .attrs
+                .into_iter()
+                .map(|(k, is_f32, bits)| {
+                    (
+                        Cow::Owned(k),
+                        if is_f32 {
+                            Attr::F32(bits)
+                        } else {
+                            Attr::U32(bits)
+                        },
+                    )
+                })
+                .collect(),
+            consts: alt
+                .consts
+                .into_iter()
+                .map(|(k, v)| (Cow::Owned(k), v))
+                .collect(),
+            free: alt.free.into_iter().map(Cow::Owned).collect(),
+        }
     }
 }
 
@@ -46,14 +115,16 @@ pub struct Pattern {
 
 #[derive(Default)]
 struct Parts {
-    names: Vec<(&'static str, ValueId)>,
+    names: Vec<(Cow<'static, str>, ValueId)>,
     exports: Vec<ValueId>,
-    attrs: Vec<(&'static str, Attr)>,
-    free: Vec<&'static str>,
+    attrs: Vec<(Cow<'static, str>, Attr)>,
+    consts: Vec<(Cow<'static, str>, BoundAttr)>,
+    free: Vec<Cow<'static, str>>,
 }
 
 impl Pattern {
-    fn named(&self, name: &'static str, id: ValueId) {
+    fn named(&self, name: impl Into<Cow<'static, str>>, id: ValueId) {
+        let name = name.into();
         let mut parts = self.parts.borrow_mut();
         assert!(
             parts.names.iter().all(|(n, _)| *n != name),
@@ -63,14 +134,14 @@ impl Pattern {
     }
 
     /// A hole of the given type: it matches any value the trace holds there.
-    pub fn value(&self, name: &'static str, ty: Ty) -> Value {
+    pub fn value(&self, name: impl Into<Cow<'static, str>>, ty: Ty) -> Value {
         let v = self.rec.fresh(ty);
         self.named(name, v.id());
         v
     }
 
     /// A hole over rows of `width` bf16 columns.
-    pub fn rows(&self, name: &'static str, width: u64) -> Value {
+    pub fn rows(&self, name: impl Into<Cow<'static, str>>, width: u64) -> Value {
         self.value(
             name,
             Ty::Tensor {
@@ -80,8 +151,23 @@ impl Pattern {
         )
     }
 
+    /// A typed tensor hole over `[Tokens, width]` (or `[Lanes, width]`).
+    pub fn tensor(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        shape: Vec<Dim>,
+        dtype: Dtype,
+    ) -> Value {
+        self.value(name, Ty::Tensor { shape, dtype })
+    }
+
+    /// A struct hole (e.g. `AttnPlan`, `MlaPlan`).
+    pub fn struct_(&self, name: impl Into<Cow<'static, str>>, kind: StructKind) -> Value {
+        self.value(name, Ty::Struct(kind))
+    }
+
     /// A hole of one i32 per row: positions, token ids, a row's lane.
-    pub fn indices(&self, name: &'static str) -> Value {
+    pub fn indices(&self, name: impl Into<Cow<'static, str>>) -> Value {
         self.value(
             name,
             Ty::Tensor {
@@ -92,7 +178,12 @@ impl Pattern {
     }
 
     /// A hole that matches only a weight.
-    pub fn weight(&self, name: &'static str, shape: impl IntoIterator<Item = u64>) -> Weight {
+    pub fn weight(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> Weight {
+        let name = name.into();
         let w = Weight::sym(format!("pattern.{name}"), shape, Dtype::Bf16);
         let id = self.rec.weight(&w);
         self.named(name, id);
@@ -104,18 +195,20 @@ impl Pattern {
     /// input scale's among them, holes too).
     pub fn weight_at(
         &self,
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         shape: impl IntoIterator<Item = u64>,
         precision: Precision,
     ) -> Weight {
+        let name = name.into();
         let w = Weight::at(format!("pattern.{name}"), shape, precision);
         let id = self.rec.weight(&w);
         self.named(name, id);
         w
     }
 
-    /// A hole that matches only a cache.
-    pub fn cache(&self, name: &'static str) -> ValueId {
+    /// A hole that matches only a cache/state handle.
+    pub fn cache(&self, name: impl Into<Cow<'static, str>>) -> ValueId {
+        let name = name.into();
         let row = format!("pattern.{name}");
         self.rec.declare_cache(CacheRow::Kv {
             name: row.clone(),
@@ -132,62 +225,122 @@ impl Pattern {
         id
     }
 
-    pub fn f32(&self, name: &'static str) -> f32 {
-        let bits = Attr::F32_BASE + self.attr_count();
-        self.parts.borrow_mut().attrs.push((name, Attr::F32(bits)));
+    pub fn f32(&self, name: impl Into<Cow<'static, str>>) -> f32 {
+        let name = name.into();
+        let mut parts = self.parts.borrow_mut();
+        if let Some((_, Attr::F32(bits))) = parts.attrs.iter().find(|(n, _)| *n == name) {
+            return f32::from_bits(*bits);
+        }
+        let bits = Attr::F32_BASE + parts.attrs.len() as u32;
+        parts.attrs.push((name, Attr::F32(bits)));
         f32::from_bits(bits)
     }
 
-    pub fn u32(&self, name: &'static str) -> u32 {
-        let value = Attr::U32_BASE + self.attr_count();
-        self.parts.borrow_mut().attrs.push((name, Attr::U32(value)));
+    pub fn u32(&self, name: impl Into<Cow<'static, str>>) -> u32 {
+        let name = name.into();
+        let mut parts = self.parts.borrow_mut();
+        if let Some((_, Attr::U32(val))) = parts.attrs.iter().find(|(n, _)| *n == name) {
+            return *val;
+        }
+        let value = Attr::U32_BASE + parts.attrs.len() as u32;
+        parts.attrs.push((name, Attr::U32(value)));
         value
     }
 
-    fn attr_count(&self) -> u32 {
-        self.parts.borrow().attrs.len() as u32
+    /// Anonymous wildcard `f32` (matches any float literal without unifying).
+    #[must_use]
+    pub fn any_f32(&self) -> f32 {
+        f32::from_bits(Attr::ANY_F32)
+    }
+
+    /// Anonymous wildcard `u32` (matches any integer literal without unifying).
+    #[must_use]
+    pub fn any_u32(&self) -> u32 {
+        Attr::ANY_U32
+    }
+
+    /// Stamp a compile-time constant attribute onto this pattern alternative.
+    pub fn const_bool(&self, name: impl Into<Cow<'static, str>>, value: bool) {
+        self.parts
+            .borrow_mut()
+            .consts
+            .push((name.into(), BoundAttr::Bool(value)));
+    }
+
+    pub fn const_u32(&self, name: impl Into<Cow<'static, str>>, value: u32) {
+        self.parts
+            .borrow_mut()
+            .consts
+            .push((name.into(), BoundAttr::U32(value)));
+    }
+
+    pub fn const_f32(&self, name: impl Into<Cow<'static, str>>, value: f32) {
+        self.parts
+            .borrow_mut()
+            .consts
+            .push((name.into(), BoundAttr::F32(value)));
+    }
+
+    pub fn const_str(&self, name: impl Into<Cow<'static, str>>, value: impl Into<String>) {
+        self.parts
+            .borrow_mut()
+            .consts
+            .push((name.into(), BoundAttr::Str(value.into())));
     }
 
     /// Every op of the pattern matches whatever this field holds; the
     /// replacement reads it off the matched op.
-    pub fn free(&self, field: &'static str) {
-        self.parts.borrow_mut().free.push(field);
+    pub fn free(&self, field: impl Into<Cow<'static, str>>) {
+        self.parts.borrow_mut().free.push(field.into());
     }
 
     /// Names a value the pattern computes, for the replacement to read; a
     /// value only named must have no reader outside the match.
-    pub fn name(&self, name: &'static str, v: &Value) {
+    pub fn name(&self, name: impl Into<Cow<'static, str>>, v: &Value) {
         self.named(name, v.id());
     }
 
     /// Names a value the fused op still writes, which the rest of the trace
     /// may read.
-    pub fn export(&self, name: &'static str, v: &Value) {
+    pub fn export(&self, name: impl Into<Cow<'static, str>>, v: &Value) {
         self.named(name, v.id());
         self.parts.borrow_mut().exports.push(v.id());
+    }
+
+    /// Creates a new active `Pattern` for incremental Starlark tracing.
+    #[must_use]
+    pub fn new_active() -> Self {
+        Self {
+            rec: Recorder::new("pattern", Platform::Cuda, Vec::new()),
+            parts: RefCell::new(Parts::default()),
+        }
+    }
+
+    /// Finalizes a [`Pattern`] into a [`Template`].
+    #[must_use]
+    pub fn finish(self) -> Template {
+        let Pattern { rec, parts } = self;
+        let parts = parts.into_inner();
+        let trace = rec.finish_unchecked();
+        for &id in &parts.exports {
+            assert!(
+                matches!(trace.values[id.0 as usize].def, Def::Op(i) if (i as usize) < trace.nodes.len()),
+                "a pattern exports only a value it computes"
+            );
+        }
+        Template {
+            trace,
+            names: parts.names,
+            exports: parts.exports,
+            attrs: parts.attrs,
+            consts: parts.consts,
+            free: parts.free,
+        }
     }
 }
 
 pub fn template(build: impl FnOnce(&Pattern)) -> Template {
-    let p = Pattern {
-        rec: Recorder::new("pattern", Platform::Cuda, Vec::new()),
-        parts: RefCell::new(Parts::default()),
-    };
+    let p = Pattern::new_active();
     build(&p);
-    let Pattern { rec, parts } = p;
-    let parts = parts.into_inner();
-    let trace = rec.finish_unchecked();
-    for &id in &parts.exports {
-        assert!(
-            matches!(trace.values[id.0 as usize].def, Def::Op(i) if (i as usize) < trace.nodes.len()),
-            "a pattern exports only a value it computes"
-        );
-    }
-    Template {
-        trace,
-        names: parts.names,
-        exports: parts.exports,
-        attrs: parts.attrs,
-        free: parts.free,
-    }
+    p.finish()
 }

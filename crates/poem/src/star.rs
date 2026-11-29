@@ -15,6 +15,7 @@ mod ops;
 mod ops_by_hand;
 mod package;
 mod paths;
+pub mod pattern;
 mod run;
 pub mod schema;
 mod state;
