@@ -24,230 +24,18 @@
 //!      over `Shard -> Pool -> Shard` TCP across 3 concurrent prompts with
 //!      `runtime_kv_bytes_proxied=0` and `shard_data_plane_kv_bytes > 0`.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::Command;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const CUDA_ZT: &str =
-    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
-
-fn pie_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_pie"))
-}
-
-fn free_loopback_addr() -> SocketAddr {
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    l.local_addr().unwrap()
-}
-
-/// Reserves two consecutive ports (`port`, `port + 1`) because `worker::link::peer::serve`
-/// binds `port` for the peer RPC link and `port + 1` for the bulk listener.
-fn free_loopback_port_pair() -> SocketAddr {
-    for _ in 0..64 {
-        let l1 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let addr1 = l1.local_addr().unwrap();
-        if let Some(p2) = addr1.port().checked_add(1)
-            && TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, p2))).is_ok()
-        {
-            return addr1;
-        }
-    }
-    panic!("failed to allocate adjacent loopback port pair");
-}
-
-fn wait_for_stdout_marker(
-    child: &mut Child,
-    marker: &str,
-    label: &str,
-    timeout: Duration,
-) -> Arc<Mutex<String>> {
-    let stdout = child.stdout.take().expect("child stdout");
-    let stderr = child.stderr.take().expect("child stderr");
-    let logs = Arc::new(Mutex::new(String::new()));
-    let (tx, rx) = mpsc::channel();
-
-    let logs_out = Arc::clone(&logs);
-    let needle = marker.to_string();
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(stdout);
-        let mut line = String::new();
-        while let Ok(n) = r.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            logs_out.lock().unwrap().push_str("[stdout] ");
-            logs_out.lock().unwrap().push_str(&line);
-            if line.contains(&needle) {
-                let _ = tx.send(());
-            }
-            line.clear();
-        }
-    });
-
-    let logs_err = Arc::clone(&logs);
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(stderr);
-        let mut line = String::new();
-        while let Ok(n) = r.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            logs_err.lock().unwrap().push_str("[stderr] ");
-            logs_err.lock().unwrap().push_str(&line);
-            line.clear();
-        }
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(()) => logs,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "{label} did not print `{marker}` ({e:?}); logs:\n{}",
-                logs.lock().unwrap()
-            );
-        }
-    }
-}
-
-fn post_chat_raw(
-    addr: SocketAddr,
-    prompt: &str,
-    max_tokens: u32,
-    read_timeout: Duration,
-) -> Result<(u16, String), String> {
-    let payload = serde_json::json!({
-        "model": "default",
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "stream": false
-    });
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode json: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    stream
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| format!("set_read_timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(15)))
-        .map_err(|e| format!("set_write_timeout: {e}"))?;
-
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(&body))
-        .map_err(|e| format!("write http req: {e}"))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read http resp: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, resp_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed http response: {text}"))?;
-    let status_line = headers.lines().next().unwrap_or("");
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let decoded = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new();
-        let mut rest = resp_body;
-        while let Some((sz, tail)) = rest.split_once("\r\n") {
-            let len = usize::from_str_radix(sz.trim(), 16).unwrap_or(0);
-            if len == 0 || tail.len() < len {
-                break;
-            }
-            out.push_str(&tail[..len]);
-            rest = tail[len..].strip_prefix("\r\n").unwrap_or(&tail[len..]);
-        }
-        out
-    } else {
-        resp_body.to_string()
-    };
-    Ok((status_code, decoded))
-}
-
-fn post_chat_completion(
-    addr: SocketAddr,
-    prompt: &str,
-    max_tokens: u32,
-) -> Result<(usize, String), String> {
-    let (status, decoded) = post_chat_raw(addr, prompt, max_tokens, Duration::from_secs(240))?;
-    if status != 200 {
-        return Err(format!("non-200 HTTP response: {status}\n{decoded}"));
-    }
-    let val: serde_json::Value =
-        serde_json::from_str(&decoded).map_err(|e| format!("parse json: {e} ({decoded})"))?;
-    let msg = &val["choices"][0]["message"];
-    let content = msg["content"].as_str().unwrap_or("");
-    let reasoning = msg["reasoning_content"]
-        .as_str()
-        .or_else(|| msg["reasoning"].as_str())
-        .unwrap_or("");
-    let tokens = val["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
-    Ok((tokens, format!("{reasoning}{content}")))
-}
-
-fn query_chat_concurrent(
-    addr: SocketAddr,
-    prompts: &[&str],
-    max_tokens: u32,
-) -> Result<Vec<(usize, String)>, String> {
-    std::thread::scope(|s| {
-        let handles: Vec<_> = prompts
-            .iter()
-            .map(|&p| s.spawn(move || post_chat_completion(addr, p, max_tokens)))
-            .collect();
-        let mut results = Vec::with_capacity(prompts.len());
-        for h in handles {
-            results.push(h.join().map_err(|_| "client thread panicked".to_string())??);
-        }
-        Ok(results)
-    })
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for ch in chars.by_ref() {
-                if ch.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
-    let needle = format!("{key}=");
-    let pos = line.find(&needle)?;
-    let rest = &line[pos + needle.len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
+use common::{
+    ProcessGuard, extract_u64_field, free_loopback_addr, free_loopback_port_pair, pie_bin,
+    post_chat_raw, query_chat_concurrent, resolve_cuda_zt,
+};
 
 /// Long prompts (>= 48 tokens each) so every prompt seals multiple 16-token KV pages
 /// and triggers `Role::Prefill -> Pool -> Role::Decode` offload on `--offload-min-tokens 16`.
@@ -318,13 +106,12 @@ fn start_cluster_infra() -> (
 
 #[test]
 fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
-    let cuda_zt = PathBuf::from(CUDA_ZT);
-    if !cuda_zt.exists() {
+    let Some(cuda_zt) = resolve_cuda_zt() else {
         eprintln!(
-            "skipping sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate: missing {CUDA_ZT}"
+            "skipping sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate: missing CUDA .zt"
         );
         return;
-    }
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let solo_home = tmp.path().join("solo-home");
@@ -336,7 +123,8 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
 
     // 1. Solo single-runtime CPU baseline (`TP=1`, 64 tokens × 3 concurrent requests).
     let solo_addr = free_loopback_addr();
-    let mut solo_proc = Command::new(pie_bin())
+    let mut solo_cmd = Command::new(pie_bin());
+    solo_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -345,22 +133,17 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
             "--listen",
             &solo_addr.to_string(),
         ])
-        .env("PIE_HOME", &solo_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn solo CPU pie serve");
-    let solo_logs = wait_for_stdout_marker(
-        &mut solo_proc,
+        .env("PIE_HOME", &solo_home);
+    let mut solo_proc = ProcessGuard::spawn_and_wait(
+        &mut solo_cmd,
         "Server ready",
         "solo CPU pie serve",
         Duration::from_secs(120),
     );
     let solo_out = query_chat_concurrent(solo_addr, &PD_PROMPTS, 64).unwrap_or_else(|e| {
-        kill_child(&mut solo_proc);
-        panic!("solo CPU query failed: {e}\nlogs:\n{}", solo_logs.lock().unwrap());
+        panic!("solo CPU query failed: {e}\nlogs:\n{}", solo_proc.logs_raw());
     });
-    kill_child(&mut solo_proc);
+    solo_proc.kill_now();
     for (i, (toks, txt)) in solo_out.iter().enumerate() {
         eprintln!("pd_cpu solo prompt[{i}]: toks={toks} text={txt:?}");
         assert!(*toks >= 8 && !txt.trim().is_empty());
@@ -371,7 +154,8 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
     let prefill_peer_addr = free_loopback_port_pair();
     let decode_peer_addr = free_loopback_port_pair();
 
-    let mut prefill_proc = Command::new(pie_bin())
+    let mut prefill_cmd = Command::new(pie_bin());
+    prefill_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -390,19 +174,16 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
             "--offload-pool",
             &pool_addr.to_string(),
         ])
-        .env("PIE_HOME", &prefill_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CPU TP=2 prefill runtime");
-    let prefill_logs = wait_for_stdout_marker(
-        &mut prefill_proc,
+        .env("PIE_HOME", &prefill_home);
+    let mut prefill_proc = ProcessGuard::spawn_and_wait(
+        &mut prefill_cmd,
         "Cluster runtime ready",
         "CPU TP=2 prefill runtime",
         Duration::from_secs(180),
     );
 
-    let mut decode_proc = Command::new(pie_bin())
+    let mut decode_cmd = Command::new(pie_bin());
+    decode_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -423,13 +204,9 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
             "--offload-min-tokens",
             "16",
         ])
-        .env("PIE_HOME", &decode_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CPU TP=1 decode runtime");
-    let decode_logs = wait_for_stdout_marker(
-        &mut decode_proc,
+        .env("PIE_HOME", &decode_home);
+    let mut decode_proc = ProcessGuard::spawn_and_wait(
+        &mut decode_cmd,
         "Cluster runtime ready",
         "CPU TP=1 decode runtime",
         Duration::from_secs(120),
@@ -440,10 +217,8 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
     std::thread::sleep(Duration::from_secs(2));
 
     let pd_out = query_chat_concurrent(gw_http_addr, &PD_PROMPTS, 64).unwrap_or_else(|e| {
-        let p_log = prefill_logs.lock().unwrap().clone();
-        let d_log = decode_logs.lock().unwrap().clone();
-        kill_child(&mut decode_proc);
-        kill_child(&mut prefill_proc);
+        let p_log = prefill_proc.logs_raw();
+        let d_log = decode_proc.logs_raw();
         let _ = stop_infra.send(());
         panic!("asymmetric CPU P/D query failed: {e}\n--- prefill ---\n{p_log}\n--- decode ---\n{d_log}");
     });
@@ -458,9 +233,10 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
         );
     }
 
-    // 3. Verify zero-runtime-proxy instrumentation on BOTH Prefill (shards=2) and Decode (TP=1).
-    let prefill_snap = strip_ansi(&prefill_logs.lock().unwrap());
-    let decode_snap = strip_ansi(&decode_logs.lock().unwrap());
+    // 3. Verify zero-runtime-proxy instrumentation on BOTH Prefill (shards=2) and Decode (TP=1)
+    //    across all 3 concurrent prompts.
+    let prefill_snap = prefill_proc.logs_stripped();
+    let decode_snap = decode_proc.logs_stripped();
 
     let prefill_exports: Vec<&str> = prefill_snap
         .lines()
@@ -474,12 +250,16 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
     eprintln!("pd_cpu decode import logs:\n{}", decode_imports.join("\n"));
 
     assert!(
-        !prefill_exports.is_empty(),
-        "expected Prefill runtime to export KV pages directly from shards to pool;\nprefill logs:\n{prefill_snap}\ndecode logs:\n{decode_snap}"
+        prefill_exports.len() >= PD_PROMPTS.len(),
+        "expected Prefill runtime to export KV pages for all {} prompts (got {});\nprefill logs:\n{prefill_snap}\ndecode logs:\n{decode_snap}",
+        PD_PROMPTS.len(),
+        prefill_exports.len()
     );
     assert!(
-        !decode_imports.is_empty(),
-        "expected Decode runtime to import resharded KV pages directly from pool;\ndecode logs:\n{decode_snap}"
+        decode_imports.len() >= PD_PROMPTS.len(),
+        "expected Decode runtime to import resharded KV pages for all {} prompts (got {});\ndecode logs:\n{decode_snap}",
+        PD_PROMPTS.len(),
+        decode_imports.len()
     );
     for line in &prefill_exports {
         assert_eq!(
@@ -511,7 +291,7 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
 
     // 4. Decode failure test: kill the Decode runtime and assert the gateway returns
     //    a structured HTTP JSON error cleanly (no hang, no panic).
-    kill_child(&mut decode_proc);
+    decode_proc.kill_now();
     std::thread::sleep(Duration::from_millis(500));
     let t_fail = Instant::now();
     let (status, err_body) = post_chat_raw(
@@ -536,7 +316,7 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
         "expected JSON `{{\"error\": ...}}` payload on decode failure, got: {err_json}"
     );
 
-    kill_child(&mut prefill_proc);
+    prefill_proc.kill_now();
     let _ = stop_infra.send(());
 }
 
@@ -905,33 +685,8 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
     let token_file = tmp.join("pd-logits.token");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
 
-    let spawn_shard = |home: &std::path::Path, label: &str| -> (Child, SocketAddr, Arc<Mutex<String>>) {
-        std::fs::create_dir_all(home).unwrap();
-        let addr = free_loopback_addr();
-        let mut child = Command::new(pie_bin())
-            .args([
-                "shard",
-                "--listen",
-                &addr.to_string(),
-                "--engine",
-                "cuda",
-                "--device",
-                "cuda:0",
-                "--auth-token-file",
-                &token_file.display().to_string(),
-            ])
-            .env("PIE_HOME", home)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
-        let logs = wait_for_stdout_marker(
-            &mut child,
-            "Shard ready at",
-            label,
-            Duration::from_secs(60),
-        );
-        (child, addr, logs)
+    let spawn_shard = |home: &std::path::Path, label: &str| -> (ProcessGuard, SocketAddr) {
+        common::spawn_shard(home, &token_file, "cuda", Some("cuda:0"), None, label)
     };
 
     let load_req = || {
@@ -1055,7 +810,7 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
 
     // Process 1: Prefill CUDA shard -> prefill 32 tokens into pages [0, 1], export to TCP pool,
     // then run 8 greedy teacher-forced steps locally as the solo CUDA oracle.
-    let (mut prefill_child, prefill_addr, _prefill_logs) =
+    let (mut prefill_child, prefill_addr) =
         spawn_shard(&tmp.join("pd-shard-prefill"), "CUDA prefill shard");
     let mut prefill_shard = Shard::connect(
         &prefill_addr.to_string(),
@@ -1160,7 +915,7 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
 
     // Process 2: Fresh Decode CUDA shard -> import KV pages [0, 1] from TCP pool into [10, 11],
     // then run the exact same 8 teacher-forced continuation tokens and compare full-vocab logits.
-    let (mut decode_child, decode_addr, _decode_logs) =
+    let (mut decode_child, decode_addr) =
         spawn_shard(&tmp.join("pd-shard-decode"), "CUDA decode shard");
     let mut decode_shard = Shard::connect(
         &decode_addr.to_string(),
@@ -1221,8 +976,8 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
 
     drop(decode_shard);
     drop(prefill_shard);
-    kill_child(&mut decode_child);
-    kill_child(&mut prefill_child);
+    decode_child.kill_now();
+    prefill_child.kill_now();
     let _ = pool_stop_tx.send(());
 
     assert!(
@@ -1238,11 +993,10 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
 #[cfg(feature = "cuda")]
 #[test]
 fn sharded_pd_single_gpu_cuda_two_process_gate() {
-    let cuda_zt = PathBuf::from(CUDA_ZT);
-    if !cuda_zt.exists() {
-        eprintln!("skipping sharded_pd_single_gpu_cuda_two_process_gate: missing {CUDA_ZT}");
+    let Some(cuda_zt) = resolve_cuda_zt() else {
+        eprintln!("skipping sharded_pd_single_gpu_cuda_two_process_gate: missing CUDA .zt");
         return;
-    }
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
 
@@ -1260,7 +1014,8 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
     let prefill_peer_addr = free_loopback_port_pair();
     let decode_peer_addr = free_loopback_port_pair();
 
-    let mut prefill_proc = Command::new(pie_bin())
+    let mut prefill_cmd = Command::new(pie_bin());
+    prefill_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -1284,19 +1039,16 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             "--offload-pool",
             &pool_addr.to_string(),
         ])
-        .env("PIE_HOME", &prefill_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CUDA prefill runtime");
-    let prefill_logs = wait_for_stdout_marker(
-        &mut prefill_proc,
+        .env("PIE_HOME", &prefill_home);
+    let mut prefill_proc = ProcessGuard::spawn_and_wait(
+        &mut prefill_cmd,
         "Cluster runtime ready",
         "CUDA prefill runtime",
         Duration::from_secs(120),
     );
 
-    let mut decode_proc = Command::new(pie_bin())
+    let mut decode_cmd = Command::new(pie_bin());
+    decode_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -1322,13 +1074,9 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             "--offload-min-tokens",
             "16",
         ])
-        .env("PIE_HOME", &decode_home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CUDA decode runtime");
-    let decode_logs = wait_for_stdout_marker(
-        &mut decode_proc,
+        .env("PIE_HOME", &decode_home);
+    let mut decode_proc = ProcessGuard::spawn_and_wait(
+        &mut decode_cmd,
         "Cluster runtime ready",
         "CUDA decode runtime",
         Duration::from_secs(120),
@@ -1337,10 +1085,8 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
     std::thread::sleep(Duration::from_secs(2));
 
     let pd_out = query_chat_concurrent(gw_http_addr, &PD_PROMPTS, 64).unwrap_or_else(|e| {
-        let p_log = prefill_logs.lock().unwrap().clone();
-        let d_log = decode_logs.lock().unwrap().clone();
-        kill_child(&mut decode_proc);
-        kill_child(&mut prefill_proc);
+        let p_log = prefill_proc.logs_raw();
+        let d_log = decode_proc.logs_raw();
         let _ = stop_infra.send(());
         panic!("1-GPU CUDA P/D query failed: {e}\n--- prefill ---\n{p_log}\n--- decode ---\n{d_log}");
     });
@@ -1353,8 +1099,8 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
         );
     }
 
-    let prefill_snap = strip_ansi(&prefill_logs.lock().unwrap());
-    let decode_snap = strip_ansi(&decode_logs.lock().unwrap());
+    let prefill_snap = prefill_proc.logs_stripped();
+    let decode_snap = decode_proc.logs_stripped();
     let prefill_exports: Vec<&str> = prefill_snap
         .lines()
         .filter(|l| l.contains("exported KV pages directly from shard(s) to pool"))
@@ -1366,8 +1112,18 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
     eprintln!("pd_cuda prefill export logs:\n{}", prefill_exports.join("\n"));
     eprintln!("pd_cuda decode import logs:\n{}", decode_imports.join("\n"));
 
-    assert!(!prefill_exports.is_empty(), "missing CUDA prefill export logs:\n{prefill_snap}");
-    assert!(!decode_imports.is_empty(), "missing CUDA decode import logs:\n{decode_snap}");
+    assert!(
+        prefill_exports.len() >= PD_PROMPTS.len(),
+        "expected CUDA prefill exports for all {} prompts (got {}):\n{prefill_snap}",
+        PD_PROMPTS.len(),
+        prefill_exports.len()
+    );
+    assert!(
+        decode_imports.len() >= PD_PROMPTS.len(),
+        "expected CUDA decode imports for all {} prompts (got {}):\n{decode_snap}",
+        PD_PROMPTS.len(),
+        decode_imports.len()
+    );
     for line in prefill_exports.iter().chain(decode_imports.iter()) {
         assert_eq!(
             extract_u64_field(line, "runtime_kv_bytes_proxied"),
@@ -1380,7 +1136,7 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
         );
     }
 
-    kill_child(&mut decode_proc);
-    kill_child(&mut prefill_proc);
+    decode_proc.kill_now();
+    prefill_proc.kill_now();
     let _ = stop_infra.send(());
 }

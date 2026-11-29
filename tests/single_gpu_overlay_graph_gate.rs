@@ -13,17 +13,21 @@
 
 #![cfg(feature = "cuda")]
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, HandshakePolicy,
     HostCoordinator, PeerEndpoint,
+};
+use common::{
+    ProcessGuard, argmax, assert_live_tallies, free_loopback_addr, pie_bin, query_chat_concurrent,
+    rel_rmse, resolve_cuda_zt, spawn_shard,
 };
 use engine::Engine;
 use engine::chunk::{ShapeId, SlotRole};
@@ -38,8 +42,6 @@ use shard::Shard;
 use shard::group::ShardGroup;
 use shard::remote::RemoteConnectConfig;
 
-const CUDA_ZT: &str =
-    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
 const PAGE_SIZE: u32 = 16;
 const DECODE_STEPS: usize = 16;
 
@@ -48,224 +50,21 @@ const PROMPT_TOKENS: [u32; 24] = [
     2805, 22994, 13, 151645, 198, 151644, 77091, 198, 32313,
 ];
 
-fn pie_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_pie"))
-}
-
-fn free_loopback_addr() -> SocketAddr {
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-    l.local_addr().unwrap()
-}
-
-fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let mut diff_sq = 0.0f64;
-    let mut ref_sq = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = f64::from(x) - f64::from(y);
-        diff_sq += d * d;
-        ref_sq += f64::from(x) * f64::from(x);
-    }
-    if ref_sq == 0.0 {
-        return diff_sq.sqrt();
-    }
-    (diff_sq / ref_sq).sqrt()
-}
-
-fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map_or(0, |(idx, _)| idx as u32)
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for ch in chars.by_ref() {
-                if ch.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 struct ShardProc {
-    child: Child,
+    guard: ProcessGuard,
     addr: SocketAddr,
-    logs: Arc<Mutex<String>>,
-}
-
-impl Drop for ShardProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn wait_for_stdout_marker(
-    child: &mut Child,
-    marker: &str,
-    label: &str,
-    timeout: Duration,
-) -> Arc<Mutex<String>> {
-    let stdout = child.stdout.take().expect("child stdout");
-    let stderr = child.stderr.take().expect("child stderr");
-    let logs = Arc::new(Mutex::new(String::new()));
-    let (tx, rx) = mpsc::channel();
-
-    let logs_out = Arc::clone(&logs);
-    let needle = marker.to_string();
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(stdout);
-        let mut line = String::new();
-        while let Ok(n) = r.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            logs_out.lock().unwrap().push_str("[stdout] ");
-            logs_out.lock().unwrap().push_str(&line);
-            if line.contains(&needle) {
-                let _ = tx.send(());
-            }
-            line.clear();
-        }
-    });
-
-    let logs_err = Arc::clone(&logs);
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(stderr);
-        let mut line = String::new();
-        while let Ok(n) = r.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            logs_err.lock().unwrap().push_str("[stderr] ");
-            logs_err.lock().unwrap().push_str(&line);
-            line.clear();
-        }
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(()) => logs,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "{label} did not print `{marker}` ({e:?}); logs:\n{}",
-                logs.lock().unwrap()
-            );
-        }
-    }
 }
 
 fn spawn_cuda_shard(home: &Path, token_file: &Path, ckpt: &Path, label: &str) -> ShardProc {
-    std::fs::create_dir_all(home).unwrap();
-    let addr = free_loopback_addr();
-    let mut child = Command::new(pie_bin())
-        .args([
-            "shard",
-            "--listen",
-            &addr.to_string(),
-            "--auth-token-file",
-            &token_file.display().to_string(),
-            "--engine",
-            "cuda",
-            "--device",
-            "cuda:0",
-            "--checkpoint",
-            &ckpt.display().to_string(),
-        ])
-        .env("PIE_HOME", home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn cuda pie shard");
-    let logs = wait_for_stdout_marker(
-        &mut child,
-        "Shard ready at tls://",
+    let (guard, addr) = spawn_shard(
+        home,
+        token_file,
+        "cuda",
+        Some("cuda:0"),
+        Some(ckpt),
         label,
-        Duration::from_secs(30),
     );
-    ShardProc { child, addr, logs }
-}
-
-fn post_chat_completion(
-    addr: SocketAddr,
-    prompt: &str,
-    max_tokens: u32,
-) -> Result<(usize, String), String> {
-    let payload = serde_json::json!({
-        "model": "default",
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "stream": false
-    });
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode json: {e}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .map_err(|e| format!("set_read_timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(15)))
-        .map_err(|e| format!("set_write_timeout: {e}"))?;
-
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(&body))
-        .map_err(|e| format!("write http req: {e}"))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read http resp: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, resp_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("malformed http response: {text}"))?;
-    let status_line = headers.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        return Err(format!("non-200 HTTP response: {status_line}\n{resp_body}"));
-    }
-    let decoded = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        let mut out = String::new();
-        let mut rest = resp_body;
-        while let Some((sz, tail)) = rest.split_once("\r\n") {
-            let len = usize::from_str_radix(sz.trim(), 16).unwrap_or(0);
-            if len == 0 || tail.len() < len {
-                break;
-            }
-            out.push_str(&tail[..len]);
-            rest = tail[len..].strip_prefix("\r\n").unwrap_or(&tail[len..]);
-        }
-        out
-    } else {
-        resp_body.to_string()
-    };
-    let val: serde_json::Value =
-        serde_json::from_str(&decoded).map_err(|e| format!("parse json: {e} ({decoded})"))?;
-    let msg = &val["choices"][0]["message"];
-    let content = msg["content"].as_str().unwrap_or("");
-    let reasoning = msg["reasoning_content"]
-        .as_str()
-        .or_else(|| msg["reasoning"].as_str())
-        .unwrap_or("");
-    let tokens = val["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
-    Ok((tokens, format!("{reasoning}{content}")))
+    ShardProc { guard, addr }
 }
 
 fn budgets() -> Budgets {
@@ -407,11 +206,10 @@ fn assert_zero_sync_recorded_tallies(group: &ShardGroup, label: &str, expected_s
 
 #[test]
 fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
-    let cuda_zt = PathBuf::from(CUDA_ZT);
-    if !cuda_zt.exists() {
-        eprintln!("skipping single_gpu_pp2_cuda_ipc_overlay_serving_gate: missing {CUDA_ZT}");
+    let Some(cuda_zt) = resolve_cuda_zt() else {
+        eprintln!("skipping single_gpu_pp2_cuda_ipc_overlay_serving_gate: missing CUDA .zt");
         return;
-    }
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("pie-home");
@@ -424,7 +222,8 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
 
     let pp_addr = free_loopback_addr();
     let pp_spec = format!("local,{}", shard_proc.addr);
-    let mut pp_proc = Command::new(pie_bin())
+    let mut pp_cmd = Command::new(pie_bin());
+    pp_cmd
         .args([
             "serve",
             &cuda_zt.display().to_string(),
@@ -444,13 +243,9 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
             "--listen",
             &pp_addr.to_string(),
         ])
-        .env("PIE_HOME", &home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn 1-GPU PP=2 pie serve");
-    let pp_logs = wait_for_stdout_marker(
-        &mut pp_proc,
+        .env("PIE_HOME", &home);
+    let mut pp_proc = ProcessGuard::spawn_and_wait(
+        &mut pp_cmd,
         "Server ready",
         "1-GPU multi-process CUDA PP=2 pie serve",
         Duration::from_secs(180),
@@ -461,36 +256,15 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
         "What is the sum of the first five prime numbers? Show the steps.",
         "Describe why CUDA Graphs reduce CPU launch overhead.",
     ];
-    let results: Result<Vec<_>, String> = std::thread::scope(|s| {
-        let hs: Vec<_> = prompts
-            .iter()
-            .map(|&p| s.spawn(move || post_chat_completion(pp_addr, p, 48)))
-            .collect();
-        hs.into_iter()
-            .map(|h| h.join().map_err(|_| "client panic".to_string())?)
-            .collect()
-    });
-    let out = results.unwrap_or_else(|e| {
-        let _ = pp_proc.kill();
+    let out = query_chat_concurrent(pp_addr, &prompts, 48).unwrap_or_else(|e| {
         panic!(
             "1-GPU CUDA PP=2 query failed: {e}\n--- pp_logs ---\n{}\n--- shard_logs ---\n{}",
-            pp_logs.lock().unwrap(),
-            shard_proc.logs.lock().unwrap()
+            pp_proc.logs_raw(),
+            shard_proc.guard.logs_raw()
         );
     });
 
-    let _ = Command::new("kill")
-        .args(["-TERM", &pp_proc.id().to_string()])
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = pp_proc.try_wait() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = pp_proc.kill();
-    let _ = pp_proc.wait();
+    pp_proc.stop_graceful(Duration::from_secs(10));
     drop(shard_proc);
 
     for (i, (toks, txt)) in out.iter().enumerate() {
@@ -498,44 +272,26 @@ fn single_gpu_pp2_cuda_ipc_overlay_serving_gate() {
         assert!(*toks >= 8 && !txt.trim().is_empty(), "PP=2 prompt[{i}] empty");
     }
 
-    let logs_snapshot = strip_ansi(&pp_logs.lock().unwrap());
-    let mut stage_lines: Vec<String> = logs_snapshot
-        .lines()
-        .filter(|l| l.contains("shard serving live tallies"))
-        .map(str::to_string)
-        .collect();
-    stage_lines.sort();
-    eprintln!("single_gpu_pp2 per-stage live tallies:\n{}", stage_lines.join("\n"));
-    assert!(
-        stage_lines.iter().any(|l| l.contains("shard_id=0") && l.contains("backend=cuda")),
-        "missing PP stage 0 live tallies:\n{logs_snapshot}"
+    let logs_snapshot = pp_proc.logs_stripped();
+    let stage_lines = assert_live_tallies(
+        &logs_snapshot,
+        &[("shard_id=0", "cuda"), ("shard_id=1", "cuda")],
+        true,
     );
-    assert!(
-        stage_lines.iter().any(|l| l.contains("shard_id=1") && l.contains("backend=cuda")),
-        "missing PP stage 1 live tallies:\n{logs_snapshot}"
+    eprintln!(
+        "single_gpu_pp2 per-stage live tallies:\n{}",
+        stage_lines.join("\n")
     );
-    for line in &stage_lines {
-        assert!(
-            line.contains("unrecorded=0")
-                && line.contains("eager=0")
-                && line.contains("compiled=0")
-                && line.contains("built_in_fire=0")
-                && line.contains("host_syncs=0")
-                && !line.contains("fires_folds=0 "),
-            "PP=2 stage ran unrecorded/eager/compiled/host-synced: {line}"
-        );
-    }
 }
 
 #[test]
 fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
-    let cuda_zt = PathBuf::from(CUDA_ZT);
-    if !cuda_zt.exists() {
+    let Some(cuda_zt) = resolve_cuda_zt() else {
         eprintln!(
-            "skipping single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate: missing {CUDA_ZT}"
+            "skipping single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate: missing CUDA .zt"
         );
         return;
-    }
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let token = "cuda-ipc-overlay-logits-secret".to_string();

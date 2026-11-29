@@ -13,9 +13,11 @@
 //!    - Killing the coordinator abruptly while `pie shard` is open triggers bounded
 //!      `ABORT_GRACE` `_exit(2)` on the headless `pie shard` process.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -26,6 +28,7 @@ use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, HandshakePolicy,
     HostCoordinator, PeerEndpoint, TransportAddr,
 };
+use common::{free_loopback_addr, pie_bin};
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{
@@ -39,15 +42,6 @@ use runtime::scheduler::cohort::{CohortScheduler, StepKind};
 use shard::Shard;
 use shard::group::{DRAIN_GRACE, ShardGroup};
 use shard::remote::RemoteConnectConfig;
-
-fn pie_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_pie")
-}
-
-fn free_loopback_addr() -> SocketAddr {
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind ephemeral");
-    l.local_addr().expect("local addr")
-}
 
 fn w_cut(name: impl Into<String>, shape: &[u64], axis: u32) -> Weight {
     Weight {
@@ -781,99 +775,11 @@ fn write_qwen3_sim_snapshot(dir: &Path) {
     std::fs::write(dir.join("tokenizer.json"), tok_json).expect("write tokenizer.json");
 }
 
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
-fn wait_pie_serve_ready(child: &mut Child) {
-    let stdout = child.stdout.take().expect("serve stdout");
-    let stderr = child.stderr.take().expect("serve stderr");
-    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let err_ref = std::sync::Arc::clone(&err_buf);
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let mut g = err_ref.lock().unwrap();
-            g.push_str(&line);
-            g.push('\n');
-        }
-    });
-    let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if line.contains("Server ready") {
-                let _ = tx.send(line);
-                break;
-            }
-        }
-    });
-    if let Err(e) = rx.recv_timeout(Duration::from_secs(60)) {
-        std::thread::sleep(Duration::from_millis(100));
-        panic!(
-            "pie serve did not print Server ready ({e:?}); stderr:\n{}",
-            err_buf.lock().unwrap()
-        );
-    }
-}
-
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
-fn query_3_concurrent_64tok(base_url: &str) -> Vec<String> {
-    let prompts = [
-        "t10 t11 t12 t13",
-        "t20 t21 t22 t23 t24",
-        "t30 t31 t32",
-    ];
-    let handles: Vec<_> = prompts
-        .iter()
-        .map(|&prompt| {
-            let url = format!("{base_url}/v1/chat/completions");
-            let prompt = prompt.to_string();
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async move {
-                    let client = reqwest::Client::new();
-                    let body = serde_json::json!({
-                        "model": "default",
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 64,
-                        "temperature": 0.0,
-                        "stream": false
-                    });
-                    let resp = client
-                        .post(&url)
-                        .header("content-type", "application/json")
-                        .body(body.to_string())
-                        .send()
-                        .await
-                        .expect("http post")
-                        .error_for_status()
-                        .expect("http status 200");
-                    let raw = resp.bytes().await.expect("response bytes");
-                    let val: serde_json::Value =
-                        serde_json::from_slice(&raw).expect("json body");
-                    let msg = &val["choices"][0]["message"];
-                    let content = msg["content"].as_str().unwrap_or("");
-                    let reasoning = msg["reasoning_content"]
-                        .as_str()
-                        .or_else(|| msg["reasoning"].as_str())
-                        .unwrap_or("");
-                    let completion_tokens = val["usage"]["completion_tokens"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    format!("[toks={completion_tokens}]<R>{reasoning}</R><C>{content}</C>")
-                })
-            })
-        })
-        .collect();
-    handles
-        .into_iter()
-        .map(|h| h.join().expect("request thread"))
-        .collect()
-}
-
 #[test]
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
 fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() {
+    use common::{ProcessGuard, query_chat_concurrent, spawn_shard};
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let snap_dir = tmp.path().join("qwen3-sim-snap");
     let zt_path = tmp.path().join("qwen3-sim.zt");
@@ -902,9 +808,12 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
         String::from_utf8_lossy(&imp.stderr)
     );
 
+    let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
+
     // 1. Baseline: `pie serve <qwen3-sim.zt> --engine cpu --pp 1`
     let base_addr = free_loopback_addr();
-    let mut base_proc = Command::new(pie_bin())
+    let mut base_cmd = Command::new(pie_bin());
+    base_cmd
         .args([
             "serve",
             &zt_path.display().to_string(),
@@ -915,17 +824,20 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
             "--listen",
             &base_addr.to_string(),
         ])
-        .env("PIE_HOME", &home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn baseline pie serve");
-    wait_pie_serve_ready(&mut base_proc);
-    let base_texts = query_3_concurrent_64tok(&format!("http://{base_addr}"));
-    let _ = base_proc.kill();
-    let _ = base_proc.wait();
+        .env("PIE_HOME", &home);
+    let mut base_proc = ProcessGuard::spawn_and_wait(
+        &mut base_cmd,
+        "Server ready",
+        "baseline CPU pie serve",
+        Duration::from_secs(60),
+    );
+    let base_texts = query_chat_concurrent(base_addr, &prompts, 64)
+        .unwrap_or_else(|e| panic!("baseline HTTP failed: {e}\nlogs:\n{}", base_proc.logs_raw()));
+    base_proc.kill_now();
     assert!(
-        base_texts.iter().all(|t| !t.starts_with("[toks=0]") && t.len() > 24),
+        base_texts
+            .iter()
+            .all(|(toks, txt)| *toks > 0 && !txt.is_empty()),
         "baseline completions must contain generated tokens: {base_texts:?}"
     );
 
@@ -934,40 +846,19 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
     //    - Process 2: `pie serve <qwen3-sim.zt> --engine cpu --pp-shards 127.0.0.1:<sp>,local --auth-token-file <tok>`
     let token_file = tmp.path().join("pp.token");
     std::fs::write(&token_file, "cli-pp-shards-token-2026\n").expect("write token");
-    let shard_addr = free_loopback_addr();
-    let mut shard_proc = Command::new(pie_bin())
-        .args([
-            "shard",
-            "--listen",
-            &shard_addr.to_string(),
-            "--auth-token-file",
-            &token_file.display().to_string(),
-            "--engine",
-            "cpu",
-        ])
-        .env("PIE_HOME", &home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn pie shard");
-    {
-        let stdout = shard_proc.stdout.take().expect("shard stdout");
-        let (tx, rx) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.contains("Shard ready at tls://") {
-                    let _ = tx.send(());
-                    break;
-                }
-            }
-        });
-        rx.recv_timeout(Duration::from_secs(15))
-            .expect("pie shard ready");
-    }
+    let (mut shard_proc, shard_addr) = spawn_shard(
+        &home,
+        &token_file,
+        "cpu",
+        None,
+        None,
+        "remote CPU pie shard",
+    );
 
     let pp_addr = free_loopback_addr();
     let pp_spec = format!("{shard_addr},local");
-    let mut pp_proc = Command::new(pie_bin())
+    let mut pp_cmd = Command::new(pie_bin());
+    pp_cmd
         .args([
             "serve",
             &zt_path.display().to_string(),
@@ -980,18 +871,18 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
             "--listen",
             &pp_addr.to_string(),
         ])
-        .env("PIE_HOME", &home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn pie serve --pp-shards");
-    wait_pie_serve_ready(&mut pp_proc);
-    let remote_texts = query_3_concurrent_64tok(&format!("http://{pp_addr}"));
+        .env("PIE_HOME", &home);
+    let mut pp_proc = ProcessGuard::spawn_and_wait(
+        &mut pp_cmd,
+        "Server ready",
+        "CPU pie serve --pp-shards",
+        Duration::from_secs(60),
+    );
+    let remote_texts = query_chat_concurrent(pp_addr, &prompts, 64)
+        .unwrap_or_else(|e| panic!("pp-shards HTTP failed: {e}\nlogs:\n{}", pp_proc.logs_raw()));
 
-    let _ = pp_proc.kill();
-    let _ = pp_proc.wait();
-    let _ = shard_proc.kill();
-    let _ = shard_proc.wait();
+    pp_proc.kill_now();
+    shard_proc.kill_now();
 
     for i in 0..base_texts.len() {
         assert_eq!(
@@ -999,4 +890,10 @@ fn pie_serve_pp_shards_two_process_http_64tok_3concurrent_matches_single_rank() 
             "2-process `pie serve --pp-shards {pp_spec}` HTTP 64-tok output mismatch on request {i}"
         );
     }
+}
+
+#[test]
+fn common_strip_ansi_handles_csi_non_m_sequences_and_utf8() {
+    let raw = "\x1b[2K\x1b[1G\x1b[32m✓ Server ready\x1b[0m \x1b]0;pie-title\x07ok";
+    assert_eq!(common::strip_ansi(raw), "✓ Server ready ok");
 }

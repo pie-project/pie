@@ -94,12 +94,13 @@ fn budgets() -> Budgets {
 }
 
 fn residency() -> Residency {
-    let mut r = Residency::default();
-    r.device = Allowance {
-        budget: Some(6u64 << 30),
-    };
-    r.disk_kv_budget = Some(0);
-    r
+    Residency {
+        device: Allowance {
+            budget: Some(6u64 << 30),
+        },
+        disk_kv_budget: Some(0),
+        ..Default::default()
+    }
 }
 
 fn load_req(platform: Platform, ckpt: &Path) -> LoadRequest {
@@ -118,8 +119,10 @@ fn load_req(platform: Platform, ckpt: &Path) -> LoadRequest {
 }
 
 fn open_cuda(cache_dir: &Path) -> Box<dyn Engine> {
-    let mut knobs = engine_cuda::Knobs::default();
-    knobs.measuring = engine::rates::Measuring::Skip;
+    let knobs = engine_cuda::Knobs {
+        measuring: engine::rates::Measuring::Skip,
+        ..Default::default()
+    };
     let boot = engine_cuda::DeviceBoot {
         ordinal: 0,
         world: engine_cuda::World::default(),
@@ -207,11 +210,13 @@ fn make_step(
     step
 }
 
+type SequenceOutput = (Vec<u32>, Vec<Vec<f32>>, Vec<(String, u64)>);
+
 fn run_solo_sequence(
     backend: Box<dyn Engine>,
     req: LoadRequest,
     teacher_tokens: Option<&[u32]>,
-) -> (Vec<u32>, Vec<Vec<f32>>, Vec<(String, u64)>) {
+) -> SequenceOutput {
     let mut shard = Shard::local(Box::new(EngineBackendAdapter::from_box(backend)));
     let loaded = shard.load(req).expect("load solo shard");
     let stated = loaded.caps.steps.clone();

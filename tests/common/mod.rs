@@ -1,0 +1,480 @@
+//! Shared test harness for multi-process distributed integration gates in `tests/`.
+//!
+//! Provides:
+//! - [`ProcessGuard`]: RAII child process wrapper that streams stdout/stderr,
+//!   waits for a readiness marker, supports graceful `SIGTERM` shutdown without
+//!   raw `unsafe { libc::kill }`, and always kills/reaps on drop (preventing
+//!   leaked GPU processes on test panic).
+//! - Standards-compliant HTTP/1.1 client helpers backed by `reqwest::Client`.
+//! - Correct ECMA-48 CSI [`strip_ansi`] parser.
+//! - Shared numerical ([`rel_rmse`], [`argmax`]), env-var artifact resolution
+//!   (`PIE_TEST_CUDA_ZT`, `PIE_TEST_QWEN3_SNAPSHOT`, `PIE_REQUIRE_GATES=1`),
+//!   and `shard serving live tallies` assertion helpers.
+
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_CUDA_ZT: &str = "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
+
+pub fn pie_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pie")
+}
+
+pub fn free_loopback_addr() -> SocketAddr {
+    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("bind ephemeral");
+    l.local_addr().expect("local addr")
+}
+
+/// Reserves two consecutive ports (`port`, `port + 1`) because `worker::link::peer::serve`
+/// binds `port` for the peer RPC link and `port + 1` for the bulk listener.
+pub fn free_loopback_port_pair() -> SocketAddr {
+    for _ in 0..64 {
+        let l1 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        if let Some(p2) = addr1.port().checked_add(1)
+            && TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, p2))).is_ok()
+        {
+            return addr1;
+        }
+    }
+    panic!("failed to allocate adjacent loopback port pair");
+}
+
+/// Resolves the Qwen3-0.6B `.cuda.zt` artifact from `PIE_TEST_CUDA_ZT` or the
+/// standard local cache path. Fails closed (panics) when `PIE_REQUIRE_GATES=1`.
+pub fn resolve_cuda_zt() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("PIE_TEST_CUDA_ZT") {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let default = PathBuf::from(DEFAULT_CUDA_ZT);
+    if default.is_file() {
+        return Some(default);
+    }
+    if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
+        panic!(
+            "PIE_REQUIRE_GATES=1 but Qwen3-0.6B CUDA artifact not found (set PIE_TEST_CUDA_ZT or populate {DEFAULT_CUDA_ZT})"
+        );
+    }
+    None
+}
+
+/// Resolves the local HuggingFace Qwen3-0.6B snapshot directory from
+/// `PIE_TEST_QWEN3_SNAPSHOT`, `$HF_HOME`, or `$HOME/.cache/huggingface`.
+pub fn resolve_qwen3_snapshot() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("PIE_TEST_QWEN3_SNAPSHOT") {
+        let p = PathBuf::from(path);
+        if p.join("config.json").is_file() {
+            return Some(p);
+        }
+    }
+    let mut roots = Vec::new();
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        roots.push(PathBuf::from(hf_home).join("hub/models--Qwen--Qwen3-0.6B/snapshots"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(
+            PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots"),
+        );
+    }
+    for hub in roots {
+        if let Ok(entries) = std::fs::read_dir(&hub) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.join("config.json").is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
+        panic!("PIE_REQUIRE_GATES=1 but Qwen3-0.6B HF snapshot not found (set PIE_TEST_QWEN3_SNAPSHOT)");
+    }
+    None
+}
+
+/// RAII wrapper around a spawned child process that captures stdout/stderr and
+/// guarantees termination + reaping even when a test panics.
+pub struct ProcessGuard {
+    child: Child,
+    logs: Arc<Mutex<String>>,
+    label: String,
+    exited: bool,
+}
+
+impl ProcessGuard {
+    /// Spawns `cmd` with piped stdout/stderr and waits up to `timeout` for
+    /// `marker` to appear on stdout. Kills & reaps the child automatically if
+    /// readiness times out.
+    pub fn spawn_and_wait(
+        cmd: &mut Command,
+        marker: &str,
+        label: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        let label = label.into();
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {label}: {e}"));
+
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take().expect("child stderr");
+        let logs = Arc::new(Mutex::new(String::new()));
+        let (tx, rx) = mpsc::channel::<String>();
+
+        let logs_out = Arc::clone(&logs);
+        let needle = marker.to_string();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            let mut line = String::new();
+            while let Ok(n) = r.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                {
+                    let mut g = logs_out.lock().unwrap();
+                    g.push_str("[stdout] ");
+                    g.push_str(&line);
+                }
+                if line.contains(&needle) {
+                    let _ = tx.send(line.clone());
+                }
+                line.clear();
+            }
+        });
+
+        let logs_err = Arc::clone(&logs);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = r.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                {
+                    let mut g = logs_err.lock().unwrap();
+                    g.push_str("[stderr] ");
+                    g.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+
+        let guard = Self {
+            child,
+            logs,
+            label: label.clone(),
+            exited: false,
+        };
+        if let Err(e) = rx.recv_timeout(timeout) {
+            std::thread::sleep(Duration::from_millis(150));
+            let dump = guard.logs_raw();
+            drop(guard);
+            panic!("{label} did not print `{marker}` ({e:?}); logs:\n{dump}");
+        }
+        guard
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn logs_raw(&self) -> String {
+        self.logs.lock().unwrap().clone()
+    }
+
+    pub fn logs_stripped(&self) -> String {
+        strip_ansi(&self.logs.lock().unwrap())
+    }
+
+    /// Sends graceful `SIGTERM` and waits up to `grace`, escalating to `SIGKILL`.
+    pub fn stop_graceful(&mut self, grace: Duration) {
+        if self.exited {
+            return;
+        }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            self.exited = true;
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .status();
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.exited = true;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.kill_now();
+    }
+
+    /// Immediately terminates (`SIGKILL`) and reaps the child process.
+    pub fn kill_now(&mut self) {
+        if self.exited {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.exited = true;
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Spawns a local `pie shard` process on an ephemeral loopback port and returns
+/// `(ProcessGuard, listen_addr)`.
+pub fn spawn_shard(
+    home: &Path,
+    token_file: &Path,
+    engine: &str,
+    device: Option<&str>,
+    checkpoint: Option<&Path>,
+    label: &str,
+) -> (ProcessGuard, SocketAddr) {
+    std::fs::create_dir_all(home).expect("mkdir shard home");
+    let addr = free_loopback_addr();
+    let mut cmd = Command::new(pie_bin());
+    cmd.args([
+        "shard",
+        "--listen",
+        &addr.to_string(),
+        "--auth-token-file",
+        &token_file.display().to_string(),
+        "--engine",
+        engine,
+    ]);
+    if let Some(dev) = device {
+        cmd.args(["--device", dev]);
+    }
+    if let Some(ckpt) = checkpoint {
+        cmd.args(["--checkpoint", &ckpt.display().to_string()]);
+    }
+    cmd.env("PIE_HOME", home);
+    let guard = ProcessGuard::spawn_and_wait(
+        &mut cmd,
+        "Shard ready at tls://",
+        label,
+        Duration::from_secs(60),
+    );
+    (guard, addr)
+}
+
+/// Strips ANSI CSI (`ESC [ ... <final>`) and OSC/two-byte escape sequences
+/// per ECMA-48 (terminating CSI on final byte `0x40..=0x7E`, not only `'m'`),
+/// preserving all non-escape UTF-8 characters intact.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC sequence: terminated by BEL ('\x07') or ST ("ESC \\").
+                    let _ = chars.next();
+                    let mut prev_esc = false;
+                    for ch in chars.by_ref() {
+                        if ch == '\x07' || (prev_esc && ch == '\\') {
+                            break;
+                        }
+                        prev_esc = ch == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn http_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test http tokio runtime")
+    })
+}
+
+/// Sends a `POST /v1/chat/completions` JSON request using `reqwest::Client` and
+/// returns `(http_status_code, response_body_text)`.
+pub fn post_chat_raw(
+    addr: SocketAddr,
+    prompt: &str,
+    max_tokens: u32,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let payload = serde_json::json!({
+        "model": "default",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": false
+    });
+    let url = format!("http://{addr}/v1/chat/completions");
+    let body = serde_json::to_vec(&payload).map_err(|e| format!("encode json: {e}"))?;
+    http_runtime().block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("build reqwest client: {e}"))?;
+        let resp = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("read response body from {url}: {e}"))?;
+        Ok((status, text))
+    })
+}
+
+/// Sends a chat completion request expecting HTTP 200 and returns
+/// `(completion_tokens, combined_reasoning_and_content)`.
+pub fn post_chat_completion(
+    addr: SocketAddr,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<(usize, String), String> {
+    let (status, body) = post_chat_raw(addr, prompt, max_tokens, Duration::from_secs(240))?;
+    if status != 200 {
+        return Err(format!("non-200 HTTP response: {status}\n{body}"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("parse json: {e} ({body})"))?;
+    let msg = &val["choices"][0]["message"];
+    let content = msg["content"].as_str().unwrap_or("");
+    let reasoning = msg["reasoning_content"]
+        .as_str()
+        .or_else(|| msg["reasoning"].as_str())
+        .unwrap_or("");
+    let tokens = val["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+    Ok((tokens, format!("{reasoning}{content}")))
+}
+
+/// Issues all `prompts` concurrently against `addr` and returns their outputs in order.
+pub fn query_chat_concurrent(
+    addr: SocketAddr,
+    prompts: &[&str],
+    max_tokens: u32,
+) -> Result<Vec<(usize, String)>, String> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = prompts
+            .iter()
+            .map(|&p| s.spawn(move || post_chat_completion(addr, p, max_tokens)))
+            .collect();
+        let mut results = Vec::with_capacity(prompts.len());
+        for h in handles {
+            results.push(h.join().map_err(|_| "client thread panicked".to_string())??);
+        }
+        Ok(results)
+    })
+}
+
+pub fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len(), "logits length mismatch");
+    let mut diff_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = f64::from(x) - f64::from(y);
+        diff_sq += d * d;
+        ref_sq += f64::from(x) * f64::from(x);
+    }
+    if ref_sq == 0.0 {
+        diff_sq.sqrt()
+    } else {
+        (diff_sq / ref_sq).sqrt()
+    }
+}
+
+pub fn argmax(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map_or(0, |(idx, _)| idx as u32)
+}
+
+pub fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("{key}=");
+    let pos = line.find(&needle)?;
+    let rest = &line[pos + needle.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Validates `shard serving live tallies` lines emitted by `ShardGroup::drop`:
+/// every `(id_token, backend)` pair must be present, and every emitted stage/rank
+/// line must report zero unrecorded/eager/compiled/built_in_fire fires (plus
+/// `host_syncs=0` when `require_zero_host_syncs` is true).
+pub fn assert_live_tallies(
+    logs_snapshot: &str,
+    required_shards: &[(&str, &str)],
+    require_zero_host_syncs: bool,
+) -> Vec<String> {
+    let mut tally_lines: Vec<String> = logs_snapshot
+        .lines()
+        .filter(|l| l.contains("shard serving live tallies"))
+        .map(str::to_string)
+        .collect();
+    tally_lines.sort();
+    for (id_token, backend) in required_shards {
+        let want_backend = format!("backend={backend}");
+        assert!(
+            tally_lines
+                .iter()
+                .any(|l| l.contains(id_token) && l.contains(&want_backend)),
+            "missing live tallies for ({id_token}, {want_backend}) in logs:\n{logs_snapshot}"
+        );
+    }
+    for line in &tally_lines {
+        assert!(
+            line.contains("unrecorded=0")
+                && line.contains("eager=0")
+                && line.contains("compiled=0")
+                && line.contains("built_in_fire=0")
+                && !line.contains("fires_folds=0 ")
+                && (!require_zero_host_syncs || line.contains("host_syncs=0")),
+            "serving fire violated live-tally invariants: {line}"
+        );
+    }
+    tally_lines
+}
