@@ -44,6 +44,11 @@ impl Rule {
         self.kernel
     }
 
+    #[must_use]
+    pub(crate) fn form_name(&self) -> &'static str {
+        self.form
+    }
+
     /// A rule whose alternatives are tried in order at each op.
     fn new(kernel: &'static str, alternatives: impl IntoIterator<Item = Template>) -> Rule {
         let shapes: Vec<Shape> = alternatives.into_iter().map(Shape::new).collect();

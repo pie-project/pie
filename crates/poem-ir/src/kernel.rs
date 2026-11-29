@@ -52,6 +52,32 @@ pub struct PatternAlt {
     pub consts: Vec<(String, BoundAttr)>,
     /// Struct field names matched as wildcards (only where unconstrained).
     pub free: Vec<String>,
+    /// Per-alternative declarative physical tensor constraints.
+    #[serde(default)]
+    pub require: Vec<(String, TensorReq)>,
+    /// Pairs of bound `u32` attrs `(half, full)` requiring `half * 2 == full`
+    /// (e.g. `("span", "d")` on non-scaled partial RoPE in `qkv_fused`).
+    #[serde(default)]
+    pub half_attrs: Vec<(String, String)>,
+}
+
+/// Compilation pipeline stage at which a backend [`KernelSpec`] runs.
+///
+/// Replaces hardcoded engine-side symbol partition lists (`multi_kernels`,
+/// `residual_rules`, `leaf_kernels`) so engines stay 100% blind to
+/// optimization names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KernelStage {
+    /// Multi-op macro fusions run before `poem-loop` anchored contractions.
+    #[default]
+    Pre,
+    /// Mid-pipeline fusions run after `annotate_anchors` and before
+    /// `annotate_chains` (e.g. `fused.residual_add_rmsnorm` on CUDA).
+    PostAnchor,
+    /// Standalone algebraic / leaf fusions run after `annotate_chains` so
+    /// larger synthesized regions claim chains first while standalone ops get
+    /// fast unconditional kernels.
+    PostChain,
 }
 
 /// Shared algebraic pattern catalog entry (`kernels/patterns/*.star`).
@@ -68,6 +94,9 @@ pub struct PatternSpec {
     pub ins: Vec<String>,
     pub outs: Vec<String>,
     pub attrs: Vec<String>,
+    /// Pattern-wide declarative physical tensor constraints.
+    #[serde(default)]
+    pub require: Vec<(String, TensorReq)>,
     pub alts: Vec<PatternAlt>,
 }
 
@@ -81,6 +110,8 @@ pub struct KernelSpec {
     pub form: String,
     pub target: String,
     pub priority: u32,
+    #[serde(default)]
+    pub stage: KernelStage,
     pub abi: BindingAbi,
     pub cost_us: f32,
     pub unconditional: bool,
@@ -108,6 +139,7 @@ impl KernelSpec {
             form,
             target,
             priority: 0,
+            stage: KernelStage::Pre,
             abi: BindingAbi::capture_safe(),
             cost_us: 20.0,
             unconditional: false,

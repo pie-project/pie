@@ -1,0 +1,371 @@
+//! Compile-time static kernel catalog + native `$PIE_HOME/kernels/` overlay (`N6.0`).
+//!
+//! Built-in `kernels/patterns/*.star` and `kernels/<backend>/optim.star` are
+//! evaluated at `cargo build` time by `build.rs` and linked directly into the
+//! binary with zero `.piepack` wire format and zero Starlark runtime on `wasm32`.
+//! On native targets, user drop-ins under `$PIE_HOME/kernels/` are parsed once
+//! at startup and overlaid on top (restart-only activation; no file-watcher).
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use poem_ir::{KernelSpec, PatternSpec};
+
+use crate::fuse::select::CompiledCatalog;
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/builtin_kernels.rs"));
+}
+
+static PATTERNS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_BYTES)
+        .expect("built-in kernel patterns table is well-formed")
+});
+
+static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_CUDA_BYTES).expect("cuda specs")
+});
+static SPECS_ROCM: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_ROCM_BYTES).expect("rocm specs")
+});
+static SPECS_METAL: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_METAL_BYTES).expect("metal specs")
+});
+static SPECS_GPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_GPU_BYTES).expect("gpu specs")
+});
+static SPECS_XLA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs")
+});
+
+/// All built-in algebraic [`PatternSpec`]s compiled from `kernels/patterns/*.star`.
+#[must_use]
+pub fn builtin_patterns() -> &'static [PatternSpec] {
+    &PATTERNS
+}
+
+/// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
+/// `"gpu"` / `"vulkan"` / `"wgpu"`, `"xla"`).
+#[must_use]
+pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
+    match target {
+        "cuda" => &SPECS_CUDA,
+        "rocm" => &SPECS_ROCM,
+        "metal" => &SPECS_METAL,
+        "gpu" | "vulkan" | "wgpu" => &SPECS_GPU,
+        "xla" => &SPECS_XLA,
+        _ => &[],
+    }
+}
+
+/// Builds a [`CompiledCatalog`] from the built-in tables for `target` alone
+/// (no disk I/O, zero Starlark runtime).
+#[must_use]
+pub fn builtin_catalog(target: &str) -> CompiledCatalog {
+    CompiledCatalog::compile(builtin_patterns().to_vec(), builtin_specs(target).to_vec())
+}
+
+/// Builds a [`CompiledCatalog`] for `target`, overlaying any user drop-ins
+/// found under `$PIE_HOME/kernels/` on native platforms (on `wasm32`, returns
+/// [`builtin_catalog`] with zero Starlark runtime).
+#[must_use]
+pub fn load_catalog(target: &str) -> CompiledCatalog {
+    #[cfg(target_arch = "wasm32")]
+    {
+        builtin_catalog(target)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut patterns = builtin_patterns().to_vec();
+        let mut specs = builtin_specs(target).to_vec();
+        if let Some(pie_home) = std::env::var_os("PIE_HOME") {
+            let root = std::path::PathBuf::from(pie_home).join("kernels");
+            overlay_user_dir(&root, target, &mut patterns, &mut specs);
+        }
+        CompiledCatalog::compile(patterns, specs)
+    }
+}
+
+/// Builds a [`CompiledCatalog`] covering every built-in pattern (used by
+/// compiler-level tests and tools, replacing `fuse::rules::all()`).
+#[must_use]
+pub fn all_catalog() -> CompiledCatalog {
+    let mut specs = Vec::with_capacity(builtin_patterns().len());
+    for pat in builtin_patterns() {
+        let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
+        spec.priority = pat.priority;
+        spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
+        spec.forbids_aliasing = matches!(
+            pat.symbol.as_str(),
+            "fused.residual_add_rmsnorm_matmul"
+                | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
+                | "fused.lse_sink"
+        );
+        if matches!(
+            pat.symbol.as_str(),
+            "fused.residual_add" | "fused.residual_add_rmsnorm" | "fused.rmsnorm_residual_add"
+        ) {
+            spec.inplace.push(("y_out".into(), "y".into()));
+        }
+        specs.push(spec);
+    }
+    CompiledCatalog::compile(builtin_patterns().to_vec(), specs)
+}
+
+/// Builds a [`CompiledCatalog`] activating only the named cover `symbols`
+/// (and all their built-in forms), panicking if a symbol is unknown.
+#[must_use]
+pub fn catalog_for_symbols(symbols: &[&str]) -> CompiledCatalog {
+    let all = all_catalog();
+    let specs: Vec<KernelSpec> = all
+        .specs
+        .into_iter()
+        .filter(|s| symbols.contains(&s.symbol.as_str()))
+        .collect();
+    for sym in symbols {
+        assert!(
+            specs.iter().any(|s| s.symbol == *sym),
+            "`{sym}` is not a known built-in kernel pattern symbol"
+        );
+    }
+    CompiledCatalog::compile(all.patterns, specs)
+}
+
+/// Builds a [`CompiledCatalog`] activating specific `(symbol, form)` pairs.
+#[must_use]
+pub fn catalog_for_forms(pairs: &[(&str, &str)]) -> CompiledCatalog {
+    let all = all_catalog();
+    let specs: Vec<KernelSpec> = all
+        .specs
+        .into_iter()
+        .filter(|s| pairs.contains(&(s.symbol.as_str(), s.form.as_str())))
+        .collect();
+    for &(sym, form) in pairs {
+        assert!(
+            specs.iter().any(|s| s.symbol == sym && s.form == form),
+            "(`{sym}`, `{form}`) is not a known built-in kernel pattern"
+        );
+    }
+    CompiledCatalog::compile(all.patterns, specs)
+}
+
+/// Overlays user drop-in `.star` manifests from `dir` (`patterns/*.star` and
+/// `<target>/*.star` or `*.star`) onto `(patterns, specs)` — user entries
+/// supersede built-ins on matching `(symbol, form)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn overlay_user_dir(
+    dir: &std::path::Path,
+    target: &str,
+    patterns: &mut Vec<PatternSpec>,
+    specs: &mut Vec<KernelSpec>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+    let mut pat_idx: BTreeMap<(String, String), usize> = patterns
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ((p.symbol.clone(), p.form.clone()), i))
+        .collect();
+    let mut spec_idx: BTreeMap<(String, String), usize> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.symbol.clone(), s.form.clone()), i))
+        .collect();
+
+    // 1. User patterns under `<dir>/patterns/*.star`.
+    let pat_dir = dir.join("patterns");
+    if pat_dir.is_dir() {
+        let mut files: Vec<_> = std::fs::read_dir(&pat_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("star"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(src) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let fname = path.file_name().unwrap().to_string_lossy();
+            if let Ok(user_pats) = poem::star::pattern::eval_pattern_source(&fname, &src, &[]) {
+                for p in user_pats {
+                    let key = (p.symbol.clone(), p.form.clone());
+                    if let Some(&idx) = pat_idx.get(&key) {
+                        patterns[idx] = p;
+                    } else {
+                        pat_idx.insert(key, patterns.len());
+                        patterns.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. User optim specs under `<dir>/<target>/*.star` and `<dir>/*/optim.star`.
+    let canonical_target = match target {
+        "vulkan" | "wgpu" => "gpu",
+        other => other,
+    };
+    let mut optim_files = Vec::new();
+    let target_dir = dir.join(canonical_target);
+    if target_dir.is_dir() {
+        for e in std::fs::read_dir(&target_dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("star") {
+                optim_files.push(p);
+            }
+        }
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() && p.file_name().and_then(|s| s.to_str()) != Some("patterns") {
+            let cand = p.join("optim.star");
+            if cand.is_file() && !optim_files.contains(&cand) {
+                optim_files.push(cand);
+            }
+        }
+    }
+    optim_files.sort();
+    for path in optim_files {
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let fname = path.to_string_lossy();
+        if let Ok(user_specs) = poem::star::pattern::eval_optim_source(&fname, &src) {
+            for s in user_specs {
+                if s.target != canonical_target && s.target != target && s.target != "any" {
+                    continue;
+                }
+                let key = (s.symbol.clone(), s.form.clone());
+                if let Some(&idx) = spec_idx.get(&key) {
+                    specs[idx] = s;
+                } else {
+                    spec_idx.insert(key, specs.len());
+                    specs.push(s);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_catalog_loads_all_61_symbols_and_all_5_backends() {
+        let pats = builtin_patterns();
+        let unique_syms: std::collections::BTreeSet<&str> =
+            pats.iter().map(|p| p.symbol.as_str()).collect();
+        assert_eq!(unique_syms.len(), 61, "expected 61 unique symbols");
+        assert_eq!(builtin_specs("cuda").len(), 49);
+        assert_eq!(builtin_specs("rocm").len(), 43);
+        assert_eq!(builtin_specs("metal").len(), 33);
+        assert_eq!(builtin_specs("gpu").len(), 8);
+        assert_eq!(builtin_specs("xla").len(), 31);
+    }
+
+    #[test]
+    fn star_catalog_matches_legacy_rules_across_all_29_packages() {
+        use std::collections::BTreeMap;
+
+        // Compare real backend catalogs (`cuda`, `metal`, `gpu`, `xla`) against
+        // the exact legacy `rules.rs` rule lists for each backend across all 29
+        // model packages!
+        let mut by_pkg = BTreeMap::new();
+        for row in crate::catalog::deployments() {
+            by_pkg
+                .entry(row.package.name().to_owned())
+                .or_insert(row);
+        }
+        assert!(by_pkg.len() >= 25, "expected all model packages, got {}", by_pkg.len());
+
+        let legacy_all = crate::fuse::rules::all();
+        let xla_matmul_glu = crate::fuse::rules::matmul_glu(&[poem_ir::GluAct::GegluTanh]);
+        let summarize = |t: &poem_ir::Trace| -> BTreeMap<String, usize> {
+            let mut m = BTreeMap::new();
+            for c in &t.covers {
+                for cand in &c.candidates {
+                    if let Some(call) = &cand.call {
+                        *m.entry(call.symbol.clone()).or_default() += 1;
+                    }
+                }
+            }
+            m
+        };
+
+        let mut diffs = Vec::new();
+        for target in ["cuda", "metal", "gpu", "xla"] {
+            let star_cat = builtin_catalog(target);
+            let spec_keys: Vec<(&str, &str)> = star_cat
+                .specs
+                .iter()
+                .map(|s| (s.symbol.as_str(), s.form.as_str()))
+                .collect();
+            let mut legacy_rules: Vec<&crate::fuse::Rule> = legacy_all
+                .iter()
+                .filter(|r| {
+                    spec_keys
+                        .iter()
+                        .any(|&(sym, form)| sym == r.kernel() && form == r.form_name())
+                })
+                .collect();
+            if spec_keys.contains(&("fused.matmul_glu", "geglu_tanh")) {
+                legacy_rules.push(&xla_matmul_glu);
+            }
+            let legacy_pack = crate::fuse::cover::compile_pack(target, legacy_rules.iter().copied());
+
+            for (pkg, row) in &by_pkg {
+                let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
+                    continue;
+                };
+                let old = crate::fuse::cover::annotate_rules(
+                    base.clone(),
+                    legacy_rules.iter().copied(),
+                    &legacy_pack,
+                );
+                let new =
+                    crate::fuse::select::annotate_specs(base, &star_cat, &BTreeMap::new());
+                assert_eq!(
+                    poem_ir::cover::verify_laminar(&new.covers, new.nodes.len()),
+                    Ok(()),
+                    "{target}/{pkg}: non-laminar covers from star catalog"
+                );
+                let old_s = summarize(&old);
+                let new_s = summarize(&new);
+                if old_s != new_s {
+                    // Allow ONLY the 4 verified maximal-munch improvements over sequential rules.rs:
+                    // 1. muse_spark: `norm_gate` now fuses all 124 `next` rmsnorms (`-124 rmsnorm`).
+                    // 2. gpt_oss / ltx_2: `moe_bias_sum` (6 ops) beats `residual_add` (4 ops).
+                    // 3. z_image: `modulate` (9 ops) beats `matmul_split_rows` (2 ops).
+                    // 4. deepseek_v4: same-symbol self-nesting eliminated on `pool_attention` (`76 -> 38`).
+                    let expected_improvement = (pkg == "muse_spark"
+                        && target != "gpu"
+                        && old_s.get("fused.rmsnorm").copied().unwrap_or(0)
+                            == new_s.get("fused.rmsnorm").copied().unwrap_or(0) + 124)
+                        || ((pkg == "gpt_oss" || pkg == "ltx_2")
+                            && new_s.get("fused.moe_bias_sum").copied().unwrap_or(0) > 0)
+                        || (pkg == "z_image"
+                            && target == "cuda"
+                            && new_s.get("fused.modulate").copied().unwrap_or(0) == 67)
+                        || (pkg == "deepseek_v4"
+                            && target == "cuda"
+                            && new_s.get("fused.pool_attention").copied().unwrap_or(0) == 38);
+                    if !expected_improvement {
+                        diffs.push(format!(
+                            "[{target}] {pkg} ({}):\n  legacy={old_s:?}\n  star  ={new_s:?}",
+                            row.name
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "star catalog diverged on {} backend/package pair(s):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    }
+}

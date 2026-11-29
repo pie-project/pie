@@ -5,7 +5,9 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use poem_ir::{BoundAttr, CacheRow, Def, Dim, Dtype, PatternAlt, Platform, StructKind, Trace, Ty, ValueId};
+use poem_ir::{
+    BoundAttr, CacheRow, Def, Dim, Dtype, PatternAlt, StructKind, TensorReq, Trace, Ty, ValueId,
+};
 
 use crate::declare::{Precision, Weight};
 use crate::record::{Recorder, Value};
@@ -36,6 +38,8 @@ pub struct Template {
     pub attrs: Vec<(Cow<'static, str>, Attr)>,
     pub consts: Vec<(Cow<'static, str>, BoundAttr)>,
     pub free: Vec<Cow<'static, str>>,
+    pub require: Vec<(Cow<'static, str>, TensorReq)>,
+    pub half_attrs: Vec<(Cow<'static, str>, Cow<'static, str>)>,
 }
 
 impl Template {
@@ -71,6 +75,16 @@ impl Template {
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
             free: self.free.iter().map(ToString::to_string).collect(),
+            require: self
+                .require
+                .iter()
+                .map(|(k, r)| (k.to_string(), r.clone()))
+                .collect(),
+            half_attrs: self
+                .half_attrs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
         }
     }
 
@@ -104,6 +118,16 @@ impl Template {
                 .map(|(k, v)| (Cow::Owned(k), v))
                 .collect(),
             free: alt.free.into_iter().map(Cow::Owned).collect(),
+            require: alt
+                .require
+                .into_iter()
+                .map(|(k, r)| (Cow::Owned(k), r))
+                .collect(),
+            half_attrs: alt
+                .half_attrs
+                .into_iter()
+                .map(|(a, b)| (Cow::Owned(a), Cow::Owned(b)))
+                .collect(),
         }
     }
 }
@@ -120,6 +144,8 @@ struct Parts {
     attrs: Vec<(Cow<'static, str>, Attr)>,
     consts: Vec<(Cow<'static, str>, BoundAttr)>,
     free: Vec<Cow<'static, str>>,
+    require: Vec<(Cow<'static, str>, TensorReq)>,
+    half_attrs: Vec<(Cow<'static, str>, Cow<'static, str>)>,
 }
 
 impl Pattern {
@@ -294,6 +320,23 @@ impl Pattern {
         self.parts.borrow_mut().free.push(field.into());
     }
 
+    /// Attach a per-alternative declarative physical tensor requirement to `slot`.
+    pub fn require(&self, slot: impl Into<Cow<'static, str>>, req: TensorReq) {
+        self.parts.borrow_mut().require.push((slot.into(), req));
+    }
+
+    /// Require `half_attr * 2 == full_attr` on two bound `u32` attributes.
+    pub fn require_half(
+        &self,
+        half_attr: impl Into<Cow<'static, str>>,
+        full_attr: impl Into<Cow<'static, str>>,
+    ) {
+        self.parts
+            .borrow_mut()
+            .half_attrs
+            .push((half_attr.into(), full_attr.into()));
+    }
+
     /// Names a value the pattern computes, for the replacement to read; a
     /// value only named must have no reader outside the match.
     pub fn name(&self, name: impl Into<Cow<'static, str>>, v: &Value) {
@@ -311,7 +354,7 @@ impl Pattern {
     #[must_use]
     pub fn new_active() -> Self {
         Self {
-            rec: Recorder::new("pattern", Platform::Cuda, Vec::new()),
+            rec: Recorder::new_pattern(),
             parts: RefCell::new(Parts::default()),
         }
     }
@@ -335,6 +378,8 @@ impl Pattern {
             attrs: parts.attrs,
             consts: parts.consts,
             free: parts.free,
+            require: parts.require,
+            half_attrs: parts.half_attrs,
         }
     }
 }

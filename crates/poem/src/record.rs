@@ -54,6 +54,10 @@ pub struct Recorder {
     /// share. Held as their parts, so no value outlives the trace through
     /// this.
     once: Rc<RefCell<std::collections::HashMap<String, Held>>>,
+
+    /// True while tracing a fusion pattern template (`poem::pattern`), so
+    /// width-derived scalar constants like `1.0 / width` stamp `Attr::ANY_F32`.
+    pattern: bool,
 }
 
 impl Recorder {
@@ -77,7 +81,19 @@ impl Recorder {
             })),
             at: Rc::new(Cell::new(None)),
             once: Rc::default(),
+            pattern: false,
         }
+    }
+
+    pub(crate) fn new_pattern() -> Recorder {
+        let mut rec = Self::new("pattern", Platform::Cuda, Vec::new());
+        rec.pattern = true;
+        rec
+    }
+
+    #[must_use]
+    pub(crate) fn is_pattern(&self) -> bool {
+        self.pattern
     }
 
     /// The value `make` records, recorded the first time `key` is asked for

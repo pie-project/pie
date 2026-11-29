@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use poem::pattern::Template;
 use poem_ir::{
-    Binding, BindingId, BoundAttr, BoundCall, CacheRow, Def, KernelSpec, LayoutReq, Operands,
-    PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
+    Binding, BindingId, BoundAttr, BoundCall, CacheRow, Def, KernelSpec, KernelStage, LayoutReq,
+    Operands, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
 };
 
+use super::bound;
 use super::cover::cluster_and_attach_in_place;
 use super::search::{self, OpTag, Shape, Uses};
 use super::Match;
@@ -26,6 +27,7 @@ use crate::view_layout::ViewLayout;
 /// One compiled pattern alternative paired with its backend [`KernelSpec`].
 struct CompiledAlt {
     spec_idx: usize,
+    pat_idx: usize,
     alt_idx: u8,
     shape: Shape,
 }
@@ -62,6 +64,7 @@ impl CompiledCatalog {
                 let id = alts.len();
                 alts.push(CompiledAlt {
                     spec_idx,
+                    pat_idx,
                     alt_idx: alt_idx as u8,
                     shape,
                 });
@@ -74,6 +77,25 @@ impl CompiledCatalog {
             alts,
             by_anchor,
         }
+    }
+
+    /// Returns a sub-catalog keeping only specs matching `stage`.
+    #[must_use]
+    pub fn for_stage(&self, stage: KernelStage) -> Self {
+        let specs: Vec<KernelSpec> = self
+            .specs
+            .iter()
+            .filter(|s| s.stage == stage)
+            .cloned()
+            .collect();
+        Self::compile(self.patterns.clone(), specs)
+    }
+
+    /// Returns a sub-catalog keeping only specs whose `symbol` passes `keep`.
+    #[must_use]
+    pub fn filtered(&self, mut keep: impl FnMut(&KernelSpec) -> bool) -> Self {
+        let specs: Vec<KernelSpec> = self.specs.iter().filter(|s| keep(s)).cloned().collect();
+        Self::compile(self.patterns.clone(), specs)
     }
 }
 
@@ -198,6 +220,65 @@ struct Candidate {
     rank_key: (i64, usize, u32),
 }
 
+/// Derives safe, liveness-checked in-place aliases for a matched span:
+/// 1. Propagates any primitive `op.aliases()` inside `matched` to external roots.
+/// 2. Admits each declared `(out_slot, in_slot)` pair in `spec.inplace` when
+///    `in_v` is an arena tensor (`Def::Op | Def::Merge`) of identical `Ty`,
+///    not held by outputs/merges, and has no readers past `matched`.
+fn derive_safe_aliases(
+    trace: &Trace,
+    uses: &Uses,
+    matched: &BTreeSet<usize>,
+    m: &Match,
+    spec: &KernelSpec,
+) -> Vec<(ValueId, ValueId)> {
+    if spec.forbids_aliasing {
+        return Vec::new();
+    }
+    let mut aliases = Vec::new();
+    let mut internal_defs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut outs_buf = Vec::new();
+    let mut alias_root: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut node_aliases = Vec::new();
+    for &idx in matched {
+        outs_buf.clear();
+        trace.nodes[idx].op.outputs(&mut outs_buf);
+        internal_defs.extend(outs_buf.iter().copied());
+        node_aliases.clear();
+        trace.nodes[idx].op.aliases(&mut node_aliases);
+        for &(out, into) in &node_aliases {
+            let root = alias_root.get(&into).copied().unwrap_or(into);
+            alias_root.insert(out, root);
+        }
+    }
+    for (out, root) in alias_root {
+        if !internal_defs.contains(&root) {
+            aliases.push((out, root));
+        }
+    }
+    let first_m = *matched.first().unwrap_or(&0);
+    for (out_slot, in_slot) in &spec.inplace {
+        let (Some(out_v), Some(in_v)) = (m.get(out_slot), m.get(in_slot)) else {
+            continue;
+        };
+        if !internal_defs.contains(&in_v)
+            && matches!(
+                trace.values[in_v.0 as usize].def,
+                Def::Op(_) | Def::Merge(_)
+            )
+            && trace.values[in_v.0 as usize].ty == trace.values[out_v.0 as usize].ty
+            && !uses.held[in_v.0 as usize]
+            && uses.readers[in_v.0 as usize]
+                .iter()
+                .all(|&r| matched.contains(&(r as usize)) || (r as usize) < first_m)
+            && !aliases.iter().any(|&(o, _)| o == out_v)
+        {
+            aliases.push((out_v, in_v));
+        }
+    }
+    aliases
+}
+
 /// Runs single-pass multi-pattern search, maximal-munch laminar selection,
 /// and bottom-up (`Innermost -> Outermost`) topological clustering over `trace`.
 #[must_use]
@@ -206,17 +287,34 @@ pub fn annotate_specs(
     catalog: &CompiledCatalog,
     locked_benefits: &BTreeMap<String, i64>,
 ) -> Trace {
+    if catalog.specs.is_empty() {
+        return trace;
+    }
     let views = ViewLayout::analyze(&trace);
     let mut uses = Uses::of(&trace);
 
-    // 1. Single-pass multi-pattern enumeration over the immutable Trace.
-    let mut pat_by_key: BTreeMap<(&str, &str), &PatternSpec> = BTreeMap::new();
-    for p in &catalog.patterns {
-        pat_by_key.insert((p.symbol.as_str(), p.form.as_str()), p);
+    // Pre-mark nodes already claimed by an existing `Unconditional` cover
+    // (e.g. `SynthAnchored`, `SynthRegion`, or an earlier `annotate_specs` stage).
+    let mut unconditionally_covered = vec![false; trace.nodes.len()];
+    for c in &trace.covers {
+        if c.candidates
+            .iter()
+            .any(|cand| matches!(cand.guard, RealizeGuard::Unconditional))
+        {
+            for idx in c.span.start..c.span.end {
+                if let Some(slot) = unconditionally_covered.get_mut(idx as usize) {
+                    *slot = true;
+                }
+            }
+        }
     }
 
+    // 1. Single-pass multi-pattern enumeration over the immutable Trace.
     let mut raw: Vec<Candidate> = Vec::new();
     for at in 0..trace.nodes.len() {
+        if unconditionally_covered[at] {
+            continue;
+        }
         let op = &trace.nodes[at].op;
         let key = (op.name(), search::op_tag(op));
         let Some(alt_ids) = catalog.by_anchor.get(&key) else {
@@ -225,32 +323,35 @@ pub fn annotate_specs(
         for &aid in alt_ids {
             let ca = &catalog.alts[aid];
             let spec = &catalog.specs[ca.spec_idx];
-            let Some(&pat) = pat_by_key
-                .get(&(spec.symbol.as_str(), spec.form.as_str()))
-                .or_else(|| pat_by_key.get(&(spec.symbol.as_str(), "")))
-            else {
-                continue;
-            };
+            let pat = &catalog.patterns[ca.pat_idx];
+            let alt_spec = &pat.alts[ca.alt_idx as usize];
+            let alt_reqs = &alt_spec.require;
+            let alt_half = &alt_spec.half_attrs;
             let Some(binding) = search::matched_with(&trace, &uses, &ca.shape, at, |m| {
-                check_tensor_reqs(&trace, &views, m, &spec.require)
+                check_tensor_reqs(&trace, &views, m, &pat.require)
+                    && check_tensor_reqs(&trace, &views, m, alt_reqs)
+                    && check_tensor_reqs(&trace, &views, m, &spec.require)
+                    && alt_half.iter().all(|(half, full)| {
+                        matches!(
+                            (m.get_u32(half), m.get_u32(full)),
+                            (Some(h), Some(f)) if h * 2 == f
+                        )
+                    })
             }) else {
                 continue;
             };
             let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
+            if matched.iter().any(|&idx| unconditionally_covered[idx]) {
+                continue;
+            }
             let m = Match {
                 trace: &trace,
                 shape: &ca.shape,
                 binding: &binding,
             };
-            let call = build_spec_bound_call(pat, ca.alt_idx, &m);
-            let aliases: Vec<(ValueId, ValueId)> = if spec.forbids_aliasing {
-                Vec::new()
-            } else {
-                spec.inplace
-                    .iter()
-                    .filter_map(|(out_slot, in_slot)| Some((m.get(out_slot)?, m.get(in_slot)?)))
-                    .collect()
-            };
+            let call = bound::bind_call_builtin(&pat.symbol, &pat.form, ca.alt_idx as usize, &m)
+                .unwrap_or_else(|| build_spec_bound_call(pat, ca.alt_idx, &m));
+            let aliases = derive_safe_aliases(&trace, &uses, &matched, &m, spec);
             let layout_reqs: Vec<(u8, LayoutReq)> = spec
                 .layout_reqs
                 .iter()
@@ -282,10 +383,11 @@ pub fn annotate_specs(
 
     let mut chosen: Vec<Candidate> = Vec::new();
     for cand in raw {
-        let same_span_same_sym = chosen
+        // Never attach two overlapping/nested covers of the same symbol.
+        let same_sym_overlap = chosen
             .iter()
-            .any(|c| c.matched == cand.matched && c.call.symbol == cand.call.symbol);
-        if same_span_same_sym {
+            .any(|c| !c.matched.is_disjoint(&cand.matched) && c.call.symbol == cand.call.symbol);
+        if same_sym_overlap {
             continue;
         }
         let laminar_ok = chosen.iter().all(|c| {
@@ -297,13 +399,13 @@ pub fn annotate_specs(
         if !laminar_ok {
             continue;
         }
-        // Do not nest an outer candidate over an already-chosen unconditional cover.
-        let wraps_unconditional = chosen.iter().any(|c| {
-            c.matched.is_subset(&cand.matched)
-                && c.matched != cand.matched
+        // Do not nest over or inside an already-chosen `Unconditional` cover
+        // (an unconditional cover never dynamically declines at runtime).
+        let conflicts_unconditional = chosen.iter().any(|c| {
+            !c.matched.is_disjoint(&cand.matched)
                 && catalog.specs[c.spec_idx].unconditional
         });
-        if wraps_unconditional {
+        if conflicts_unconditional {
             continue;
         }
         chosen.push(cand);
@@ -363,7 +465,8 @@ mod tests {
 
         fn forward(&self, inputs: Input) {
             let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
-            let y = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y_in = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y = ops::elemwise::copy(&y_in);
             let w = Weight::sym("w", [64], Dtype::Bf16);
             let sum = ops::elemwise::residual_add(&x, &y);
             let out = ops::elemwise::rmsnorm(&sum, &w, 1e-6);
@@ -444,19 +547,19 @@ optim(
             poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()),
             Ok(())
         );
-        // Bottom-up clustering yields nested child `residual_add` (0..4) inside
-        // parent `residual_add_rmsnorm` (0..15)!
+        // Bottom-up clustering yields nested child `residual_add` (1..5) inside
+        // parent `residual_add_rmsnorm` (1..16) after the initial `copy` at node 0!
         assert_eq!(fused.covers.len(), 2);
         let parent = fused
             .covers
             .iter()
-            .find(|c| c.span == (0..15))
-            .expect("parent cover 0..15");
+            .find(|c| c.span == (1..16))
+            .expect("parent cover 1..16");
         let child = fused
             .covers
             .iter()
-            .find(|c| c.span == (0..4))
-            .expect("nested child cover 0..4");
+            .find(|c| c.span == (1..5))
+            .expect("nested child cover 1..5");
         assert_eq!(parent.children.len(), 1);
         assert_eq!(
             parent.candidates[0].call.as_ref().unwrap().symbol,

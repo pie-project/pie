@@ -1,0 +1,45 @@
+# XLA / TPU backend optimization manifest (`kernels/xla/optim.star`).
+
+TARGET = "xla"
+
+for sym, form, uncond, inplace in [
+    ("fused.moe_experts", "", False, None),
+    ("fused.matmul_glu", "geglu_tanh", False, None),
+    ("fused.softcap", "", True, None),
+    ("fused.mla_latents_rope", "", False, None),
+    ("fused.mla_latents", "", False, None),
+    ("fused.hc_mix", "", True, None),
+    ("fused.hc_inject", "", True, None),
+    ("fused.clamp", "", True, None),
+    ("fused.standardize", "", True, None),
+    ("fused.ple_gate", "", True, None),
+    ("fused.hc_rmsnorm_f32", "", True, None),
+    ("fused.hc_gates", "", True, None),
+    ("fused.hc_collapse", "", True, None),
+    ("fused.hc_fold", "", True, None),
+    ("fused.merge_lse", "", False, None),
+    ("fused.index_layernorm_rope", "", False, None),
+    ("fused.index_rope", "", False, None),
+    ("fused.gate_sigmoid_mul", "", True, None),
+    ("fused.relu2", "", True, None),
+    ("fused.moe_sigmoid_gate_add", "", True, None),
+    ("fused.modulate", "", True, None),
+    ("fused.moe_bias_sum", "", True, None),
+    ("fused.add_bias", "", True, None),
+    ("fused.gdn_gates", "", True, None),
+    ("fused.residual_add", "", True, {"y_out": "y"}),
+    ("fused.glu", "", True, None),
+    ("fused.layernorm", "", True, None),
+    ("fused.rmsnorm_gated", "", True, None),
+    ("fused.norm_gate", "", True, None),
+    ("fused.res_blend", "", True, None),
+    ("fused.rmsnorm", "", True, None),
+]:
+    optim(
+        symbol = sym,
+        target = TARGET,
+        form = form,
+        stage = "pre",
+        unconditional = uncond,
+        inplace = inplace,
+    )

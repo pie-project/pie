@@ -254,11 +254,23 @@ fn build(
 
 /// Builds the canonical [`BoundCall`] for a matched [`Rule`] alternative.
 pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
-    let sym = rule.kernel;
+    bind_call_builtin(rule.kernel, rule.form, alt, m)
+        .unwrap_or_else(|| panic!("unhandled cover symbol in bind_call: `{}`", rule.kernel))
+}
+
+/// Builds the canonical [`BoundCall`] for any of the 61 built-in fusion
+/// symbols, returning `None` for external / drop-in `.star` symbols (which
+/// build their [`BoundCall`] purely declaratively from `PatternSpec`).
+pub(super) fn bind_call_builtin(
+    sym: &str,
+    form: &str,
+    alt: usize,
+    m: &Match,
+) -> Option<BoundCall> {
     let nodes = m.span_nodes();
     let values = &m.trace.values;
 
-    match sym {
+    Some(match sym {
         // -----------------------------------------------------------------
         // 1. Norms & Residuals
         // -----------------------------------------------------------------
@@ -509,7 +521,10 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
             vec![],
         ),
         "fused.ple_gate" => {
-            let hidden = m.f32("h") as u32;
+            let hidden = m
+                .get_f32("h")
+                .map(|h| h as u32)
+                .unwrap_or_else(|| m.width("value").unwrap_or(1) as u32);
             let key_w = m.width("key").unwrap_or(u64::from(hidden)) as u32;
             let streams = key_w.checked_div(hidden).unwrap_or(1);
             build(
@@ -689,7 +704,10 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
             )
         }
         "fused.hc_inject" => {
-            let hidden = m.f32("h") as u32;
+            let hidden = m
+                .get_f32("h")
+                .map(|h| h as u32)
+                .unwrap_or_else(|| m.width("o").unwrap_or(1) as u32);
             let hyper_w = m.width("hyper").unwrap_or(u64::from(hidden)) as u32;
             let streams = hyper_w.checked_div(hidden).unwrap_or(4);
             build(
@@ -1400,7 +1418,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
             )
         }
         "fused.q_gate_norm_rope_append" => {
-            let written = rule.form == "written";
+            let written = form == "written";
             let rms = all_rmsnorms(&nodes);
             let q_eps = rms.first().map_or(1e-6, |r| r.eps);
             let k_eps = rms.get(1).map_or(q_eps, |r| r.eps);
@@ -1436,8 +1454,8 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
         }
         "fused.norm_rope" => {
             let rm = find_rmsnorm(&nodes, values);
-            let rotated = if rule.form == "first" { "first" } else { "last" };
-            let mut attrs = if rule.form == "first" {
+            let rotated = if form == "first" { "first" } else { "last" };
+            let mut attrs = if form == "first" {
                 vec![
                     BoundAttr::Str(rotated.into()),
                     BoundAttr::U32(m.u32("head_dim")),
@@ -1461,7 +1479,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
                     BoundAttr::Bool(inverse),
                 ];
                 push_yarn(&mut v, yarn);
-                return build(
+                return Some(build(
                     sym,
                     alt,
                     vec![
@@ -1471,7 +1489,7 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
                     ],
                     vec![Some(m.value("q_out"))],
                     v,
-                );
+                ));
             };
             push_yarn(&mut attrs, None);
             build(
@@ -1706,6 +1724,6 @@ pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
             )
         }
 
-        other => panic!("unhandled cover symbol in bind_call: `{other}`"),
-    }
+        _ => return None,
+    })
 }

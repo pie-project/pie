@@ -13,8 +13,8 @@ use std::sync::LazyLock;
 
 use allocative::Allocative;
 use poem_ir::{
-    BindingAbi, Dim, Dtype, KernelSpec, LayoutReq, PatternAlt, PatternSpec, RowSource, StructKind,
-    TensorReq,
+    BindingAbi, Dim, Dtype, KernelSpec, KernelStage, LayoutReq, PatternAlt, PatternSpec, RowSource,
+    StructKind, TensorReq,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module};
@@ -263,6 +263,24 @@ fn pattern_methods(builder: &mut MethodsBuilder) {
         with_active(|p| p.const_str(name.to_owned(), value.to_owned()))?;
         Ok(NoneType)
     }
+
+    fn require(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(require = pos)] req: &TensorReqValue,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.require(slot.to_owned(), req.0.clone()))?;
+        Ok(NoneType)
+    }
+
+    fn require_half(
+        #[starlark(this)] _this: &PatternHandle,
+        #[starlark(require = pos)] half_attr: &str,
+        #[starlark(require = pos)] full_attr: &str,
+    ) -> anyhow::Result<NoneType> {
+        with_active(|p| p.require_half(half_attr.to_owned(), full_attr.to_owned()))?;
+        Ok(NoneType)
+    }
 }
 
 /// Declarative physical tensor requirement constructed by `req(...)` in `optim.star`.
@@ -320,6 +338,15 @@ fn parse_layout_req(token: &str) -> anyhow::Result<LayoutReq> {
     }
 }
 
+fn parse_stage(token: &str) -> anyhow::Result<KernelStage> {
+    match token {
+        "pre" => Ok(KernelStage::Pre),
+        "post_anchor" => Ok(KernelStage::PostAnchor),
+        "post_chain" => Ok(KernelStage::PostChain),
+        other => anyhow::bail!("unknown kernel stage `{other}`"),
+    }
+}
+
 #[starlark_module]
 fn pattern_globals(builder: &mut GlobalsBuilder) {
     const BUCKET_ROWS: &str = "bucket_rows";
@@ -340,12 +367,26 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] attrs: NoneOr<UnpackList<String>>,
         #[starlark(default = "")] form: &str,
         #[starlark(default = 0)] priority: i32,
+        #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let mut alts: Vec<PatternAlt> = Vec::with_capacity(patterns.items.len());
         for cb in patterns.items {
             alts.push(trace_star_alt(cb, eval)?);
         }
+        let require = match require {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d
+                .entries
+                .into_iter()
+                .map(|(slot, val)| {
+                    let r = val
+                        .downcast_ref::<TensorReqValue>()
+                        .ok_or_else(|| anyhow::anyhow!("`require[{slot}]` must be `req(...)`"))?;
+                    Ok((slot, r.0.clone()))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
         COLLECTED_PATTERNS.with(|list| {
             list.borrow_mut().push(PatternSpec {
                 symbol: symbol.to_owned(),
@@ -363,6 +404,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                     NoneOr::None => Vec::new(),
                     NoneOr::Other(l) => l.items,
                 },
+                require,
                 alts,
             });
         });
@@ -371,7 +413,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
 
     fn req<'v>(
         #[starlark(default = NoneOr::None)] dtype: NoneOr<Star<'v>>,
-        #[starlark(default = true)] contiguous: bool,
+        #[starlark(default = false)] contiguous: bool,
         #[starlark(default = NoneOr::None)] align_cols: NoneOr<i32>,
         #[starlark(default = NoneOr::None)] max_cols: NoneOr<i32>,
         #[starlark(default = NoneOr::None)] cols_eq_attr: NoneOr<String>,
@@ -406,6 +448,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = "cuda")] target: &str,
         #[starlark(default = "")] form: &str,
         #[starlark(default = 0)] priority: i32,
+        #[starlark(default = "pre")] stage: &str,
         #[starlark(default = false)] unconditional: bool,
         #[starlark(default = false)] forbids_aliasing: bool,
         #[starlark(default = NoneOr::None)] abi: NoneOr<UnpackList<String>>,
@@ -414,6 +457,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
     ) -> anyhow::Result<NoneType> {
+        let stage = parse_stage(stage)?;
         let abi = match abi {
             NoneOr::None => BindingAbi::capture_safe(),
             NoneOr::Other(tokens) => BindingAbi::from_params(
@@ -456,6 +500,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 form: form.to_owned(),
                 target: target.to_owned(),
                 priority: u32::try_from(priority).unwrap_or(0),
+                stage,
                 abi,
                 cost_us: cost_us.0 as f32,
                 unconditional,
@@ -502,19 +547,50 @@ fn pattern_eval_globals() -> &'static Globals {
     &ALL
 }
 
+fn star_dialect() -> Dialect {
+    Dialect {
+        enable_top_level_stmt: true,
+        ..Dialect::Standard
+    }
+}
+
 /// Evaluates a Starlark pattern file (`kernels/patterns/*.star`) with optional
 /// `//lib/*.poem` libraries available for `load(...)`, returning all declared
-/// [`PatternSpec`]s.
+/// [`PatternSpec`]s. Libraries are loaded lazily in topological `load(...)`
+/// order so inter-library dependencies (e.g. `attn.poem -> norm.poem`) resolve
+/// regardless of input ordering.
 pub fn eval_pattern_source(
     filename: &str,
     source: &str,
     libs: &[(&str, &str)],
 ) -> anyhow::Result<Vec<PatternSpec>> {
     let globals = pattern_eval_globals();
+    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
     let mut frozen_libs: BTreeMap<String, FrozenModule> = BTreeMap::new();
-    for &(lib_name, lib_src) in libs {
-        let ast = AstModule::parse(lib_name, lib_src.to_owned(), &Dialect::Standard)
-            .map_err(|e| anyhow::anyhow!("{lib_name}: {e}"))?;
+
+    fn ensure_loaded(
+        name: &str,
+        src: &str,
+        lib_sources: &HashMap<&str, &str>,
+        frozen_libs: &mut BTreeMap<String, FrozenModule>,
+        globals: &Globals,
+        visiting: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
+        if frozen_libs.contains_key(name) {
+            return Ok(());
+        }
+        if visiting.iter().any(|v| v == name) {
+            anyhow::bail!("cyclic load involving `{name}`");
+        }
+        visiting.push(name.to_owned());
+        let ast = AstModule::parse(name, src.to_owned(), &star_dialect())
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        let deps: Vec<String> = ast.loads().into_iter().map(|l| l.module_id.to_owned()).collect();
+        for dep in deps {
+            if let Some(&dep_src) = lib_sources.get(dep.as_str()) {
+                ensure_loaded(&dep, dep_src, lib_sources, frozen_libs, globals, visiting)?;
+            }
+        }
         let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
             {
                 let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
@@ -527,20 +603,36 @@ pub fn eval_pattern_source(
                 let mut eval = Evaluator::new(&module);
                 eval.set_loader(&loader);
                 eval.eval_module(ast, globals)
-                    .map_err(|e| anyhow::anyhow!("{lib_name}: {e:?}"))?;
+                    .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))?;
             }
             module
                 .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
-                    lib_name.to_owned(),
+                    name.to_owned(),
                 )))
-                .map_err(|e| anyhow::anyhow!("{lib_name}: {e:?}"))
+                .map_err(|e| anyhow::anyhow!("{name}: {e:?}"))
         })?;
-        frozen_libs.insert(lib_name.to_owned(), frozen);
+        visiting.pop();
+        frozen_libs.insert(name.to_owned(), frozen);
+        Ok(())
+    }
+
+    let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
+        .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+    let mut visiting = Vec::new();
+    for load in ast.loads() {
+        if let Some(&dep_src) = lib_sources.get(load.module_id) {
+            ensure_loaded(
+                load.module_id,
+                dep_src,
+                &lib_sources,
+                &mut frozen_libs,
+                globals,
+                &mut visiting,
+            )?;
+        }
     }
 
     let prev = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)
-        .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
     let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
         let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
             .iter()
@@ -565,7 +657,7 @@ pub fn eval_pattern_source(
 pub fn eval_optim_source(filename: &str, source: &str) -> anyhow::Result<Vec<KernelSpec>> {
     let globals = pattern_eval_globals();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)
+    let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
         .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
     let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
         let mut eval = Evaluator::new(&module);

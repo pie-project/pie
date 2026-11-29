@@ -20,7 +20,14 @@ fn rmsnorm_inner(
         NormAxis::Head(d) | NormAxis::Group(d) => (poem_ir::ReduceAxis::Head(d), d as f32),
     };
     let ss = reduce(&sq, poem_ir::ReduceOp::Sum, reduce_axis);
-    let inv_w = fill(&ss, 1.0 / denom);
+    let inv_w = fill(
+        &ss,
+        if x.rec().is_pattern() {
+            f32::from_bits(crate::pattern::Attr::ANY_F32)
+        } else {
+            1.0 / denom
+        },
+    );
     let ms = mul(&ss, &inv_w);
     let eps_v = fill(&ms, eps);
     let r = rsqrt(&add(&ms, &eps_v));
@@ -64,7 +71,14 @@ fn layernorm_inner(
     eps: f32,
 ) -> Value {
     let xf = cast(x, Dtype::F32);
-    let inv_w = fill(&xf, 1.0 / (x.width() as f32));
+    let inv_w = fill(
+        &xf,
+        if x.rec().is_pattern() {
+            f32::from_bits(crate::pattern::Attr::ANY_F32)
+        } else {
+            1.0 / (x.width() as f32)
+        },
+    );
     let sum = reduce(&xf, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Row);
     let mean = mul(&sum, &inv_w);
     let d = sub(&xf, &mean);
@@ -123,7 +137,14 @@ pub fn rmsnorm_gated(
     let xf = cast(x, Dtype::F32);
     let sq = mul(&xf, &xf);
     let ss = reduce(&sq, poem_ir::ReduceOp::Sum, poem_ir::ReduceAxis::Head(d));
-    let inv_d = fill(&ss, 1.0 / (d as f32));
+    let inv_d = fill(
+        &ss,
+        if x.rec().is_pattern() {
+            f32::from_bits(crate::pattern::Attr::ANY_F32)
+        } else {
+            1.0 / (d as f32)
+        },
+    );
     let ms = mul(&ss, &inv_d);
     let eps_v = fill(&ms, eps);
     let r = rsqrt(&add(&ms, &eps_v));
@@ -389,7 +410,14 @@ pub fn hc_rmsnorm_f32(streams: &Value, eps: f32) -> Value {
     let xf = cast(streams, Dtype::F32);
     let sq = mul(&xf, &xf);
     let ss = reduce_sum(&sq, poem_ir::ReduceAxis::Row);
-    let inv_w = fill(&ss, 1.0 / streams.width() as f32);
+    let inv_w = fill(
+        &ss,
+        if streams.rec().is_pattern() {
+            f32::from_bits(crate::pattern::Attr::ANY_F32)
+        } else {
+            1.0 / streams.width() as f32
+        },
+    );
     let ms = mul(&ss, &inv_w);
     let eps_v = fill(&ss, eps);
     let shifted = add(&ms, &eps_v);
@@ -1346,20 +1374,28 @@ pub fn reduce(x: &Value, op: poem_ir::ReduceOp, axis: poem_ir::ReduceAxis) -> Va
     let out_width = match axis {
         poem_ir::ReduceAxis::Row => 1,
         poem_ir::ReduceAxis::Head(d) => {
-            assert!(
-                d > 0 && x.width().is_multiple_of(u64::from(d)),
-                "reduce Head({d}) does not divide width {}",
-                x.width()
-            );
-            x.width() / u64::from(d)
+            if r.is_pattern() && !x.width().is_multiple_of(u64::from(d.max(1))) {
+                1
+            } else {
+                assert!(
+                    d > 0 && x.width().is_multiple_of(u64::from(d)),
+                    "reduce Head({d}) does not divide width {}",
+                    x.width()
+                );
+                x.width() / u64::from(d)
+            }
         }
         poem_ir::ReduceAxis::Stride(s) => {
-            assert!(
-                s > 0 && x.width().is_multiple_of(u64::from(s)),
-                "reduce Stride({s}) does not divide width {}",
-                x.width()
-            );
-            u64::from(s)
+            if r.is_pattern() && !x.width().is_multiple_of(u64::from(s.max(1))) {
+                1
+            } else {
+                assert!(
+                    s > 0 && x.width().is_multiple_of(u64::from(s)),
+                    "reduce Stride({s}) does not divide width {}",
+                    x.width()
+                );
+                u64::from(s)
+            }
         }
     };
     let y = r.fresh(tensor(x.rows(), out_width, Dtype::F32));

@@ -31,7 +31,7 @@ pub use fact::{
     Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl,
 };
 pub use guard::Guard;
-pub use kernel::{KernelSpec, PatternAlt, PatternSpec, TensorReq, plan_consensus_digest};
+pub use kernel::{KernelSpec, KernelStage, PatternAlt, PatternSpec, TensorReq, plan_consensus_digest};
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, GateActivation,

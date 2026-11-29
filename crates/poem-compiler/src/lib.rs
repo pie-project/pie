@@ -10,6 +10,7 @@ pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod fuse;
+pub mod kernels;
 pub mod layout;
 pub mod lowering;
 pub mod pack;
