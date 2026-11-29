@@ -131,10 +131,10 @@ impl Run<'_> {
         norm: HcNormSpec,
         project: HcProjectSpec,
         gates: HcGatesSpec,
-        rmsnorm: &Elemwise,
+        rmsnorm: &poem_ir::RmsnormMatch,
     ) -> Result<(), kernels_cuda::Error> {
         if gates.comb
-            && let Elemwise::Rmsnorm {
+            && let poem_ir::RmsnormMatch {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
@@ -199,7 +199,7 @@ impl Run<'_> {
         norm: HcNormSpec,
         project: HcProjectSpec,
         gates: HcGatesSpec,
-        rmsnorm: &Elemwise,
+        rmsnorm: &poem_ir::RmsnormMatch,
     ) -> Result<(), kernels_cuda::Error> {
         self.pre_mix(norm, project, gates, rmsnorm)
     }
@@ -210,7 +210,7 @@ impl Run<'_> {
         norm: HcNormSpec,
         project: HcProjectSpec,
         gates: HcGatesSpec,
-        rmsnorm: &poem_ir::Elemwise,
+        rmsnorm: &poem_ir::RmsnormMatch,
     ) -> Result<(), kernels_cuda::Error> {
         // A prefill's rows: the one-pass projection, then the gates and the
         // norm apart, whose 16-byte forms stream a long fire faster than the
@@ -232,7 +232,7 @@ impl Run<'_> {
             // (`kernel.elemwise.norm_emit`).
             #[cfg(feature = "cuda")]
             if self.ctx().tuning().norm_emit()
-                && let poem_ir::Elemwise::Rmsnorm {
+                && let poem_ir::RmsnormMatch {
                     x,
                     weight: NormWeight::Scale(weight),
                     eps,
@@ -254,11 +254,11 @@ impl Run<'_> {
                 }
                 self.drop_held();
             }
-            return self.elemwise(rmsnorm);
+            return self.rmsnorm_op(rmsnorm);
         }
         if self.ctx().tuning().hc_tile()
             && gates.comb
-            && let poem_ir::Elemwise::Rmsnorm {
+            && let poem_ir::RmsnormMatch {
                 weight: NormWeight::Scale(weight),
                 eps,
                 y,
@@ -312,7 +312,7 @@ impl Run<'_> {
             &mut self.tensor(project.mixes),
         )?;
         self.hc_gates_op(gates)?;
-        self.elemwise(rmsnorm)
+        self.rmsnorm_op(rmsnorm)
     }
 
     /// AttnRes's blend and the norm of its row: in one pass where the
@@ -321,9 +321,9 @@ impl Run<'_> {
     pub(super) fn res_blend_rmsnorm(
         &mut self,
         blend: &poem_ir::ResBlendMatch,
-        norm: &Elemwise,
+        norm: &poem_ir::RmsnormMatch,
     ) -> Result<(), kernels_cuda::Error> {
-        if let Elemwise::Rmsnorm {
+        if let poem_ir::RmsnormMatch {
             weight: NormWeight::Scale(weight),
             eps,
             y,
@@ -349,7 +349,7 @@ impl Run<'_> {
             }
         }
         self.res_blend_op(blend)?;
-        self.elemwise(norm)
+        self.rmsnorm_op(norm)
     }
 
     pub(super) fn hc_gates_op(&mut self, g: HcGatesSpec) -> Result<(), kernels_cuda::Error> {
@@ -373,9 +373,9 @@ impl Run<'_> {
     pub(super) fn hc_gates_norm(
         &mut self,
         gates: HcGatesSpec,
-        norm: &Elemwise,
+        norm: &poem_ir::RmsnormMatch,
     ) -> Result<(), kernels_cuda::Error> {
-        let Elemwise::Rmsnorm {
+        let poem_ir::RmsnormMatch {
             weight: NormWeight::Scale(weight),
             eps,
             y,
@@ -384,7 +384,7 @@ impl Run<'_> {
         } = norm
         else {
             self.hc_gates_op(gates)?;
-            return self.elemwise(norm);
+            return self.rmsnorm_op(norm);
         };
         if gates.comb && self.ctx().tuning().hc_tile() {
             let landed = kernels_cuda::elemwise::hc::gates_norm(
@@ -410,7 +410,7 @@ impl Run<'_> {
             }
         }
         self.hc_gates_op(gates)?;
-        self.elemwise(norm)
+        self.rmsnorm_op(norm)
     }
 
     /// A stream norm and the mix projection over it: one pass where the profile's

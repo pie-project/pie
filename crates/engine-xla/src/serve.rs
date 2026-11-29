@@ -4735,19 +4735,26 @@ impl Shell {
     /// The values a trace's unweighted per-head rms norms read, with their head
     /// widths.
     fn head_norms(trace: &Trace) -> Vec<(ValueId, u32)> {
-        trace
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.op {
-                poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < trace.nodes.len() {
+            if let Some((
+                len,
+                poem_ir::RmsnormMatch {
                     x,
                     weight: poem_ir::NormWeight::None,
                     axis: poem_ir::NormAxis::Head(d),
                     ..
-                }) => Some((*x, *d)),
-                _ => None,
-            })
-            .collect()
+                },
+            )) = poem_ir::decode_rmsnorm_ops_prefix(&trace.nodes[i..])
+            {
+                out.push((x, d));
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 
     /// The program text of one fire's walk, and the values it probes.

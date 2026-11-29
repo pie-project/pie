@@ -702,7 +702,7 @@ mod tests {
         let double = p.bodies[p.stages[1].sides[0].body].clone();
         assert_eq!(
             form(&double),
-            "Rr13 I1 Rr1 I2 Rr5 Cr Mr1 Rc4 Cc X3 B X2 Mc1 I1 Rr1 I1 Rr17 I1 Rr1 I2 Rr5 Cr Mr1 Rc5 Cc Mc1 I1 Rr1 I1 Rr4"
+            "Rr13 I1 Rr1 I2 Rr5 Cr Mr1 Rc24 Cc X3 B X2 Mc1 I1 Rr1 I1 Rr17 I1 Rr1 I2 Rr5 Cr Mr1 Rc5 Cc Mc1 I1 Rr1 I1 Rr4"
         );
         assert_eq!(
             double.mixers().next(),
@@ -716,7 +716,7 @@ mod tests {
         let single = &p.bodies[p.stages[3].sides[0].body];
         assert_eq!(
             form(single),
-            "Rr13 I1 Rr1 I2 Rr5 Cr Mr1 Rc4 Cc X3 B X2 Mc1 Rc5 Cc Mc1 Rr4 I1 Rr1 I1 Rr4"
+            "Rr13 I1 Rr1 I2 Rr5 Cr Mr1 Rc24 Cc X3 B X2 Mc1 Rc5 Cc Mc1 Rr4 I1 Rr1 I1 Rr4"
         );
         assert_eq!(
             form(&p.bodies[p.stages[5].sides[0].body]),

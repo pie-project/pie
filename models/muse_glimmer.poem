@@ -3,6 +3,7 @@
 
 load("//pie/codec.poem", "mapped")
 load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_plus_one")
 
 ATEM = template("atem")
 
@@ -164,7 +165,7 @@ def forward(m, inputs):
     windows = [m.window, None]
     positions = inputs.positions()
 
-    y = ops.elemwise.rmsnorm_no_scale(
+    y = rmsnorm_no_scale(
         ops.gather.embed(inputs.tokens(), m.embed, m.vocab),
         m.hidden,
         m.norm_eps,
@@ -174,12 +175,12 @@ def forward(m, inputs):
     def block(l, w, y):
         reading = FULL if w.full else WINDOWED
         win = windows[reading]
-        normed = ops.elemwise.rmsnorm_plus_one(y, w.attn_norm, w.attn_norm_eps)
+        normed = rmsnorm_plus_one(y, w.attn_norm, w.attn_norm_eps)
         pages = inputs.kv(w.kv)
 
         q, k, v = ops.linear.matmul(normed, w.q), ops.linear.matmul(normed, w.k), ops.linear.matmul(normed, w.v)
-        q = ops.elemwise.rmsnorm_no_scale(q, d, m.norm_eps)
-        k = ops.elemwise.rmsnorm_no_scale(k, d, m.norm_eps)
+        q = rmsnorm_no_scale(q, d, m.norm_eps)
+        k = rmsnorm_no_scale(k, d, m.norm_eps)
         if not w.full:
             q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
@@ -192,19 +193,19 @@ def forward(m, inputs):
         o = corrected(normed, o, w, routes)
 
         y = ops.elemwise.residual_add(
-            ops.elemwise.rmsnorm_plus_one(o, w.post_attn_norm, w.post_attn_norm_eps),
+            rmsnorm_plus_one(o, w.post_attn_norm, w.post_attn_norm_eps),
             y,
         )
-        mlp_in = ops.elemwise.rmsnorm_plus_one(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
+        mlp_in = rmsnorm_plus_one(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
         gate, up = ops.linear.matmul(mlp_in, w.mlp.gate), ops.linear.matmul(mlp_in, w.mlp.up)
         act = ops.linear.glu(gate, gating.swiglu(), up = up)
         f = ops.linear.matmul(act, w.down)
         return ops.elemwise.residual_add(
-            ops.elemwise.rmsnorm_plus_one(f, w.post_ffw_norm, w.post_ffw_norm_eps),
+            rmsnorm_plus_one(f, w.post_ffw_norm, w.post_ffw_norm_eps),
             y,
         )
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps) * m.output_multiplier
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps) * m.output_multiplier
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.attn.logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))

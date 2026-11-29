@@ -3,6 +3,7 @@
 # by, routed experts beside a gated shared one, and a draft head's attention.
 
 load("//lib/reads.poem", "flattened")
+load("//lib/norm.poem", "rmsnorm_per_head_plus_one")
 
 SMALL = struct(depth = 12, hidden = 768, heads = 12, inter = 3072)
 
@@ -208,8 +209,8 @@ def draft_attn(x, inputs, plan, a, head_dim, kv_heads, rope, append = True):
     q, gate = ops.gather.split_q_gate(ops.linear.matmul(x, a.qg_proj), d)
     k = ops.linear.matmul(x, a.k_proj)
     v = ops.linear.matmul(x, a.v_proj)
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
-    k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
+    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
+    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
     q, k = rope(q, k)
     if append:
         ops.attn.kv_append(k, v, pages, write_page, write_offset)

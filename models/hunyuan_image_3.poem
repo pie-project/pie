@@ -7,6 +7,7 @@
 
 load("//lib/dit.poem", "biased", "linear", "run_linear")
 load("//lib/vae.poem", "group_norm", "read_conv", "read_group_norm")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 STOP = ["<|endoftext|>", "</answer>"]
 LINES = template("lines", stop = STOP, bos = "<|startoftext|>", eos = "<|endoftext|>")
@@ -331,11 +332,11 @@ def trunk(all, den, m):
     rope_dims = [hd // 2, hd // 2, 0, 0]
 
     def block(l, w, y):
-        n = ops.elemwise.rmsnorm(y, w.attn_norm, NORM_EPS)
+        n = rmsnorm(y, w.attn_norm, NORM_EPS)
         q, k, v = ops.gather.split_qkv(ops.linear.matmul(n, w.qkv), m.q_width, m.kv_width)
         turn = lambda x: ops.elemwise.rope_axes(x, positions, rope_dims, [ROPE_THETA] * 4, "split", hd, hd)
-        q = ops.elemwise.rmsnorm_per_head(turn(q), w.q_norm, hd, NORM_EPS)
-        k = ops.elemwise.rmsnorm_per_head(turn(k), w.k_norm, hd, NORM_EPS)
+        q = rmsnorm_per_head(turn(q), w.q_norm, hd, NORM_EPS)
+        k = rmsnorm_per_head(turn(k), w.k_norm, hd, NORM_EPS)
 
         pages = all.kv(w.kv)
         ops.attn.kv_append(k, v, pages, all.write_page(w.kv), all.write_offset(w.kv))
@@ -352,7 +353,7 @@ def trunk(all, den, m):
         else:
             y = ops.elemwise.residual_add(o, y)
 
-        n = ops.elemwise.rmsnorm(y, w.mlp_norm, NORM_EPS)
+        n = rmsnorm(y, w.mlp_norm, NORM_EPS)
         return ops.elemwise.residual_add(moe(n, w, m), y)
 
     y = all.fold_layers(m.layers, y, block)
@@ -360,7 +361,7 @@ def trunk(all, den, m):
     canvas, text = y.on(on_canvas()), y.on(~on_canvas())
     output("hidden", canvas)
     text_in = all.on(~on_canvas())
-    x = ops.elemwise.rmsnorm(text, m.final_norm, NORM_EPS)
+    x = rmsnorm(text, m.final_norm, NORM_EPS)
     x = ops.gather.gather_rows(x, text_in.readout_rows())
     logits = ops.linear.lm_head(x, m.head)
     output("logits", logits)

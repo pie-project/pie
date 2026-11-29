@@ -637,15 +637,18 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
     assert_eq!(ops(&fused), ["fused.norm_rope", "elemwise.act"]);
     let slice = fused.first_cover_nodes();
     assert!(matches!(
-        slice[0].op,
-        poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
-            weight: poem_ir::NormWeight::None,
-            axis: poem_ir::NormAxis::Head(512),
-            ..
-        })
+        poem_ir::decode_rmsnorm_ops_prefix(slice),
+        Some((
+            10,
+            poem_ir::RmsnormMatch {
+                weight: poem_ir::NormWeight::None,
+                axis: poem_ir::NormAxis::Head(512),
+                ..
+            }
+        ))
     ));
     assert!(matches!(
-        slice[1].op,
+        slice[10].op,
         poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope {
             turn: Turn::Last {
                 interleaved: true,
@@ -701,10 +704,9 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
         .0;
         elemwise::silu(&k);
     });
-    assert_eq!(
-        ops(&fuse(wide, &kernels)),
-        ["elemwise.rmsnorm", "elemwise.rope", "elemwise.act"]
-    );
+    let wide_ops = ops(&fuse(wide, &kernels));
+    assert!(!wide_ops.iter().any(|o| o == "fused.norm_rope"));
+    assert_eq!(&wide_ops[wide_ops.len() - 2..], ["elemwise.rope", "elemwise.act"]);
 }
 
 #[test]

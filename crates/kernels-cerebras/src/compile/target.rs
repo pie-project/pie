@@ -282,20 +282,19 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             Operation::Linear(Linear::MoeRoute { experts, top_k, .. }) => {
                 y.moe = Some((*experts, *top_k));
             }
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                weight,
-                axis,
-                eps: e,
-                ..
-            }) => {
-                eps.get_or_insert(*e);
-                match axis {
-                    NormAxis::Row => {
-                        y.row_norms += 1;
-                        y.plus_one |= matches!(weight, NormWeight::PlusOne(_));
+            Operation::Elemwise(Elemwise::Cast { .. }) => {
+                if let Some((_, m)) =
+                    poem_ir::decode_rmsnorm_prefix(&trace.nodes[at..], &trace.values)
+                {
+                    eps.get_or_insert(m.eps);
+                    match m.axis {
+                        NormAxis::Row => {
+                            y.row_norms += 1;
+                            y.plus_one |= matches!(m.weight, NormWeight::PlusOne(_));
+                        }
+                        NormAxis::Head(_) => y.head_norm = true,
+                        NormAxis::Group(_) => {}
                     }
-                    NormAxis::Head(_) => y.head_norm = true,
-                    NormAxis::Group(_) => {}
                 }
             }
             Operation::Elemwise(Elemwise::Unary {

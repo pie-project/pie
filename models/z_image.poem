@@ -5,6 +5,7 @@ load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "attend", "biased", "chunks", "linear", "run_linear")
 load("//lib/qwen3_encoder.poem", "QWEN3_4B", "encoder", "qwen3_encode", "te_read")
 load("//lib/vae.poem", "flux_vae", "vae_decode", "vae_encode", "vae_read")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -300,7 +301,7 @@ def padded_caption(arm, dit):
 def refine(ctx, m, positions, pad):
     d, dit = m.dims, m.dit
     c = ctx.input("context", dtype.bf16, "row", d.cap_width, rows = CAPTION_ROWS)
-    c = ops.elemwise.rmsnorm(c, dit.cap_norm, NORM_EPS)
+    c = rmsnorm(c, dit.cap_norm, NORM_EPS)
     c = run_linear(dit.cap_embed, c)
     c = ops.elemwise.modulate(c, ops.linear.matmul(pad, dit.cap_pad_mod), None, "scale_shift")
     geom = struct(positions = positions, perm = ctx.row_permutation(), csr = ctx.lane_indptr(), mask = unmasked())
@@ -389,7 +390,7 @@ def denoise(arm, m):
             return x
         mods = adaln(run_linear(b.ada, temb_img), d.dim)
         if l == 0 and tap in ["normed0", "scaled0"]:
-            h = ops.elemwise.rmsnorm(x, b.attn_norm1, NORM_EPS)
+            h = rmsnorm(x, b.attn_norm1, NORM_EPS)
             if tap == "scaled0":
                 h = ops.elemwise.modulate(h, mods.scale_msa, img_lanes, "scale")
             return stop(h)
@@ -444,14 +445,14 @@ def run_block(x, b, mods, m, g, tap):
         if tap == name:
             hit[0] = v
 
-    h = ops.elemwise.rmsnorm(x, b.attn_norm1, NORM_EPS)
+    h = rmsnorm(x, b.attn_norm1, NORM_EPS)
     if mods != None:
         h = ops.elemwise.modulate(h, mods[0].scale_msa, mods[1], "scale")
     q, k, v = ops.linear.matmul(h, b.attn.q), ops.linear.matmul(h, b.attn.k), ops.linear.matmul(h, b.attn.v)
 
     def turn(x, gain):
         return ops.elemwise.rope_axes(
-            ops.elemwise.rmsnorm_per_head(x, gain, hd, NORM_EPS),
+            rmsnorm_per_head(x, gain, hd, NORM_EPS),
             g.positions,
             d.rope_dims,
             [ROPE_THETA] * 4,
@@ -469,7 +470,7 @@ def run_block(x, b, mods, m, g, tap):
     at("b0.attn", o)
     o = ops.linear.matmul(o, b.attn.out)
     at("b0.out", o)
-    o = ops.elemwise.rmsnorm(o, b.attn_norm2, NORM_EPS)
+    o = rmsnorm(o, b.attn_norm2, NORM_EPS)
     at("b0.norm2", o)
     if mods != None:
         x = ops.elemwise.gated_residual_add(x, mods[0].gate_msa, o, mods[1])
@@ -477,13 +478,13 @@ def run_block(x, b, mods, m, g, tap):
         x = ops.elemwise.residual_add(o, x)
     at("b0.res1", x)
 
-    h = ops.elemwise.rmsnorm(x, b.ffn_norm1, NORM_EPS)
+    h = rmsnorm(x, b.ffn_norm1, NORM_EPS)
     if mods != None:
         h = ops.elemwise.modulate(h, mods[0].scale_mlp, mods[1], "scale")
     gate, up = ops.linear.matmul(h, b.mlp.gate), ops.linear.matmul(h, b.mlp.up)
     f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), b.mlp.down)
     at("b0.ffn", f)
-    f = ops.elemwise.rmsnorm(f, b.ffn_norm2, NORM_EPS)
+    f = rmsnorm(f, b.ffn_norm2, NORM_EPS)
     at("b0.ffn_norm2", f)
     if mods != None:
         out = ops.elemwise.gated_residual_add(x, mods[0].gate_mlp, f, mods[1])

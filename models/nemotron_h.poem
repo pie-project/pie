@@ -8,6 +8,7 @@
 # and its six-layer miniature.
 
 load("//pie/codec.poem", read_weight = "weight", released = "bank")
+load("//lib/norm.poem", "rmsnorm")
 
 STOP = ["<|im_end|>"]
 CHATML = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", stop = STOP)
@@ -433,7 +434,7 @@ def forward(m, inputs):
     y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
 
     def block(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.norm, m.eps)
+        x = rmsnorm(y, w.norm, m.eps)
         if w.mamba != None:
             o = mamba(x, inputs, m, w.mamba)
         elif w.attn != None:
@@ -443,7 +444,7 @@ def forward(m, inputs):
         return ops.elemwise.residual_add(o, y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
+    x = rmsnorm(y, m.final_norm, m.eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 

@@ -2,6 +2,7 @@
 # miniature; and Flash's first six layers with every expert kept.
 
 load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/norm.poem", "rmsnorm")
 
 MIMO = template("mimo")
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>", "<think>", "</think>"]])
@@ -370,7 +371,7 @@ def forward(m, inputs):
         kv_heads = at.kv_heads
         pages = inputs.kv(at.kv)
 
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, w.attn_norm_eps)
+        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
         packed = ops.linear.matmul(x, at.qkv)
         if m.unpadded:
             q, k, v = ops.gather.split_qkv_padded(packed, m.q_heads, kv_heads, m.qk_head_dim, m.v_head_dim, d)
@@ -392,12 +393,12 @@ def forward(m, inputs):
         o = corrected(x, o, w, routes)
         y = ops.elemwise.residual_add(o, y)
 
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
         return ops.elemwise.residual_add(mlp(x, w.mlp), y)
 
     y = inputs.fold_layers(m.layers, y, block)
 
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 

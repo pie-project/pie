@@ -5,6 +5,7 @@
 load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "linear", "reordered", "run_linear")
 load("//lib/qwen3_encoder.poem", "encoder", "qwen3_encode", "te_read")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -288,7 +289,7 @@ def run_attention(x, a, m, g, positions):
     inner = m.dims.heads * hd
 
     def norm(x, gain):
-        x = ops.elemwise.rmsnorm_per_head(x, gain, hd, NORM_EPS)
+        x = rmsnorm_per_head(x, gain, hd, NORM_EPS)
         if positions == None:
             return x
         return ops.elemwise.rope_axes(x, positions, m.rope_dims, [ROPE_THETA] * 4, "neox", m.rotary_dim, hd)
@@ -308,12 +309,12 @@ def refine(arm, m):
     geom = struct(perm = arm.row_permutation(), csr = arm.lane_indptr(), mask = unmasked())
 
     def block(l, b, x):
-        h = ops.elemwise.rmsnorm(x, b.norm1, NORM_EPS)
+        h = rmsnorm(x, b.norm1, NORM_EPS)
         x = ops.elemwise.residual_add(run_attention(h, b.attn, m, geom, None), x)
-        h = ops.elemwise.rmsnorm(x, b.norm2, NORM_EPS)
+        h = rmsnorm(x, b.norm2, NORM_EPS)
         return ops.elemwise.residual_add(run_mlp(h, b.mlp, d), x)
 
-    return ops.elemwise.rmsnorm(arm.fold_layers(m.dit.refine, x, block), m.dit.refine_norm, NORM_EPS)
+    return rmsnorm(arm.fold_layers(m.dit.refine, x, block), m.dit.refine_norm, NORM_EPS)
 
 def column(v, slot, total):
     tail = v if slot == 0 else ops.gather.split_rows(v, slot)[1]
@@ -429,15 +430,15 @@ def denoise(arm, m):
     def block(l, b, x):
         mods = merge([run_linear(b.adaln[MODALITY[s.stream]], s.stemb) for s in sides])
         attn_ss, attn_gate, mlp_ss, mlp_gate = chunks(mods, [2 * d.dim, d.dim, 2 * d.dim, d.dim])
-        h = ops.elemwise.modulate(ops.elemwise.rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
+        h = ops.elemwise.modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
         x = ops.elemwise.gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
-        h = ops.elemwise.modulate(ops.elemwise.rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
+        h = ops.elemwise.modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
         return ops.elemwise.gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
 
     x = arm.fold_layers(dit.blocks, x, block)
 
     final_mod = merge([run_linear(dit.final_adaln, s.stemb) for s in sides])
-    h = ops.elemwise.modulate(ops.elemwise.rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")
+    h = ops.elemwise.modulate(rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")
     rest = h.on(~switch_is("stream", "context"))
     h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
     h_audio = rest.on(switch_is("stream", "audio"))

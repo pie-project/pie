@@ -201,20 +201,24 @@ mod tests {
     fn profiles_uncovered_runs_and_drops_them_once_covered() {
         let mut trace = trace_hybrid("profile_test", &TwoLayerElemwise, Platform::Cuda);
         // Tag layers 0 and 1 so each layer's [silu, rmsnorm] forms an identical hotspot.
-        trace.nodes[0].layer = Some(0);
-        trace.nodes[1].layer = Some(0);
-        trace.nodes[2].layer = Some(1);
-        trace.nodes[3].layer = Some(1);
+        let half = trace.nodes.len() / 2;
+        for (i, n) in trace.nodes.iter_mut().enumerate() {
+            n.layer = Some(if i < half { 0 } else { 1 });
+        }
 
         let before = profile_uncovered(&trace, 2);
         assert_eq!(before.len(), 1);
-        assert_eq!(before[0].op_names, ["elemwise.act", "elemwise.rmsnorm"]);
-        assert_eq!(before[0].occurrences, vec![0..2, 2..4]);
-        assert_eq!(before[0].total_ops(), 4);
+        assert_eq!(before[0].op_names[0], "elemwise.act");
+        assert_eq!(before[0].op_names.len(), half);
+        assert_eq!(
+            before[0].occurrences,
+            vec![0..(half as u32), (half as u32)..((2 * half) as u32)]
+        );
+        assert_eq!(before[0].total_ops(), 2 * half);
 
         // Attach a Cover over layer 0 -> only layer 1 remains uncovered.
         trace.covers.push(Cover {
-            span: 0..2,
+            span: 0..(half as u32),
             children: vec![],
             ins: vec![],
             outs: vec![],
@@ -231,6 +235,6 @@ mod tests {
 
         let after = profile_uncovered(&trace, 2);
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].occurrences, vec![2..4]);
+        assert_eq!(after[0].occurrences, vec![(half as u32)..((2 * half) as u32)]);
     }
 }

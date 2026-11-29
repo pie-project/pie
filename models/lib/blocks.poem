@@ -3,6 +3,8 @@
 # `kv_heads`, `head_dim`, `theta`, `sm_scale`, `eps`); `w` a layer's
 # weights under their usual names.
 
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+
 def attention(x, inputs, m, w, positions, rotary_dim = None, scaling = None, qk_norm = None, biased = False):
     """Grouped-query attention over `w.kv`, the layer's per-token keys and
     values state, out through `w.o`. `biased` adds `w.q_bias`,
@@ -15,11 +17,11 @@ def attention(x, inputs, m, w, positions, rotary_dim = None, scaling = None, qk_
     if biased:
         q, k, v = ops.elemwise.add_bias(w.q_bias, q), ops.elemwise.add_bias(w.k_bias, k), ops.elemwise.add_bias(w.v_bias, v)
     if qk_norm == "head":
-        q = ops.elemwise.rmsnorm_per_head(q, w.q_norm, d, m.eps)
-        k = ops.elemwise.rmsnorm_per_head(k, w.k_norm, d, m.eps)
+        q = rmsnorm_per_head(q, w.q_norm, d, m.eps)
+        k = rmsnorm_per_head(k, w.k_norm, d, m.eps)
     elif qk_norm == "width":
-        q = ops.elemwise.rmsnorm(q, w.q_norm, m.eps)
-        k = ops.elemwise.rmsnorm(k, w.k_norm, m.eps)
+        q = rmsnorm(q, w.q_norm, m.eps)
+        k = rmsnorm(k, w.k_norm, m.eps)
     rotation = rotary.full() if rotary_dim == None else rotary.partial(rotary_dim)
     q, k = ops.elemwise.rope(q, positions, d, m.theta, rotation, k = k, scaling = scaling)
     ops.attn.kv_append(k, v, w.kv)

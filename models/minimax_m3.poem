@@ -2,6 +2,7 @@
 # of it: three dense layers and three sparse.
 
 load("//pie/codec.poem", "bank", "kept", "land", "nvfp4_packed_bank", "nvfp4_packed_widened", read_weight = "weight")
+load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
 
 MINIMAX = template("minimax")
 TOKENIZER = tokenizer(markers = [["[e~[", "]~b]", "]~!b[", "]<]minimax[>[", "<mm:think>", "</mm:think>"]])
@@ -288,15 +289,15 @@ def forward(m, inputs):
     y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
 
     def block(l, w, y):
-        x = ops.elemwise.rmsnorm_plus_one(y, w.attn_norm, m.norm_eps)
+        x = rmsnorm_plus_one(y, w.attn_norm, m.norm_eps)
         o = attn_mixer(x, inputs, m, w.attn, w.indexer)
         y = ops.elemwise.residual_add(o, y)
-        x = ops.elemwise.rmsnorm_plus_one(y, w.mlp_norm, m.norm_eps)
+        x = rmsnorm_plus_one(y, w.mlp_norm, m.norm_eps)
         f = moe(x, w.mlp) if w.mlp != None else swiglu_oai(x, w.dense)
         return ops.elemwise.residual_add(f, y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm_plus_one(y, m.final_norm, m.norm_eps)
+    x = rmsnorm_plus_one(y, m.final_norm, m.norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 
@@ -326,8 +327,8 @@ def select_blocks(x, inputs, a, ix):
     positions = inputs.positions()
     q = ops.linear.matmul(x, ix.q_proj)
     k = ops.linear.matmul(x, ix.k_proj)
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, ix.q_norm, ix.head_dim, ix.norm_eps)
-    k = ops.elemwise.rmsnorm_per_head_plus_one(k, ix.k_norm, ix.head_dim, ix.norm_eps)
+    q = rmsnorm_per_head_plus_one(q, ix.q_norm, ix.head_dim, ix.norm_eps)
+    k = rmsnorm_per_head_plus_one(k, ix.k_norm, ix.head_dim, ix.norm_eps)
     q, k = ops.elemwise.rope(q, positions, ix.head_dim, a.theta, rotary.partial(a.rotary_dim), k = k)
     ops.attn.index_kv_append(k, keys, inputs.write_page(ix.keys), inputs.write_offset(ix.keys))
     return ops.attn.index_topk(q, None, keys, ix.heads, ix.head_dim, ix.top_k, ix.block, score = "block_max")
@@ -338,8 +339,8 @@ def attn_mixer(x, inputs, m, a, ix):
     q = ops.linear.matmul(x, a.q_proj)
     k = ops.linear.matmul(x, a.k_proj)
     v = ops.linear.matmul(x, a.v_proj)
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, a.q_norm, d, a.norm_eps)
-    k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, d, a.norm_eps)
+    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.norm_eps)
+    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.norm_eps)
     q, k = ops.elemwise.rope(q, inputs.positions(), d, a.theta, rotary.partial(a.rotary_dim), k = k)
     ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
 

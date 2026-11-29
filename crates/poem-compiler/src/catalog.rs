@@ -362,8 +362,41 @@ impl Catalog {
     pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
         self.splits
             .get_or_init(|| {
-                self.split_candidates()
-                    .filter(|split| split.check(Platform::Cuda).is_ok())
+                let candidates: Vec<Deployment> = self.split_candidates().collect();
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(32)
+                    .min(candidates.len().max(1));
+                if threads <= 1 {
+                    return candidates
+                        .into_iter()
+                        .filter(|split| split.check(Platform::Cuda).is_ok())
+                        .collect();
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let kept_slots: Vec<std::sync::Mutex<Option<Deployment>>> = (0..candidates.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(split) = candidates.get(idx) else {
+                                    break;
+                                };
+                                if split.check(Platform::Cuda).is_ok() {
+                                    *kept_slots[idx].lock().expect("split slot") =
+                                        Some(split.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+                kept_slots
+                    .into_iter()
+                    .filter_map(|m| m.into_inner().expect("split slot"))
                     .collect()
             })
             .iter()

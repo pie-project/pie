@@ -12,6 +12,7 @@ load("//lib/qwen.poem", "SMALL", "MEDIUM", "LARGE", "PATCH", "MERGE", "tower", "
 load("//lib/reads.poem", "squeezed")
 load("//lib/rope.poem", "yarn")
 load("//lib/spoken.poem", "QWEN_STOP", "QWEN_VISION", "QWEN_AUDIO")
+load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
 
 # Qwen 3.5, 3.6 and 3.8 templates end a thinking request's prompt inside an open `<think>`.
 THINKING_CUE = "<think>\n"
@@ -1127,7 +1128,7 @@ def forward(m, inputs):
 
     def block(l, w, carried):
         y, fused = carried
-        x = ops.elemwise.rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
+        x = rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
         if w.attn != None:
             o = attn_mixer(x, inputs, m, trunk_inputs, w.attn)
         else:
@@ -1135,7 +1136,7 @@ def forward(m, inputs):
         o = corrected(x, o, w, routes)
         y = ops.elemwise.residual_add(o, y)
 
-        x = ops.elemwise.rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
         y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
         if dr != None:
             fused = tap(dr, l, y, fused)
@@ -1143,7 +1144,7 @@ def forward(m, inputs):
 
     y, fused = inputs.fold_layers(m.layers, (y, None), block)
 
-    x = ops.elemwise.rmsnorm_plus_one(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm_plus_one(y, m.final_norm, m.final_norm_eps)
     head = m.embed if m.head == None else m.head
     hb = None
     if dr != None:
@@ -1176,21 +1177,21 @@ def draft(m, inputs, x, logits, head):
     e = ops.gather.embed(chosen, m.embed, m.vocab)
     if mtp.pre_fc != None:
         pre = mtp.pre_fc
-        e = ops.elemwise.rmsnorm_plus_one(e, pre.embedding, pre.eps)
-        hidden = ops.elemwise.rmsnorm_plus_one(hidden, pre.hidden, pre.eps)
+        e = rmsnorm_plus_one(e, pre.embedding, pre.eps)
+        hidden = rmsnorm_plus_one(hidden, pre.hidden, pre.eps)
     dy = ops.elemwise.residual_add(ops.linear.matmul(e, mtp.fc_embed), ops.linear.matmul(hidden, mtp.fc_hidden))
 
-    nx = ops.elemwise.rmsnorm_plus_one(dy, mtp.mixer_norm, mtp.mixer_norm_eps)
+    nx = rmsnorm_plus_one(dy, mtp.mixer_norm, mtp.mixer_norm_eps)
     a = mtp.attn
     o = draft_attn(nx, input_draft, plan, a, m.head_dim, m.kv_heads, lambda q, k: rope(q, k, dpos, False, a.rotary_dim, m.head_dim, a.theta, rope_scaling(m.rope)))
     dy = ops.elemwise.residual_add(o, dy)
 
-    nx = ops.elemwise.rmsnorm_plus_one(dy, mtp.mlp_norm, mtp.mlp_norm_eps)
+    nx = rmsnorm_plus_one(dy, mtp.mlp_norm, mtp.mlp_norm_eps)
     gate, up = ops.linear.matmul(nx, mtp.mlp.gate), ops.linear.matmul(nx, mtp.mlp.up)
     f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), mtp.mlp.down)
     dy = ops.elemwise.residual_add(f, dy)
 
-    read = ops.elemwise.rmsnorm_plus_one(dy, mtp.norm, mtp.norm_eps) if mtp.norm != None else dy
+    read = rmsnorm_plus_one(dy, mtp.norm, mtp.norm_eps) if mtp.norm != None else dy
     proposal = ops.linear.lm_head(read, head)
     output("mtp.logits", proposal)
     output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
@@ -1214,8 +1215,8 @@ def attn_mixer(x, inputs, m, lanes, a):
     q, gate = ops.gather.split_q_gate(ops.linear.matmul(x, a.qg_proj), d)
     k = ops.linear.matmul(x, a.k_proj)
     v = ops.linear.matmul(x, a.v_proj)
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
-    k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
+    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
+    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
     q, k = rotate(q, k, inputs, m, a)
     # KV rotation: K and V are cached turned by a Hadamard, Q turned to keep
     # the scores, and the output turned back once more.
@@ -1246,7 +1247,7 @@ def gdn_mixer(x, inputs, g):
         core = gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
         # The gated norm inside the arm: a backend may land the walk's
         # output narrower for it.
-        return ops.elemwise.rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
+        return rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
 
     o = mix_lanes([qkv, z, ba], run_gdn)
     return ops.linear.matmul(o, g.out_proj)

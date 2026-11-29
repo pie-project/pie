@@ -350,22 +350,12 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
                 .filter(|node| poem_ir::Operands::name(&node.op) == op)
                 .count()
         };
-        let shared = count(&split, "elemwise.rmsnorm_by");
-        assert!(shared >= 4, "{row}: {shared} norms over a split row");
-        assert_eq!(count(&split, "elemwise.sum_squares"), shared, "{row}");
-        // Every op but the collectives, a split row's norm read as the norm
-        // it stands for.
+        let reduces = count(&split, "collective.all_reduce");
+        assert!(reduces >= 4, "{row}: {reduces} all-reduces over split rows");
         let ops = |trace: &poem_ir::Trace| {
             let mut names: Vec<&str> = (trace.nodes.iter())
                 .map(|node| poem_ir::Operands::name(&node.op))
-                .filter(|n| !n.starts_with("collective.") && *n != "elemwise.sum_squares")
-                .map(|n| {
-                    if n == "elemwise.rmsnorm_by" {
-                        "elemwise.rmsnorm"
-                    } else {
-                        n
-                    }
-                })
+                .filter(|n| !n.starts_with("collective."))
                 .collect();
             names.sort_unstable();
             names
@@ -447,14 +437,7 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
         let ops = |trace: &poem_ir::Trace| {
             let mut names: Vec<&str> = (trace.nodes.iter())
                 .map(|node| poem_ir::Operands::name(&node.op))
-                .filter(|n| !n.starts_with("collective.") && *n != "elemwise.sum_squares")
-                .map(|n| {
-                    if n == "elemwise.rmsnorm_by" {
-                        "elemwise.rmsnorm"
-                    } else {
-                        n
-                    }
-                })
+                .filter(|n| !n.starts_with("collective."))
                 .collect();
             names.sort_unstable();
             names

@@ -22,7 +22,7 @@ pub struct RopeFreqs {
     pub mscale: f32,
 }
 
-/// What an [`Elemwise::Rmsnorm`] scales its normed rows by.
+/// What an RMSNorm scales its normed rows by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NormWeight {
     /// Unscaled.
@@ -33,16 +33,7 @@ pub enum NormWeight {
     PlusOne(ValueId),
 }
 
-impl crate::operands::Slot for NormWeight {
-    fn each(&self, f: &mut dyn FnMut(ValueId)) {
-        match self {
-            NormWeight::None => {}
-            NormWeight::Scale(w) | NormWeight::PlusOne(w) => f(*w),
-        }
-    }
-}
-
-/// The runs of a row an [`Elemwise::Rmsnorm`] norms on their own.
+/// The runs of a row an RMSNorm norms on their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormAxis {
     /// The whole row.
@@ -56,40 +47,6 @@ pub enum NormAxis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "elemwise")]
 pub enum Elemwise {
-    /// `x / rms(x)` over each `axis` run, times `weight`.
-    Rmsnorm {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: NormWeight,
-        axis: NormAxis,
-        eps: f32,
-        #[output]
-        y: ValueId,
-    },
-    /// Each row's sum of squares, f32, one a row: a rank's term of the sum a
-    /// row norm takes over a row the ranks split.
-    SumSquares {
-        #[input]
-        x: ValueId,
-        #[output(F32)]
-        ss: ValueId,
-    },
-    /// `x / sqrt(ss / width + eps)`, times `weight`: a row norm whose sum
-    /// of squares `ss` (f32, one a row) is stated, over a row `width` wide
-    /// whole of which `x` is a share.
-    RmsnormBy {
-        #[input]
-        x: ValueId,
-        #[input(F32)]
-        ss: ValueId,
-        #[input]
-        weight: NormWeight,
-        width: u32,
-        eps: f32,
-        #[output]
-        y: ValueId,
-    },
     /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
     /// device scalar `s`, or 1.
     Act {
@@ -638,6 +595,167 @@ pub fn decode_layernorm(nodes: &[crate::Node]) -> Option<LayernormMatch> {
     (len == nodes.len()).then_some(m)
 }
 
+/// Decoded pure-math `rmsnorm` span (Row, Head, or Group; unweighted, Scale, or PlusOne).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RmsnormMatch {
+    pub x: ValueId,
+    pub weight: NormWeight,
+    pub axis: NormAxis,
+    pub eps: f32,
+    pub y: ValueId,
+}
+
+/// Decodes a pure-math `rmsnorm` prefix (10 nodes unweighted, 11 nodes Scale,
+/// 12 nodes PlusOne) without value types (maps `ReduceAxis::Head(d)` to
+/// `NormAxis::Head(d)`; use [`decode_rmsnorm_prefix`] to distinguish
+/// `NormAxis::Group(d)`).
+#[must_use]
+pub fn decode_rmsnorm_ops_prefix(nodes: &[crate::Node]) -> Option<(usize, RmsnormMatch)> {
+    use crate::Operation;
+    if nodes.len() < 10 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: r_axis, y: ss }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: normed }), .. },
+    ] = &nodes[0..9]
+    else {
+        return None;
+    };
+    let axis = match *r_axis {
+        ReduceAxis::Row => NormAxis::Row,
+        ReduceAxis::Head(d) => NormAxis::Head(d),
+        ReduceAxis::Stride(_) => return None,
+    };
+    if sqx != xf
+        || sqy != xf
+        || r0 != sq
+        || l0 != ss
+        || m0x != ss
+        || m0y != inv_w
+        || l1 != ms
+        || a0x != ms
+        || a0y != eps_v
+        || u0 != shifted
+        || m1x != xf
+        || m1y != r
+    {
+        return None;
+    }
+    if let Operation::Elemwise(Elemwise::Cast { x: c_in, y }) = &nodes[9].op
+        && c_in == normed
+    {
+        return Some((
+            10,
+            RmsnormMatch {
+                x: *x,
+                weight: NormWeight::None,
+                axis,
+                eps: *eps,
+                y: *y,
+            },
+        ));
+    }
+    if nodes.len() >= 11
+        && let Operation::Elemwise(Elemwise::Binary {
+            x: wmx,
+            y: w,
+            op: BinaryOp::Mul,
+            z: scaled,
+        }) = &nodes[9].op
+        && wmx == normed
+    {
+        if let Operation::Elemwise(Elemwise::Cast { x: c_in, y }) = &nodes[10].op
+            && c_in == scaled
+        {
+            return Some((
+                11,
+                RmsnormMatch {
+                    x: *x,
+                    weight: NormWeight::Scale(*w),
+                    axis,
+                    eps: *eps,
+                    y: *y,
+                },
+            ));
+        }
+        if nodes.len() >= 12
+            && let [
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: ax,
+                            y: ay,
+                            op: BinaryOp::Add,
+                            z: added,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                    ..
+                },
+            ] = &nodes[10..12]
+            && ax == normed
+            && ay == scaled
+            && c_in == added
+        {
+            return Some((
+                12,
+                RmsnormMatch {
+                    x: *x,
+                    weight: NormWeight::PlusOne(*w),
+                    axis,
+                    eps: *eps,
+                    y: *y,
+                },
+            ));
+        }
+    }
+    None
+}
+
+/// Decodes a pure-math `rmsnorm` prefix, distinguishing `NormAxis::Group(d)`
+/// (per-row weight wider than `d`) from `NormAxis::Head(d)` (per-head weight
+/// `d` wide) via `values`.
+#[must_use]
+pub fn decode_rmsnorm_prefix(
+    nodes: &[crate::Node],
+    values: &[crate::ValueDecl],
+) -> Option<(usize, RmsnormMatch)> {
+    let (len, mut m) = decode_rmsnorm_ops_prefix(nodes)?;
+    if let NormAxis::Head(d) = m.axis
+        && let NormWeight::Scale(w) | NormWeight::PlusOne(w) = m.weight
+        && let Some(crate::Ty::Tensor { shape, .. }) = values.get(w.0 as usize).map(|v| &v.ty)
+    {
+        let flat: Option<u64> = shape
+            .iter()
+            .map(|dim| match dim {
+                crate::Dim::Const(n) => Some(*n),
+                _ => None,
+            })
+            .try_fold(1u64, |acc, n| acc.checked_mul(n?));
+        if flat.is_some_and(|ww| ww > u64::from(d)) {
+            m.axis = NormAxis::Group(d);
+        }
+    }
+    Some((len, m))
+}
+
+/// Decodes an exact pure-math `rmsnorm` span.
+#[must_use]
+pub fn decode_rmsnorm(nodes: &[crate::Node], values: &[crate::ValueDecl]) -> Option<RmsnormMatch> {
+    let (len, m) = decode_rmsnorm_prefix(nodes, values)?;
+    (len == nodes.len()).then_some(m)
+}
+
 /// The trailing RMSNorm fused onto a pure-math `norm_gate` span.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormGateNext {
@@ -783,32 +901,28 @@ pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGate
         return None;
     }
 
-    let next = if let Some(crate::Node {
-        op:
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                x: nx,
-                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                axis: NormAxis::Row,
-                eps: next_eps,
-                y: z,
-            }),
-        ..
-    }) = nodes.get(i)
-        && *nx == y
+    let next = if let Some((
+        nlen,
+        RmsnormMatch {
+            x: nx,
+            weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+            axis: NormAxis::Row,
+            eps: next_eps,
+            y: z,
+        },
+    )) = decode_rmsnorm_ops_prefix(&nodes[i..])
+        && nx == y
     {
         let plus_one = matches!(
-            nodes[i].op,
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                weight: NormWeight::PlusOne(_),
-                ..
-            })
+            decode_rmsnorm_ops_prefix(&nodes[i..]),
+            Some((_, RmsnormMatch { weight: NormWeight::PlusOne(_), .. }))
         );
-        i += 1;
+        i += nlen;
         Some(NormGateNext {
-            weight: *w,
-            eps: *next_eps,
+            weight: w,
+            eps: next_eps,
             plus_one,
-            y: *z,
+            y: z,
         })
     } else {
         None

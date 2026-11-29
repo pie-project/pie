@@ -648,7 +648,7 @@ pub fn requires_device_resident(trace: &Trace, param: u32) -> bool {
 mod tests {
     use super::*;
     use crate::check::classes::resolve_classes;
-    use crate::ops::{Elemwise, NormAxis, NormWeight};
+    use crate::ops::Elemwise;
     use crate::trace::{Node, Output, Platform};
     use crate::value::{Dim, Dtype, RuntimeInput, Ty, ValueDecl};
 
@@ -694,13 +694,10 @@ mod tests {
                     guard: Guard::Always,
                     layer: Some(0),
                 },
-                // Node 1: Rmsnorm consumes v2 -> v3
+                // Node 1: Cast consumes v2 -> v3
                 Node {
-                    op: Elemwise::Rmsnorm {
+                    op: Elemwise::Cast {
                         x: ValueId(2),
-                        weight: NormWeight::None,
-                        axis: NormAxis::Row,
-                        eps: 1e-6,
                         y: ValueId(3),
                     }
                     .into(),

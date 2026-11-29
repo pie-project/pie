@@ -9,6 +9,7 @@ load("//lib/media.poem", "smart_resize")
 load("//lib/mla.poem", "named", "attend", "boundaries")
 load("//lib/mtp.poem", "draft")
 load("//lib/reads.poem", "product", "flattened")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 GLM = template("glm")
 TOKENIZER = tokenizer(
@@ -641,7 +642,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
     write_offset = inputs.write_offset(a.kv)
 
     q_a = ops.linear.matmul(x, a.q_a_proj)
-    q_a = ops.elemwise.rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
+    q_a = rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
     q_b = ops.linear.matmul(q_a, a.q_b_proj)
     kv_a = ops.linear.matmul(x, a.kv_a_proj)
 
@@ -685,7 +686,7 @@ def forward(m, inputs):
 
     def block(l, w, streams):
         x, post_mix, comb_mix = gate(streams, w.attn_mix, hy)
-        x = ops.elemwise.rmsnorm(x, w.mixer_norm, w.mixer_norm_eps)
+        x = rmsnorm(x, w.mixer_norm, w.mixer_norm_eps)
         if w.mixer_kind == "mla":
             o = mla_mixer(x, inputs, positions, m.act, w.mixer)
         else:
@@ -694,7 +695,7 @@ def forward(m, inputs):
         streams = ops.elemwise.hc_fold(o, streams, post_mix, comb_mix)
 
         x, post_mix, comb_mix = gate(streams, w.mlp_mix, hy)
-        x = ops.elemwise.rmsnorm(x, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(x, w.mlp_norm, w.mlp_norm_eps)
         following = m.layers[l + 1] if l + 1 < len(m.layers) else None
         # The next layer's predicted experts, where the backend streams them.
         hint = predict_next(streams, following, hy) if inputs.route_hints() else None
@@ -705,7 +706,7 @@ def forward(m, inputs):
 
     y = summed(streams, m.hidden, hy.streams)
     y = ops.gather.gather_rows(y, inputs.readout_rows())
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     logits = ops.linear.lm_head(x, m.head)
 
     if m.mtp != None:
@@ -714,10 +715,10 @@ def forward(m, inputs):
 
 def draft_layer(m, fused, drafted, positions):
     mtp = m.mtp
-    x = ops.elemwise.rmsnorm(fused, mtp.mixer_norm, mtp.mixer_norm_eps)
+    x = rmsnorm(fused, mtp.mixer_norm, mtp.mixer_norm_eps)
     o = mla_mixer(x, drafted, positions, m.act, mtp.attn, prefill_only = True)
     r = ops.elemwise.residual_add(o, fused)
-    x = ops.elemwise.rmsnorm(r, mtp.mlp_norm, mtp.mlp_norm_eps)
+    x = rmsnorm(r, mtp.mlp_norm, mtp.mlp_norm_eps)
     return ops.elemwise.residual_add(mlp(x, mtp.mlp, None), r)
 
 def predict_next(streams, following, hy):
@@ -816,21 +817,21 @@ def run_tower(inputs, t):
     grid = inputs.patch_positions()
     y = ops.elemwise.add_bias(t.patch_embed_bias, ops.linear.matmul(x, t.patch_embed))
     for b in t.blocks:
-        n = ops.elemwise.rmsnorm(y, b.norm1, t.norm_eps)
+        n = rmsnorm(y, b.norm1, t.norm_eps)
         q, k, v = ops.gather.split_qkv(
             ops.elemwise.add_bias(b.qkv_bias, ops.linear.matmul(n, b.qkv)),
             t.hidden,
             t.hidden,
         )
-        q = ops.elemwise.rmsnorm_per_head(q, b.q_norm, d, t.norm_eps)
-        k = ops.elemwise.rmsnorm_per_head(k, b.k_norm, d, t.norm_eps)
+        q = rmsnorm_per_head(q, b.q_norm, d, t.norm_eps)
+        k = rmsnorm_per_head(k, b.k_norm, d, t.norm_eps)
         q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
         o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
         y = ops.elemwise.residual_add(
             ops.elemwise.add_bias(b.proj_bias, ops.linear.matmul(o, b.proj)),
             y,
         )
-        n = ops.elemwise.rmsnorm(y, b.norm2, t.norm_eps)
+        n = rmsnorm(y, b.norm2, t.norm_eps)
         gate = ops.elemwise.add_bias(b.gate_bias, ops.linear.matmul(n, b.gate))
         up = ops.elemwise.add_bias(b.up_bias, ops.linear.matmul(n, b.up))
         a = ops.linear.glu(gate, gating.swiglu(), up = up, limit = t.limit)
@@ -838,7 +839,7 @@ def run_tower(inputs, t):
             ops.elemwise.add_bias(b.down_bias, ops.linear.matmul(a, b.down)),
             y,
         )
-    y = ops.elemwise.rmsnorm(y, t.post_norm, t.norm_eps)
+    y = rmsnorm(y, t.post_norm, t.norm_eps)
     folded = ops.gather.merge_rows(y, t.merge)
     y = ops.elemwise.add_bias(t.downsample_bias, ops.linear.matmul(folded, t.downsample))
     mg = t.merger

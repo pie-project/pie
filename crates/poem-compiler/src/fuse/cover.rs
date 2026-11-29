@@ -451,14 +451,22 @@ pub fn annotate_rules<'r>(
                         synth: None,
                         cost_us: pack_binding.cost_us,
                     };
-                    let _ = cluster_and_attach_in_place(
-                        &mut trace,
-                        &mut uses,
-                        &matched,
-                        realization,
-                        None,
+                    let first = *matched.first().unwrap_or(&at);
+                    let permuted = matches!(
+                        cluster_and_attach_in_place(
+                            &mut trace,
+                            &mut uses,
+                            &matched,
+                            realization,
+                            None,
+                        ),
+                        Some((_, Some(_)))
                     );
-                    at += 1;
+                    if permuted && first < at {
+                        at = first;
+                    } else {
+                        at += 1;
+                    }
                 }
                 None => at += 1,
             }
@@ -836,7 +844,17 @@ mod tests {
                 "elemwise.cast",
                 "elemwise.binary",
                 "elemwise.cast",
-                "elemwise.rmsnorm",
+                "elemwise.cast",
+                "elemwise.binary",
+                "elemwise.reduce",
+                "elemwise.fill",
+                "elemwise.binary",
+                "elemwise.fill",
+                "elemwise.binary",
+                "elemwise.unary",
+                "elemwise.binary",
+                "elemwise.binary",
+                "elemwise.cast",
             ]
         );
 
@@ -848,9 +866,9 @@ mod tests {
         trace = annotate_rules(trace, &rule_list, &pack);
 
         // 1. Primitive mathematical ops are 100% preserved.
-        assert_eq!(trace.nodes.len(), 6);
+        assert_eq!(trace.nodes.len(), 16);
         assert_eq!(trace.covers.len(), 1);
-        assert_eq!(trace.covers[0].span, 1..6);
+        assert_eq!(trace.covers[0].span, 1..16);
         assert_eq!(
             trace.covers[0].candidates[0].binding,
             Binding::Pack(pack.bindings[0].id)

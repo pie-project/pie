@@ -14,6 +14,7 @@ load("//lib/qwen.poem", "LARGE", "PATCH", "MERGE", "tower", "read_tower", "run_t
 load("//lib/reads.poem", "product", "squeezed")
 load("//lib/rope.poem", "yarn")
 load("//lib/spoken.poem", "QWEN_STOP", "QWEN_VISION", "QWEN_AUDIO")
+load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
 
 # Flash-Next ships Qwen3.8's template word for word.
 CHATML_QWEN38 = template("chatml", thinking = True, preserve_thinking = True, reasoning_effort = True, tools = True, xml_tools = True, generation_suffix = "<think>\n", stop = QWEN_STOP)
@@ -740,9 +741,9 @@ def forward(m, inputs):
         chain = []
         for step in range(mtp.depth):
             e = ops.gather.embed(token, m.embed, m.vocab)
-            e = ops.elemwise.rmsnorm_plus_one(e, mtp.norm_embed, mtp.eps)
+            e = rmsnorm_plus_one(e, mtp.norm_embed, mtp.eps)
             e = ops.elemwise.hc_expand(ops.linear.matmul(e, mtp.fc_embed), m.streams)
-            h = ops.elemwise.rmsnorm_grouped_plus_one(hidden, mtp.norm_hidden, m.hidden, mtp.eps)
+            h = rmsnorm_grouped_plus_one(hidden, mtp.norm_hidden, m.hidden, mtp.eps)
             routes = ops.linear.group_routes(h, m.streams)
             h = ops.linear.matmul_grouped(h, mtp.fc_hidden, routes, m.streams)
             r = ops.elemwise.residual_add(e, h)
@@ -767,7 +768,7 @@ def forward(m, inputs):
     output("logits", logits)
 
 def mix_in(y, res, m):
-    normed = ops.elemwise.rmsnorm_grouped_plus_one(y, res.norm, m.hidden, res.eps)
+    normed = rmsnorm_grouped_plus_one(y, res.norm, m.hidden, res.eps)
     mix = ops.linear.matmul(
         ops.elemwise.silu_scaled(f32(1.0 / f32(m.streams)), ops.linear.matmul(normed, res.down)),
         res.up,
@@ -790,12 +791,12 @@ def ple(y, ids, inputs, m, p):
     )
     e = ops.gather.embed_concat(grams, p.table, p.padded_vocab)
 
-    key = ops.elemwise.rmsnorm_grouped_plus_one(ops.linear.matmul(e, p.key_proj), p.norm_key, m.hidden, p.eps)
-    query = ops.elemwise.rmsnorm_grouped_plus_one(y, p.norm_query, m.hidden, p.eps)
+    key = rmsnorm_grouped_plus_one(ops.linear.matmul(e, p.key_proj), p.norm_key, m.hidden, p.eps)
+    query = rmsnorm_grouped_plus_one(y, p.norm_query, m.hidden, p.eps)
     value = ops.linear.matmul(e, p.value_proj)
     gated = ops.elemwise.ple_gate(key, query, value, m.streams)
 
-    normed = ops.elemwise.rmsnorm_grouped_plus_one(gated, p.norm_conv, m.hidden, p.eps)
+    normed = rmsnorm_grouped_plus_one(gated, p.norm_conv, m.hidden, p.eps)
     conv = mix_lanes(
         normed,
         lambda chunked, x: ops.ssm.causal_conv1d_dilated(
@@ -819,11 +820,11 @@ def qsa_select(x, inputs, m, a, ix):
     ops.attn.index_kv_append(k, keys, write_page, write_offset)
     bpos, breq, brope = boundaries(positions, inputs.row_valid(), ix.ratio)
     blk = ops.attn.index_block_mean(bpos, breq, keys, ix.head_dim, ix.ratio, dtype.bf16)
-    blk = ops.elemwise.rmsnorm_plus_one(blk, ix.k_norm, ix.norm_eps)
+    blk = rmsnorm_plus_one(blk, ix.k_norm, ix.norm_eps)
     blk = ops.elemwise.rope(blk, brope, ix.head_dim, a.theta, rotary.partial(a.rotary_dim))
     ops.attn.pool_kv_append(blk, bpos, breq, keys, write_page, write_offset)
 
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, ix.q_norm, ix.head_dim, ix.norm_eps)
+    q = rmsnorm_per_head_plus_one(q, ix.q_norm, ix.head_dim, ix.norm_eps)
     q = ops.elemwise.rope(q, positions, ix.head_dim, a.theta, rotary.partial(a.rotary_dim))
     return ops.attn.index_topk(q, None, keys, ix.heads, ix.head_dim, ix.top_k, ix.ratio)
 
@@ -835,8 +836,8 @@ def attn_mixer(x, inputs, m, a, ix):
     q, gate = ops.gather.split_q_gate(ops.linear.matmul(x, a.qg_proj), d)
     k = ops.linear.matmul(x, a.k_proj)
     v = ops.linear.matmul(x, a.v_proj)
-    q = ops.elemwise.rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
-    k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
+    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
+    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
     q, k = rotate(q, k, positions(inputs, m.tower != None), m, a)
     ops.attn.kv_append(k, v, pages, write_page, write_offset)
 
@@ -860,5 +861,5 @@ def gdn_mixer(x, inputs, g):
         return gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
 
     o = mix_lanes([qkv, z, ba], run_gdn)
-    o = ops.elemwise.rmsnorm_gated(o, z, g.norm, g.v_dim, g.norm_eps, "sigmoid")
+    o = rmsnorm_gated(o, z, g.norm, g.v_dim, g.norm_eps, "sigmoid")
     return ops.linear.matmul(o, g.out_proj)

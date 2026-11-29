@@ -191,15 +191,14 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                     });
                 }
             }
-            Operation::Elemwise(Elemwise::Rmsnorm { axis, eps: e, .. }) => {
-                eps.get_or_insert(*e);
-                qk_norm |= matches!(axis, NormAxis::Head(_));
-            }
-            Operation::Elemwise(Elemwise::Cast { .. })
-                if eps.is_none() =>
-            {
-                // Pure-math layernorm carries its eps inside the 13/17-node span.
-                if let Some((_, m)) = poem_ir::decode_layernorm_prefix(&trace.nodes[at..]) {
+            Operation::Elemwise(Elemwise::Cast { .. }) => {
+                if let Some((_, m)) = poem_ir::decode_rmsnorm_prefix(&trace.nodes[at..], &trace.values)
+                {
+                    eps.get_or_insert(m.eps);
+                    qk_norm |= matches!(m.axis, NormAxis::Head(_));
+                } else if eps.is_none()
+                    && let Some((_, m)) = poem_ir::decode_layernorm_prefix(&trace.nodes[at..])
+                {
                     eps.get_or_insert(m.eps);
                 }
             }

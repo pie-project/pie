@@ -1,4 +1,3 @@
-use poem_ir::{NormAxis, NormWeight};
 use std::collections::HashMap;
 
 use crate::dispatch::{
@@ -89,17 +88,7 @@ impl Build {
     pub(crate) fn op(&mut self, x: ValueId, width: u64, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act(width));
-        self.push(
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
-            guard,
-        );
+        self.push(Elemwise::Cast { x, y }.into(), guard);
         y
     }
 

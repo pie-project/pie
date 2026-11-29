@@ -92,95 +92,83 @@ impl DispatchFused for Run<'_> {
             return Ok(true);
         }
         // MlaLatents: [SplitRows, Rmsnorm]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Gather(Gather::SplitRows {
-                        x: kv_a,
-                        width: kv_lora_rank,
-                        left: kv_c_raw,
-                        right: k_pe,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rmsnorm {
-                        x: nx,
-                        weight: NormWeight::Scale(weight),
-                        axis: NormAxis::Row,
-                        eps,
-                        y: kv_c,
-                    }),
-                ..
-            },
-        ] = nodes
-            && nx == kv_c_raw
+        if let Some(poem_ir::Node {
+            op:
+                Operation::Gather(Gather::SplitRows {
+                    x: kv_a,
+                    width: kv_lora_rank,
+                    left: kv_c_raw,
+                    right: k_pe,
+                }),
+            ..
+        }) = nodes.first()
+            && let Some(poem_ir::RmsnormMatch {
+                x: nx,
+                weight: NormWeight::Scale(weight),
+                axis: NormAxis::Row,
+                eps,
+                y: kv_c,
+            }) = poem_ir::decode_rmsnorm(&nodes[1..], self.values())
+            && nx == *kv_c_raw
         {
             let r = kernels_metal::attn::mla::latents(
                 self.ctx(),
                 self.tensor(*kv_a).map_err(crate::error::kernel)?,
-                self.tensor(*weight).map_err(crate::error::kernel)?,
-                *eps,
+                self.tensor(weight).map_err(crate::error::kernel)?,
+                eps,
                 *kv_lora_rank,
-                self.tensor(*kv_c).map_err(crate::error::kernel)?,
+                self.tensor(kv_c).map_err(crate::error::kernel)?,
                 self.tensor(*k_pe).map_err(crate::error::kernel)?,
             );
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
         // MlaLatentsRope: [SplitRows, Rmsnorm, Rope(Partial)]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Gather(Gather::SplitRows {
-                        x: kv_a,
-                        width: kv_lora_rank,
-                        left: kv_c_raw,
-                        right: k_pe_raw,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rmsnorm {
-                        x: nx,
-                        weight: NormWeight::Scale(weight),
-                        axis: NormAxis::Row,
-                        eps,
-                        y: kv_c,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rope {
-                        q: rq,
-                        k: None,
-                        positions,
-                        head_dim: rope_dim,
-                        theta,
-                        turn: Turn::Partial { .. },
-                        freqs: None,
-                        q_out: k_pe,
-                        k_out: None,
-                    }),
-                ..
-            },
-        ] = nodes
-            && nx == kv_c_raw
+        if let Some(poem_ir::Node {
+            op:
+                Operation::Gather(Gather::SplitRows {
+                    x: kv_a,
+                    width: kv_lora_rank,
+                    left: kv_c_raw,
+                    right: k_pe_raw,
+                }),
+            ..
+        }) = nodes.first()
+            && let Some((
+                nlen,
+                poem_ir::RmsnormMatch {
+                    x: nx,
+                    weight: NormWeight::Scale(weight),
+                    axis: NormAxis::Row,
+                    eps,
+                    y: kv_c,
+                },
+            )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1..])
+            && 1 + nlen + 1 == nodes.len()
+            && let Operation::Elemwise(Elemwise::Rope {
+                q: rq,
+                k: None,
+                positions,
+                head_dim: rope_dim,
+                theta,
+                turn: Turn::Partial { .. },
+                freqs: None,
+                q_out: k_pe,
+                k_out: None,
+            }) = &nodes[1 + nlen].op
+            && nx == *kv_c_raw
             && rq == k_pe_raw
         {
             let r = kernels_metal::attn::mla::latents_rope(
                 self.ctx(),
                 self.tensor(*kv_a).map_err(crate::error::kernel)?,
                 self.tensor(*positions).map_err(crate::error::kernel)?,
-                self.tensor(*weight).map_err(crate::error::kernel)?,
-                *eps,
+                self.tensor(weight).map_err(crate::error::kernel)?,
+                eps,
                 *kv_lora_rank,
                 *rope_dim,
                 *theta,
-                self.tensor(*kv_c).map_err(crate::error::kernel)?,
+                self.tensor(kv_c).map_err(crate::error::kernel)?,
                 self.tensor(*k_pe).map_err(crate::error::kernel)?,
             );
             self.settled(r).map_err(crate::error::kernel)?;
@@ -1177,32 +1165,26 @@ impl DispatchFused for Run<'_> {
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        // ResidualAddRmsnorm: [ResidualAdd (4 nodes), Rmsnorm]
-        if nodes.len() == 5
+        // ResidualAddRmsnorm: [ResidualAdd (4 nodes), Rmsnorm (11-12 nodes)]
+        if nodes.len() >= 15
             && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
-            && let Operation::Elemwise(Elemwise::Rmsnorm {
+            && let Some(poem_ir::RmsnormMatch {
                 x: nx,
-                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                weight: nw @ (NormWeight::Scale(w) | NormWeight::PlusOne(w)),
                 axis: NormAxis::Row,
                 eps,
                 y: out,
-            }) = &nodes[4].op
-            && *nx == y_out
+            }) = poem_ir::decode_rmsnorm(&nodes[4..], self.values())
+            && nx == y_out
         {
-            let plus_one = matches!(
-                nodes[4].op,
-                Operation::Elemwise(Elemwise::Rmsnorm {
-                    weight: NormWeight::PlusOne(_),
-                    ..
-                })
-            );
+            let plus_one = matches!(nw, NormWeight::PlusOne(_));
             let src = self.tensor(y).map_err(crate::error::kernel)?;
             let dst = self.tensor(y_out).map_err(crate::error::kernel)?;
             if src.buf != dst.buf {
                 let copy = kernels_metal::gather::concat_cols(self.ctx(), &[src], dst);
                 self.settled(copy).map_err(crate::error::kernel)?;
             }
-            let r = self.residual_add_rmsnorm(x, y_out, *w, plus_one, *eps, *out);
+            let r = self.residual_add_rmsnorm(x, y_out, w, plus_one, eps, out);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }
@@ -1262,6 +1244,12 @@ impl DispatchFused for Run<'_> {
         // Standalone RmsnormGated
         if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes) {
             let r = self.rmsnorm_gated_op(&m);
+            self.settled(r).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        // Standalone Rmsnorm
+        if let Some(m) = poem_ir::decode_rmsnorm(nodes, self.values()) {
+            let r = self.rmsnorm_op(&m);
             self.settled(r).map_err(crate::error::kernel)?;
             return Ok(true);
         }

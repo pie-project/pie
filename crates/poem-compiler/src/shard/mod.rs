@@ -159,11 +159,33 @@ struct Pass {
     /// The ops the rule being applied lands before its node.
     pending: Vec<Operation>,
     whole: BTreeMap<ValueId, ValueId>,
+    readers: Vec<u32>,
 }
 
 impl Pass {
     fn new(trace: Trace, world: u32) -> Pass {
         let n = trace.nodes.len();
+        let mut readers = vec![0u32; trace.values.len()];
+        let mut buf = Vec::new();
+        for node in &trace.nodes {
+            buf.clear();
+            node.op.inputs(&mut buf);
+            for v in &buf {
+                readers[v.0 as usize] = readers[v.0 as usize].saturating_add(1);
+            }
+        }
+        for decl in &trace.values {
+            if let Def::Merge(arms) = &decl.def {
+                for (arm, _) in arms {
+                    readers[arm.0 as usize] = readers[arm.0 as usize].saturating_add(1);
+                }
+            }
+        }
+        for out in &trace.outputs {
+            for v in out.values() {
+                readers[v.0 as usize] = readers[v.0 as usize].saturating_add(1);
+            }
+        }
         Pass {
             world,
             dists: vec![None; trace.values.len()],
@@ -172,6 +194,7 @@ impl Pass {
             after: vec![Vec::new(); n],
             pending: Vec::new(),
             whole: BTreeMap::new(),
+            readers,
             trace,
         }
     }
@@ -391,6 +414,39 @@ impl Pass {
         let Def::Op(at) = self.trace.values[v.0 as usize].def else {
             return Err(format!("value {} is held {dist:?} and no op makes it", v.0));
         };
+        // When reducing a single-use widening cast of a narrower partial sum
+        // (e.g. `Cast(o: Bf16 -> F32)` inside `residual_add`), reduce the
+        // narrower source *before* the cast so NVLink moves half the bytes and
+        // `residual_add_rmsnorm` stays contiguous for fusion.
+        if dist == Dist::Partial
+            && self.readers.get(v.0 as usize).copied() == Some(1)
+            && let Some(Node {
+                op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: raw, y }),
+                ..
+            }) = self.nodes.get(at as usize).and_then(|n| n.as_ref())
+            && *y == v
+        {
+            let raw = *raw;
+            let bits = |id: ValueId| match &self.trace.values[id.0 as usize].ty {
+                Ty::Tensor { dtype, .. } => Some(dtype.bits()),
+                Ty::Struct(_) => None,
+            };
+            if self.dist(raw) == Ok(Dist::Partial)
+                && matches!((bits(raw), bits(v)), (Some(a), Some(b)) if a < b)
+            {
+                let raw_whole = self.whole(raw)?;
+                if let Some(Node {
+                    op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. }),
+                    ..
+                }) = self.nodes[at as usize].as_mut()
+                {
+                    *x = raw_whole;
+                }
+                self.dists[v.0 as usize] = Some(Dist::Whole);
+                self.whole.insert(v, v);
+                return Ok(v);
+            }
+        }
         let out = ValueId(self.trace.values.len() as u32);
         self.trace.values.push(ValueDecl {
             def: Def::Op(u32::MAX),

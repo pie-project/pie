@@ -18,10 +18,11 @@ pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
     ActFn, BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm,
     NormAxis, NormGateMatch, NormGateNext, NormWeight, ReduceAxis, ReduceOp, ResBlendMatch,
-    RmsnormGatedMatch, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn, decode_add_bias,
+    RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, Turn, UnaryOp, Yarn, decode_add_bias,
     decode_gated_residual_add, decode_layernorm, decode_layernorm_prefix, decode_norm_gate,
     decode_norm_gate_prefix, decode_res_blend, decode_res_blend_prefix, decode_residual_add,
-    decode_rmsnorm_gated, decode_rmsnorm_gated_prefix,
+    decode_rmsnorm, decode_rmsnorm_gated, decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix,
+    decode_rmsnorm_prefix,
 };
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, GluMatch, Linear, RouteScore, decode_glu, decode_glu_prefix};

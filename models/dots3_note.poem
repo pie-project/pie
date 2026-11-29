@@ -2,6 +2,7 @@
 # 16-expert miniature.
 
 load("//lib/adapters.poem", "banks", "corrected")
+load("//lib/norm.poem", "rmsnorm")
 
 DOTS = template("dots")
 TOKENIZER = tokenizer(markers = [
@@ -285,14 +286,14 @@ def run_attention(x, inputs, a, select = None):
     write_page = inputs.write_page(a.kv)
     write_offset = inputs.write_offset(a.kv)
 
-    q_a = ops.elemwise.rmsnorm(ops.linear.matmul(x, a.q_a_proj), a.q_a_norm, a.norm_eps)
+    q_a = rmsnorm(ops.linear.matmul(x, a.q_a_proj), a.q_a_norm, a.norm_eps)
     q_b = ops.linear.matmul(q_a, a.q_b_proj)
     kv_a = ops.linear.matmul(x, a.kv_a_proj)
 
     selection = select(q_a) if select != None else None
 
     kv_c, k_pe = ops.attn.mla_latents(kv_a, a.kv_a_norm, a.norm_eps, a.kv_lora_rank)
-    k_pe = rope(ops.elemwise.rmsnorm(k_pe, a.k_pe_norm, a.norm_eps), positions, a)
+    k_pe = rope(rmsnorm(k_pe, a.k_pe_norm, a.norm_eps), positions, a)
     ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
     q_nope, q_pe = ops.attn.mla_split_q_b(q_b, a.heads, a.qk_nope_head_dim, a.qk_rope_head_dim)
@@ -313,7 +314,7 @@ def forward(m, inputs):
 
     def block(l, w, y):
         a = w.attn
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, w.attn_norm_eps)
+        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
         if a.indexer != None:
             o = run_attention(x, inputs, a, select = lambda q_a: index_select(x, q_a, inputs, a.indexer))
         else:
@@ -321,11 +322,11 @@ def forward(m, inputs):
         o = corrected(x, o, w, routes)
         y = ops.elemwise.residual_add(o, y)
 
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
         return ops.elemwise.residual_add(mlp(x, w.mlp), y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 

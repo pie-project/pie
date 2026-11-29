@@ -3,6 +3,7 @@
 
 load("//lib/spoken.poem", "QWEN_STOP")
 load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "embedder", "linear", "reordered", "run_linear")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head")
 
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
@@ -532,7 +533,7 @@ def forward(m, inputs):
         vae_decode(reading("vae.decode"), m.vae)
 
 def rms(x):
-    return ops.elemwise.rmsnorm_no_scale(x, x.width(), NORM_EPS)
+    return rmsnorm_no_scale(x, x.width(), NORM_EPS)
 
 def text(arm, te):
     """Every hidden state of the encoder, the last one normed, each RMS-normed
@@ -547,26 +548,26 @@ def text(arm, te):
     def layer(l, w, carried):
         y, states = carried
         a = w.attn
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, g.eps)
+        x = rmsnorm(y, w.attn_norm, g.eps)
         q, k, v = ops.linear.matmul(x, w.q), ops.linear.matmul(x, w.k), ops.linear.matmul(x, w.v)
-        v = ops.elemwise.rmsnorm_no_scale(v, a.head_dim, g.eps)
-        q = ops.elemwise.rmsnorm_per_head(q, w.q_norm, a.head_dim, g.eps)
-        k = ops.elemwise.rmsnorm_per_head(k, w.k_norm, a.head_dim, g.eps)
+        v = rmsnorm_no_scale(v, a.head_dim, g.eps)
+        q = rmsnorm_per_head(q, w.q_norm, a.head_dim, g.eps)
+        k = rmsnorm_per_head(k, w.k_norm, a.head_dim, g.eps)
         turn = rotary.partial(a.turn, span = a.head_dim // 2) if a.turn else rotary.full()
         q, k = ops.elemwise.rope(q, positions, a.head_dim, a.theta, turn, k = k)
         pages = arm.kv(w.kv)
         ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
         o = ops.attn.prefill(q, plans[0 if a.window else 1], pages, a.window, a.head_dim, a.kv_heads, 1.0)
-        y = ops.elemwise.residual_add(ops.elemwise.rmsnorm(ops.linear.matmul(o, w.o), w.post_attn_norm, g.eps), y)
-        h = ops.elemwise.rmsnorm(y, w.pre_ffw_norm, g.eps)
+        y = ops.elemwise.residual_add(rmsnorm(ops.linear.matmul(o, w.o), w.post_attn_norm, g.eps), y)
+        h = rmsnorm(y, w.pre_ffw_norm, g.eps)
         f = ops.linear.glu(ops.linear.matmul(h, w.gate), gating.geglu_tanh(), up = ops.linear.matmul(h, w.up))
         f = ops.linear.matmul(f, w.down)
-        y = ops.elemwise.residual_add(ops.elemwise.rmsnorm(f, w.post_ffw_norm, g.eps), y)
+        y = ops.elemwise.residual_add(rmsnorm(f, w.post_ffw_norm, g.eps), y)
         y = ops.elemwise.scale(w.scalar, y)
         return (y, states + [rms(y)] if l < last else states)
 
     y, states = arm.fold_layers(te.layers, (y, [rms(y)]), layer)
-    states = states + [rms(ops.elemwise.rmsnorm(y, te.final_norm, g.eps))]
+    states = states + [rms(rmsnorm(y, te.final_norm, g.eps))]
     x = ops.gather.concat_cols(states)
     out = [ops.elemwise.add_bias(p.linear.bias, ops.elemwise.mul_scalar(p.rescale, ops.linear.matmul(x, p.linear.w))) for p in te.proj]
     output("hidden", ops.gather.concat_cols(out))
@@ -602,7 +603,7 @@ def stream_mods(heads, t, m):
     return struct(proj9 = proj9, av_ss = av_ss, av_gate = av_gate, head = head)
 
 def qk_norm(x, gain):
-    return ops.elemwise.rmsnorm(x, gain, NORM_EPS)
+    return rmsnorm(x, gain, NORM_EPS)
 
 def turn(x, positions, dims, head_dim):
     return ops.elemwise.rope_axes(x, positions, dims, [ROPE_THETA] * 4, "split_ladder", head_dim, head_dim)
@@ -818,7 +819,7 @@ def vconv(x, g, c):
     return ops.conv.conv3d(x, g, c.w, c.bias, shape, None)
 
 def norm_silu(x):
-    return ops.elemwise.silu(ops.elemwise.rmsnorm_no_scale(x, x.width(), VAE_EPS))
+    return ops.elemwise.silu(rmsnorm_no_scale(x, x.width(), VAE_EPS))
 
 def resnet(x, g, r):
     h, _ = vconv(norm_silu(x), g, r.conv1)

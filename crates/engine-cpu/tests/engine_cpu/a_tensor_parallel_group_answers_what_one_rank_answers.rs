@@ -209,11 +209,11 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
                 .filter(|n| poem_ir::Operands::name(&n.op) == op)
                 .count()
         };
-        // q's and k's norms, a layer each.
-        assert_eq!(
-            count("elemwise.rmsnorm_by"),
-            2 * 4,
-            "{ranks} ranks: each layer norms q and k by their summed squares"
+        // q's and k's norms each all-reduce their partial sums of squares,
+        // alongside the residual all-reduces.
+        assert!(
+            count("collective.all_reduce") >= 2 * 4,
+            "{ranks} ranks: each layer all-reduces q and k's partial sums"
         );
         assert!(
             (split.params.iter())

@@ -1,0 +1,38 @@
+# Canonical RMSNorm helpers shared by every model package.
+#
+# Every model routes its RMSNorm sites through these helpers so the lowered
+# pure-math sequence (`cast -> mul -> reduce -> fill -> mul -> fill -> add ->
+# rsqrt -> mul -> [mul -> add] -> cast`) stays fixed in one place and matches
+# every backend's `fused.rmsnorm*` Covers cleanly.
+
+def rmsnorm(x, weight, eps):
+    """Row-wise RMSNorm with multiplicative gain `weight`."""
+    return ops.elemwise.rmsnorm(x, weight, eps)
+
+def rmsnorm_plus_one(x, weight, eps):
+    """Row-wise RMSNorm with `(1 + weight)` gain."""
+    return ops.elemwise.rmsnorm_plus_one(x, weight, eps)
+
+def rmsnorm_per_head(x, weight, head_dim, eps):
+    """Per-head RMSNorm with multiplicative gain `weight`."""
+    return ops.elemwise.rmsnorm_per_head(x, weight, head_dim, eps)
+
+def rmsnorm_per_head_plus_one(x, weight, head_dim, eps):
+    """Per-head RMSNorm with `(1 + weight)` gain."""
+    return ops.elemwise.rmsnorm_per_head_plus_one(x, weight, head_dim, eps)
+
+def rmsnorm_no_scale(x, head_dim, eps):
+    """Per-head RMSNorm without a scale weight."""
+    return ops.elemwise.rmsnorm_no_scale(x, head_dim, eps)
+
+def rmsnorm_grouped_plus_one(x, weight, group, eps):
+    """Per-group RMSNorm with 2D `[G, D]` `(1 + weight)` gain."""
+    return ops.elemwise.rmsnorm_grouped_plus_one(x, weight, group, eps)
+
+def rmsnorm_gated(x, gate, weight, head_dim, eps, act):
+    """Per-head/row RMSNorm gated by `act(gate)`."""
+    return ops.elemwise.rmsnorm_gated(x, gate, weight, head_dim, eps, act)
+
+def rmsnorm_gated_by(x, gate, weight, heads, eps):
+    """Per-head RMSNorm gated by `silu(gate)` over `heads`."""
+    return ops.elemwise.rmsnorm_gated_by(x, gate, weight, heads, eps)

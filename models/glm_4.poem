@@ -12,6 +12,7 @@
 load("//pie/codec.poem", "mapped")
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/blocks.poem", "attention", "swiglu")
+load("//lib/norm.poem", "rmsnorm")
 
 GLM45 = template("glm45")
 GLM47 = template("glm47")
@@ -281,15 +282,15 @@ def forward(m, inputs):
     routes = inputs.adapter_routes()
 
     def block(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
+        x = rmsnorm(y, w.attn_norm, m.eps)
         qk_norm = None if w.q_norm == None else "head"
         o = attention(x, inputs, m, w, positions, rotary_dim = m.rotary_dim, qk_norm = qk_norm, biased = True)
         y = ops.elemwise.residual_add(corrected(x, o, w, routes), y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.eps)
+        x = rmsnorm(y, w.mlp_norm, m.eps)
         return ops.elemwise.residual_add(mlp(x, w.mlp), y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.eps)
+    x = rmsnorm(y, m.final_norm, m.eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 

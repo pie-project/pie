@@ -196,8 +196,11 @@ struct Reading<'t> {
     tied: BTreeSet<usize>,
     /// Products whose output is the logits.
     logits: BTreeSet<usize>,
-    /// Values a product contracts as its activation.
-    contracted: BTreeSet<ValueId>,
+    /// Pre-parsed op trees, inputs, outputs, and rules (constant across walks).
+    trees: Vec<Tree>,
+    ins: Vec<Vec<ValueId>>,
+    outs: Vec<Vec<ValueId>>,
+    rules: Vec<Rule>,
 }
 
 impl<'t> Reading<'t> {
@@ -235,13 +238,16 @@ impl<'t> Reading<'t> {
         let mut looked = BTreeSet::new();
         let mut contracted_params = BTreeSet::new();
         let mut logits = BTreeSet::new();
-        let mut contracted = BTreeSet::new();
+        let mut trees = Vec::with_capacity(trace.nodes.len());
+        let mut ins_all = Vec::with_capacity(trace.nodes.len());
+        let mut outs_all = Vec::with_capacity(trace.nodes.len());
+        let mut rules_all = Vec::with_capacity(trace.nodes.len());
         for node in &trace.nodes {
             let t = tree::of(&node.op);
-            match rules::rule(&node.op) {
+            let r = rules::rule_of(&node.op, trace);
+            match r {
                 Rule::Lookup { table } => looked.extend(param_of(trace, &t, table)),
-                Rule::Contract { act, w, .. } => {
-                    contracted.extend(tree::field(&t, act).map(tree::ids).unwrap_or_default());
+                Rule::Contract { w, .. } => {
                     let p = param_of(trace, &t, w);
                     contracted_params.extend(p);
                     if tree::field(&t, "logits") == Some(&Tree::Bool(true)) {
@@ -250,6 +256,14 @@ impl<'t> Reading<'t> {
                 }
                 _ => {}
             }
+            let mut ins = Vec::new();
+            node.op.inputs(&mut ins);
+            let mut outs = Vec::new();
+            node.op.outputs(&mut outs);
+            trees.push(t);
+            ins_all.push(ins);
+            outs_all.push(outs);
+            rules_all.push(r);
         }
         Reading {
             trace,
@@ -257,7 +271,10 @@ impl<'t> Reading<'t> {
             logical,
             tied: looked.intersection(&contracted_params).copied().collect(),
             logits,
-            contracted,
+            trees,
+            ins: ins_all,
+            outs: outs_all,
+            rules: rules_all,
         }
     }
 }
@@ -333,6 +350,13 @@ struct Walk<'r, 't> {
     /// casts/unaries, so if the result meets a `Split` share we put back the
     /// low-rank contraction instead of the split trunk.
     reduced_from: Vec<BTreeSet<Origin>>,
+    /// Scalar values derived from a split `Rule::ReduceSum` (e.g. a row norm's
+    /// reduced sum-of-squares / reciprocal rms).
+    from_reduce: Vec<bool>,
+    /// Split values that have already crossed a `Rule::ReduceSum` (e.g. a row
+    /// norm output): a downstream contraction prefers its input whole so it
+    /// can column-cut rather than paying a second all-reduce.
+    after_reduce: Vec<bool>,
 }
 
 impl<'r, 't> Walk<'r, 't> {
@@ -354,6 +378,8 @@ impl<'r, 't> Walk<'r, 't> {
             met: Vec::new(),
             context: BTreeSet::new(),
             reduced_from: vec![BTreeSet::new(); trace.values.len()],
+            from_reduce: vec![false; trace.values.len()],
+            after_reduce: vec![false; trace.values.len()],
         }
     }
 
@@ -363,8 +389,8 @@ impl<'r, 't> Walk<'r, 't> {
 
     fn run(&mut self) {
         let trace = self.trace();
-        for node in &trace.nodes {
-            self.node(&node.op);
+        for (at, node) in trace.nodes.iter().enumerate() {
+            self.node(at, &node.op);
         }
         // An output read a row a lane is gathered whole cheaply; the rest
         // want their shares back whole before they are read.
@@ -502,14 +528,12 @@ impl<'r, 't> Walk<'r, 't> {
         }
     }
 
-    fn node(&mut self, op: &Operation) {
-        let t = tree::of(op);
-        let mut outs = Vec::new();
-        op.outputs(&mut outs);
-        let mut ins = Vec::new();
-        op.inputs(&mut ins);
+    fn node(&mut self, at: usize, op: &Operation) {
+        let t = &self.reading.trees[at];
+        let outs = &self.reading.outs[at];
+        let ins = &self.reading.ins[at];
         let field = |name: &str| -> Vec<ValueId> {
-            tree::field(&t, name).map(tree::ids).unwrap_or_default()
+            tree::field(t, name).map(tree::ids).unwrap_or_default()
         };
         let read = |keep: &[&str]| -> Vec<ValueId> {
             let kept: Vec<ValueId> = keep.iter().flat_map(|n| field(n)).collect();
@@ -517,12 +541,12 @@ impl<'r, 't> Walk<'r, 't> {
         };
         // An op reading a value the walk cannot yet say waits for the next.
         if ins.iter().any(|v| self.held(*v) == Held::Unknown) {
-            for o in outs {
+            for &o in outs {
                 self.held[o.0 as usize] = Some(Held::Unknown);
             }
             return;
         }
-        let rule = rules::rule_of(op, self.trace());
+        let rule = self.reading.rules[at];
         // Partial sums any op but a sum reads are reduced first. A score
         // capture adds into a row the ranks hold a term of each, so its
         // `into` stays one.
@@ -531,9 +555,9 @@ impl<'r, 't> Walk<'r, 't> {
             _ => None,
         };
         if !matches!(rule, Rule::Linear { .. } | Rule::Fill) {
-            for v in &ins {
-                if Some(*v) != into {
-                    self.reduce(*v);
+            for &v in ins {
+                if Some(v) != into {
+                    self.reduce(v);
                 }
             }
         }
@@ -545,29 +569,7 @@ impl<'r, 't> Walk<'r, 't> {
                 self.groups.extend(outs.iter().copied());
                 vec![Held::Whole; outs.len()]
             }
-            // A row norm over a share norms it there (q and k normed across
-            // their heads), its sum of squares summed across the ranks, its
-            // gain cut as the share is. One whose row a product reads (a
-            // pre-norm) wants its row whole, as the product's activation.
-            Rule::Norm
-                if !outs.iter().any(|o| self.reading.contracted.contains(o))
-                    && matches!(
-                        field("x").first().map(|x| self.held(*x)),
-                        Some(Held::Split(_))
-                    ) =>
-            {
-                let x = field("x")[0];
-                let share = self.held(x);
-                for w in field("weight") {
-                    if let Some(p) = self.param(w)
-                        && !self.is_plane(w)
-                    {
-                        self.beside(p, Some(x), &share, false);
-                    }
-                }
-                vec![share; outs.len()]
-            }
-            Rule::Whole | Rule::Plan { .. } | Rule::Norm => {
+            Rule::Whole | Rule::Plan { .. } => {
                 for v in read(&[]) {
                     self.read_whole(v);
                 }
@@ -626,6 +628,9 @@ impl<'r, 't> Walk<'r, 't> {
                 }
                 let share = self.held(a);
                 let one = match share.clone() {
+                    Held::Split(origins) if self.after_reduce[a.0 as usize] => {
+                        self.reject(&origins)
+                    }
                     Held::Split(origins) => {
                         if self.decide(p, Cut::Row(input)) {
                             self.cut_with(p, &origins);
@@ -666,7 +671,7 @@ impl<'r, 't> Walk<'r, 't> {
             }
             Rule::Heads(heads) => {
                 let others = read(heads.follow);
-                self.heads(op, &t, heads, &field, &others, &outs)
+                self.heads(op, t, heads, &field, &others, outs)
             }
             // Split by head as a head rule's query, each rank holding a term
             // of the row.
@@ -674,7 +679,7 @@ impl<'r, 't> Walk<'r, 't> {
                 let heads =
                     rules::Heads::of(&["q"], &[rules::KV_HEADS]).cache(rules::Cache::SplitOrWhole);
                 let others = read(&["q", "into"]);
-                self.heads(op, &t, heads, &field, &others, &outs)
+                self.heads(op, t, heads, &field, &others, outs)
                     .into_iter()
                     .map(|held| match held {
                         Held::Split(origins) => Held::Partial(origins),
@@ -687,10 +692,37 @@ impl<'r, 't> Walk<'r, 't> {
                     Some(Held::Split(origins)) => Held::Partial(origins),
                     _ => Held::Whole,
                 };
+                if matches!(out, Held::Partial(_)) {
+                    for &o in outs {
+                        self.from_reduce[o.0 as usize] = true;
+                    }
+                }
                 vec![out; outs.len()]
             }
         };
-        for (o, h) in outs.into_iter().zip(held) {
+        let in_from_reduce = ins.iter().any(|v| self.from_reduce[v.0 as usize]);
+        let in_after_reduce = ins.iter().any(|v| self.after_reduce[v.0 as usize]);
+        let in_split = ins
+            .iter()
+            .any(|v| matches!(self.held(*v), Held::Split(_)));
+        let is_elemwise = matches!(op, Operation::Elemwise(_));
+        for (&o, h) in outs.iter().zip(held) {
+            if is_elemwise && in_from_reduce && self.width(o) == Some(1) {
+                self.from_reduce[o.0 as usize] = true;
+            }
+            if matches!(op, Operation::Elemwise(poem_ir::Elemwise::Cast { .. }))
+                && h == Held::Whole
+                && let Some(&src) = ins.first()
+                && !self.reduced_from[src.0 as usize].is_empty()
+            {
+                self.reduced_from[o.0 as usize] = self.reduced_from[src.0 as usize].clone();
+            }
+            if is_elemwise
+                && matches!(h, Held::Split(_))
+                && (in_after_reduce || (in_split && in_from_reduce))
+            {
+                self.after_reduce[o.0 as usize] = true;
+            }
             self.held[o.0 as usize] = Some(h);
         }
     }

@@ -3,7 +3,6 @@ use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Output, Platform, RuntimeInput, StructKind, Trace, Ty,
     ValueDecl, ValueId,
 };
-use poem_ir::{NormAxis, NormWeight};
 
 pub(crate) struct Build {
     pub(crate) trace: Trace,
@@ -86,34 +85,14 @@ impl Build {
     pub(crate) fn op(&mut self, x: ValueId, width: u64, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act(width));
-        self.push(
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
-            guard,
-        );
+        self.push(Elemwise::Cast { x, y }.into(), guard);
         y
     }
 
     pub(crate) fn shaped(&mut self, x: ValueId, ty: Ty, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), ty);
-        self.push(
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
-            guard,
-        );
+        self.push(Elemwise::Cast { x, y }.into(), guard);
         y
     }
 

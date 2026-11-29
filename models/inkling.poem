@@ -3,6 +3,7 @@
 
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/reads.poem", "flattened")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 INKLING = template("inkling")
 TOKENIZER = tokenizer(markers = [
@@ -256,21 +257,21 @@ def forward(m, inputs):
         for kv_heads, win in geometry
     ]
 
-    y = ops.elemwise.rmsnorm(ops.gather.embed(inputs.tokens(), m.embed, m.vocab), m.embed_norm, m.norm_eps)
+    y = rmsnorm(ops.gather.embed(inputs.tokens(), m.embed, m.vocab), m.embed_norm, m.norm_eps)
     routes = inputs.adapter_routes()
 
     def block(l, w, y):
         reading = w.reading
         win = geometry[reading][1]
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, m.norm_eps)
+        x = rmsnorm(y, w.attn_norm, m.norm_eps)
         pages = inputs.kv(w.kv)
 
         q = ops.linear.matmul(x, w.q_proj)
         k = conv(ops.linear.matmul(x, w.k_proj), w.k_conv, w.k_state, inputs, m)
         v = conv(ops.linear.matmul(x, w.v_proj), w.v_conv, w.v_state, inputs, m)
         r = ops.linear.matmul(x, w.r_proj)
-        q = ops.elemwise.rmsnorm_per_head(q, w.q_norm, d, m.norm_eps)
-        k = ops.elemwise.rmsnorm_per_head(k, w.k_norm, d, m.norm_eps)
+        q = rmsnorm_per_head(q, w.q_norm, d, m.norm_eps)
+        k = rmsnorm_per_head(k, w.k_norm, d, m.norm_eps)
         ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
 
         bias = ops.linear.rel_bias(r, w.rel_proj, m.heads, m.d_rel, w.extent)
@@ -305,12 +306,12 @@ def forward(m, inputs):
         o = conv(o, w.attn_conv, w.attn_state, inputs, m)
         y = ops.elemwise.residual_add(o, y)
 
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, m.norm_eps)
+        x = rmsnorm(y, w.mlp_norm, m.norm_eps)
         f = conv(mlp(x, w.mlp), w.mlp_conv, w.mlp_state, inputs, m)
         return ops.elemwise.residual_add(f, y)
 
     y = inputs.fold_layers(m.layers, y, block)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.norm_eps) * m.head_scale
+    x = rmsnorm(y, m.final_norm, m.norm_eps) * m.head_scale
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.unembed))
 

@@ -18,8 +18,6 @@ pub mod flags;
 pub mod rules;
 mod search;
 
-use std::sync::LazyLock;
-
 use poem::pattern::Template;
 use poem_ir::{Dim, Dtype, Operation, Trace, Ty, ValueId};
 
@@ -154,13 +152,106 @@ impl Match<'_> {
             Ty::Struct(_) => None,
         }
     }
+
+    /// The trace nodes matched by this binding, in pattern order.
+    fn ops(&self) -> impl Iterator<Item = &Operation> {
+        self.binding
+            .nodes
+            .iter()
+            .flatten()
+            .map(|&idx| &self.trace.nodes[idx].op)
+    }
+
+    /// The trace nodes matched by this binding, sorted by trace position.
+    fn span_nodes(&self) -> Vec<poem_ir::Node> {
+        let mut idxs: Vec<usize> = self.binding.nodes.iter().flatten().copied().collect();
+        idxs.sort_unstable();
+        idxs.into_iter()
+            .map(|i| self.trace.nodes[i].clone())
+            .collect()
+    }
 }
 
 /// Every rule's op and form in the order rules run: a rule that forms a
 /// longer chain runs before one that forms a piece of it.
-static ORDER: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
-    rules::all()
-        .iter()
-        .map(|rule| (rule.kernel, rule.form))
-        .collect()
-});
+const ORDER: &[(&str, &str)] = &[
+    ("fused.qkv_fused_qknorm_rope_vnorm_write", ""),
+    ("fused.qkv_fused_qknorm_rope_vnorm_write", "padded"),
+    ("fused.rmsnorm_residual_add", ""),
+    ("fused.residual_add_rmsnorm_matmul_swiglu_matmul", ""),
+    ("fused.matmul_swiglu_matmul", ""),
+    ("fused.matmul_glu", ""),
+    ("fused.glu", ""),
+    ("fused.moe_mega", ""),
+    ("fused.moe_experts", ""),
+    ("fused.moe_select_glu", ""),
+    ("fused.matmul_softcap", ""),
+    ("fused.softcap", ""),
+    ("fused.mla_latents_rope", ""),
+    ("fused.mla_latents", ""),
+    ("fused.hc_mix", ""),
+    ("fused.hc_inject", ""),
+    ("fused.clamp", ""),
+    ("fused.standardize", ""),
+    ("fused.snake", ""),
+    ("fused.ple_gate", ""),
+    ("fused.matmul_bias", ""),
+    ("fused.add_bias", ""),
+    ("fused.gdn_gates", ""),
+    ("fused.matmul_moe_route", ""),
+    ("fused.matmul_split_rows", ""),
+    ("fused.residual_add_rmsnorm_matmul", ""),
+    ("fused.residual_add_rmsnorm", ""),
+    ("fused.residual_add", ""),
+    ("fused.norm_rope", "first"),
+    ("fused.hc_norm_project", ""),
+    ("fused.gdn_step", ""),
+    ("fused.q_gate_norm_rope_append", "written"),
+    ("fused.pool_compress", ""),
+    ("fused.norm_rope_pair", ""),
+    ("fused.index_topk_rope", ""),
+    ("fused.norm_rope_last_append", ""),
+    ("fused.norm_rope_last_append", "rows"),
+    ("fused.norm_rope", "last"),
+    ("fused.q_gate_norm_rope_append", "unwritten"),
+    ("fused.pool_attention", ""),
+    ("fused.hc_fold_pre", ""),
+    ("fused.hc_pre", ""),
+    ("fused.mla_prefill_expanded", ""),
+    ("fused.hc_prenorm_project", ""),
+    ("fused.hc_gates_norm", ""),
+    ("fused.hc_gates", ""),
+    ("fused.hc_rmsnorm_f32", ""),
+    ("fused.hc_collapse", ""),
+    ("fused.hc_fold", ""),
+    ("fused.merge_lse", ""),
+    ("fused.index_layernorm_rope", ""),
+    ("fused.layernorm", ""),
+    ("fused.rmsnorm_gated", ""),
+    ("fused.norm_gate", ""),
+    ("fused.index_rope", ""),
+    ("fused.gate_sigmoid_mul", ""),
+    ("fused.hadamard", ""),
+    ("fused.relu2", ""),
+    ("fused.moe_sigmoid_gate_add", ""),
+    ("fused.modulate", ""),
+    ("fused.moe_bias_sum", ""),
+    ("fused.res_blend_rmsnorm", ""),
+    ("fused.res_blend", ""),
+    ("fused.rmsnorm", ""),
+    ("fused.lse_sink", ""),
+];
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[test]
+    fn static_order_matches_rules_all() {
+        let live: Vec<(&str, &str)> = rules::all()
+            .iter()
+            .map(|r| (r.kernel, r.form))
+            .collect();
+        assert_eq!(ORDER, live.as_slice());
+    }
+}

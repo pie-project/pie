@@ -50,8 +50,8 @@ use kernels_ir::{
     Quant, Region, Shape, Window,
 };
 use poem_ir::{
-    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Gather, Linear, NormAxis, NormWeight, Operands,
-    Operation, Trace, Ty, ValueId,
+    Attn, CacheRow, Def, Dim, Dtype, Elemwise, Gather, Linear, Operands, Operation, Trace, Ty,
+    ValueId,
 };
 
 use super::chain::{self, Builder, Escapes, Form, In, Out};
@@ -550,16 +550,25 @@ fn over_pieces(
                 && chain::rotation(head_dim, head_dim, theta, &turn)
                     .is_some_and(|t| table_fits(&t, freqs.as_ref()))
         }
-        Operation::Elemwise(Elemwise::Rmsnorm {
-            axis: NormAxis::Head(head),
+        Operation::Elemwise(Elemwise::Reduce {
+            axis: poem_ir::ReduceAxis::Head(head),
             ..
         }) => {
             pieces.iter().all(|w| *w == piece && whole(head, w))
-                && chain::row_of(trace, node) == rows(piece)
+                && (chain::row_of(trace, node) == rows(piece)
+                    || rows(piece).is_some_and(|r| chain::joins_narrow(trace, node, r)))
         }
         Operation::Elemwise(
-            Elemwise::Act { .. } | Elemwise::Binary { .. },
-        ) => pieces.iter().all(|w| *w == piece) && chain::row_of(trace, node) == rows(piece),
+            Elemwise::Act { .. }
+            | Elemwise::Binary { .. }
+            | Elemwise::Cast { .. }
+            | Elemwise::Unary { .. }
+            | Elemwise::Fill { .. },
+        ) => {
+            pieces.iter().all(|w| *w == piece)
+                && (chain::row_of(trace, node) == rows(piece)
+                    || rows(piece).is_some_and(|r| chain::joins_narrow(trace, node, r)))
+        }
         Operation::Attn(Attn::KvAppend { .. }) => {
             append_of(trace, node, product, windows).is_some()
         }
@@ -640,20 +649,22 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
     let mut computed: Vec<ValueId> = vec![product.y];
     let mut ins: Vec<(ValueId, Input)> = Vec::new();
     let mut ids = Vec::new();
+    // Head widths reduced inside the epilogue (a head's norm weight is one head wide).
+    let heads: Vec<u32> = epilogue
+        .iter()
+        .filter_map(|&node| match trace.nodes[node as usize].op {
+            Operation::Elemwise(Elemwise::Reduce {
+                axis: poem_ir::ReduceAxis::Head(head),
+                ..
+            }) => Some(head),
+            _ => None,
+        })
+        .collect();
     for &node in epilogue {
         let op = &trace.nodes[node as usize].op;
         let mut read_ids = Vec::new();
         op.inputs(&mut read_ids);
         let pieced = read_ids.iter().any(|v| windows.contains_key(v));
-        // A head's norm weight, one head wide, every head reading it.
-        let head = match *op {
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                axis: NormAxis::Head(head),
-                weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
-                ..
-            }) => Some((w, head)),
-            _ => None,
-        };
         for read in chain::reads_of(op, width) {
             let v = read.value;
             if computed.contains(&v) || ins.iter().any(|(held, _)| *held == v) {
@@ -668,7 +679,7 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
             }
             let input = match chain::form(trace, v)? {
                 Form::Shared { width: w }
-                    if head.is_some_and(|(weight, size)| weight == v && u64::from(size) == w)
+                    if heads.iter().any(|&size| u64::from(size) == w)
                         && w < u64::from(width) =>
                 {
                     Input::Head(u32::try_from(w).ok()?)
@@ -781,6 +792,15 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
         .copied()
         .filter(|&v| escapes.leaves(v, run))
         .collect();
+    // Do not split mid-way through an f32 math chain (such as the leading
+    // `Cast(F32) + Mul(xf, xf)` of a row norm whose `Reduce(Row)` cannot join),
+    // spilling f32 intermediates instead of stopping at the last bf16 boundary.
+    if outs
+        .iter()
+        .any(|&v| chain::dtype_of(trace, v) == Dtype::F32)
+    {
+        return None;
+    }
     // The paged results past them: the append's k into the cache's keys,
     // its v into its values.
     let input_of = |v: ValueId| {

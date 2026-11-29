@@ -15,8 +15,7 @@ use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{
-    Binding, BindingId, Cover, Elemwise, ExecCapability, Operation, ParamSource, Realization,
-    RealizeGuard, Trace,
+    Binding, BindingId, Cover, ExecCapability, ParamSource, Realization, RealizeGuard, Trace,
 };
 
 const CEILING: u32 = 256;
@@ -131,22 +130,25 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     // over every `[ResidualAdd, Rmsnorm]` pair in the trace.
     let mut unaliased_trace = base_trace.clone();
     let mut residual_pairs = Vec::new();
-    for i in 0..unaliased_trace.nodes.len().saturating_sub(4) {
+    for i in 0..unaliased_trace.nodes.len().saturating_sub(14) {
         if let Some((x, y, y_out)) = poem_ir::decode_residual_add(&unaliased_trace.nodes[i..i + 4])
-            && let Operation::Elemwise(Elemwise::Rmsnorm {
-                x: norm_in,
-                weight: poem_ir::NormWeight::Scale(w) | poem_ir::NormWeight::PlusOne(w),
-                y: out,
-                ..
-            }) = &unaliased_trace.nodes[i + 4].op
-            && *norm_in == y_out
+            && let Some((
+                nlen,
+                poem_ir::RmsnormMatch {
+                    x: norm_in,
+                    weight: poem_ir::NormWeight::Scale(w) | poem_ir::NormWeight::PlusOne(w),
+                    y: out,
+                    ..
+                },
+            )) = poem_ir::decode_rmsnorm_ops_prefix(&unaliased_trace.nodes[i + 4..])
+            && norm_in == y_out
         {
             residual_pairs.push((y, y_out));
             unaliased_trace.covers.push(Cover {
-                span: (i as u32)..((i + 5) as u32),
+                span: (i as u32)..((i + 4 + nlen) as u32),
                 children: Vec::new(),
-                ins: vec![x, y, *w],
-                outs: vec![y_out, *out],
+                ins: vec![x, y, w],
+                outs: vec![y_out, out],
                 candidates: vec![Realization {
                     guard: RealizeGuard::Dynamic { batch_dep: false },
                     mode: ExecCapability::CaptureSafe,

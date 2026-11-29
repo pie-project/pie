@@ -2,7 +2,6 @@ use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, RowAxis, compil
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Operation, Param, Trace, Ty, ValueDecl, ValueId,
 };
-use poem_ir::{NormAxis, NormWeight};
 
 #[test]
 fn a_plan_that_states_patch_rows_bakes_two_units_and_stands_the_fold_down() {
@@ -57,13 +56,7 @@ fn tower_and_trunk() -> Trace {
     {
         let y = push(&mut values, Def::Op(at as u32), ty);
         nodes.push(Node {
-            op: Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
-                x: chain,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }),
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: chain, y }),
             guard: Guard::Always,
             layer: None,
         });

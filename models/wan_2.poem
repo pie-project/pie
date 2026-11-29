@@ -2,6 +2,7 @@
 # miniatures of its denoiser alone.
 
 load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "embedder", "linear", "norm_modulate", "reordered", "run_linear")
+load("//lib/norm.poem", "rmsnorm")
 
 RAW = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["</s>", "<pad>", "<unk>"]], pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3})
@@ -563,21 +564,21 @@ def text_encode(arm, te):
 
     def layer(l, w, y):
         table = ops.elemwise.relative_bucket_bias(arm, w.rel_bias, te.max_tokens, te.buckets, TE_MAX_DISTANCE, True)
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, TE_EPS)
+        x = rmsnorm(y, w.attn_norm, TE_EPS)
         q = ops.linear.matmul(x, w.q)
         k = ops.linear.matmul(x, w.k)
         v = ops.linear.matmul(x, w.v)
         o = attend(q, k, v, rows, rows, te.head_dim, 1.0, ops.attn.relative_bias(table, te.max_tokens))
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
 
-        x = ops.elemwise.rmsnorm(y, w.ffn_norm, TE_EPS)
+        x = rmsnorm(y, w.ffn_norm, TE_EPS)
         gate = ops.linear.matmul(x, w.wi_0)
         up = ops.linear.matmul(x, w.wi_1)
         act = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
         return ops.elemwise.residual_add(ops.linear.matmul(act, w.wo), y)
 
     y = arm.fold_layers(te.layers, y, layer)
-    out = ops.elemwise.rmsnorm(y, te.final_norm, TE_EPS)
+    out = rmsnorm(y, te.final_norm, TE_EPS)
     output("hidden", out)
 
 def run_block(x, c, b, e, d, vg, cg):
@@ -591,7 +592,7 @@ def run_block(x, c, b, e, d, vg, cg):
 
     def turn(x, gain):
         return ops.elemwise.rope_axes(
-            ops.elemwise.rmsnorm(x, gain, NORM_EPS),
+            rmsnorm(x, gain, NORM_EPS),
             vg.positions,
             d.rope_dims,
             [ROPE_THETA] * 4,
@@ -614,9 +615,9 @@ def run_block(x, c, b, e, d, vg, cg):
     x = ops.elemwise.gated_residual_add(x, attn_gate, run_linear(b.self_attn.out, o), vg.lanes)
 
     hc = ops.elemwise.layernorm(x, b.norm2, b.norm2_bias, NORM_EPS)
-    cq = ops.elemwise.rmsnorm(run_linear(b.cross.q, hc), b.cross.norm_q, NORM_EPS)
+    cq = rmsnorm(run_linear(b.cross.q, hc), b.cross.norm_q, NORM_EPS)
     ck, cv = run_linear(b.cross.k, c), run_linear(b.cross.v, c)
-    ck = ops.elemwise.rmsnorm(ck, b.cross.norm_k, NORM_EPS)
+    ck = rmsnorm(ck, b.cross.norm_k, NORM_EPS)
     ca = attend(cq, ck, cv, vg, cg, hd, d.sm_scale, group_block_diagonal())
     x = ops.elemwise.residual_add(run_linear(b.cross.out, ca), x)
 
@@ -677,7 +678,7 @@ def vconv(x, g, c, arm):
     return ops.conv.conv3d(x, g, c.w, c.bias, shape, c.cache)
 
 def norm_silu(x, gain):
-    return ops.elemwise.silu(ops.elemwise.rmsnorm(x, gain, VAE_EPS))
+    return ops.elemwise.silu(rmsnorm(x, gain, VAE_EPS))
 
 def run_resnet(x, g, r, arm):
     h = norm_silu(x, r.norm1)
@@ -689,7 +690,7 @@ def run_resnet(x, g, r, arm):
 
 def run_mid_attention(x, g, a):
     width = a.proj.w.shape[0]
-    h = ops.elemwise.rmsnorm(x, a.norm, VAE_EPS)
+    h = rmsnorm(x, a.norm, VAE_EPS)
     q, k, v = ops.gather.split_qkv(run_linear(a.qkv, h), width, width)
     o = ops.attn.voxel_over(q, k, v, g, segment(frames = 1), f32(1.0 / f32(sqrt(width))))
     return ops.elemwise.add(x, run_linear(a.proj, o))

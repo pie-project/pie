@@ -327,7 +327,7 @@ mod tests {
         let budgets = crate::Budgets::of(Budget::new(4, 16));
         let grouped_profile = DeviceProfile {
             sms: 132,
-            grouped: vec!["elemwise.rmsnorm".to_string()],
+            grouped: vec!["elemwise.cast".to_string()],
             ..DeviceProfile::default()
         };
         let plain_profile = DeviceProfile {

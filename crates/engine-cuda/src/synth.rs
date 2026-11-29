@@ -190,18 +190,24 @@ fn extract_pack_specs(
         match *spec {
             poem_ir::SpecExtract::ConstF32(v) => out.push(kernels_ir::SpecScalar::F32(v)),
             poem_ir::SpecExtract::NodeEps(idx) => {
-                let node = nodes.get(idx as usize).ok_or_else(|| {
+                let tail = nodes.get(idx as usize..).ok_or_else(|| {
                     format!("spec_eps({idx}) out of bounds for {}-node span", nodes.len())
                 })?;
-                let eps = match &node.op {
-                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm { eps, .. })
-                    | poem_ir::Operation::Elemwise(poem_ir::Elemwise::RmsnormBy { eps, .. }) => *eps,
-                    other => {
-                        return Err(format!(
-                            "spec_eps({idx}) expected norm op, found {}",
-                            poem_ir::Operands::name(other)
-                        ));
-                    }
+                let eps = if let Some((_, m)) = poem_ir::decode_rmsnorm_ops_prefix(tail) {
+                    m.eps
+                } else if let Some((_, m)) = poem_ir::decode_layernorm_prefix(tail) {
+                    m.eps
+                } else if let Some(poem_ir::Node {
+                    op: poem_ir::Operation::Elemwise(poem_ir::Elemwise::Fill { value, .. }),
+                    ..
+                }) = tail.first()
+                {
+                    *value
+                } else {
+                    return Err(format!(
+                        "spec_eps({idx}) expected norm or fill op, found {}",
+                        poem_ir::Operands::name(&tail[0].op)
+                    ));
                 };
                 out.push(kernels_ir::SpecScalar::F32(eps));
             }
@@ -223,18 +229,25 @@ fn extract_pack_specs(
                 out.push(kernels_ir::SpecScalar::F32(scale));
             }
             poem_ir::SpecExtract::NodePlusOne(idx) => {
-                let node = nodes.get(idx as usize).ok_or_else(|| {
+                let tail = nodes.get(idx as usize..).ok_or_else(|| {
                     format!(
                         "spec_plus_one({idx}) out of bounds for {}-node span",
                         nodes.len()
                     )
                 })?;
-                let off = match &node.op {
-                    poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rmsnorm {
-                        weight: poem_ir::NormWeight::PlusOne(_),
-                        ..
-                    }) => 1.0f32,
-                    _ => 0.0f32,
+                let off = if matches!(
+                    poem_ir::decode_rmsnorm_ops_prefix(tail),
+                    Some((
+                        _,
+                        poem_ir::RmsnormMatch {
+                            weight: poem_ir::NormWeight::PlusOne(_),
+                            ..
+                        }
+                    ))
+                ) {
+                    1.0f32
+                } else {
+                    0.0f32
                 };
                 out.push(kernels_ir::SpecScalar::F32(off));
             }

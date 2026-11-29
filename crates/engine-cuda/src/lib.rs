@@ -112,6 +112,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::rmsnorm_gated(),
             rules::norm_gate(),
             rules::res_blend(),
+            rules::rmsnorm(),
         ]
     });
 #[cfg(feature = "rocm")]
@@ -162,6 +163,7 @@ pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
             rules::hc_norm_project(),
             rules::gdn_step(),
             rules::q_gate_norm_rope_append(Intermediates::Written),
+            rules::rmsnorm(),
         ]
     });
 
@@ -430,6 +432,87 @@ mod tests {
             }
         }
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
+    }
+
+    /// Every RMSNorm site across every catalog deployment is claimed by a CUDA
+    /// `fused.*` cover (`fused.rmsnorm` or a larger fused cover such as
+    /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,
+    /// `fused.res_blend_rmsnorm`, etc.) — zero uncovered rmsnorm sites slip
+    /// through to primitive ops.
+    #[cfg(not(feature = "rocm"))]
+    #[test]
+    fn every_catalog_rmsnorm_site_is_covered_on_cuda() {
+        let platform = poem_ir::Platform::Cuda;
+        let pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
+        let mut uncovered = Vec::new();
+        let mut total_sites = 0usize;
+        let mut seen_models = std::collections::BTreeSet::new();
+        for row in poem_compiler::catalog::deployments() {
+            if !seen_models.insert(row.model.id.clone()) {
+                continue;
+            }
+            let Ok(trace) = row.try_trace(platform) else {
+                continue;
+            };
+            let covered =
+                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let mut i = 0usize;
+            while i < covered.nodes.len() {
+                let matched = poem_ir::decode_rmsnorm_ops_prefix(&covered.nodes[i..])
+                    .map(|(len, _)| ("rmsnorm", len))
+                    .or_else(|| {
+                        poem_ir::decode_rmsnorm_gated_prefix(&covered.nodes[i..])
+                            .map(|(len, _)| ("rmsnorm_gated", len))
+                    });
+                if let Some((kind, len)) = matched {
+                    total_sites += 1;
+                    let start = i as u32;
+                    let end = (i + len) as u32;
+                    let has_pack_cover = covered.covers.iter().any(|c| {
+                        c.span.start <= start
+                            && c.span.end >= end
+                            && c.candidates
+                                .iter()
+                                .any(|cand| matches!(cand.binding, poem_ir::Binding::Pack(_)))
+                    });
+                    if !has_pack_cover {
+                        uncovered.push(format!("{}: {kind} at {start}..{end}", row.name));
+                    }
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        assert!(total_sites > 0, "catalog must contain rmsnorm sites");
+        assert!(
+            uncovered.is_empty(),
+            "uncovered rmsnorm sites ({} of {total_sites}):\n{}",
+            uncovered.len(),
+            uncovered.join("\n")
+        );
+        // Every model package must route RMSNorm through `models/lib/norm.poem`.
+        let models_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let canonical = models_dir.join("lib/norm.poem");
+        let mut stack = vec![models_dir];
+        let mut direct_calls = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read models dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "poem") && path != canonical {
+                    let src = std::fs::read_to_string(&path).expect("read .poem");
+                    if src.contains("ops.elemwise.rmsnorm") {
+                        direct_calls.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            direct_calls.is_empty(),
+            "direct ops.elemwise.rmsnorm* calls outside models/lib/norm.poem: {direct_calls:?}"
+        );
     }
 
     /// No `SynthRegion` / `SynthAnchored` / `SynthEpilogue` cover of a catalog

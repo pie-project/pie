@@ -634,15 +634,41 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Elemwise::Binary { x, y, op, z } => {
+                let x_is_w = matches!(
+                    self.trace.values[self.resolve(x)?.0 as usize].def,
+                    Def::Weight(_)
+                );
+                let y_is_w = matches!(
+                    self.trace.values[self.resolve(y)?.0 as usize].def,
+                    Def::Weight(_)
+                );
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
-                let rows = xs.rows.max(ys.rows);
-                let width = xs.width.max(ys.width);
-                let fetch = |b_rows: usize, b_width: usize, v: &[f32], t: usize, c: usize| -> f32 {
+                let (xr, xw) = if x_is_w {
+                    (1, xs.v.len())
+                } else {
+                    (xs.rows, xs.width)
+                };
+                let (yr, yw) = if y_is_w {
+                    (1, ys.v.len())
+                } else {
+                    (ys.rows, ys.width)
+                };
+                let rows = xr.max(yr);
+                let width = xw.max(yw);
+                let fetch = |b_rows: usize,
+                             b_width: usize,
+                             is_w: bool,
+                             v: &[f32],
+                             t: usize,
+                             c: usize|
+                 -> f32 {
                     let r = if b_rows == 1 { 0 } else { t };
                     let col = if b_width == 1 {
                         0
                     } else if b_width == width {
                         c
+                    } else if is_w {
+                        c % b_width
                     } else {
                         c / (width / b_width)
                     };
@@ -651,8 +677,8 @@ impl Run<'_> {
                 let mut out = Vec::with_capacity(rows * width);
                 for t in 0..rows {
                     for c in 0..width {
-                        let a = fetch(xs.rows, xs.width, xs.v, t, c);
-                        let b = fetch(ys.rows, ys.width, ys.v, t, c);
+                        let a = fetch(xr, xw, x_is_w, xs.v, t, c);
+                        let b = fetch(yr, yw, y_is_w, ys.v, t, c);
                         out.push(match op {
                             BinaryOp::Add => a + b,
                             BinaryOp::Sub => a - b,

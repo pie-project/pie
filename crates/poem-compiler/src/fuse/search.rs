@@ -17,7 +17,33 @@ pub(super) struct Shape {
     pub(super) template: Template,
     trees: Vec<Tree>,
     kinds: Vec<Kind>,
+    tags: Vec<OpTag>,
+    anchor_op: &'static str,
+    anchor_tag: OpTag,
     steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpTag {
+    None,
+    Binary(poem_ir::BinaryOp),
+    Unary(std::mem::Discriminant<poem_ir::UnaryOp>),
+    Act(std::mem::Discriminant<poem_ir::ActFn>),
+    Reduce(poem_ir::ReduceOp),
+}
+
+fn op_tag(op: &Operation) -> OpTag {
+    match op {
+        Operation::Elemwise(poem_ir::Elemwise::Binary { op, .. }) => OpTag::Binary(*op),
+        Operation::Elemwise(poem_ir::Elemwise::Unary { op, .. }) => {
+            OpTag::Unary(std::mem::discriminant(op))
+        }
+        Operation::Elemwise(poem_ir::Elemwise::Act { act, .. }) => {
+            OpTag::Act(std::mem::discriminant(act))
+        }
+        Operation::Elemwise(poem_ir::Elemwise::Reduce { op, .. }) => OpTag::Reduce(*op),
+        _ => OpTag::None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,9 +59,95 @@ enum Kind {
 /// and an op that reads a bound value is one of that value's readers.
 #[derive(Clone, Copy)]
 enum Step {
-    Anchor,
+    Anchor(usize),
     Defines(usize, ValueId),
     Reads(usize, ValueId),
+}
+
+fn anchor_rank(op: &Operation) -> u8 {
+    match op {
+        Operation::Elemwise(poem_ir::Elemwise::Fill { .. }) => 6,
+        Operation::Elemwise(poem_ir::Elemwise::Cast { .. }) => 5,
+        Operation::Elemwise(poem_ir::Elemwise::Binary { .. }) => 4,
+        Operation::Elemwise(poem_ir::Elemwise::Act { .. }) => 3,
+        Operation::Elemwise(poem_ir::Elemwise::Unary { .. }) => 2,
+        Operation::Elemwise(poem_ir::Elemwise::Reduce { .. }) => 1,
+        _ => 0,
+    }
+}
+
+fn build_plan(
+    trace: &Trace,
+    kinds: &[Kind],
+    fanout: &[usize],
+    anchor: usize,
+) -> (Vec<Step>, usize, usize) {
+    let n = trace.nodes.len();
+    let mut steps = Vec::with_capacity(n);
+    steps.push(Step::Anchor(anchor));
+    let mut placed = vec![false; n];
+    placed[anchor] = true;
+    let mut bound = BTreeSet::new();
+    operands(&trace.nodes[anchor].op, &mut bound);
+    let mut hole_reads = 0usize;
+    let mut total_reads = 0usize;
+    while steps.len() < n {
+        let next = (0..n)
+            .filter(|&p| !placed[p])
+            .find_map(|p| {
+                let mut outs = Vec::new();
+                trace.nodes[p].op.outputs(&mut outs);
+                outs.into_iter()
+                    .find(|v| bound.contains(v))
+                    .map(|v| Step::Defines(p, v))
+            })
+            .or_else(|| {
+                // Prefer non-Fill ops reading a low-fanout Computed value first so
+                // `Fill` constants resolve deterministically via `Step::Defines`
+                // and we avoid fanning out over shared inputs or broadcast weights.
+                (0..n)
+                    .filter(|&p| !placed[p])
+                    .filter_map(|p| {
+                        let is_fill = matches!(
+                            trace.nodes[p].op,
+                            Operation::Elemwise(poem_ir::Elemwise::Fill { .. })
+                        );
+                        let mut ins = Vec::new();
+                        trace.nodes[p].op.inputs(&mut ins);
+                        ins.into_iter()
+                            .filter(|v| bound.contains(v))
+                            .min_by_key(|v| {
+                                (kinds[v.0 as usize] != Kind::Computed, fanout[v.0 as usize])
+                            })
+                            .map(|v| {
+                                let rank = (
+                                    is_fill,
+                                    kinds[v.0 as usize] != Kind::Computed,
+                                    fanout[v.0 as usize],
+                                );
+                                (rank, Step::Reads(p, v))
+                            })
+                    })
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, step)| step)
+            })
+            .expect("a pattern's ops are connected through the values they share");
+        let p = match next {
+            Step::Defines(p, _) => p,
+            Step::Reads(p, v) => {
+                total_reads += 1;
+                if kinds[v.0 as usize] != Kind::Computed || fanout[v.0 as usize] > 2 {
+                    hole_reads += 1;
+                }
+                p
+            }
+            Step::Anchor(_) => unreachable!("only the first op anchors"),
+        };
+        placed[p] = true;
+        operands(&trace.nodes[p].op, &mut bound);
+        steps.push(next);
+    }
+    (steps, hole_reads, total_reads)
 }
 
 impl Shape {
@@ -56,57 +168,56 @@ impl Shape {
                 }
             })
             .collect();
-        let mut steps = vec![Step::Anchor];
-        let mut placed = vec![false; trace.nodes.len()];
-        placed[0] = true;
-        let mut bound = BTreeSet::new();
-        operands(&trace.nodes[0].op, &mut bound);
-        while steps.len() < trace.nodes.len() {
-            let next = (0..trace.nodes.len())
-                .filter(|&p| !placed[p])
-                .find_map(|p| {
-                    let mut outs = Vec::new();
-                    trace.nodes[p].op.outputs(&mut outs);
-                    outs.into_iter()
-                        .find(|v| bound.contains(v))
-                        .map(|v| Step::Defines(p, v))
-                })
-                .or_else(|| {
-                    // Prefer non-Fill ops reading a Computed value first so
-                    // `Fill` constants are resolved deterministically via
-                    // `Step::Defines` from the op that consumes them, and we
-                    // avoid fanning out over shared external inputs (like
-                    // `positions` or `x`) when an internal edge is available.
-                    (0..trace.nodes.len())
-                        .filter(|&p| !placed[p])
-                        .filter_map(|p| {
-                            let is_fill =
-                                matches!(trace.nodes[p].op, Operation::Elemwise(poem_ir::Elemwise::Fill { .. }));
-                            let mut ins = Vec::new();
-                            trace.nodes[p].op.inputs(&mut ins);
-                            ins.into_iter()
-                                .filter(|v| bound.contains(v))
-                                .min_by_key(|v| kinds[v.0 as usize] != Kind::Computed)
-                                .map(|v| {
-                                    let rank = (is_fill, kinds[v.0 as usize] != Kind::Computed);
-                                    (rank, Step::Reads(p, v))
-                                })
-                        })
-                        .min_by_key(|(rank, _)| *rank)
-                        .map(|(_, step)| step)
-                })
-                .expect("a pattern's ops are connected through the values they share");
-            let (Step::Defines(p, _) | Step::Reads(p, _)) = next else {
-                unreachable!("only the first op anchors")
-            };
-            placed[p] = true;
-            operands(&trace.nodes[p].op, &mut bound);
-            steps.push(next);
+        let mut fanout = vec![0usize; trace.values.len()];
+        let mut ins = Vec::new();
+        for node in &trace.nodes {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            for v in &ins {
+                fanout[v.0 as usize] += 1;
+            }
         }
+        // Choose candidate anchors: all sinks (outputs unread inside the
+        // template), plus the last occurrence of each op kind, plus node 0.
+        let mut candidates = BTreeSet::new();
+        candidates.insert(0usize);
+        let mut last_by_op: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        let mut outs = Vec::new();
+        for (i, node) in trace.nodes.iter().enumerate() {
+            last_by_op.insert(node.op.name(), i);
+            outs.clear();
+            node.op.outputs(&mut outs);
+            if outs.iter().any(|v| fanout[v.0 as usize] == 0) {
+                candidates.insert(i);
+            }
+        }
+        candidates.extend(last_by_op.into_values());
+
+        let (anchor, steps) = candidates
+            .into_iter()
+            .map(|cand| {
+                let (steps, hole_reads, total_reads) = build_plan(trace, &kinds, &fanout, cand);
+                let rank = anchor_rank(&trace.nodes[cand].op);
+                // Avoid high-fanout reads first, then avoid matching common ops
+                // (`Cast`/`Fill`/`Binary`) when a rarer op reaches the pattern
+                // with a short deterministic read tail.
+                let score = (hole_reads, total_reads > 8, rank, total_reads);
+                (score, cand, steps)
+            })
+            .min_by_key(|(score, _, _)| *score)
+            .map(|(_, cand, steps)| (cand, steps))
+            .expect("at least one anchor candidate");
+        let anchor_op = trace.nodes[anchor].op.name();
+        let tags: Vec<OpTag> = trace.nodes.iter().map(|n| op_tag(&n.op)).collect();
+        let anchor_tag = tags[anchor];
         Shape {
             template,
             trees,
             kinds,
+            tags,
+            anchor_op,
+            anchor_tag,
             steps,
         }
     }
@@ -193,10 +304,11 @@ pub(super) struct Binding {
 }
 
 pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
-    let p = &shape.template.trace;
-    if trace.nodes[at].op.name() != p.nodes[0].op.name() {
+    let op = &trace.nodes[at].op;
+    if op.name() != shape.anchor_op || op_tag(op) != shape.anchor_tag {
         return None;
     }
+    let p = &shape.template.trace;
     let start = Binding {
         values: vec![None; p.values.len()],
         attrs: vec![None; shape.template.attrs.len()],
@@ -219,6 +331,41 @@ pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at
     found
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_candidate(
+    trace: &Trace,
+    uses: &Uses,
+    shape: &Shape,
+    step: usize,
+    anchor: usize,
+    p: usize,
+    t: usize,
+    mut binding: Binding,
+    done: &mut dyn FnMut(&Binding) -> bool,
+) -> bool {
+    if binding.nodes.contains(&Some(t)) {
+        return false;
+    }
+    let node = &trace.nodes[t];
+    let pattern = &shape.template.trace.nodes[p];
+    if node.op.name() != pattern.op.name() || op_tag(&node.op) != shape.tags[p] {
+        return false;
+    }
+    if let Some(first) = binding.nodes.iter().flatten().next()
+        && trace.nodes[*first].guard != node.guard
+    {
+        return false;
+    }
+    binding.nodes[p] = Some(t);
+    unify(
+        trace,
+        shape,
+        &shape.trees[p],
+        &uses.trees[t],
+        &mut binding,
+    ) && extend(trace, uses, shape, step + 1, anchor, binding, done)
+}
+
 fn extend(
     trace: &Trace,
     uses: &Uses,
@@ -231,52 +378,63 @@ fn extend(
     let Some(&how) = shape.steps.get(step) else {
         return done(&binding);
     };
-    let (p, candidates): (usize, Vec<usize>) = match how {
-        Step::Anchor => (0, vec![anchor]),
+    match how {
+        Step::Anchor(p) => try_candidate(trace, uses, shape, step, anchor, p, anchor, binding, done),
         Step::Defines(p, v) => {
             let bound = binding.values[v.0 as usize].expect("a step follows a bound value");
             match trace.values[bound.0 as usize].def {
-                Def::Op(i) if (i as usize) < trace.nodes.len() => (p, vec![i as usize]),
-                _ => (p, Vec::new()),
+                Def::Op(i) if (i as usize) < trace.nodes.len() => {
+                    try_candidate(trace, uses, shape, step, anchor, p, i as usize, binding, done)
+                }
+                _ => false,
             }
         }
         Step::Reads(p, v) => {
             let bound = binding.values[v.0 as usize].expect("a step follows a bound value");
-            let readers = uses.readers[bound.0 as usize]
-                .iter()
-                .map(|&i| i as usize)
-                .collect();
-            (p, readers)
-        }
-    };
-    let pattern = &shape.template.trace.nodes[p];
-    for t in candidates {
-        if binding.nodes.contains(&Some(t)) {
-            continue;
-        }
-        let node = &trace.nodes[t];
-        if node.op.name() != pattern.op.name() {
-            continue;
-        }
-        if let Some(first) = binding.nodes.iter().flatten().next()
-            && trace.nodes[*first].guard != node.guard
-        {
-            continue;
-        }
-        let mut next = binding.clone();
-        next.nodes[p] = Some(t);
-        if unify(
-            trace,
-            shape,
-            &shape.trees[p],
-            &uses.trees[t],
-            &mut next,
-        ) && extend(trace, uses, shape, step + 1, anchor, next, done)
-        {
-            return true;
+            let readers = &uses.readers[bound.0 as usize];
+            if readers.is_empty() {
+                return false;
+            }
+            let pattern_name = shape.template.trace.nodes[p].op.name();
+            let pattern_tag = shape.tags[p];
+            let first_bound = binding.nodes.iter().flatten().next().copied();
+            let mut last: Option<usize> = None;
+            for &r in readers {
+                let t = r as usize;
+                let node = &trace.nodes[t];
+                if node.op.name() != pattern_name || op_tag(&node.op) != pattern_tag {
+                    continue;
+                }
+                if let Some(f) = first_bound
+                    && trace.nodes[f].guard != node.guard
+                {
+                    continue;
+                }
+                if binding.nodes.contains(&Some(t)) {
+                    continue;
+                }
+                if let Some(prev) = last.replace(t)
+                    && try_candidate(
+                        trace,
+                        uses,
+                        shape,
+                        step,
+                        anchor,
+                        p,
+                        prev,
+                        binding.clone(),
+                        done,
+                    )
+                {
+                    return true;
+                }
+            }
+            if let Some(t) = last {
+                return try_candidate(trace, uses, shape, step, anchor, p, t, binding, done);
+            }
+            false
         }
     }
-    false
 }
 
 fn unify(trace: &Trace, shape: &Shape, p: &Tree, t: &Tree, b: &mut Binding) -> bool {

@@ -56,94 +56,82 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 .map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Gather(Gather::SplitRows {
-                        x: kv_a,
-                        width: kv_lora_rank,
-                        left: kv_c_raw,
-                        right: k_pe,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rmsnorm {
-                        x: nx,
-                        weight: NormWeight::Scale(weight),
-                        axis: NormAxis::Row,
-                        eps,
-                        y: kv_c,
-                    }),
-                ..
-            },
-        ] = nodes
-            && nx == kv_c_raw
+        if let Some(poem_ir::Node {
+            op:
+                Operation::Gather(Gather::SplitRows {
+                    x: kv_a,
+                    width: kv_lora_rank,
+                    left: kv_c_raw,
+                    right: k_pe,
+                }),
+            ..
+        }) = nodes.first()
+            && let Some(poem_ir::RmsnormMatch {
+                x: nx,
+                weight: NormWeight::Scale(weight),
+                axis: NormAxis::Row,
+                eps,
+                y: kv_c,
+            }) = poem_ir::decode_rmsnorm(&nodes[1..], self.values())
+            && nx == *kv_c_raw
         {
             kernels_slang::attn::mla::latents(
                 self.ctx,
                 self.tensor(*kv_a),
-                self.tensor(*weight),
-                *eps,
+                self.tensor(weight),
+                eps,
                 *kv_lora_rank,
-                self.tensor(*kv_c),
+                self.tensor(kv_c),
                 self.tensor(*k_pe),
             )
             .map_err(crate::error::kernel)?;
             return Ok(true);
         }
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Gather(Gather::SplitRows {
-                        x: kv_a,
-                        width: kv_lora_rank,
-                        left: kv_c_raw,
-                        right: k_pe_raw,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rmsnorm {
-                        x: nx,
-                        weight: NormWeight::Scale(weight),
-                        axis: NormAxis::Row,
-                        eps,
-                        y: kv_c,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Rope {
-                        q: rq,
-                        k: None,
-                        positions,
-                        head_dim: rope_dim,
-                        theta,
-                        turn: Turn::Partial { .. },
-                        freqs: None,
-                        q_out: k_pe,
-                        k_out: None,
-                    }),
-                ..
-            },
-        ] = nodes
-            && nx == kv_c_raw
+        if let Some(poem_ir::Node {
+            op:
+                Operation::Gather(Gather::SplitRows {
+                    x: kv_a,
+                    width: kv_lora_rank,
+                    left: kv_c_raw,
+                    right: k_pe_raw,
+                }),
+            ..
+        }) = nodes.first()
+            && let Some((
+                nlen,
+                poem_ir::RmsnormMatch {
+                    x: nx,
+                    weight: NormWeight::Scale(weight),
+                    axis: NormAxis::Row,
+                    eps,
+                    y: kv_c,
+                },
+            )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1..])
+            && 1 + nlen + 1 == nodes.len()
+            && let Operation::Elemwise(Elemwise::Rope {
+                q: rq,
+                k: None,
+                positions,
+                head_dim: rope_dim,
+                theta,
+                turn: Turn::Partial { .. },
+                freqs: None,
+                q_out: k_pe,
+                k_out: None,
+            }) = &nodes[1 + nlen].op
+            && nx == *kv_c_raw
             && rq == k_pe_raw
         {
             kernels_slang::attn::mla::latents_rope(
                 self.ctx,
                 self.tensor(*kv_a),
                 self.tensor(*positions),
-                self.tensor(*weight),
-                *eps,
+                self.tensor(weight),
+                eps,
                 *kv_lora_rank,
                 *rope_dim,
                 *theta,
-                self.tensor(*kv_c),
+                self.tensor(kv_c),
                 self.tensor(*k_pe),
             )
             .map_err(crate::error::kernel)?;
@@ -991,6 +979,10 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             && m.weight.is_some()
         {
             self.rmsnorm_gated_op(&m).map_err(crate::error::kernel)?;
+            return Ok(true);
+        }
+        if let Some(m) = poem_ir::decode_rmsnorm(nodes, self.values()) {
+            self.rmsnorm_op(&m).map_err(crate::error::kernel)?;
             return Ok(true);
         }
         if let Some(m) = poem_ir::decode_res_blend(nodes) {

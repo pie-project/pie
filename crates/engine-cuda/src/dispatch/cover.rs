@@ -152,24 +152,18 @@ impl Run<'_> {
         let sym = symbol.unwrap_or("");
         match sym {
             "fused.residual_add_rmsnorm" => {
-                if nodes.len() == 5
+                if nodes.len() >= 15
                     && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
-                    && let Operation::Elemwise(Elemwise::Rmsnorm {
+                    && let Some(poem_ir::RmsnormMatch {
                         x: norm_in,
-                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                        weight: weight @ (NormWeight::Scale(w) | NormWeight::PlusOne(w)),
                         axis: NormAxis::Row,
                         eps,
                         y: out,
-                    }) = &nodes[4].op
-                    && *norm_in == y_out
+                    }) = poem_ir::decode_rmsnorm(&nodes[4..], self.values())
+                    && norm_in == y_out
                 {
-                    let plus_one = matches!(
-                        nodes[4].op,
-                        Operation::Elemwise(Elemwise::Rmsnorm {
-                            weight: NormWeight::PlusOne(_),
-                            ..
-                        })
-                    );
+                    let plus_one = matches!(weight, NormWeight::PlusOne(_));
                     let run_it = || {
                         let mut y_dst =
                             self.inplace_target("fused.residual_add_rmsnorm", y, y_out)?;
@@ -177,13 +171,13 @@ impl Run<'_> {
                             self.ctx(),
                             self.tensor(x),
                             &mut y_dst,
-                            self.tensor(*w),
+                            self.tensor(w),
                             plus_one,
-                            *eps,
-                            &mut self.tensor(*out),
+                            eps,
+                            &mut self.tensor(out),
                         )
                     };
-                    let landed = if self.lane_shaped(*out) {
+                    let landed = if self.lane_shaped(out) {
                         self.unseated(run_it)
                     } else {
                         run_it()
@@ -361,62 +355,31 @@ impl Run<'_> {
                 }
             }
             "fused.pool_compress" => {
-                let matched = match nodes {
-                    [
-                        Node {
-                            op: Operation::Attn(g @ Attn::PoolGather { .. }),
-                            ..
-                        },
-                        Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Rmsnorm {
-                                    weight: NormWeight::Scale(weight),
-                                    eps,
-                                    y: latent,
-                                    ..
-                                }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Elemwise(r @ Elemwise::Rope { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(a @ Attn::PoolKvAppend { .. }),
-                            ..
-                        },
-                    ] => Some((None, g, *weight, *eps, *latent, r, a)),
-                    [
-                        Node {
-                            op: Operation::Attn(st @ Attn::PoolStateWrite { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(g @ Attn::PoolGather { .. }),
-                            ..
-                        },
-                        Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Rmsnorm {
-                                    weight: NormWeight::Scale(weight),
-                                    eps,
-                                    y: latent,
-                                    ..
-                                }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Elemwise(r @ Elemwise::Rope { .. }),
-                            ..
-                        },
-                        Node {
-                            op: Operation::Attn(a @ Attn::PoolKvAppend { .. }),
-                            ..
-                        },
-                    ] => Some((Some(st), g, *weight, *eps, *latent, r, a)),
-                    _ => None,
+                let (state, g_idx) = match nodes.first().map(|n| &n.op) {
+                    Some(Operation::Attn(st @ Attn::PoolStateWrite { .. })) => (Some(st), 1usize),
+                    _ => (None, 0usize),
                 };
-                if let Some((state, gather, weight, eps, latent, rotate, append)) = matched {
+                if let Some(Node {
+                    op: Operation::Attn(gather @ Attn::PoolGather { .. }),
+                    ..
+                }) = nodes.get(g_idx)
+                    && let Some((nlen, poem_ir::RmsnormMatch {
+                        weight: NormWeight::Scale(weight),
+                        eps,
+                        y: latent,
+                        ..
+                    })) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[g_idx + 1..])
+                    && let Some([
+                        Node {
+                            op: Operation::Elemwise(rotate @ Elemwise::Rope { .. }),
+                            ..
+                        },
+                        Node {
+                            op: Operation::Attn(append @ Attn::PoolKvAppend { .. }),
+                            ..
+                        },
+                    ]) = nodes.get(g_idx + 1 + nlen..)
+                {
                     self.pool_compress(state, gather, weight, eps, latent, rotate, append)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -500,63 +463,62 @@ impl Run<'_> {
                 }
             }
             "fused.hc_gates_norm" => {
-                if nodes.len() >= 36
-                    && let Some(gates) = decode_hc_gates(&nodes[0..nodes.len() - 1])
-                    && let Node {
-                        op: Operation::Elemwise(norm @ Elemwise::Rmsnorm { .. }),
-                        ..
-                    } = &nodes[nodes.len() - 1]
-                {
-                    self.hc_gates_norm(gates, norm)
-                        .map_err(crate::error::kernel)?;
-                    return Ok(true);
+                for nlen in [11usize, 12] {
+                    if nodes.len() >= 35 + nlen
+                        && let Some(gates) = decode_hc_gates(&nodes[0..nodes.len() - nlen])
+                        && let Some(norm) =
+                            poem_ir::decode_rmsnorm(&nodes[nodes.len() - nlen..], self.values())
+                    {
+                        self.hc_gates_norm(gates, &norm)
+                            .map_err(crate::error::kernel)?;
+                        return Ok(true);
+                    }
                 }
             }
             "fused.res_blend_rmsnorm" => {
                 if let Some((len, blend)) = poem_ir::decode_res_blend_prefix(nodes)
-                    && len + 1 == nodes.len()
-                    && let Node {
-                        op: Operation::Elemwise(norm @ Elemwise::Rmsnorm { .. }),
-                        ..
-                    } = &nodes[len]
+                    && let Some(norm) = poem_ir::decode_rmsnorm(&nodes[len..], self.values())
                 {
-                    self.res_blend_rmsnorm(&blend, norm)
+                    self.res_blend_rmsnorm(&blend, &norm)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
             "fused.hc_pre" => {
-                if nodes.len() >= 46
-                    && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
-                    && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
-                    && normed == norm.y
-                    && let Some(gates) = decode_hc_gates(&nodes[10..nodes.len() - 1])
-                    && let Node {
-                        op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
-                        ..
-                    } = &nodes[nodes.len() - 1]
-                {
-                    let project = HcProjectSpec {
-                        normed,
-                        weight,
-                        stream_count: gates.stream_count,
-                        mixes,
-                    };
-                    self.hc_pre(norm, project, gates, rmsnorm)
-                        .map_err(crate::error::kernel)?;
-                    return Ok(true);
+                for nlen in [11usize, 12] {
+                    if nodes.len() >= 45 + nlen
+                        && let Some(norm) = decode_hc_rmsnorm_f32(&nodes[0..9])
+                        && let Some((normed, weight, mixes)) = decode_hc_matmul(&nodes[9])
+                        && normed == norm.y
+                        && let Some(gates) = decode_hc_gates(&nodes[10..nodes.len() - nlen])
+                        && let Some(rmsnorm) =
+                            poem_ir::decode_rmsnorm(&nodes[nodes.len() - nlen..], self.values())
+                    {
+                        let project = HcProjectSpec {
+                            normed,
+                            weight,
+                            stream_count: gates.stream_count,
+                            mixes,
+                        };
+                        self.hc_pre(norm, project, gates, &rmsnorm)
+                            .map_err(crate::error::kernel)?;
+                        return Ok(true);
+                    }
                 }
             }
             "fused.hc_fold_pre" => {
-                if nodes.len() >= 65
-                    && let Node {
-                        op: Operation::Elemwise(rmsnorm @ Elemwise::Rmsnorm { .. }),
-                        ..
-                    } = &nodes[nodes.len() - 1]
-                {
+                for nlen in [11usize, 12] {
+                    if nodes.len() < 64 + nlen {
+                        continue;
+                    }
+                    let Some(rmsnorm) =
+                        poem_ir::decode_rmsnorm(&nodes[nodes.len() - nlen..], self.values())
+                    else {
+                        continue;
+                    };
                     for m in 1..=8usize {
                         let fold_len = 11 + 8 * m;
-                        if nodes.len() <= fold_len + 45 {
+                        if nodes.len() <= fold_len + 44 + nlen {
                             continue;
                         }
                         if let Some(fold) = decode_hc_fold(&nodes[0..fold_len])
@@ -566,7 +528,7 @@ impl Run<'_> {
                                 decode_hc_matmul(&nodes[fold_len + 9])
                             && normed == norm.y
                             && let Some(gates) =
-                                decode_hc_gates(&nodes[fold_len + 10..nodes.len() - 1])
+                                decode_hc_gates(&nodes[fold_len + 10..nodes.len() - nlen])
                         {
                             let project = HcProjectSpec {
                                 normed,
@@ -574,7 +536,7 @@ impl Run<'_> {
                                 stream_count: gates.stream_count,
                                 mixes,
                             };
-                            self.hc_fold_pre(fold, norm, project, gates, rmsnorm)
+                            self.hc_fold_pre(fold, norm, project, gates, &rmsnorm)
                                 .map_err(crate::error::kernel)?;
                             return Ok(true);
                         }
@@ -594,9 +556,8 @@ impl Run<'_> {
                 }
             }
             "fused.norm_rope_pair" => {
-                if nodes.len() == 5
-                    && let Some(q) = decode_norm_rope_tail(&nodes[0..2])
-                    && let Some(kv) = decode_norm_rope_last_append(&nodes[2..5])
+                if let Some((qlen, q)) = decode_norm_rope_tail_prefix(nodes)
+                    && let Some(kv) = decode_norm_rope_last_append(&nodes[qlen..])
                 {
                     self.norm_rope_pair(q, kv).map_err(crate::error::kernel)?;
                     return Ok(true);
@@ -616,24 +577,18 @@ impl Run<'_> {
         let sym = symbol.unwrap_or("");
         match sym {
             "fused.residual_add_rmsnorm" => {
-                if nodes.len() == 5
+                if nodes.len() >= 15
                     && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
-                    && let Operation::Elemwise(Elemwise::Rmsnorm {
+                    && let Some(poem_ir::RmsnormMatch {
                         x: norm_in,
-                        weight: NormWeight::Scale(w) | NormWeight::PlusOne(w),
+                        weight: weight @ (NormWeight::Scale(w) | NormWeight::PlusOne(w)),
                         axis: NormAxis::Row,
                         eps,
                         y: out,
-                    }) = &nodes[4].op
-                    && *norm_in == y_out
+                    }) = poem_ir::decode_rmsnorm(&nodes[4..], self.values())
+                    && norm_in == y_out
                 {
-                    let plus_one = matches!(
-                        nodes[4].op,
-                        Operation::Elemwise(Elemwise::Rmsnorm {
-                            weight: NormWeight::PlusOne(_),
-                            ..
-                        })
-                    );
+                    let plus_one = matches!(weight, NormWeight::PlusOne(_));
                     let run_it = || {
                         let mut y_dst =
                             self.inplace_target("fused.residual_add_rmsnorm", y, y_out)?;
@@ -641,13 +596,13 @@ impl Run<'_> {
                             self.ctx(),
                             self.tensor(x),
                             &mut y_dst,
-                            self.tensor(*w),
+                            self.tensor(w),
                             plus_one,
-                            *eps,
-                            &mut self.tensor(*out),
+                            eps,
+                            &mut self.tensor(out),
                         )
                     };
-                    let ran = if self.lane_shaped(*out) {
+                    let ran = if self.lane_shaped(out) {
                         self.unseated(run_it)
                     } else {
                         run_it()
@@ -702,81 +657,66 @@ impl Run<'_> {
                 }
             }
             "fused.residual_add_rmsnorm_matmul" => {
-                if nodes.len() == 6
+                if nodes.len() >= 16
                     && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
-                    && let [
-                        Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Rmsnorm {
-                                    x: norm_in,
-                                    weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
-                                    axis: NormAxis::Row,
-                                    eps,
-                                    y: out,
-                                }),
-                            ..
+                    && let Some((
+                        nlen,
+                        poem_ir::RmsnormMatch {
+                            x: norm_in,
+                            weight: nw @ (NormWeight::Scale(weight) | NormWeight::PlusOne(weight)),
+                            axis: NormAxis::Row,
+                            eps,
+                            y: out,
                         },
-                        Node {
-                            op:
-                                Operation::Linear(Linear::Matmul {
-                                    act,
-                                    w,
-                                    input_scales: None,
-                                    scales: None,
-                                    quant: None,
-                                    logits: false,
-                                    y: z,
-                                }),
-                            ..
-                        },
-                    ] = &nodes[4..6]
-                    && *norm_in == y_out
-                    && act == out
+                    )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[4..])
+                    && 4 + nlen + 1 == nodes.len()
+                    && let Operation::Linear(Linear::Matmul {
+                        act,
+                        w,
+                        input_scales: None,
+                        scales: None,
+                        quant: None,
+                        logits: false,
+                        y: z,
+                    }) = &nodes[4 + nlen].op
+                    && norm_in == y_out
+                    && *act == out
                 {
-                    let plus_one = matches!(
-                        nodes[4].op,
-                        Operation::Elemwise(Elemwise::Rmsnorm {
-                            weight: NormWeight::PlusOne(_),
-                            ..
-                        })
-                    );
-                    self.norm_matmul_cover(x, y, y_out, *weight, plus_one, *eps, *out, *w, *z)
+                    let plus_one = matches!(nw, NormWeight::PlusOne(_));
+                    self.norm_matmul_cover(x, y, y_out, weight, plus_one, eps, out, *w, *z)
                         .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
             }
             "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
-                if nodes.len() >= 8
+                if nodes.len() >= 18
                     && let Some((x, y, y_out)) = poem_ir::decode_residual_add(&nodes[0..4])
-                    && let [
-                        Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Rmsnorm {
-                                    x: norm_in,
-                                    weight: NormWeight::Scale(weight) | NormWeight::PlusOne(weight),
-                                    axis: NormAxis::Row,
-                                    eps,
-                                    y: out,
-                                }),
-                            ..
+                    && let Some((
+                        nlen,
+                        poem_ir::RmsnormMatch {
+                            x: norm_in,
+                            weight: nw @ (NormWeight::Scale(weight) | NormWeight::PlusOne(weight)),
+                            axis: NormAxis::Row,
+                            eps,
+                            y: out,
                         },
-                        Node {
-                            op:
-                                Operation::Linear(Linear::Matmul {
-                                    act,
-                                    w: gate_up,
-                                    input_scales: None,
-                                    scales: None,
-                                    quant: None,
-                                    logits: false,
-                                    y: packed,
-                                }),
-                            ..
-                        },
-                    ] = &nodes[4..6]
+                    )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[4..])
+                    && let Some(Node {
+                        op:
+                            Operation::Linear(Linear::Matmul {
+                                act,
+                                w: gate_up,
+                                input_scales: None,
+                                scales: None,
+                                quant: None,
+                                logits: false,
+                                y: packed,
+                            }),
+                        ..
+                    }) = nodes.get(4 + nlen)
                     && let Some((glu_len, glu)) =
-                        poem_ir::decode_glu_prefix(&nodes[6..], self.values())
-                    && 6 + glu_len + 1 == nodes.len()
+                        poem_ir::decode_glu_prefix(&nodes[5 + nlen..], self.values())
+                    && 5 + nlen + glu_len + 1 == nodes.len()
                     && glu.packed == Some(*packed)
                     && glu.gate.is_none()
                     && glu.up.is_none()
@@ -791,26 +731,20 @@ impl Run<'_> {
                         quant: None,
                         logits: false,
                         y: z,
-                    }) = &nodes[6 + glu_len].op
-                    && *norm_in == y_out
-                    && act == out
+                    }) = &nodes[5 + nlen + glu_len].op
+                    && norm_in == y_out
+                    && *act == out
                     && *down_act == glu.y
                 {
-                    let plus_one = matches!(
-                        nodes[4].op,
-                        Operation::Elemwise(Elemwise::Rmsnorm {
-                            weight: NormWeight::PlusOne(_),
-                            ..
-                        })
-                    );
+                    let plus_one = matches!(nw, NormWeight::PlusOne(_));
                     self.norm_mlp_cover(
                         x,
                         y,
                         y_out,
-                        *weight,
+                        weight,
                         plus_one,
-                        *eps,
-                        *out,
+                        eps,
+                        out,
                         *gate_up,
                         *down,
                         glu.intermediate,
@@ -823,44 +757,38 @@ impl Run<'_> {
                 }
             }
             "fused.norm_rope" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x,
-                                weight: NormWeight::Scale(weight),
-                                axis: NormAxis::Head(head_dim),
-                                eps,
-                                y,
-                            }),
-                        ..
+                if let Some((
+                    nlen,
+                    poem_ir::RmsnormMatch {
+                        x,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Head(head_dim),
+                        eps,
+                        y,
                     },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rope {
-                                q,
-                                k: None,
-                                positions,
-                                head_dim: rope_hd,
-                                theta,
-                                freqs: None,
-                                turn: Turn::Partial { rotary_dim, span },
-                                q_out,
-                                k_out: None,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && q == y
-                    && rope_hd == head_dim
+                )) = poem_ir::decode_rmsnorm_ops_prefix(nodes)
+                    && nlen + 1 == nodes.len()
+                    && let Operation::Elemwise(Elemwise::Rope {
+                        q,
+                        k: None,
+                        positions,
+                        head_dim: rope_hd,
+                        theta,
+                        freqs: None,
+                        turn: Turn::Partial { rotary_dim, span },
+                        q_out,
+                        k_out: None,
+                    }) = &nodes[nlen].op
+                    && *q == y
+                    && *rope_hd == head_dim
                 {
                     let run_it = || {
                         kernels_cuda::elemwise::norm_rope::rmsnorm_rope_partial_q(
                             self.ctx(),
-                            self.tensor(*x),
-                            self.tensor(*weight),
-                            *head_dim,
-                            *eps,
+                            self.tensor(x),
+                            self.tensor(weight),
+                            head_dim,
+                            eps,
                             self.tensor(*positions),
                             *rotary_dim,
                             *theta,
@@ -1002,74 +930,73 @@ impl Run<'_> {
                 }
             }
             "fused.q_gate_norm_rope_append" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Gather(Gather::SplitQGate {
-                                packed: qg,
-                                head_dim,
-                                q,
-                                gate,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: q_in,
-                                weight: NormWeight::PlusOne(q_norm),
-                                axis: NormAxis::Head(q_hd),
-                                eps: q_eps,
-                                y: qn,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: k,
-                                weight: NormWeight::PlusOne(k_norm),
-                                axis: NormAxis::Head(k_hd),
-                                eps: k_eps,
-                                y: kn,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rope {
-                                q: rq,
-                                k: Some(rk),
-                                positions,
-                                head_dim: r_hd,
-                                theta,
-                                freqs: None,
-                                turn: Turn::Partial { rotary_dim, span },
-                                q_out,
-                                k_out: Some(k_out),
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Attn(Attn::KvAppend {
-                                k: ak,
-                                v: Some(v),
-                                cache,
-                                write_page,
-                                write_offset,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && q_in == q
-                    && q_hd == head_dim
-                    && k_hd == head_dim
+                if let Some(Node {
+                    op:
+                        Operation::Gather(Gather::SplitQGate {
+                            packed: qg,
+                            head_dim,
+                            q,
+                            gate,
+                        }),
+                    ..
+                }) = nodes.first()
+                    && let Some((
+                        qlen,
+                        poem_ir::RmsnormMatch {
+                            x: q_in,
+                            weight: NormWeight::PlusOne(q_norm),
+                            axis: NormAxis::Head(q_hd),
+                            eps: q_eps,
+                            y: qn,
+                        },
+                    )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1..])
+                    && let Some((
+                        klen,
+                        poem_ir::RmsnormMatch {
+                            x: k,
+                            weight: NormWeight::PlusOne(k_norm),
+                            axis: NormAxis::Head(k_hd),
+                            eps: k_eps,
+                            y: kn,
+                        },
+                    )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1 + qlen..])
+                    && let Some([
+                        Node {
+                            op:
+                                Operation::Elemwise(Elemwise::Rope {
+                                    q: rq,
+                                    k: Some(rk),
+                                    positions,
+                                    head_dim: r_hd,
+                                    theta,
+                                    freqs: None,
+                                    turn: Turn::Partial { rotary_dim, span },
+                                    q_out,
+                                    k_out: Some(k_out),
+                                }),
+                            ..
+                        },
+                        Node {
+                            op:
+                                Operation::Attn(Attn::KvAppend {
+                                    k: ak,
+                                    v: Some(v),
+                                    cache,
+                                    write_page,
+                                    write_offset,
+                                }),
+                            ..
+                        },
+                    ]) = nodes.get(1 + qlen + klen..)
+                    && q_in == *q
+                    && q_hd == *head_dim
+                    && k_hd == *head_dim
                     && r_hd == head_dim
-                    && rq == qn
-                    && rk == kn
+                    && *rq == qn
+                    && *rk == kn
                     && ak == k_out
                 {
+                    let (q_norm, k_norm, q_eps, k_eps, k) = (&q_norm, &k_norm, &q_eps, &k_eps, &k);
                     let done = kernels_cuda::attn::qkv_append::q_gate_k_norm_rope_append(
                         self.ctx(),
                         self.tensor(*qg),
@@ -1351,38 +1278,32 @@ impl Run<'_> {
                 }
             }
             "fused.mla_latents" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Gather(Gather::SplitRows {
-                                x: kv_a,
-                                width: kv_lora_rank,
-                                left: kv_c_raw,
-                                right: k_pe,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: nx,
-                                weight: NormWeight::Scale(weight),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: kv_c,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && nx == kv_c_raw
+                if let Some(Node {
+                    op:
+                        Operation::Gather(Gather::SplitRows {
+                            x: kv_a,
+                            width: kv_lora_rank,
+                            left: kv_c_raw,
+                            right: k_pe,
+                        }),
+                    ..
+                }) = nodes.first()
+                    && let Some(poem_ir::RmsnormMatch {
+                        x: nx,
+                        weight: NormWeight::Scale(weight),
+                        axis: NormAxis::Row,
+                        eps,
+                        y: kv_c,
+                    }) = poem_ir::decode_rmsnorm(&nodes[1..], self.values())
+                    && nx == *kv_c_raw
                 {
                     kernels_cuda::attn::mla::latents(
                         self.ctx(),
                         self.tensor(*kv_a),
-                        self.tensor(*weight),
-                        *eps,
+                        self.tensor(weight),
+                        eps,
                         *kv_lora_rank,
-                        &mut self.tensor(*kv_c),
+                        &mut self.tensor(kv_c),
                         &mut self.tensor(*k_pe),
                     )
                     .map_err(crate::error::kernel)?;
@@ -1390,57 +1311,51 @@ impl Run<'_> {
                 }
             }
             "fused.mla_latents_rope" => {
-                if let [
-                    Node {
-                        op:
-                            Operation::Gather(Gather::SplitRows {
-                                x: kv_a,
-                                width: kv_lora_rank,
-                                left: kv_c_raw,
-                                right: k_pe_raw,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rmsnorm {
-                                x: nx,
-                                weight: NormWeight::Scale(weight),
-                                axis: NormAxis::Row,
-                                eps,
-                                y: kv_c,
-                            }),
-                        ..
-                    },
-                    Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Rope {
-                                q: rq,
-                                k: None,
-                                positions,
-                                head_dim: rope_dim,
-                                theta,
-                                turn: poem_ir::Turn::Partial { .. },
-                                freqs: None,
-                                q_out: k_pe,
-                                k_out: None,
-                            }),
-                        ..
-                    },
-                ] = nodes
-                    && nx == kv_c_raw
+                if let Some(Node {
+                    op:
+                        Operation::Gather(Gather::SplitRows {
+                            x: kv_a,
+                            width: kv_lora_rank,
+                            left: kv_c_raw,
+                            right: k_pe_raw,
+                        }),
+                    ..
+                }) = nodes.first()
+                    && let Some((
+                        nlen,
+                        poem_ir::RmsnormMatch {
+                            x: nx,
+                            weight: NormWeight::Scale(weight),
+                            axis: NormAxis::Row,
+                            eps,
+                            y: kv_c,
+                        },
+                    )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1..])
+                    && 1 + nlen + 1 == nodes.len()
+                    && let Operation::Elemwise(Elemwise::Rope {
+                        q: rq,
+                        k: None,
+                        positions,
+                        head_dim: rope_dim,
+                        theta,
+                        turn: poem_ir::Turn::Partial { .. },
+                        freqs: None,
+                        q_out: k_pe,
+                        k_out: None,
+                    }) = &nodes[1 + nlen].op
+                    && nx == *kv_c_raw
                     && rq == k_pe_raw
                 {
                     kernels_cuda::attn::mla::latents_rope(
                         self.ctx(),
                         self.tensor(*kv_a),
                         self.tensor(*positions),
-                        self.tensor(*weight),
-                        *eps,
+                        self.tensor(weight),
+                        eps,
                         *kv_lora_rank,
                         *rope_dim,
                         *theta,
-                        &mut self.tensor(*kv_c),
+                        &mut self.tensor(kv_c),
                         &mut self.tensor(*k_pe),
                     )
                     .map_err(crate::error::kernel)?;
@@ -2235,6 +2150,17 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            "fused.rmsnorm" => {
+                if let Some(m) = poem_ir::decode_rmsnorm(nodes, self.values()) {
+                    if self.lane_shaped(m.y) {
+                        self.unseated(|| self.rmsnorm_op(&m))
+                    } else {
+                        self.rmsnorm_op(&m)
+                    }
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+            }
             "fused.norm_gate" => {
                 if let Some(m) = poem_ir::decode_norm_gate(nodes) {
                     if self.lane_shaped(m.y) {
@@ -2347,41 +2273,49 @@ impl Run<'_> {
         let mut rotary_dim = 0u32;
         let mut span_opt: Option<u32> = None;
 
-        for node in middle {
-            match &node.op {
-                Operation::Elemwise(Elemwise::Rmsnorm {
+        let mut idx = 0usize;
+        while idx < middle.len() {
+            if let Some((
+                nlen,
+                poem_ir::RmsnormMatch {
                     x,
                     weight,
                     axis: NormAxis::Head(d),
                     eps: e,
                     y,
-                }) => {
-                    head_dim = Some(*d);
-                    if *x == cur_q {
-                        cur_q = *y;
-                        qk_norm = true;
-                        eps = *e;
-                        match *weight {
-                            NormWeight::Scale(w) => q_norm_weight = Some(w),
-                            NormWeight::None => {}
-                            NormWeight::PlusOne(_) => return Ok(false),
-                        }
-                    } else if *x == cur_k {
-                        cur_k = *y;
-                        qk_norm = true;
-                        eps = *e;
-                        match *weight {
-                            NormWeight::Scale(w) => k_norm_weight = Some(w),
-                            NormWeight::None => {}
-                            NormWeight::PlusOne(_) => return Ok(false),
-                        }
-                    } else if *x == cur_v && matches!(weight, NormWeight::None) {
-                        cur_v = *y;
-                        v_norm = true;
-                    } else {
-                        return Ok(false);
+                },
+            )) = poem_ir::decode_rmsnorm_ops_prefix(&middle[idx..])
+            {
+                head_dim = Some(d);
+                if x == cur_q {
+                    cur_q = y;
+                    qk_norm = true;
+                    eps = e;
+                    match weight {
+                        NormWeight::Scale(w) => q_norm_weight = Some(w),
+                        NormWeight::None => {}
+                        NormWeight::PlusOne(_) => return Ok(false),
                     }
+                } else if x == cur_k {
+                    cur_k = y;
+                    qk_norm = true;
+                    eps = e;
+                    match weight {
+                        NormWeight::Scale(w) => k_norm_weight = Some(w),
+                        NormWeight::None => {}
+                        NormWeight::PlusOne(_) => return Ok(false),
+                    }
+                } else if x == cur_v && matches!(weight, NormWeight::None) {
+                    cur_v = y;
+                    v_norm = true;
+                } else {
+                    return Ok(false);
                 }
+                idx += nlen;
+                continue;
+            }
+            let node = &middle[idx];
+            match &node.op {
                 Operation::Elemwise(Elemwise::Act {
                     x,
                     scale: Some(s),
@@ -2425,6 +2359,7 @@ impl Run<'_> {
                 }
                 _ => return Ok(false),
             }
+            idx += 1;
         }
         if *append_k != cur_k || *append_v != cur_v {
             return Ok(false);
@@ -2919,79 +2854,84 @@ fn match_moe_experts<'a>(
 }
 
 #[cfg(not(feature = "rocm"))]
-fn decode_norm_rope_tail(nodes: &[Node]) -> Option<NormRopeTailSpec> {
-    let [
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::Rmsnorm {
-                    x,
-                    weight,
-                    axis: NormAxis::Head(head_dim),
-                    eps,
-                    y,
-                }),
-            ..
+fn decode_norm_rope_tail_prefix(nodes: &[Node]) -> Option<(usize, NormRopeTailSpec)> {
+    let (
+        nlen,
+        poem_ir::RmsnormMatch {
+            x,
+            weight,
+            axis: NormAxis::Head(head_dim),
+            eps,
+            y,
         },
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::Rope {
-                    q,
-                    positions,
-                    head_dim: r_dim,
-                    theta,
-                    k: None,
-                    turn:
-                        Turn::Last {
-                            rotary_dim,
-                            interleaved,
-                            inverse,
-                            yarn,
-                        },
-                    ..
-                }),
-            ..
-        },
-    ] = nodes
+    ) = poem_ir::decode_rmsnorm_ops_prefix(nodes)?
     else {
         return None;
     };
-    if q != y || r_dim != head_dim {
+    let Node {
+        op:
+            Operation::Elemwise(Elemwise::Rope {
+                q,
+                positions,
+                head_dim: r_dim,
+                theta,
+                k: None,
+                turn:
+                    Turn::Last {
+                        rotary_dim,
+                        interleaved,
+                        inverse,
+                        yarn,
+                    },
+                ..
+            }),
+        ..
+    } = nodes.get(nlen)?
+    else {
+        return None;
+    };
+    if *q != y || *r_dim != head_dim {
         return None;
     }
-    let w = match *weight {
+    let w = match weight {
         NormWeight::None => None,
         NormWeight::Scale(w) => Some(w),
         NormWeight::PlusOne(_) => return None,
     };
-    Some(NormRopeTailSpec {
-        x: *x,
-        weight: w,
-        head_dim: *head_dim,
-        eps: *eps,
-        positions: *positions,
-        rotary_dim: *rotary_dim,
-        theta: *theta,
-        interleaved: *interleaved,
-        inverse: *inverse,
-        yarn: *yarn,
-        y: *y,
-    })
+    Some((
+        nlen + 1,
+        NormRopeTailSpec {
+            x,
+            weight: w,
+            head_dim,
+            eps,
+            positions: *positions,
+            rotary_dim: *rotary_dim,
+            theta: *theta,
+            interleaved: *interleaved,
+            inverse: *inverse,
+            yarn: *yarn,
+            y,
+        },
+    ))
 }
 
 #[cfg(not(feature = "rocm"))]
 fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<NormRopeLastAppendSpec> {
-    let [
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::Rmsnorm {
-                    x,
-                    weight: NormWeight::Scale(weight),
-                    axis: NormAxis::Row | NormAxis::Head(_),
-                    eps,
-                    y,
-                }),
-            ..
+    let (
+        nlen,
+        poem_ir::RmsnormMatch {
+            x,
+            weight: NormWeight::Scale(weight),
+            axis: NormAxis::Row | NormAxis::Head(_),
+            eps,
+            y,
         },
+    ) = poem_ir::decode_rmsnorm_ops_prefix(nodes)?
+    else {
+        return None;
+    };
+    let [
         Node {
             op:
                 Operation::Elemwise(Elemwise::Rope {
@@ -3024,25 +2964,25 @@ fn decode_norm_rope_last_append(nodes: &[Node]) -> Option<NormRopeLastAppendSpec
                 }),
             ..
         },
-    ] = nodes
+    ] = &nodes[nlen..]
     else {
         return None;
     };
-    if q != y || k != q_out {
+    if *q != y || k != q_out {
         return None;
     }
     Some(NormRopeLastAppendSpec {
-        x: *x,
-        weight: *weight,
+        x,
+        weight,
         head_dim: *head_dim,
-        eps: *eps,
+        eps,
         positions: *positions,
         rotary_dim: *rotary_dim,
         theta: *theta,
         interleaved: *interleaved,
         inverse: *inverse,
         yarn: *yarn,
-        y: *y,
+        y,
         cache: *cache,
         write_page: *write_page,
         write_offset: *write_offset,
@@ -3063,28 +3003,30 @@ fn match_rmsnorm_residual_add(
     Option<(ValueId, ValueId)>,
     Option<(ValueId, bool, f32, ValueId)>,
 )> {
-    if nodes.len() < 5 {
-        return None;
-    }
-    let Operation::Elemwise(Elemwise::Rmsnorm {
-        x,
-        weight: NormWeight::Scale(weight),
-        axis: NormAxis::Row,
-        eps,
-        y: t,
-    }) = &nodes[0].op
+    let (
+        nlen,
+        poem_ir::RmsnormMatch {
+            x,
+            weight: NormWeight::Scale(weight),
+            axis: NormAxis::Row,
+            eps,
+            y: t,
+        },
+    ) = poem_ir::decode_rmsnorm_ops_prefix(nodes)?
     else {
         return None;
     };
-    let (add_x, y, y_out) = poem_ir::decode_residual_add(&nodes[1..5])?;
-    if add_x != *t {
+    if nodes.len() < nlen + 4 {
         return None;
     }
-    let rest = &nodes[5..];
+    let (add_x, y, y_out) = poem_ir::decode_residual_add(&nodes[nlen..nlen + 4])?;
+    if add_x != t {
+        return None;
+    }
     let mut cur = y_out;
     let mut scale = None;
     let mut post = None;
-    let mut rem = rest;
+    let mut rem = &nodes[nlen + 4..];
     if let [
         Node {
             op:
@@ -3107,37 +3049,29 @@ fn match_rmsnorm_residual_add(
         cur = *s_out;
         rem = tail;
     }
-    if let [
-        Node {
-            op:
-                Operation::Elemwise(Elemwise::Rmsnorm {
-                    x: px,
-                    weight: NormWeight::Scale(pw) | NormWeight::PlusOne(pw),
-                    axis: NormAxis::Row,
-                    eps: peps,
-                    y: p_out,
-                }),
-            ..
+    if let Some((
+        plen,
+        poem_ir::RmsnormMatch {
+            x: px,
+            weight: pw @ (NormWeight::Scale(w) | NormWeight::PlusOne(w)),
+            axis: NormAxis::Row,
+            eps: peps,
+            y: p_out,
         },
-    ] = rem
+    )) = poem_ir::decode_rmsnorm_ops_prefix(rem)
+        && plen == rem.len()
     {
-        if *px != cur {
+        if px != cur {
             return None;
         }
-        let plus_one = matches!(
-            rem[0].op,
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                weight: NormWeight::PlusOne(_),
-                ..
-            })
-        );
-        post = Some((*pw, plus_one, *peps, *p_out));
+        let plus_one = matches!(pw, NormWeight::PlusOne(_));
+        post = Some((w, plus_one, peps, p_out));
         rem = &[];
     }
     if !rem.is_empty() {
         return None;
     }
-    Some((*x, *weight, *eps, *t, y, y_out, scale, post))
+    Some((x, weight, eps, t, y, y_out, scale, post))
 }
 
 #[cfg(feature = "rocm")]

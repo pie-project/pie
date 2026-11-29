@@ -8,6 +8,7 @@ load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/kda.poem", "kda", "kda_qkv", "kda_conv", "kda_gate", "run_kda")
 load("//lib/mla.poem", "named")
 load("//lib/reads.poem", "product")
+load("//lib/norm.poem", "rmsnorm")
 
 KIMI = template("kimi")
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "[EOS]"]])
@@ -631,7 +632,7 @@ def forward(m, inputs):
             blocks = blocks + [y]
             fresh = True
 
-        x = ops.elemwise.rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
+        x = rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
         if w.mixer.mla:
             o = mla_mixer(x, inputs, plan, w.mixer)
         else:
@@ -641,7 +642,7 @@ def forward(m, inputs):
 
         r = w.mlp_res
         h = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
-        x = ops.elemwise.rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
         y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
         return (y, blocks)
 
@@ -649,7 +650,7 @@ def forward(m, inputs):
     r = m.output_res
     if r != None and blocks:
         y = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 
@@ -684,7 +685,7 @@ def mlp(x, f):
         weights,
     )
     if lat != None:
-        r = ops.elemwise.rmsnorm(routed, lat.norm, lat.norm_eps) if lat.norm != None else routed
+        r = rmsnorm(routed, lat.norm, lat.norm_eps) if lat.norm != None else routed
         routed = ops.linear.matmul(r, lat.up)
     s = f.shared
     gate, up = ops.linear.matmul(x, s.gate), ops.linear.matmul(x, s.up)
@@ -697,7 +698,7 @@ def mla_mixer(x, inputs, plan, a):
     write_page = inputs.write_page(a.kv)
     write_offset = inputs.write_offset(a.kv)
     q_a = ops.linear.matmul(x, a.q_a_proj)
-    q_a = ops.elemwise.rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
+    q_a = rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
     kv_c, k_pe = ops.attn.mla_latents(
         ops.linear.matmul(x, a.kv_a_proj),
         a.kv_a_norm,

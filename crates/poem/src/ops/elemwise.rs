@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{NormAxis, NormWeight, Turn};
+use poem_ir::{NormAxis, Turn};
 
 pub use poem_ir::ops::elemwise::Yarn;
 
@@ -7,84 +7,54 @@ pub use crate::rope::RopeScaling;
 
 use crate::Recorder;
 
+fn rmsnorm_inner(
+    x: &Value,
+    weight: Option<(&Weight, bool)>,
+    axis: NormAxis,
+    eps: f32,
+) -> Value {
+    let xf = cast(x, Dtype::F32);
+    let sq = mul(&xf, &xf);
+    let (reduce_axis, denom) = match axis {
+        NormAxis::Row => (poem_ir::ReduceAxis::Row, x.width() as f32),
+        NormAxis::Head(d) | NormAxis::Group(d) => (poem_ir::ReduceAxis::Head(d), d as f32),
+    };
+    let ss = reduce(&sq, poem_ir::ReduceOp::Sum, reduce_axis);
+    let inv_w = fill(&ss, 1.0 / denom);
+    let ms = mul(&ss, &inv_w);
+    let eps_v = fill(&ms, eps);
+    let r = rsqrt(&add(&ms, &eps_v));
+    let mut out = mul(&xf, &r);
+    if let Some((w, plus_one)) = weight {
+        let wv = weight_val(x, w);
+        let scaled = mul(&out, &wv);
+        out = if plus_one {
+            add(&out, &scaled)
+        } else {
+            scaled
+        };
+    }
+    cast(&out, x.dtype())
+}
+
 pub fn rmsnorm(x: &Value, weight: &Weight, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::Scale(r.weight(weight)),
-            eps,
-            y: y.id(),
-            axis: NormAxis::Row,
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, Some((weight, false)), NormAxis::Row, eps)
 }
 
 pub fn rmsnorm_per_head(x: &Value, weight: &Weight, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::Scale(r.weight(weight)),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, Some((weight, false)), NormAxis::Head(head_dim), eps)
 }
 
 pub fn rmsnorm_plus_one(x: &Value, weight: &Weight, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            eps,
-            y: y.id(),
-            axis: NormAxis::Row,
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, Some((weight, true)), NormAxis::Row, eps)
 }
 
 pub fn rmsnorm_per_head_plus_one(x: &Value, weight: &Weight, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, Some((weight, true)), NormAxis::Head(head_dim), eps)
 }
 
 pub fn rmsnorm_no_scale(x: &Value, head_dim: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y: y.id(),
-            weight: NormWeight::None,
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, None, NormAxis::Head(head_dim), eps)
 }
 
 fn layernorm_inner(
@@ -181,19 +151,7 @@ pub fn rmsnorm_gated_by(x: &Value, gate: &Value, weight: &Weight, heads: u32, ep
 }
 
 pub fn rmsnorm_grouped_plus_one(x: &Value, weight: &Weight, group: u32, eps: f32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Rmsnorm {
-            x: x.id(),
-            weight: NormWeight::PlusOne(r.weight(weight)),
-            axis: NormAxis::Group(group),
-            eps,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
+    rmsnorm_inner(x, Some((weight, true)), NormAxis::Group(group), eps)
 }
 
 pub fn residual_add(x: &Value, y: &Value) -> Value {
@@ -1113,10 +1071,16 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
         {
             vec![*rx, Dim::Const(*wx)]
         }
-        // [rows, W] with [1, W] or [1, 1] weight row
+        // [rows, W] with [1, W] or [1, 1] or [G, D] (G * D == W) weight row
         ([rx, Dim::Const(wx)], [Dim::Const(1), Dim::Const(wy)])
         | ([Dim::Const(1), Dim::Const(wy)], [rx, Dim::Const(wx)])
             if *wy == *wx || *wy == 1 || (*wy > 0 && wx % wy == 0) =>
+        {
+            vec![*rx, Dim::Const(*wx)]
+        }
+        ([rx, Dim::Const(wx)], [Dim::Const(g), Dim::Const(d)])
+        | ([Dim::Const(g), Dim::Const(d)], [rx, Dim::Const(wx)])
+            if g.checked_mul(*d) == Some(*wx) =>
         {
             vec![*rx, Dim::Const(*wx)]
         }

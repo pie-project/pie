@@ -2,6 +2,7 @@
 # names, and its forward.
 
 load("//lib/reads.poem", "squeezed")
+load("//lib/norm.poem", "rmsnorm_gated_by")
 
 def kda(n, k, hidden, weights, conv, eps, gate_floor, gate_rank = None, **extra):
     """The KDA mixer named by `n`, its projections in `weights` and its
@@ -82,5 +83,5 @@ def run_kda(x, inputs, k):
     g = x
     for proj in k.gate:
         g = ops.linear.matmul(g, proj)
-    o = ops.elemwise.rmsnorm_gated_by(core, g, k.o_norm, k.heads, k.o_norm_eps)
+    o = rmsnorm_gated_by(core, g, k.o_norm, k.heads, k.o_norm_eps)
     return ops.linear.matmul(o, k.o_proj)

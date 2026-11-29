@@ -3,6 +3,7 @@
 
 load("//pie/codec.poem", "mapped")
 load("//lib/spoken.poem", "QWEN_STOP")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 CHATML = template("chatml", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "<asr_text>"]])
@@ -309,21 +310,21 @@ def text(arm, m):
     y = merge([arm.on(audio).input("audio", dtype.bf16, "row", m.audio_out), y.on(~audio)])
 
     def layer(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, t.eps)
-        q = ops.elemwise.rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, t.eps)
-        k = ops.elemwise.rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, t.eps)
+        x = rmsnorm(y, w.attn_norm, t.eps)
+        q = rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, t.eps)
+        k = rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, t.eps)
         v = ops.linear.matmul(x, w.v)
         q, k = ops.elemwise.rope(q, positions, hd, t.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
         o = ops.attn.attend(q, arm, w.kv, t.q_heads, t.kv_heads, hd, t.sm_scale)
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, t.eps)
+        x = rmsnorm(y, w.mlp_norm, t.eps)
         gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
         f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
         return ops.elemwise.residual_add(f, y)
 
     y = arm.fold_layers(t.layers, y, layer)
-    x = ops.elemwise.rmsnorm(y, t.norm, t.eps)
+    x = rmsnorm(y, t.norm, t.eps)
     x = ops.gather.gather_rows(x, arm.readout_rows())
     logits = ops.linear.lm_head(x, t.head)
     output("logits", logits)

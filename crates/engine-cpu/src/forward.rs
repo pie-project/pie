@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, NormAxis,
-    NormWeight, Operands, Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm,
-    Trace, Turn, Ty, ValueId,
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
+    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm, Trace, Turn, Ty,
+    ValueId,
 };
 
 pub use crate::exchange::{Exchange, Post};
@@ -1115,69 +1115,6 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis,
-                eps,
-                y,
-            } => {
-                let xs = self.floats(x)?;
-                let run = match axis {
-                    NormAxis::Row => xs.width,
-                    NormAxis::Head(d) => d as usize,
-                    NormAxis::Group(_) => return Err(format!("an rms norm over {axis:?}")),
-                };
-                let (w, plus) = match weight {
-                    NormWeight::None => (None, 0.0),
-                    NormWeight::Scale(w) => (Some(self.floats(w)?), 0.0),
-                    NormWeight::PlusOne(w) => (Some(self.floats(w)?), 1.0),
-                };
-                let mut out = Vec::with_capacity(xs.v.len());
-                for chunk in xs.v.chunks(run) {
-                    let ms = chunk.iter().map(|v| v * v).sum::<f32>() / run as f32;
-                    let inv = 1.0 / (ms + eps).sqrt();
-                    for (i, v) in chunk.iter().enumerate() {
-                        let g = w.as_ref().map_or(1.0, |w| w.v[i] + plus);
-                        out.push(v * inv * g);
-                    }
-                }
-                let rows = xs.rows;
-                self.put(y, rows, out)
-            }
-            Elemwise::SumSquares { x, ss } => {
-                let xs = self.floats(x)?;
-                let out = (0..xs.rows)
-                    .map(|t| xs.row(t).iter().map(|v| v * v).sum::<f32>())
-                    .collect();
-                let rows = xs.rows;
-                self.put(ss, rows, out)
-            }
-            Elemwise::RmsnormBy {
-                x,
-                ss,
-                weight,
-                width,
-                eps,
-                y,
-            } => {
-                let (xs, sums) = (self.floats(x)?, self.floats(ss)?);
-                let (w, plus) = match weight {
-                    NormWeight::None => (None, 0.0),
-                    NormWeight::Scale(w) => (Some(self.floats(w)?), 0.0),
-                    NormWeight::PlusOne(w) => (Some(self.floats(w)?), 1.0),
-                };
-                let mut out = Vec::with_capacity(xs.v.len());
-                for (t, sum) in sums.v[..xs.rows].iter().enumerate() {
-                    let inv = 1.0 / (sum / width as f32 + eps).sqrt();
-                    for (i, v) in xs.row(t).iter().enumerate() {
-                        let g = w.as_ref().map_or(1.0, |w| w.v[i] + plus);
-                        out.push(v * inv * g);
-                    }
-                }
-                let rows = xs.rows;
-                self.put(y, rows, out)
-            }
             Elemwise::Rope {
                 q,
                 k,

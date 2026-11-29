@@ -1260,7 +1260,6 @@ fn place(
                 size: slot * stack.len() as u64,
                 span: spans[stack[0]].expect("`spans` answers every arena slot"),
                 classes: ClassSet::default(),
-                pitch: None,
                 members: Vec::with_capacity(stack.len()),
             };
             for (layer, id) in stack.iter().enumerate() {
@@ -1275,18 +1274,45 @@ fn place(
         .collect();
     columns.extend(gather(placements, live_in, &order, mode));
 
+    const BUCKET: u32 = 256;
+    const MAX_BUCKETS_PER_SPAN: usize = 4;
     let mut placed: Vec<(u64, u64, Reach)> = Vec::with_capacity(columns.len());
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut wide: Vec<usize> = Vec::new();
     let mut blockers: Vec<(u64, u64)> = Vec::new();
     let mut bytes = 0u64;
     for column in &columns {
         let reach = conc.reach(column.span);
+        let has_fork = reach.one.iter().any(|&w| w != 0) || reach.two.iter().any(|&w| w != 0);
+        let b0 = (column.span.first / BUCKET) as usize;
+        let b1 = (column.span.last / BUCKET) as usize;
         blockers.clear();
-        blockers.extend(
-            placed
-                .iter()
-                .filter(|(_, _, live)| live.overlaps(&reach))
-                .map(|(at, size, _)| (*at, at + size)),
-        );
+        if has_fork {
+            blockers.extend(
+                placed
+                    .iter()
+                    .filter(|(_, _, live)| live.overlaps(&reach))
+                    .map(|(at, size, _)| (*at, at + size)),
+            );
+        } else {
+            let end_b = b1.min(buckets.len().saturating_sub(1));
+            if b0 < buckets.len() {
+                for bucket in &buckets[b0..=end_b] {
+                    for &idx in bucket {
+                        let (at, size, ref live) = placed[idx];
+                        if touching(live.span, reach.span) {
+                            blockers.push((at, at + size));
+                        }
+                    }
+                }
+            }
+            for &idx in &wide {
+                let (at, size, ref live) = placed[idx];
+                if live.overlaps(&reach) {
+                    blockers.push((at, at + size));
+                }
+            }
+        }
         blockers.sort_unstable();
         let mut at = 0u64;
         for (from, to) in &blockers {
@@ -1301,7 +1327,18 @@ fn place(
             };
             *offset = at + within;
         }
+        let idx = placed.len();
         placed.push((at, column.size, reach));
+        if !has_fork && b1.saturating_sub(b0) < MAX_BUCKETS_PER_SPAN {
+            if b1 >= buckets.len() {
+                buckets.resize_with(b1 + 1, Vec::new);
+            }
+            for bucket in &mut buckets[b0..=b1] {
+                bucket.push(idx);
+            }
+        } else {
+            wide.push(idx);
+        }
         bytes = bytes.max(at + column.size);
     }
     bytes
@@ -1317,7 +1354,6 @@ struct Column {
     size: u64,
     span: Span,
     classes: ClassSet,
-    pitch: Option<(RowExpr, u64, Dtype)>,
     /// Each slot, and where it sits inside the column.
     members: Vec<(usize, u64)>,
 }
@@ -1329,34 +1365,44 @@ fn gather(
     mode: Columns,
 ) -> Vec<Column> {
     let mut columns: Vec<Column> = Vec::with_capacity(order.len());
+    let mut by_key: std::collections::HashMap<(RowExpr, u64, Dtype, u64), Vec<usize>> =
+        std::collections::HashMap::new();
     for (size, span, id) in order {
         let pitch = pitch_of(&placements[*id]);
         let classes = &live_in[*id];
-        let joined = match (mode, pitch) {
-            (Columns::Shared, Some(pitch)) if !classes.is_empty() => {
-                columns.iter_mut().find(|column| {
-                    column.pitch == Some(pitch)
-                        && column.size == *size
-                        && touching(column.span, *span)
-                        && column.classes.disjoint(classes)
-                })
-            }
+        let joined_idx = match (mode, pitch) {
+            (Columns::Shared, Some(p)) if !classes.is_empty() => by_key
+                .get(&(p.0, p.1, p.2, *size))
+                .and_then(|indices| {
+                    indices.iter().copied().find(|&cidx| {
+                        let column = &columns[cidx];
+                        touching(column.span, *span) && column.classes.disjoint(classes)
+                    })
+                }),
             _ => None,
         };
-        match joined {
-            Some(column) => {
+        match joined_idx {
+            Some(cidx) => {
+                let column = &mut columns[cidx];
                 column.span.first = column.span.first.min(span.first);
                 column.span.last = column.span.last.max(span.last);
                 widen(&mut column.classes, classes);
                 column.members.push((*id, 0));
             }
-            None => columns.push(Column {
-                size: *size,
-                span: *span,
-                classes: classes.clone(),
-                pitch,
-                members: vec![(*id, 0)],
-            }),
+            None => {
+                let cidx = columns.len();
+                columns.push(Column {
+                    size: *size,
+                    span: *span,
+                    classes: classes.clone(),
+                    members: vec![(*id, 0)],
+                });
+                if mode == Columns::Shared
+                    && let Some(p) = pitch
+                {
+                    by_key.entry((p.0, p.1, p.2, *size)).or_default().push(cidx);
+                }
+            }
         }
     }
     columns
@@ -1381,7 +1427,6 @@ mod tests {
     use crate::fixture::{Build, fact};
     use crate::region;
     use poem_ir::{Guard, resolve_classes};
-    use poem_ir::{NormAxis, NormWeight};
 
     fn budget() -> Budgets {
         Budgets::of(crate::Budget::new(4, 16))
@@ -1484,14 +1529,7 @@ mod tests {
             },
         );
         b.trace.nodes.push(poem_ir::Node {
-            op: poem_ir::ops::Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(1),
-                eps: 1e-6,
-                y,
-                weight: NormWeight::None,
-            }
-            .into(),
+            op: poem_ir::ops::Elemwise::Cast { x, y }.into(),
             guard: Guard::Always,
             layer: None,
         });

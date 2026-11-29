@@ -49,145 +49,11 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_metal::Error> {
         match op {
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => {
-                // The normed rows' projections on the register tile read
-                // their input table as this norm lays it.
-                match (self.tensor(*x)?.width == self.tensor(*y)?.width)
-                    .then(|| self.producer_table(*y))
-                    .transpose()?
-                    .flatten()
-                {
-                    Some((table, counters)) => elemwise::norm::rmsnorm_table(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*weight)?,
-                        false,
-                        *eps,
-                        self.tensor(*y)?,
-                        table,
-                        counters,
-                    ),
-                    None => elemwise::norm::rmsnorm(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*weight)?,
-                        *eps,
-                        self.tensor(*y)?,
-                    ),
-                }
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_per_head(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*weight)?,
-                *head_dim,
-                *eps,
-                self.tensor(*y)?,
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => {
-                // As `Rmsnorm`: the projections read the table this lays.
-                match (self.tensor(*x)?.width == self.tensor(*y)?.width)
-                    .then(|| self.producer_table(*y))
-                    .transpose()?
-                    .flatten()
-                {
-                    Some((table, counters)) => elemwise::norm::rmsnorm_table(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*weight)?,
-                        true,
-                        *eps,
-                        self.tensor(*y)?,
-                        table,
-                        counters,
-                    ),
-                    None => elemwise::norm::rmsnorm_plus_one(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*weight)?,
-                        *eps,
-                        self.tensor(*y)?,
-                    ),
-                }
-            }
-            // The pair launch of the norm before it landed these rows.
-            Elemwise::Rmsnorm {
-                y,
-                weight: NormWeight::PlusOne(_),
-                axis: NormAxis::Head(_),
-                ..
-            } if self.landed_ahead(*y) => Ok(()),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => match self.norm_pair(*x, *y, *head_dim, *eps) {
-                Some((x2, weight2, y2)) => {
-                    elemwise::norm::rmsnorm_per_head_plus_one_pair(
-                        self.ctx(),
-                        self.tensor(*x)?,
-                        self.tensor(*weight)?,
-                        self.tensor(*y)?,
-                        self.tensor(x2)?,
-                        self.tensor(weight2)?,
-                        self.tensor(y2)?,
-                        *head_dim,
-                        *eps,
-                    )?;
-                    self.land_ahead([Some(y2), None, None])?;
-                    Ok(())
-                }
-                None => elemwise::norm::rmsnorm_per_head_plus_one(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*weight)?,
-                    *head_dim,
-                    *eps,
-                    self.tensor(*y)?,
-                ),
-            },
-            // A row norm the tensor-parallel ranks split is served on CUDA.
-            Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
-            }
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-                weight: NormWeight::None,
-            } => elemwise::norm::rmsnorm_no_scale(
-                self.ctx(),
-                self.tensor(*x)?,
-                *head_dim,
-                *eps,
-                self.tensor(*y)?,
-            ),
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -322,20 +188,6 @@ impl Run<'_> {
                 *num_buckets,
                 *max_distance,
                 *bidirectional,
-                self.tensor(*y)?,
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Group(group),
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_grouped_plus_one(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*weight)?,
-                *group,
-                *eps,
                 self.tensor(*y)?,
             ),
             Elemwise::Act {
@@ -584,11 +436,122 @@ impl Run<'_> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+        }
+    }
 
-            // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+    pub(super) fn rmsnorm_op(
+        &mut self,
+        m: &poem_ir::RmsnormMatch,
+    ) -> Result<(), kernels_metal::Error> {
+        match (m.weight, m.axis) {
+            (NormWeight::Scale(weight), NormAxis::Row) => {
+                match (self.tensor(m.x)?.width == self.tensor(m.y)?.width)
+                    .then(|| self.producer_table(m.y))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some((table, counters)) => elemwise::norm::rmsnorm_table(
+                        self.ctx(),
+                        self.tensor(m.x)?,
+                        self.tensor(weight)?,
+                        false,
+                        m.eps,
+                        self.tensor(m.y)?,
+                        table,
+                        counters,
+                    ),
+                    None => elemwise::norm::rmsnorm(
+                        self.ctx(),
+                        self.tensor(m.x)?,
+                        self.tensor(weight)?,
+                        m.eps,
+                        self.tensor(m.y)?,
+                    ),
+                }
             }
+            (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
+                elemwise::norm::rmsnorm_per_head(
+                    self.ctx(),
+                    self.tensor(m.x)?,
+                    self.tensor(weight)?,
+                    head_dim,
+                    m.eps,
+                    self.tensor(m.y)?,
+                )
+            }
+            (NormWeight::PlusOne(weight), NormAxis::Row) => {
+                match (self.tensor(m.x)?.width == self.tensor(m.y)?.width)
+                    .then(|| self.producer_table(m.y))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some((table, counters)) => elemwise::norm::rmsnorm_table(
+                        self.ctx(),
+                        self.tensor(m.x)?,
+                        self.tensor(weight)?,
+                        true,
+                        m.eps,
+                        self.tensor(m.y)?,
+                        table,
+                        counters,
+                    ),
+                    None => elemwise::norm::rmsnorm_plus_one(
+                        self.ctx(),
+                        self.tensor(m.x)?,
+                        self.tensor(weight)?,
+                        m.eps,
+                        self.tensor(m.y)?,
+                    ),
+                }
+            }
+            (NormWeight::PlusOne(_), NormAxis::Head(_)) if self.landed_ahead(m.y) => Ok(()),
+            (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
+                match self.norm_pair(m.x, m.y, head_dim, m.eps) {
+                    Some((x2, weight2, y2)) => {
+                        elemwise::norm::rmsnorm_per_head_plus_one_pair(
+                            self.ctx(),
+                            self.tensor(m.x)?,
+                            self.tensor(weight)?,
+                            self.tensor(m.y)?,
+                            self.tensor(x2)?,
+                            self.tensor(weight2)?,
+                            self.tensor(y2)?,
+                            head_dim,
+                            m.eps,
+                        )?;
+                        self.land_ahead([Some(y2), None, None])?;
+                        Ok(())
+                    }
+                    None => elemwise::norm::rmsnorm_per_head_plus_one(
+                        self.ctx(),
+                        self.tensor(m.x)?,
+                        self.tensor(weight)?,
+                        head_dim,
+                        m.eps,
+                        self.tensor(m.y)?,
+                    ),
+                }
+            }
+            (NormWeight::None, NormAxis::Head(head_dim)) => elemwise::norm::rmsnorm_no_scale(
+                self.ctx(),
+                self.tensor(m.x)?,
+                head_dim,
+                m.eps,
+                self.tensor(m.y)?,
+            ),
+            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
+                elemwise::norm::rmsnorm_grouped_plus_one(
+                    self.ctx(),
+                    self.tensor(m.x)?,
+                    self.tensor(weight)?,
+                    group,
+                    m.eps,
+                    self.tensor(m.y)?,
+                )
+            }
+            _ => Err(kernels_metal::Error::Unsupported {
+                op: "fused.rmsnorm",
+            }),
         }
     }
 

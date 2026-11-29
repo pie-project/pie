@@ -15,96 +15,10 @@ impl<B: Backend> DispatchElemwise for Run<'_, B> {
 impl<B: Backend> Run<'_, B> {
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_slang::Error> {
         match op {
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    *eps,
-                    y,
-                    window,
-                )
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm_per_head(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    *head_dim,
-                    *eps,
-                    y,
-                    window,
-                )
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm_plus_one(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    *eps,
-                    y,
-                    window,
-                )
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm_per_head_plus_one(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    *head_dim,
-                    *eps,
-                    y,
-                    window,
-                )
-            }
-            // A row norm the tensor-parallel ranks split is served on CUDA.
-            Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
-            }
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
-            }
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-                weight: NormWeight::None,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm_no_scale(
-                    self.ctx, x, *head_dim, *eps, y, window,
-                )
             }
             Elemwise::Sinusoid {
                 t,
@@ -228,25 +142,6 @@ impl<B: Backend> Run<'_, B> {
             } => kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
             Elemwise::RelativeBucketBias { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
-            }
-
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Group(group),
-                eps,
-                y,
-            } => {
-                let ([x, y], window) = self.windowed([*x, *y]);
-                kernels_slang::elemwise::norm::rmsnorm_grouped_plus_one(
-                    self.ctx,
-                    x,
-                    self.tensor(*weight),
-                    *group,
-                    *eps,
-                    y,
-                    window,
-                )
             }
             Elemwise::Act {
                 scale: Some(s),
@@ -548,11 +443,71 @@ impl<B: Backend> Run<'_, B> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+        }
+    }
 
-            // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_slang::Error> {
+        let ([x, y], window) = self.windowed([m.x, m.y]);
+        match (m.weight, m.axis) {
+            (NormWeight::Scale(weight), NormAxis::Row) => kernels_slang::elemwise::norm::rmsnorm(
+                self.ctx,
+                x,
+                self.tensor(weight),
+                m.eps,
+                y,
+                window,
+            ),
+            (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
+                kernels_slang::elemwise::norm::rmsnorm_per_head(
+                    self.ctx,
+                    x,
+                    self.tensor(weight),
+                    head_dim,
+                    m.eps,
+                    y,
+                    window,
+                )
             }
+            (NormWeight::PlusOne(weight), NormAxis::Row) => {
+                kernels_slang::elemwise::norm::rmsnorm_plus_one(
+                    self.ctx,
+                    x,
+                    self.tensor(weight),
+                    m.eps,
+                    y,
+                    window,
+                )
+            }
+            (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
+                kernels_slang::elemwise::norm::rmsnorm_per_head_plus_one(
+                    self.ctx,
+                    x,
+                    self.tensor(weight),
+                    head_dim,
+                    m.eps,
+                    y,
+                    window,
+                )
+            }
+            (NormWeight::None, NormAxis::Head(head_dim)) => {
+                kernels_slang::elemwise::norm::rmsnorm_no_scale(
+                    self.ctx, x, head_dim, m.eps, y, window,
+                )
+            }
+            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
+                kernels_slang::elemwise::norm::rmsnorm_grouped_plus_one(
+                    self.ctx,
+                    x,
+                    self.tensor(weight),
+                    group,
+                    m.eps,
+                    y,
+                    window,
+                )
+            }
+            _ => Err(kernels_slang::Error::Unsupported {
+                op: "fused.rmsnorm",
+            }),
         }
     }
 

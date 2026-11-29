@@ -3,14 +3,15 @@
 //! weight or a cache the ranks split.
 
 use poem_ir::{
-    ActFn, Attn, BinaryOp, Collective, Dim, Dtype, Elemwise, Gather, Linear, NormAxis, Operands,
-    Operation, RaggedMask, ReduceAxis, ReduceOp, Shard, Ty, UnaryOp, ValueId,
+    ActFn, Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask,
+    ReduceAxis, ReduceOp, Shard, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
 use crate::tree::{self, Tree};
 
 /// How an op meets the ranks.
+#[derive(Clone, Copy)]
 pub(super) enum Rule {
     /// Every value whole.
     Whole,
@@ -31,10 +32,6 @@ pub(super) enum Rule {
     Lookup { table: &'static str },
     /// An attention plan: its head counts are each rank's share.
     Plan { scale: &'static [&'static str] },
-    /// A row norm, which needs the whole row unless its weight is split
-    /// with it (or it has none): then each rank norms its own share by the
-    /// row's sum of squares, its share's summed across the ranks.
-    Norm,
     /// Group indices for a grouped matmul, which reads no value: they are
     /// a rank's share of the groups when the row it groups is split.
     Groups,
@@ -175,11 +172,23 @@ fn heads(name: &str) -> Option<Heads> {
 /// broadcasts.
 pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
     let ty = |v: ValueId| trace.values.get(v.0 as usize).map(|d| &d.ty);
-    let is_weight = |v: ValueId| {
+    let is_1d_weight = |v: ValueId| {
         matches!(
-            trace.values.get(v.0 as usize).map(|d| &d.def),
-            Some(poem_ir::Def::Weight(_))
+            trace.values.get(v.0 as usize),
+            Some(d) if matches!(d.def, poem_ir::Def::Weight(_))
+                && matches!(
+                    &d.ty,
+                    Ty::Tensor { shape, .. }
+                        if matches!(shape.as_slice(), [Dim::Const(_)] | [Dim::Const(1), Dim::Const(_)])
+                )
         )
+    };
+    let is_fill = |v: ValueId| match trace.values.get(v.0 as usize).map(|d| &d.def) {
+        Some(poem_ir::Def::Op(idx)) => matches!(
+            trace.nodes.get(*idx as usize).map(|n| &n.op),
+            Some(Operation::Elemwise(Elemwise::Fill { .. }))
+        ),
+        _ => false,
     };
     let width = |v: ValueId| match ty(v) {
         Some(Ty::Tensor { shape, .. }) => match shape.last() {
@@ -202,26 +211,45 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
             _ => None,
         };
         if dtype(*x) != dtype(*y) {
-            return Rule::Heads(Heads::of(&["x"], &[]));
+            let in_residual_add = matches!(
+                trace.values.get(y.0 as usize).map(|d| &d.def),
+                Some(poem_ir::Def::Op(at)) if {
+                    let at = *at as usize;
+                    [at, at.saturating_sub(1), at.saturating_sub(3)]
+                        .into_iter()
+                        .any(|start| {
+                            trace
+                                .nodes
+                                .get(start..start + 4)
+                                .is_some_and(|w| poem_ir::decode_residual_add(w).is_some())
+                        })
+                }
+            );
+            return if in_residual_add {
+                Rule::Linear { follow: &["x"] }
+            } else {
+                Rule::Heads(Heads::of(&["x"], &[]))
+            };
         }
     }
-    if let Operation::Elemwise(Elemwise::Rmsnorm {
+    if let Operation::Elemwise(Elemwise::Reduce {
         x,
-        axis: NormAxis::Head(d),
+        op: ReduceOp::Sum,
+        axis: ReduceAxis::Head(d),
         ..
     }) = op
         && width(*x) == Some(u64::from(*d))
     {
-        return Rule::Norm;
+        return Rule::ReduceSum;
     }
     if let Operation::Elemwise(Elemwise::Binary { x, y, op: bin, .. }) = op {
         let (wx, wy) = (width(*x), width(*y));
         // A 1D per-channel weight operand (bias, gain, dt_bias, a_log) follows
         // its activation's head/channel split and is cut beside it.
-        if is_weight(*y) && !is_weight(*x) && wy.is_some_and(|w| w > 1) {
+        if is_1d_weight(*y) && !is_1d_weight(*x) && wy.is_some_and(|w| w > 1) {
             return Rule::Heads(Heads::of(&["x"], &[]));
         }
-        if is_weight(*x) && !is_weight(*y) && wx.is_some_and(|w| w > 1) {
+        if is_1d_weight(*x) && !is_1d_weight(*y) && wx.is_some_and(|w| w > 1) {
             return Rule::Heads(Heads::of(&["y"], &[]));
         }
         // MoE routed rows `[TokensTimes(k), W]` scaled by route weights `[Tokens, k]`.
@@ -239,15 +267,15 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
         }
         match bin {
             BinaryOp::Mul => {
-                if wx == Some(1) && wy != Some(1) {
+                if (wx == Some(1) && wy != Some(1)) || (is_fill(*x) && !is_fill(*y)) {
                     return Rule::Linear { follow: &["y"] };
                 }
-                if wy == Some(1) && wx != Some(1) {
+                if (wy == Some(1) && wx != Some(1)) || (is_fill(*y) && !is_fill(*x)) {
                     return Rule::Linear { follow: &["x"] };
                 }
             }
             BinaryOp::Div => {
-                if wy == Some(1) && wx != Some(1) {
+                if (wy == Some(1) && wx != Some(1)) || (is_fill(*y) && !is_fill(*x)) {
                     return Rule::Linear { follow: &["x"] };
                 }
             }
@@ -266,15 +294,6 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
 }
 
 pub(super) fn rule(op: &Operation) -> Rule {
-    // A norm splits by its axis: a whole row's weight against the row's
-    // blocks, a head's like any per-head op, a group's not at all.
-    if let Operation::Elemwise(Elemwise::Rmsnorm { axis, .. }) = op {
-        return match axis {
-            NormAxis::Row => Rule::Norm,
-            NormAxis::Head(_) => Rule::Heads(Heads::of(&["x"], &[])),
-            NormAxis::Group(_) => Rule::Whole,
-        };
-    }
     // A scale (the identity times a scalar) is linear in what it scales.
     if let Operation::Elemwise(Elemwise::Act {
         act: ActFn::Identity,
@@ -451,40 +470,6 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 None => vec![Dist::Whole; outs.len()],
             }
         }
-        Rule::Norm => {
-            at.whole_except(pass, &["x"])?;
-            let x = at.one("x").expect("a norm reads a row");
-            let cut = match at.one("weight") {
-                Some(w) => pass.weight_cut(w)?,
-                None => None,
-            };
-            let weighed = at.one("weight").is_some();
-            match (pass.dist(x)?, cut) {
-                // Every rank holds the whole row (a head a group of ranks
-                // holds alike): each norms it as one rank would.
-                (Dist::Split(blocks), _) if blocks.iter().all(|b| b.parts == 1) => {
-                    return Ok((tree::op(at.tree), vec![Dist::Split(blocks); outs.len()]));
-                }
-                (Dist::Split(blocks), Some((0, _))) => {
-                    let op = shared_norm(pass, op, x, &blocks)?;
-                    return Ok((op, vec![Dist::Split(blocks); outs.len()]));
-                }
-                (Dist::Split(blocks), None) if !weighed => {
-                    let op = shared_norm(pass, op, x, &blocks)?;
-                    return Ok((op, vec![Dist::Split(blocks); outs.len()]));
-                }
-                (_, None) => {
-                    at.make_whole(pass, x)?;
-                    vec![Dist::Whole; outs.len()]
-                }
-                (held, Some(_)) => {
-                    return Err(format!(
-                        "`{}` norms a row held {held:?} with a weight the ranks split",
-                        at.name
-                    ));
-                }
-            }
-        }
         Rule::Groups => {
             let grouped = outs.iter().any(|routes| pass.grouped_row_split(*routes));
             if grouped {
@@ -598,6 +583,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
         Rule::ReduceSum => {
             at.whole_except(pass, &["x"])?;
             let x = at.one("x").expect("a reduce reads x");
+            let world = u64::from(pass.world);
             match pass.dist(x)? {
                 Dist::Whole => vec![Dist::Whole; outs.len()],
                 Dist::Partial => {
@@ -607,10 +593,53 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 Dist::Split(blocks) if blocks.iter().all(|b| b.parts == 1) => {
                     vec![Dist::Whole; outs.len()]
                 }
-                Dist::Split(blocks) if blocks.iter().all(|b| b.parts == u64::from(pass.world)) => {
+                Dist::Split(blocks) if blocks.iter().all(|b| b.parts == world) => {
                     // Each rank sums its disjoint slice; the result is a partial
                     // sum across ranks that downstream whole readers AllReduce.
-                    vec![Dist::Partial; outs.len()]
+                    let Operation::Elemwise(Elemwise::Reduce { x, op: rop, y, .. }) = *op else {
+                        unreachable!("Rule::ReduceSum only applies to Elemwise::Reduce");
+                    };
+                    return Ok((
+                        Operation::Elemwise(Elemwise::Reduce {
+                            x,
+                            op: rop,
+                            axis: ReduceAxis::Row,
+                            y,
+                        }),
+                        vec![Dist::Partial; outs.len()],
+                    ));
+                }
+                Dist::Split(blocks)
+                    if !blocks.is_empty()
+                        && blocks.iter().all(|b| b.parts == blocks[0].parts)
+                        && blocks[0].parts > 1
+                        && world.is_multiple_of(blocks[0].parts) =>
+                {
+                    // `world / parts` ranks hold identical slices: scale each rank's
+                    // partial sum by `parts / world` so AllReduce sums to the exact
+                    // global reduction without an AllGather.
+                    let factor = (world / blocks[0].parts) as f32;
+                    let Operation::Elemwise(Elemwise::Reduce { x, op: rop, y, .. }) = *op else {
+                        unreachable!("Rule::ReduceSum only applies to Elemwise::Reduce");
+                    };
+                    let ty = pass.trace.values[y.0 as usize].ty.clone();
+                    let raw = pass.value(ty, Dist::Partial);
+                    pass.pending.push(Operation::Elemwise(Elemwise::Reduce {
+                        x,
+                        op: rop,
+                        axis: ReduceAxis::Row,
+                        y: raw,
+                    }));
+                    return Ok((
+                        Operation::Elemwise(Elemwise::Act {
+                            s: None,
+                            x: raw,
+                            act: ActFn::Identity,
+                            scale: Some(1.0 / factor),
+                            x_out: y,
+                        }),
+                        vec![Dist::Partial; outs.len()],
+                    ));
                 }
                 Dist::Split(_) => {
                     at.make_whole(pass, x)?;
@@ -668,63 +697,6 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
         }
     };
     Ok((tree::op(at.tree), dists))
-}
-
-/// A row norm over `x`, a row the ranks split in `blocks`, as one rank
-/// runs it: its share's sum of squares, summed across the ranks, norms the
-/// share (Megatron's norm over a row of heads the ranks split). The ops
-/// before it land ahead of the norm; a share a group of ranks holds alike
-/// is summed once per rank of the group, which the whole width counts.
-fn shared_norm(
-    pass: &mut Pass,
-    op: &Operation,
-    x: ValueId,
-    blocks: &[Block],
-) -> Result<Operation, String> {
-    let Operation::Elemwise(Elemwise::Rmsnorm { weight, eps, y, .. }) = *op else {
-        return Err(format!("`{}` is not a row norm", op.name()));
-    };
-    let world = u64::from(pass.world);
-    let parts = blocks.first().map_or(world, |b| b.parts);
-    if blocks.iter().any(|b| b.parts != parts) || parts == 0 || !world.is_multiple_of(parts) {
-        return Err(format!(
-            "`{}` norms a row whose blocks the ranks cut {:?} ways",
-            op.name(),
-            blocks.iter().map(|b| b.parts).collect::<Vec<_>>()
-        ));
-    }
-    let whole: u64 = blocks.iter().map(|b| b.width).sum::<u64>() * (world / parts);
-    let width = u32::try_from(whole).map_err(|_| format!("a row {whole} wide"))?;
-    let ty = match &pass.trace.values[x.0 as usize].ty {
-        Ty::Tensor { shape, .. } => {
-            let mut shape = shape.clone();
-            if let Some(last) = shape.last_mut() {
-                *last = Dim::Const(1);
-            }
-            Ty::Tensor {
-                shape,
-                dtype: Dtype::F32,
-            }
-        }
-        Ty::Struct(_) => return Err(format!("`{}` norms no tensor", op.name())),
-    };
-    let ss = pass.value(ty.clone(), Dist::Partial);
-    let summed = pass.value(ty, Dist::Whole);
-    pass.pending
-        .push(Operation::Elemwise(Elemwise::SumSquares { x, ss }));
-    pass.pending
-        .push(Operation::Collective(Collective::AllReduce {
-            buf: ss,
-            buf_out: summed,
-        }));
-    Ok(Operation::Elemwise(Elemwise::RmsnormBy {
-        x,
-        ss: summed,
-        weight,
-        width,
-        eps,
-        y,
-    }))
 }
 
 /// An op being rewritten for one rank, and the values it reads.

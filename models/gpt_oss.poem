@@ -3,6 +3,7 @@
 
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/dflash.poem", "bind_aux", "arm", "block_rows", "plant_readout", "tap", dflash_declare = "declare", dflash_head = "head")
+load("//lib/norm.poem", "rmsnorm")
 
 HARMONY = template("harmony")
 TOKENIZER = tokenizer(markers = [["<|endoftext|>", "<|return|>", "<|call|>"]])
@@ -344,7 +345,7 @@ def forward(m, inputs):
         write_page = inputs.write_page(at.kv)
         write_offset = inputs.write_offset(at.kv)
 
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, w.attn_norm_eps)
+        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
         q = ops.elemwise.add_bias(at.q_bias, ops.linear.matmul(x, at.q))
         k = ops.elemwise.add_bias(at.k_bias, ops.linear.matmul(x, at.k))
         v = ops.elemwise.add_bias(at.v_bias, ops.linear.matmul(x, at.v))
@@ -380,7 +381,7 @@ def forward(m, inputs):
         y = ops.elemwise.residual_add(o, y)
 
         e = w.mlp
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
         experts, weights = ops.linear.moe_route(
             ops.elemwise.add_bias(e.router_bias, ops.linear.matmul(x, e.router)),
             e.experts,
@@ -400,7 +401,7 @@ def forward(m, inputs):
 
     y, tapped = inputs.fold_layers(m.layers, (y, None), block)
 
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     hb = None
     if dr != None:
         hb = arm(dr, inputs, tapped, h_block, block_rows(dr))

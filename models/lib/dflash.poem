@@ -14,6 +14,7 @@
 # and channels and their output and down projections by their rows.
 
 load("//lib/reads.poem", "flattened")
+load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
 
 def head(
         taps,
@@ -230,14 +231,14 @@ def conv_finish(y, c, coeff):
 def arm(d, inputs, fused, h_block, block_draft):
     """The drafted block's hidden rows, from the trunk's `fused` taps and
     the block's embedded `h_block`."""
-    h_ctx = ops.elemwise.rmsnorm_plus_one(fused, d.hidden_norm, d.hidden_norm_eps)
+    h_ctx = rmsnorm_plus_one(fused, d.hidden_norm, d.hidden_norm_eps)
     ctx_positions = inputs.positions().on(~block_draft)
     for b in d.blocks:
         a = b.attn
         hd = a.head_dim
         k = biased(ops.linear.matmul(h_ctx, a.k_proj), a.k_bias)
         v = biased(ops.linear.matmul(h_ctx, a.v_proj), a.v_bias)
-        k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
+        k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
         k = ops.elemwise.rope(k, ctx_positions, hd, a.theta, rotary.partial(a.rotary_dim))
         ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
 
@@ -248,13 +249,13 @@ def arm(d, inputs, fused, h_block, block_draft):
         a = b.attn
         hd = a.head_dim
         plan = ops.attn.plan_prefill(input_block, a.q_heads, a.kv_heads, hd, b.window)
-        x = ops.elemwise.rmsnorm_plus_one(h, b.mixer_norm, b.mixer_norm_eps)
+        x = rmsnorm_plus_one(h, b.mixer_norm, b.mixer_norm_eps)
         x, attn_coeff = conv_prepare(x, b.attn_conv)
         q = biased(ops.linear.matmul(x, a.q_proj), a.q_bias)
         k = biased(ops.linear.matmul(x, a.k_proj), a.k_bias)
         v = biased(ops.linear.matmul(x, a.v_proj), a.v_bias)
-        q = ops.elemwise.rmsnorm_per_head_plus_one(q, a.q_norm, hd, a.q_norm_eps)
-        k = ops.elemwise.rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
+        q = rmsnorm_per_head_plus_one(q, a.q_norm, hd, a.q_norm_eps)
+        k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
         q, k = ops.elemwise.rope(q, block_positions, hd, a.theta, rotary.partial(a.rotary_dim), k = k)
         ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
         causal = b.window != None and not d.bidirectional
@@ -263,7 +264,7 @@ def arm(d, inputs, fused, h_block, block_draft):
         o = conv_finish(o, b.attn_conv, attn_coeff)
         h = ops.elemwise.residual_add(o, h)
 
-        x = ops.elemwise.rmsnorm_plus_one(h, b.mlp_norm, b.mlp_norm_eps)
+        x = rmsnorm_plus_one(h, b.mlp_norm, b.mlp_norm_eps)
         x, mlp_coeff = conv_prepare(x, b.mlp_conv)
         f = ops.linear.matmul(
             ops.linear.glu(ops.linear.matmul(x, b.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, b.mlp.up)),
@@ -271,7 +272,7 @@ def arm(d, inputs, fused, h_block, block_draft):
         )
         f = conv_finish(f, b.mlp_conv, mlp_coeff)
         h = ops.elemwise.residual_add(f, h)
-    return ops.elemwise.rmsnorm_plus_one(h, d.norm, d.norm_eps)
+    return rmsnorm_plus_one(h, d.norm, d.norm_eps)
 
 def plant_readout(d, logits, inputs, read, block_draft):
     """States the drafter on the trace and plants its proposals: the block's

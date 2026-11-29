@@ -123,6 +123,7 @@ pub fn all() -> Vec<Rule> {
         moe_bias_sum(),
         res_blend_rmsnorm(),
         res_blend(),
+        rmsnorm(),
         lse_sink(),
     ]
 }
@@ -164,7 +165,7 @@ pub fn hc_fold_pre() -> Rule {
         p.name("pre", &x);
         p.export("post", &post);
         p.export("comb", &comb);
-        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
+        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), 1e-5);
         p.export("y", &y);
     });
     Rule::new("fused.hc_fold_pre", [pattern])
@@ -197,7 +198,7 @@ pub fn hc_pre() -> Rule {
         p.name("x", &x);
         p.export("post", &post);
         p.export("comb", &comb);
-        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
+        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), 1e-5);
         p.export("y", &y);
     });
     Rule::new("fused.hc_pre", [pattern])
@@ -232,7 +233,7 @@ pub fn hc_gates_norm() -> Rule {
         p.name("x", &x);
         p.export("post", &post);
         p.export("comb", &comb);
-        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
+        let y = elemwise::rmsnorm(&x, &p.weight("weight", [W]), 1e-5);
         p.export("y", &y);
     });
     Rule::new("fused.hc_gates_norm", [pattern])
@@ -319,7 +320,7 @@ pub fn res_blend_rmsnorm() -> Rule {
                 &p.weight("proj", [W]),
             );
             p.name("h", &h);
-            let y = elemwise::rmsnorm(&h, &p.weight("weight", [W]), p.f32("norm_eps"));
+            let y = elemwise::rmsnorm(&h, &p.weight("weight", [W]), 1e-5);
             p.export("y", &y);
         })
     });
@@ -392,6 +393,39 @@ pub fn rmsnorm_gated() -> Rule {
 }
 
 #[must_use]
+pub fn rmsnorm() -> Rule {
+    let plus_one = template(|p| {
+        p.free("value");
+        p.free("axis");
+        let y = elemwise::rmsnorm_plus_one(&p.rows("x", W), &p.weight("weight", [W]), 1e-5);
+        p.export("y", &y);
+    });
+    let scaled = template(|p| {
+        p.free("value");
+        p.free("axis");
+        let y = elemwise::rmsnorm(&p.rows("x", W), &p.weight("weight", [W]), 1e-5);
+        p.export("y", &y);
+    });
+    let bare = template(|p| {
+        p.free("value");
+        p.free("axis");
+        let y = elemwise::rmsnorm_no_scale(&p.rows("x", W), W as u32, 1e-5);
+        p.export("y", &y);
+    });
+    Rule::new("fused.rmsnorm", [plus_one, scaled, bare]).when(|m| {
+        !m.ops().any(|op| {
+            matches!(
+                op,
+                Operation::Elemwise(poem_ir::Elemwise::Reduce {
+                    axis: poem_ir::ReduceAxis::Stride(_),
+                    ..
+                })
+            )
+        })
+    })
+}
+
+#[must_use]
 pub fn norm_gate() -> Rule {
     let forms = [
         (true, true, Some(false)),
@@ -413,7 +447,7 @@ pub fn norm_gate() -> Rule {
             let res = res_v.as_ref().zip(gate_w.as_ref());
             let next_arg = next
                 .zip(next_w.as_ref())
-                .map(|(plus_one, w)| (w, p.f32("next_eps"), plus_one));
+                .map(|(plus_one, w)| (w, 1e-5, plus_one));
             let (y, z) = elemwise::norm_gate(&x, scale.as_ref(), res, 1e-5, 1.0, next_arg);
             p.export("y", &y);
             if let Some(z) = z {
@@ -1032,13 +1066,12 @@ impl Norm {
         p: &Pattern,
         x: &poem::Value,
         weight: &'static str,
-        eps: &'static str,
     ) -> poem::Value {
+        p.free("value");
         let w = p.weight(weight, [W]);
-        let eps = p.f32(eps);
         match self {
-            Norm::Plain => elemwise::rmsnorm(x, &w, eps),
-            Norm::PlusOne => elemwise::rmsnorm_plus_one(x, &w, eps),
+            Norm::Plain => elemwise::rmsnorm(x, &w, 1e-5),
+            Norm::PlusOne => elemwise::rmsnorm_plus_one(x, &w, 1e-5),
         }
     }
 }
@@ -1090,14 +1123,15 @@ fn qkv_patterns() -> Vec<Template> {
         template(move |p| {
             let packed = p.rows("packed", 3 * W);
             let positions = p.indices("positions");
-            let d = p.u32("d");
             let (q, k, v) = if rope == 4 {
+                let d = p.u32("d");
                 let heads = [p.u32("q_heads"), p.u32("kv_heads")];
                 gather::split_qkv_padded(&packed, heads, [p.u32("qk"), p.u32("vw")], d)
             } else {
                 gather::split_qkv(&packed, p.u32("q_width"), p.u32("kv_width"))
             };
             if rope >= 3 {
+                let d = p.u32("d");
                 let v = elemwise::mul_scalar(p.f32("v_scale"), &v);
                 let (rotary, theta) = (p.u32("rotary"), p.f32("theta"));
                 let (q, k) = both(elemwise::rope(
@@ -1119,21 +1153,20 @@ fn qkv_patterns() -> Vec<Template> {
                 p.export("q", &q);
                 return;
             }
-            let eps = p.f32("eps");
+            p.free("value");
+            p.free("axis");
             let (q, k, v) = match norms {
                 QkvNorms::WeightedV | QkvNorms::Weighted => (
-                    elemwise::rmsnorm_per_head(&q, &p.weight("q_norm", [W]), d, eps),
-                    elemwise::rmsnorm_per_head(&k, &p.weight("k_norm", [W]), d, eps),
+                    elemwise::rmsnorm_per_head(&q, &p.weight("q_norm", [1]), 1, 1e-5),
+                    elemwise::rmsnorm_per_head(&k, &p.weight("k_norm", [1]), 1, 1e-5),
                     match norms {
-                        // Its own eps, which the rule admits only where it
-                        // is q's and k's: the match states the v norm.
-                        QkvNorms::WeightedV => elemwise::rmsnorm_no_scale(&v, d, p.f32("v_eps")),
+                        QkvNorms::WeightedV => elemwise::rmsnorm_no_scale(&v, 1, 1e-5),
                         _ => v,
                     },
                 ),
                 QkvNorms::Bare => (
-                    elemwise::rmsnorm_no_scale(&q, d, eps),
-                    elemwise::rmsnorm_no_scale(&k, d, eps),
+                    elemwise::rmsnorm_no_scale(&q, 1, 1e-5),
+                    elemwise::rmsnorm_no_scale(&k, 1, 1e-5),
                     v,
                 ),
             };
@@ -1142,7 +1175,7 @@ fn qkv_patterns() -> Vec<Template> {
                 1 => both(elemwise::rope(
                     &q,
                     &positions,
-                    d,
+                    p.u32("d"),
                     p.f32("theta"),
                     Turn::Full { interleaved: false },
                     Some(&k),
@@ -1153,7 +1186,7 @@ fn qkv_patterns() -> Vec<Template> {
                     both(elemwise::rope(
                         &q,
                         &positions,
-                        d,
+                        p.u32("d"),
                         theta,
                         Turn::Partial {
                             rotary_dim: rotary,
@@ -1185,17 +1218,50 @@ fn qkv_patterns() -> Vec<Template> {
 
 
 fn qkv_admits(m: &Match) -> bool {
-    let d = m.u32("d");
+    let mut head_dims = m.ops().filter_map(|op| match op {
+        Operation::Elemwise(poem_ir::Elemwise::Reduce {
+            axis: poem_ir::ReduceAxis::Head(hd),
+            ..
+        }) => Some(*hd),
+        _ => None,
+    });
+    let Some(d) = m.get_u32("d").or_else(|| head_dims.next()) else {
+        return false;
+    };
+    if m.ops().any(|op| match op {
+        Operation::Elemwise(poem_ir::Elemwise::Reduce { axis, .. }) => {
+            *axis != poem_ir::ReduceAxis::Head(d)
+        }
+        _ => false,
+    }) {
+        return false;
+    }
+    // Every RMSNorm in the match must share one eps.
+    let nodes = m.span_nodes();
+    let mut norm_eps: Option<f32> = None;
+    let mut i = 0usize;
+    while i < nodes.len() {
+        if let Some((len, rm)) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[i..]) {
+            if let Some(prev) = norm_eps
+                && rm.eps != prev
+            {
+                return false;
+            }
+            norm_eps = Some(rm.eps);
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
     let rotary = m.get_u32("rotary").unwrap_or(d);
+    let scaled_v = m.get_f32("v_scale").is_some();
     m.dtype("packed") == Some(Dtype::Bf16)
         && rotary <= d
         && rotary.is_multiple_of(2)
         && m.get_u32("span").is_none_or(|span| {
-            span == d / 2 || (m.get_f32("eps").is_none() && 2 * span <= d && span > 0)
+            span == d / 2 || (scaled_v && 2 * span <= d && span > 0)
         })
         && m.get_u32("kv_width").is_none_or(|w| w % d == 0)
-        && m.get_f32("v_eps")
-            .is_none_or(|v| Some(v) == m.get_f32("eps"))
 }
 
 /// A row norm whose output joins the residual stream, optionally scaled and
@@ -1204,9 +1270,10 @@ fn qkv_admits(m: &Match) -> bool {
 pub fn rmsnorm_residual_add() -> Rule {
     let chain = |scaled: bool, post: Option<Norm>| {
         template(move |p| {
+            p.free("value");
             let x = p.rows("x", W);
             let y = p.rows("y", W);
-            let t = elemwise::rmsnorm(&x, &p.weight("weight", [W]), p.f32("eps"));
+            let t = elemwise::rmsnorm(&x, &p.weight("weight", [W]), 1e-5);
             p.export("t", &t);
             let y_out = elemwise::residual_add(&t, &y);
             p.export("y_out", &y_out);
@@ -1216,7 +1283,7 @@ pub fn rmsnorm_residual_add() -> Rule {
                 p.export("scaled", &row);
             }
             if let Some(post) = post {
-                let out = post.apply(p, &row, "post_weight", "post_eps");
+                let out = post.apply(p, &row, "post_weight");
                 p.export("out", &out);
             }
         })
@@ -1236,7 +1303,7 @@ pub fn residual_add_rmsnorm() -> Rule {
         template(move |p| {
             let y_out = elemwise::residual_add(&p.rows("x", W), &p.rows("y", W));
             p.export("y_out", &y_out);
-            let out = norm.apply(p, &y_out, "weight", "eps");
+            let out = norm.apply(p, &y_out, "weight");
             p.export("out", &out);
         })
     };
@@ -1253,7 +1320,7 @@ pub fn residual_add_rmsnorm_matmul() -> Rule {
         template(move |p| {
             let y_out = elemwise::residual_add(&p.rows("x", W), &p.rows("y", W));
             p.export("y_out", &y_out);
-            let out = norm.apply(p, &y_out, "weight", "eps");
+            let out = norm.apply(p, &y_out, "weight");
             p.export("out", &out);
             let z = linear::matmul(&out, &p.weight("w", [W, W]));
             p.export("z", &z);
@@ -1274,7 +1341,7 @@ pub fn residual_add_rmsnorm_matmul_swiglu_matmul() -> Rule {
             p.free("width");
             let y_out = elemwise::residual_add(&p.rows("x", W), &p.rows("y", W));
             p.export("y_out", &y_out);
-            let out = norm.apply(p, &y_out, "weight", "eps");
+            let out = norm.apply(p, &y_out, "weight");
             p.export("out", &out);
             let packed = linear::matmul(&out, &p.weight("gate_up", [2 * W, W]));
             p.name("packed", &packed);
@@ -1719,8 +1786,9 @@ pub fn mla_latents() -> Rule {
     let pattern = template(|p| {
         let (kv_c_raw, k_pe) = gather::split_rows(&p.rows("kv_a", 2 * W), W as u32);
         p.free("width");
+        p.free("value");
         p.name("kv_c_raw", &kv_c_raw);
-        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), p.f32("eps"));
+        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), 1e-5);
         p.export("kv_c", &kv_c);
         p.export("k_pe", &k_pe);
     });
@@ -1732,9 +1800,10 @@ pub fn mla_latents_rope() -> Rule {
     let pattern = template(|p| {
         let (kv_c_raw, k_pe_raw) = gather::split_rows(&p.rows("kv_a", 2 * W), W as u32);
         p.free("width");
+        p.free("value");
         p.name("kv_c_raw", &kv_c_raw);
         p.name("k_pe_raw", &k_pe_raw);
-        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), p.f32("eps"));
+        let kv_c = elemwise::rmsnorm(&kv_c_raw, &p.weight("weight", [W]), 1e-5);
         let d = p.u32("rope_dim");
         p.free("span");
         let (k_pe, _) = elemwise::rope(
@@ -2076,13 +2145,15 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
     match rotated {
         Rotated::First => {
             let pattern = template(|p| {
+                p.free("value");
+                p.free("axis");
                 let positions = p.indices("positions");
                 let d = p.u32("head_dim");
                 let y = elemwise::rmsnorm_per_head(
                     &p.rows("x", W),
                     &p.weight("weight", [W]),
-                    d,
-                    p.f32("eps"),
+                    W as u32,
+                    1e-5,
                 );
                 p.name("y", &y);
                 let (rotary_dim, theta, span) =
@@ -2099,7 +2170,20 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
                 .0;
                 p.export("q_out", &q_out);
             });
-            Rule::new("fused.norm_rope", [pattern]).form("first")
+            Rule::new("fused.norm_rope", [pattern])
+                .form("first")
+                .when(|m| {
+                    let d = m.u32("head_dim");
+                    m.ops().any(|op| {
+                        matches!(
+                            op,
+                            Operation::Elemwise(poem_ir::Elemwise::Reduce {
+                                axis: poem_ir::ReduceAxis::Head(h),
+                                ..
+                            }) if *h == d
+                        )
+                    })
+                })
         }
         Rotated::Last => {
             let rope = |p: &poem::pattern::Pattern, y: &poem::Value| {
@@ -2124,14 +2208,16 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
                 .0
             };
             let scale_free = template(move |p| {
-                let y =
-                    elemwise::rmsnorm_no_scale(&p.rows("x", W), p.u32("norm_dim"), p.f32("eps"));
+                p.free("value");
+                p.free("axis");
+                let y = elemwise::rmsnorm_no_scale(&p.rows("x", W), W as u32, 1e-5);
                 p.name("y", &y);
                 let q_out = rope(p, &y);
                 p.export("q_out", &q_out);
             });
             let scaled = template(move |p| {
-                let y = elemwise::rmsnorm(&p.rows("x", W), &p.weight("weight", [W]), p.f32("eps"));
+                p.free("value");
+                let y = elemwise::rmsnorm(&p.rows("x", W), &p.weight("weight", [W]), 1e-5);
                 p.name("y", &y);
                 let q_out = rope(p, &y);
                 p.export("q_out", &q_out);
@@ -2141,9 +2227,17 @@ pub fn norm_rope(rotated: Rotated) -> Rule {
                 // The norm's heads are the rotation's: a scale-free norm per
                 // head of the rotation's width, a scaled one over a row one
                 // head wide.
-                .when(|m| match m.get_u32("norm_dim") {
-                    Some(norm_dim) => norm_dim == m.u32("head_dim"),
-                    None => m.width("x") == Some(u64::from(m.u32("head_dim"))),
+                .when(|m| {
+                    let d = m.u32("head_dim");
+                    let axis = m.ops().find_map(|op| match op {
+                        Operation::Elemwise(poem_ir::Elemwise::Reduce { axis, .. }) => Some(*axis),
+                        _ => None,
+                    });
+                    match axis {
+                        Some(poem_ir::ReduceAxis::Head(norm_dim)) => norm_dim == d,
+                        Some(poem_ir::ReduceAxis::Row) => m.width("x") == Some(u64::from(d)),
+                        _ => false,
+                    }
                 })
         }
     }
@@ -2203,9 +2297,11 @@ pub fn norm_rope_pair() -> Rule {
         p.free("interleaved");
         p.free("inverse");
         p.free("yarn");
+        p.free("value");
+        p.free("axis");
         let positions = p.indices("positions");
         let (rotary, d, theta) = (p.u32("rotary_dim"), p.u32("head_dim"), p.f32("theta"));
-        let qn = elemwise::rmsnorm_no_scale(&p.rows("q", W), d, p.f32("q_eps"));
+        let qn = elemwise::rmsnorm_no_scale(&p.rows("q", W), W as u32, 1e-5);
         p.name("q_y", &qn);
         let q = elemwise::rope(
             &qn,
@@ -2223,7 +2319,7 @@ pub fn norm_rope_pair() -> Rule {
         )
         .0;
         p.export("q_out", &q);
-        let kn = elemwise::rmsnorm(&p.rows("kv", W), &p.weight("weight", [W]), p.f32("kv_eps"));
+        let kn = elemwise::rmsnorm(&p.rows("kv", W), &p.weight("weight", [W]), 1e-5);
         let k = elemwise::rope(
             &kn,
             &positions,
@@ -2246,7 +2342,19 @@ pub fn norm_rope_pair() -> Rule {
     });
     Rule::new("fused.norm_rope_pair", [pattern])
     // One layer's: the plane's row is one head of q's width.
-    .when(|m| m.width("kv") == Some(u64::from(m.u32("head_dim"))))
+    .when(|m| {
+        let d = m.u32("head_dim");
+        m.width("kv") == Some(u64::from(d))
+            && m.ops().any(|op| {
+                matches!(
+                    op,
+                    Operation::Elemwise(poem_ir::Elemwise::Reduce {
+                        axis: poem_ir::ReduceAxis::Head(h),
+                        ..
+                    }) if *h == d
+                )
+            })
+    })
 }
 
 /// DeepSeek-V4's compressor at its boundaries: the gathered entries normed,
@@ -2259,6 +2367,7 @@ pub fn pool_compress() -> Rule {
             p.free("interleaved");
             p.free("inverse");
             p.free("yarn");
+            p.free("value");
             let (bpos, breq) = (p.indices("bpos"), p.indices("breq"));
             let pages = p.cache("pages");
             if stated {
@@ -2284,7 +2393,7 @@ pub fn pool_compress() -> Rule {
                 poem_ir::Dtype::Bf16,
             );
             p.name("gathered", &gathered);
-            let latent = elemwise::rmsnorm(&gathered, &p.weight("weight", [W]), p.f32("eps"));
+            let latent = elemwise::rmsnorm(&gathered, &p.weight("weight", [1]), 1e-5);
             p.name("latent", &latent);
             let brope = p.indices("brope");
             let rotated = elemwise::rope(
@@ -2349,8 +2458,9 @@ pub fn norm_rope_last_append() -> Rule {
         p.free("interleaved");
         p.free("inverse");
         p.free("yarn");
+        p.free("value");
         let positions = p.indices("positions");
-        let y = elemwise::rmsnorm(&p.rows("x", W), &p.weight("weight", [W]), p.f32("eps"));
+        let y = elemwise::rmsnorm(&p.rows("x", W), &p.weight("weight", [W]), 1e-5);
         let k = elemwise::rope(
             &y,
             &positions,
@@ -2439,6 +2549,8 @@ pub fn gdn_step() -> Rule {
 pub fn q_gate_norm_rope_append(intermediates: Intermediates) -> Rule {
     let written = intermediates == Intermediates::Written;
     let pattern = template(|p| {
+        p.free("value");
+        p.free("axis");
         let d = p.u32("d");
         let (q, gate) = gather::split_q_gate(&p.rows("qg", 2 * W), d);
         if written {
@@ -2447,14 +2559,13 @@ pub fn q_gate_norm_rope_append(intermediates: Intermediates) -> Rule {
             p.name("q", &q);
         }
         p.export("gate", &gate);
-        let qn =
-            elemwise::rmsnorm_per_head_plus_one(&q, &p.weight("q_norm", [W]), d, p.f32("q_eps"));
+        let qn = elemwise::rmsnorm_per_head_plus_one(&q, &p.weight("q_norm", [1]), 1, 1e-5);
         p.name("qn", &qn);
         let kn = elemwise::rmsnorm_per_head_plus_one(
             &p.rows("k", W),
-            &p.weight("k_norm", [W]),
-            d,
-            p.f32("k_eps"),
+            &p.weight("k_norm", [1]),
+            1,
+            1e-5,
         );
         p.name("kn", &kn);
         let (q_out, k_out) = both(elemwise::rope(
@@ -2480,13 +2591,32 @@ pub fn q_gate_norm_rope_append(intermediates: Intermediates) -> Rule {
             &write_offset,
         );
     });
+    let heads_match = |m: &Match| {
+        let d = m.u32("d");
+        !m.ops().any(|op| match op {
+            Operation::Elemwise(poem_ir::Elemwise::Reduce { axis, .. }) => {
+                *axis != poem_ir::ReduceAxis::Head(d)
+            }
+            _ => false,
+        })
+    };
     if written {
         Rule::new("fused.q_gate_norm_rope_append", [pattern])
-        .form("written")
+            .form("written")
+            .when(heads_match)
     } else {
         Rule::new("fused.q_gate_norm_rope_append", [pattern])
-        .form("unwritten")
-        .when(|m| m.dtype("qg") == Some(Dtype::Bf16))
+            .form("unwritten")
+            .when(|m| {
+                let d = m.u32("d");
+                m.dtype("qg") == Some(Dtype::Bf16)
+                    && !m.ops().any(|op| match op {
+                        Operation::Elemwise(poem_ir::Elemwise::Reduce { axis, .. }) => {
+                            *axis != poem_ir::ReduceAxis::Head(d)
+                        }
+                        _ => false,
+                    })
+            })
     }
 }
 

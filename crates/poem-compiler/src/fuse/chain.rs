@@ -41,9 +41,8 @@ use std::collections::BTreeMap;
 use kernels_ir::build::{self, Ops};
 use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, NormAxis, NormWeight,
-    Operands, Operation, ReduceAxis, ReduceOp, RopeForm, Trace, Turn, Ty, UnaryOp,
-    ValueId,
+    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
+    RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
 };
 
 /// The most ops one chain holds.
@@ -492,7 +491,7 @@ fn reads_with(op: &Operation, width: u32, explicit: bool) -> Vec<Read> {
 /// Whether `node` is a scalar-shaped (`[rows, 1]`) or head-shaped op that
 /// operates purely on values computed inside a wider row chain (e.g. the
 /// `ss -> ms -> rsqrt` scalar spine of a pure-math norm).
-fn joins_narrow(trace: &Trace, node: u32, row: Rows) -> bool {
+pub(super) fn joins_narrow(trace: &Trace, node: u32, row: Rows) -> bool {
     let op = &trace.nodes[node as usize].op;
     if !lowers(op) {
         return false;
@@ -607,7 +606,6 @@ fn lowers(op: &Operation) -> bool {
     match op {
         Operation::Elemwise(e) => match e {
             Elemwise::Binary { .. } => true,
-            Elemwise::Rmsnorm { axis, .. } => matches!(axis, NormAxis::Row | NormAxis::Head(_)),
             // a rotation of q alone at the frequencies it states (`Last`'s
             // ramped by YaRN where given)
             Elemwise::Rope {
@@ -1114,11 +1112,7 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
             // q and k turned together: two rows, each cut at its own heads, so the region's
             // row stays whole
             Operation::Elemwise(Elemwise::Rope { k: Some(_), .. }) => return None,
-            Operation::Elemwise(Elemwise::Rmsnorm {
-                axis: NormAxis::Head(head),
-                ..
-            })
-            | Operation::Elemwise(Elemwise::Reduce {
+            Operation::Elemwise(Elemwise::Reduce {
                 axis: ReduceAxis::Head(head),
                 ..
             })
@@ -1230,22 +1224,6 @@ impl Builder {
         let up = self.push(Op::Binary(Binary::Add, one, th));
         let ht = self.push(Op::Binary(Binary::Mul, half, t));
         self.push(Op::Binary(Binary::Mul, ht, up))
-    }
-
-    /// `x · rsqrt(mean(x²) + eps)`, as the hand kernels compute it.
-    fn rms_normed(&mut self, x: u32, eps: f32) -> u32 {
-        self.b.rms_normed(x, self.width, eps)
-    }
-
-    /// `n · w`, or `n · (w + 1)`.
-    fn scaled(&mut self, n: u32, w: u32, plus_one: bool) -> u32 {
-        let w = if plus_one {
-            let one = self.konst(1.0);
-            self.push(Op::Binary(Binary::Add, w, one))
-        } else {
-            w
-        };
-        self.push(Op::Binary(Binary::Mul, n, w))
     }
 
     pub(super) fn node(&mut self, trace: &Trace, op: &Operation) -> Option<()> {
@@ -1407,67 +1385,6 @@ impl Builder {
                 let idx = self.push(Op::Cast(self.get(*at)?, Elem::U32));
                 let out = self.push(Op::Peer(self.get(*x)?, idx));
                 self.set(*y, out);
-            }
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Row,
-                eps,
-                y,
-            } => {
-                let n = self.rms_normed(self.get(*x)?, *eps);
-                let out = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) => self.scaled(n, self.get(*w)?, false),
-                    NormWeight::PlusOne(w) => self.scaled(n, self.get(*w)?, true),
-                };
-                self.set(*y, out);
-            }
-            // A head as wide as the row is the row's norm.
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } if *head_dim == self.width => {
-                let n = self.rms_normed(self.get(*x)?, *eps);
-                let out = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) => self.scaled(n, self.get(*w)?, false),
-                    NormWeight::PlusOne(w) => self.scaled(n, self.get(*w)?, true),
-                };
-                self.set(*y, out);
-            }
-            // Each head normed on its own: the row read as its heads, one
-            // weight one head wide across every head.
-            Elemwise::Rmsnorm {
-                x,
-                weight,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => {
-                let (width, head) = (self.width, *head_dim);
-                if head == 0 || width % head != 0 {
-                    return None;
-                }
-                let n = self.b.rms_normed_heads(self.get(*x)?, head, *eps);
-                let n = match weight {
-                    NormWeight::None => n,
-                    NormWeight::Scale(w) | NormWeight::PlusOne(w) => {
-                        let w = self.get(*w)?;
-                        let w = if matches!(weight, NormWeight::PlusOne(_)) {
-                            let one = self.konst(1.0);
-                            self.push(Op::Binary(Binary::Add, w, one))
-                        } else {
-                            w
-                        };
-                        // one head's weight, its plane repeating it across the heads
-                        self.push(Op::Binary(Binary::Mul, n, w))
-                    }
-                };
-                self.set(*y, n);
             }
             Elemwise::Rope {
                 q,

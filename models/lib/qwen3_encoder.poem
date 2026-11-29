@@ -1,6 +1,8 @@
 # The Qwen3 text encoder the image and video models condition on: its
 # layout (its keys and values held as state), its read and its forward.
 
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+
 QWEN3_4B = struct(
     hidden = 2560,
     vocab = 151936,
@@ -75,18 +77,18 @@ def qwen3_encode(arm, te, tap = None):
 
     def layer(l, w, y):
         pages = arm.kv(w.kv)
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, te.eps)
+        x = rmsnorm(y, w.attn_norm, te.eps)
         q = ops.linear.matmul(x, w.q)
         k = ops.linear.matmul(x, w.k)
         v = ops.linear.matmul(x, w.v)
-        q = ops.elemwise.rmsnorm_per_head(q, w.q_norm, te.head_dim, te.eps)
-        k = ops.elemwise.rmsnorm_per_head(k, w.k_norm, te.head_dim, te.eps)
+        q = rmsnorm_per_head(q, w.q_norm, te.head_dim, te.eps)
+        k = rmsnorm_per_head(k, w.k_norm, te.head_dim, te.eps)
         q, k = ops.elemwise.rope(q, positions, te.head_dim, te.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
         o = ops.attn.prefill(q, plan, pages, None, te.head_dim, te.kv_heads, te.sm_scale)
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
 
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, te.eps)
+        x = rmsnorm(y, w.mlp_norm, te.eps)
         gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
         f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
         y = ops.elemwise.residual_add(f, y)

@@ -5,6 +5,7 @@
 
 load("//pie/codec.poem", "mapped")
 load("//lib/spoken.poem", "QWEN_STOP")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
 CHATML = template("chatml", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<tts_pad>", "<tts_text_bos>", "<tts_text_eod>"]])
@@ -440,21 +441,21 @@ def run_stack(arm, s, y):
     positions = arm.positions()
 
     def layer(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, s.eps)
-        q = ops.elemwise.rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, s.eps)
-        k = ops.elemwise.rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, s.eps)
+        x = rmsnorm(y, w.attn_norm, s.eps)
+        q = rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, s.eps)
+        k = rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, s.eps)
         v = ops.linear.matmul(x, w.v)
         q, k = ops.elemwise.rope(q, positions, hd, s.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
         o = ops.attn.attend(q, arm, w.kv, s.q_heads, s.kv_heads, hd, s.sm_scale)
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, s.eps)
+        x = rmsnorm(y, w.mlp_norm, s.eps)
         gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
         f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
         return ops.elemwise.residual_add(f, y)
 
     y = arm.fold_layers(s.layers, y, layer)
-    return ops.elemwise.rmsnorm(y, s.norm, s.eps)
+    return rmsnorm(y, s.norm, s.eps)
 
 def talk(arm, m):
     """The talker: each row a projected text token plus its codec part, the
@@ -506,7 +507,7 @@ def prenet(arm, d):
     y = ops.elemwise.add_bias(d.input_bias, ops.linear.matmul(y, d.input))
 
     def layer(l, w, y):
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, d.eps)
+        x = rmsnorm(y, w.attn_norm, d.eps)
         q = ops.linear.matmul(x, w.q)
         k = ops.linear.matmul(x, w.k)
         v = ops.linear.matmul(x, w.v)
@@ -514,13 +515,13 @@ def prenet(arm, d):
         ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
         o = ops.attn.attend(q, arm, w.kv, d.heads, d.heads, hd, d.sm_scale, window = d.window)
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, d.eps)
+        x = rmsnorm(y, w.mlp_norm, d.eps)
         gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
         f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
         return ops.elemwise.residual_add(f, y)
 
     y = arm.fold_layers(d.layers, y, layer)
-    y = ops.elemwise.rmsnorm(y, d.norm, d.eps)
+    y = rmsnorm(y, d.norm, d.eps)
     y = ops.elemwise.add_bias(d.output_bias, ops.linear.matmul(y, d.output))
     y = ops.gather.gather_rows(y, arm.readout_rows())
     output("hidden", y)

@@ -6,6 +6,7 @@
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/hyper.poem", "hyper", "mix", "mixes", "gate", "collapse", "predict_route")
 load("//lib/mla.poem", "boundaries")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale", "rmsnorm_per_head")
 
 def held(kv):
     """What a deployment's kv keeps DeepSeek's rows as: the window's, the
@@ -1297,7 +1298,7 @@ def forward(m, inputs):
         y = premix(streams, trail.mix, m)
     else:
         y = summed(streams, m.hidden, hy.streams)
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     ends = None
     if ds != None:
         dspark_keys(m, rows, taps)
@@ -1321,11 +1322,11 @@ def dspark_keys(m, rows, taps):
     hy = m.hyper
     inputs = rows.inputs
     main = ops.linear.matmul(ops.gather.concat_cols(taps), ds.main_proj)
-    main = ops.elemwise.rmsnorm(main, ds.main_norm, hy.norm_eps)
+    main = rmsnorm(main, ds.main_norm, hy.norm_eps)
     for st in ds.stages:
         at = st.attn
         plane = ops.linear.matmul(main, at.kv_down)
-        plane = ops.elemwise.rmsnorm(plane, at.kv_norm, at.kv_norm_eps)
+        plane = rmsnorm(plane, at.kv_norm, at.kv_norm_eps)
         plane = rope(plane, rows.positions, at.rope_dim, m.head_dim, at.theta, at.yarn)
         ops.attn.kv_append(
             plane,
@@ -1358,7 +1359,7 @@ def dspark_block(m, whole, rows, ends):
     for st in ds.stages:
         streams, trail = layer(m, block_rows, st, streams, trail)
     y = premix(streams, trail.mix, m)
-    return ops.elemwise.rmsnorm(y, ds.norm, hy.norm_eps)
+    return rmsnorm(y, ds.norm, hy.norm_eps)
 
 def dspark_readout(m, inputs, logits, ends):
     """States the DSpark head on the trace and plants its proposals: a
@@ -1392,9 +1393,9 @@ def draft(m, rows, streams, logits):
     token = ops.sampling.argmax([logits.on(fact.drafts())])
 
     e = ops.gather.embed(token, m.embed, m.vocab)
-    e = ops.elemwise.rmsnorm(e, mtp.enorm, mtp.norm_eps)
+    e = rmsnorm(e, mtp.enorm, mtp.norm_eps)
     e = ops.elemwise.hc_expand(ops.linear.matmul(e, mtp.e_proj), hy.streams)
-    h = ops.elemwise.rmsnorm_per_head(hidden, mtp.hnorm, m.hidden, mtp.norm_eps)
+    h = rmsnorm_per_head(hidden, mtp.hnorm, m.hidden, mtp.norm_eps)
     routes = ops.linear.group_routes(h, hy.streams)
     h = ops.linear.matmul_grouped(h, mtp.h_proj, routes, hy.streams)
     fused = ops.elemwise.residual_add(e, h)
@@ -1410,7 +1411,7 @@ def draft(m, rows, streams, logits):
         replay_plan = None,
     )
     out, _ = layer(m, draft_rows, mtp.block, fused, NO_TRAIL)
-    y = ops.elemwise.rmsnorm(collapse(out, mtp.hc_head, hy), mtp.norm, mtp.norm_eps)
+    y = rmsnorm(collapse(out, mtp.hc_head, hy), mtp.norm, mtp.norm_eps)
     proposal = ops.linear.lm_head(ops.gather.gather_rows(y, drafted.readout_rows()), m.head)
     output("mtp.logits", proposal)
     output("mtp.drafts", ops.sampling.argmax([proposal]))
@@ -1448,7 +1449,7 @@ def layer(m, rows, w, streams, trail, following = None, narrow = False, replays 
 
     x, post_mix, comb_mix, mix = sublayer_input(streams, w.attn_mix, m, trail.mix)
     if w.attn_norm != None:
-        x = ops.elemwise.rmsnorm(x, w.attn_norm, hy.norm_eps)
+        x = rmsnorm(x, w.attn_norm, hy.norm_eps)
     floor = rows.floor if replays else None
     plan = rows.replay_plan if replays else rows.plan
 
@@ -1472,14 +1473,14 @@ def layer(m, rows, w, streams, trail, following = None, narrow = False, replays 
                 mix = struct(mixes = mix.mixes.on(replayed), scale = mix.scale, base = mix.base)
 
     q_a = ops.linear.matmul(x, at.q_down)
-    q_a = ops.elemwise.rmsnorm(q_a, at.q_norm, at.q_norm_eps)
+    q_a = rmsnorm(q_a, at.q_norm, at.q_norm_eps)
     q = ops.linear.matmul(q_a, at.q_up)
     if at.q_head_norm:
-        q = ops.elemwise.rmsnorm_no_scale(q, m.head_dim, at.q_norm_eps)
+        q = rmsnorm_no_scale(q, m.head_dim, at.q_norm_eps)
     q = rope(q, pos, at.rope_dim, m.head_dim, at.theta, at.yarn)
 
     plane = ops.linear.matmul(x, at.kv_down)
-    plane = ops.elemwise.rmsnorm(plane, at.kv_norm, at.kv_norm_eps)
+    plane = rmsnorm(plane, at.kv_norm, at.kv_norm_eps)
     plane = rope(plane, pos, at.rope_dim, m.head_dim, at.theta, at.yarn)
     ops.attn.kv_append(plane, None, pages, write_page, write_offset)
 
@@ -1577,7 +1578,7 @@ def layer(m, rows, w, streams, trail, following = None, narrow = False, replays 
 
     x, post_mix, comb_mix, mix = sublayer_input(streams, w.mlp_mix, m, mix)
     if w.mlp_norm != None:
-        x = ops.elemwise.rmsnorm(x, w.mlp_norm, hy.norm_eps)
+        x = rmsnorm(x, w.mlp_norm, hy.norm_eps)
     # The next layer's predicted experts, where the backend streams them.
     f = mlp(x, rows.ids, w.mlp, streams, following if inputs.route_hints() else None, hy)
     streams = ops.elemwise.hc_fold(f, streams, post_mix, comb_mix)
@@ -1593,7 +1594,7 @@ def pool_sources(m, inputs, at, x, pages, write_page, write_offset, bpos, breq, 
     if ix != None and ix.wk != None:
         # CSA2: the index keys are a projection of the compressed
         # latent, taken before its rotation.
-        k = ops.elemwise.rmsnorm(ops.linear.matmul(latent, ix.wk), ix.k_norm, hy.norm_eps)
+        k = rmsnorm(ops.linear.matmul(latent, ix.wk), ix.k_norm, hy.norm_eps)
         k = rope(k, brope, ix.rope_dim, ix.head_dim, ix.theta, ix.yarn)
         ops.attn.pool_kv_append(k, bpos, breq, inputs.kv(ix.keys), inputs.write_page(ix.keys), inputs.write_offset(ix.keys))
     pooled = rope(latent, brope, at.rope_dim, m.head_dim, at.theta, at.yarn)
@@ -1608,9 +1609,9 @@ def compress(m, x, p, pages, write_page, write_offset, bpos, breq):
         state_score = ops.linear.matmul(x, c.wgate)
         ops.attn.pool_state_write(state_kv, state_score, pages, write_page, write_offset, m.head_dim, p.ratio)
         pooled = ops.attn.pool_gather(bpos, breq, pages, c.ape, m.head_dim, p.ratio, ACT)
-        return ops.elemwise.rmsnorm(pooled, c.norm, c.norm_eps)
+        return rmsnorm(pooled, c.norm, c.norm_eps)
     kv = ops.linear.matmul(x, c.wkv)
-    return ops.elemwise.rmsnorm(kv, c.norm, c.norm_eps)
+    return rmsnorm(kv, c.norm, c.norm_eps)
 
 def sublayer_input(streams, mix, m, prev):
     """A sublayer's input read out of `streams`, the post and combine mixes
@@ -1650,8 +1651,8 @@ def engram(streams, ids, inputs, m, e):
     fetched = ops.gather.embed_concat(grams, e.table, rows)
     kv = ops.linear.matmul(fetched, e.wkv)
     key, value = ops.gather.split_rows(kv, hy.streams * m.hidden)
-    key = ops.elemwise.rmsnorm_grouped_plus_one(key, e.k_weight, m.hidden, e.eps)
-    query = ops.elemwise.rmsnorm_grouped_plus_one(streams, e.q_weight, m.hidden, e.eps)
+    key = rmsnorm_grouped_plus_one(key, e.k_weight, m.hidden, e.eps)
+    query = rmsnorm_grouped_plus_one(streams, e.q_weight, m.hidden, e.eps)
     gated = ops.elemwise.ple_gate(key, query, value, hy.streams)
     return ops.elemwise.residual_add(gated, streams)
 
@@ -1742,7 +1743,7 @@ def indexer(x, q_a, ix, positions, bpos, breq, brope, keys, write_page, write_of
     state_score = ops.linear.matmul(x, c.wgate)
     ops.attn.pool_state_write(state_kv, state_score, keys, write_page, write_offset, ix.head_dim, ratio)
     k = ops.attn.pool_gather(bpos, breq, keys, c.ape, ix.head_dim, ratio, ACT)
-    k = ops.elemwise.rmsnorm(k, c.norm, c.norm_eps)
+    k = rmsnorm(k, c.norm, c.norm_eps)
     k = rope(k, brope, ix.rope_dim, ix.head_dim, ix.theta, ix.yarn)
     ops.attn.pool_kv_append(k, bpos, breq, keys, write_page, write_offset)
     q = ops.linear.matmul(q_a, ix.wq_b)

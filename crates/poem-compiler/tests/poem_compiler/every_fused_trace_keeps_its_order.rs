@@ -49,6 +49,19 @@ fn every_fused_trace_keeps_its_order() {
 #[test]
 fn catalog_models_fold_their_patterns_on_every_layer() {
     let count = |t: &poem_ir::Trace, op: &str| {
+        if op == "elemwise.res_blend" {
+            let mut n = 0;
+            let mut i = 0;
+            while i < t.nodes.len() {
+                if let Some((len, _)) = poem_ir::decode_res_blend_prefix(&t.nodes[i..]) {
+                    n += 1;
+                    i += len;
+                } else {
+                    i += 1;
+                }
+            }
+            return n;
+        }
         t.nodes
             .iter()
             .filter(|node| poem_ir::Operands::name(&node.op) == op)

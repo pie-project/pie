@@ -11,17 +11,6 @@ use crate::run::Run;
 impl DispatchElemwise for Run<'_> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
         self.ctx().scope(op.name());
-        if let Elemwise::Rmsnorm {
-            x,
-            weight: weight @ (NormWeight::Scale(_) | NormWeight::PlusOne(_)),
-            axis: NormAxis::Head(head_dim),
-            eps,
-            y,
-        } = op
-            && let Some(n) = self.norm_src.get_mut(y.0 as usize)
-        {
-            *n = Some((*x, *weight, *eps, *head_dim));
-        }
         if self.norm_rope(op)? {
             return Ok(());
         }
@@ -127,115 +116,11 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_xla::Error> {
         match op {
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let t = l.tuning();
-                let dot = self.dot_out.get(x.0 as usize).copied().unwrap_or(false);
-                let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm(l.f(), x_v, weight_v, *eps)?;
-                let v = rows_landed(
-                    l.f(),
-                    v,
-                    o_y.rows,
-                    o_y.width,
-                    !dot,
-                    t.norm_land_from,
-                    t.norm_land_below,
-                );
-                l.land(o_y, v)
-            }),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_per_head(l.f(), x_v, weight_v, *head_dim, *eps)?;
-                l.land(o_y, v)
-            }),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let t = l.tuning();
-                let dot = self.dot_out.get(x.0 as usize).copied().unwrap_or(false);
-                let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_plus_one(l.f(), x_v, weight_v, *eps)?;
-                let v = rows_landed(
-                    l.f(),
-                    v,
-                    o_y.rows,
-                    o_y.width,
-                    !dot,
-                    t.norm_land_from,
-                    t.norm_land_below,
-                );
-                l.land(o_y, v)
-            }),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::norm::rmsnorm_per_head_plus_one(
-                    l.f(),
-                    x_v,
-                    weight_v,
-                    *head_dim,
-                    *eps,
-                )?;
-                l.land(o_y, v)
-            }),
-            // A row norm the tensor-parallel ranks split is served on CUDA.
-            Elemwise::SumSquares { .. } | Elemwise::RmsnormBy { .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
-            }
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-                weight: NormWeight::None,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_t = self.tensor(*x);
-                let x_v = l.read(x_t)?;
-                let o_y = self.tensor(*y);
-                let v = match l.sums(x_t) {
-                    Some(s) => {
-                        elemwise::norm::rmsnorm_no_scale_from_sums(l.f(), x_v, s, *head_dim, *eps)?
-                    }
-                    None => elemwise::norm::rmsnorm_no_scale(l.f(), x_v, *head_dim, *eps)?,
-                };
-                l.land(o_y, v)
-            }),
             Elemwise::Sinusoid {
                 t,
                 dim,
@@ -707,20 +592,6 @@ impl Run<'_> {
                 })
             }
 
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Group(group),
-                eps,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let weight_v = l.read(self.tensor(*weight))?;
-                let o_y = self.tensor(*y);
-                let v =
-                    elemwise::norm::rmsnorm_grouped_plus_one(l.f(), x_v, weight_v, *group, *eps)?;
-                l.land(o_y, v)
-            }),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -1085,11 +956,119 @@ impl Run<'_> {
 
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+        }
+    }
 
-            // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
+    pub(super) fn rmsnorm_op(&mut self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_xla::Error> {
+        if let (
+            weight @ (NormWeight::Scale(_) | NormWeight::PlusOne(_)),
+            NormAxis::Head(head_dim),
+        ) = (m.weight, m.axis)
+            && let Some(n) = self.norm_src.get_mut(m.y.0 as usize)
+        {
+            *n = Some((m.x, weight, m.eps, head_dim));
+        }
+        match (m.weight, m.axis) {
+            (NormWeight::Scale(weight), NormAxis::Row) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let t = l.tuning();
+                let dot = self.dot_out.get(m.x.0 as usize).copied().unwrap_or(false);
+                let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
+                let weight_v = l.read(self.tensor(weight))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::rmsnorm(l.f(), x_v, weight_v, m.eps)?;
+                let v = rows_landed(
+                    l.f(),
+                    v,
+                    o_y.rows,
+                    o_y.width,
+                    !dot,
+                    t.norm_land_from,
+                    t.norm_land_below,
+                );
+                l.land(o_y, v)
+            }),
+            (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(m.x))?;
+                    let weight_v = l.read(self.tensor(weight))?;
+                    let o_y = self.tensor(m.y);
+                    let v = elemwise::norm::rmsnorm_per_head(l.f(), x_v, weight_v, head_dim, m.eps)?;
+                    l.land(o_y, v)
+                })
             }
+            (NormWeight::PlusOne(weight), NormAxis::Row) => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(m.x))?;
+                    let t = l.tuning();
+                    let dot = self.dot_out.get(m.x.0 as usize).copied().unwrap_or(false);
+                    let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
+                    let weight_v = l.read(self.tensor(weight))?;
+                    let o_y = self.tensor(m.y);
+                    let v = elemwise::norm::rmsnorm_plus_one(l.f(), x_v, weight_v, m.eps)?;
+                    let v = rows_landed(
+                        l.f(),
+                        v,
+                        o_y.rows,
+                        o_y.width,
+                        !dot,
+                        t.norm_land_from,
+                        t.norm_land_below,
+                    );
+                    l.land(o_y, v)
+                })
+            }
+            (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(m.x))?;
+                    let weight_v = l.read(self.tensor(weight))?;
+                    let o_y = self.tensor(m.y);
+                    let v = elemwise::norm::rmsnorm_per_head_plus_one(
+                        l.f(),
+                        x_v,
+                        weight_v,
+                        head_dim,
+                        m.eps,
+                    )?;
+                    l.land(o_y, v)
+                })
+            }
+            (NormWeight::None, NormAxis::Head(head_dim)) => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_t = self.tensor(m.x);
+                    let x_v = l.read(x_t)?;
+                    let o_y = self.tensor(m.y);
+                    let v = match l.sums(x_t) {
+                        Some(s) => elemwise::norm::rmsnorm_no_scale_from_sums(
+                            l.f(),
+                            x_v,
+                            s,
+                            head_dim,
+                            m.eps,
+                        )?,
+                        None => elemwise::norm::rmsnorm_no_scale(l.f(), x_v, head_dim, m.eps)?,
+                    };
+                    l.land(o_y, v)
+                })
+            }
+            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(m.x))?;
+                    let weight_v = l.read(self.tensor(weight))?;
+                    let o_y = self.tensor(m.y);
+                    let v = elemwise::norm::rmsnorm_grouped_plus_one(
+                        l.f(),
+                        x_v,
+                        weight_v,
+                        group,
+                        m.eps,
+                    )?;
+                    l.land(o_y, v)
+                })
+            }
+            _ => Err(kernels_xla::Error::Unsupported {
+                op: "fused.rmsnorm",
+            }),
         }
     }
 

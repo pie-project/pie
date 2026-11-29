@@ -486,28 +486,34 @@ impl<'c> Run<'c> {
         head_dim: u32,
         eps: f32,
     ) -> Option<(ValueId, ValueId, ValueId)> {
-        use poem_ir::{Elemwise, Operation};
         let (nodes, _) = self.region_nodes()?;
-        let at = self.readers_of(x).iter().copied().find(|&at| {
-            matches!(&self.nodes.get(at as usize).map(|n| &n.op),
-                Some(Operation::Elemwise(Elemwise::Rmsnorm { x: a, y: b, weight: NormWeight::PlusOne(_), axis: NormAxis::Head(_), .. }))
-                    if *a == x && *b == y)
+        let (at, len1) = self.readers_of(x).iter().copied().find_map(|at| {
+            let (len, m) = poem_ir::decode_rmsnorm_ops_prefix(self.nodes.get(at as usize..)?)?;
+            (m.x == x
+                && m.y == y
+                && matches!(m.weight, NormWeight::PlusOne(_))
+                && matches!(m.axis, NormAxis::Head(_)))
+            .then_some((at, len))
         })?;
-        let Some(Operation::Elemwise(Elemwise::Rmsnorm {
-            x: x2,
-            weight: NormWeight::PlusOne(w2),
-            axis: NormAxis::Head(d2),
-            eps: e2,
-            y: y2,
-        })) = self.nodes.get(at as usize + 1).map(|n| &n.op)
+        let at2 = at + len1 as u32;
+        let (
+            _,
+            poem_ir::RmsnormMatch {
+                x: x2,
+                weight: NormWeight::PlusOne(w2),
+                axis: NormAxis::Head(d2),
+                eps: e2,
+                y: y2,
+            },
+        ) = poem_ir::decode_rmsnorm_ops_prefix(self.nodes.get(at2 as usize..)?)?
         else {
             return None;
         };
         if !nodes.contains(&at)
-            || !nodes.contains(&(at + 1))
-            || *d2 != head_dim
-            || *e2 != eps
-            || *x2 == y
+            || !nodes.contains(&at2)
+            || d2 != head_dim
+            || e2 != eps
+            || x2 == y
         {
             return None;
         }
@@ -518,12 +524,12 @@ impl<'c> Run<'c> {
                 .flatten()
                 .map(|(slab, at)| (slab, at, at + u64::from(t.rows) * u64::from(t.width) * 2))
         };
-        let spans = [span(x)?, span(y)?, span(*x2)?, span(*y2)?];
+        let spans = [span(x)?, span(y)?, span(x2)?, span(y2)?];
         let apart = |a: (u64, u64, u64), b: (u64, u64, u64)| a.0 != b.0 || a.2 <= b.1 || b.2 <= a.1;
         // The second's rows land apart from everything the first reads and writes, and the
         // first's apart from what the second reads.
         (apart(spans[3], spans[0]) && apart(spans[3], spans[1]) && apart(spans[1], spans[2]))
-            .then_some((*x2, *w2, *y2))
+            .then_some((x2, w2, y2))
     }
 
     /// The merge of the arms `value` is one of, when the merge's rows here are

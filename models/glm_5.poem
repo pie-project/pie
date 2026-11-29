@@ -7,6 +7,7 @@ load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "w
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/mla.poem", "attend")
 load("//lib/mtp.poem", "draft")
+load("//lib/norm.poem", "rmsnorm")
 
 STOP = ["<|im_end|>", "<|endoftext|>", "<|user|>", "<|assistant|>"]
 CHATML = template("chatml", thinking = True, tools = True, stop = STOP)
@@ -435,7 +436,7 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
     write_offset = inputs.write_offset(a.kv)
 
     q_a = ops.linear.matmul(x, a.q_a_proj)
-    q_a = ops.elemwise.rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
+    q_a = rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
     q_b = ops.linear.matmul(q_a, a.q_b_proj)
     kv_a = ops.linear.matmul(x, a.kv_a_proj)
 
@@ -490,7 +491,7 @@ def forward(m, inputs):
 
     def block(l, w, carried):
         y, selection = carried
-        x = ops.elemwise.rmsnorm(y, w.attn_norm, w.attn_norm_eps)
+        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
         a = w.attn
         if a.indexer != None:
             keys = index_keys(x, inputs, positions, a.indexer)
@@ -504,12 +505,12 @@ def forward(m, inputs):
         o = corrected(x, o, w, routes)
         y = ops.elemwise.residual_add(o, y)
 
-        x = ops.elemwise.rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
+        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
         return ops.elemwise.residual_add(mlp(x, w.mlp), y), selection
 
     y, _ = inputs.fold_layers(m.layers, (y, None), block)
     y = ops.gather.gather_rows(y, inputs.readout_rows())
-    x = ops.elemwise.rmsnorm(y, m.final_norm, m.final_norm_eps)
+    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     logits = ops.linear.lm_head(x, m.head)
     if m.mtp != None:
         draft(m, inputs, y, positions, logits, draft_layer)
@@ -517,12 +518,12 @@ def forward(m, inputs):
 
 def draft_layer(m, fused, drafted, positions):
     mtp = m.mtp
-    x = ops.elemwise.rmsnorm(fused, mtp.attn_norm, mtp.norm_eps)
+    x = rmsnorm(fused, mtp.attn_norm, mtp.norm_eps)
     keys = index_keys(x, drafted, positions, mtp.attn.indexer)
     select = lambda q_a: index_select(x, q_a, keys, positions, mtp.attn.indexer)
     o, _ = run_attention(x, drafted, mtp.attn, positions = positions, select = select, prefill_only = True)
     r = ops.elemwise.residual_add(o, fused)
-    x = ops.elemwise.rmsnorm(r, mtp.mlp_norm, mtp.norm_eps)
+    x = rmsnorm(r, mtp.mlp_norm, mtp.norm_eps)
     return ops.elemwise.residual_add(mlp(x, mtp.mlp), r)
 
 def mlp(x, f):

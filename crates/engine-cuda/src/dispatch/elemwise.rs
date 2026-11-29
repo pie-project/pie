@@ -107,100 +107,6 @@ impl Run<'_> {
 
     pub(super) fn elemwise(&self, op: &Elemwise) -> Result<(), kernels_cuda::Error> {
         match op {
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => elemwise::norm::rmsnorm(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::Scale(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_per_head(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                *head_dim,
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                eps,
-                y,
-                axis: NormAxis::Row,
-            } => elemwise::norm::rmsnorm_plus_one(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_per_head_plus_one(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                *head_dim,
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::Rmsnorm {
-                x,
-                axis: NormAxis::Head(head_dim),
-                eps,
-                y,
-                weight: NormWeight::None,
-            } => elemwise::norm::rmsnorm_no_scale(
-                self.ctx(),
-                self.tensor(*x),
-                *head_dim,
-                *eps,
-                &mut self.tensor(*y),
-            ),
-            Elemwise::SumSquares { x, ss } => {
-                elemwise::norm::sum_squares(self.ctx(), self.tensor(*x), &mut self.tensor(*ss))
-            }
-            Elemwise::RmsnormBy {
-                x,
-                ss,
-                weight,
-                width,
-                eps,
-                y,
-            } => {
-                let (weight, plus_one) = match weight {
-                    NormWeight::None => (None, false),
-                    NormWeight::Scale(w) => (Some(self.tensor(*w)), false),
-                    NormWeight::PlusOne(w) => (Some(self.tensor(*w)), true),
-                };
-                elemwise::norm::rmsnorm_by(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*ss),
-                    weight,
-                    plus_one,
-                    *width,
-                    *eps,
-                    &mut self.tensor(*y),
-                )
-            }
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -511,20 +417,6 @@ impl Run<'_> {
             }
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Elemwise::Rmsnorm {
-                x,
-                weight: NormWeight::PlusOne(weight),
-                axis: NormAxis::Group(group),
-                eps,
-                y,
-            } => elemwise::norm::rmsnorm_grouped_plus_one(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                *group,
-                *eps,
-                &mut self.tensor(*y),
-            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -683,10 +575,65 @@ impl Run<'_> {
                 *head_dim,
                 &mut self.tensor(*x_out),
             ),
-            // A weight and axis no builder pairs.
-            Elemwise::Rmsnorm { .. } => {
-                Err(kernels_cuda::Error::Unsupported { op: op.name() })
+        }
+    }
+
+    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_cuda::Error> {
+        match (m.weight, m.axis) {
+            (NormWeight::Scale(weight), NormAxis::Row) => elemwise::norm::rmsnorm(
+                self.ctx(),
+                self.tensor(m.x),
+                self.tensor(weight),
+                m.eps,
+                &mut self.tensor(m.y),
+            ),
+            (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
+                elemwise::norm::rmsnorm_per_head(
+                    self.ctx(),
+                    self.tensor(m.x),
+                    self.tensor(weight),
+                    head_dim,
+                    m.eps,
+                    &mut self.tensor(m.y),
+                )
             }
+            (NormWeight::PlusOne(weight), NormAxis::Row) => elemwise::norm::rmsnorm_plus_one(
+                self.ctx(),
+                self.tensor(m.x),
+                self.tensor(weight),
+                m.eps,
+                &mut self.tensor(m.y),
+            ),
+            (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
+                elemwise::norm::rmsnorm_per_head_plus_one(
+                    self.ctx(),
+                    self.tensor(m.x),
+                    self.tensor(weight),
+                    head_dim,
+                    m.eps,
+                    &mut self.tensor(m.y),
+                )
+            }
+            (NormWeight::None, NormAxis::Head(head_dim)) => elemwise::norm::rmsnorm_no_scale(
+                self.ctx(),
+                self.tensor(m.x),
+                head_dim,
+                m.eps,
+                &mut self.tensor(m.y),
+            ),
+            (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
+                elemwise::norm::rmsnorm_grouped_plus_one(
+                    self.ctx(),
+                    self.tensor(m.x),
+                    self.tensor(weight),
+                    group,
+                    m.eps,
+                    &mut self.tensor(m.y),
+                )
+            }
+            _ => Err(kernels_cuda::Error::Unsupported {
+                op: "fused.rmsnorm",
+            }),
         }
     }
 

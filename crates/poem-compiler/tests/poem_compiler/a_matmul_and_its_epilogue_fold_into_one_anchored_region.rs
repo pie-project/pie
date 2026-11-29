@@ -227,7 +227,11 @@ fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
     });
     let formed = anchors(&t, &all);
     let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1, 2, 3, 4], "the cache write stays apart");
+    assert_eq!(
+        anchor.nodes,
+        (0..25).collect::<Vec<_>>(),
+        "the cache write stays apart"
+    );
     let epi = anchor.anchored.epilogue.as_ref().expect("an epilogue");
     assert_eq!(
         epi.inputs,
