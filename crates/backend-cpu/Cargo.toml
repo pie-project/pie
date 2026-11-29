@@ -27,6 +27,7 @@ tracing = "0.1"
 ztensor = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+checkpoint = { path = "../checkpoint", default-features = false }
 transport = { path = "../transport", features = ["tcp"] }
 
 [dev-dependencies]

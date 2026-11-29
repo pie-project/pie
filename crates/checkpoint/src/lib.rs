@@ -10,6 +10,8 @@ pub mod overwrite;
 pub mod plan;
 pub mod recipe;
 pub mod serving;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod stream;
 mod term;
 
 pub use term::{spec_of_term, term_of};

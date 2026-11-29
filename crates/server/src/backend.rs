@@ -708,6 +708,57 @@ fn comm_auth(auth_token: Option<&String>) -> comm::CommAuth {
 }
 
 #[cfg(feature = "net")]
+fn maybe_wrap_remote_checkpoint(
+    endpoint: &str,
+    checkpoint: &mut engine::load::Checkpoint,
+    servers: &mut std::collections::HashMap<std::path::PathBuf, checkpoint::stream::SliceStreamServer>,
+    all_loopback: bool,
+    auth_token: Option<&String>,
+    model_tag: &str,
+) -> Result<()> {
+    if endpoint == "local" {
+        return Ok(());
+    }
+    let engine::load::Checkpoint::Path(local_path) = checkpoint else {
+        return Ok(());
+    };
+    if !local_path.is_file() {
+        return Ok(());
+    }
+    let srv = match servers.entry(local_path.clone()) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            let bind_ip = if all_loopback {
+                std::net::Ipv4Addr::LOCALHOST
+            } else {
+                std::net::Ipv4Addr::UNSPECIFIED
+            };
+            let s = checkpoint::stream::SliceStreamServer::bind(
+                std::net::SocketAddr::from((bind_ip, 0)),
+                local_path.clone(),
+                auth_token.cloned(),
+            )
+            .map_err(|e| anyhow!("bind remote weight slice stream server: {e}"))?;
+            v.insert(s)
+        }
+    };
+    let stream_addr = if all_loopback {
+        srv.addr().to_string()
+    } else {
+        let host = std::env::var("PIE_WEIGHT_STREAM_ADVERTISE_HOST")
+            .or_else(|_| std::env::var("PIE_COMM_ADVERTISE_HOST"))
+            .unwrap_or_else(|_| "127.0.0.1".into());
+        format!("{host}:{}", srv.addr().port())
+    };
+    *checkpoint = engine::load::Checkpoint::Remote {
+        local_path: local_path.clone(),
+        stream_addr,
+        model_tag: model_tag.to_string(),
+    };
+    Ok(())
+}
+
+#[cfg(feature = "net")]
 fn cap_loopback_vram(residency: &mut engine::Residency, all_loopback: bool, bytes: u64) {
     if !all_loopback {
         return;
@@ -1358,6 +1409,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     let mut deployment = String::new();
     let mut whole_facts = None;
     let auth = comm_auth(auth_token.as_ref());
+    let mut _weight_streams = std::collections::HashMap::new();
 
     for s in 0..pp {
         let kind = &stage_kinds[s as usize];
@@ -1421,6 +1473,14 @@ pub(crate) fn create_gpu_pp_shard_group(
         req.budgets = stage_budgets[s as usize].clone();
         req.residency = stage_res;
         req.trace = ps.trace.clone();
+        maybe_wrap_remote_checkpoint(
+            &pp_shards[s as usize],
+            &mut req.checkpoint,
+            &mut _weight_streams,
+            all_loopback,
+            auth_token.as_ref(),
+            &ps.trace.name,
+        )?;
         shard_plans.insert(
             s,
             ShardLoadPlan {
@@ -1591,6 +1651,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     };
 
     let mut shard_plans = BTreeMap::new();
+    let mut _weight_streams = std::collections::HashMap::new();
     for t in 0..tp {
         let mut comm_cfg = CommConfig::default();
         comm_cfg.channels.push(CommChannelConfig {
@@ -1614,6 +1675,14 @@ pub(crate) fn create_gpu_tp_shard_group(
         }
         let mut req = base_req.clone();
         req.budgets = rank_budgets[t as usize].clone();
+        maybe_wrap_remote_checkpoint(
+            &tp_shards[t as usize],
+            &mut req.checkpoint,
+            &mut _weight_streams,
+            all_loopback,
+            auth_token.as_ref(),
+            &deployment,
+        )?;
         shard_plans.insert(
             t,
             ShardLoadPlan {

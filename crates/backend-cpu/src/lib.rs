@@ -612,6 +612,63 @@ impl Backend for CpuBackend {
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
+                Checkpoint::Remote { local_path, stream_addr, model_tag } => {
+                    let resolved = if local_path.is_file() {
+                        local_path.clone()
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let cache_dir = std::env::temp_dir().join("pie-blob-cache");
+                            let params = plan
+                                .request
+                                .trace
+                                .params
+                                .iter()
+                                .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
+                                .map(|p| checkpoint::stream::ParamSliceRequest {
+                                    name: p.name.clone(),
+                                    block_group: 1,
+                                    cut: match &p.shard {
+                                        poem_ir::Split::Cut { axis, segments, heads } => {
+                                            Some(checkpoint::stream::ParamCut {
+                                                axis: *axis,
+                                                segments: segments.clone(),
+                                                heads: heads.clone(),
+                                            })
+                                        }
+                                        _ => None,
+                                    },
+                                })
+                                .collect();
+                            let req = checkpoint::stream::RankSliceRequest {
+                                model_tag: model_tag.clone(),
+                                tp_rank: plan.coord.tp_rank,
+                                tp_world: plan.coord.tp_size.max(1),
+                                params,
+                                have_key: None,
+                                auth_token: self.auth_token.clone(),
+                            };
+                            let mat = checkpoint::stream::fetch_rank_slices_to_cache(
+                                stream_addr,
+                                &req,
+                                &cache_dir,
+                                checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
+                            )
+                            .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
+                            mat.path
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = (stream_addr, model_tag);
+                            return Err(Error::Load(
+                                "remote weight streaming is unavailable on wasm32".into(),
+                            ));
+                        }
+                    };
+                    let (wfn, bytes) = weights_from_zt(&resolved, &plan.request.trace)?;
+                    self.weights = Some(wfn);
+                    weight_bytes = bytes;
+                }
                 Checkpoint::None => {
                     self.weights = Some(deterministic_weights(1));
                 }

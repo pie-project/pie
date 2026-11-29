@@ -119,6 +119,7 @@ pub struct EngineBackendAdapter {
     vm_pool: crate::vm_pool::VmPool,
     auth_token: Option<String>,
     checkpoint_override: Option<std::path::PathBuf>,
+    blob_cache_dir: Option<std::path::PathBuf>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
     shard_layout: Option<state::ShardLayout>,
@@ -141,6 +142,7 @@ impl EngineBackendAdapter {
             vm_pool: crate::vm_pool::VmPool::new(),
             auth_token: None,
             checkpoint_override: None,
+            blob_cache_dir: None,
             multi_shard: false,
             stated_steps: engine::StatedSteps::default(),
             shard_layout: None,
@@ -154,6 +156,8 @@ impl EngineBackendAdapter {
     pub fn with_auth_token(mut self, token: String) -> Self { self.auth_token = Some(token); self }
     #[must_use]
     pub fn with_checkpoint_override(mut self, path: std::path::PathBuf) -> Self { self.checkpoint_override = Some(path); self }
+    #[must_use]
+    pub fn with_blob_cache_dir(mut self, dir: std::path::PathBuf) -> Self { self.blob_cache_dir = Some(dir); self }
     pub fn into_inner(self) -> Box<dyn Engine> { self.inner }
     pub fn inner(&self) -> &dyn Engine { self.inner.as_ref() }
     pub fn inner_mut(&mut self) -> &mut dyn Engine { self.inner.as_mut() }
@@ -337,6 +341,64 @@ impl Backend for EngineBackendAdapter {
         self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
         if let Some(ckpt) = &self.checkpoint_override {
             plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
+        } else if let engine::load::Checkpoint::Remote { local_path, stream_addr, model_tag } = &plan.request.checkpoint {
+            if local_path.is_file() {
+                plan.request.checkpoint = engine::load::Checkpoint::Path(local_path.clone());
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let cache_dir = self.blob_cache_dir.clone().unwrap_or_else(|| {
+                        std::env::temp_dir().join("pie-blob-cache")
+                    });
+                    let params = plan
+                        .request
+                        .trace
+                        .params
+                        .iter()
+                        .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
+                        .map(|p| checkpoint::stream::ParamSliceRequest {
+                            name: p.name.clone(),
+                            block_group: 1,
+                            cut: match &p.shard {
+                                poem_ir::Split::Cut { axis, segments, heads } => Some(checkpoint::stream::ParamCut {
+                                    axis: *axis,
+                                    segments: segments.clone(),
+                                    heads: heads.clone(),
+                                }),
+                                _ => None,
+                            },
+                        })
+                        .collect();
+                    let req = checkpoint::stream::RankSliceRequest {
+                        model_tag: model_tag.clone(),
+                        tp_rank: plan.coord.tp_rank,
+                        tp_world: plan.coord.tp_size.max(1),
+                        params,
+                        have_key: None,
+                        auth_token: self.auth_token.clone(),
+                    };
+                    let mat = checkpoint::stream::fetch_rank_slices_to_cache(
+                        stream_addr,
+                        &req,
+                        &cache_dir,
+                        checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
+                    )
+                    .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
+                    tracing::info!(
+                        path = %mat.path.display(),
+                        key = %mat.manifest_key,
+                        bytes = mat.bytes_transferred,
+                        cache_hit = mat.cache_hit,
+                        "materialized remote shard weights"
+                    );
+                    plan.request.checkpoint = engine::load::Checkpoint::Path(mat.path);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (stream_addr, model_tag);
+                    return Err(Error::Load("remote weight streaming is unavailable on wasm32".into()));
+                }
+            }
         }
         self.inner.configure_shard(plan.coord, &plan.comm, self.auth_token.as_deref())?;
         let page_size = plan.request.budgets.page_size.max(1);

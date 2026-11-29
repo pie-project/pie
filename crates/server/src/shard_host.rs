@@ -64,7 +64,8 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
         ))]
         let wrap = |eng: runtime::engine::EngineBox| -> Box<dyn Backend> {
             let mut adapter = shard::EngineBackendAdapter::from_box(eng)
-                .with_auth_token(token_for_backend.clone());
+                .with_auth_token(token_for_backend.clone())
+                .with_blob_cache_dir(home.join("cache").join("blobs"));
             if let Some(ckpt) = &checkpoint_override {
                 adapter = adapter.with_checkpoint_override(ckpt.clone());
             }
