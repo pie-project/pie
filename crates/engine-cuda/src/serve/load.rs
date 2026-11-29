@@ -219,8 +219,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
 
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let mut profile = DeviceProfile::of(&chip, device.device().num_sm, &crate::EXCLUSIVE, grouped);
-    let mut catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
-    if !boot.knobs.diagnostics.fuse_chains {
+    let no_kernels = boot.knobs.no_kernels || poem_compiler::kernels::reference_floor_enabled();
+    if no_kernels {
+        // `--no-kernels` Reference Floor always keeps `poem-loop` auto-fusion
+        // active so pure-math primitives (`cast`, `binary`, `unary`, `reduce`)
+        // synthesize automatically with 0 custom `Binding::Pack` covers.
+        profile.synth_regions = true;
+    }
+    let mut catalog = if no_kernels {
+        poem_compiler::kernels::empty_catalog()
+    } else {
+        poem_compiler::fuse::flags::on(&chip, &crate::catalog())
+    };
+    if !no_kernels && !boot.knobs.diagnostics.fuse_chains {
         // Keep single-op pure-math leaf lowerings so `fuse-chains=off` with
         // `synth_regions=false` executes without multi-op fusion chains.
         catalog = catalog.filtered(|spec| {

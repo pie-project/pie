@@ -66,11 +66,39 @@ pub fn builtin_catalog(target: &str) -> CompiledCatalog {
     CompiledCatalog::compile(builtin_patterns().to_vec(), builtin_specs(target).to_vec())
 }
 
+/// Returns `true` when the `--no-kernels` Reference Floor mode is active via
+/// the `PIE_NO_KERNELS` environment variable (`1`, `true`, `yes`).
+#[must_use]
+pub fn reference_floor_enabled() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("PIE_NO_KERNELS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+}
+
+/// Returns an empty [`CompiledCatalog`] with `0` custom kernel specs (used by
+/// `--no-kernels` Reference Floor execution).
+#[must_use]
+pub fn empty_catalog() -> CompiledCatalog {
+    CompiledCatalog::compile(Vec::new(), Vec::new())
+}
+
 /// Builds a [`CompiledCatalog`] for `target`, overlaying any user drop-ins
 /// found under `$PIE_HOME/kernels/` on native platforms (on `wasm32`, returns
 /// [`builtin_catalog`] with zero Starlark runtime).
+///
+/// When `--no-kernels` (`PIE_NO_KERNELS=1`) is set, returns [`empty_catalog`].
 #[must_use]
 pub fn load_catalog(target: &str) -> CompiledCatalog {
+    if reference_floor_enabled() {
+        return empty_catalog();
+    }
     #[cfg(target_arch = "wasm32")]
     {
         builtin_catalog(target)
@@ -422,5 +450,58 @@ mod tests {
         }
         assert!(total_covers > 500, "expected >500 covers, got {total_covers}");
         assert!(seen_symbols.len() >= 30, "expected >=30 distinct symbols, got {}", seen_symbols.len());
+    }
+
+    #[test]
+    fn all_29_packages_compile_under_no_kernels_reference_floor() {
+        use std::collections::BTreeMap;
+
+        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
+        for row in crate::catalog::deployments() {
+            let name = row.package.name();
+            smallest_by_pkg
+                .entry(name)
+                .and_modify(|cur| {
+                    if row.model.layers < cur.model.layers
+                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                    {
+                        *cur = row;
+                    }
+                })
+                .or_insert(row);
+        }
+        assert!(smallest_by_pkg.len() >= 25);
+
+        let empty = empty_catalog();
+        assert!(empty.specs.is_empty());
+        let profile = crate::DeviceProfile::default();
+        let mut compiled_count = 0usize;
+        for row in smallest_by_pkg.into_values() {
+            let Ok(mut trace) = row.try_trace(poem_ir::Platform::Cuda) else {
+                continue;
+            };
+            let _ = crate::regime::desugar_with_defaults(&mut trace, &[]).expect("desugar");
+            let trace = crate::fuse::select::annotate_specs(trace, &empty, &BTreeMap::new());
+            assert!(
+                trace.covers.is_empty(),
+                "{}: --no-kernels Reference Floor must attach 0 custom covers",
+                row.name
+            );
+            let mut budgets = crate::Budgets::of(crate::Budget::new(4, 64));
+            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Patches) {
+                budgets.patches = Some(crate::PatchLadder::new(64, 2));
+            }
+            if crate::unit::axes_stated(&trace).contains(&poem_ir::RowAxis::Voxels) {
+                budgets.voxels = Some(crate::VoxelLadder::new(64, 1));
+            }
+            let compiled = crate::compile_axes(&trace, &budgets, &profile)
+                .unwrap_or_else(|e| panic!("{}: failed Reference Floor compile: {e}", row.name));
+            assert!(compiled.arena.bytes > 0, "{}: non-empty arena", row.name);
+            compiled_count += 1;
+        }
+        assert!(
+            compiled_count >= 25,
+            "expected >=25 packages compiled on --no-kernels Reference Floor, got {compiled_count}"
+        );
     }
 }

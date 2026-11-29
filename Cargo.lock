@@ -1827,6 +1827,7 @@ dependencies = [
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-kernel-abi",
+ "pie-kernels-cuda",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",
@@ -4311,6 +4312,33 @@ version = "0.6.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pie-kernels-cuda"
+version = "0.6.0"
+dependencies = [
+ "kernels-cuda",
+ "pie-dtype",
+ "pie-kernel-abi",
+]
+
+[[package]]
+name = "pie-kernels-metal"
+version = "0.6.0"
+dependencies = [
+ "kernels-metal",
+ "pie-dtype",
+ "pie-kernel-abi",
+]
+
+[[package]]
+name = "pie-kernels-rocm"
+version = "0.6.0"
+dependencies = [
+ "kernels-rocm",
+ "pie-dtype",
+ "pie-kernel-abi",
 ]
 
 [[package]]

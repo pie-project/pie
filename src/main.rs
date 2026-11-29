@@ -79,6 +79,11 @@ struct ServeArgs {
     /// is stored. Vulkan, wgpu, and a one-device cuda engine (CUDA or ROCm).
     #[arg(long)]
     no_measure: bool,
+
+    /// Disable all custom kernel packs and run purely on the Reference Floor
+    /// (`PIE_NO_KERNELS=1`, N6.2 Day-0 Model Portability verification).
+    #[arg(long)]
+    no_kernels: bool,
 }
 
 #[cfg(unix)]
@@ -152,6 +157,12 @@ async fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
 
     if let Command::Serve(args) = &cli.command {
+        if args.no_kernels {
+            #[allow(unsafe_code)]
+            unsafe {
+                std::env::set_var("PIE_NO_KERNELS", "1");
+            }
+        }
         return serve(cli.global, cli.diag.as_deref(), args.no_measure).await;
     }
 

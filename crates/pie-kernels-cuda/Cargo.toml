@@ -1,0 +1,26 @@
+[package]
+name = "pie-kernels-cuda"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Consolidated CUDA kernel pack exposing PieKernelVtable C-ABI entries (cdylib + static rlib) borrowing engine handles via PieBackendHandles."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "pie_kernels_cuda"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+cuda = ["kernels-cuda/cuda"]
+
+[dependencies]
+dtype = { package = "pie-dtype", path = "../dtype" }
+kernels-cuda = { path = "../kernels-cuda" }
+pie-kernel-abi = { path = "../pie-kernel-abi" }
+
+[lints]
+workspace = true

@@ -124,6 +124,9 @@ pub struct Knobs {
     /// Walk every fire eagerly, nothing captured or recorded: the check of
     /// the estimate's dissection, which drains the device around each node.
     pub walked: bool,
+    /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
+    /// execute every primitive op directly on the Reference Floor + `poem-loop`.
+    pub no_kernels: bool,
     /// A test's graph mode, and recording mode where given (none: the
     /// profile's bodies), in place of serving's captured bodies.
     #[cfg(feature = "test-pins")]

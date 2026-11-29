@@ -21,6 +21,7 @@ libc = "0.2"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 pie-kernel-abi = { path = "../pie-kernel-abi" }
 kernels-cuda = { path = "../kernels-cuda", optional = true }
+pie-kernels-cuda = { path = "../pie-kernels-cuda", optional = true }
 poem-loop = { path = "../poem-loop" }
 kernels-rocm = { path = "../kernels-rocm", optional = true }
 
@@ -50,11 +51,11 @@ cudarc = { version = "0.19.8", optional = true, default-features = false, featur
 [features]
 # Without a device runtime the engine builds over kernels-cuda, as a
 # runtimeless build.
-default = ["probe", "dep:kernels-cuda"]
+default = ["probe", "dep:kernels-cuda", "dep:pie-kernels-cuda"]
 
 probe = []
 
-cuda = ["device", "dep:cudarc", "dep:kernels-cuda", "kernels-cuda/cuda", "cudarc/cuda-13000", "cudarc/cupti"]
+cuda = ["device", "dep:cudarc", "dep:kernels-cuda", "dep:pie-kernels-cuda", "kernels-cuda/cuda", "pie-kernels-cuda/cuda", "cudarc/cuda-13000", "cudarc/cupti"]
 
 # The same engine on AMD GPUs over HIP: kernels-rocm's kernels, hiprtc and
 # the HIP runtime in place of kernels-cuda, NVRTC and the CUDA runtime.

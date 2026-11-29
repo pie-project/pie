@@ -60,6 +60,13 @@ impl Shell {
         &self.specs
     }
 
+    /// Number of registered C-ABI `PieKernelVtable` plugins on this shard
+    /// (including consolidated `pie-kernels-cuda` entries and drop-in `.so` packs).
+    #[must_use]
+    pub fn plugin_count(&self) -> usize {
+        self.packs.plugin_count()
+    }
+
     /// Post-`CoverSelect` consensus digest of the active kernel realization plan.
     #[must_use]
     pub fn plan_digest(&self) -> poem_ir::PlanDigest {

@@ -178,6 +178,14 @@ impl LoadedPacks {
                 });
         }
 
+        // Register consolidated static `pie-kernels-cuda` C-ABI pack entries (N6.2).
+        #[cfg(not(feature = "rocm"))]
+        {
+            for &entry in pie_kernels_cuda::PACK_ENTRIES {
+                packs.register_static(entry)?;
+            }
+        }
+
         // Collect all unique spec indices referenced by covers in `trace`.
         let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();
         for cover in &trace.covers {
@@ -623,12 +631,20 @@ impl LoadedPacks {
         Ok(())
     }
 
+    /// Returns the number of registered `PieKernelVtable` plugins (both
+    /// consolidated static `pie-kernels-*` entries and dynamic `.so` drops).
+    #[must_use]
+    pub fn plugin_count(&self) -> usize {
+        self.registry.len()
+    }
+
     /// Dispatches a `Binding::Pack(bid)` realization if its [`KernelSpec::impl_`]
-    /// is a non-builtin Layer-1 launch or Layer-2 `.so` plugin.
+    /// is a non-builtin Layer-1 launch, a Layer-2 `.so` plugin, or a consolidated
+    /// static `pie-kernels-*` [`PieKernelVtable`] entry.
     ///
-    /// Returns `Ok(None)` when the spec is `KernelImpl::Builtin` (so the caller
-    /// proceeds to built-in dispatch), `Ok(Some(true))` when executed, and
-    /// `Ok(Some(false))` when the realization did not match or declined.
+    /// Returns `Ok(None)` when no plugin handles it (so the caller proceeds to
+    /// built-in dispatch), `Ok(Some(true))` when executed, and `Ok(Some(false))`
+    /// when a non-builtin realization did not match or declined.
     pub fn try_dispatch(
         &self,
         run: &mut Run<'_>,
@@ -650,7 +666,30 @@ impl LoadedPacks {
             return Ok(None);
         };
         match kimpl {
-            KernelImpl::Builtin => Ok(None),
+            KernelImpl::Builtin => {
+                // Route symbols shipped in the consolidated `pie-kernels-cuda`
+                // pack through `PieKernelVtable` + borrowed `PieBackendHandles`!
+                // If the pack declines (e.g. out-of-place alias or lane-shaped
+                // readout), return `Ok(None)` so `engine-cuda` falls back cleanly.
+                if self.registry.get(call.symbol.as_str()).is_some()
+                    && !call.outs.iter().flatten().any(|&v| run.lane_shaped(v))
+                {
+                    let scratch = poem_ir::ScratchSpec::default();
+                    if self.dispatch_so_plugin(
+                        run,
+                        cover_id,
+                        bid.0 as usize,
+                        spec,
+                        call,
+                        call.symbol.as_str(),
+                        &scratch,
+                        rows,
+                    )? {
+                        return Ok(Some(true));
+                    }
+                }
+                Ok(None)
+            }
             KernelImpl::CudaLaunch(g) => self
                 .dispatch_cuda_launch(run, cover_id, bid.0 as usize, spec, call, g, rows)
                 .map(Some),
