@@ -1,5 +1,6 @@
 mod act_quant;
 mod affine_tiled;
+mod batched_and_views;
 mod dequant_scratch;
 mod gemm;
 mod gemm_sm100;

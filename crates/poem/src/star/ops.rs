@@ -9,6 +9,7 @@
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
+//! `linear::try_einsum`
 
 use crate::ops;
 use crate::star::bind::spelled::*;

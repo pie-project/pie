@@ -547,6 +547,19 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
                 }
             });
         }
+        // Top-level conveniences (`ops.reshape`, `ops.slice`, `ops.transpose`, `ops.einsum`).
+        for &(module, name) in &[
+            ("gather", "reshape"),
+            ("gather", "slice"),
+            ("gather", "transpose"),
+            ("linear", "einsum"),
+        ] {
+            if let Some(op) = crate::star::bind::every_op()
+                .find(|op| op.module == module && op.name == name)
+            {
+                ops.set(name, crate::star::bind::OpValue(op));
+            }
+        }
     });
     builder.namespace("fact", facts);
     crate::star::bind::wholes(builder);

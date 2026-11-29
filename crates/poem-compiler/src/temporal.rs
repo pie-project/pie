@@ -140,6 +140,7 @@ pub fn plan_with_order(
     };
 
     let voxel_growth = arena::voxel_growth(trace, &classes);
+    let report = crate::compiled::CompileReport::analyze(trace);
     Ok(CompiledModel {
         voxel_growth,
         classes,
@@ -156,6 +157,7 @@ pub fn plan_with_order(
         units_of,
         patches,
         voxels,
+        report,
     })
 }
 

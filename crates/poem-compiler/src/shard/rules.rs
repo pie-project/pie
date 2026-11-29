@@ -135,6 +135,7 @@ fn heads(name: &str) -> Option<Heads> {
         // Its pieces side by side, each rank's share of each.
         "gather.concat_cols" => Heads::of(&["xs"], &[]),
         "linear.matmul_grouped" => Heads::of(&["x", "routes"], &["groups"]),
+        "linear.batched_matmul" => Heads::of(&["act"], &["heads"]),
         "attn.ragged" => Heads::of(&["q", "k", "v"], &[KV_HEADS]).kv(&["k", "v"]),
         "attn.sink" => Heads::of(&["o", "lse"], &[]),
         // A window over a cache every head reads, each head with its sink.

@@ -35,8 +35,8 @@ pub use budget::{
     VoxelLadder, fit_frame_slots, state_slots, voxels_within,
 };
 pub use compiled::{
-    AxisPlan, ClassOrder, CompiledModel, EventId, Fallback, FallbackRow, FallbackTable, Lowering,
-    Phase, Region,
+    AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,
+    FallbackTable, Lowering, MaterializedView, Phase, Region,
 };
 pub use error::{Error, Share, Unrectangled};
 pub use poem_ir::RowAxis;

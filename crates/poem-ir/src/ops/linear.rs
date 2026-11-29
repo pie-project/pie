@@ -197,6 +197,21 @@ pub enum Linear {
         #[output(alias = y)]
         y_out: ValueId,
     },
+    /// Batched head-wise contraction (`ops.einsum` with non-empty batch axis `B`):
+    /// `y[t, h, n] = sum_k act[t, h, k] * w[h, n, k]` (`w_transposed = true`) or
+    /// `sum_k act[t, h, k] * w[h, k, n]` (`w_transposed = false`). Shards via `Rule::Heads`.
+    BatchedMatmul {
+        #[input]
+        act: ValueId,
+        #[input]
+        w: ValueId,
+        heads: u32,
+        k: u32,
+        n: u32,
+        w_transposed: bool,
+        #[output]
+        y: ValueId,
+    },
 }
 
 /// Decoded operands of the pure-math `glu` expansion (packed via

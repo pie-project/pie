@@ -322,6 +322,74 @@ pub enum Ty {
     Struct(StructKind),
 }
 
+impl Ty {
+    /// For a rowed Rank-N tensor `[Dim, Const(d1), ..., Const(dk)]` (`k >= 1`,
+    /// leading dim symbolic), returns `(shape[0], prod(d1..=dk))`.
+    #[must_use]
+    pub fn row_shape(&self) -> Option<(Dim, u64)> {
+        let Ty::Tensor { shape, .. } = self else {
+            return None;
+        };
+        if shape.len() < 2 || matches!(shape[0], Dim::Const(_)) {
+            return None;
+        }
+        let mut width = 1u64;
+        for d in &shape[1..] {
+            match d {
+                Dim::Const(n) => width = width.checked_mul(*n)?,
+                _ => return None,
+            }
+        }
+        Some((shape[0], width))
+    }
+
+    /// For a static Rank-N table `[Const(rows), Const(d1), ..., Const(dk)]`
+    /// (`k >= 1`), returns `(rows, prod(d1..=dk))`.
+    #[must_use]
+    pub fn table_shape(&self) -> Option<(u64, u64)> {
+        let Ty::Tensor { shape, .. } = self else {
+            return None;
+        };
+        if shape.len() < 2 {
+            return None;
+        }
+        let Dim::Const(rows) = shape[0] else {
+            return None;
+        };
+        let mut width = 1u64;
+        for d in &shape[1..] {
+            match d {
+                Dim::Const(n) => width = width.checked_mul(*n)?,
+                _ => return None,
+            }
+        }
+        Some((rows, width))
+    }
+
+    /// Product of trailing static dimensions `shape[1..]` for a tensor of rank >= 2,
+    /// or `shape[0]` for a 1D static tensor `[Const(w)]`.
+    #[must_use]
+    pub fn static_width(&self) -> Option<u64> {
+        let Ty::Tensor { shape, .. } = self else {
+            return None;
+        };
+        match shape.as_slice() {
+            [Dim::Const(w)] => Some(*w),
+            [_, rest @ ..] if !rest.is_empty() => {
+                let mut width = 1u64;
+                for d in rest {
+                    match d {
+                        Dim::Const(n) => width = width.checked_mul(*n)?,
+                        _ => return None,
+                    }
+                }
+                Some(width)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Def {
     Input(RuntimeInput),

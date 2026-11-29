@@ -331,7 +331,9 @@ impl Run<'_> {
             },
 
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
+                Err(kernels_xla::Error::Unsupported { op: op.name() })
+            }
             Linear::RelBias {
                 x,
                 w,

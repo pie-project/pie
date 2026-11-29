@@ -254,6 +254,73 @@ pub fn absorb_out(
     }
 }
 
+/// Batched head-wise GEMM (`Linear::BatchedMatmul`):
+/// `y[t, h, n] = sum_k act[t, h, k] * w[h, n, k]` (`w_transposed`) or
+/// `sum_k act[t, h, k] * w[h, k, n]` (`!w_transposed`).
+#[allow(clippy::too_many_arguments)]
+pub fn batched_matmul(
+    ctx: &Ctx,
+    act: Tensor,
+    w: Tensor,
+    heads: u32,
+    k: u32,
+    n: u32,
+    w_transposed: bool,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.batched_matmul";
+    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, w.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let tokens = count(OP, "rows", act.rows)?;
+    let heads_i = count(OP, "heads", heads)?;
+    let k_i = stated(OP, k)?;
+    let n_i = stated(OP, n)?;
+    let handle = ctx.cublas(OP)?;
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::cublas::sys::cublasOperation_t;
+        let op_a = if w_transposed {
+            cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublasOperation_t::CUBLAS_OP_N
+        };
+        let lda = if w_transposed { k_i } else { n_i };
+        let stride_a = i64::from(n) * i64::from(k);
+        let ldb = stated(OP, heads.saturating_mul(k))?;
+        let stride_b = i64::from(k);
+        let ldc = stated(OP, heads.saturating_mul(n))?;
+        let stride_c = i64::from(n);
+        // SAFETY: `handle` is `ctx`'s bound cuBLAS handle and `act`, `w`, `y`
+        // hold `heads` matrices of `tokens x k`, `n x k` (or `k x n`), and `tokens x n`.
+        unsafe {
+            absorb(
+                handle,
+                op_a,
+                w.ptr,
+                act.ptr,
+                y.ptr,
+                n_i,
+                tokens,
+                k_i,
+                lda,
+                stride_a,
+                ldb,
+                stride_b,
+                ldc,
+                stride_c,
+                heads_i,
+            )
+        }
+        .map_err(|status| cublas_refused(OP, status))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (handle, w, y, tokens, heads_i, k_i, n_i, w_transposed);
+        Err(crate::jit::runtimeless(OP))
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn cublas_refused(op: &'static str, status: i32) -> Error {
     refuse(

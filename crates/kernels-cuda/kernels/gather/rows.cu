@@ -415,4 +415,29 @@ __global__ void merge_rows(
     }
 }
 
+template <class T>
+__global__ void transpose_row(
+    const T* __restrict__ x,
+    T* __restrict__ y,
+    int width,
+    int d0, int d1, int d2, int d3,
+    int s0, int s1, int s2, int s3,
+    const u32* __restrict__ win)
+{
+    const int n = static_cast<int>(blockIdx.x);
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const T* src = x + static_cast<long long>(row) * width;
+    T* dst = y + static_cast<long long>(row) * width;
+    for (int i = static_cast<int>(threadIdx.x); i < width; i += static_cast<int>(blockDim.x)) {
+        int rem = i;
+        const int i3 = rem % d3; rem /= d3;
+        const int i2 = rem % d2; rem /= d2;
+        const int i1 = rem % d1; rem /= d1;
+        const int i0 = rem % d0;
+        const int src_i = i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3;
+        dst[i] = src[src_i];
+    }
+}
+
 }

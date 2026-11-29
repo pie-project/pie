@@ -517,3 +517,161 @@ pub mod select {
         y
     }
 }
+
+/// Strict 2-form Einstein contraction (`ops.einsum(spec, a, b)`):
+///
+/// 1. Dense projection (`B = ∅`): `a[M, K]`, `b[N, K]`, spec `"mk,nk->mn"` ->
+///    lowers strictly to [`Linear::Matmul`].
+/// 2. Batched head projection (`B != ∅`): `a[M, B, K]`, `b[B, N, K]` (`"mbk,bnk->mbn"`,
+///    `w_transposed = true`) or `b[B, K, N]` (`"mbk,bkn->mbn"`, `w_transposed = false`) ->
+///    lowers strictly to [`Linear::BatchedMatmul`] (sharded via `Rule::Heads`).
+///
+/// Any other contraction pattern panics/rejects immediately at trace time.
+#[must_use]
+pub fn einsum(spec: &str, a: &Value, b: &Weight) -> Value {
+    try_einsum(spec, a, b).unwrap_or_else(|why| panic!("`linear.einsum` rejected `{spec}`: {why}"))
+}
+
+/// Fallible core of [`einsum`] for direct trace-time rejection testing.
+pub fn try_einsum(spec: &str, a: &Value, b: &Weight) -> Result<Value, String> {
+    let clean: String = spec.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some((lhs, rhs)) = clean.split_once("->") else {
+        return Err("missing `->` in einsum spec".into());
+    };
+    let parts: Vec<&str> = lhs.split(',').collect();
+    if parts.len() != 2 {
+        return Err(format!("expected exactly 2 operands, got {}", parts.len()));
+    }
+    let (sa, sb) = (parts[0].as_bytes(), parts[1].as_bytes());
+    let sr = rhs.as_bytes();
+    let check_axes = |axes: &[u8], label: &str| -> Result<(), String> {
+        if axes.is_empty() {
+            return Err(format!("{label} has no indices"));
+        }
+        for (i, &c) in axes.iter().enumerate() {
+            if !c.is_ascii_lowercase() {
+                return Err(format!("{label} index `{}` must be lowercase ASCII", c as char));
+            }
+            if axes[..i].contains(&c) {
+                return Err(format!("{label} repeats index `{}` (traces/diagonals unsupported)", c as char));
+            }
+        }
+        Ok(())
+    };
+    check_axes(sa, "lhs operand 0")?;
+    check_axes(sb, "lhs operand 1")?;
+    check_axes(sr, "rhs output")?;
+
+    let a_static = a.static_dims();
+    if sa.len() != 1 + a_static.len() {
+        return Err(format!(
+            "operand 0 rank {} (`{}`) does not match value shape {:?}",
+            sa.len(),
+            parts[0],
+            a.shape()
+        ));
+    }
+    if sb.len() != b.shape.len() {
+        return Err(format!(
+            "operand 1 rank {} (`{}`) does not match weight `{}` shape {:?}",
+            sb.len(),
+            parts[1],
+            b.name,
+            b.shape
+        ));
+    }
+
+    // Leading axis of `a` is the symbolic row axis `M`: must appear first in `sr` and not in `sb`.
+    let m_ax = sa[0];
+    if sb.contains(&m_ax) || sr[0] != m_ax {
+        return Err(format!(
+            "row axis `{}` must lead operand 0 and output, and must not appear in weight operand 1",
+            m_ax as char
+        ));
+    }
+
+    // Form 1: Dense Matmul (`B = ∅`): `"mk,nk->mn"` (`a: [M, K]`, `b: [N, K]`).
+    if sa.len() == 2 && sb.len() == 2 && sr.len() == 2 {
+        let k_ax = sa[1];
+        let n_ax = sr[1];
+        if sb == [n_ax, k_ax] && k_ax != n_ax {
+            if a_static[0] != b.shape[1] {
+                return Err(format!(
+                    "contraction axis `{}` mismatch: operand 0 has {}, weight has {}",
+                    k_ax as char, a_static[0], b.shape[1]
+                ));
+            }
+            return Ok(matmul(a, b));
+        }
+        return Err(format!(
+            "rank-2 contraction `{spec}` must match canonical weight-transposed form `mk,nk->mn`"
+        ));
+    }
+
+    // Form 2: Batched Matmul (`B != ∅`): `"mbk,bnk->mbn"` or `"mbk,bkn->mbn"`.
+    if sa.len() == 3 && sb.len() == 3 && sr.len() == 3 {
+        let b_ax = sa[1];
+        let k_ax = sa[2];
+        let n_ax = sr[2];
+        if sr[1] != b_ax || sb[0] != b_ax || k_ax == n_ax || b_ax == k_ax || b_ax == n_ax {
+            return Err(format!(
+                "rank-3 contraction `{spec}` must match `mbk,bnk->mbn` or `mbk,bkn->mbn`"
+            ));
+        }
+        let w_transposed = if sb == [b_ax, n_ax, k_ax] {
+            true
+        } else if sb == [b_ax, k_ax, n_ax] {
+            false
+        } else {
+            return Err(format!(
+                "rank-3 weight axes `{}` must be `{}{}{}` or `{}{}{}`",
+                parts[1], b_ax as char, n_ax as char, k_ax as char, b_ax as char, k_ax as char, n_ax as char
+            ));
+        };
+        let heads = a_static[0];
+        let k = a_static[1];
+        let (b_heads, b_k, b_n) = if w_transposed {
+            (b.shape[0], b.shape[2], b.shape[1])
+        } else {
+            (b.shape[0], b.shape[1], b.shape[2])
+        };
+        if heads != b_heads {
+            return Err(format!(
+                "batch axis `{}` mismatch: operand 0 has {heads}, weight has {b_heads}",
+                b_ax as char
+            ));
+        }
+        if k != b_k {
+            return Err(format!(
+                "contraction axis `{}` mismatch: operand 0 has {k}, weight has {b_k}",
+                k_ax as char
+            ));
+        }
+        unquantized(b, "a batched matmul");
+        let heads_u32 = u32::try_from(heads).map_err(|_| "heads overflow u32".to_string())?;
+        let k_u32 = u32::try_from(k).map_err(|_| "k overflows u32".to_string())?;
+        let n_u32 = u32::try_from(b_n).map_err(|_| "n overflows u32".to_string())?;
+        let r = a.rec();
+        let y = r.fresh(poem_ir::Ty::Tensor {
+            shape: vec![a.rows(), Dim::Const(heads), Dim::Const(b_n)],
+            dtype: a.dtype(),
+        });
+        r.push(
+            Linear::BatchedMatmul {
+                act: a.id(),
+                w: r.weight(b),
+                heads: heads_u32,
+                k: k_u32,
+                n: n_u32,
+                w_transposed,
+                y: y.id(),
+            },
+            &[a],
+        );
+        return Ok(y);
+    }
+
+    Err(format!(
+        "unsupported contraction pattern `{spec}`: only 2-form dense (`mk,nk->mn`) or batched (`mbk,bnk->mbn` / `mbk,bkn->mbn`) are accepted"
+    ))
+}

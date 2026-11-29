@@ -459,6 +459,9 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
             width: part,
             ..
         }) => vec![parted(*table, None, layer.saturating_mul(*part))],
+        Operation::Gather(Gather::Slice { x, offset, .. }) => {
+            vec![parted(*x, None, *offset)]
+        }
         // a rotation over position axes: each axis's position, one element a row
         Operation::Elemwise(Elemwise::RopeAxes {
             x, positions, dims, ..
@@ -593,12 +596,14 @@ pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
     match (shape.as_slice(), &decl.def) {
         ([Dim::Const(1)], Def::Weight(_)) => Some(Form::One),
         ([Dim::Const(width)], Def::Weight(_)) => Some(Form::Shared { width: *width }),
-        ([Dim::Const(_), Dim::Const(width)], Def::Weight(_)) => Some(Form::Table { width: *width }),
-        ([dim, Dim::Const(width)], _) if !matches!(dim, Dim::Const(_)) => Some(Form::Rows {
-            dim: *dim,
-            width: *width,
-        }),
-        _ => None,
+        (_, Def::Weight(_)) => decl
+            .ty
+            .table_shape()
+            .map(|(_, width)| Form::Table { width }),
+        _ => decl
+            .ty
+            .row_shape()
+            .map(|(dim, width)| Form::Rows { dim, width }),
     }
 }
 
@@ -642,7 +647,8 @@ fn lowers(op: &Operation) -> bool {
             concat: false,
             ..
         })
-        | Operation::Gather(Gather::Select { .. }) => true,
+        | Operation::Gather(Gather::Select { .. })
+        | Operation::Gather(Gather::Slice { .. }) => true,
         _ => false,
     }
 }
@@ -1252,6 +1258,11 @@ impl Builder {
                 y,
             }) => {
                 let row = self.part(*table, layer.saturating_mul(*width))?;
+                self.set(*y, row);
+                Some(())
+            }
+            Operation::Gather(Gather::Slice { x, offset, y, .. }) => {
+                let row = self.part(*x, *offset)?;
                 self.set(*y, row);
                 Some(())
             }

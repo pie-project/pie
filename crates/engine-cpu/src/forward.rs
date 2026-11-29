@@ -1162,6 +1162,54 @@ impl Run<'_> {
     }
 
     fn gather(&mut self, op: &Gather) -> Result<(), String> {
+        match op {
+            Gather::Slice {
+                x,
+                offset,
+                width,
+                y,
+            } => {
+                let a = self.floats(*x)?;
+                let (off, w) = (*offset as usize, *width as usize);
+                if off + w > a.width {
+                    return Err(format!("gather.slice {off}..{} exceeds width {}", off + w, a.width));
+                }
+                let mut out = Vec::with_capacity(a.rows * w);
+                for t in 0..a.rows {
+                    out.extend_from_slice(&a.row(t)[off..off + w]);
+                }
+                let rows = a.rows;
+                return self.put(*y, rows, out);
+            }
+            Gather::Transpose { x, dims, perm, y } => {
+                let a = self.floats(*x)?;
+                let rank = dims.len();
+                let mut in_strides = vec![1usize; rank];
+                for i in (0..rank.saturating_sub(1)).rev() {
+                    in_strides[i] = in_strides[i + 1] * dims[i + 1] as usize;
+                }
+                let out_dims: Vec<usize> = perm.iter().map(|&p| dims[usize::from(p)] as usize).collect();
+                let out_strides: Vec<usize> = perm.iter().map(|&p| in_strides[usize::from(p)]).collect();
+                let width = a.width;
+                let mut out = Vec::with_capacity(a.rows * width);
+                for t in 0..a.rows {
+                    let row = a.row(t);
+                    for i in 0..width {
+                        let mut rem = i;
+                        let mut src_i = 0usize;
+                        for ax in (0..rank).rev() {
+                            let coord = rem % out_dims[ax];
+                            rem /= out_dims[ax];
+                            src_i += coord * out_strides[ax];
+                        }
+                        out.push(row[src_i]);
+                    }
+                }
+                let rows = a.rows;
+                return self.put(*y, rows, out);
+            }
+            _ => {}
+        }
         match *op {
             Gather::Embed {
                 ids,
@@ -1269,6 +1317,46 @@ impl Run<'_> {
                 let mut out = Vec::with_capacity(a.rows * w.rows);
                 for t in 0..a.rows {
                     out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
+                }
+                let rows = a.rows;
+                self.put(y, rows, out)
+            }
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => {
+                let (a, wb) = (self.floats(act)?, self.floats(w)?);
+                let (h_cnt, k_len, n_len) = (heads as usize, k as usize, n as usize);
+                if a.width != h_cnt * k_len {
+                    return Err(format!(
+                        "batched_matmul act width {} != heads {h_cnt} * k {k_len}",
+                        a.width
+                    ));
+                }
+                let mut out = Vec::with_capacity(a.rows * h_cnt * n_len);
+                for t in 0..a.rows {
+                    let a_row = a.row(t);
+                    for h in 0..h_cnt {
+                        let a_h = &a_row[h * k_len..(h + 1) * k_len];
+                        let w_head_base = h * n_len * k_len;
+                        for o in 0..n_len {
+                            let mut acc = 0.0f32;
+                            for ki in 0..k_len {
+                                let w_val = if w_transposed {
+                                    wb.v[w_head_base + o * k_len + ki]
+                                } else {
+                                    wb.v[w_head_base + ki * n_len + o]
+                                };
+                                acc += a_h[ki] * w_val;
+                            }
+                            out.push(acc);
+                        }
+                    }
                 }
                 let rows = a.rows;
                 self.put(y, rows, out)

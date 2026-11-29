@@ -433,6 +433,25 @@ impl Run<'_> {
                 *width,
                 &mut self.tensor(*y),
             ),
+            Gather::Slice {
+                x,
+                offset,
+                width,
+                y,
+            } => gather::slice(
+                self.ctx(),
+                self.tensor(*x),
+                *offset,
+                *width,
+                &mut self.tensor(*y),
+            ),
+            Gather::Transpose { x, dims, perm, y } => gather::transpose(
+                self.ctx(),
+                self.tensor(*x),
+                dims,
+                perm,
+                &mut self.tensor(*y),
+            ),
         }
     }
 }

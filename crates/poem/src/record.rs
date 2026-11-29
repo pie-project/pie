@@ -587,10 +587,79 @@ impl Value {
         let Ty::Tensor { shape, .. } = &self.ty else {
             panic!("a struct value has no width");
         };
+        if shape.len() >= 2 {
+            let mut prod = 1u64;
+            for dim in &shape[1..] {
+                match dim {
+                    Dim::Const(n) => {
+                        prod = prod
+                            .checked_mul(*n)
+                            .unwrap_or_else(|| panic!("tensor trailing width overflows u64"));
+                    }
+                    other => panic!(
+                        "a value's trailing axis is {other:?}, not the const a width needs"
+                    ),
+                }
+            }
+            return prod;
+        }
         match shape.last() {
             Some(Dim::Const(n)) => *n,
             Some(dim) => panic!("a value's trailing axis is {dim:?}, not the const a width needs"),
             None => panic!("a rank-0 value has no width"),
+        }
+    }
+
+    #[must_use]
+    pub fn shape(&self) -> &[Dim] {
+        let Ty::Tensor { shape, .. } = &self.ty else {
+            panic!("a struct value has no shape");
+        };
+        shape
+    }
+
+    /// Trailing static dimensions `shape[1..]` of a rowed Rank-N tensor.
+    #[must_use]
+    pub fn static_dims(&self) -> Vec<u64> {
+        let shape = self.shape();
+        if shape.len() < 2 {
+            return Vec::new();
+        }
+        shape[1..]
+            .iter()
+            .map(|d| match d {
+                Dim::Const(n) => *n,
+                other => panic!("trailing axis {other:?} is not static"),
+            })
+            .collect()
+    }
+
+    /// Zero-copy view with a new Rank-N static trailing shape `[rows, d1, ..., dk]`,
+    /// preserving `ValueId` (0 IR nodes, 0 Arena bytes, 0 kernel launches).
+    #[must_use]
+    pub fn with_static_dims(&self, dims: &[u64]) -> Value {
+        assert!(!dims.is_empty(), "reshape requires at least one static trailing dimension");
+        let new_width = dims.iter().try_fold(1u64, |acc, &d| {
+            assert!(d > 0, "reshape dimension must be > 0");
+            acc.checked_mul(d)
+        }).expect("reshape dimensions overflow u64");
+        assert_eq!(
+            new_width,
+            self.width(),
+            "reshape trailing product {new_width} does not match input row width {}",
+            self.width()
+        );
+        let mut shape = Vec::with_capacity(1 + dims.len());
+        shape.push(self.rows());
+        shape.extend(dims.iter().copied().map(Dim::Const));
+        Value {
+            rec: self.rec.clone(),
+            id: self.id,
+            over: self.over.clone(),
+            ty: Ty::Tensor {
+                shape,
+                dtype: self.dtype(),
+            },
         }
     }
 

@@ -383,6 +383,9 @@ impl Run<'_> {
                 *width,
                 self.tensor(*y)?,
             ),
+            Gather::Slice { .. } | Gather::Transpose { .. } => {
+                Err(kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

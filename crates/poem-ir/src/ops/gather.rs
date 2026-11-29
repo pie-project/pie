@@ -123,6 +123,26 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
+    /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
+    /// Folds into `SynthRegion` when aligned; emits `CompileReport::MaterializedView` otherwise.
+    Slice {
+        #[input]
+        x: ValueId,
+        offset: u32,
+        width: u32,
+        #[output]
+        y: ValueId,
+    },
+    /// Permutes static trailing dimensions `dims` (within each row) by `perm`.
+    /// Emits `CompileReport::MaterializedView` when materialized outside a fused `Cover`.
+    Transpose {
+        #[input]
+        x: ValueId,
+        dims: Vec<u32>,
+        perm: Vec<u8>,
+        #[output]
+        y: ValueId,
+    },
     ScatterRows {
         #[input]
         src: ValueId,

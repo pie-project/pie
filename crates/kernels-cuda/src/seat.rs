@@ -100,6 +100,8 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("gather.pack_rows", Reads::Rows),
     entry("gather.scatter_live_rows", Reads::Rows),
     entry("gather.select", Reads::Rows),
+    entry("gather.slice", Reads::Rows),
+    entry("gather.transpose", Reads::Rows),
     entry("gather.split_q_gate", Reads::Rows),
     entry("gather.split_qkv", Reads::Rows),
     entry("gather.split_rows", Reads::Rows),
@@ -120,6 +122,7 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("linear.lora_correct", Reads::Rows),
     entry("linear.moe_sigmoid_gate_add", Reads::Rows),
     entry("linear.rel_bias", Reads::Rows),
+    entry("linear.batched_matmul", Reads::Rows),
 ];
 
 #[must_use]

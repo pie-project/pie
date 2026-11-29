@@ -90,6 +90,15 @@ pub enum Error {
          the cover's opening node"
     )]
     HeterogeneousCover { cover: u32, node: u32 },
+    #[error(
+        "unfused view op `{op}` at node {node} materializes {bytes_per_row} bytes/row \
+         outside any fused Cover (denied by --deny-unfused-views)"
+    )]
+    MaterializedView {
+        node: u32,
+        op: &'static str,
+        bytes_per_row: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

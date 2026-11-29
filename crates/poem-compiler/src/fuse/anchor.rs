@@ -232,13 +232,9 @@ fn product_of(trace: &Trace, at: u32) -> Option<Product> {
         return None;
     };
     let rows_of = |v: ValueId| match &trace.values[v.0 as usize].ty {
-        Ty::Tensor {
-            shape,
-            dtype: Dtype::Bf16,
-        } => match shape.as_slice() {
-            [dim, Dim::Const(width)] if !matches!(dim, Dim::Const(_)) => Some((*dim, *width)),
-            _ => None,
-        },
+        ty @ Ty::Tensor {
+            dtype: Dtype::Bf16, ..
+        } => ty.row_shape(),
         _ => None,
     };
     let (dim, k) = rows_of(act)?;
@@ -295,12 +291,7 @@ fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
         _ => return None,
     };
     let rows_of = |v: ValueId| match &trace.values[v.0 as usize].ty {
-        Ty::Tensor { shape, dtype } => match shape.as_slice() {
-            [dim, Dim::Const(width)] if !matches!(dim, Dim::Const(_)) => {
-                Some((*dim, *width, *dtype))
-            }
-            _ => None,
-        },
+        ty @ Ty::Tensor { dtype, .. } => ty.row_shape().map(|(dim, width)| (dim, width, *dtype)),
         Ty::Struct(_) => None,
     };
     let (dim, k, _) = rows_of(act)?;

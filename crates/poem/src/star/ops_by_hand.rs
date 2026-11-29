@@ -206,6 +206,63 @@ pub(crate) static OPS: &[Op] = &[
         },
     },
     Op {
+        module: "gather",
+        name: "reshape",
+        params: &["x", "dims"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let dims: Vec<u64> = a.next()?;
+            result(
+                heap,
+                dsl("gather.reshape", || ops::gather::reshape(&x, &dims))?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "slice",
+        params: &["x", "offset", "width"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let offset: u32 = a.next()?;
+            let width: u32 = a.next()?;
+            result(
+                heap,
+                dsl("gather.slice", || ops::gather::slice(&x, offset, width))?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "transpose",
+        params: &["x", "perm"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let perm: Vec<u32> = a.next()?;
+            let perm_u8: Vec<u8> = perm
+                .into_iter()
+                .map(|p| u8::try_from(p).map_err(|_| anyhow::anyhow!("transpose axis {p} out of range")))
+                .collect::<anyhow::Result<_>>()?;
+            result(
+                heap,
+                dsl("gather.transpose", || ops::gather::transpose(&x, &perm_u8))?,
+            )
+        },
+    },
+    Op {
+        module: "linear",
+        name: "einsum",
+        params: &["spec", "a", "b"],
+        call: |a, heap| {
+            let spec: String = a.next()?;
+            let x: Value = a.next()?;
+            let w: Weight = a.next()?;
+            let y = ops::linear::try_einsum(&spec, &x, &w)
+                .map_err(|why| anyhow::anyhow!("`ops.einsum` rejected `{spec}`: {why}"))?;
+            result(heap, y)
+        },
+    },
+    Op {
         module: "conv",
         name: "conv3d",
         params: &["x", "grid", "w", "bias", "conv", "cache"],

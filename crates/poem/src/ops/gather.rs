@@ -496,3 +496,98 @@ pub fn ngram_ids_chunked(
     );
     ngram_ids
 }
+
+/// Zero-copy Rank-N reshape of trailing static dimensions (`[rows, d1, ..., dk]`).
+/// Shares `x`'s `ValueId` with 0 IR nodes, 0 Arena bytes, and 0 kernel launches.
+#[must_use]
+pub fn reshape(x: &Value, dims: &[u64]) -> Value {
+    x.with_static_dims(dims)
+}
+
+/// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
+#[must_use]
+pub fn slice(x: &Value, offset: u32, width: u32) -> Value {
+    assert!(width > 0, "`gather.slice` width must be > 0");
+    assert!(
+        u64::from(offset) + u64::from(width) <= x.width(),
+        "`gather.slice` range {}..{} exceeds input row width {}",
+        offset,
+        u64::from(offset) + u64::from(width),
+        x.width()
+    );
+    let r = x.rec();
+    let y = r.fresh(tensor(x.rows(), u64::from(width), x.dtype()));
+    r.push(
+        Gather::Slice {
+            x: x.id(),
+            offset,
+            width,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
+/// Permutes the static trailing dimensions of a Rank-N rowed tensor `[rows, d0, d1, ...]`.
+/// Accepts either a trailing-only permutation of length `rank - 1` (e.g. `[1, 0]` on `[T, H, D]`)
+/// or a full-rank permutation with `perm[0] == 0` (e.g. `[0, 2, 1]`). Identity returns `x` zero-copy.
+#[must_use]
+pub fn transpose(x: &Value, perm: &[u8]) -> Value {
+    let static_dims = x.static_dims();
+    let n = static_dims.len();
+    assert!(
+        n >= 2,
+        "`gather.transpose` requires at least 2 static trailing dimensions, got {:?}",
+        x.shape()
+    );
+    let trailing: Vec<u8> = if perm.len() == n {
+        perm.to_vec()
+    } else if perm.len() == n + 1 && perm[0] == 0 {
+        perm[1..]
+            .iter()
+            .map(|&p| {
+                assert!(p >= 1, "`gather.transpose` cannot move the leading row axis");
+                p - 1
+            })
+            .collect()
+    } else {
+        panic!(
+            "`gather.transpose` perm {perm:?} does not match static trailing rank {n} of {:?}",
+            x.shape()
+        );
+    };
+    let mut seen = vec![false; n];
+    for &p in &trailing {
+        let idx = usize::from(p);
+        assert!(idx < n && !seen[idx], "`gather.transpose` invalid permutation {perm:?}");
+        seen[idx] = true;
+    }
+    if trailing.iter().enumerate().all(|(i, &p)| usize::from(p) == i) {
+        return x.clone();
+    }
+    let dims_u32: Vec<u32> = static_dims
+        .iter()
+        .map(|&d| u32::try_from(d).expect("transpose static dim exceeds u32"))
+        .collect();
+    let mut out_shape = Vec::with_capacity(1 + n);
+    out_shape.push(x.rows());
+    for &p in &trailing {
+        out_shape.push(Dim::Const(static_dims[usize::from(p)]));
+    }
+    let r = x.rec();
+    let y = r.fresh(poem_ir::Ty::Tensor {
+        shape: out_shape,
+        dtype: x.dtype(),
+    });
+    r.push(
+        Gather::Transpose {
+            x: x.id(),
+            dims: dims_u32,
+            perm: trailing,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
