@@ -39,6 +39,8 @@ const LARGE_TX_GRACE_THRESHOLD: usize = 64 * 1024;
 const LARGE_TX_FLOOR_BYTES_PER_SEC: usize = 128 * 1024;
 const LARGE_TX_MAX_GRACE_SECS: u64 = 60;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 
 fn heartbeat_timeout_for_tx_bytes(tx_bytes: usize) -> Duration {
     if tx_bytes <= LARGE_TX_GRACE_THRESHOLD {
@@ -123,12 +125,19 @@ pub struct RemoteServerConfig {
     pub handshake: ShardHandshake,
     pub abort_grace: Duration,
     pub exit_on_fatal_disconnect: bool,
+    pub handshake_timeout: Duration,
 }
 
 impl RemoteServerConfig {
     #[must_use]
     pub fn new(auth_token: impl Into<String>) -> Self {
-        Self { auth_token: auth_token.into(), handshake: ShardHandshake::default(), abort_grace: DEFAULT_ABORT_GRACE, exit_on_fatal_disconnect: false }
+        Self {
+            auth_token: auth_token.into(),
+            handshake: ShardHandshake::default(),
+            abort_grace: DEFAULT_ABORT_GRACE,
+            exit_on_fatal_disconnect: false,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        }
     }
 }
 
@@ -260,11 +269,14 @@ async fn write_tagged_frame_timed<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+async fn read_tagged_frame_bounded<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    max_bytes: usize,
+) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr).await?;
     let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid frame length {len}")));
     }
     let mut tag = [0u8; 1];
@@ -274,13 +286,17 @@ async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Re
     Ok((tag[0], buf))
 }
 
+async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    read_tagged_frame_bounded(r, MAX_FRAME_BYTES).await
+}
+
 async fn write_msg<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
     let payload = rmp_serde::to_vec_named(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     write_tagged_frame(w, 0x00, &payload).await
 }
 
 async fn read_msg<R: tokio::io::AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(r: &mut R) -> io::Result<T> {
-    let (_, payload) = read_tagged_frame(r).await?;
+    let (_, payload) = read_tagged_frame_bounded(r, MAX_HANDSHAKE_BYTES).await?;
     rmp_serde::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
@@ -629,13 +645,19 @@ impl ShardServer {
             rt.block_on(async move {
                 let Ok(listener) = TcpListener::from_std(std_listener) else { return; };
                 let (acceptor, cfg) = (TlsAcceptor::from(tls_cfg), Arc::new(cfg));
+                let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
                 loop {
                     tokio::select! {
                         _ = &mut shutdown_rx => break,
                         accepted = listener.accept() => match accepted {
                             Ok((stream, peer)) => {
+                                let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                                    tracing::warn!(%peer, "shard rejected connection: concurrent handshake limit reached");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
-                                tokio::spawn(handle_connection(stream, peer, acceptor.clone(), Arc::clone(&factory), Arc::clone(&cfg)));
+                                tokio::spawn(handle_connection(stream, peer, acceptor.clone(), Arc::clone(&factory), Arc::clone(&cfg), permit));
                             }
                             Err(e) => tracing::warn!(%e, "shard server accept error"),
                         }
@@ -665,9 +687,12 @@ enum ServerWorkerReq { Sync(Vec<u8>), SyncFire(Vec<u8>), AsyncFire(Vec<u8>), Clo
 async fn handle_connection(
     stream: TcpStream, peer_addr: SocketAddr, acceptor: TlsAcceptor,
     factory: BackendFactory, cfg: Arc<RemoteServerConfig>,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else { return; };
-    let Ok(Ok(hello)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg::<_, ClientHello>(&mut tls)).await else { return; };
+    let hs_timeout = cfg.handshake_timeout;
+    let Ok(Ok(mut tls)) = tokio::time::timeout(hs_timeout, acceptor.accept(stream)).await else { return; };
+    let Ok(Ok(hello)) = tokio::time::timeout(hs_timeout, read_msg::<_, ClientHello>(&mut tls)).await else { return; };
+    drop(handshake_permit);
 
     let reject = async |tls: &mut tokio_rustls::server::TlsStream<TcpStream>, code: RejectCode, reason: String| {
         tracing::warn!(%peer_addr, ?code, %reason, "shard rejected connection");

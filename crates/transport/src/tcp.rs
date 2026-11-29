@@ -48,6 +48,12 @@ const RDMA: &[u8; 4] = b"PIER";
 const VERSION: u32 = 6;
 /// Maximum JSON payload for a `PIER` RDMA control frame.
 const MAX_RDMA_CTRL_BYTES: usize = 16 << 20;
+/// Maximum opaque layout metadata attached to a `PIEB`/`PIEP` frame.
+const MAX_META_BYTES: usize = 16 << 20;
+/// Maximum UTF-8 error message read from a peer refusal.
+const MAX_ERR_BYTES: usize = 64 * 1024;
+/// Maximum total payload bytes accepted in one `PIEP` put frame.
+const MAX_PUT_BYTES: usize = 2 << 30;
 /// More keys than one sequence could hold is not a request.
 const MAX_KEYS: u32 = 1 << 20;
 /// More groups, spans a group or slots a page than a model's layers and
@@ -556,11 +562,23 @@ async fn answer(mut stream: TcpStream, source: &dyn Source) -> std::io::Result<(
             let Some(count) = keys.len().checked_sub(from as usize) else {
                 return Err(std::io::Error::other("a put past its run"));
             };
-            let page_bytes = stream.read_u64_le().await? as usize;
-            let mut meta = vec![0u8; stream.read_u32_le().await? as usize];
+            let page_bytes_u64 = stream.read_u64_le().await?;
+            let page_bytes = usize::try_from(page_bytes_u64)
+                .map_err(|_| std::io::Error::other("page_bytes exceeds address space"))?;
+            let meta_len = stream.read_u32_le().await? as usize;
+            if meta_len > MAX_META_BYTES {
+                return Err(std::io::Error::other("put metadata exceeds maximum size"));
+            }
+            let mut meta = vec![0u8; meta_len];
             stream.read_exact(&mut meta).await?;
             let slots = read_slots(&mut stream, count).await?;
-            let mut data = vec![0u8; page_bytes * count];
+            let total_bytes = page_bytes
+                .checked_mul(count)
+                .ok_or_else(|| std::io::Error::other("put payload byte count overflow"))?;
+            if total_bytes > MAX_PUT_BYTES {
+                return Err(std::io::Error::other("put payload exceeds maximum size"));
+            }
+            let mut data = vec![0u8; total_bytes];
             stream.read_exact(&mut data).await?;
             let taken = source
                 .write(
@@ -640,13 +658,21 @@ pub async fn fetch_stream(addr: &str, keys: &[Key], from: u32) -> Result<Stream,
     stream.write_all(&request).await.map_err(io)?;
     if stream.read_u8().await.map_err(io)? != 0 {
         let len = stream.read_u32_le().await.map_err(io)? as usize;
+        if len > MAX_ERR_BYTES {
+            return Err(format!("{addr}: peer refusal message too large ({len} bytes)"));
+        }
         let mut why = vec![0u8; len];
         stream.read_exact(&mut why).await.map_err(io)?;
         return Err(String::from_utf8_lossy(&why).into_owned());
     }
     let count = stream.read_u32_le().await.map_err(io)? as usize;
-    let page_bytes = stream.read_u64_le().await.map_err(io)? as usize;
-    let mut meta = vec![0u8; stream.read_u32_le().await.map_err(io)? as usize];
+    let page_bytes = usize::try_from(stream.read_u64_le().await.map_err(io)?)
+        .map_err(|_| format!("{addr}: page_bytes exceeds address space"))?;
+    let meta_len = stream.read_u32_le().await.map_err(io)? as usize;
+    if meta_len > MAX_META_BYTES {
+        return Err(format!("{addr}: answer metadata too large ({meta_len} bytes)"));
+    }
+    let mut meta = vec![0u8; meta_len];
     stream.read_exact(&mut meta).await.map_err(io)?;
     let slots = read_slots(&mut stream, count).await.map_err(io)?;
     let groups = read_groups(&mut stream).await.map_err(io)?;

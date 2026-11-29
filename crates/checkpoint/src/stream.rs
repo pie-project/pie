@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -27,6 +27,10 @@ use crate::recipe::{BlobCache, TensorRecipe};
 
 const MAGIC: &[u8; 4] = b"PIEZ";
 const MAX_REQ_BYTES: usize = 16 << 20;
+const MAX_KEY_BYTES: usize = 1024;
+const MAX_HDR_BYTES: usize = 64 * 1024;
+const MAX_TENSOR_PAYLOAD_BYTES: u64 = 16 << 30;
+const MAX_ACTIVE_CLIENTS: usize = 32;
 const STATUS_ERR: u8 = 0;
 const STATUS_CACHE_HIT: u8 = 1;
 const STATUS_STREAM: u8 = 2;
@@ -357,19 +361,42 @@ impl SliceStreamServer {
         let addr = listener.local_addr().map_err(|e| io_err("slice stream local_addr", e))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active = Arc::new(AtomicUsize::new(0));
         let handle = std::thread::Builder::new()
             .name("pie-weight-stream".into())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
-                    let Ok((stream, _)) = listener.accept() else {
+                    let Ok((mut stream, _)) = listener.accept() else {
                         break;
                     };
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
+                    let prev = active.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_ACTIVE_CLIENTS {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        send_err(&mut stream, "too many concurrent weight stream clients");
+                        continue;
+                    }
                     let path = zt_path.clone();
                     let tok = auth_token.clone();
-                    std::thread::spawn(move || handle_client(stream, &path, tok.as_deref()));
+                    let active_c = Arc::clone(&active);
+                    if std::thread::Builder::new()
+                        .name("pie-weight-client".into())
+                        .spawn(move || {
+                            struct Guard(Arc<AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _g = Guard(active_c);
+                            handle_client(stream, &path, tok.as_deref());
+                        })
+                        .is_err()
+                    {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
             })
             .map_err(|e| io_err("spawn slice stream thread", e))?;
@@ -482,6 +509,9 @@ pub fn fetch_rank_slices_to_cache(
         }
         STATUS_STREAM => {
             let key_len = read_u32(&mut stream)? as usize;
+            if key_len == 0 || key_len > MAX_KEY_BYTES {
+                return Err(Error::Checkpoint(format!("invalid streamed manifest key length {key_len}")));
+            }
             let mut key_buf = vec![0u8; key_len];
             stream.read_exact(&mut key_buf).map_err(|e| io_err("read manifest_key", e))?;
             let manifest_key = String::from_utf8(key_buf)
@@ -495,6 +525,10 @@ pub fn fetch_rank_slices_to_cache(
 
             for _ in 0..count {
                 let hdr_len = read_u32(&mut stream)? as usize;
+                if hdr_len == 0 || hdr_len > MAX_HDR_BYTES {
+                    let _ = fs::remove_file(&tmp_zt);
+                    return Err(Error::Checkpoint(format!("invalid streamed tensor header length {hdr_len}")));
+                }
                 let mut hdr_buf = vec![0u8; hdr_len];
                 stream.read_exact(&mut hdr_buf).map_err(|e| io_err("read tensor header", e))?;
                 let (name, local_shape, leaf_str): (String, Vec<u64>, String) =
@@ -503,6 +537,10 @@ pub fn fetch_rank_slices_to_cache(
                     Error::Checkpoint(format!("unknown leaf `{leaf_str}` for `{name}`"))
                 })?;
                 let payload_len = read_u64(&mut stream)?;
+                if payload_len > MAX_TENSOR_PAYLOAD_BYTES {
+                    let _ = fs::remove_file(&tmp_zt);
+                    return Err(Error::Checkpoint(format!("streamed tensor `{name}` payload too large ({payload_len} bytes)")));
+                }
                 let mut payload = vec![0u8; payload_len as usize];
                 stream.read_exact(&mut payload).map_err(|e| io_err("read tensor payload", e))?;
                 let want_digest = read_u64(&mut stream)?;
