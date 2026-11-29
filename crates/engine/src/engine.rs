@@ -28,6 +28,15 @@ pub struct StepDone {
     pub step: u32,
 }
 
+impl StepDone {
+    /// No step: told the sink, the lane only publishes what landed
+    /// ([`Completion::publish_landed`]).
+    pub const WAKE: StepDone = StepDone {
+        frame: FrameId(u64::MAX),
+        step: u32::MAX,
+    };
+}
+
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.

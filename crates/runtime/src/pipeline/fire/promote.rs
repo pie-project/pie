@@ -116,6 +116,24 @@ pub(super) fn ends_no_page(held: u64, keyed: u64, page_size: u32) -> bool {
     !held.is_multiple_of(page) && (held + keyed) / page == held / page
 }
 
+/// What a pass that `may` map takes from the cache: nothing on an engine
+/// whose lanes each take a shared page's room
+/// ([`::engine::Capabilities::pages_per_lane`]), its rows computed again into
+/// pages of its own; else KV pages, or a window's checkpoint (`state`).
+pub(super) fn attach_of(
+    may: bool,
+    pages_per_lane: bool,
+    kv_only: bool,
+    state: Option<crate::store::rs::RsWorkingSetId>,
+) -> Attach {
+    match state {
+        _ if !may || pages_per_lane => Attach::No,
+        _ if kv_only => Attach::Kv,
+        Some(rs) => Attach::Checkpoint(rs),
+        None => Attach::No,
+    }
+}
+
 /// Whether a pass reads its keys ([`supply`]): one that may map, or one
 /// that keeps recurrent state (its checkpoints are named by them).
 pub(super) fn takes_supply(attach: Attach, keeps_state: bool) -> bool {

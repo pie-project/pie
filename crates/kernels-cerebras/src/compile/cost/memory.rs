@@ -9,6 +9,14 @@ use crate::compile::plan::{LayerKind, Plan, Shape};
 /// A PE's memory ([`crate::compile::check::PE_BYTES`]; the stack grows down from `0xC000`).
 pub const PE_BYTES: f64 = crate::compile::check::PE_BYTES as f64;
 
+/// The code of a ring's shared-KV unit's ring of the source's words (the e4b links: 548 B).
+const SEAT_RING_CODE: f64 = 560.0;
+
+/// The code of a ring's window at any position over a one-seat image's: a unit's own caches', a
+/// shared-KV unit's, a Windows set's (and [`SEAT_WINDOW_ENTRY`] an entry over 12).
+const SEAT_WINDOW_CODE: (f64, f64, f64) = (224.0, -64.0, -448.0 - 12.0 * SEAT_WINDOW_ENTRY);
+const SEAT_WINDOW_ENTRY: f64 = 68.0;
+
 /// The bytes of a plan that move with the partition: the weight PE's tiles and KV cache, the head
 /// PE's tiles and embeddings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +78,32 @@ impl Moving {
                         att += entries * (4.0 * dc + 4.0);
                     }
                 }
-                let mut w = if split { att.max(mlp) } else { att + mlp };
+                // a ring's other seats: their GDN states and log-sum-exp references (f32)
+                if plan.seats > 1 {
+                    let (gdn, nla) = seat_state(plan, unit);
+                    att += f64::from(plan.seats - 1) * 4.0 * (gdn + nla * f64::from(qh));
+                    // a shared-KV unit's ring of the source's words, a pass's 17 a seat
+                    let shared = unit.iter().any(|k| matches!(k, LayerKind::SharedKv { .. }));
+                    if shared {
+                        att += 68.0 * f64::from(plan.seats) + SEAT_RING_CODE;
+                    }
+                    // the seat's window worked out a pass, its masks
+                    if run.attention {
+                        att += match (KernelSet::of_shape(s), shared) {
+                            (KernelSet::Shared, true) => SEAT_WINDOW_CODE.1,
+                            (KernelSet::Shared, false) => SEAT_WINDOW_CODE.0,
+                            (KernelSet::Windows, _) => {
+                                SEAT_WINDOW_CODE.2 + SEAT_WINDOW_ENTRY * f64::from(entries)
+                            }
+                            _ => 0.0,
+                        };
+                    }
+                }
+                let mut w = if split {
+                    (att + stamps(plan, "wa")).max(mlp + stamps(plan, "wm"))
+                } else {
+                    att + mlp + stamps(plan, "w")
+                };
                 if !split && run.attention {
                     w += 10.0 * f64::from(qh * entries);
                 }
@@ -81,6 +114,33 @@ impl Moving {
         let head = 4.0 * f64::from(p.head.vocab_rows) * hdc;
         Moving { weight, head }
     }
+}
+
+/// The bytes a weight kind's `TSTAMP:1` phase stamps take (a `<kind>.TSTAMP` lever over
+/// `TSTAMP`).
+fn stamps(plan: &Plan, kind: &str) -> f64 {
+    let Ok(levers) = crate::compile::emit::params::Levers::parse(&plan.levers) else {
+        return 0.0;
+    };
+    let lever = |k: &str| levers.items.get(k).copied();
+    if lever(&format!("{kind}.TSTAMP")).or(lever("TSTAMP")) != Some(1) {
+        return 0.0;
+    }
+    let layer = match KernelSet::of_shape(&plan.shape) {
+        KernelSet::Own | KernelSet::Shared => 128.0,
+        KernelSet::Windows => 80.0,
+        KernelSet::Experts => 96.0,
+    };
+    64.0 + layer * f64::from(plan.partition.layers_per_unit)
+}
+
+/// A unit's GDN state words a weight PE (its layers' v dims a column) and its attention layers.
+fn seat_state(plan: &Plan, unit: &[LayerKind]) -> (f64, f64) {
+    let dv = plan.shape.gdn.map_or(0, |g| {
+        (g.value_heads * g.value_dim).div_ceil(plan.partition.cols.max(1))
+    });
+    let gdn = unit.iter().filter(|l| matches!(l, LayerKind::Gdn)).count() as f64;
+    (gdn * f64::from(dv), unit.len() as f64 - gdn)
 }
 
 /// A layer's projection outputs (q, k, v and gates, or GDN's) and its q heads' dims (the
@@ -108,6 +168,13 @@ fn cache_entries(plan: &Plan, kind: LayerKind) -> Option<f64> {
     let e = &plan.partition.kv_entries;
     match kind {
         LayerKind::Gdn | LayerKind::SharedKv { .. } => None,
+        // (a ring: a ring a seat, or each seat's within its window where those take fewer)
+        LayerKind::Sliding { .. } if plan.seats > 1 => {
+            let pool = e.global.unwrap_or(e.per_row);
+            Some(f64::from(
+                e.sliding.map_or(pool, |n| (n * plan.seats).min(pool)),
+            ))
+        }
         LayerKind::Sliding { .. } => Some(f64::from(e.sliding.unwrap_or(e.per_row))),
         LayerKind::Global => Some(f64::from(e.global.unwrap_or(e.per_row))),
     }
@@ -167,6 +234,9 @@ pub struct Anchor {
     pub head_moves: bool,
     /// The weight image's code paths that move with the plan.
     pub code: &'static [Code],
+    /// The attention rows' moving bytes where the weight image measured is an attention row's
+    /// (0: none).
+    pub attention: f64,
 }
 
 /// The anchor a model's plans are measured off: its kernel set's.
@@ -184,7 +254,13 @@ pub fn anchor(shape: &Shape) -> &'static Anchor {
 pub fn room(plan: &Plan, anchor: &Anchor) -> f64 {
     let m = Moving::of(plan);
     let code: f64 = anchor.code.iter().map(|c| c.over(plan)).sum();
-    let weight = PE_BYTES - (anchor.weight_used + m.weight - anchor.moving.weight + code);
+    let mut over = m.weight - anchor.moving.weight;
+    if plan.seats > 1 && anchor.attention > 0.0 {
+        let mut rows = plan.clone();
+        rows.partition.row_dims.retain(|r| r.attention);
+        over = over.max(Moving::of(&rows).weight - anchor.attention);
+    }
+    let weight = PE_BYTES - (anchor.weight_used + over + code);
     let head = if anchor.head_moves {
         PE_BYTES - (anchor.head_used + m.head - anchor.moving.head)
     } else {

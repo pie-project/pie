@@ -107,6 +107,16 @@ impl CohortScheduler {
     }
 
     #[must_use]
+    pub fn with_arrival_hold(mut self, enabled: bool) -> Self {
+        self.cohorts = self
+            .cohorts
+            .into_iter()
+            .map(|policy| policy.with_arrival_hold(enabled))
+            .collect();
+        self
+    }
+
+    #[must_use]
     pub const fn pp_size(&self) -> u32 {
         self.pp_size
     }

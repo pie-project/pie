@@ -729,6 +729,8 @@ impl Backend for CpuBackend {
             mixed_lanes: MixedLanes::default(),
             host_ops: HostOps::default(),
             steps,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
         };
 
         Ok(ShardFacts {

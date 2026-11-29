@@ -7,6 +7,7 @@ mod kv;
 mod launch;
 mod pool;
 mod posted;
+mod ring;
 mod stream;
 mod window;
 
@@ -62,16 +63,23 @@ pub struct CerebrasEngine {
     pending: Option<(FrameId, Vec<Vec<LaneReadout>>)>,
     /// Steps posted and not yet run (an asynchronous engine).
     posted: std::collections::VecDeque<posted::Posted>,
+    /// The posted step whose ring launch is out, to finish once it lands.
+    parked: Option<posted::Parked>,
     /// A stream reading's program (a diffusion transformer's denoise), when the load is one.
     stream: Option<stream::Streams>,
     /// A unit program's pages, as its lanes' kv refs name them.
     wafer_pages: Option<pool::WaferPages>,
+    /// The program's ring of seats, when it holds more than one sequence.
+    ring: Option<ring::Ring>,
+    /// Instances bound and not yet on the ring, as of their binding ([`fire::COMING`]).
+    coming: std::collections::HashMap<InstanceId, std::time::Instant>,
 }
 
 impl CerebrasEngine {
     #[must_use]
     pub fn new(cfg: Config, contract_for: ContractFor) -> CerebrasEngine {
         CerebrasEngine {
+            coming: std::collections::HashMap::new(),
             programs: crate::guest::Plane::default(),
             debug: cfg.debug(),
             cfg,
@@ -93,8 +101,10 @@ impl CerebrasEngine {
             sink: None,
             pending: None,
             posted: std::collections::VecDeque::new(),
+            parked: None,
             stream: None,
             wafer_pages: None,
+            ring: None,
         }
     }
 
@@ -178,7 +188,7 @@ impl Engine for CerebrasEngine {
     /// positions, built into the program.
     fn fire_ceiling(&self) -> Option<engine::load::FireCeiling> {
         Some(engine::load::FireCeiling {
-            lanes: 4,
+            lanes: 16,
             tokens: 64,
             page_size: None,
             context_binds: true,
@@ -264,6 +274,11 @@ impl Engine for CerebrasEngine {
             .debug
             .program
             .as_deref()
+            .filter(|d| {
+                !d.join(crate::artifact::ARTIFACT)
+                    .join("program.json")
+                    .is_file()
+            })
             .and_then(|d| stream::programs_in(d, self.debug.link.as_deref()))
         {
             return self.load_stream(trace, &path, &contract, &budgets, &steps, &programs);
@@ -356,13 +371,32 @@ impl Engine for CerebrasEngine {
         let facts = Facts::of(trace, &budgets, slots).map_err(Error::Load)?;
         self.readout = facts.readout();
         // The context the model holds: the wafer program's positions.
-        let model_context = u32::try_from(w.positions).unwrap_or(u32::MAX);
+        let mut model_context = u32::try_from(w.positions).unwrap_or(u32::MAX);
         // a unit program's pages are Pie's (its K / V columns' own, a lane's ids its pages)
         let wafer_pages = w.paging;
         // (a unit program's state slots its lane slots)
         let wafer_lanes = w.lanes;
         let posted_loop = w.posted_loop;
+        let (seats, cap) = w.ring;
+        let ring_pool = w.pool;
         self.model = Some(w);
+        self.wake_on_posted();
+        if seats > 1 {
+            let ring = ring::Ring::new(
+                seats,
+                model_context as usize,
+                cap,
+                self.lookahead(),
+                ring_pool,
+            );
+            model_context = u32::try_from(ring.positions()).unwrap_or(model_context);
+            self.ring = Some(ring);
+        }
+        // the sequences a fire's lanes run on: a ring's seats, a unit program's lanes, else one
+        let seats = self.ring.as_ref().map_or(
+            if wafer_lanes.is_some() { u32::MAX } else { 1 },
+            ring::Ring::seats,
+        );
         self.kv = Kv::default();
         let lookahead = self.lookahead();
         let dispatch_depth = fire::dispatch_depth(posted_loop, lookahead);
@@ -381,11 +415,22 @@ impl Engine for CerebrasEngine {
         // are Pie's (its K / V columns' own, a lane's ids its pages).
         let windowed = facts.windowed_layers().map_err(Error::Load)?;
         let lanes = budgets.max_lanes.max(1);
-        let page_size = wafer_pages.map_or(paging.page_size, |(_, _, size)| size);
+        // (a ring's shared pool: Pie's pages over it all, the lanes' rows)
+        let ring_pages = self
+            .ring
+            .as_ref()
+            .and_then(|r| r.pool_pages(paging.page_size));
+        let page_size = wafer_pages.map_or(
+            ring_pages.map_or(paging.page_size, |(s, _)| s),
+            |(_, _, size)| size,
+        );
         self.kv.page_size = page_size;
         let pool = pool::Pool {
             page_size,
-            kv_pages: wafer_pages.map_or(paging.pages(), |(_, pages, _)| u64::from(pages)),
+            kv_pages: wafer_pages.map_or(
+                ring_pages.map_or(paging.pages(), |(_, p)| u64::from(p)),
+                |(_, pages, _)| u64::from(pages),
+            ),
             // each seat's record and a snapshot's, and a copy-on-write one a lane a fire runs
             records: paging.slots.saturating_mul(2).saturating_add(lanes),
             state_bytes: if facts.has_state() {
@@ -428,12 +473,22 @@ impl Engine for CerebrasEngine {
             pools,
             chunks,
             limits: FireLimits {
-                // The model holds one sequence's cache; a fire's lanes run one after another.
-                max_lanes: budgets.max_lanes.max(1),
-                max_tokens: budgets.max_tokens,
-                max_page_refs: wafer_pages.map_or(paging.pages_per_slot, |(_, pages, _)| pages),
-                max_context: wafer_pages
-                    .map_or(paging.context().min(model_context), |(_, p, s)| p * s),
+                // One a sequence the program holds.
+                max_lanes: budgets.max_lanes.max(1).min(seats),
+                max_tokens: self.ring.as_ref().map_or(budgets.max_tokens, |r| {
+                    budgets.max_tokens.saturating_mul(r.seats())
+                }),
+                max_page_refs: wafer_pages.map_or(
+                    ring_pages.map_or(paging.pages_per_slot, |_| model_context / page_size.max(1)),
+                    |(_, pages, _)| pages,
+                ),
+                // (whole pages: the runtime grants a sequence its last page whole)
+                max_context: wafer_pages.map_or(
+                    paging
+                        .context()
+                        .min(model_context / page_size.max(1) * page_size.max(1)),
+                    |(_, p, s)| p * s,
+                ),
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: budgets.max_tokens,
@@ -442,6 +497,10 @@ impl Engine for CerebrasEngine {
                 dispatch_depth,
             },
             has_lora: false,
+            // (a ring's seats each hold a lane's every row in their own window)
+            pages_per_lane: self.ring.is_some(),
+            // (a lane missing a ring's launch waits it out)
+            hold_for_arrivals: self.ring.is_some(),
             has_attn_page_mask: false,
             draft_block: 0,
             draft_mask_token: 0,
@@ -632,7 +691,6 @@ impl Tiers for CerebrasEngine {
                 .pages
                 .entry(run.dst_page)
                 .or_insert_with(|| vec![None; size as usize]);
-            self.kv.copied.insert(run.dst_page);
             for k in 0..run.tokens as usize {
                 if let (Some(&cell), Some(slot)) = (
                     src.get(run.src_token as usize + k),
@@ -691,11 +749,17 @@ impl Programs for CerebrasEngine {
                 caps.geometry, binding.geometry
             )));
         }
-        self.programs.bind(binding).map_err(refusal)
+        let bound = self.programs.bind(binding).map_err(refusal)?;
+        self.coming.insert(bound.id, std::time::Instant::now());
+        Ok(bound)
     }
 
     fn close(&mut self, id: InstanceId) -> EngineResult<u64> {
         self.drain();
+        if let Some(ring) = &mut self.ring {
+            ring.close(id);
+        }
+        self.coming.remove(&id);
         self.programs.close_instance(id).map_err(refusal)?;
         Ok(0)
     }
@@ -706,6 +770,10 @@ impl Programs for CerebrasEngine {
 }
 
 impl Channels for CerebrasEngine {
+    fn holds(&self, _registration: &ChannelRegistration) -> bool {
+        true
+    }
+
     fn open(&mut self, registration: &ChannelRegistration) -> EngineResult<RegisteredChannel> {
         self.programs
             .register_channel(registration)
@@ -731,6 +799,7 @@ impl Channels for CerebrasEngine {
 impl Completion for CerebrasEngine {
     fn on_complete(&mut self, sink: engine::CompletionSink) {
         self.sink = Some(sink);
+        self.wake_on_posted();
     }
 
     fn publish_landed(&mut self) -> EngineResult<()> {

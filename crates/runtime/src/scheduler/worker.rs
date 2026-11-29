@@ -1298,6 +1298,9 @@ impl BatchScheduler {
             limits.max_forward_tokens,
             limits.max_readouts,
             Some(Arc::clone(&stats)),
+        )
+        .with_arrival_hold(
+            crate::model::registered().is_some_and(|model| model.eta_caps().hold_for_arrivals),
         );
         frame_policy
             .preload_free_slots(crate::inferlet::process::execution_slot_capacity().unwrap_or(0));

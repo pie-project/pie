@@ -582,6 +582,7 @@ mod tests {
             draft_mask_token: 0, draft_proposals_from: 0, facts: poem_ir::Facts::default(), inputs: Vec::new(),
             classes: poem_ir::LaneClasses::default(), guest_cost: GuestCost::default(), frames_in_flight: 1,
             mixed_lanes: MixedLanes::default(), host_ops: HostOps::default(), steps: StatedSteps::default(),
+            pages_per_lane: false, hold_for_arrivals: false,
         }
     }
 
