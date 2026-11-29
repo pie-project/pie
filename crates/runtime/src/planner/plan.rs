@@ -212,7 +212,7 @@ impl ResidencyPlanner {
         };
         self.stats
             .grow_parked
-            .store(parked as u64, Ordering::Relaxed);
+            .store(parked as u64, Ordering::Release);
         // A force spans the one pass after the stall that set it: one this
         // pass did not take (it ended before its eviction step, or on
         // something in flight) is stale, read later beside evictions and
@@ -533,6 +533,11 @@ impl ResidencyPlanner {
     /// chunks, the pool's own census and the planner's map over every
     /// process, so a silent scheduler names the head that holds it.
     pub(super) fn dump_stall(self: &Arc<Self>) {
+        // A pass waiting for a grow is woken by the segment mapping or by
+        // no_grow. The drain can tick before either one lands.
+        if self.stats.grow_parked.load(Ordering::Acquire) > 0 {
+            return;
+        }
         // Room the governor's target holds back is what the head waits on:
         // the target's rise, an outside event, plans again
         // ([`Self::target_raised`]). No bug, and no stall.
@@ -863,7 +868,7 @@ impl ResidencyPlanner {
     /// Asks the pool to grow by `need`, unless the walk said this plan no
     /// grow is coming (`skip`): true where the plan waits on the grow, which
     /// `pages_freed` (a segment mapped) or [`Self::no_grow`] ends.
-    fn wait_on_grow(&self, skip: bool, need: Demand) -> bool {
+    pub(super) fn wait_on_grow(&self, skip: bool, need: Demand) -> bool {
         if skip || !self.port.grow(need) {
             return false;
         }
@@ -1843,13 +1848,12 @@ impl ResidencyPlanner {
                 }
             };
             if fund_by_eviction {
-                self.plan_eviction();
-            } else {
-                self.plan_stopped("restore short of kv: something in flight, not funded");
-                self.stats
-                    .restore_absorb_short
-                    .fetch_add(1, Ordering::Relaxed);
+                return self.plan_eviction(no_grow);
             }
+            self.plan_stopped("restore short of kv: something in flight, not funded");
+            self.stats
+                .restore_absorb_short
+                .fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
