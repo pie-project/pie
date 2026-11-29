@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use engine::adapter::AdapterRegistration;
 use engine::caps::DeviceFacts;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use engine::chunk::{ShapeId, SlotCopy};
 use engine::error::{Error, Result};
 use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
@@ -27,7 +26,7 @@ use engine::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
 };
-use engine::transfer::{KvCopy, KvHandle, StateCopy};
+use engine::transfer::KvHandle;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, ShardCoord,
     ShardEvent, ShardFacts, ShardHandshake, ShardLoadPlan, ShardMutation, StepControl, StepPacket,
@@ -35,8 +34,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    LandingSink, Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, Tiers,
-    VmMemory,
+    LandingSink, Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, VmMemory,
 };
 
 pub use adapter::EngineBackendAdapter;
@@ -360,7 +358,6 @@ impl Engine for Shard {
     fn channels_ref(&self) -> Option<&dyn Channels> { self.facts.as_ref().is_some_and(|f| f.supports_channels).then_some(self as &dyn Channels) }
     fn peers(&mut self) -> Option<&mut dyn Peers> { self.facts.as_ref().is_some_and(|f| f.supports_peers).then_some(self as &mut dyn Peers) }
     fn taps(&mut self) -> Option<&mut dyn Taps> { self.facts.as_ref().is_some_and(|f| f.supports_taps).then_some(self as &mut dyn Taps) }
-    fn tiers(&mut self) -> Option<&mut dyn Tiers> { self.facts.as_ref().is_some_and(|f| f.supports_tiers).then_some(self as &mut dyn Tiers) }
     fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> { self.facts.as_ref().is_some_and(|f| f.supports_vm_memory).then_some(self as &mut dyn VmMemory) }
 }
 
@@ -512,26 +509,6 @@ impl Taps for Shard {
     fn subscribe(&mut self, sink: TapSink) { self.bridge.lock().unwrap().taps = Some(sink); }
 }
 
-impl Tiers for Shard {
-    fn copy(&mut self, copy: &SlotCopy) -> Result<()> {
-        let _ = apply_expect!(self, ShardMutation::CopySlots { copy: copy.clone(), token: None }, ApplyResult::Bool(ok) => ok)?;
-        Ok(())
-    }
-    fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> Result<bool> {
-        apply_expect!(self, ShardMutation::CopySlots { copy: copy.clone(), token: Some(token) }, ApplyResult::Bool(ok) => ok)
-    }
-    fn on_landed(&mut self, sink: LandingSink) { self.bridge.lock().unwrap().landed = Some(sink); }
-    fn settle(&mut self) -> Result<()> { apply_unit!(self, ShardMutation::SettleCopies) }
-    fn read(&mut self, _slots: &[(ShapeId, Vec<u32>)]) -> Result<Vec<u8>> {
-        Err(Error::unsupported(self.kind(), "read_tier_slots"))
-    }
-    fn write(&mut self, _slots: &[(ShapeId, Vec<u32>)], _bytes: &[u8]) -> Result<()> {
-        Err(Error::unsupported(self.kind(), "write_tier_slots"))
-    }
-    fn copy_kv(&mut self, copy: &KvCopy) -> Result<()> { apply_unit!(self, ShardMutation::CopyKv(copy.clone())) }
-    fn copy_state(&mut self, copy: &StateCopy) -> Result<()> { apply_unit!(self, ShardMutation::CopyState(copy.clone())) }
-}
-
 impl VmMemory for Shard {
     fn alloc_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
@@ -579,6 +556,9 @@ impl VmMemory for Shard {
     }
     fn shard_layouts(&self) -> Vec<state::ShardLayout> {
         self.facts.as_ref().and_then(|f| f.shard_layout.clone()).into_iter().collect()
+    }
+    fn swap_pages(&self) -> u32 {
+        self.facts.as_ref().map_or(0, |f| f.vm_swap_pages)
     }
     fn on_evicted(&mut self, sink: EvictionSink) { self.bridge.lock().unwrap().evicted = Some(sink); }
     fn on_capacity(&mut self, sink: CapacitySink) { self.bridge.lock().unwrap().capacity = Some(sink); }
@@ -641,7 +621,7 @@ mod tests {
                 tap_groups: None, cover_fingerprint: None, committed_covers: Vec::new(),
                 skips_measuring: true, measured_at_load: Vec::new(), asynchronous: false, disk_kv_tier: false,
                 supports_programs: false, supports_channels: false, supports_peers: false,
-                supports_taps: false, supports_tiers: false, supports_vm_memory: false, shard_layout: None,
+                supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
             })
         }
         fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {

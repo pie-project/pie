@@ -389,6 +389,9 @@ pub(crate) enum PoolOp {
     /// e.g. `UnpinPages { mode: Preserve }` queued by Worker PLEX active-pin
     /// debt preemption when no immediate `Fire` is pending.
     FlushVm,
+    /// Flush queued VM mutations and apply explicit `PinPages`/`PinRecords` ops
+    /// for VM-native residency restore without polluting the pending queue on error.
+    PinVm(Vec<::engine::wire::ShardMutation>),
 }
 
 impl PoolOp {
@@ -405,6 +408,7 @@ impl PoolOp {
             Self::SettleCopies => "settle copies (waits every copy landed)",
             Self::CheckTable(_) => "check chunk table",
             Self::FlushVm => "flush vm ops",
+            Self::PinVm(_) => "pin vm pages",
         }
     }
 }

@@ -530,6 +530,12 @@ pub trait VmMemory: Engine {
         Vec::new()
     }
 
+    /// Logical KV swap capacity (HostPinned + LocalDisk pages) managed autonomously
+    /// by the shard's `VmPool` (used by `ResidencyPlanner` for admission/swap gating).
+    fn swap_pages(&self) -> u32 {
+        0
+    }
+
     fn on_evicted(&mut self, sink: EvictionSink);
 
     fn on_capacity(&mut self, sink: CapacitySink);

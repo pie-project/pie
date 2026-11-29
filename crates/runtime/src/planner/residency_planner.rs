@@ -2126,19 +2126,29 @@ impl ResidencyPlanner {
 
         for (pid, _expected) in picks {
             let ws_ids = crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
+            let rs_ws_ids =
+                crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
             let pages: Vec<u32> = if let Some(stores) = &stores
                 && !ws_ids.is_empty()
             {
                 crate::store::registry::with_kv_lock(&stores.kv, "vm-debt-pages", |kv| {
-                    kv.movable_resident_pages_each(&[ws_ids])
+                    let movable: Vec<u32> = kv
+                        .movable_resident_pages_each(std::slice::from_ref(&ws_ids))
                         .into_iter()
                         .flatten()
                         .map(|p| p.0)
-                        .collect()
+                        .collect();
+                    let _ = kv.vm_suspend(&ws_ids);
+                    movable
                 })
             } else {
                 Vec::new()
             };
+            if let Some(stores) = &stores
+                && !rs_ws_ids.is_empty()
+            {
+                let _ = stores.rs.lock().unwrap().vm_suspend(&rs_ws_ids);
+            }
 
             self.with_inner(|inner| {
                 if let Some(proc) = inner.procs.get_mut(&pid)
@@ -2150,7 +2160,11 @@ impl ResidencyPlanner {
             crate::scheduler::worker::notify_process_suspend(pid);
             if let Some(tracker) = &tracker
                 && !pages.is_empty()
+                && stores
+                    .as_ref()
+                    .is_none_or(|s| s.kv.lock().vm_suspended_total() == 0)
             {
+                // Fallback for mock unit tests whose KvStore has no VmTracker attached.
                 tracker.note_unpin(
                     ::engine::wire::PageKind::Kv,
                     &pages,

@@ -756,15 +756,20 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // A shared pool's tiers are its host chunks and disk slots; today's
-    // pools state theirs in pages.
-    let kv_swap_capable = engine_configs.first().is_some_and(|d| {
-        if crate::store::shared::SharedPool::states_shared(&d.chunks) {
-            d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
-        } else {
-            d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
-        }
-    });
+    // A shared pool's tiers are its host chunks and disk slots; on VM-backed
+    // shards the shard reports its scalar autonomous swap capacity via `swap_pages()`.
+    let vm_swap_pages: Vec<u32> = engine_configs
+        .iter_mut()
+        .map(|d| d.engine_backend.vm_memory().map_or(0, |vm| vm.swap_pages()))
+        .collect();
+    let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0
+        || engine_configs.first().is_some_and(|d| {
+            if crate::store::shared::SharedPool::states_shared(&d.chunks) {
+                d.chunks.host_chunks > 0 || d.chunks.disk_chunks > 0
+            } else {
+                d.chunks.kv_host_pages() > 0 || d.chunks.kv_disk_pages() > 0
+            }
+        });
     if let Some(d) = engine_configs.first() {
         // What the planner admits against on a shared pool (its total,
         // `SharedPool::room`), beside the facts' count: the two count the
@@ -975,7 +980,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         // What the worker policy reads tier bytes at; a page of unknown size
         // leaves them unread.
         crate::policy::pressure::scale(engine, scales.get(engine).copied().unwrap_or_default());
-        let pool = crate::planner::RegistryPool::new(arena_model_idx, engine, kv_swap_capable);
+        let swap_pages = vm_swap_pages.get(engine).copied().unwrap_or(0);
+        let pool = crate::planner::RegistryPool::new(
+            arena_model_idx,
+            engine,
+            kv_swap_capable || swap_pages > 0,
+        )
+        .with_vm_swap_pages(swap_pages);
         crate::planner::init_planner(
             arena_model_idx,
             engine,

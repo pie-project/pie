@@ -348,6 +348,13 @@ pub(crate) async fn flush_vm(engine_id: usize) -> Result<()> {
     pool(engine_id, worker::PoolOp::FlushVm).await
 }
 
+pub(crate) async fn pin_vm(
+    engine_id: usize,
+    ops: Vec<::engine::wire::ShardMutation>,
+) -> Result<()> {
+    pool(engine_id, worker::PoolOp::PinVm(ops)).await
+}
+
 /// Queues a non-blocking `PoolOp::FlushVm` on `engine_id`'s lane so pending
 /// `VmTracker` mutations (e.g. `UnpinPages { mode: Preserve }` from Worker PLEX
 /// active-pin debt preemption) flush promptly even without an incoming `Fire`.

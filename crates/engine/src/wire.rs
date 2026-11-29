@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::chunk::SlotCopy;
 use crate::engine::{Landing, LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
 use crate::error::{Error, Result};
 use crate::fire::{FireTicket, FrameId, Masking, Readout, Step};
@@ -20,7 +19,6 @@ use crate::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
 };
-use crate::transfer::{KvCopy, StateCopy};
 
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
 
@@ -237,9 +235,9 @@ pub struct ShardFacts {
     pub supports_peers: bool,
     pub supports_taps: bool,
     #[serde(default)]
-    pub supports_tiers: bool,
-    #[serde(default)]
     pub supports_vm_memory: bool,
+    #[serde(default)]
+    pub vm_swap_pages: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_layout: Option<state::ShardLayout>,
 }
@@ -519,10 +517,6 @@ pub enum ShardMutation {
     WritePeerKv { slots: Vec<u32>, bytes: Vec<u8> },
     ExportKvToPool { pool_addr: String, logical_keys: Vec<[u8; 32]>, pages: Vec<u32> },
     ImportKvFromPool { pool_addr: String, src_layouts: Vec<state::ShardLayout>, logical_keys: Vec<[u8; 32]>, local_pages: Vec<u32> },
-    CopyKv(KvCopy),
-    CopyState(StateCopy),
-    CopySlots { copy: SlotCopy, token: Option<u64> },
-    SettleCopies,
     ExpectFire(Step),
     PublishLanded,
     SettleFrame(FrameId),

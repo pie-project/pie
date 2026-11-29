@@ -244,6 +244,102 @@ impl VmTracker {
         self.has_pending.store(true, Ordering::Release);
     }
 
+    pub fn note_unpin_vm(&self, kind: VmKind, ids: &[u32], mode: UnpinMode) {
+        match kind {
+            VmKind::Page(pk) => self.note_unpin(pk, ids, mode),
+            VmKind::Record => self.note_unpin_records(ids, mode),
+        }
+    }
+
+    /// Cancels not-yet-flushed `AllocPages` / `AllocRecord` ops for temporary
+    /// grant IDs (falling back to `note_free` if any were already flushed).
+    pub fn cancel_pending_alloc(&self, kind: VmKind, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let remaining: Vec<u32> = {
+            let mut s = self.state.lock().unwrap();
+            let mut rem: HashSet<u32> = ids.iter().copied().collect();
+            match kind {
+                VmKind::Page(pk) => {
+                    for op in s.ops.iter_mut().rev() {
+                        if let ShardMutation::AllocPages { kind: k, pages } = op
+                            && *k == pk
+                        {
+                            pages.retain(|id| !rem.remove(id));
+                            if rem.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    s.ops.retain(|op| {
+                        !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty())
+                    });
+                }
+                VmKind::Record => {
+                    s.ops.retain(|op| match op {
+                        ShardMutation::AllocRecord(id) => !rem.remove(id),
+                        _ => true,
+                    });
+                }
+            }
+            if s.ops.is_empty() {
+                self.has_pending.store(false, Ordering::Release);
+            }
+            rem.into_iter().collect()
+        };
+        if !remaining.is_empty() {
+            self.note_free(kind, &remaining);
+        }
+    }
+
+    /// Flushes prior pending ops and then applies explicit `PinPages` / `PinRecords`
+    /// ops directly without leaving failed pins in the pending queue.
+    pub fn apply_vm_pins(&self, engine: &mut dyn Engine, pin_ops: Vec<ShardMutation>) -> Result<()> {
+        let _ = self.flush_pending_ops(engine)?;
+        if pin_ops.is_empty() {
+            return Ok(());
+        }
+        let Some(vm) = engine.vm_memory() else {
+            return Ok(());
+        };
+        let n_pin: u64 = pin_ops
+            .iter()
+            .map(|op| match op {
+                ShardMutation::PinPages { pages, .. } => pages.len() as u64,
+                ShardMutation::PinRecords(records) => records.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        let pinned_kv: Vec<u32> = pin_ops
+            .iter()
+            .filter_map(|op| match op {
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages,
+                } => Some(pages.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        vm.apply_vm_batch(pin_ops)?;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.pin_ops += n_pin;
+            if !pinned_kv.is_empty() {
+                self.remove_idle_kv(&mut s, PageKind::Kv, &pinned_kv);
+            }
+            tracing::debug!(
+                target: "runtime::store::vm",
+                pinned = n_pin,
+                pin_pages = s.pin_ops,
+                "vm_memory pin_vm applied"
+            );
+        }
+        Ok(())
+    }
+
     pub fn on_evicted(&self, kind: PageKind, pages: Vec<u32>) {
         if pages.is_empty() {
             return;
@@ -527,6 +623,17 @@ pub fn flush_pending_ops(engine_idx: usize, engine: &mut dyn Engine) -> Result<u
         return Ok(0);
     };
     t.flush_pending_ops(engine)
+}
+
+pub fn apply_vm_pins(
+    engine_idx: usize,
+    engine: &mut dyn Engine,
+    ops: Vec<ShardMutation>,
+) -> Result<()> {
+    let Some(t) = tracker(engine_idx) else {
+        return Ok(());
+    };
+    t.apply_vm_pins(engine, ops)
 }
 
 pub(crate) fn reset() {

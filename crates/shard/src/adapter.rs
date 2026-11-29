@@ -314,30 +314,6 @@ impl EngineBackendAdapter {
                 #[cfg(target_arch = "wasm32")]
                 { let _ = (pool_addr, src_layouts, logical_keys, local_pages); Err(Error::unsupported(kind, "import_kv_from_pool")) }
             }
-            ShardMutation::CopyKv(mut copy) => {
-                self.vm_pool.translate_kv_copy(&mut copy)?;
-                sub!(tiers, "copy_kv").copy_kv(&copy)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CopyState(mut copy) => {
-                self.vm_pool.translate_state_copy(&mut copy)?;
-                sub!(tiers, "copy_state").copy_state(&copy)?;
-                Ok(ApplyResult::Unit)
-            }
-            ShardMutation::CopySlots { mut copy, token } => {
-                self.vm_pool.translate_slot_copy(&mut copy)?;
-                let landed = if let Some(tok) = token {
-                    sub!(tiers, "copy_slots").copy_landing(&copy, tok)?
-                } else {
-                    sub!(tiers, "copy_slots").copy(&copy)?;
-                    true
-                };
-                Ok(ApplyResult::Bool(landed))
-            }
-            ShardMutation::SettleCopies => {
-                sub!(tiers, "settle_copies").settle()?;
-                Ok(ApplyResult::Unit)
-            }
             ShardMutation::ExpectFire(step) => { if let Some(c) = self.inner.completion() { c.expect_fire(&step); } Ok(ApplyResult::Unit) }
             ShardMutation::PublishLanded => { if let Some(c) = self.inner.completion() { c.publish_landed()?; } Ok(ApplyResult::Unit) }
             ShardMutation::SettleFrame(fid) => {
@@ -489,8 +465,8 @@ impl Backend for EngineBackendAdapter {
             supports_channels: self.inner.channels_ref().is_some(),
             supports_peers: self.inner.peers().is_some(),
             supports_taps: self.inner.taps().is_some(),
-            supports_tiers: self.inner.tiers().is_some(),
             supports_vm_memory: vm_active,
+            vm_swap_pages: self.vm_pool.swap_kv_pages(),
             shard_layout,
         })
     }

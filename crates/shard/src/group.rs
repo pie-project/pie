@@ -5,12 +5,10 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use engine::caps::DeviceFacts;
-use engine::chunk::{ShapeId, SlotCopy};
 use engine::error::{Error, Result};
 use engine::fire::{FireTicket, FrameId, FrameSubmission, FrameTicket, Step};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::ReadoutFacts;
-use engine::transfer::{KvCopy, StateCopy};
 use engine::wire::{
     ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
     ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation,
@@ -18,7 +16,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    LandingSink, Peers, Programs, TapGroups, TapSink, Tapped, Taps, Tiers, VmMemory,
+    Peers, Programs, TapGroups, TapSink, Tapped, Taps, VmMemory,
 };
 
 use crate::Shard;
@@ -709,10 +707,6 @@ impl Engine for ShardGroup {
         if self.spec.is_solo() { self.eta_shard_mut().taps() }
         else { self.facts.values().any(|f| f.tap_groups.is_some()).then_some(self as &mut dyn Taps) }
     }
-    fn tiers(&mut self) -> Option<&mut dyn Tiers> {
-        if self.spec.is_solo() { self.eta_shard_mut().tiers() }
-        else { self.facts.values().all(|f| f.supports_tiers).then_some(self as &mut dyn Tiers) }
-    }
     fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
         if self.spec.is_solo() { self.eta_shard_mut().vm_memory() }
         else { self.facts.values().all(|f| f.supports_vm_memory).then_some(self as &mut dyn VmMemory) }
@@ -769,6 +763,10 @@ impl VmMemory for ShardGroup {
         out
     }
 
+    fn swap_pages(&self) -> u32 {
+        self.facts.values().map(|f| f.vm_swap_pages).min().unwrap_or(0)
+    }
+
     fn on_evicted(&mut self, sink: EvictionSink) { self.on_evict(sink); }
     fn on_capacity(&mut self, sink: CapacitySink) { self.on_capacity_change(sink); }
 }
@@ -813,34 +811,6 @@ impl Taps for ShardGroup {
         (!combined.is_empty()).then_some(combined)
     }
     fn subscribe(&mut self, sink: TapSink) { self.on_tap(sink); }
-}
-
-impl Tiers for ShardGroup {
-    fn copy(&mut self, copy: &SlotCopy) -> Result<()> {
-        self.apply_all(ShardMutation::CopySlots { copy: copy.clone(), token: None })
-    }
-    fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> Result<bool> {
-        if self.spec.is_solo() {
-            return Tiers::copy_landing(self.eta_shard_mut(), copy, token);
-        }
-        self.apply_all(ShardMutation::CopySlots { copy: copy.clone(), token: None })?;
-        self.apply_all(ShardMutation::SettleCopies)?;
-        Ok(true)
-    }
-    fn on_landed(&mut self, sink: LandingSink) {
-        if self.spec.is_solo() {
-            Tiers::on_landed(self.eta_shard_mut(), sink);
-        }
-    }
-    fn settle(&mut self) -> Result<()> { self.apply_all(ShardMutation::SettleCopies) }
-    fn read(&mut self, _slots: &[(ShapeId, Vec<u32>)]) -> Result<Vec<u8>> {
-        Err(Error::unsupported(self.kind(), "read_tier_slots"))
-    }
-    fn write(&mut self, _slots: &[(ShapeId, Vec<u32>)], _bytes: &[u8]) -> Result<()> {
-        Err(Error::unsupported(self.kind(), "write_tier_slots"))
-    }
-    fn copy_kv(&mut self, copy: &KvCopy) -> Result<()> { self.apply_all(ShardMutation::CopyKv(copy.clone())) }
-    fn copy_state(&mut self, copy: &StateCopy) -> Result<()> { self.apply_all(ShardMutation::CopyState(copy.clone())) }
 }
 
 impl Drop for ShardGroup {
@@ -988,7 +958,7 @@ mod tests {
                     fire_ceiling: None, tap_groups: None, cover_fingerprint: None, committed_covers: Vec::new(),
                     skips_measuring: true, measured_at_load: Vec::new(), asynchronous: true, disk_kv_tier: false,
                     supports_programs: false, supports_channels: false, supports_peers: false,
-                    supports_taps: false, supports_tiers: false, supports_vm_memory: false, shard_layout: None,
+                    supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
                 })
             }
             fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {

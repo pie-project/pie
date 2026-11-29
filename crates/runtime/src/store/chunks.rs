@@ -39,6 +39,33 @@ enum Backing {
     Records(Shared),
 }
 
+/// Unbounded logical ID allocator paired with bounded `SharedPool` device credits,
+/// allowing suspended working sets to retain their logical IDs in `VmPool` while
+/// releasing active-pin credits for new requests.
+#[derive(Clone, Debug, Default)]
+struct VmIdMap {
+    next_id: u32,
+    free_ids: Vec<u32>,
+    /// Logical id (relative to `base`) -> borrowed `SharedPool` credit ref (`Some`)
+    /// while resident, or `None` while suspended (`Unpin(Preserve)`).
+    live: std::collections::HashMap<u32, Option<u32>>,
+    suspended_count: usize,
+}
+
+impl VmIdMap {
+    fn mint(&mut self, credit: u32) -> u32 {
+        let lid = if let Some(id) = self.free_ids.pop() {
+            id
+        } else {
+            let id = self.next_id;
+            self.next_id = self.next_id.checked_add(1).expect("logical vm id overflow");
+            id
+        };
+        self.live.insert(lid, Some(credit));
+        lid
+    }
+}
+
 /// One store's ids of one shape: a pinned shape's own run (see the module
 /// docs), or a shape of an engine's shared pool ([`super::shared`]).
 #[derive(Clone, Debug)]
@@ -56,6 +83,7 @@ pub struct ShapePool<I> {
     pending: Vec<(u64, Vec<I>)>,
     /// Optional Phase 0b logical VM `Pin`/`Unpin` tracker.
     vm: Option<(Arc<crate::store::vm::VmTracker>, crate::store::vm::VmKind)>,
+    vm_ids: Option<VmIdMap>,
     id: PhantomData<I>,
 }
 
@@ -119,6 +147,7 @@ impl<I: PoolId> ShapePool<I> {
             ids_end: base + capacity,
             pending: Vec::new(),
             vm: None,
+            vm_ids: None,
             id: PhantomData,
         }
     }
@@ -158,6 +187,7 @@ impl<I: PoolId> ShapePool<I> {
             ids_end: base + ids_end,
             pending: Vec::new(),
             vm: None,
+            vm_ids: None,
             id: PhantomData,
         }
     }
@@ -184,7 +214,20 @@ impl<I: PoolId> ShapePool<I> {
             ids_end: base + capacity,
             pending: Vec::new(),
             vm: None,
+            vm_ids: None,
             id: PhantomData,
+        }
+    }
+
+    /// Returns the backing `SlotPool`/`SharedPool` credit ref for logical `id`,
+    /// or `None` when `id` is currently VM-suspended (holds no device credit) or
+    /// outside this pool's base range.
+    pub fn credit_ref(&self, id: I) -> Option<u32> {
+        let rel = id.index().checked_sub(self.base)?;
+        if let Some(vm_ids) = &self.vm_ids {
+            vm_ids.live.get(&rel).copied().flatten()
+        } else {
+            Some(rel)
         }
     }
 
@@ -192,7 +235,9 @@ impl<I: PoolId> ShapePool<I> {
     /// ref of a list shape, every piece of a record; none in a pinned
     /// pool, whose ids are the engine's own.
     pub fn slot_refs(&self, id: I) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
-        let at = id.index() - self.base;
+        let Some(at) = self.credit_ref(id) else {
+            return Vec::new();
+        };
         match &self.slots {
             Backing::Own(_) => Vec::new(),
             Backing::Shape(shared, shape) => shared
@@ -226,6 +271,128 @@ impl<I: PoolId> ShapePool<I> {
         kind: crate::store::vm::VmKind,
     ) {
         self.vm = Some((tracker, kind));
+        self.vm_ids = Some(VmIdMap::default());
+    }
+
+    /// Re-bases this pool's logical ID band before any allocations occur (used by
+    /// `RsStore` to give Records / RsBuffer / WindowBuffer non-overlapping 16M-ID bands).
+    pub fn set_vm_base(&mut self, base: u32) {
+        debug_assert!(
+            self.vm_ids.as_ref().is_none_or(|m| m.live.is_empty()),
+            "set_vm_base must be called before any allocation"
+        );
+        self.base = base;
+        self.ids_end = base.saturating_add(1 << 24);
+    }
+
+    /// Returns the number of logical IDs currently held in VM-suspended state.
+    #[must_use]
+    pub fn vm_suspended_count(&self) -> usize {
+        self.vm_ids.as_ref().map_or(0, |m| m.suspended_count)
+    }
+
+    /// Suspends `ids` in VM mode: releases their device credits back to the
+    /// backing credit pool while retaining their logical IDs in `VmPool` via
+    /// `Unpin(Preserve)`. Returns the relative logical IDs that were unpinned.
+    pub fn vm_suspend(&mut self, ids: &[I]) -> Vec<u32> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let (Some((tracker, kind)), Some(vm_ids)) = (&self.vm, &mut self.vm_ids) else {
+            return Vec::new();
+        };
+        let mut credits = Vec::with_capacity(ids.len());
+        let mut suspended_lids = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let lid = id.index().saturating_sub(self.base);
+            if let Some(slot @ Some(_)) = vm_ids.live.get_mut(&lid) {
+                credits.push(slot.take().unwrap());
+                vm_ids.suspended_count += 1;
+                suspended_lids.push(lid);
+            }
+        }
+        if !suspended_lids.is_empty() {
+            tracker.note_unpin_vm(*kind, &suspended_lids, ::engine::wire::UnpinMode::Preserve);
+        }
+        self.return_credits(&credits);
+        suspended_lids
+    }
+
+    /// Transfers device credits from freshly granted temporary IDs `granted_dummy`
+    /// onto previously suspended logical IDs `saved_ids`, cancelling the dummy
+    /// pending allocs so only `PinPages`/`PinRecords` for `saved_ids` hits `VmPool`.
+    pub fn vm_resume(&mut self, saved_ids: &[I], granted_dummy: Vec<I>) -> Vec<u32> {
+        let (Some((tracker, kind)), Some(vm_ids)) = (&self.vm, &mut self.vm_ids) else {
+            return Vec::new();
+        };
+        let mut dummy_lids = Vec::with_capacity(granted_dummy.len());
+        let mut credits = Vec::with_capacity(granted_dummy.len());
+        for dummy in granted_dummy {
+            let dlid = dummy.index().saturating_sub(self.base);
+            if let Some(Some(credit)) = vm_ids.live.remove(&dlid) {
+                credits.push(credit);
+                vm_ids.free_ids.push(dlid);
+                dummy_lids.push(dlid);
+            }
+        }
+        if !dummy_lids.is_empty() {
+            tracker.cancel_pending_alloc(*kind, &dummy_lids);
+        }
+        let mut resumed = Vec::with_capacity(saved_ids.len());
+        let mut credit_it = credits.into_iter();
+        for &id in saved_ids {
+            let lid = id.index().saturating_sub(self.base);
+            if let Some(slot @ None) = vm_ids.live.get_mut(&lid)
+                && let Some(credit) = credit_it.next()
+            {
+                *slot = Some(credit);
+                vm_ids.suspended_count = vm_ids.suspended_count.saturating_sub(1);
+                resumed.push(lid);
+            }
+        }
+        let leftover: Vec<u32> = credit_it.collect();
+        if !leftover.is_empty() {
+            self.return_credits(&leftover);
+        }
+        resumed
+    }
+
+    /// Reverses `vm_resume` when `PinPages`/`PinRecords` fails on the shard:
+    /// returns device credits to the backing pool while keeping `ids` suspended.
+    pub fn vm_abort_resume(&mut self, ids: &[I]) {
+        let Some(vm_ids) = &mut self.vm_ids else {
+            return;
+        };
+        let mut credits = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let lid = id.index().saturating_sub(self.base);
+            if let Some(slot @ Some(_)) = vm_ids.live.get_mut(&lid) {
+                credits.push(slot.take().unwrap());
+                vm_ids.suspended_count += 1;
+            }
+        }
+        self.return_credits(&credits);
+    }
+
+    fn return_credits(&mut self, credits: &[u32]) {
+        if credits.is_empty() {
+            return;
+        }
+        match &mut self.slots {
+            Backing::Own(pool) => {
+                let slots: Vec<Slot> = credits
+                    .iter()
+                    .map(|&chunk| Slot { chunk, index: 0 })
+                    .collect();
+                pool.release(STORE, &slots, 0);
+            }
+            Backing::Shape(shared, shape) => {
+                shared.lock().unwrap().give_refs(*shape, credits);
+            }
+            Backing::Records(shared) => {
+                shared.lock().unwrap().give_records(credits);
+            }
+        }
     }
 
     /// Returns the attached logical VM tracker, if any.
@@ -243,10 +410,15 @@ impl<I: PoolId> ShapePool<I> {
         outside: &std::collections::BTreeSet<u32>,
     ) -> Option<Vec<I>> {
         let (shared, shape) = self.shared_shape()?;
-        let refs = shared
+        let credits = shared
             .lock()
             .unwrap()
             .take_refs_outside(shape, n as u64, outside)?;
+        let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
+            credits.into_iter().map(|c| vm_ids.mint(c)).collect()
+        } else {
+            credits
+        };
         if let Some((tracker, kind)) = &self.vm {
             tracker.note_alloc(*kind, &refs);
         }
@@ -262,16 +434,10 @@ impl<I: PoolId> ShapePool<I> {
         !matches!(self.slots, Backing::Own(_))
     }
 
-    fn slot(&self, id: I) -> Slot {
-        debug_assert!(self.contains(id), "id {} is not this pool's", id.index());
-        Slot {
-            chunk: id.index() - self.base,
-            index: 0,
-        }
-    }
-
     fn slots_of(&self, ids: &[I]) -> Vec<Slot> {
-        ids.iter().map(|&id| self.slot(id)).collect()
+        ids.iter()
+            .filter_map(|&id| self.credit_ref(id).map(|chunk| Slot { chunk, index: 0 }))
+            .collect()
     }
 
     /// The shared pool's slots `ids` name.
@@ -279,11 +445,12 @@ impl<I: PoolId> ShapePool<I> {
         match &self.slots {
             Backing::Shape(_, shape) => ids
                 .iter()
-                .map(|&id| pool.slot(*shape, id.index() - self.base))
+                .filter_map(|&id| self.credit_ref(id).map(|c| pool.slot(*shape, c)))
                 .collect(),
             Backing::Records(_) => ids
                 .iter()
-                .flat_map(|&id| pool.record_slots(id.index() - self.base))
+                .filter_map(|&id| self.credit_ref(id))
+                .flat_map(|c| pool.record_slots(c))
                 .collect(),
             Backing::Own(_) => unreachable!("a pinned pool's slots are its own"),
         }
@@ -311,7 +478,7 @@ impl<I: PoolId> ShapePool<I> {
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
-        let refs: Vec<u32> = match &mut self.slots {
+        let credits: Vec<u32> = match &mut self.slots {
             Backing::Own(pool) => pool
                 .acquire(STORE, 0, n as u64)
                 .ok()?
@@ -320,6 +487,11 @@ impl<I: PoolId> ShapePool<I> {
                 .collect(),
             Backing::Shape(shared, shape) => shared.lock().unwrap().take_refs(*shape, n as u64)?,
             Backing::Records(shared) => shared.lock().unwrap().take_records(n)?,
+        };
+        let refs: Vec<u32> = if let Some(vm_ids) = &mut self.vm_ids {
+            credits.into_iter().map(|c| vm_ids.mint(c)).collect()
+        } else {
+            credits
         };
         if let Some((tracker, kind)) = &self.vm {
             tracker.note_alloc(*kind, &refs);
@@ -388,30 +560,36 @@ impl<I: PoolId> ShapePool<I> {
             ids = ?ids.iter().map(|id| id.index()).collect::<Vec<_>>(),
             "pool ids given back"
         );
+        if let (Some((tracker, kind)), Some(vm_ids)) = (&self.vm, &mut self.vm_ids) {
+            let mut freed_lids = Vec::with_capacity(ids.len());
+            let mut credits = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let lid = id.index().saturating_sub(self.base);
+                match vm_ids.live.remove(&lid) {
+                    Some(Some(credit)) => {
+                        credits.push(credit);
+                        vm_ids.free_ids.push(lid);
+                        freed_lids.push(lid);
+                    }
+                    Some(None) => {
+                        vm_ids.suspended_count = vm_ids.suspended_count.saturating_sub(1);
+                        vm_ids.free_ids.push(lid);
+                        freed_lids.push(lid);
+                    }
+                    None => {}
+                }
+            }
+            if !freed_lids.is_empty() {
+                tracker.note_free(*kind, &freed_lids);
+            }
+            self.return_credits(&credits);
+            return;
+        }
+        let credits: Vec<u32> = ids.iter().map(|id| id.index() - self.base).collect();
         if let Some((tracker, kind)) = &self.vm {
-            let refs: Vec<u32> = ids.iter().map(|id| id.index() - self.base).collect();
-            tracker.note_free(*kind, &refs);
+            tracker.note_free(*kind, &credits);
         }
-        match &mut self.slots {
-            Backing::Own(pool) => {
-                let slots: Vec<Slot> = ids
-                    .iter()
-                    .map(|&id| Slot {
-                        chunk: id.index() - self.base,
-                        index: 0,
-                    })
-                    .collect();
-                pool.release(STORE, &slots, 0);
-            }
-            Backing::Shape(shared, shape) => {
-                let refs: Vec<u32> = ids.iter().map(|id| id.index() - self.base).collect();
-                shared.lock().unwrap().give_refs(*shape, &refs);
-            }
-            Backing::Records(shared) => {
-                let records: Vec<u32> = ids.iter().map(|id| id.index() - self.base).collect();
-                shared.lock().unwrap().give_records(&records);
-            }
-        }
+        self.return_credits(&credits);
     }
 
     /// One past the highest offset still out.
@@ -472,10 +650,22 @@ impl<I: PoolId> ShapePool<I> {
     /// Whether `id` is one this pool may hand out: in a shared pool's
     /// shape, any slot ref of its chunks.
     pub fn owns(&self, id: I) -> bool {
+        if let Some(vm_ids) = &self.vm_ids {
+            return id
+                .index()
+                .checked_sub(self.base)
+                .is_some_and(|rel| vm_ids.live.contains_key(&rel));
+        }
         (self.base..self.ids_end).contains(&id.index())
     }
 
     pub fn contains(&self, id: I) -> bool {
+        if let Some(vm_ids) = &self.vm_ids {
+            return id
+                .index()
+                .checked_sub(self.base)
+                .is_some_and(|rel| vm_ids.live.contains_key(&rel));
+        }
         (self.base..self.base.saturating_add(self.capacity)).contains(&id.index())
     }
 
@@ -516,7 +706,9 @@ impl<I: PoolId> ShapePool<I> {
     /// The cache entries holding a reference on `id`.
     pub fn cache_refs(&self, id: I) -> u32 {
         match &self.slots {
-            Backing::Own(pool) => pool.refs(self.slot(id)).1,
+            Backing::Own(pool) => self
+                .credit_ref(id)
+                .map_or(0, |chunk| pool.refs(Slot { chunk, index: 0 }).1),
             Backing::Shape(shared, _) | Backing::Records(shared) => {
                 let pool = shared.lock().unwrap();
                 self.shared_slots(&pool, &[id])
@@ -965,5 +1157,85 @@ mod seats_tests {
                 && message.contains("without state slots"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn vm_suspend_alloc_beyond_capacity_maps_credits_safely() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::store::kv::page_table::PhysicalKvPageId;
+        use crate::store::shared::SharedPool;
+        use crate::store::vm::{VmKind, VmTracker};
+        use ::engine::chunk::{
+            ChunkFacts, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
+        };
+
+        let facts = ChunkFacts {
+            chunk_bytes: 4096,
+            total_chunks: 4,
+            segment_chunks: 1,
+            segments: SegmentFacts {
+                committed: 4,
+                max: 4,
+                ..SegmentFacts::default()
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![SlotShape {
+                id: ShapeId(1),
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                slot_bytes: 1024,
+                slots_per_chunk: 4,
+                sets_per_working_set: 1,
+                rows: vec![],
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            ..ChunkFacts::default()
+        };
+        let shared = Arc::new(Mutex::new(
+            SharedPool::new(&facts, 256).expect("shared pool"),
+        ));
+        let list = shared.lock().unwrap().list().expect("list shape");
+        let mut pool: super::ShapePool<PhysicalKvPageId> = super::ShapePool::shared(&shared, list);
+        let tracker = Arc::new(VmTracker::new(16));
+        pool.attach_vm(Arc::clone(&tracker), VmKind::Page(::engine::wire::PageKind::Kv));
+
+        // Fill all 12 device slots (3 non-reserved chunks * 4 slots/chunk).
+        let first = pool.try_alloc_n(12).expect("initial 12 slots");
+        assert!(pool.try_alloc_n(1).is_none());
+
+        // Suspend all 12 logical pages (releases device credits back to SharedPool).
+        let unpinned = pool.vm_suspend(&first);
+        assert_eq!(unpinned.len(), 12);
+        assert_eq!(pool.vm_suspended_count(), 12);
+        for &id in &first {
+            assert_eq!(pool.credit_ref(id), None);
+            assert!(pool.slot_refs(id).is_empty());
+        }
+
+        // Allocate 12 more pages: logical IDs now exceed physical pool capacity (12..24),
+        // yet credit_ref and slot_refs must map to valid SharedPool credit refs (< 16).
+        let second = pool.try_alloc_n(12).expect("second 12 slots after suspend");
+        assert!(second.iter().any(|id| id.0 >= 16));
+        let sp = shared.lock().unwrap();
+        for &id in &second {
+            let credit = pool.credit_ref(id).expect("resident page has credit");
+            let slot = sp.slot(list.pool, credit);
+            assert!(sp.pool().physical(slot.chunk).is_some());
+        }
+        drop(sp);
+        for &id in &second {
+            let refs = pool.slot_refs(id);
+            assert_eq!(refs.len(), 1);
+            assert!(refs[0].1[0] < 16);
+        }
     }
 }

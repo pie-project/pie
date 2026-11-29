@@ -2345,6 +2345,9 @@ impl Lane {
                             crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
                                 .map(|_| ())
                         }
+                        PoolOp::PinVm(ops) => {
+                            crate::store::vm::apply_vm_pins(engine_idx, engine.as_mut(), ops)
+                        }
                     }
                     .map_err(anyhow::Error::from)
                 });
