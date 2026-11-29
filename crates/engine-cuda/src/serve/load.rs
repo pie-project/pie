@@ -232,10 +232,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         poem_compiler::fuse::flags::on(&chip, &crate::catalog())
     };
     if !no_kernels && !boot.knobs.diagnostics.fuse_chains {
-        // Keep single-op pure-math leaf lowerings so `fuse-chains=off` with
-        // `synth_regions=false` executes without multi-op fusion chains.
+        // Keep single-op pure-math leaf lowerings (both unconditional `Pre`
+        // leaves such as `gate_sigmoid_mul`/`hc_*`/`modulate` and `PostChain`
+        // leaves) so `fuse-chains=off` with `synth_regions=false` executes
+        // without multi-op fusion chains.
         catalog = catalog.filtered(|spec| {
-            spec.stage == poem_ir::KernelStage::PostChain && (spec.unconditional || !spec.may_decline)
+            spec.unconditional
+                || (spec.stage == poem_ir::KernelStage::PostChain && !spec.may_decline)
         });
     }
     #[cfg(feature = "rocm")]
@@ -296,38 +299,87 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     profile.synth_anchors = false;
     #[cfg(not(feature = "rocm"))]
-    if !profile.synth_regions {
+    {
+        let allow_optional_post_anchor = !profile.synth_regions;
         boot.trace = poem_compiler::fuse::select::annotate_specs_where(
             boot.trace.clone(),
             &catalog,
-            |spec| spec.stage == poem_ir::KernelStage::PostAnchor,
+            |spec| {
+                spec.stage == poem_ir::KernelStage::PostAnchor
+                    && (spec.unconditional || allow_optional_post_anchor)
+            },
             &locked_benefits,
         );
     }
     // `compiler.synth_regions`: each chain of elementwise and row ops the row
     // skeleton serves annotated as one `Binding::SynthRegion` cover while
     // keeping every primitive op intact in `trace.nodes`.
-    let regions = if profile.synth_regions {
-        let (annotated, regions) = poem_compiler::fuse::cover::annotate_chains(
-            boot.trace.clone(),
-            &crate::synth::serves_region,
-        );
+    // In normal mode (`!no_kernels`), first annotate vectorized `row_skeleton`
+    // regions (`width <= MAX_WIDTH`, multiple of 8), drop any 1:1 standalone
+    // `SynthRegion` that matches an unconditional `PostChain` hand leaf kernel
+    // verbatim (avoiding extra JIT compiles and matching `main`'s hand-tuned
+    // standalone `rmsnorm`/`residual_add`/`glu`), let `PostChain` hand leaf
+    // kernels claim those spans, and finally allow the Universal Loop Floor
+    // (`serves_region`) to cover any remaining uncovered pure-math ops.
+    let mut regions = if profile.synth_regions {
+        let (mut annotated, regions) = if no_kernels {
+            poem_compiler::fuse::cover::annotate_chains(
+                boot.trace.clone(),
+                &crate::synth::serves_region,
+            )
+        } else {
+            poem_compiler::fuse::cover::annotate_chains(
+                boot.trace.clone(),
+                &crate::synth::serves_region_fast,
+            )
+        };
+        if !no_kernels {
+            let probe = poem_compiler::fuse::select::annotate_specs_where(
+                boot.trace.clone(),
+                &catalog,
+                |spec| spec.stage == poem_ir::KernelStage::PostChain && spec.unconditional,
+                &locked_benefits,
+            );
+            let leaf_spans: std::collections::BTreeSet<(u32, u32)> = probe
+                .covers
+                .iter()
+                .filter(|c| !boot.trace.covers.iter().any(|old| old.span == c.span))
+                .map(|c| (c.span.start, c.span.end))
+                .collect();
+            if !leaf_spans.is_empty() {
+                annotated.covers.retain(|c| {
+                    let is_synth = c
+                        .candidates
+                        .iter()
+                        .all(|cand| matches!(cand.binding, poem_ir::Binding::SynthRegion(_)));
+                    !(is_synth && leaf_spans.contains(&(c.span.start, c.span.end)))
+                });
+            }
+        }
         boot.trace = annotated;
-        profile.synth_regions = false;
         regions
     } else {
         std::collections::BTreeMap::new()
     };
     // Attach post-chain leaf algebraic fallbacks AFTER synth_anchors and
-    // synth_regions so larger synthesized regions/epilogues claim them first
-    // while every remaining standalone op gets an Unconditional fast kernel
-    // with 0 B F32 intermediates.
+    // vectorized synth_regions so larger synthesized regions/epilogues claim
+    // them first while every remaining standalone op gets an Unconditional
+    // fast kernel with 0 B F32 intermediates.
     boot.trace = poem_compiler::fuse::select::annotate_specs_where(
         boot.trace.clone(),
         &catalog,
         |spec| spec.stage == poem_ir::KernelStage::PostChain,
         &locked_benefits,
     );
+    if profile.synth_regions && !no_kernels {
+        let (annotated, extra) = poem_compiler::fuse::cover::annotate_chains(
+            boot.trace.clone(),
+            &crate::synth::serves_region,
+        );
+        boot.trace = annotated;
+        regions.extend(extra);
+    }
+    profile.synth_regions = false;
     let specs = catalog.specs;
     let packs = crate::plugins::LoadedPacks::load(&device, &boot.trace, &catalog.patterns, &specs)?;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).

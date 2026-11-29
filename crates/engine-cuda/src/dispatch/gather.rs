@@ -407,12 +407,14 @@ impl Run<'_> {
                     ),
                 )
             }
-            Gather::Rows { x, rows, y } => gather::gather_rows(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*rows),
-                &mut self.tensor(*y),
-            ),
+            Gather::Rows { x, rows, y } => {
+                let wide = if self.lane_shaped(*x) {
+                    self.fire_wide(*x)
+                } else {
+                    self.tensor(*x)
+                };
+                gather::gather_rows(self.ctx(), wide, self.tensor(*rows), &mut self.tensor(*y))
+            }
             Gather::Select {
                 table,
                 layer,

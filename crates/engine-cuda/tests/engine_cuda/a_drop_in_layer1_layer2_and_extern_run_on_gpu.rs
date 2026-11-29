@@ -516,7 +516,18 @@ static const PieKernelVtable BAD_VT = {
     NULL
 };
 
+static const PieKernelVtable BAD_ABI_VT = {
+    99u,
+    (uint32_t)sizeof(PieKernelVtable),
+    "bad_abi_plugin",
+    NULL,
+    NULL,
+    bad_enqueue,
+    NULL
+};
+
 const PieKernelVtable* pie_kernel_bad(void) { return &BAD_VT; }
+const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
 "#,
     )
     .expect("write bad_plugin.c");
@@ -608,6 +619,23 @@ const PieKernelVtable* pie_kernel_bad(void) { return &BAD_VT; }
     assert!(
         msg.contains("capture-policing gate REJECTED"),
         "expected capture-policing rejection, got: {msg}"
+    );
+
+    // ABI-mismatched `.so` (`abi_version = 99`) MUST be refused by name!
+    let mut bad_abi_spec = poem_ir::KernelSpec::builtin("cuda", "acme.so_test", "");
+    bad_abi_spec.may_decline = false;
+    bad_abi_spec.impl_ = poem_ir::KernelImpl::SoPlugin {
+        library: bad_so.to_string_lossy().into_owned(),
+        entry: "pie_kernel_bad_abi".into(),
+        scratch: Default::default(),
+    };
+    let abi_err = engine_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_abi_spec])
+        .err()
+        .expect("ABI-mismatched .so MUST be refused by name!");
+    let abi_msg = abi_err.to_string();
+    assert!(
+        abi_msg.contains("ABI version mismatch") && abi_msg.contains("99"),
+        "expected ABI mismatch refusal naming version 99, got: {abi_msg}"
     );
 }
 

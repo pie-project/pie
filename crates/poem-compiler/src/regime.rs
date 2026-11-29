@@ -246,24 +246,44 @@ pub fn desugar_regime_splits(
     let old_nodes = std::mem::take(&mut trace.nodes);
     let mut old_to_new: Vec<std::ops::Range<u32>> = Vec::with_capacity(old_nodes.len());
 
-    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split) must
-    // remain unsplit so `ScoreCapture` reads a single `Def::Op` plan.
-    let score_capture_plans: BTreeSet<ValueId> = old_nodes
+    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split) or
+    // wide-head MLA `Attn::Paged` (`lse: Some(_)` + `head_dim > 256`, which
+    // fuses into `fused.pool_attention` / `fused.lse_sink` and runs prefill
+    // plans across both decode and prefill) must remain unsplit.
+    let is_unsplit_mla_lse = |op: &poem_ir::Operation| {
+        matches!(
+            op,
+            poem_ir::Operation::Attn(
+                poem_ir::Attn::Paged {
+                    lse: Some(_),
+                    head_dim,
+                    ..
+                } | poem_ir::Attn::Sink { head_dim, .. }
+            ) if *head_dim > 256
+        )
+    };
+    let unsplit_plans: BTreeSet<ValueId> = old_nodes
         .iter()
         .filter_map(|n| match &n.op {
             poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { plan, .. }) => Some(*plan),
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { plan, .. })
+                if is_unsplit_mla_lse(&n.op) =>
+            {
+                Some(*plan)
+            }
             _ => None,
         })
         .collect();
 
     for mut node in old_nodes {
         let start = new_nodes.len() as u32;
-        let skip_score_plan = matches!(
-            &node.op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. })
-                if score_capture_plans.contains(plan)
-        );
-        let Some(split) = (!skip_score_plan)
+        let skip_unsplit = is_unsplit_mla_lse(&node.op)
+            || matches!(
+                &node.op,
+                poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. })
+                    if unsplit_plans.contains(plan)
+            );
+        let Some(split) = (!skip_unsplit)
             .then(|| split_by_op.get(node.op.name()).copied())
             .flatten()
         else {

@@ -210,7 +210,8 @@ mod tests {
             matches!(&t.values[v.0 as usize].ty,
                 Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(n)) if n % 8 != 0))
         };
-        let live_catalog = poem_compiler::kernels::builtin_catalog("cuda");
+        let live_catalog = poem_compiler::kernels::builtin_catalog("cuda")
+            .for_stage(poem_ir::KernelStage::Pre);
         let retired: Vec<(&str, poem_compiler::fuse::select::CompiledCatalog)> =
             super::retired_forms()
                 .iter()

@@ -304,15 +304,37 @@ pub(crate) fn decoding_of(landing: &[Vec<poem_ir::Request>]) -> poem_ir::ClassSe
 
 #[must_use]
 pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<bool> {
+    // Nodes unconditionally covered by a `SynthRegion` (row_skeleton /
+    // universal_row_skeleton) or an unconditional `Spec` cover (hand-written
+    // staged elementwise/norm/glu kernels) always read `ctx.stage()` at
+    // dispatch time, even when their underlying primitive nodes include
+    // `elemwise.cast`/`fill`/`unary`/`reduce` whose standalone kernels do not.
+    let mut covered_shifting = vec![false; trace.nodes.len()];
+    for cover in &trace.covers {
+        let shifts = cover.candidates.iter().any(|cand| {
+            matches!(cand.binding, poem_ir::Binding::SynthRegion(_))
+                || (matches!(cand.binding, poem_ir::Binding::Pack(_))
+                    && !cand.may_decline
+                    && cand.mode != poem_ir::ExecCapability::EagerOnly)
+        });
+        if shifts {
+            for ni in cover.span.clone() {
+                if let Some(slot) = covered_shifting.get_mut(ni as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     compiled
         .template()
         .iter()
         .map(|region| {
             region.nodes.clone().all(|node| {
-                trace.nodes.get(node as usize).is_some_and(|node| {
-                    let name = poem_ir::Operands::name(&node.op);
-                    crate::shifted(&node.op) || crate::PLANNED.contains(&name)
-                })
+                covered_shifting.get(node as usize).copied().unwrap_or(false)
+                    || trace.nodes.get(node as usize).is_some_and(|node| {
+                        let name = poem_ir::Operands::name(&node.op);
+                        crate::shifted(&node.op) || crate::PLANNED.contains(&name)
+                    })
             })
         })
         .collect()

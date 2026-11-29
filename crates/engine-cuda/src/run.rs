@@ -3141,18 +3141,22 @@ impl<'c> Run<'c> {
             let unstamped = !kernels_cuda::attn::fa2::DECODE_GROUPS.contains(&group);
             let wide = (from > 0 && group >= from) || unstamped;
             if wide {
+                // `fa2::decode` cannot execute an unstamped GQA group at all,
+                // so unstamped groups must fall back to prefill even with LSE.
                 let lse_ok = !has_lse
+                    || unstamped
                     || (tuning.decode_grouped_prefill_lse()
                         && (window.is_none() || tuning.decode_grouped_prefill_window()));
                 let left = window.map_or(-1, |w| i32::try_from(w).unwrap_or(i32::MAX) - 1);
-                let clustered = kernels_cuda::attn::decode_gqa::Gate::of(tuning).ranks(
-                    shape.head_dim,
-                    group,
-                    1,
-                    shape.num_kv_heads,
-                    left,
-                    u32::MAX,
-                ) > 0;
+                let clustered = !has_lse
+                    && kernels_cuda::attn::decode_gqa::Gate::of(tuning).ranks(
+                        shape.head_dim,
+                        group,
+                        1,
+                        shape.num_kv_heads,
+                        left,
+                        u32::MAX,
+                    ) > 0;
                 if lse_ok && !clustered {
                     return false;
                 }

@@ -1760,8 +1760,12 @@ impl Run<'_> {
             }
             "fused.modulate" => {
                 let x_t = self.tensor(call.req_in(0));
-                let m_t = self.tensor(call.req_in(1));
                 let lanes_t = call.opt_in(2).map(|l| self.tensor(l));
+                let m_t = if lanes_t.is_some() {
+                    self.fire_wide(call.req_in(1))
+                } else {
+                    self.tensor(call.req_in(1))
+                };
                 let mut y_t = self.tensor(call.req_out(0));
                 match call.attr(0).as_str() {
                     "scale_shift" => kernels_cuda::elemwise::modulate::scale_shift(

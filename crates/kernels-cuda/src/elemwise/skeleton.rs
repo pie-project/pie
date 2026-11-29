@@ -191,6 +191,20 @@ impl Plane {
         }
     }
 
+    /// Scales `row_stride` by `fan` for `TokensTimes(fan)` planes so that one
+    /// token row spans `fan` consecutive expert/slot sub-rows, matching
+    /// `parts = fan * head_parts` under a staged token window (`win[0]`).
+    #[must_use]
+    pub const fn with_fan(self, fan: u32) -> Self {
+        if fan <= 1 || self.row_stride == 0 {
+            return self;
+        }
+        Self {
+            row_stride: self.row_stride.saturating_mul(fan as i64),
+            ..self
+        }
+    }
+
     /// The plane read through `ids` (an i32 a row): row `r` reads the plane's
     /// row `ids[r]`.
     #[must_use]

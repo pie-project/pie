@@ -23,6 +23,15 @@ for sym, form, uncond, no_alias in [
     ("fused.res_blend_rmsnorm", "", False, False),
     ("fused.hc_fold_pre", "", False, False),
     ("fused.hc_pre", "", False, False),
+    ("fused.hc_gates", "", True, False),
+    ("fused.hc_collapse", "", True, False),
+    ("fused.hc_fold", "", True, False),
+    ("fused.hc_rmsnorm_f32", "", True, False),
+    ("fused.hc_mix", "", True, False),
+    ("fused.hc_inject", "", True, False),
+    ("fused.gate_sigmoid_mul", "", True, False),
+    ("fused.modulate", "", True, False),
+    ("fused.moe_bias_sum", "", True, False),
     ("fused.mla_latents_rope", "", False, False),
     ("fused.mla_latents", "", False, False),
     ("fused.merge_lse", "", False, False),
@@ -51,6 +60,18 @@ optim(
     inplace = {"y_out": "y"},
 )
 
+# Standalone unpacked GLU runs after `annotate_anchors` (so packed `[gate|up]`
+# matmuls still fuse into contraction epilogues) and before `annotate_chains`
+# (so unpacked SwiGLU/GeGLU uses the vectorized hand kernel rather than a
+# synthesized `expf` region, matching `main` where `Linear::Glu` was not in
+# `chain::lowers`). Under `--no-kernels`, `poem-loop` still synthesizes it.
+optim(
+    symbol = "fused.glu",
+    target = TARGET,
+    stage = "post_anchor",
+    unconditional = True,
+)
+
 # Stage "post_chain": leaf algebraic fallbacks + non-GLU `matmul_split_rows`.
 # Runs after `annotate_anchors` and `annotate_chains` so synthesized contraction
 # epilogues and row chains claim fused regions first while standalone ops get
@@ -66,23 +87,13 @@ optim(
 for sym, inplace in [
     ("fused.residual_add", {"y_out": "y"}),
     ("fused.softcap", None),
-    ("fused.hc_mix", None),
-    ("fused.hc_inject", None),
     ("fused.clamp", None),
     ("fused.standardize", None),
     ("fused.snake", None),
     ("fused.ple_gate", None),
-    ("fused.hc_rmsnorm_f32", None),
-    ("fused.hc_gates", None),
-    ("fused.hc_collapse", None),
-    ("fused.hc_fold", None),
-    ("fused.gate_sigmoid_mul", None),
     ("fused.relu2", None),
     ("fused.moe_sigmoid_gate_add", None),
-    ("fused.modulate", None),
-    ("fused.moe_bias_sum", None),
     ("fused.add_bias", None),
-    ("fused.glu", None),
     ("fused.layernorm", None),
     ("fused.rmsnorm_gated", None),
     ("fused.norm_gate", None),

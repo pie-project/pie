@@ -69,6 +69,24 @@ pub fn annotate_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64
     })
 }
 
+/// Whether this backend's vectorized row skeleton (`width <= MAX_WIDTH` and
+/// whole vectors of 8) serves `region`: preferred over `PostChain` hand leaf
+/// kernels because it fuses multi-op chains at full vectorized bandwidth,
+/// while letting wide standalone ops (e.g. `13824`-wide `SwiGLU` or
+/// `262144`-wide `Softcap`) fall through to their vectorized `PostChain`
+/// hand kernels rather than the scalar Universal Loop Floor.
+#[must_use]
+pub fn serves_region_fast(
+    region: &Region,
+    ins: &[poem_compiler::fuse::chain::In],
+    outs: &[poem_compiler::fuse::chain::Out],
+) -> bool {
+    region.width > 0
+        && region.width <= kernels_cuda::synth::MAX_WIDTH
+        && region.width.is_multiple_of(8)
+        && serves_region(region, ins, outs)
+}
+
 /// Whether this backend's row kernels serve `region` over a chain's planes
 /// as it stores them (`chain::fold`'s `serves`): the row skeleton's own
 /// contract ([`kernels_cuda::synth::supports`]).

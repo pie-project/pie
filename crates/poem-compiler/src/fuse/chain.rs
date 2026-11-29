@@ -132,21 +132,18 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
         // The run from `at`: each op that joins it, up to the first op that
         // reads what it computes and does not join it.
         let mut run = vec![at];
-        let mut next = at + 1;
-        while next < count && next <= at + REACH && run.len() < MAX_CHAIN {
-            if !taken[next as usize] && joins(trace, &run, next, row) {
-                // Pull in any untaken same-row/same-guard producer of `next`
-                // sitting between `at` and `next` (e.g. the sibling `Cast(y)`
-                // beside `Cast(x)` feeding `Binary(Add)` in pure-math
-                // `residual_add`), so multi-input pointwise ops fuse into one
-                // region instead of stranding a 1-op sibling `Cast`.
-                let mut ins = Vec::new();
-                trace.nodes[next as usize].op.inputs(&mut ins);
-                let first_guard = &trace.nodes[run[0] as usize].guard;
-                for v in ins {
+        let first_guard = &trace.nodes[at as usize].guard;
+        let window_lo = at.saturating_sub(REACH);
+        let pull_producers = |seed: u32, run: &mut Vec<u32>| {
+            let mut stack = vec![seed];
+            let mut ins = Vec::new();
+            while let Some(cur) = stack.pop() {
+                ins.clear();
+                trace.nodes[cur as usize].op.inputs(&mut ins);
+                for &v in &ins {
                     if let Def::Op(src) = trace.values[v.0 as usize].def
-                        && src > at
-                        && src < next
+                        && src >= window_lo
+                        && src < seed
                         && !taken[src as usize]
                         && !run.contains(&src)
                         && run.len() + 1 < MAX_CHAIN
@@ -154,8 +151,17 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
                         && (row_of(trace, src) == Some(row) || joins_narrow(trace, src, row))
                     {
                         run.push(src);
+                        stack.push(src);
                     }
                 }
+            }
+        };
+        pull_producers(at, &mut run);
+        run.sort_unstable();
+        let mut next = at + 1;
+        while next < count && next <= at + REACH && run.len() < MAX_CHAIN {
+            if !taken[next as usize] && joins(trace, &run, next, row) {
+                pull_producers(next, &mut run);
                 run.push(next);
                 run.sort_unstable();
             } else if reads_from(trace, &run, next) {
@@ -478,6 +484,7 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
             }
             reads
         }
+        Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. }) => Vec::new(),
         _ => ins_of(op).into_iter().map(Read::plain).collect(),
     }
 }
@@ -509,13 +516,53 @@ pub(super) fn joins_narrow(trace: &Trace, node: u32, row: Rows) -> bool {
     if !lowers(op) {
         return false;
     }
+    let each_same_dim = |v: ValueId| -> bool {
+        matches!(
+            &trace.values[v.0 as usize].ty,
+            Ty::Tensor { shape, .. } if shape.first() == Some(&row.dim)
+        )
+    };
     let mut outs = Vec::new();
     op.outputs(&mut outs);
     if outs.is_empty() {
         return false;
     }
-    outs.iter().all(|&v| match form(trace, v) {
-        Some(Form::Each) => true,
+    let outs_ok = outs.iter().all(|&v| match form(trace, v) {
+        Some(Form::Each) => each_same_dim(v),
+        Some(Form::Rows { dim, width }) => {
+            dim == row.dim && width > 0 && row.width.is_multiple_of(width)
+        }
+        _ => false,
+    });
+    if !outs_ok {
+        return false;
+    }
+    // Never pull a row-reduction over a DIFFERENT width into a wider chain
+    // (a width-128 `Reduce(Row)` output is `Form::Each`, which must never
+    // execute inside a width-4096 region!).
+    if let Operation::Elemwise(Elemwise::Reduce {
+        x,
+        axis: ReduceAxis::Row,
+        ..
+    }) = op
+    {
+        return matches!(
+            form(trace, *x),
+            Some(Form::Rows { dim, width }) if dim == row.dim && width == row.width
+        );
+    }
+    if matches!(
+        op,
+        Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. })
+    ) {
+        return true;
+    }
+    let mut ins = Vec::new();
+    op.inputs(&mut ins);
+    ins.iter().all(|&v| match form(trace, v) {
+        Some(Form::Each) => each_same_dim(v),
+        Some(Form::One) => true,
+        Some(Form::Shared { width }) => width > 0 && row.width.is_multiple_of(width),
         Some(Form::Rows { dim, width }) => {
             dim == row.dim && width > 0 && row.width.is_multiple_of(width)
         }
@@ -979,7 +1026,7 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
             return None;
         }
     }
-    let row = row_of_with(trace, run[0], explicit)?;
+    let row = run.iter().find_map(|&n| row_of_with(trace, n, explicit))?;
     let row_width = u32::try_from(row.width).ok()?;
     // The region's row: a head, where every op is a head's alone (each
     // row cut into its heads, each the kernel's row), else the row.
@@ -1013,6 +1060,14 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
                 if u64::from(read.from) + u64::from(width) > whole {
                     return None;
                 }
+            } else if !read.elem
+                && let Form::Rows { width: w, .. } = form
+                && w != row.width
+            {
+                // A plain `Shape::Row` input must match the region's row width;
+                // cross-width per-head broadcasts (e.g. `128 -> 16384` in
+                // `gate_sigmoid_mul_heads`) cannot be read as a full-width row.
+                return None;
             }
             // (a table of one row read whole: the row every row reads, AttnRes's projection)
             let one_row = matches!(form, Form::Table { .. })

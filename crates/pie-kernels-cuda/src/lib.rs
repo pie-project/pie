@@ -68,9 +68,34 @@ fn view_to_tensor(v: &PieTensorView, rows_override: Option<u32>, row_offset: u32
     Some(Tensor::new(ptr, rows, v.cols, dt))
 }
 
-unsafe fn borrowed_ctx(handles: &PieBackendHandles) -> Option<Ctx> {
+enum BorrowedCtx<'a> {
+    Borrowed(&'a Ctx),
+    Owned(Box<Ctx>),
+}
+
+impl core::ops::Deref for BorrowedCtx<'_> {
+    type Target = Ctx;
+    fn deref(&self) -> &Ctx {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Owned(c) => c,
+        }
+    }
+}
+
+unsafe fn borrowed_ctx<'a>(
+    handles: &'a PieBackendHandles,
+    device_window_ptr: u64,
+) -> Option<BorrowedCtx<'a>> {
     if handles.backend_kind != PieBackendKind::Cuda as u32 || handles.stream.is_null() {
         return None;
+    }
+    if !handles.device_props.is_null() {
+        // SAFETY: `engine-cuda` passes `&kernels_cuda::Ctx` via `device_props`
+        // for the synchronous duration of `enqueue()`.
+        return Some(BorrowedCtx::Borrowed(unsafe {
+            &*handles.device_props.cast::<Ctx>()
+        }));
     }
     // SAFETY: `handles.stream` is a live CUDA stream lent for this enqueue call.
     let mut ctx = unsafe { Ctx::on(handles.stream) };
@@ -78,12 +103,27 @@ unsafe fn borrowed_ctx(handles: &PieBackendHandles) -> Option<Ctx> {
         // SAFETY: `handles.cublaslt_handle` is a live cuBLAS handle lent for this call.
         ctx = unsafe { ctx.with_cublas(handles.cublaslt_handle) };
     }
-    Some(ctx)
+    if device_window_ptr != 0 {
+        ctx.arm_stage(device_window_ptr);
+    }
+    Some(BorrowedCtx::Owned(Box::new(ctx)))
+}
+
+/// Row override for `view_to_tensor`: when a CUDA Graph stage window is armed
+/// (`device_window_ptr != 0`), preserve the tensor view's carved bucket rows
+/// (`None`) so the captured grid covers the entire bucket while `win` clamps
+/// live rows dynamically at replay time.
+const fn staged_rows(ctx: &PieEnqueueCtx) -> Option<u32> {
+    if ctx.device_window_ptr != 0 {
+        None
+    } else {
+        Some(ctx.live_rows)
+    }
 }
 
 type UnpackedCtx<'a> = (
     &'a PieEnqueueCtx,
-    Ctx,
+    BorrowedCtx<'a>,
     &'a [PieTensorView],
     &'a [PieTensorView],
     &'a [PieAttr],
@@ -100,8 +140,9 @@ unsafe fn unpack_ctx<'a>(raw: *const PieEnqueueCtx) -> Result<UnpackedCtx<'a>, P
     }
     // SAFETY: `ctx.handles` is non-null by check above.
     let handles = unsafe { &*ctx.handles };
-    // SAFETY: `handles` carries a live CUDA stream borrowed for this call.
-    let kctx = unsafe { borrowed_ctx(handles) }.ok_or(PieStatus::InvalidArg)?;
+    // SAFETY: `handles` carries a live CUDA stream (and optional `&Ctx`) lent for this call.
+    let kctx =
+        unsafe { borrowed_ctx(handles, ctx.device_window_ptr) }.ok_or(PieStatus::InvalidArg)?;
     // SAFETY: `ctx.ins` points to `ctx.n_ins` initialized tensor views.
     let ins = unsafe { slice_of(ctx.ins, ctx.n_ins) };
     // SAFETY: `ctx.outs` points to `ctx.n_outs` initialized tensor views.
@@ -124,7 +165,7 @@ unsafe extern "C" fn enqueue_rmsnorm(raw: *const PieEnqueueCtx) -> i32 {
         if ctx.live_rows == 0 {
             return PieStatus::Ok;
         }
-        let rows = Some(ctx.live_rows);
+        let rows = staged_rows(ctx);
         let (Some(x), Some(w), Some(mut y)) = (
             ins.first().and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
             ins.get(1).and_then(|v| view_to_tensor(v, None, 0)),
@@ -194,7 +235,7 @@ unsafe extern "C" fn enqueue_residual_add(raw: *const PieEnqueueCtx) -> i32 {
         if ctx.live_rows == 0 {
             return PieStatus::Ok;
         }
-        let rows = Some(ctx.live_rows);
+        let rows = staged_rows(ctx);
         let (Some(x), Some(y), Some(mut y_out)) = (
             ins.first().and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
             ins.get(1).and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
@@ -242,7 +283,7 @@ unsafe extern "C" fn enqueue_residual_add_rmsnorm(raw: *const PieEnqueueCtx) -> 
         if ctx.live_rows == 0 {
             return PieStatus::Ok;
         }
-        let rows = Some(ctx.live_rows);
+        let rows = staged_rows(ctx);
         let (Some(x), Some(y), Some(w), Some(mut y_out), Some(mut out)) = (
             ins.first().and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
             ins.get(1).and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
@@ -295,7 +336,7 @@ unsafe extern "C" fn enqueue_softcap(raw: *const PieEnqueueCtx) -> i32 {
         if ctx.live_rows == 0 {
             return PieStatus::Ok;
         }
-        let rows = Some(ctx.live_rows);
+        let rows = staged_rows(ctx);
         let (Some(x), Some(mut y)) = (
             ins.first().and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),
             outs.first().and_then(|v| view_to_tensor(v, rows, ctx.row_offset)),

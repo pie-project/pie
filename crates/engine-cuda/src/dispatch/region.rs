@@ -29,6 +29,11 @@ impl Run<'_> {
         })?;
         let landed: Vec<Tensor> = outs.iter().map(|&v| self.tensor(v)).collect();
         let rows = landed.first().map_or(0, |t| t.rows);
+        // A `TokensTimes(k)` region (e.g. MoE SwiGLU over `top_k` slots per
+        // token) has `k` rows per token; scaling `row_stride` by `fan` and
+        // multiplying `parts` by `fan` lets staged token windows (`win[0]`)
+        // cover all `win[0] * fan` rows instead of truncating at `win[0]`.
+        let fan = outs.first().map_or(1, |&v| self.plane_fan(v)).max(1);
         // A row cut into its heads: each part of it one of the kernel's rows.
         let row_width = landed.first().map_or(width, |t| t.width);
         if width == 0 || !row_width.is_multiple_of(width) {
@@ -36,10 +41,16 @@ impl Run<'_> {
                 "the region's rows are {width} wide and it lands rows {row_width} wide"
             )));
         }
+        if !rows.is_multiple_of(fan) {
+            return Err(broken(format!(
+                "the region's {rows} rows are not a multiple of its fan {fan}"
+            )));
+        }
         let mut planes = Vec::with_capacity(ins.len());
         for (k, (&v, form)) in ins.iter().zip(&forms).enumerate() {
             let t = self.tensor(v);
             let read = reads.get(k).copied().unwrap_or_default();
+            let in_fan = self.plane_fan(v).max(1);
             planes.push(match form {
                 kernels_cuda::synth::In::Shared(_) | kernels_cuda::synth::In::One(_) => {
                     Plane::shared(&t)
@@ -51,7 +62,7 @@ impl Run<'_> {
                     })?;
                     Plane::cols(&t, read.from).by(&self.tensor(*by))
                 }
-                _ if t.rows >= rows => Plane::cols(&t, read.from),
+                _ if t.rows >= rows => Plane::cols(&t, read.from).with_fan(in_fan),
                 _ => {
                     return Err(broken(format!(
                         "parameter value {} holds {} rows and the region lands {rows}",
@@ -60,7 +71,17 @@ impl Run<'_> {
                 }
             });
         }
-        let landed: Vec<Plane> = landed.iter().map(Plane::rows).collect();
-        kernel.fire_parts(self.ctx(), &planes, &landed, rows, row_width / width)
+        let landed: Vec<Plane> = landed
+            .iter()
+            .zip(outs)
+            .map(|(t, &v)| Plane::rows(t).with_fan(self.plane_fan(v).max(1)))
+            .collect();
+        kernel.fire_parts(
+            self.ctx(),
+            &planes,
+            &landed,
+            rows / fan,
+            (row_width / width).saturating_mul(fan),
+        )
     }
 }

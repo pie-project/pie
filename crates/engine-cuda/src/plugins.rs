@@ -954,7 +954,11 @@ impl LoadedPacks {
             });
         };
         let span = run.window().span();
-        let row_offset = span.row_offset;
+        // `run.tensor(*vid)` below already slices every row-shaped tensor to
+        // `span.row_offset..span.row_offset + span.rows` (while leaving weights
+        // and lane-shaped tensors unshifted). Pass `row_offset = 0` so plugins
+        // do not apply the window offset a second time!
+        let row_offset = 0;
         let live_rows = if span.rows > 0 { span.rows } else { rows };
         let bucket_rows = run.ctx().pad().bucket.max(live_rows);
 
@@ -1002,11 +1006,20 @@ impl LoadedPacks {
             nccl_comm: run.ctx().comm("so_plugin").unwrap_or(core::ptr::null_mut()),
             ..PieCommView::default()
         };
-        let handles = self.build_handles(
+        let mut handles = self.build_handles(
             run.ctx().stream(),
             blas_handle(run.ctx(), "so_plugin"),
             &raw const comm,
         );
+        // Borrow the live `kernels_cuda::Ctx` (carrying `tuning`, `stage`, `pad`,
+        // `cublas`, and device props) for the duration of this synchronous
+        // `enqueue()` call so consolidated CUDA packs honor every profile knob
+        // (e.g. `elemwise.rows_vec`, `pdl`) and staged CUDA Graph window.
+        handles.device_props = core::ptr::from_ref(run.ctx()).cast();
+        let device_window_ptr = match run.ctx().stage() {
+            kernels_cuda::ArgValue::Ptr(ptr) => ptr,
+            _ => 0,
+        };
         let ctx = PieEnqueueCtx {
             user_handle,
             ins: ins.as_ptr(),
@@ -1018,7 +1031,7 @@ impl LoadedPacks {
             bucket_rows,
             live_rows,
             row_offset,
-            device_window_ptr: 0,
+            device_window_ptr,
             ephemeral_scratch_ptr,
             ephemeral_scratch_bytes,
             zeroed_scratch_ptr,
@@ -1307,10 +1320,10 @@ fn eval_launch_arg(
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
             };
-            let t = run.tensor(vid);
-            let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
-            let row_bytes = u64::from(t.width) * bpe;
             if *offset_by_window {
+                let t = run.fire_wide(vid);
+                let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
+                let row_bytes = u64::from(t.width) * bpe;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
                 Ok((
                     ptr,
@@ -1320,6 +1333,7 @@ fn eval_launch_arg(
                     },
                 ))
             } else {
+                let t = run.tensor(vid);
                 Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
             }
         }
@@ -1330,10 +1344,10 @@ fn eval_launch_arg(
             let Some(vid) = find_out_slot(call, slots, slot) else {
                 return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
             };
-            let t = run.tensor(vid);
-            let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
-            let row_bytes = u64::from(t.width) * bpe;
             if *offset_by_window {
+                let t = run.fire_wide(vid);
+                let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
+                let row_bytes = u64::from(t.width) * bpe;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
                 Ok((
                     ptr,
@@ -1343,6 +1357,7 @@ fn eval_launch_arg(
                     },
                 ))
             } else {
+                let t = run.tensor(vid);
                 Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
             }
         }
