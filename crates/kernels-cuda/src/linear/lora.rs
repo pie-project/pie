@@ -79,23 +79,57 @@ pub fn correct(
     debug_assert_eq!(y.rows, x.rows, "a correction lands one row per input row");
     debug_assert_eq!(routes.rows, x.rows, "one adapter id per token row");
 
+    if let Some(seg) = segments
+        && seg.count == 0
+    {
+        return Ok(());
+    }
+
     let bytes = (rows as usize)
         .saturating_mul(rank as usize)
         .saturating_mul(2);
     let waist = ctx.scratch_shared(OP, WAIST, bytes)?;
     let mut projected = Tensor::new(waist as u64, rows, rank, x.dtype);
 
-    super::moe::select_gemv(
-        ctx,
-        OP,
-        x,
-        bank_a,
-        routes,
-        &mut projected,
-        super::moe::ExpertTable::RESIDENT,
-    )?;
-
     let rank_i = stated(OP, rank)?;
+    match segments {
+        None => super::moe::select_gemv(
+            ctx,
+            OP,
+            x,
+            bank_a,
+            routes,
+            &mut projected,
+            super::moe::ExpertTable::RESIDENT,
+        )?,
+        Some(seg) => {
+            let in_i = stated(OP, in_width)?;
+            let stride_a = i64::from(rank_i) * i64::from(in_i);
+            let grid_a = [
+                rank.div_ceil(BLOCK),
+                seg.max_rows.max(1),
+                seg.cap.max(seg.count).max(1),
+            ];
+            ctx.fire(
+                OP,
+                Fire::at(kernel(LORA, &format!("::pie::linear::lora_project<{t}>")))
+                    .apply(Launch::grid(grid_a, [BLOCK, 1, 1])),
+                &[
+                    routes.arg(),
+                    x.arg(),
+                    bank_a.arg(),
+                    projected.arg(),
+                    seg.list.arg(),
+                    stated(OP, seg.count)?.arg(),
+                    in_i.arg(),
+                    rank_i.arg(),
+                    stride_a.arg(),
+                    ctx.stage(),
+                ],
+            )?;
+        }
+    }
+
     let out_i = stated(OP, out_width)?;
     let stride = i64::from(out_i) * i64::from(rank_i);
     let (grid, list, segs) = match segments {

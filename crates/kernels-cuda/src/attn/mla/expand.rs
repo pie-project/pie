@@ -123,11 +123,7 @@ pub fn prefill_expanded(
         // fire to the absorbed form.
         let take = |name: &'static str, n: usize| match ctx.scratch_stream(OP, name, n) {
             Ok(ptr) => Ok(Some(ptr as u64)),
-            Err(Error::Backend { detail, .. })
-                if detail.contains("cudaErrorMemoryAllocation growing") =>
-            {
-                Ok(None)
-            }
+            Err(error) if error.is_unplaced() => Ok(None),
             Err(error) => Err(error),
         };
         let (Some(exp), Some(keys)) = (

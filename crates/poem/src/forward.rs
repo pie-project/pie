@@ -389,11 +389,12 @@ impl Input {
     }
 
     /// Whether the backend reads a router's hint of the experts the next
-    /// layer will take (to stream their weights ahead). CUDA holds every
-    /// expert resident and reads none, so a forward computes none for it.
+    /// layer will take (to stream their weights ahead). No backend consumes
+    /// `MoeRoute.hint` today (`engine-cpu` rejects `hint: Some(_)`), so this
+    /// stays `false` until Tier-2 `Def::Bank` prefetch synthesis lands (N5).
     #[must_use]
     pub fn route_hints(&self) -> bool {
-        self.rec.platform() != Platform::Cuda
+        false
     }
 
     /// Whether a decode attention takes readout rows for its queries, each

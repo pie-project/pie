@@ -125,6 +125,79 @@ fn answers(form: &Form, rank: usize) {
 }
 
 #[test]
+fn segmented_lora_skips_inactive_rows_and_empty_segments() {
+    let mut gpu = Gpu::open();
+    let form = Form {
+        dtype: Dtype::Bf16,
+        encode: to_bf16,
+        decode: from_bf16,
+        tol: 1.0 / 128.0,
+    };
+    let rank = 8usize;
+    let mut lcg = Lcg::seeded(0x10a5);
+    let (x_raw, x) = draw(&mut lcg, &form, ROWS * INPUT, 1.0);
+    let (a_raw, a) = draw(&mut lcg, &form, ADAPTERS * rank * INPUT, 0.25);
+    let (b_raw, b) = draw(&mut lcg, &form, ADAPTERS * OUT * rank, 0.25);
+    let (y_raw, y) = draw(&mut lcg, &form, ROWS * OUT, 1.0);
+
+    // Put an out-of-range adapter id on rows outside the active segments [0..2, 4..6].
+    // Before LB-4, `select_gemv` ignored `segments` and dereferenced `bank_a[999999]`.
+    let routes_with_poison: [i32; ROWS] = [2, -1, 999_999, 999_999, 1, -1, 999_999];
+    let tensor = |at: u64, rows: usize, width: usize| t(at, rows, width, form.dtype);
+    let xt = tensor(gpu.up(&x_raw), ROWS, INPUT);
+    let at = tensor(gpu.up(&a_raw), ADAPTERS, rank * INPUT);
+    let bt = tensor(gpu.up(&b_raw), ADAPTERS, OUT * rank);
+    let routes = t(gpu.up(&routes_with_poison), ROWS, 1, Dtype::I32);
+    let list = t(gpu.up(&[0i32, 2, 4, 2]), 4, 1, Dtype::I32);
+
+    // 1. Empty segments (`count = 0`) skips both launches cleanly without touching `y`.
+    let empty = Segments {
+        list,
+        count: 0,
+        cap: 2,
+        max_rows: 2,
+    };
+    let mut yt_empty = tensor(gpu.up(&y_raw), ROWS, OUT);
+    let ctx = gpu.ctx();
+    lora::correct(&ctx, xt, at, bt, routes, &mut yt_empty, Some(empty))
+        .expect("empty segments skips launches");
+    gpu.sync();
+    assert_eq!(gpu.down::<u16>(yt_empty.ptr, ROWS * OUT), y_raw);
+
+    // 2. Active segments `[0..2, 4..6]` ignore out-of-segment poisoned rows cleanly.
+    let active = Segments {
+        list,
+        count: 2,
+        cap: 2,
+        max_rows: 2,
+    };
+    let mut yt = tensor(gpu.up(&y_raw), ROWS, OUT);
+    gpu.laid(&ctx, |ctx| {
+        lora::correct(ctx, xt, at, bt, routes, &mut yt, Some(active))
+    })
+    .expect("segmented correction fires");
+    gpu.sync();
+    let got: Vec<u16> = gpu.down(yt.ptr, ROWS * OUT);
+    for row in 0..ROWS {
+        if ![0, 4].contains(&row) {
+            let span = row * OUT..(row + 1) * OUT;
+            assert_eq!(got[span.clone()], y_raw[span], "row {row} untouched");
+            continue;
+        }
+        let ad = routes_with_poison[row] as usize;
+        let down = tab(rank, |r| {
+            let exact = sum(INPUT, |i| a[(ad * rank + r) * INPUT + i] * x[row * INPUT + i]);
+            f64::from((form.decode)((form.encode)(exact as f32)))
+        });
+        for n in 0..OUT {
+            let want = y[row * OUT + n] + sum(rank, |r| b[(ad * OUT + n) * rank + r] * down[r]);
+            let have = f64::from((form.decode)(got[row * OUT + n]));
+            assert!((have - want).abs() <= 0.1, "row {row} col {n}: {have} vs {want}");
+        }
+    }
+}
+
+#[test]
 fn a_correction_answers_the_host_reference() {
     let bf16 = Form {
         dtype: Dtype::Bf16,

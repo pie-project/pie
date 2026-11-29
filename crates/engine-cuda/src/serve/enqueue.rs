@@ -843,6 +843,7 @@ impl FireCtx<'_> {
             adapter_routes: handles.adapter_routes,
             readout_rows: handles.readout_rows,
             readout_live: handles.readout_live,
+            readout_indptr: p.readout_indptr.clone(),
             patches: staged.patches.as_ref().map(|seats| seats.patches),
             patch_segments: staged.patches.as_ref().map(|seats| seats.segments),
             patch_routes: staged.patches.as_ref().map(|seats| seats.routes),

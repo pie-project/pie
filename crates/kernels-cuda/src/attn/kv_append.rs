@@ -48,8 +48,17 @@ pub(crate) fn write_kv_to_pages(
             head_dim,
         )
     } else {
-        let _ = (write_page, write_offset);
-        write_kv_quantised(ctx, op, k, v, indptr, pool, kv_heads, head_dim)
+        write_kv_quantised(
+            ctx,
+            op,
+            k,
+            v,
+            pool,
+            write_page,
+            write_offset,
+            kv_heads,
+            head_dim,
+        )
     }
 }
 
@@ -124,8 +133,9 @@ fn write_kv_quantised(
     op: &'static str,
     k: Tensor,
     v: Tensor,
-    indptr: Tensor,
     pool: &KvPool,
+    write_page: Tensor,
+    write_offset: Tensor,
     kv_heads: i32,
     head_dim: i32,
 ) -> Result<(), Error> {
@@ -134,7 +144,6 @@ fn write_kv_quantised(
         pool,
         "a quantized scheme's append, its scale planes beside,",
     )?;
-    let num_requests = lanes_of(op, indptr)?;
     let tokens = k.rows;
     let heads = kv_heads.unsigned_abs();
 
@@ -148,11 +157,9 @@ fn write_kv_quantised(
                 v.arg(),
                 pool.keys.arg(),
                 pool.values.arg(),
-                indptr.arg(),
-                pool.page_indices.arg(),
-                pool.page_indptr.arg(),
-                pool.last_page_lens.arg(),
-                num_requests.arg(),
+                write_page.arg(),
+                write_offset.arg(),
+                pool.row_valid.arg(),
                 pool.page_size.arg(),
                 kv_heads.arg(),
                 head_dim.arg(),
@@ -179,11 +186,9 @@ fn write_kv_quantised(
                     pool.values.arg(),
                     pool.key_scales.arg(),
                     pool.value_scales.arg(),
-                    indptr.arg(),
-                    pool.page_indices.arg(),
-                    pool.page_indptr.arg(),
-                    pool.last_page_lens.arg(),
-                    num_requests.arg(),
+                    write_page.arg(),
+                    write_offset.arg(),
+                    pool.row_valid.arg(),
                     pool.page_size.arg(),
                     kv_heads.arg(),
                     head_dim.arg(),
@@ -207,11 +212,9 @@ fn write_kv_quantised(
                     pool.values.arg(),
                     pool.key_scales.arg(),
                     pool.value_scales.arg(),
-                    indptr.arg(),
-                    pool.page_indices.arg(),
-                    pool.page_indptr.arg(),
-                    pool.last_page_lens.arg(),
-                    num_requests.arg(),
+                    write_page.arg(),
+                    write_offset.arg(),
+                    pool.row_valid.arg(),
                     pool.page_size.arg(),
                     kv_heads.arg(),
                     head_dim.arg(),

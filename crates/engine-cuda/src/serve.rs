@@ -1605,6 +1605,7 @@ pub struct Prepared<'a> {
     readout_rows: Vec<i32>,
     readout_first: Vec<u32>,
     readout_count: Vec<u32>,
+    readout_indptr: Vec<u32>,
     descriptor: FireDescriptor,
     patch_payload: Vec<u8>,
     voxel_tables: crate::voxels::Tables,

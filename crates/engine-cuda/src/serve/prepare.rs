@@ -752,6 +752,8 @@ impl Shell {
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];
         let mut readout_count = vec![0u32; lanes.len()];
+        let mut readout_indptr = Vec::with_capacity(lanes.len() + 1);
+        readout_indptr.push(0u32);
         {
             let mut placed: Vec<(u32, usize)> = composition
                 .lanes()
@@ -782,6 +784,7 @@ impl Shell {
                     }
                     readout_rows.push(i32::try_from(row_offset + row).unwrap_or(0));
                 }
+                readout_indptr.push(readout_rows.len() as u32);
             }
         }
         // Readout rows are gathered into the readouts-carved plane; a row or
@@ -2613,6 +2616,7 @@ impl Shell {
             readout_rows,
             readout_first,
             readout_count,
+            readout_indptr,
             descriptor,
             patch_payload,
             voxel_tables,

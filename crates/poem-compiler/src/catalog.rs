@@ -916,3 +916,40 @@ fn is_package(dir: &Path) -> bool {
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "poem"))
         })
 }
+
+#[cfg(test)]
+mod lb1_tests {
+    use super::*;
+
+    #[test]
+    fn route_hints_are_disabled_on_all_platforms_for_deepseek_and_glm5() {
+        let mut checked = 0usize;
+        for platform in [Platform::Metal, Platform::Wgpu, Platform::Xla, Platform::Cuda] {
+            for dep in deployments().filter(|d| {
+                d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
+            }) {
+                let trace = dep.trace(platform);
+                let hinted = trace
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        matches!(
+                            n.op,
+                            poem_ir::Operation::Linear(poem_ir::Linear::MoeRoute {
+                                hint: Some(_),
+                                ..
+                            })
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    hinted, 0,
+                    "{} on {platform:?} must not emit MoeRoute hints (LB-1)",
+                    dep.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8, "expected both deepseek_v4 and glm_5_next mini deployments across 4 platforms, got {checked}");
+    }
+}

@@ -174,10 +174,33 @@ impl core::fmt::Display for Fault {
 impl Fault {
     #[must_use]
     pub(crate) fn at(self, op: &'static str) -> Error {
-        Error::Backend {
-            op,
-            detail: self.to_string(),
+        let detail = self.to_string();
+        match self {
+            Self::Unplaced { .. } => Error::Unplaced { op, detail },
+            Self::Device { .. } | Self::Compile { .. } => Error::Backend { op, detail },
         }
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::Fault;
+
+    #[test]
+    fn unplaced_fault_preserves_is_unplaced_flag() {
+        let err = Fault::Unplaced {
+            name: "attn.mla.expand",
+            have: 0,
+            need: 1 << 30,
+        }
+        .at("attn.mla_expand");
+        assert!(err.is_unplaced());
+        let dev = Fault::Device {
+            call: "cudaLaunchKernel",
+            code: 2,
+        }
+        .at("attn.mla_expand");
+        assert!(!dev.is_unplaced());
     }
 }
 

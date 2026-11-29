@@ -9,6 +9,17 @@ pub enum Error {
     DtypeUnsupported { op: &'static str, dtype: Dtype },
 
     Backend { op: &'static str, detail: String },
+
+    /// A scratch slab request exceeded the pre-laid workspace (`Fault::Unplaced`),
+    /// allowing callers like expanded MLA to fall back cleanly without string matching.
+    Unplaced { op: &'static str, detail: String },
+}
+
+impl Error {
+    #[must_use]
+    pub const fn is_unplaced(&self) -> bool {
+        matches!(self, Self::Unplaced { .. })
+    }
 }
 
 impl fmt::Display for Error {
@@ -18,7 +29,9 @@ impl fmt::Display for Error {
             Self::DtypeUnsupported { op, dtype } => {
                 write!(f, "`{op}` has no {dtype:?} kernel")
             }
-            Self::Backend { op, detail } => write!(f, "`{op}` would not enqueue: {detail}"),
+            Self::Backend { op, detail } | Self::Unplaced { op, detail } => {
+                write!(f, "`{op}` would not enqueue: {detail}")
+            }
         }
     }
 }

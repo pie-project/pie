@@ -391,7 +391,7 @@ pub struct Shell {
     /// fold, after its forward, has read them, while the next fire stages.
     own_arms: u32,
     own_arm: u32,
-    landed: BTreeMap<u64, Vec<(String, Vec<f32>)>>,
+    landed: BTreeMap<u64, Vec<(String, u32, u32, Vec<f32>)>>,
     /// Steps let go before they landed ([`Shell::forget`]): their rows are
     /// dropped as they land rather than held.
     forgotten: std::collections::BTreeSet<u64>,
@@ -1457,7 +1457,9 @@ impl PreparedLoad<'_> {
         let mut readout = rungs
             .iter()
             .map(|(tokens, _)| {
-                let bytes = u64::from(rung_budget(*tokens).max_lanes) * readout_row_bytes;
+                let budget = rung_budget(*tokens);
+                let slots = u64::from(budget.max_tokens.max(budget.max_lanes));
+                let bytes = slots * readout_row_bytes;
                 (0..arms)
                     .map(|_| {
                         Ok(crate::inputs::Region::unplaced(
@@ -2592,7 +2594,7 @@ impl Shell {
         &self,
         p: &Prepared<'_>,
         row: &poem_exec::fire::LaneRow,
-    ) -> Result<Option<(String, u64, u32, u64)>> {
+    ) -> Result<Option<(String, u64, Vec<u32>, u32, u64)>> {
         let Some(out) = self.readback(row.class as usize) else {
             return Ok(None);
         };
@@ -2601,19 +2603,25 @@ impl Shell {
         }
         let (offset, width, dtype) = self.plane_row(p, out.values[0])?;
         let element = poem_compiler::arena::elem_bytes(dtype).unwrap_or(0);
-        // An output gathered at the readout rows holds the lane at its index
-        // among them; one written over every token row, at its own last row.
-        let at = if out.decl.readout {
-            p.readout_first
-                .get(row.source as usize)
-                .copied()
-                .unwrap_or(0)
+        // An output gathered at the readout rows holds the lane's requested rows
+        // contiguously starting at `readout_first[source]`; one written over every
+        // token row holds either the lane's stated `readout` offsets or its last row.
+        let source = row.source as usize;
+        let rows: Vec<u32> = if out.decl.readout {
+            let first = p.readout_first.get(source).copied().unwrap_or(0);
+            let count = p.readout_count.get(source).copied().unwrap_or(1);
+            (first..first.saturating_add(count)).collect()
+        } else if let Some(stated) = p.lanes.get(source).and_then(|l| l.readout)
+            && !stated.is_empty()
+        {
+            stated.iter().map(|&r| row.row_offset + r).collect()
         } else {
-            row.row_offset + row.rows - 1
+            vec![row.row_offset + row.rows - 1]
         };
         Ok(Some((
             out.decl.name.clone(),
-            offset + u64::from(at) * u64::from(width) * element,
+            offset,
+            rows,
             width,
             element,
         )))
@@ -2701,7 +2709,7 @@ impl Shell {
             Ok(self
                 .rows_of(&landed)?
                 .into_iter()
-                .map(|(_, row)| row)
+                .map(|(_, _, _, row)| row)
                 .collect())
         })();
         self.rows_wanted = asked;
@@ -2760,8 +2768,8 @@ impl Shell {
         self.pools.read_record(&record)
     }
 
-    /// Each lane's read-back row, by its output's name.
-    pub fn rows_of(&mut self, landed: &Landed) -> Result<Vec<(String, Vec<f32>)>> {
+    /// Each lane's read-back rows: `(output_name, row_count, width, flattened_f32s)`.
+    pub fn rows_of(&mut self, landed: &Landed) -> Result<Vec<(String, u32, u32, Vec<f32>)>> {
         self.harvest_through(landed.seq)?;
         self.landed
             .remove(&landed.seq)
@@ -2909,8 +2917,8 @@ pub struct Enqueued<'a> {
     launches: u32,
     /// Each attached instance and the step's lanes it is attached at.
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
-    /// Each lane's read-back row: its output's name, width and element bytes.
-    readbacks: Vec<Option<(String, u32, u64)>>,
+    /// Each lane's read-back rows: `(output_name, slot_start, row_count, width, element_bytes)`.
+    readbacks: Vec<Option<(String, u32, u32, u32, u64)>>,
     /// What the harvest tells the completion sink, where the engine settles
     /// inside submit.
     told: Option<Told>,
@@ -2958,7 +2966,7 @@ struct Flight {
     pending: Pending,
     /// Each attached instance and the step's lanes it is attached at.
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
-    readbacks: Vec<Option<(String, u32, u64)>>,
+    readbacks: Vec<Option<(String, u32, u32, u32, u64)>>,
     told: Option<Told>,
     beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
 }
@@ -3070,19 +3078,27 @@ impl engine::frame::Shell for Shell {
         let mut readbacks = vec![None; prepared.lanes.len()];
         if self.host_rows || self.rows_wanted {
             let seat = &self.readout[self.arena.current()][prepared.arm];
+            let mut next_slot = 0u32;
             for row in prepared.composition.lanes() {
-                let Some((name, offset, width, element)) = self.readback_row(&prepared, row)?
+                let Some((name, base_offset, indices, width, element)) =
+                    self.readback_row(&prepared, row)?
                 else {
                     continue;
                 };
-                frame.copy(
-                    self.arena.store().slab(),
-                    offset,
-                    seat.view().slab(),
-                    seat.at(u64::from(row.source) * self.readout_row_bytes),
-                    u64::from(width) * element,
-                )?;
-                readbacks[row.source as usize] = Some((name, width, element));
+                let row_bytes = u64::from(width) * element;
+                let slot_start = next_slot;
+                let count = u32::try_from(indices.len()).unwrap_or(u32::MAX);
+                for (k, at) in indices.into_iter().enumerate() {
+                    frame.copy(
+                        self.arena.store().slab(),
+                        base_offset + u64::from(at) * row_bytes,
+                        seat.view().slab(),
+                        seat.at(u64::from(slot_start + k as u32) * self.readout_row_bytes),
+                        row_bytes,
+                    )?;
+                }
+                next_slot = next_slot.saturating_add(count);
+                readbacks[row.source as usize] = Some((name, slot_start, count, width, element));
             }
         }
 

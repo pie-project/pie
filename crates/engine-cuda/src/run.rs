@@ -391,6 +391,10 @@ pub struct FireBindings {
     /// A device word: how many of `readout_rows` are live.
     pub readout_live: u64,
 
+    /// Cumulative readout-row offsets indexed by placed lane order (`lanes + 1` entries),
+    /// used to slice `Dim::Readouts` tensors over windowed lane spans.
+    pub readout_indptr: Vec<u32>,
+
     pub patches: Option<Tensor>,
     pub patch_segments: Option<Tensor>,
     pub patch_routes: Option<Tensor>,
@@ -1859,7 +1863,12 @@ impl<'c> Run<'c> {
             Dim::Tokens => row(1),
             Dim::TokensTimes(k) => row(k),
             Dim::Patches => row(1),
-            Dim::Readouts => return handle,
+            Dim::Readouts => readout_span(
+                &self.fire.readout_indptr,
+                span.lane_offset,
+                span.lanes,
+                handle.rows,
+            ),
             Dim::Lanes => return handle,
             // A capturing lane's rows are its reader's, never a carve's.
             Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages => return handle,
@@ -3098,6 +3107,25 @@ fn window_tables<'a>(
     ))
 }
 
+/// Slices a `Dim::Readouts` buffer over a windowed lane range `[lane_offset .. lane_offset + lanes]`
+/// using `readout_indptr`, returning `(row_skip, row_count)`.
+pub(crate) fn readout_span(
+    indptr: &[u32],
+    lane_offset: u32,
+    lanes: u32,
+    fallback_rows: u32,
+) -> (u32, u32) {
+    if indptr.len() < 2 {
+        return (0, fallback_rows);
+    }
+    let start = indptr.get(lane_offset as usize).copied().unwrap_or(0);
+    let end = indptr
+        .get((lane_offset + lanes) as usize)
+        .copied()
+        .unwrap_or(fallback_rows);
+    (start, end.saturating_sub(start))
+}
+
 #[cfg(test)]
 mod tests {
     /// A window's lanes the fire's kv tables do not hold fail by name; the
@@ -3114,5 +3142,15 @@ mod tests {
                 .to_string();
             assert!(why.contains("the fire's table holds"), "{why}");
         }
+    }
+
+    #[test]
+    fn readout_span_slices_heterogeneous_readout_windows() {
+        // 3 lanes requesting [2, 1, 4] readout rows -> indptr = [0, 2, 3, 7].
+        let indptr = [0u32, 2, 3, 7];
+        assert_eq!(super::readout_span(&indptr, 0, 1, 7), (0, 2));
+        assert_eq!(super::readout_span(&indptr, 1, 1, 7), (2, 1));
+        assert_eq!(super::readout_span(&indptr, 1, 2, 7), (2, 5));
+        assert_eq!(super::readout_span(&indptr, 2, 1, 7), (3, 4));
     }
 }

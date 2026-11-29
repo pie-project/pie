@@ -153,15 +153,20 @@ impl Shell {
                 }
             }
         }
-        let mut rows = vec![(String::new(), Vec::new()); flight.lanes];
+        let mut rows = vec![(String::new(), 0u32, 0u32, Vec::new()); flight.lanes];
         for (lane, read) in flight.readbacks.iter().enumerate() {
-            let Some((name, width, element)) = read else {
+            let Some((name, slot_start, count, width, element)) = read else {
                 continue;
             };
-            let mut raw = vec![0u8; *width as usize * *element as usize];
-            self.readout[self.arena.current()][flight.arm]
-                .read(lane as u64 * self.readout_row_bytes, &mut raw)?;
-            rows[lane] = (name.clone(), widen(&raw, *element as usize));
+            let row_bytes = *width as usize * *element as usize;
+            let mut raw = vec![0u8; row_bytes];
+            let mut values = Vec::with_capacity(*count as usize * *width as usize);
+            for k in 0..*count {
+                self.readout[self.arena.current()][flight.arm]
+                    .read(u64::from(*slot_start + k) * self.readout_row_bytes, &mut raw)?;
+                values.extend_from_slice(&widen(&raw, *element as usize));
+            }
+            rows[lane] = (name.clone(), *count, *width, values);
         }
         fire_trace(|| format!("readout-done seq={} rows={}", flight.seq, flight.lanes));
         self.arms.give(flight.arm);

@@ -502,7 +502,8 @@ pub fn kernel(error: kernels_cuda::Error) -> KernelError {
         kernels_cuda::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        kernels_cuda::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        kernels_cuda::Error::Backend { op, detail }
+        | kernels_cuda::Error::Unplaced { op, detail } => KernelError::Backend { op, detail },
     }
 }
 

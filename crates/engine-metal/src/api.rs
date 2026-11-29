@@ -63,7 +63,7 @@ impl DeviceBoot {
 struct PendingStep {
     readout: Vec<Readout>,
     landed: Landed,
-    rows: Option<Vec<(String, Vec<f32>)>>,
+    rows: Option<Vec<(String, u32, u32, Vec<f32>)>>,
 }
 
 pub struct Metal {
@@ -1842,17 +1842,17 @@ impl Metal {
 }
 
 fn readouts_of(step: &PendingStep) -> Vec<LaneReadout> {
-    let rows: &[(String, Vec<f32>)] = step.rows.as_deref().unwrap_or(&[]);
+    let rows: &[(String, u32, u32, Vec<f32>)] = step.rows.as_deref().unwrap_or(&[]);
     step.readout
         .iter()
         .enumerate()
         .map(|(lane, policy)| match policy {
-            Readout::None | Readout::Rows(_) => LaneReadout::default(),
-            Readout::Last => {
-                let (output, values) = rows.get(lane).cloned().unwrap_or_default();
+            Readout::None => LaneReadout::default(),
+            Readout::Last | Readout::Rows(_) => {
+                let (output, row_count, width, values) = rows.get(lane).cloned().unwrap_or_default();
                 LaneReadout {
-                    rows: 1,
-                    width: u32::try_from(values.len()).unwrap_or(u32::MAX),
+                    rows: row_count,
+                    width,
                     output,
                     values,
                     ..LaneReadout::default()
@@ -2118,5 +2118,41 @@ mod placement {
             refused.to_string().starts_with("impossible submission: "),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn readouts_of_returns_multi_row_readout_rows() {
+        let step = PendingStep {
+            readout: vec![
+                Readout::None,
+                Readout::Last,
+                Readout::Rows(vec![0, 2, 4]),
+            ],
+            landed: Landed {
+                seq: 1,
+                lanes: 3,
+                launches: 1,
+            },
+            rows: Some(vec![
+                (String::new(), 0, 0, Vec::new()),
+                ("logits".to_string(), 1, 2, vec![1.0, 2.0]),
+                (
+                    "logits".to_string(),
+                    3,
+                    2,
+                    vec![10.0, 11.0, 20.0, 21.0, 30.0, 31.0],
+                ),
+            ]),
+        };
+        let out = readouts_of(&step);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].rows, 0);
+        assert_eq!(out[1].rows, 1);
+        assert_eq!(out[1].width, 2);
+        assert_eq!(out[1].values, vec![1.0, 2.0]);
+        assert_eq!(out[2].rows, 3);
+        assert_eq!(out[2].width, 2);
+        assert_eq!(out[2].output, "logits");
+        assert_eq!(out[2].values, vec![10.0, 11.0, 20.0, 21.0, 30.0, 31.0]);
     }
 }
