@@ -5,7 +5,7 @@ load("//lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load(
     "//lib/hyper.poem",
-    "collapse",
+    "hc_collapse",
     "hc_expand",
     "hc_fold",
     "hc_gates_independent",
@@ -14,10 +14,31 @@ load(
 )
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/mtp.poem", "draft")
 load("//lib/norm.poem", "rmsnorm")
 load("//pie/codec.poem", "kept", "stacked_bank", read_weight = "weight")
 
+def draft(m, inputs, hidden, positions, logits, layer):
+    """Draft one MTP token using trunk `hidden`, `logits`, and model `layer`."""
+    mtp = m.mtp
+    drafted = inputs.on(fact.drafts())
+    hidden = hidden.on(fact.drafts())
+    positions = positions.on(fact.drafts())
+    token = ops.sampling.argmax([logits.on(fact.drafts())])
+
+    e = rmsnorm(m.embed(token), mtp.enorm, mtp.norm_eps)
+    h = rmsnorm(hidden, mtp.hnorm, mtp.norm_eps)
+    fused = residual_add(mtp.e_proj(e), mtp.h_proj(h))
+    r = layer(m, fused, drafted, positions)
+    proposal = ops.linear.lm_head(rmsnorm(r, mtp.norm, mtp.norm_eps), m.head)
+    output("mtp.logits", proposal)
+    output("mtp.drafts", ops.sampling.argmax([proposal]))
+    draft_depth(1)
+
+def collapse(streams, head, hy):
+    """Collapse `streams` back to one hidden row through `head`."""
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
+    mixed = hc_project(normed, head.dynamic, hy.streams)
+    return hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
 HY = template("hy", thinking = True)
 
 TOKENIZER = tokenizer(

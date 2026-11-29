@@ -14,8 +14,8 @@ load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm")
-load("//lib/spoken.poem", "QWEN_STOP")
 
+QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 # Qwen3-Coder: no thinking block, its calls XML.
 CODER = template("qwen3_coder")

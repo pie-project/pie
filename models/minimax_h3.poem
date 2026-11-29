@@ -2,21 +2,143 @@
 # Qwen3-VL text encoder it reads captions through; and its miniature, which
 # carries no text encoder.
 
-load(
-    "//lib/dit.poem",
-    "adaln_order",
-    "attend",
-    "biased_linear",
-    "chunks",
-    "read_biased",
-    "reordered",
-)
 load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
-load("//lib/qwen3_encoder.poem", "Qwen3Encoder", "te_read")
-load("//lib/spoken.poem", "QWEN_STOP")
 
+QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
+
+def biased_linear(in_dim, out_dim, dt, bias = True):
+    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
+    s = struct(
+        w = linear(in_dim, out_dim, dt),
+        bias = weight([out_dim]) if bias else None,
+    )
+
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else add_bias(s.bias, y)
+
+    return module(s, forward)
+def read_biased(reads, proj, stem):
+    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
+    reads.read(proj.w, stem + ".weight")
+    if proj.bias != None:
+        reads.read(proj.bias, stem + ".bias")
+def adaln_order(slices):
+    """Reorder checkpoint `(shift, scale)` adaLN pairs into `(scale, shift)`."""
+    return {
+        2: [1, 0],
+        3: [1, 0, 2],
+        6: [1, 0, 2, 4, 3, 5],
+        9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
+    }[slices]
+def reordered(e, order, width, axis = 0):
+    """Concatenate `width`-wide slices of `e` along `axis` in `order`."""
+    return concat(axis, [e.slice(axis, i * width, width) for i in order])
+def chunks(x, widths):
+    """Split `x` into consecutive column slices of `widths` (last takes remainder)."""
+    out = []
+    for width in widths[:-1]:
+        head, x = ops.gather.split_rows(x, width)
+        out.append(head)
+    out.append(x)
+    return out
+def attend(q, k, v, rows, over, head_dim, sm_scale, mask):
+    """Ragged attention over rows grouped by `rows.{perm,csr}` and `over.{perm,csr}`."""
+    o = ops.attn.ragged(
+        ops.gather.pack_rows(q, rows.perm),
+        ops.gather.pack_rows(k, over.perm),
+        ops.gather.pack_rows(v, over.perm),
+        rows.csr,
+        over.csr,
+        head_dim,
+        sm_scale,
+        mask,
+    )
+    return ops.gather.unpack_rows(o, rows.perm)
+
+def Qwen3Encoder(c, layers, dt, kv):
+    """First `layers` layers of a Qwen3 text encoder (`module(s, forward)`)."""
+    hidden, hd, inter = c.hidden, c.head_dim, c.inter
+    q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
+
+    def layer():
+        return struct(
+            attn_norm = weight([hidden]),
+            q = linear(hidden, q_w, dt),
+            k = linear(hidden, kv_w, dt),
+            v = linear(hidden, kv_w, dt),
+            o = linear(q_w, hidden, dt),
+            q_norm = weight([hd]),
+            k_norm = weight([hd]),
+            mlp_norm = weight([hidden]),
+            gate = linear(hidden, inter, dt),
+            up = linear(hidden, inter, dt),
+            down = linear(inter, hidden, dt),
+            kv = state([tokens, 2, c.kv_heads, hd], kv),
+        )
+
+    s = struct(
+        hidden = hidden,
+        vocab = c.vocab,
+        q_heads = c.q_heads,
+        kv_heads = c.kv_heads,
+        head_dim = hd,
+        inter = inter,
+        theta = c.theta,
+        eps = c.eps,
+        sm_scale = f32(1.0 / f32(sqrt(hd))),
+        embed = embed(c.vocab, hidden, dt),
+        layers = [layer() for _ in range(layers)],
+    )
+
+    def forward(s, arm, tap = None):
+        plan = ops.attn.plan(arm, s.q_heads, s.kv_heads, s.head_dim, None)
+        positions = arm.positions()
+        y = s.embed(arm.tokens())
+        last = len(s.layers) - 1
+
+        def step(l, w, y):
+            pages = arm.kv(w.kv)
+            x = rmsnorm(y, w.attn_norm, s.eps)
+            q = rmsnorm_per_head(w.q(x), w.q_norm, s.head_dim, s.eps)
+            k = rmsnorm_per_head(w.k(x), w.k_norm, s.head_dim, s.eps)
+            v = w.v(x)
+            q, k = ops.elemwise.rope(q, positions, s.head_dim, s.theta, rotary.full(), k = k)
+            ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
+            o = ops.attn.paged(q, plan, pages, None, s.head_dim, s.kv_heads, s.sm_scale)
+            y = residual_add(w.o(o), y)
+            x = rmsnorm(y, w.mlp_norm, s.eps)
+            y = residual_add(
+                w.down(glu(w.gate(x), gating.swiglu(), up = w.up(x))),
+                y,
+            )
+            if tap != None:
+                tap(l, y)
+            if l == last and tap == None:
+                output("hidden", y)
+            return y
+
+        return arm.fold_layers(s.layers, y, step)
+
+    return module(s, forward)
+def te_read(reads, te, prefix):
+    """Read Qwen3 text encoder weights from `prefix`."""
+    reads.read(te.embed, prefix + "embed_tokens.weight")
+    for l, w in enumerate(te.layers):
+        n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
+        reads.read(w.attn_norm, n("input_layernorm.weight"))
+        reads.read(w.q, n("self_attn.q_proj.weight"))
+        reads.read(w.k, n("self_attn.k_proj.weight"))
+        reads.read(w.v, n("self_attn.v_proj.weight"))
+        reads.read(w.o, n("self_attn.o_proj.weight"))
+        reads.read(w.q_norm, n("self_attn.q_norm.weight"))
+        reads.read(w.k_norm, n("self_attn.k_norm.weight"))
+        reads.read(w.mlp_norm, n("post_attention_layernorm.weight"))
+        reads.read(w.gate, n("mlp.gate_proj.weight"))
+        reads.read(w.up, n("mlp.up_proj.weight"))
+        reads.read(w.down, n("mlp.down_proj.weight"))
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
 

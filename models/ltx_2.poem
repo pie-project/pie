@@ -2,16 +2,6 @@
 # encoder and its VAE decoder; and a miniature of its transformer alone.
 
 load(
-    "//lib/dit.poem",
-    "adaln_order",
-    "attend",
-    "biased_linear",
-    "chunks",
-    "embedder",
-    "read_biased",
-    "reordered",
-)
-load(
     "//lib/elemwise.poem",
     "add_bias",
     "clamp",
@@ -30,8 +20,64 @@ load(
     "rmsnorm_per_head",
     "standardize",
 )
-load("//lib/spoken.poem", "QWEN_STOP")
 
+QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
+
+def biased_linear(in_dim, out_dim, dt, bias = True):
+    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
+    s = struct(
+        w = linear(in_dim, out_dim, dt),
+        bias = weight([out_dim]) if bias else None,
+    )
+
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else add_bias(s.bias, y)
+
+    return module(s, forward)
+def embedder(in_dim, dim, dt):
+    """Two-layer timestep or caption embedder `in_dim -> dim -> dim`."""
+    return struct(
+        linear_1 = biased_linear(in_dim, dim, dt),
+        linear_2 = biased_linear(dim, dim, dt),
+    )
+def read_biased(reads, proj, stem):
+    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
+    reads.read(proj.w, stem + ".weight")
+    if proj.bias != None:
+        reads.read(proj.bias, stem + ".bias")
+def adaln_order(slices):
+    """Reorder checkpoint `(shift, scale)` adaLN pairs into `(scale, shift)`."""
+    return {
+        2: [1, 0],
+        3: [1, 0, 2],
+        6: [1, 0, 2, 4, 3, 5],
+        9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
+    }[slices]
+def reordered(e, order, width, axis = 0):
+    """Concatenate `width`-wide slices of `e` along `axis` in `order`."""
+    return concat(axis, [e.slice(axis, i * width, width) for i in order])
+def chunks(x, widths):
+    """Split `x` into consecutive column slices of `widths` (last takes remainder)."""
+    out = []
+    for width in widths[:-1]:
+        head, x = ops.gather.split_rows(x, width)
+        out.append(head)
+    out.append(x)
+    return out
+def attend(q, k, v, rows, over, head_dim, sm_scale, mask):
+    """Ragged attention over rows grouped by `rows.{perm,csr}` and `over.{perm,csr}`."""
+    o = ops.attn.ragged(
+        ops.gather.pack_rows(q, rows.perm),
+        ops.gather.pack_rows(k, over.perm),
+        ops.gather.pack_rows(v, over.perm),
+        rows.csr,
+        over.csr,
+        head_dim,
+        sm_scale,
+        mask,
+    )
+    return ops.gather.unpack_rows(o, rows.perm)
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
 

@@ -3,15 +3,131 @@
 # engines), and `kimik3`, a small fixture of its architecture (2048 wide, 64
 # experts).
 
-load("//lib/attn.poem", "mla_attend", "mla_latents", "mla_named")
-load("//lib/elemwise.poem", _res_blend = "res_blend", "residual_add")
-load("//lib/kda.poem", "KDA", "kda_conv", "kda_gate", "kda_qkv")
+load("//lib/attn.poem", "attend_mla", "mla_latents")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", _res_blend = "res_blend", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm")
-load("//lib/reads.poem", "product")
+load("//lib/norm.poem", "rmsnorm", "rmsnorm_gated_by")
+load("//lib/reads.poem", "product", "squeezed")
 load("//pie/codec.poem", read_fused = "fused")
 
+def KDA(k, hidden, weights, conv, eps, gate_floor, gate_rank = None, **extra):
+    """KDA mixer over a short causal conv and f32 delta-rule state (`module(s, forward)`)."""
+    width = k.heads * k.head_dim
+    if gate_rank == None:
+        gate = [linear(hidden, width, weights)]
+    else:
+        gate = [
+            linear(hidden, gate_rank, weights),
+            linear(gate_rank, width, weights),
+        ]
+    s = struct(
+        heads = k.heads,
+        head_dim = k.head_dim,
+        conv_kernel = k.conv_kernel,
+        norm_eps = eps,
+        gate_floor = gate_floor,
+        q = linear(hidden, width, weights),
+        k = linear(hidden, width, weights),
+        v = linear(hidden, width, weights),
+        conv = weight([3 * width, k.conv_kernel], conv),
+        f_a = linear(hidden, k.f_rank, weights),
+        f_b = linear(k.f_rank, width, weights),
+        gate = gate,
+        b = linear(hidden, k.heads, weights),
+        dt_bias = weight([k.heads, k.head_dim], dtype.f32),
+        a_log = weight([k.heads], dtype.f32),
+        o_norm = weight([k.head_dim], dtype.f32),
+        o_norm_eps = eps,
+        o_proj = linear(width, hidden, weights),
+        conv_state = state([k.conv_kernel, 3 * width], dtype.bf16),
+        delta_state = state([k.heads, k.head_dim, k.head_dim], dtype.f32),
+        **extra
+    )
+
+    def forward(s, x, inputs):
+        conv_st = inputs.state(s.conv_state)
+        delta_st = inputs.state(s.delta_state)
+        qkv = ops.gather.concat_cols([s.q(x), s.k(x), s.v(x)])
+        f = s.f_b(s.f_a(x))
+        b = s.b(x)
+        core = ops.ssm.kda(
+            ops.ssm.causal_conv1d(qkv, s.conv, conv_st, s.conv_kernel),
+            f,
+            b,
+            s.dt_bias,
+            s.a_log,
+            delta_st,
+            s.heads,
+            s.head_dim,
+            s.norm_eps,
+            s.gate_floor,
+        )
+        g = x
+        for proj in s.gate:
+            g = proj(g)
+        o = rmsnorm_gated_by(core, g, s.o_norm, s.heads, s.o_norm_eps)
+        return s.o_proj(o)
+
+    return module(s, forward)
+def kda_qkv(at):
+    """Checkpoint names for the q, k, and v projections."""
+    return [at("self_attn.{}_proj.weight".format(p)) for p in ["q", "k", "v"]]
+def kda_conv(k, at):
+    """Packed `conv` weight expression concatenated from q, k, and v conv1d weights."""
+    return concat(k.conv.cut_axis, [squeezed(at("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]])
+def kda_gate(k, at):
+    """Output gate projection(s) paired with their checkpoint names."""
+    if len(k.gate) == 1:
+        return [(k.gate[0], at("self_attn.g_proj.weight"))]
+    return [(k.gate[0], at("self_attn.g_a_proj.weight")), (k.gate[1], at("self_attn.g_b_proj.weight"))]
+
+def mla_named(a, at):
+    """`a`'s MLA weights paired with checkpoint names produced by `at`."""
+    out = [
+        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
+        (a.q_a_norm, at("self_attn.q_a_layernorm.weight")),
+        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
+        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
+        (a.kv_a_norm, at("self_attn.kv_a_layernorm.weight")),
+        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
+    ]
+    if a.gate != None:
+        out.append((a.gate, at("self_attn.g_proj.weight")))
+    out.append((a.o_proj, at("self_attn.o_proj.weight")))
+    return out
+def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = False):
+    """Absorbed MLA attention over latent `a.kv` (or `selection`), out through `a.o_proj`."""
+    def arm(qn, qp, lane_inputs, sel):
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(lane_inputs, a.heads, a.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(qn, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+        scored = attend_mla(
+            q,
+            qp,
+            lane_inputs,
+            a.kv,
+            a.heads,
+            a.kv_lora_rank,
+            a.sm_scale,
+            selection = sel,
+            prefill_only = prefill_only,
+        )
+        return ops.attn.mla_absorb_out(scored, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+
+    if selection == None and not prefill_only:
+        one = fact.single_token()
+        pre = ~one
+        o = merge([
+            arm(q_nope.on(one), q_pe.on(one), inputs.on(one), None),
+            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre), None),
+        ])
+    else:
+        o = arm(q_nope, q_pe, inputs, selection)
+    if a.gate != None:
+        o = gate_sigmoid_mul(o, a.gate(x))
+    return a.o_proj(o)
 KIMI = template("kimi")
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "[EOS]"]])
 XTML = template("kimi3")

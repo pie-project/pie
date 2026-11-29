@@ -13,8 +13,8 @@ load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "SwiGLU")
 load("//lib/norm.poem", "rmsnorm")
 load("//lib/rope.poem", "yarn")
-load("//lib/spoken.poem", "QWEN_STOP")
 
+QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
 CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
 

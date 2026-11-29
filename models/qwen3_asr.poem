@@ -5,9 +5,9 @@ load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head")
-load("//lib/spoken.poem", "QWEN_STOP")
 load("//pie/codec.poem", "mapped")
 
+QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
 CHATML = template("chatml", stop = QWEN_STOP)
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "<asr_text>"]])
 

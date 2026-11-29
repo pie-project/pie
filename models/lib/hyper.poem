@@ -1,8 +1,6 @@
-# Manifold hyper-connections (mHC): multi-stream residual mixing, folding,
-# collapse, injection, and lookahead expert route prediction — expressed purely
-# over 1:1 IR primitives.
-
-load("//lib/norm.poem", "rmsnorm")
+# Manifold hyper-connections (mHC) primitives: multi-stream residual mixing,
+# folding, collapse, and injection — expressed purely over 1:1 IR primitives
+# and shared with `kernels/patterns/hc.star`.
 
 def hc_expand(x, streams):
     """Repeats `x` across `streams` concatenated residual streams."""
@@ -168,58 +166,3 @@ def hc_inject(o, gates, streams, hyper):
     g = ops.elemwise.mul(ops.elemwise.sigmoid(ops.elemwise.mul(ops.elemwise.cast(gates, dtype.f32), inv_m)), two)
     add_term = ops.elemwise.mul(ops.elemwise.cast(o_rep, dtype.f32), g)
     return ops.elemwise.cast(ops.elemwise.add(ops.elemwise.cast(hyper, dtype.f32), add_term), hyper.dtype())
-
-def hyper(streams, norm_eps, gate_eps, alpha, sinkhorn, single_pass = False):
-    """Hyper-connection stream geometry and Sinkhorn gate constants."""
-    return struct(
-        streams = streams,
-        norm_eps = norm_eps,
-        gate_eps = gate_eps,
-        alpha = alpha,
-        sinkhorn = sinkhorn,
-        single_pass = single_pass,
-    )
-
-def mix(streams, hidden, dynamic = True):
-    """Per-sublayer mix weights over `streams` streams `hidden` wide."""
-    width = 2 * streams + streams * streams
-    return struct(
-        scale = weight([3], dtype.f32),
-        base = weight([width], dtype.f32),
-        dynamic = weight([width, streams * hidden], dtype.f32) if dynamic else None,
-    )
-
-def mixes(normed, mix, hy):
-    """Per-row mixes of `normed` streams (dynamic projection or leading slice)."""
-    if mix.dynamic != None:
-        return hc_project(normed, mix.dynamic, hy.streams)
-    head, _ = ops.gather.split_rows(normed, mix.base.shape[0])
-    return head
-
-def gate(streams, mix, hy):
-    """Sublayer input read from `streams` plus `(post, combine)` fold mixes."""
-    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
-    return hc_gates(
-        mixes(normed, mix, hy),
-        streams,
-        mix.scale,
-        mix.base,
-        hy.streams,
-        hy.gate_eps,
-        hy.alpha,
-        hy.sinkhorn,
-    )
-
-def collapse(streams, head, hy):
-    """Collapse `streams` back to one hidden row through `head`."""
-    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
-    mixed = hc_project(normed, head.dynamic, hy.streams)
-    return hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
-
-PREDICT_K = 16
-
-def predict_route(streams, hy, mix, norm, norm_eps, router, bias, experts):
-    """Predict the next MLP layer's top experts from `streams`."""
-    x, _, _ = gate(streams, mix, hy)
-    x = rmsnorm(x, norm, norm_eps)
-    return ops.linear.moe_route(router(x), experts, PREDICT_K, routing.predict(), bias = bias)[0]

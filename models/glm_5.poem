@@ -5,20 +5,81 @@
 
 load(
     "//lib/attn.poem",
+    "attend_mla",
     "index_layernorm_rope",
     "index_rope",
-    "mla_attend",
     "mla_latents",
     "mla_latents_rope",
-    "mla_named",
 )
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/mtp.poem", "draft")
 load("//lib/norm.poem", "rmsnorm")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
 
+def draft(m, inputs, hidden, positions, logits, layer):
+    """Draft one MTP token using trunk `hidden`, `logits`, and model `layer`."""
+    mtp = m.mtp
+    drafted = inputs.on(fact.drafts())
+    hidden = hidden.on(fact.drafts())
+    positions = positions.on(fact.drafts())
+    token = ops.sampling.argmax([logits.on(fact.drafts())])
+
+    e = rmsnorm(m.embed(token), mtp.enorm, mtp.norm_eps)
+    h = rmsnorm(hidden, mtp.hnorm, mtp.norm_eps)
+    fused = residual_add(mtp.e_proj(e), mtp.h_proj(h))
+    r = layer(m, fused, drafted, positions)
+    proposal = ops.linear.lm_head(rmsnorm(r, mtp.norm, mtp.norm_eps), m.head)
+    output("mtp.logits", proposal)
+    output("mtp.drafts", ops.sampling.argmax([proposal]))
+    draft_depth(1)
+
+def mla_named(a, at):
+    """`a`'s MLA weights paired with checkpoint names produced by `at`."""
+    out = [
+        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
+        (a.q_a_norm, at("self_attn.q_a_layernorm.weight")),
+        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
+        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
+        (a.kv_a_norm, at("self_attn.kv_a_layernorm.weight")),
+        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
+    ]
+    if a.gate != None:
+        out.append((a.gate, at("self_attn.g_proj.weight")))
+    out.append((a.o_proj, at("self_attn.o_proj.weight")))
+    return out
+def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = False):
+    """Absorbed MLA attention over latent `a.kv` (or `selection`), out through `a.o_proj`."""
+    def arm(qn, qp, lane_inputs, sel):
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(lane_inputs, a.heads, a.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(qn, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+        scored = attend_mla(
+            q,
+            qp,
+            lane_inputs,
+            a.kv,
+            a.heads,
+            a.kv_lora_rank,
+            a.sm_scale,
+            selection = sel,
+            prefill_only = prefill_only,
+        )
+        return ops.attn.mla_absorb_out(scored, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+
+    if selection == None and not prefill_only:
+        one = fact.single_token()
+        pre = ~one
+        o = merge([
+            arm(q_nope.on(one), q_pe.on(one), inputs.on(one), None),
+            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre), None),
+        ])
+    else:
+        o = arm(q_nope, q_pe, inputs, selection)
+    if a.gate != None:
+        o = gate_sigmoid_mul(o, a.gate(x))
+    return a.o_proj(o)
 STOP = ["<|im_end|>", "<|endoftext|>", "<|user|>", "<|assistant|>"]
 CHATML = template("chatml", thinking = True, tools = True, stop = STOP)
 TOKENIZER = tokenizer(markers = [STOP])

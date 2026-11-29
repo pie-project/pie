@@ -5,11 +5,9 @@
 # The canvas rides the language model's KV lane, so the guest states its rows
 # and every row's `positions` itself; no token grid is read.
 
-load("//lib/dit.poem", "biased_linear", "read_biased")
-load("//lib/elemwise.poem", "modulate", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "modulate", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
-load("//lib/vae.poem", "group_norm", "read_conv", "read_group_norm")
 
 STOP = ["<|endoftext|>", "</answer>"]
 LINES = template("lines", stop = STOP, bos = "<|startoftext|>", eos = "<|endoftext|>")
@@ -449,3 +447,36 @@ def image_out(arm, m):
     h = run_group_norm(x, g, m.final_layer.norm_out, True)
     v, gv = convolve(h, g, m.final_layer.conv_out)
     output("pixels", v, grid = gv)
+
+def biased_linear(in_dim, out_dim, dt, bias = True):
+    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
+    s = struct(
+        w = linear(in_dim, out_dim, dt),
+        bias = weight([out_dim]) if bias else None,
+    )
+
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else add_bias(s.bias, y)
+
+    return module(s, forward)
+def read_biased(reads, proj, stem):
+    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
+    reads.read(proj.w, stem + ".weight")
+    if proj.bias != None:
+        reads.read(proj.bias, stem + ".bias")
+
+def group_norm(c, groups = GN_GROUPS):
+    return struct(
+        weight = weight([c], dtype.f32),
+        bias = weight([c], dtype.f32),
+        groups = groups,
+    )
+def read_conv(reads, c, stem):
+    """Read convolution `c` from `stem`, transmuted to taps-major layout."""
+    name = stem + ".weight"
+    reads.read_expr(c.w, src(name).transmute(c.w.shape, stored(name)))
+    reads.read(c.bias, stem + ".bias")
+def read_group_norm(reads, n, stem):
+    reads.read(n.weight, stem + ".weight")
+    reads.read(n.bias, stem + ".bias")

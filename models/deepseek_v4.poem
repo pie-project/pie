@@ -3,20 +3,16 @@
 # miniature; V4-Pro and its five-layer, sixteen-expert miniature; and the
 # small V4 base.
 
-load("//lib/attn.poem", "merge_lse", "pool_boundaries")
+load("//lib/attn.poem", "merge_lse")
 load("//lib/elemwise.poem", "ple_gate", "residual_add")
 load(
     "//lib/hyper.poem",
-    "collapse",
-    "gate",
+    "hc_collapse",
     "hc_expand",
     "hc_fold",
     "hc_gates",
+    "hc_project",
     "hc_rmsnorm_f32",
-    "hyper",
-    "mix",
-    "mixes",
-    "predict_route",
 )
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
@@ -28,6 +24,59 @@ load(
     "rmsnorm_per_head",
 )
 
+PREDICT_K = 16
+
+def pool_boundaries(positions, row_valid, ratio):
+    """Boundary positions, requests, and RoPE positions for a `ratio`-compressed key pool."""
+    return ops.attn.pool_boundary(positions, row_valid, ratio)
+
+def hyper(streams, norm_eps, gate_eps, alpha, sinkhorn, single_pass = False):
+    """Hyper-connection stream geometry and Sinkhorn gate constants."""
+    return struct(
+        streams = streams,
+        norm_eps = norm_eps,
+        gate_eps = gate_eps,
+        alpha = alpha,
+        sinkhorn = sinkhorn,
+        single_pass = single_pass,
+    )
+def mix(streams, hidden, dynamic = True):
+    """Per-sublayer mix weights over `streams` streams `hidden` wide."""
+    width = 2 * streams + streams * streams
+    return struct(
+        scale = weight([3], dtype.f32),
+        base = weight([width], dtype.f32),
+        dynamic = weight([width, streams * hidden], dtype.f32) if dynamic else None,
+    )
+def mixes(normed, mix, hy):
+    """Per-row mixes of `normed` streams (dynamic projection or leading slice)."""
+    if mix.dynamic != None:
+        return hc_project(normed, mix.dynamic, hy.streams)
+    head, _ = ops.gather.split_rows(normed, mix.base.shape[0])
+    return head
+def gate(streams, mix, hy):
+    """Sublayer input read from `streams` plus `(post, combine)` fold mixes."""
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
+    return hc_gates(
+        mixes(normed, mix, hy),
+        streams,
+        mix.scale,
+        mix.base,
+        hy.streams,
+        hy.gate_eps,
+        hy.alpha,
+        hy.sinkhorn,
+    )
+def collapse(streams, head, hy):
+    """Collapse `streams` back to one hidden row through `head`."""
+    normed = hc_rmsnorm_f32(streams, hy.norm_eps)
+    mixed = hc_project(normed, head.dynamic, hy.streams)
+    return hc_collapse(mixed, streams, head.scale, head.base, hy.streams, hy.gate_eps)
+def predict_route(streams, hy, mix, norm, norm_eps, router, bias, experts):
+    """Predict the next MLP layer's top experts from `streams`."""
+    x, _, _ = gate(streams, mix, hy)
+    x = rmsnorm(x, norm, norm_eps)
+    return ops.linear.moe_route(router(x), experts, PREDICT_K, routing.predict(), bias = bias)[0]
 def held(kv):
     """What a deployment's kv keeps DeepSeek's rows as: the window's, the
     pools' entries and the index keys. An e4m3 kv keeps V4's rows
