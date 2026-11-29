@@ -3139,7 +3139,7 @@ impl Shell {
         // Where the record stands: the stated frozen length, or past it
         // where this engine's last fold of the record froze more than
         // the runtime has yet been told.
-        let held_key = record.first().copied().filter(|_| !self.warming);
+        let held_key = record.first().copied();
         if fresh && let Some(key) = held_key {
             self.frozen_ahead.remove(&key);
         }

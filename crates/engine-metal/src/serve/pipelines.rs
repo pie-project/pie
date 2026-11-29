@@ -482,7 +482,7 @@ impl Shell {
                 // Each dropped fire's command buffer goes back with its own
                 // pool: left to the thread's, a walk of more fires than the
                 // queue holds command buffers blocks making the next one.
-                pooled(|| -> Result<()> {
+                let fired = pooled(|| -> Result<()> {
                     let prepared = FrameShell::prepare(
                         self,
                         StepView {
@@ -501,7 +501,11 @@ impl Shell {
                         drop(self.walk(&prepared, Form::DryAlone)?);
                     }
                     Ok(())
-                })?;
+                });
+                // Every fire seats the same synthetic record: none may
+                // inherit the last one's fold, as no runtime record does.
+                self.frozen_ahead.clear();
+                fired?;
                 fires += 1;
             }
             Ok(fires)
