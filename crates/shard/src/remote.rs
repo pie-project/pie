@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -35,7 +35,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+const LARGE_TX_GRACE_THRESHOLD: usize = 64 * 1024;
+const LARGE_TX_FLOOR_BYTES_PER_SEC: usize = 128 * 1024;
+const LARGE_TX_MAX_GRACE_SECS: u64 = 60;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+fn heartbeat_timeout_for_tx_bytes(tx_bytes: usize) -> Duration {
+    if tx_bytes <= LARGE_TX_GRACE_THRESHOLD {
+        return HEARTBEAT_TIMEOUT;
+    }
+    let extra_secs = ((tx_bytes / LARGE_TX_FLOOR_BYTES_PER_SEC) as u64).clamp(1, LARGE_TX_MAX_GRACE_SECS);
+    HEARTBEAT_TIMEOUT + Duration::from_secs(extra_secs)
+}
 
 const TAG_SYNC_REQ: u8 = 0x01;
 const TAG_SYNC_FIRE: u8 = 0x02;
@@ -224,6 +235,31 @@ async fn write_tagged_frame<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, tag: u8
     w.flush().await
 }
 
+async fn write_tagged_frame_timed<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    tag: u8,
+    payload: &[u8],
+    chunk_timeout: Duration,
+) -> io::Result<()> {
+    let total = payload.len().checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+    let len = u32::try_from(total).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32"))?;
+    let mut hdr = [0u8; 5];
+    hdr[..4].copy_from_slice(&len.to_le_bytes());
+    hdr[4] = tag;
+    tokio::time::timeout(chunk_timeout, w.write_all(&hdr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "frame header write timed out"))??;
+    for chunk in payload.chunks(64 * 1024) {
+        tokio::time::timeout(chunk_timeout, w.write_all(chunk))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "frame payload write timed out"))??;
+    }
+    tokio::time::timeout(chunk_timeout, w.flush())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "frame flush timed out"))??;
+    Ok(())
+}
+
 async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr).await?;
@@ -258,7 +294,13 @@ async fn timed_io<T>(dur: Duration, label: &str, fut: impl std::future::Future<O
 
 // --- RemoteClient ---
 
-enum ClientOutMsg { Frame { tag: u8, payload: Vec<u8> }, Shutdown }
+enum ClientOutMsg { Frame { tag: u8, payload: Vec<u8> }, Ping, Shutdown }
+enum ClientWriteEv { PingFlushed, Failed(String) }
+enum PingState {
+    Idle,
+    Queued,
+    AwaitingPong { sent_at: tokio::time::Instant, timeout: Duration },
+}
 enum ClientInReply { Sync(Vec<u8>), Fire(Vec<u8>), Disconnected(String) }
 
 pub(crate) struct RemoteClient {
@@ -327,10 +369,26 @@ impl RemoteClient {
             };
             let _ = init_tx.send(Ok((backend_kind, proto)));
             let (mut rd, mut wr) = tokio::io::split(tls);
+            let tx_bytes_since_rx = Arc::new(AtomicUsize::new(0));
+            let tx_bytes_wr = Arc::clone(&tx_bytes_since_rx);
+            let (write_ev_tx, mut write_ev_rx) = tokio_mpsc::unbounded_channel::<ClientWriteEv>();
             let mut write_task = tokio::spawn(async move {
                 while let Some(msg) = out_rx.recv().await {
                     match msg {
-                        ClientOutMsg::Frame { tag, payload } => if write_tagged_frame(&mut wr, tag, &payload).await.is_err() { break; },
+                        ClientOutMsg::Frame { tag, payload } => {
+                            tx_bytes_wr.fetch_add(payload.len(), Ordering::Relaxed);
+                            if let Err(e) = write_tagged_frame_timed(&mut wr, tag, &payload, HEARTBEAT_TIMEOUT).await {
+                                let _ = write_ev_tx.send(ClientWriteEv::Failed(e.to_string()));
+                                break;
+                            }
+                        }
+                        ClientOutMsg::Ping => {
+                            if let Err(e) = write_tagged_frame_timed(&mut wr, TAG_PING, &[], HEARTBEAT_TIMEOUT).await {
+                                let _ = write_ev_tx.send(ClientWriteEv::Failed(e.to_string()));
+                                break;
+                            }
+                            let _ = write_ev_tx.send(ClientWriteEv::PingFlushed);
+                        }
                         ClientOutMsg::Shutdown => { let _ = write_tagged_frame(&mut wr, TAG_SHUTDOWN, &[]).await; let _ = wr.shutdown().await; break; }
                     }
                 }
@@ -347,7 +405,7 @@ impl RemoteClient {
             let mut hb_tick = tokio::time::interval(Duration::from_secs(1));
             hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_rx = tokio::time::Instant::now();
-            let mut ping_sent: Option<tokio::time::Instant> = None;
+            let mut ping_state = PingState::Idle;
             loop {
                 tokio::select! {
                     biased;
@@ -355,21 +413,25 @@ impl RemoteClient {
                     frame = in_rx.recv() => match frame {
                         Some(Ok((TAG_PONG, _))) => {
                             last_rx = tokio::time::Instant::now();
-                            ping_sent = None;
+                            ping_state = PingState::Idle;
+                            tx_bytes_since_rx.store(0, Ordering::Relaxed);
                         }
                         Some(Ok((TAG_SYNC_RESP, p))) => {
                             last_rx = tokio::time::Instant::now();
-                            ping_sent = None;
+                            ping_state = PingState::Idle;
+                            tx_bytes_since_rx.store(0, Ordering::Relaxed);
                             let _ = reply_tx.send(ClientInReply::Sync(p));
                         }
                         Some(Ok((TAG_FIRE_RESP, p))) => {
                             last_rx = tokio::time::Instant::now();
-                            ping_sent = None;
+                            ping_state = PingState::Idle;
+                            tx_bytes_since_rx.store(0, Ordering::Relaxed);
                             let _ = reply_tx.send(ClientInReply::Fire(p));
                         }
                         Some(Ok((TAG_EVENT, p))) => {
                             last_rx = tokio::time::Instant::now();
-                            ping_sent = None;
+                            ping_state = PingState::Idle;
+                            tx_bytes_since_rx.store(0, Ordering::Relaxed);
                             match rmp_serde::from_slice::<ShardEvent>(&p) {
                                 Ok(ev) => push_client_event(&sink_io, &events_io, ev),
                                 Err(e) => {
@@ -391,9 +453,26 @@ impl RemoteClient {
                             break;
                         }
                     },
-                    _ = hb_tick.tick() => {
-                        if let Some(sent) = ping_sent {
-                            if sent.elapsed() >= HEARTBEAT_TIMEOUT {
+                    ev = write_ev_rx.recv() => match ev {
+                        Some(ClientWriteEv::PingFlushed) => {
+                            if matches!(ping_state, PingState::Queued) {
+                                let timeout = heartbeat_timeout_for_tx_bytes(tx_bytes_since_rx.load(Ordering::Relaxed));
+                                ping_state = PingState::AwaitingPong { sent_at: tokio::time::Instant::now(), timeout };
+                            }
+                        }
+                        Some(ClientWriteEv::Failed(e)) => {
+                            let r = format!("remote shard {addr_io} write failed: {e}");
+                            tracing::warn!("{r}");
+                            disc_io.store(true, Ordering::Release);
+                            let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
+                            push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                            break;
+                        }
+                        None => {}
+                    },
+                    _ = hb_tick.tick() => match ping_state {
+                        PingState::AwaitingPong { sent_at, timeout } => {
+                            if sent_at.elapsed() >= timeout {
                                 let r = format!("remote shard {addr_io} heartbeat timed out (wedged peer)");
                                 tracing::warn!("{r}");
                                 disc_io.store(true, Ordering::Release);
@@ -401,17 +480,19 @@ impl RemoteClient {
                                 push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
                                 break;
                             }
-                        } else if last_rx.elapsed() >= HEARTBEAT_INTERVAL {
-                            if out_tx_hb.send(ClientOutMsg::Frame { tag: TAG_PING, payload: Vec::new() }).is_err() {
+                        }
+                        PingState::Idle if last_rx.elapsed() >= HEARTBEAT_INTERVAL => {
+                            if out_tx_hb.send(ClientOutMsg::Ping).is_err() {
                                 let r = format!("remote shard {addr_io} heartbeat write failed");
                                 disc_io.store(true, Ordering::Release);
                                 let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
                                 push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
                                 break;
                             }
-                            ping_sent = Some(tokio::time::Instant::now());
+                            ping_state = PingState::Queued;
                         }
-                    }
+                        PingState::Idle | PingState::Queued => {}
+                    },
                 }
             }
             read_task.abort();
@@ -753,6 +834,51 @@ mod tests {
         let t0 = std::time::Instant::now();
         drop(client);
         assert!(t0.elapsed() < Duration::from_secs(1), "RemoteClient::drop hung");
+        let _ = rel_tx.send(());
+        peer_task.abort();
+    }
+
+    #[test]
+    fn heartbeat_grants_wire_grace_for_large_sync_frames() {
+        assert_eq!(heartbeat_timeout_for_tx_bytes(0), HEARTBEAT_TIMEOUT);
+        assert_eq!(heartbeat_timeout_for_tx_bytes(64 * 1024), HEARTBEAT_TIMEOUT);
+        assert!(heartbeat_timeout_for_tx_bytes(1024 * 1024) >= HEARTBEAT_TIMEOUT + Duration::from_secs(8));
+        assert_eq!(
+            heartbeat_timeout_for_tx_bytes(128 * 1024 * 1024),
+            HEARTBEAT_TIMEOUT + Duration::from_secs(LARGE_TX_MAX_GRACE_SECS)
+        );
+
+        let (tls_cfg, cert_sha256) = build_server_tls_config().unwrap();
+        let std_l = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = std_l.local_addr().unwrap();
+        std_l.set_nonblocking(true).unwrap();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_task = shared_remote_runtime().unwrap().spawn(async move {
+            let l = TcpListener::from_std(std_l).unwrap();
+            if let Ok((s, _)) = l.accept().await
+                && let Ok(mut tls) = TlsAcceptor::from(tls_cfg).accept(s).await
+                && read_msg::<_, ClientHello>(&mut tls).await.is_ok()
+                && write_msg(&mut tls, &ServerHello::Accepted { backend_kind: "cpu".into() }).await.is_ok()
+            {
+                let (tag, _payload) = read_tagged_frame(&mut tls).await.unwrap();
+                assert_eq!(tag, TAG_SYNC_REQ);
+                // Simulate a slow WAN transit exceeding the base 5s HEARTBEAT_TIMEOUT.
+                tokio::time::sleep(HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
+                let ack = WireResponse::Applied(Ok(ApplyAck { results: Vec::new() }));
+                let raw = rmp_serde::to_vec_named(&ack).unwrap();
+                let _ = write_tagged_frame(&mut tls, TAG_SYNC_RESP, &raw).await;
+                let _ = rel_rx.await;
+            }
+        });
+
+        let mut cfg = RemoteConnectConfig::new("wan-token");
+        cfg.expected_cert_sha256 = Some(cert_sha256);
+        let mut client = RemoteClient::connect(&addr.to_string(), cfg).unwrap();
+        // > 1 MiB Sync request so wire_grace >= 8s covers the 6s simulated WAN transit.
+        let big_batch = vec![ShardMutation::LiveTallies; 120_000];
+        let ack = client.apply(big_batch).expect("large slow WAN sync frame must not trigger false heartbeat timeout");
+        assert!(ack.results.is_empty());
+        drop(client);
         let _ = rel_tx.send(());
         peer_task.abort();
     }
