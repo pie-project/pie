@@ -81,9 +81,12 @@ impl CaptureLayout {
                 classes.insert(class);
             }
         }
-        let cross_pp = trace.nodes.iter().any(|n| match &n.op {
+        let needs_staging = trace.nodes.iter().any(|n| match &n.op {
             Operation::Collective(Collective::Send { x, .. }) => is_capturing_value(trace, *x),
             Operation::Collective(Collective::Recv { y, .. }) => is_capturing_value(trace, *y),
+            Operation::Collective(Collective::AllReduce { buf, .. }) => {
+                is_capturing_value(trace, *buf)
+            }
             _ => false,
         });
         let intermediate = classes.is_empty();
@@ -92,6 +95,9 @@ impl CaptureLayout {
                 Operation::Attn(Attn::ScoreCapture { .. }) => true,
                 Operation::Collective(Collective::Send { x, .. }) => is_capturing_value(trace, *x),
                 Operation::Collective(Collective::Recv { y, .. }) => is_capturing_value(trace, *y),
+                Operation::Collective(Collective::AllReduce { buf, .. }) => {
+                    is_capturing_value(trace, *buf)
+                }
                 _ => false,
             });
             for class in pp_classes.iter() {
@@ -101,7 +107,7 @@ impl CaptureLayout {
         if classes.is_empty() {
             return Ok(None);
         }
-        let staged = if cross_pp {
+        let staged = if needs_staging {
             let bytes = (lanes as usize)
                 .saturating_mul(context as usize)
                 .saturating_mul(size_of::<f32>());

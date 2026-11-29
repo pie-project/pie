@@ -51,11 +51,139 @@ impl Run<'_> {
 
     fn collective(&mut self, op: &Collective) -> Result<(), Error> {
         match op {
-            Collective::AllReduce { buf, .. } if self.capture_row(*buf) => Err(backend(
-                "collective.all_reduce",
-                "the ranks' score rows lie in each capturing lane's reader, not in the arena, \
-                 and this backend has no sum through the row tables yet",
-            )),
+            Collective::AllReduce { buf, comm, .. } if self.capture_row(*buf) => {
+                if crate::sizing::active() {
+                    return Ok(());
+                }
+                let Ok(rows) = self.capture_rows("collective.all_reduce") else {
+                    return Ok(());
+                };
+                let Some((staged, intermediate)) = self.bindings().score_staged else {
+                    return Err(backend(
+                        "collective.all_reduce",
+                        "TP score capture all_reduce requires a staged score buffer",
+                    ));
+                };
+                let span = self.window().span();
+                if span.lanes == 0 || rows.context == 0 {
+                    return Ok(());
+                }
+                let elements = (span.lanes as usize).saturating_mul(rows.context as usize);
+                let byte_off = (span.lane_offset as u64)
+                    .saturating_mul(rows.context as u64)
+                    .saturating_mul(size_of::<f32>() as u64);
+                let stage_ptr = staged + byte_off;
+                if !intermediate {
+                    #[cfg(not(feature = "rocm"))]
+                    kernels_cuda::attn::score::gather(
+                        self.ctx(),
+                        rows,
+                        staged,
+                        span.lane_offset,
+                        span.lanes,
+                    )?;
+                    #[cfg(feature = "rocm")]
+                    return Err(backend(
+                        "collective.all_reduce",
+                        "TP score capture gather is not implemented on ROCm",
+                    ));
+                }
+                if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
+                    if let Some(gc) = maybe_gc {
+                        gc.all_reduce(
+                            *comm,
+                            comm::ReduceOp::Sum,
+                            poem_ir::Dtype::F32,
+                            stage_ptr,
+                            elements,
+                            self.ctx().stream() as usize as u64,
+                        )
+                        .map_err(|e| backend("collective.all_reduce", e))?;
+                    }
+                    if !intermediate {
+                        #[cfg(not(feature = "rocm"))]
+                        kernels_cuda::attn::score::scatter(
+                            self.ctx(),
+                            rows,
+                            staged,
+                            span.lane_offset,
+                            span.lanes,
+                        )?;
+                        #[cfg(feature = "rocm")]
+                        return Err(backend(
+                            "collective.all_reduce",
+                            "TP score capture scatter is not implemented on ROCm",
+                        ));
+                    }
+                    return Ok(());
+                }
+                match self.host_comm() {
+                    crate::run::HostCommMode::DryNoOp => Ok(()),
+                    crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
+                        let nbytes = elements.saturating_mul(size_of::<f32>());
+                        let mut raw = vec![0u8; nbytes];
+                        crate::device::alloc::copy_d2h_on(
+                            self.ctx().stream(),
+                            stage_ptr,
+                            &mut raw,
+                        )
+                        .map_err(|e| backend("collective.all_reduce", e))?;
+                        let mut vals = comm::decode_bytes_to_f32(poem_ir::Dtype::F32, &raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        hc.all_reduce_f32(*comm, comm::ReduceOp::Sum, &mut vals)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        comm::encode_f32_to_bytes(poem_ir::Dtype::F32, &vals, &mut raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
+                        crate::device::alloc::copy_h2d_on(
+                            self.ctx().stream(),
+                            stage_ptr,
+                            &raw,
+                        )
+                        .map_err(|e| backend("collective.all_reduce", e))?;
+                        if !intermediate {
+                            #[cfg(not(feature = "rocm"))]
+                            kernels_cuda::attn::score::scatter(
+                                self.ctx(),
+                                rows,
+                                staged,
+                                span.lane_offset,
+                                span.lanes,
+                            )?;
+                            #[cfg(feature = "rocm")]
+                            return Err(backend(
+                                "collective.all_reduce",
+                                "TP score capture scatter is not implemented on ROCm",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    _ => {
+                        let mut staged_tensor = Tensor {
+                            ptr: stage_ptr,
+                            rows: span.lanes,
+                            width: rows.context,
+                            dtype: poem_ir::Dtype::F32,
+                        };
+                        collective::all_reduce(self.ctx(), &mut staged_tensor)?;
+                        if !intermediate {
+                            #[cfg(not(feature = "rocm"))]
+                            kernels_cuda::attn::score::scatter(
+                                self.ctx(),
+                                rows,
+                                staged,
+                                span.lane_offset,
+                                span.lanes,
+                            )?;
+                            #[cfg(feature = "rocm")]
+                            return Err(backend(
+                                "collective.all_reduce",
+                                "TP score capture scatter is not implemented on ROCm",
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
+            }
             Collective::AllReduce { buf, comm, .. } => {
                 if crate::sizing::active() {
                     return Ok(());

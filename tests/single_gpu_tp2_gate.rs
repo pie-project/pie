@@ -69,7 +69,7 @@ fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
             "--auth-token-file",
             &token_file.display().to_string(),
             "--budget-device",
-            "8589934592",
+            "10737418240",
             "--max-context",
             "4096",
             "--no-measure",

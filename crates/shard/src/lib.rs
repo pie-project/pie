@@ -1094,7 +1094,7 @@ mod tests {
     use engine::{StatedSteps, StepDone, StepOutcome, StepRules};
     use eta_ir::registry::{GeometryClass, PortMask};
 
-    fn test_caps() -> Capabilities {
+    pub(crate) fn test_caps() -> Capabilities {
         Capabilities {
             device: DeviceFacts {
                 backend: "cpu".into(),

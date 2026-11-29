@@ -677,23 +677,7 @@ impl ShardGroup {
             if (max_tok < orig_tokens || max_lanes < orig_lanes)
                 && !loaded.caps.steps.shapes.is_empty()
             {
-                let mut kept_shapes = Vec::new();
-                let mut kept_eager = Vec::new();
-                for (old_idx, shape) in loaded.caps.steps.shapes.shapes.iter().enumerate() {
-                    let min_lanes = shape.decode_lanes.lo.saturating_add(shape.prompt_lanes.lo);
-                    if shape.rows.lo > max_tok || min_lanes > max_lanes {
-                        continue;
-                    }
-                    let new_idx = u32::try_from(kept_shapes.len()).unwrap_or(u32::MAX);
-                    if let Ok(old_u32) = u32::try_from(old_idx)
-                        && loaded.caps.steps.eager.contains(&old_u32)
-                    {
-                        kept_eager.push(new_idx);
-                    }
-                    kept_shapes.push(shape.clone());
-                }
-                loaded.caps.steps.shapes.shapes = kept_shapes;
-                loaded.caps.steps.eager = kept_eager;
+                clamp_stated_steps(&mut loaded.caps);
             }
         }
         Some(loaded)
@@ -1749,6 +1733,41 @@ fn remap_fact_word<T: PartialEq>(word: u64, from: &[T], to: &[T]) -> u64 {
 
 /// Highest non-eager recorded rung token ceiling advertised by a shard's
 /// [`engine::StatedSteps`]. Returns `None` when the shard does not record bodies.
+/// Recomputes `caps.steps` from the clamped `caps.limits` and `caps.chunks` using
+/// the runtime's [`engine::StepRules`] so `StatedSteps::agrees` always holds across
+/// heterogeneous pipeline stages, preserving eager marks for any shape that was
+/// already marked eager.
+fn clamp_stated_steps(caps: &mut engine::Capabilities) {
+    let step_facts = engine::StepFacts::of(
+        &caps.chunks,
+        caps.limits.max_lanes,
+        caps.limits.max_tokens,
+        caps.limits.max_readouts,
+        engine::Attachments::served(
+            caps.has_lora,
+            !caps.inputs.is_empty(),
+            caps.rs_snapshots > 0,
+        ),
+    )
+    .with_mixed(caps.mixed_lanes.clone());
+    let new_shapes = engine::StepShapes::of(&engine::StepRules::runtime(), &step_facts);
+    let old_eager: std::collections::HashSet<&engine::StepShape> = caps
+        .steps
+        .eager
+        .iter()
+        .filter_map(|&idx| caps.steps.shapes.shapes.get(idx as usize))
+        .collect();
+    let new_eager: Vec<u32> = new_shapes
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| old_eager.contains(*s))
+        .filter_map(|(i, _)| u32::try_from(i).ok())
+        .collect();
+    caps.steps.shapes = new_shapes;
+    caps.steps.eager = new_eager;
+}
+
 fn max_recorded_rung(steps: &engine::StatedSteps) -> Option<u32> {
     if steps.shapes.is_empty() {
         return None;
@@ -1890,5 +1909,36 @@ mod tests {
         let mut shallow = sample_pp_plan();
         shallow.wave_depth = 2;
         assert!(ShardGroupSpec::from_plan(&shallow).is_err());
+    }
+
+    #[test]
+    fn clamp_stated_steps_agrees_with_runtime_rules_after_tightening() {
+        let mut caps = crate::tests::test_caps();
+        caps.limits.max_lanes = 64;
+        caps.limits.max_tokens = 512;
+        caps.limits.max_readouts = 320;
+        let orig_facts = engine::StepFacts::of(
+            &caps.chunks,
+            caps.limits.max_lanes,
+            caps.limits.max_tokens,
+            caps.limits.max_readouts,
+            engine::Attachments::served(false, false, false),
+        );
+        caps.steps = engine::StatedSteps::of(&engine::StepRules::runtime(), &orig_facts);
+
+        // Tighten `max_tokens` to 1 (simulating a tight non-Eta stage) and recompute.
+        caps.limits.max_tokens = 1;
+        clamp_stated_steps(&mut caps);
+
+        let clamped_facts = engine::StepFacts::of(
+            &caps.chunks,
+            caps.limits.max_lanes,
+            caps.limits.max_tokens,
+            caps.limits.max_readouts,
+            engine::Attachments::served(false, false, false),
+        );
+        caps.steps
+            .agrees(&engine::StepRules::runtime(), &clamped_facts)
+            .expect("clamped stated steps must agree with runtime rules");
     }
 }
