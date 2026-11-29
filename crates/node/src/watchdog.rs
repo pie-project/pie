@@ -170,6 +170,7 @@ fn install_macos_kqueue_watchdog(parent_pid: u32) {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
+            // SAFETY: `libc::kevent` is a plain C struct; zero-init is valid before `kevent()` fills it.
             let mut event: libc::kevent = unsafe { std::mem::zeroed() };
 
             // Register `EVFILT_PROC` / `NOTE_EXIT` first, then immediately check

@@ -215,6 +215,7 @@ pub fn read_pid_rss_bytes(pid: u32) -> u64 {
 pub fn read_pid_rss_bytes(pid: u32) -> u64 {
     // SAFETY: `rusage_info_v2` is a plain C struct populated by `proc_pid_rusage`.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid writable `rusage_info_v2` matching `RUSAGE_INFO_V2`.
     let rc = unsafe {
         libc::proc_pid_rusage(
             pid as libc::c_int,
@@ -324,6 +325,7 @@ impl ProcessTreeSnapshot {
             }
             // SAFETY: `proc_bsdinfo` is a plain C struct populated by `proc_pidinfo`.
             let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            // SAFETY: `bsd` is a valid writable `proc_bsdinfo` of the declared byte size.
             let rc = unsafe {
                 libc::proc_pidinfo(
                     raw_pid,
