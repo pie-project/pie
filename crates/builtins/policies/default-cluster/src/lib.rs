@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 
 use cluster_defaults::{Defaults, wake};
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct DefaultCluster {
@@ -43,4 +43,4 @@ impl Policy for DefaultCluster {
     }
 }
 
-plex::export!(DefaultCluster);
+policy::export!(DefaultCluster);

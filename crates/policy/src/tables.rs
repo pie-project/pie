@@ -278,18 +278,18 @@ pub struct BudgetDirective {
 }
 
 /// The names of the columns, as a policy imports them.
-pub const SCHEDULE_PRIORITY: &str = "plex:schedule/priority";
-pub const SCHEDULE_HOLD: &str = "plex:schedule/hold";
-pub const RETENTION_PRIORITY: &str = "plex:retention/priority";
-pub const RETENTION_TIERS: &str = "plex:retention/tiers";
-pub const PLACEMENT_WORKERS: &str = "plex:placement/workers";
-pub const PLACEMENT_HELPERS: &str = "plex:placement/helpers";
-pub const REPLICATION_WORKERS: &str = "plex:replication/workers";
-pub const TERMINATE: &str = "plex:core/terminate";
+pub const SCHEDULE_PRIORITY: &str = "pie:policy/schedule-priority";
+pub const SCHEDULE_HOLD: &str = "pie:policy/schedule-hold";
+pub const RETENTION_PRIORITY: &str = "pie:policy/retention-priority";
+pub const RETENTION_TIERS: &str = "pie:policy/retention-tiers";
+pub const PLACEMENT_WORKERS: &str = "pie:policy/placement-workers";
+pub const PLACEMENT_HELPERS: &str = "pie:policy/placement-helpers";
+pub const REPLICATION_WORKERS: &str = "pie:policy/replication-workers";
+pub const TERMINATE: &str = "pie:policy/terminate";
 /// pie's extension (`wit-ext/`, `EXTENSION.md`): cross-tenant share grants.
-pub const SHARE_GROUPS: &str = "pie:plex-ext/share-groups";
+pub const SHARE_GROUPS: &str = "pie:policy/share-groups";
 /// pie's extension (`wit-ext/budget.wit`): Tier-1 cluster memory governance.
-pub const MEMORY_BUDGETS: &str = "pie:plex-ext/memory-budgets";
+pub const MEMORY_BUDGETS: &str = "pie:policy/memory-budgets";
 
 pub const COLUMNS: [&str; 9] = [
     SCHEDULE_PRIORITY,

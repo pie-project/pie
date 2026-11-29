@@ -35,7 +35,7 @@ client = { package = "pie-client", path = "../client", default-features = false 
 serde_json = "1"
 thiserror = "2.0.19"
 # The PLEX 1.1 policy host the cluster port embeds.
-plex-host = { path = "../plex-host" }
+policy = { path = "../policy", default-features = false, features = ["host"] }
 toml = "1.1"
 
 [target.'cfg(unix)'.dependencies]

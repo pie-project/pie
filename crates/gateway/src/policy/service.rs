@@ -1147,7 +1147,7 @@ mod tests {
         }
     }
 
-    /// The share grants a cluster policy writes (`pie:plex-ext/share-groups`)
+    /// The share grants a cluster policy writes (`pie:policy/share-groups`)
     /// reach the gateway whole, each grant with its id; unloaded, the policy's
     /// rows are withdrawn under a newer version, so every worker holds none.
     #[tokio::test]

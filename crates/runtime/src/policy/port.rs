@@ -21,9 +21,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client::Props;
-use plex_host::host::{Config, Counter, Delta, Host};
-use plex_host::runtime::wit::Tier as WitTier;
-use plex_host::tables::{Subject, Value};
+use ::policy::host::{Config, Counter, Delta, Host};
+use ::policy::runtime::wit::Tier as WitTier;
+use ::policy::tables::{Subject, Value};
 
 use super::{By, Event, Outcome, retention, schedule};
 use crate::inferlet::process::{self, ProcessId};
@@ -35,10 +35,10 @@ const WORKER: &str = "self";
 
 /// The columns the worker enacts (`Config.supported`).
 const SUPPORTED: &[&str] = &[
-    plex_host::tables::SCHEDULE_PRIORITY,
-    plex_host::tables::SCHEDULE_HOLD,
-    plex_host::tables::RETENTION_PRIORITY,
-    plex_host::tables::RETENTION_TIERS,
+    ::policy::tables::SCHEDULE_PRIORITY,
+    ::policy::tables::SCHEDULE_HOLD,
+    ::policy::tables::RETENTION_PRIORITY,
+    ::policy::tables::RETENTION_TIERS,
 ];
 
 static EVENTS: crate::slot::Slot<Sender<Event>> = crate::slot::Slot::new();
@@ -291,7 +291,7 @@ struct Port {
 #[allow(clippy::type_complexity)]
 fn rows<K, V, R, W>(
     column: usize,
-    delta: plex_host::host::ColumnDelta<K, V>,
+    delta: ::policy::host::ColumnDelta<K, V>,
     key: impl Fn(K) -> Option<R>,
     value: impl Fn(V) -> W,
 ) -> (Vec<(R, Option<W>)>, Option<Option<W>>) {
@@ -1356,7 +1356,7 @@ mod tests {
     /// refuses the second by name.
     #[test]
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
-        use plex_host::tables::COLUMNS;
+        use ::policy::tables::COLUMNS;
         let mut loaded = Vec::new();
         for builtin in builtins::policies() {
             match manual().load(builtin.name, builtin.component) {

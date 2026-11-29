@@ -11,20 +11,12 @@ use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use crate::tables::{self, MAX_ROWS, Prefix, Refusal, Staged, Subject, Tables, TierSet};
 
 wasmtime::component::bindgen!({
-    path: ["wit", "wit-ext"],
-    inline: "
-        package plex:host;
-        world policy-host {
-            include plex:policy/worker@1.1.0;
-            include plex:policy/cluster@1.1.0;
-            include pie:plex-ext/cluster@0.1.0;
-        }
-    ",
-    world: "plex:host/policy-host",
+    path: "wit",
+    world: "pie:policy/all@0.2.0",
 });
 
-pub use plex::core::snapshot as snap;
-pub use plex::core::types as wit;
+pub use pie::policy::snapshot as snap;
+pub use pie::policy::types as wit;
 
 /// The memory one policy instance may use.
 pub const MEMORY_BYTES: usize = 64 << 20;
@@ -376,49 +368,49 @@ macro_rules! column {
     };
 }
 
-column!(plex::schedule::priority::Host, schedule_priority,
+column!(pie::policy::schedule_priority::Host, schedule_priority,
     key: String => |k| k, back: |k| k.clone(),
     live: |s, k| s.live_process(k),
     value: i64 => |v| v, back: |v| v,
     valid: |_s, _v| true);
 
-column!(plex::schedule::hold::Host, schedule_hold,
+column!(pie::policy::schedule_hold::Host, schedule_hold,
     key: String => |k| k, back: |k| k.clone(),
     live: |s, k| s.live_process(k),
     value: bool => |v| v, back: |v| v,
     valid: |_s, _v| true);
 
-column!(plex::retention::priority::Host, retention_priority,
+column!(pie::policy::retention_priority::Host, retention_priority,
     key: wit::Prefix => |k| prefix(k), back: |k| wit_prefix(k),
     live: |s, k| s.has_working_set(&k.0),
     value: i64 => |v| v, back: |v| v,
     valid: |_s, _v| true);
 
-column!(plex::retention::tiers::Host, retention_tiers,
+column!(pie::policy::retention_tiers::Host, retention_tiers,
     key: wit::Prefix => |k| prefix(k), back: |k| wit_prefix(k),
     live: |s, k| s.has_working_set(&k.0),
     value: Vec<wit::Tier> => |v| tier_set(v), back: |v| tier_list(v),
     valid: |_s, _v| true);
 
-column!(plex::placement::workers::Host, placement_workers,
+column!(pie::policy::placement_workers::Host, placement_workers,
     key: String => |k| k, back: |k| k.clone(),
     live: |s, k| s.live_process(k),
     value: Vec<String> => |v| v, back: |v| v,
     valid: |s, v| known_workers(s, v));
 
-column!(plex::placement::helpers::Host, placement_helpers,
+column!(pie::policy::placement_helpers::Host, placement_helpers,
     key: String => |k| k, back: |k| k.clone(),
     live: |s, k| s.live_process(k),
     value: Vec<String> => |v| v, back: |v| v,
     valid: |s, v| known_workers(s, v));
 
-column!(plex::replication::workers::Host, replication_workers,
+column!(pie::policy::replication_workers::Host, replication_workers,
     key: wit::Prefix => |k| prefix(k), back: |k| wit_prefix(k),
     live: |s, k| s.has_working_set(&k.0),
     value: Vec<String> => |v| v, back: |v| v,
     valid: |s, v| known_workers(s, v));
 
-impl plex::core::types::Host for Ctx {}
+impl pie::policy::types::Host for Ctx {}
 
 /// A share grant as the column keeps it: its tenants sorted, once each.
 /// `None` where a name is empty (`invalid-argument`).
@@ -435,7 +427,7 @@ fn grant(group: &str, tenants: Vec<String>) -> Option<Vec<String>> {
 /// pie's extension column. Written out rather than by `column!`: a group
 /// has no lifetime (a row is never stale), and an empty name is refused at
 /// the write rather than passed over.
-impl pie::plex_ext::share_groups::Host for Ctx {
+impl pie::policy::share_groups::Host for Ctx {
     fn get(&mut self, group: String) -> Option<Vec<String>> {
         let call = self.call();
         let tables = call.tables.lock().unwrap();
@@ -483,26 +475,26 @@ impl pie::plex_ext::share_groups::Host for Ctx {
     }
 }
 
-fn from_wit_budget_scope(s: pie::plex_ext::memory_budgets::BudgetScope) -> tables::BudgetScope {
+fn from_wit_budget_scope(s: pie::policy::memory_budgets::BudgetScope) -> tables::BudgetScope {
     match s {
-        pie::plex_ext::memory_budgets::BudgetScope::All => tables::BudgetScope::All,
-        pie::plex_ext::memory_budgets::BudgetScope::Shard(id) => tables::BudgetScope::Shard(id),
-        pie::plex_ext::memory_budgets::BudgetScope::Node(name) => tables::BudgetScope::Node(name),
+        pie::policy::memory_budgets::BudgetScope::All => tables::BudgetScope::All,
+        pie::policy::memory_budgets::BudgetScope::Shard(id) => tables::BudgetScope::Shard(id),
+        pie::policy::memory_budgets::BudgetScope::Node(name) => tables::BudgetScope::Node(name),
     }
 }
 
-fn to_wit_budget_scope(s: &tables::BudgetScope) -> pie::plex_ext::memory_budgets::BudgetScope {
+fn to_wit_budget_scope(s: &tables::BudgetScope) -> pie::policy::memory_budgets::BudgetScope {
     match s {
-        tables::BudgetScope::All => pie::plex_ext::memory_budgets::BudgetScope::All,
-        tables::BudgetScope::Shard(id) => pie::plex_ext::memory_budgets::BudgetScope::Shard(*id),
+        tables::BudgetScope::All => pie::policy::memory_budgets::BudgetScope::All,
+        tables::BudgetScope::Shard(id) => pie::policy::memory_budgets::BudgetScope::Shard(*id),
         tables::BudgetScope::Node(name) => {
-            pie::plex_ext::memory_budgets::BudgetScope::Node(name.clone())
+            pie::policy::memory_budgets::BudgetScope::Node(name.clone())
         }
     }
 }
 
 fn from_wit_budget_target(
-    t: pie::plex_ext::memory_budgets::BudgetTarget,
+    t: pie::policy::memory_budgets::BudgetTarget,
 ) -> Option<tables::BudgetTarget> {
     if t.worker.trim().is_empty() {
         return None;
@@ -513,15 +505,15 @@ fn from_wit_budget_target(
     })
 }
 
-fn to_wit_budget_target(t: &tables::BudgetTarget) -> pie::plex_ext::memory_budgets::BudgetTarget {
-    pie::plex_ext::memory_budgets::BudgetTarget {
+fn to_wit_budget_target(t: &tables::BudgetTarget) -> pie::policy::memory_budgets::BudgetTarget {
+    pie::policy::memory_budgets::BudgetTarget {
         worker: t.worker.clone(),
         scope: to_wit_budget_scope(&t.scope),
     }
 }
 
 fn from_wit_budget_directive(
-    d: pie::plex_ext::memory_budgets::BudgetDirective,
+    d: pie::policy::memory_budgets::BudgetDirective,
 ) -> Option<tables::BudgetDirective> {
     if !d.yield_ratio.is_finite() || !(0.0..=1.0).contains(&d.yield_ratio) {
         return None;
@@ -535,19 +527,19 @@ fn from_wit_budget_directive(
 
 fn to_wit_budget_directive(
     d: tables::BudgetDirective,
-) -> pie::plex_ext::memory_budgets::BudgetDirective {
-    pie::plex_ext::memory_budgets::BudgetDirective {
+) -> pie::policy::memory_budgets::BudgetDirective {
+    pie::policy::memory_budgets::BudgetDirective {
         device_bytes: d.device_bytes,
         yield_ratio: d.yield_ratio,
         lease_ms: d.lease_ms,
     }
 }
 
-impl pie::plex_ext::memory_budgets::Host for Ctx {
+impl pie::policy::memory_budgets::Host for Ctx {
     fn get(
         &mut self,
-        target: pie::plex_ext::memory_budgets::BudgetTarget,
-    ) -> Option<pie::plex_ext::memory_budgets::BudgetDirective> {
+        target: pie::policy::memory_budgets::BudgetTarget,
+    ) -> Option<pie::policy::memory_budgets::BudgetDirective> {
         let target = from_wit_budget_target(target)?;
         let call = self.call();
         let tables = call.tables.lock().unwrap();
@@ -559,8 +551,8 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
 
     fn set(
         &mut self,
-        target: pie::plex_ext::memory_budgets::BudgetTarget,
-        value: pie::plex_ext::memory_budgets::BudgetDirective,
+        target: pie::policy::memory_budgets::BudgetTarget,
+        value: pie::policy::memory_budgets::BudgetDirective,
     ) -> Result<(), wit::ErrorCode> {
         self.set_list(vec![(target, value)])
     }
@@ -568,8 +560,8 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
     fn set_list(
         &mut self,
         entries: Vec<(
-            pie::plex_ext::memory_budgets::BudgetTarget,
-            pie::plex_ext::memory_budgets::BudgetDirective,
+            pie::policy::memory_budgets::BudgetTarget,
+            pie::policy::memory_budgets::BudgetDirective,
         )>,
     ) -> Result<(), wit::ErrorCode> {
         let call = self.call();
@@ -589,7 +581,7 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
         Ok(())
     }
 
-    fn delete(&mut self, target: pie::plex_ext::memory_budgets::BudgetTarget) {
+    fn delete(&mut self, target: pie::policy::memory_budgets::BudgetTarget) {
         if let Some(target) = from_wit_budget_target(target) {
             self.call().staged.memory_budgets.delete(target);
         }
@@ -597,7 +589,7 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
 
     fn set_default(
         &mut self,
-        value: pie::plex_ext::memory_budgets::BudgetDirective,
+        value: pie::policy::memory_budgets::BudgetDirective,
     ) -> Result<(), wit::ErrorCode> {
         let directive =
             from_wit_budget_directive(value).ok_or(wit::ErrorCode::InvalidArgument)?;
@@ -611,7 +603,7 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
 
     fn get_refused(
         &mut self,
-    ) -> Vec<(pie::plex_ext::memory_budgets::BudgetTarget, wit::ErrorCode)> {
+    ) -> Vec<(pie::policy::memory_budgets::BudgetTarget, wit::ErrorCode)> {
         let call = self.call();
         let tables = call.tables.lock().unwrap();
         tables
@@ -622,8 +614,6 @@ impl pie::plex_ext::memory_budgets::Host for Ctx {
             .collect()
     }
 }
-impl plex::schedule::types::Host for Ctx {}
-impl plex::retention::types::Host for Ctx {}
 
 impl snap::Host for Ctx {
     fn get_processes(&mut self) -> Vec<snap::Process> {
@@ -655,13 +645,13 @@ impl snap::Host for Ctx {
     }
 }
 
-impl plex::core::hints::Host for Ctx {
+impl pie::policy::hints::Host for Ctx {
     fn get(&mut self, of: wit::Subject, name: String) -> Option<wit::Value> {
         self.call().snapshot.hint(&subject(of), &name).map(value)
     }
 }
 
-impl plex::core::notes::Host for Ctx {
+impl pie::policy::notes::Host for Ctx {
     fn get(&mut self, of: wit::Subject, writer: String, name: String) -> Option<wit::Value> {
         let call = self.call();
         let of = subject(of);
@@ -702,13 +692,13 @@ impl plex::core::notes::Host for Ctx {
     }
 }
 
-impl plex::core::alarm::Host for Ctx {
+impl pie::policy::alarm::Host for Ctx {
     fn set(&mut self, when: u64) {
         self.call().staged.alarm = Some(when);
     }
 }
 
-impl plex::core::terminate::Host for Ctx {
+impl pie::policy::terminate::Host for Ctx {
     fn terminate(&mut self, process: String, reason: String) -> Result<(), wit::ErrorCode> {
         let call = self.call();
         if call.snapshot.live_process(&process) {
@@ -753,8 +743,8 @@ pub struct Program {
     pub name: String,
     /// The interfaces it imports, without their versions.
     pub imports: Vec<String>,
-    pre: PolicyHostPre<Ctx>,
-    live: Option<(Store<Ctx>, PolicyHost)>,
+    pre: AllPre<Ctx>,
+    live: Option<(Store<Ctx>, All)>,
     /// When it asked to be called again.
     pub alarm: Option<u64>,
     /// Calls that failed in a row.
@@ -771,7 +761,7 @@ impl Program {
         let mut imports = Vec::new();
         for (import, _) in component.component_type().imports(engine) {
             let bare = import.split('@').next().unwrap_or(import).to_string();
-            if !bare.starts_with("plex:") && !bare.starts_with("pie:plex-ext/") {
+            if !bare.starts_with("pie:policy/") {
                 return Err(format!(
                     "imports {import}: a policy imports only plex interfaces"
                 ));
@@ -779,14 +769,12 @@ impl Program {
             imports.push(bare);
         }
         let mut linker: Linker<Ctx> = Linker::new(engine);
-        let mut options = LinkOptions::default();
-        options.placement_helpers(true);
-        PolicyHost::add_to_linker::<_, HasSelf<_>>(&mut linker, &options, |ctx| ctx)
+        All::add_to_linker::<_, HasSelf<_>>(&mut linker, |ctx| ctx)
             .map_err(|e| format!("{e:#}"))?;
         let pre = linker
             .instantiate_pre(&component)
             .map_err(|e| format!("does not link: {e:#}"))?;
-        let pre = PolicyHostPre::new(pre).map_err(|e| format!("exports no policy: {e:#}"))?;
+        let pre = AllPre::new(pre).map_err(|e| format!("exports no policy: {e:#}"))?;
         Ok(Program {
             name: name.to_string(),
             imports,
@@ -802,7 +790,7 @@ impl Program {
         self.imports.iter().any(|i| i == column)
     }
 
-    fn instance(&mut self, deadline_ms: u64) -> Result<&mut (Store<Ctx>, PolicyHost), Fault> {
+    fn instance(&mut self, deadline_ms: u64) -> Result<&mut (Store<Ctx>, All), Fault> {
         if self.live.is_none() {
             let ctx = Ctx {
                 limits: StoreLimitsBuilder::new().memory_size(MEMORY_BYTES).build(),
@@ -830,7 +818,7 @@ impl Program {
         store.data_mut().call = Some(call);
         store.set_epoch_deadline(deadline_ms.max(1));
         let result = instance
-            .plex_policy_policy()
+            .pie_policy_policy()
             .call_react(&mut *store, events, now);
         let call = store.data_mut().call.take();
         match result {

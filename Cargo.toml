@@ -42,7 +42,7 @@ members = [
 
     "crates/inferlet",
     "crates/inferlet-macros",
-    "crates/plex-host",
+    "crates/policy",
     "crates/wasmtime-web",
 
     "crates/poem-ir",

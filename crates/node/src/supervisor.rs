@@ -408,7 +408,7 @@ fn allocate_ephemeral_loopback_addr() -> io::Result<String> {
 }
 
 /// Pushes a live `memory-budget` override to a running managed child `pie serve`
-/// gateway (`POST /v1/plex/memory-budget`), which forwards `WorkerControl::memory_budgets`
+/// gateway (`POST /v1/policy/memory-budget`), which forwards `WorkerControl::memory_budgets`
 /// to the live runtime's `VmTracker` (`ShardMutation::UpdateBudget`).
 async fn push_live_memory_budget(
     listen_addr: &str,
@@ -430,7 +430,7 @@ async fn push_live_memory_budget(
     })
     .to_string();
     let req = format!(
-        "POST /v1/plex/memory-budget HTTP/1.1\r\nHost: {listen_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/policy/memory-budget HTTP/1.1\r\nHost: {listen_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let mut stream =

@@ -337,7 +337,7 @@ pub struct ReplicateOrder {
 }
 
 /// The cluster's cross-tenant share grants (pie's PLEX extension,
-/// `pie:plex-ext/share-groups`), whole.
+/// `pie:policy/share-groups`), whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareGrants {
     /// Grows with every change; 0: no table yet.

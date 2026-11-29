@@ -1,7 +1,7 @@
 //! Tier-1 cluster PLEX `memory-budgets` enactment with fail-closed lease
 //! semantics (Rev 7 §4.2, Phase 3).
 //!
-//! Cluster policies write `pie:plex-ext/memory-budgets` directives pushed via
+//! Cluster policies write `pie:policy/memory-budgets` directives pushed via
 //! `WorkerControl::memory_budgets`. Each installed table carries per-row
 //! fail-closed TTL leases (`lease_ms`). Whenever:
 //! - no cluster budget table is installed,

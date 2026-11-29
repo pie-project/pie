@@ -12,7 +12,7 @@
 //! it after. Each arrival's host sequence
 //! number is kept beside the gateway's own, and a gateway's `heard` is its
 //! highest arrival whose host number the host has heard
-//! ([`plex_host::host::Host::heard`]).
+//! ([`::policy::host::Host::heard`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,9 +26,9 @@ use fabric::control::{
     Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
 };
 use ids::{GatewayId, WorkerId};
-use plex_host::host::{Config, Delta, Host as PlexHost};
-use plex_host::runtime::wit::Tier;
-use plex_host::tables::{self, Refusal, Subject, Value};
+use ::policy::host::{Config, Delta, Host as PlexHost};
+use ::policy::runtime::wit::Tier;
+use ::policy::tables::{self, Refusal, Subject, Value};
 use tokio::sync::watch;
 
 /// The columns a cluster of pie gateways enacts. Every worker that links to
@@ -123,14 +123,14 @@ struct Tables {
     /// Notes on a process, passed on with it: the worker plane reads them
     /// as `cluster/note/<writer>/<name>`.
     notes: HashMap<String, BTreeMap<String, String>>,
-    /// `pie:plex-ext/share-groups` rows: a group's tenants and its grant's
+    /// `pie:policy/share-groups` rows: a group's tenants and its grant's
     /// id, and the default's.
     share: BTreeMap<String, (Vec<String>, u64)>,
     share_default: Option<(Vec<String>, u64)>,
     /// Bumped by every change to the grants. A grant's id is the version
     /// it was made at, so a revoke or a re-grant is a new id everywhere.
     share_version: u64,
-    /// `pie:plex-ext/memory-budgets` rows and default, versioned.
+    /// `pie:policy/memory-budgets` rows and default, versioned.
     budgets: BTreeMap<BudgetTarget, BudgetDirective>,
     budgets_default: Option<BudgetDirective>,
     budgets_version: u64,

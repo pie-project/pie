@@ -17,14 +17,14 @@ pub fn router(state: GatewayState) -> Router {
         .route("/v1/ws", get(ws::ws)) // WebSocket, multi-turn
         .route("/v1/models", get(compat::models))
         .route(
-            "/v1/plex/sessions/{session}/hints",
+            "/v1/policy/sessions/{session}/hints",
             post(plex::session_props),
         )
         .route(
-            "/v1/plex/sessions/{session}/close",
+            "/v1/policy/sessions/{session}/close",
             post(plex::session_close),
         )
-        .route("/v1/plex/memory-budget", post(plex::memory_budget));
+        .route("/v1/policy/memory-budget", post(plex::memory_budget));
     // The API-compatible routes: each a relay to one built-in inferlet.
     compat::ROUTES
         .iter()

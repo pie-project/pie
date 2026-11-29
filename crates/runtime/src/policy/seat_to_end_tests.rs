@@ -3,7 +3,7 @@
 //! with `schedule/hold` while more would run than the worker's attr
 //! `pie/lanes-to-end`, and lets them go first come, first served.
 
-use plex_host::tables::Value;
+use ::policy::tables::Value;
 
 use super::port::testing::{Worker, enact_on};
 use super::{Arrival, Event, Outcome, schedule};
