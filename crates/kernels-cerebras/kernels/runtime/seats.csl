@@ -1,7 +1,8 @@
 // wafer/ops/seats.csl: a ring of M seats (block/seats.rs). A launch's passes stream first: seat
 // j's sstr[j] rows one pass after another, a seat after another; then laps, pass s past the streams
 // seat s % M's lap s / M. Each seat holds its own sequence. The host writes each seat's position at
-// its first row and the rows it streams above (spos: one write a launch) and its KV window's first
+// its first row and the rows it streams above (spos: written where the launch before left it
+// elsewhere: a launch ends with each windowed seat's spos at its next row) and its KV window's first
 // position (sbase, changed only at a seat's position 0); a seat at position 0 restarts its own state
 // alone.
 //
@@ -58,4 +59,15 @@ fn at(tab: [*]u32) void {
 fn next() void {
   cur[0] = nxt[0]; cur[1] = nxt[1]; cur[2] = nxt[2];
   adv(np);
+}
+// (the launch's passes run: each seat with a window at its next row's position, the host's write
+// of spos left out where it holds)
+fn end() void {
+  var j: u16 = 0;
+  while (j < M) : (j += 1) {
+    if (sbase[j] < 0x800000) {
+      spos[j] += sstr[j] + cur[1];
+      if (j < @as(u16, cur[0])) { spos[j] += 1; }
+    }
+  }
 }

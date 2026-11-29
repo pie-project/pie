@@ -94,6 +94,8 @@ pub struct ArtifactModel {
     wins: Vec<(usize, usize)>,
     /// The wafer holds `wins`' first positions (`sbase`).
     wins_put: bool,
+    /// A ring's `spos` as the wafer holds it after the last launch (none: not known).
+    spos: Option<Vec<u32>>,
     /// A ring's per-layer-input files by storage column (`pt<store>_<n>`).
     ple: Vec<Vec<Rows>>,
 }
@@ -232,6 +234,7 @@ impl ArtifactModel {
             lgt_scale: model.logit_scale,
             wins: even_windows(&hl),
             wins_put: false,
+            spos: None,
             ple,
             hl,
             dev,
@@ -360,6 +363,7 @@ impl ArtifactModel {
 
     fn launch(&mut self, steps: usize, pos: usize) -> R<()> {
         let t0 = Instant::now();
+        self.spos = None;
         self.dev
             .call("compute", &[steps as u32, pos as u32])
             .map_err(|e| format!("compute({steps}, {pos}): {e}"))?;
@@ -608,9 +612,13 @@ impl ArtifactModel {
                     .iter()
                     .map(|w| w.0 as u32 | if w.1 == 0 { 1 << 23 } else { 0 })
                     .collect();
+                let held = self.spos.take().is_some_and(|h| h == sp);
                 for r in &s.cy {
-                    let words: Vec<u32> = (0..r.w * r.h).flat_map(|_| sp.iter().copied()).collect();
-                    self.dev.put("spos", rect(r), m, &words)?;
+                    if !held {
+                        let words: Vec<u32> =
+                            (0..r.w * r.h).flat_map(|_| sp.iter().copied()).collect();
+                        self.dev.put("spos", rect(r), m, &words)?;
+                    }
                     if !sb.is_empty() && !self.wins_put {
                         let words: Vec<u32> =
                             (0..r.w * r.h).flat_map(|_| sb.iter().copied()).collect();
@@ -620,6 +628,15 @@ impl ArtifactModel {
                 self.wins_put = true;
                 self.host_ns[1] += ns(t0);
                 self.launch(n, 0)?;
+                // (the launch leaves each windowed seat's spos at its next row: CY's `end`)
+                self.spos = Some(
+                    (0..m)
+                        .map(|j| match self.wins.get(j) {
+                            Some(w) if w.1 == 0 => sp[j] & 0xffff,
+                            _ => (pos[j] + rows[j]) as u32,
+                        })
+                        .collect(),
+                );
             }
         }
         // (the one-sequence history no longer stands)
