@@ -56,39 +56,53 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
 
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
         let _ = (&home, &device, &checkpoint_override);
+        #[cfg(any(
+            feature = "engine-cuda",
+            feature = "vulkan",
+            feature = "wgpu",
+            all(feature = "metal", target_vendor = "apple")
+        ))]
+        let wrap = |eng: runtime::engine::EngineBox| -> Box<dyn Backend> {
+            let mut adapter = shard::EngineBackendAdapter::from_box(eng)
+                .with_auth_token(token_for_backend.clone());
+            if let Some(ckpt) = &checkpoint_override {
+                adapter = adapter.with_checkpoint_override(ckpt.clone());
+            }
+            Box::new(adapter)
+        };
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+        let dev_idx = || -> u32 {
+            device
+                .as_deref()
+                .and_then(|d| d.split_once(':').map(|(_, i)| i))
+                .and_then(|i| i.parse().ok())
+                .unwrap_or(0)
+        };
         match engine_kind.as_str() {
             "cpu" => {
-                let mut cpu = match seed {
+                let cpu = match seed {
                     Some(s) => backend_cpu::CpuBackend::deterministic(s),
                     None => backend_cpu::CpuBackend::from_checkpoint(),
-                };
-                cpu = cpu.with_auth_token(token_for_backend.clone());
+                }
+                .with_auth_token(token_for_backend.clone());
                 Ok(Box::new(cpu))
             }
             #[cfg(feature = "engine-cuda")]
             "cuda" => {
-                let cache_dir = crate::disk::engine_cache_dir(&home);
-                let dev = device.as_deref().unwrap_or("cuda:0");
-                let knobs = engine_cuda::Knobs {
-                    profiles: Some(home.join("profiles")),
-                    measuring: engine::rates::Measuring::of(false),
-                    ..engine_cuda::Knobs::default()
-                };
                 let boot = engine_cuda::DeviceBoot {
-                    ordinal: engine_cuda::ordinal_of(dev),
+                    ordinal: engine_cuda::ordinal_of(device.as_deref().unwrap_or("cuda:0")),
                     world: engine_cuda::World::default(),
                     comm: None,
-                    knobs,
-                    cache_dir: Some(cache_dir),
+                    knobs: engine_cuda::Knobs {
+                        profiles: Some(home.join("profiles")),
+                        measuring: engine::rates::Measuring::of(false),
+                        ..engine_cuda::Knobs::default()
+                    },
+                    cache_dir: Some(crate::disk::engine_cache_dir(&home)),
                 };
                 let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
                     .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                let mut adapter = shard::EngineBackendAdapter::new(eng)
-                    .with_auth_token(token_for_backend.clone());
-                if let Some(ckpt) = &checkpoint_override {
-                    adapter = adapter.with_checkpoint_override(ckpt.clone());
-                }
-                Ok(Box::new(adapter))
+                Ok(wrap(Box::new(eng)))
             }
             #[cfg(all(feature = "metal", target_vendor = "apple"))]
             "metal" => {
@@ -97,50 +111,24 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                let mut adapter = shard::EngineBackendAdapter::new(eng)
-                    .with_auth_token(token_for_backend.clone());
-                if let Some(ckpt) = &checkpoint_override {
-                    adapter = adapter.with_checkpoint_override(ckpt.clone());
-                }
-                Ok(Box::new(adapter))
+                Ok(wrap(Box::new(eng)))
             }
             #[cfg(feature = "vulkan")]
             "vulkan" => {
                 let cache_dir = crate::disk::engine_cache_dir(&home);
-                let dev_idx: u32 = device
-                    .as_deref()
-                    .and_then(|d| d.split_once(':').map(|(_, i)| i))
-                    .and_then(|i| i.parse().ok())
-                    .unwrap_or(0);
-                let boot_doc = crate::backend::vulkan_boot_doc(
-                    dev_idx,
-                    false,
-                    None,
-                    &home,
-                    &cache_dir,
-                    false,
-                );
+                let boot_doc =
+                    crate::backend::vulkan_boot_doc(dev_idx(), false, None, &home, &cache_dir, false);
                 let eng = engine_vulkan::open(
                     boot_doc.as_bytes(),
                     runtime::engine::load::contract_for,
                 )
                 .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                let mut adapter = shard::EngineBackendAdapter::new(eng)
-                    .with_auth_token(token_for_backend.clone());
-                if let Some(ckpt) = &checkpoint_override {
-                    adapter = adapter.with_checkpoint_override(ckpt.clone());
-                }
-                Ok(Box::new(adapter))
+                Ok(wrap(Box::new(eng)))
             }
             #[cfg(feature = "wgpu")]
             "wgpu" => {
-                let adapter_idx: u32 = device
-                    .as_deref()
-                    .and_then(|d| d.split_once(':').map(|(_, i)| i))
-                    .and_then(|i| i.parse().ok())
-                    .unwrap_or(0);
                 let boot_doc = crate::backend::wgpu_boot_doc(
-                    adapter_idx,
+                    dev_idx(),
                     "high-performance",
                     None,
                     &home,
@@ -149,12 +137,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let eng =
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
-                let mut adapter = shard::EngineBackendAdapter::new(eng)
-                    .with_auth_token(token_for_backend.clone());
-                if let Some(ckpt) = &checkpoint_override {
-                    adapter = adapter.with_checkpoint_override(ckpt.clone());
-                }
-                Ok(Box::new(adapter))
+                Ok(wrap(Box::new(eng)))
             }
             other => Err(engine::error::Error::Load(format!(
                 "unsupported shard engine `{other}`"

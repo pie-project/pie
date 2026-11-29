@@ -70,6 +70,31 @@ struct ManagedModel {
     started_at: Instant,
 }
 
+fn running_summary(
+    name: String,
+    req: &LaunchModelRequest,
+    pid: u32,
+    listen_addr: String,
+    rss_bytes: u64,
+    uptime_secs: u64,
+) -> RunningModel {
+    RunningModel {
+        name,
+        source: req.source.clone(),
+        engine: req.engine.clone(),
+        pids: vec![pid],
+        listen_addr,
+        dp: req.dp.max(1),
+        ep: req.ep.max(1),
+        pp: req.pp.max(1),
+        tp: req.tp.max(1),
+        budget_device_bytes: req.budget_device_bytes,
+        yield_ratio: req.yield_ratio,
+        rss_bytes,
+        uptime_secs,
+    }
+}
+
 enum ModelSlot {
     /// Reserved by an in-flight `up_impl` call to prevent concurrent duplicate launches.
     Starting,
@@ -166,26 +191,19 @@ impl NodeSupervisor {
         };
 
         let mut cmd = Command::new(&pie_bin);
-        cmd.arg("serve")
-            .arg(&req.source)
-            .arg("--listen")
-            .arg(&listen_addr)
-            .arg("--engine")
-            .arg(&req.engine);
+        cmd.args(["serve", &req.source, "--listen", &listen_addr, "--engine", &req.engine]);
         for dev in &req.devices {
-            cmd.arg("--device").arg(dev);
+            cmd.args(["--device", dev]);
         }
-        if req.dp > 1 {
-            cmd.arg("--dp").arg(req.dp.to_string());
-        }
-        if req.ep > 1 {
-            cmd.arg("--ep").arg(req.ep.to_string());
-        }
-        if req.pp > 1 {
-            cmd.arg("--pp").arg(req.pp.to_string());
-        }
-        if req.tp > 1 {
-            cmd.arg("--tp").arg(req.tp.to_string());
+        for (flag, val) in [
+            ("--dp", req.dp),
+            ("--ep", req.ep),
+            ("--pp", req.pp),
+            ("--tp", req.tp),
+        ] {
+            if val > 1 {
+                cmd.arg(flag).arg(val.to_string());
+            }
         }
         if let Some(bytes) = req.budget_device_bytes {
             cmd.arg("--budget-device").arg(bytes.to_string());
@@ -200,26 +218,15 @@ impl NodeSupervisor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .env(
-                crate::watchdog::WATCH_PARENT_PID_ENV,
-                std::process::id().to_string(),
-            );
+            .env(crate::watchdog::WATCH_PARENT_PID_ENV, std::process::id().to_string());
         #[cfg(unix)]
-        {
-            // Place the child in its own process group so `down` terminates the
-            // entire `--dp`/`--ep` subtree cleanly with zero orphans. Parent
-            // death is watched process-wide via `WATCH_PARENT_PID_ENV`
-            // (`pidfd_open` on Linux, `EVFILT_PROC` on macOS) rather than
-            // thread-scoped `PR_SET_PDEATHSIG`.
-            cmd.process_group(0);
-        }
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn `{}` for `{name}`: {e}", pie_bin.display()))?;
         let pid = child.id().unwrap_or(0);
 
-        // Wait until the child accepts TCP connections on `listen_addr` or exits early.
         if let Err(err) = wait_for_ready(&mut child, &listen_addr, startup_timeout).await {
             terminate_child_group(&mut child, pid, Duration::from_secs(2)).await;
             return Err(format!("model `{name}` failed to start: {err}"));
@@ -229,21 +236,7 @@ impl NodeSupervisor {
             .await
             .unwrap_or(0);
         let started_at = Instant::now();
-        let summary = RunningModel {
-            name: name.clone(),
-            source: req.source.clone(),
-            engine: req.engine.clone(),
-            pids: vec![pid],
-            listen_addr: listen_addr.clone(),
-            dp: req.dp.max(1),
-            ep: req.ep.max(1),
-            pp: req.pp.max(1),
-            tp: req.tp.max(1),
-            budget_device_bytes: req.budget_device_bytes,
-            yield_ratio: req.yield_ratio,
-            rss_bytes,
-            uptime_secs: 0,
-        };
+        let summary = running_summary(name.clone(), &req, pid, listen_addr.clone(), rss_bytes, 0);
         {
             let mut guard = self.inner.lock().unwrap();
             guard.models.insert(
@@ -294,21 +287,14 @@ impl NodeSupervisor {
                     };
                     Some((
                         m.pid,
-                        RunningModel {
-                            name: name.clone(),
-                            source: m.req.source.clone(),
-                            engine: m.req.engine.clone(),
-                            pids: vec![m.pid],
-                            listen_addr: m.listen_addr.clone(),
-                            dp: m.req.dp.max(1),
-                            ep: m.req.ep.max(1),
-                            pp: m.req.pp.max(1),
-                            tp: m.req.tp.max(1),
-                            budget_device_bytes: m.req.budget_device_bytes,
-                            yield_ratio: m.req.yield_ratio,
-                            rss_bytes: 0,
-                            uptime_secs: m.started_at.elapsed().as_secs(),
-                        },
+                        running_summary(
+                            name.clone(),
+                            &m.req,
+                            m.pid,
+                            m.listen_addr.clone(),
+                            0,
+                            m.started_at.elapsed().as_secs(),
+                        ),
                     ))
                 })
                 .collect();
