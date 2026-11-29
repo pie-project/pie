@@ -100,18 +100,32 @@ impl Mismatch {
     }
 }
 
+fn is_shard_suffix(rest: &str) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    if rest.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    rest.split_once("of").is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
 /// A deployment's name without its `-kv-{kv}`, `-yarn{f}`, `-tp{n}`, `-ep{n}`,
-/// or `-pp{n}` segments: a single canonical `.zt` serving artifact serves every
-/// parallelism topology via zero-copy / 2D-strided `TensorRecipe` slicing
-/// (Rev 7 §2.3 — zero extra disk bytes on local TP/EP/PP).
+/// `-pp{n}`, or projected `-pp{s}of{p}`/`-tp{r}of{t}`/`-ep{r}of{e}` segments:
+/// a single canonical `.zt` serving artifact serves every parallelism topology
+/// via zero-copy / 2D-strided `TensorRecipe` slicing (Rev 7 §2.3).
 fn without_kv(name: &str) -> String {
     let mut s = name;
     loop {
         let mut stripped = false;
         for tag in ["-ep", "-tp", "-pp"] {
-            if let Some((head, digits)) = s.rsplit_once(tag)
-                && !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
+            if let Some((head, suffix)) = s.rsplit_once(tag)
+                && is_shard_suffix(suffix)
             {
                 s = head;
                 stripped = true;
