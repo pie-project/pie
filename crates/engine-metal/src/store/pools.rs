@@ -2095,14 +2095,6 @@ impl Pools {
         Ok(self.layout.list.map_or(0, |list| list.slot_bytes))
     }
 
-    /// Copies whole fixed slots (slot refs) `(src, dst)`.
-    pub fn copy_state(&mut self, frame: &mut Frame, moves: &[(u32, u32)]) -> Result<()> {
-        if moves.is_empty() || !self.has_state() {
-            return Ok(());
-        }
-        self.copy_whole(frame, FIXED, moves)
-    }
-
     /// Copies whole slots of shape `id` (slot refs) `(src, dst)` on the
     /// device: a fire's stated tail copies.
     pub fn copy_shape(&self, frame: &mut Frame, id: ShapeId, moves: &[(u32, u32)]) -> Result<()> {
