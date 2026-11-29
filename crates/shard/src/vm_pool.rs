@@ -456,6 +456,11 @@ impl VmPool {
     fn current_act_chunks(&self) -> u32 { self.facts.act_chunks.get(self.current_rung_idx).map_or(0, |&(_, c)| c) }
     fn reserved_top_chunks(&self) -> u32 { self.current_act_chunks().max(self.facts.act_span_chunks.unwrap_or(0)) }
     #[must_use] pub fn max_fire_tokens(&self) -> u32 { self.facts.act_chunks.get(self.current_rung_idx).map_or(u32::MAX, |&(t, _)| t) }
+    pub fn set_current_rung_idx(&mut self, idx: usize) {
+        if !self.facts.act_chunks.is_empty() {
+            self.current_rung_idx = idx.min(self.facts.act_chunks.len() - 1);
+        }
+    }
     fn state_phys_limit(&self) -> u32 { self.facts.total_chunks.min(self.budget_chunks).saturating_sub(self.reserved_top_chunks()) }
     fn committed_phys_limit(&self) -> u32 { self.committed_segments.saturating_mul(self.segment_chunks).min(self.state_phys_limit()) }
     fn state_chunks_capacity(&self) -> u32 { self.state_phys_limit().saturating_sub(self.reserved_chunks.len() as u32) }

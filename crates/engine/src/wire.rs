@@ -639,6 +639,7 @@ const KNOWN_KINDS: &[&str] = &["cuda", "rocm", "metal", "vulkan", "wgpu", "xla",
 const KNOWN_RESOURCES: &[&str] = &[
     "kv_pages", "rs_buffer", "window_buffer", "records", "state_slots", "segments", "chunks",
     "contiguous_chunks", "scratch_chunks", "channel_ring", "page_slots", "device", "host", "disk",
+    "device memory", "adapter slots",
 ];
 const KNOWN_VERBS: &[&str] = &[
     "register_program", "prewarm_programs", "close_program", "program_facts", "adapter_key",

@@ -14,6 +14,41 @@ use engine::{Engine, StepDone, StepOutcome};
 
 const MAX_PENDING_TICKETS: usize = 64;
 
+fn arm_boot_activation_rung(
+    pool: &mut dyn engine::Pool,
+    act_rungs: &[(u32, u32)],
+    span_on_demand: bool,
+    seg_chunks: u32,
+    act_span_chunks: Option<u32>,
+) -> Result<usize> {
+    let (Some(&(first_tokens, _)), Some(&(_, widest_chunks))) = (act_rungs.first(), act_rungs.last()) else {
+        return Ok(0);
+    };
+    let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
+    if span_on_demand && span_chunks > 0 {
+        let _ = pool.commit_span(span_chunks.div_ceil(seg_chunks));
+    }
+    for idx in (1..act_rungs.len()).rev() {
+        let target_tokens = act_rungs[idx].0;
+        if target_tokens <= first_tokens {
+            return Ok(idx);
+        }
+        match pool.set_rung(first_tokens, target_tokens) {
+            Ok(()) => return Ok(idx),
+            Err(Error::Exhausted { .. }) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                tracing::debug!(
+                    first_tokens,
+                    target_tokens,
+                    "boot activation rung exhausted under concurrent device pressure; stepping down"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(0)
+}
+
 fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
     if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
         cb(ev);
@@ -415,12 +450,9 @@ impl Backend for EngineBackendAdapter {
                 loaded.caps.chunks.act_span_chunks,
             );
             self.vm_pool.init(&loaded.caps.chunks, device_domain, initial_table);
-            if let (Some(&(first_tokens, _)), Some(&(widest_tokens, widest_chunks))) = (act_rungs.first(), act_rungs.last())
-                && let Some(pool) = self.inner.pool()
-            {
-                let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
-                if span_on_demand && span_chunks > 0 { let _ = pool.commit_span(span_chunks.div_ceil(seg_chunks)); }
-                if widest_tokens > first_tokens { pool.set_rung(first_tokens, widest_tokens)?; }
+            if let Some(pool) = self.inner.pool() {
+                let armed_idx = arm_boot_activation_rung(pool, &act_rungs, span_on_demand, seg_chunks, act_span_chunks)?;
+                self.vm_pool.set_current_rung_idx(armed_idx);
             }
             self.vm_pool.boot_weights(&mut *self.inner)?;
             loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
@@ -654,5 +686,42 @@ mod tests {
             other => panic!("unexpected TakeChannel ack: {other:?}"),
         }
         assert_eq!(words[0].load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn boot_activation_rung_steps_down_on_exhausted() {
+        struct CapPool { max_tokens: u32, attempted: Vec<(u32, u32)> }
+        impl Engine for CapPool {
+            fn kind(&self) -> &'static str { "cpu" }
+            fn committed_covers(&self) -> &'static [&'static str] { &[] }
+            fn skips_measuring(&self) -> bool { true }
+            fn measured_at_load(&self) -> Vec<String> { Vec::new() }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<engine::load::Loaded> { Err(Error::unsupported("cpu", "load")) }
+            fn submit(&mut self, _: &FrameSubmission) -> Result<FrameTicket> { Err(Error::unsupported("cpu", "submit")) }
+            fn settle_frame(&mut self, _: &mut FrameTicket) -> Result<()> { Ok(()) }
+        }
+        impl engine::Pool for CapPool {
+            fn commit(&mut self, _: u32) -> Result<()> { Ok(()) }
+            fn release(&mut self, _: u32) -> Result<()> { Ok(()) }
+            fn evacuate(&mut self, _: &engine::chunk::Evacuation) -> Result<()> { Ok(()) }
+            fn chunk_table(&self) -> Result<engine::ChunkTable> { Ok(engine::ChunkTable::identity(64)) }
+            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
+                self.attempted.push((from, to));
+                if to > self.max_tokens {
+                    Err(Error::Exhausted { resource: "device memory", wanted: u64::from(to), available: u64::from(self.max_tokens) })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let rungs = [(64, 2), (512, 8), (2048, 24), (4096, 48)];
+        let mut pool = CapPool { max_tokens: 2048, attempted: Vec::new() };
+        let idx = arm_boot_activation_rung(&mut pool, &rungs, true, 4, None).unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(pool.attempted, vec![(64, 4096), (64, 2048)]);
+
+        let mut tight = CapPool { max_tokens: 64, attempted: Vec::new() };
+        let idx0 = arm_boot_activation_rung(&mut tight, &rungs, false, 4, None).unwrap();
+        assert_eq!(idx0, 0);
     }
 }
