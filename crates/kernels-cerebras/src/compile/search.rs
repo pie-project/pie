@@ -357,16 +357,20 @@ pub struct Want {
     pub stream: Option<u32>,
 }
 
-/// A ring the memory model fits: its plan and its predicted stack room.
+/// A ring the memory model fits: its plan, its predicted stack room and lap (ms).
 #[derive(Clone, Debug)]
 pub struct Seated {
     pub plan: Plan,
     pub room: f64,
+    pub lap: f64,
 }
 
+/// Tokens a ms within this share of the best ring's tie it (the fewer seats win).
+const TIE: f64 = 0.01;
+
 /// The rings of `plan`'s partition that build, serve `want` and fit (the memory model's room at
-/// least [`STACK_ROOM`]), the most seats first and of those the largest pool (`seats`: those
-/// alone).
+/// least [`STACK_ROOM`]), the most tokens a ms first (within [`TIE`], the fewest seats), and of
+/// those the largest pool (`seats`: those alone).
 pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
     let p = &plan.partition;
     let anchor = memory::anchor(&plan.shape);
@@ -394,7 +398,8 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
                     .and_then(|g| crate::compile::emit::rcfg::all(&g).map(|_| ()))
                     .is_ok()
             {
-                out.push(Seated { plan: q, room });
+                let lap = crate::compile::cost::time::lap(&q);
+                out.push(Seated { plan: q, room, lap });
             }
         }
     }
@@ -404,6 +409,23 @@ pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
             p.units
         ));
     }
+    // a seat count's rate its best pool's; the sort keeps each count's pools largest first
+    let mut rates = std::collections::BTreeMap::<u32, f64>::new();
+    for s in &out {
+        let r = rates.entry(s.plan.seats).or_insert(0.0);
+        *r = r.max(f64::from(s.plan.seats) / s.lap);
+    }
+    let best = rates.values().copied().fold(0.0, f64::max);
+    let key = |s: &Seated| {
+        let r = rates[&s.plan.seats];
+        let near = r >= best * (1.0 - TIE);
+        (!near, if near { f64::from(s.plan.seats) } else { -r })
+    };
+    out.sort_by(|a, b| {
+        key(a)
+            .partial_cmp(&key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(out)
 }
 
