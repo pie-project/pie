@@ -427,7 +427,7 @@ impl Streamed {
         }
         for (dims, experts, held) in groups {
             // An expert plane lands as column panels the grouped matmul
-            // fetches (`kernels_xla::linear::moe_gmm::Pooled`): whole lane
+            // fetches (`crate::lower::stablehlo::linear::moe_gmm::Pooled`): whole lane
             // tiles of columns, whole bf16 row tiles. Any other stays
             // resident.
             if dims.iter().any(|&(r, c)| c % 128 != 0 || r % 16 != 0) {
@@ -913,7 +913,7 @@ fn panels(plane: &[u8], rows: usize, width: usize, out: &mut [u8]) {
 }
 
 /// Bf16 bytes in their natural order laid as the pool holds them: each pool
-/// row of 512 bytes in the packed rows order (`kernels_xla::hlo` pool
+/// row of 512 bytes in the packed rows order (`crate::lower::stablehlo::hlo` pool
 /// views), word `l` holding elements `l` (low half) and `l + 128`.
 fn packed_rows(bytes: &mut [u8]) {
     let mut row = [0u8; 512];

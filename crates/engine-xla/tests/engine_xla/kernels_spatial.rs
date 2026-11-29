@@ -4,8 +4,8 @@
 
 use dtype::Dtype;
 use engine_xla::bench::{Bench, assert_close, round_bf16};
-use kernels_xla::attn::voxel::Segment;
-use kernels_xla::conv::{self, Conv3d, GridRule, TimePad};
+use engine_xla::lower::stablehlo::attn::voxel::Segment;
+use engine_xla::lower::stablehlo::conv::{self, Conv3d, GridRule, TimePad};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -415,7 +415,7 @@ fn group_norm_and_attention_stay_inside_their_clip() {
                 let k_v = l.read(kt)?;
                 let v_v = l.read(vt)?;
                 let o_y = a;
-                let v = kernels_xla::attn::voxel::attention(
+                let v = engine_xla::lower::stablehlo::attn::voxel::attention(
                     l.f(),
                     q_v,
                     k_v,
@@ -434,7 +434,7 @@ fn group_norm_and_attention_stay_inside_their_clip() {
                 let k_v = l.read(kt)?;
                 let v_v = l.read(vt)?;
                 let o_y = af;
-                let v = kernels_xla::attn::voxel::attention(
+                let v = engine_xla::lower::stablehlo::attn::voxel::attention(
                     l.f(),
                     q_v,
                     k_v,

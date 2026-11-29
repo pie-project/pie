@@ -1,5 +1,5 @@
 //! A bf16 view of the u32 pool reads its elements in the packed rows order
-//! (`kernels_xla::hlo::view`): element `r·256 + h·128 + l` of the flat view
+//! (`engine_xla::lower::stablehlo::hlo::view`): element `r·256 + h·128 + l` of the flat view
 //! is half `h` of word `l` of pool row `r`, as a Mosaic kernel bitcasts a
 //! block in VMEM, not the bytes' natural little-endian order. Bytes laid in
 //! that order (`store::streamed`'s `packed_rows`, what every streamed weight
@@ -9,7 +9,7 @@
 
 use dtype::Dtype;
 use engine_xla::bench::Bench;
-use kernels_xla::hlo::{Elem, GatherDims};
+use engine_xla::lower::stablehlo::hlo::{Elem, GatherDims};
 
 const ROWS: usize = 64;
 const PER_ROW: usize = 256;

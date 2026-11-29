@@ -1338,13 +1338,13 @@ pub fn write_cells(
 /// The program `write_cells` runs: `pool` with `data` (u32 `[CELL_ROWS,
 /// 128]`) landed at rows `at` (i32 `[CELL_ROWS, 1]`).
 pub fn cells_program(device: &Device, pool_rows: i64) -> Result<Arc<Program>, String> {
-    use kernels_xla::hlo::{Combine, Elem, Func, Ty};
+    use crate::lower::stablehlo::hlo::{Combine, Elem, Func, Ty};
     let mut f = Func::new("main");
     let pool = f.param(Ty::new(Elem::U32, &[pool_rows.max(1), 128]), Some(0));
     f.pin_row_major(pool);
     let at = f.param(Ty::new(Elem::I32, &[CELL_ROWS as i64, 1]), None);
     let data = f.param(Ty::new(Elem::U32, &[CELL_ROWS as i64, 128]), None);
-    let built = (|| -> Result<_, kernels_xla::Error> {
+    let built = (|| -> Result<_, crate::lower::stablehlo::Error> {
         let at = f.reshape(at, &[CELL_ROWS as i64])?;
         let out = f.put_rows(pool, at, data, Combine::Set)?;
         Ok(f.module("eta_cells", &[out]))

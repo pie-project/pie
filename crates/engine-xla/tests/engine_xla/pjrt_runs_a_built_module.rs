@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use engine_xla::pjrt::{Api, Arg, Client, ElementType};
-use kernels_xla::hlo::{Elem, Fold, Func, Ty, bf16_bits};
+use engine_xla::lower::stablehlo::hlo::{Elem, Fold, Func, Ty, bf16_bits};
 
 fn client() -> Option<Client> {
     let api: Arc<Api> = match Api::discover(None) {

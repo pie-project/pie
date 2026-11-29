@@ -224,7 +224,7 @@ impl Weights {
             )));
         }
 
-        // An mxfp4 bank lands pre-scaled (e5m2 weights, `kernels_xla::pack`)
+        // An mxfp4 bank lands pre-scaled (e5m2 weights, `crate::lower::stablehlo::pack`)
         // when the weights still fit at its doubled size; otherwise, or when
         // a bank's scales leave e5m2's exact range, as native e2m1 codes.
         let mut prescale: BTreeMap<usize, usize> = BTreeMap::new();
@@ -390,7 +390,7 @@ impl Weights {
                 } else if p.dtype == Dtype::I64 {
                     width * 2
                 } else {
-                    kernels_xla::pack::codes_per_row(p.dtype, width).unwrap_or(width)
+                    crate::lower::stablehlo::pack::codes_per_row(p.dtype, width).unwrap_or(width)
                 };
                 handles.root(Root {
                     source: Source::Weight {
@@ -525,7 +525,7 @@ fn pairings<'a>(
                 }
             },
             // A block-FP8 release's e4m3 codes beside its f32 factors, one a
-            // 128x128 block (`kernels_xla::linear::quant`'s `Tile`).
+            // 128x128 block (`crate::lower::stablehlo::linear::quant`'s `Tile`).
             ScaleForm::F32Factors => 8,
             ScaleForm::E4m3TensorScaled => {
                 return Err(Fault::Param {
@@ -712,8 +712,8 @@ fn gemm_only(
             if param.dtype == Dtype::E4m3 {
                 return true;
             }
-            let k = kernels_xla::pack::codes_per_row(param.dtype, k).unwrap_or(k);
-            return kernels_xla::pack::code_bits(param.dtype).is_some_and(|b| b < 8)
+            let k = crate::lower::stablehlo::pack::codes_per_row(param.dtype, k).unwrap_or(k);
+            return crate::lower::stablehlo::pack::code_bits(param.dtype).is_some_and(|b| b < 8)
                 && param.dtype != Dtype::Mxfp4
                 && k.is_multiple_of(CODES_TILE)
                 && !n.is_multiple_of(CODES_TILE);
@@ -802,7 +802,7 @@ fn fold_of(rows: u64, row: u64) -> (u64, u64) {
 /// The sub-byte bank codes planes every reader of which is an embedding
 /// gather. They land folded, codes as the packed bytes of their rows
 /// (`u8 [V/128, 128·bytes]`), scales and zero points `[V/128, 128·groups]`
-/// (`kernels_xla::gather::folding`): the TPU lays a 2-D array out with the
+/// (`crate::lower::stablehlo::gather::folding`): the TPU lays a 2-D array out with the
 /// axis that tiles evenly minor, so a `[V, row]` table lands column-major and
 /// every gather relayouts all of it first (gpt-oss's 201088-row embedding:
 /// 1.75 ms a step as `u4` codes, 0.78 ms as bytes).
@@ -869,7 +869,7 @@ fn gather_only(
             && param.source != ParamSource::Registered
             && (dense
                 || codes.contains(&p)
-                    && matches!(kernels_xla::pack::code_bits(param.dtype), Some(2 | 4))
+                    && matches!(crate::lower::stablehlo::pack::code_bits(param.dtype), Some(2 | 4))
                     && param.dtype != Dtype::Mxfp4)
     });
     out
@@ -1065,7 +1065,7 @@ impl Landing<'_> {
         if let Some(&(rows, fold_width)) = self.folded.get(&at) {
             // Row-major `[V, row]` bytes are `[V/F, F·row]` as they stand;
             // only the padding to whole folds is new.
-            let dtype = if kernels_xla::pack::code_elem(dtype).is_some() {
+            let dtype = if crate::lower::stablehlo::pack::code_elem(dtype).is_some() {
                 Dtype::U8
             } else {
                 dtype
@@ -1095,7 +1095,7 @@ impl Landing<'_> {
         let (_, width) = (self.shape_of)(codes_at);
         match crate::pack::mxfp4_e5m2(codes, scales) {
             Some(w) => {
-                let per_row = kernels_xla::pack::codes_per_row(dtype, width).unwrap_or(width);
+                let per_row = crate::lower::stablehlo::pack::codes_per_row(dtype, width).unwrap_or(width);
                 self.upload(codes_at, Dtype::E5m2, per_row, &w)
             }
             None => self.plain(codes_at, codes),
@@ -1263,7 +1263,7 @@ impl Weights {
             }
         }
         for &at in folded.keys() {
-            if kernels_xla::pack::code_elem(trace.params[at].dtype).is_some() {
+            if crate::lower::stablehlo::pack::code_elem(trace.params[at].dtype).is_some() {
                 stored[at] = Dtype::U8;
             }
         }
@@ -1287,7 +1287,7 @@ impl Weights {
                         } else if p.dtype == Dtype::I64 {
                             width * 2
                         } else {
-                            kernels_xla::pack::codes_per_row(p.dtype, width).unwrap_or(width)
+                            crate::lower::stablehlo::pack::codes_per_row(p.dtype, width).unwrap_or(width)
                         };
                         (rows, width)
                     }

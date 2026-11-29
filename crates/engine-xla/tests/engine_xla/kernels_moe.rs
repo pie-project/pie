@@ -3,7 +3,7 @@
 use dtype::Dtype;
 use engine_xla::bench::{Bench, assert_close, round_bf16};
 use engine_xla::handle::Bank;
-use kernels_xla::linear::moe;
+use engine_xla::lower::stablehlo::linear::moe;
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -900,7 +900,7 @@ fn a_grouped_matmul_runs_each_slice_through_its_expert() {
     }
 }
 
-/// An e5m2-exact weight (what `kernels_xla::pack` lands pre-scaled mxfp4 as).
+/// An e5m2-exact weight (what `engine_xla::lower::stablehlo::pack` lands pre-scaled mxfp4 as).
 fn e5m2_data(n: usize, seed: u32) -> Vec<f32> {
     const V: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
     (0..n)
@@ -912,7 +912,7 @@ fn e5m2_data(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-/// The grouped-matmul kernel (`kernels_xla::linear::moe_gmm`) at the three
+/// The grouped-matmul kernel (`engine_xla::lower::stablehlo::linear::moe_gmm`) at the three
 /// cuts it makes of a bank: the TPU's `E·N`-minor layout in whole
 /// 128-lane blocks and in per-expert element windows (N not whole lane
 /// tiles: gpt-oss's down bank), and a row-major bank; e5m2 and bf16
@@ -967,7 +967,7 @@ fn the_grouped_matmul_kernel_answers_the_host() {
             let run = if f8 {
                 let bytes: Vec<u8> = w
                     .iter()
-                    .map(|&v| (kernels_xla::hlo::f16_bits(v) >> 8) as u8)
+                    .map(|&v| (engine_xla::lower::stablehlo::hlo::f16_bits(v) >> 8) as u8)
                     .collect();
                 let codes = b.raw(Dtype::E5m2, (e * n) as u32, k as u32, bytes);
                 let scales = b.u8((e * n) as u32, (k / 32) as u32, &vec![127; e * n * k / 32]);
@@ -1091,12 +1091,12 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
             .collect();
         let weights: Vec<f32> = data(t * tk, 65).iter().map(|v| v.abs()).collect();
         let run = |fused: bool, steps: i64, segment: i64, in_kernel: bool, one: i64| {
-            let mut b = Bench::new().with_tuning(kernels_xla::tuning::Tuning {
+            let mut b = Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
                 moe_gmm_run: steps,
                 moe_segment_tokens: segment,
                 moe_gmm_glu: in_kernel,
                 moe_gmm_fuse_from: one,
-                ..kernels_xla::tuning::Tuning::DEFAULT
+                ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
             });
             let xt = b.bf16(t as u32, h as u32, &x);
             let ut = b.bf16(e as u32, (2 * i * h) as u32, &wu);
@@ -1141,13 +1141,13 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
                 engine_xla::lower::lower(ctx, |l| {
                     let p_v = l.read(packed)?;
                     let v = match glu {
-                        moe::ExpertGlu::Swiglu => kernels_xla::linear::mlp::swiglu(
+                        moe::ExpertGlu::Swiglu => engine_xla::lower::stablehlo::linear::mlp::swiglu(
                             l.f(),
                             p_v,
                             i as u32,
                             hidden.landing(),
                         )?,
-                        moe::ExpertGlu::GegluTanh => kernels_xla::linear::mlp::geglu_tanh_packed(
+                        moe::ExpertGlu::GegluTanh => engine_xla::lower::stablehlo::linear::mlp::geglu_tanh_packed(
                             l.f(),
                             p_v,
                             i as u32,
@@ -1213,7 +1213,7 @@ fn packed_rows(bytes: &mut [u8]) {
 }
 
 /// A dense routed select over a bank whose experts lie in the pool (a bank
-/// view: `kernels_xla::hlo::BankAt`, each expert's `K / 128` column panels
+/// view: `engine_xla::lower::stablehlo::hlo::BankAt`, each expert's `K / 128` column panels
 /// where a table puts them) lands what the select over the bank lands, bit
 /// for bit: one token's pairs (each expert sliced out of its panels), and
 /// wider fires through the grouped-matmul kernel reading the pool.
@@ -1286,7 +1286,7 @@ fn a_select_over_pooled_experts_lands_the_banks_bits() {
                     let pool_v = l.read(pt)?.val;
                     let table_v = l.read(tt)?.val;
                     let table_v = l.f().reshape(table_v, &[e as i64])?;
-                    let view = l.f().bank_view(kernels_xla::hlo::BankAt {
+                    let view = l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
                         pool: pool_v,
                         table: table_v,
                         offset: offset as i64,
@@ -1294,7 +1294,7 @@ fn a_select_over_pooled_experts_lands_the_banks_bits() {
                         n: n as i64,
                         k: k as i64,
                     })?;
-                    let bank_v = kernels_xla::tensor::Operand {
+                    let bank_v = engine_xla::lower::stablehlo::tensor::Operand {
                         val: view,
                         rows: (e * n) as u32,
                         width: k as u32,
@@ -1398,11 +1398,11 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
             (4, true, 1),
         ] {
             let run = |pooled: bool| {
-                let mut b = Bench::new().with_tuning(kernels_xla::tuning::Tuning {
+                let mut b = Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
                     moe_gmm_run: steps,
                     moe_gmm_glu: in_kernel,
                     moe_gmm_fuse_from: one,
-                    ..kernels_xla::tuning::Tuning::DEFAULT
+                    ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
                 });
                 let xt = b.bf16(t as u32, h as u32, &x);
                 let ut = b.bf16((e * 2 * i) as u32, h as u32, &wu);
@@ -1423,7 +1423,7 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
                             let tv = l.read(tt)?.val;
                             let tv = l.f().reshape(tv, &[e as i64])?;
                             let mut view = |offset: usize, n: usize, k: usize| {
-                                let v = l.f().bank_view(kernels_xla::hlo::BankAt {
+                                let v = l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
                                     pool: pool_v,
                                     table: tv,
                                     offset: offset as i64,
@@ -1431,7 +1431,7 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
                                     n: n as i64,
                                     k: k as i64,
                                 })?;
-                                Ok::<_, kernels_xla::hlo::Malformed>(kernels_xla::tensor::Operand {
+                                Ok::<_, engine_xla::lower::stablehlo::hlo::Malformed>(engine_xla::lower::stablehlo::tensor::Operand {
                                     val: v,
                                     rows: (e * n) as u32,
                                     width: k as u32,

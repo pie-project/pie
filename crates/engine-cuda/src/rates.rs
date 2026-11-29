@@ -319,7 +319,7 @@ pub fn measure(
     chip: &profile::Profile,
     cache: Option<&std::path::Path>,
 ) -> Result<Measured, String> {
-    kernels_cuda::disk::install(cache);
+    crate::disk::install(cache);
     // One at a time in the process: a group's ranks load at once, and each
     // timing its own device beside the other's launches read as noise, which
     // the bursts then chase (6 s alone, up to 96 s together on two H100s).

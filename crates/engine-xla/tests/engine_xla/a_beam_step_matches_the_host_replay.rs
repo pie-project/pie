@@ -1,4 +1,4 @@
-//! The beam group's step on the device (`kernels_xla::beam::step`) is the
+//! The beam group's step on the device (`engine_xla::lower::stablehlo::beam::step`) is the
 //! host replay's (`engine::beam::step`, `BEAM-PAGE-LISTS.md` §9) fire by
 //! fire: widths 2, 4, 8, and 3 and 5 on the width rungs 4 and 8 (the beams
 //! past a group's own dead); a prompt ending mid-page and one on a page; at least
@@ -9,8 +9,8 @@
 
 use engine::beam;
 use engine_xla::bench::Bench;
-use kernels_xla::beam::{At, Layout};
-use kernels_xla::hlo::{Elem, Func};
+use engine_xla::lower::stablehlo::beam::{At, Layout};
+use engine_xla::lower::stablehlo::hlo::{Elem, Func};
 
 struct Lcg(u64);
 impl Lcg {
@@ -139,7 +139,7 @@ fn search(lanes: u32, rung: u32, folded: u32, steps: u32, seed: u64) -> Option<(
                     let p = f.dynamic_slice(parents_v, &[ci, zero], &[1, i64::from(rung)])?;
                     let p = f.reshape(p, &[i64::from(rung)])?;
                     let a = f.dynamic_slice(at_v, &[ci, zero], &[1, 4])?;
-                    let scalar = |f: &mut Func, k: i64| -> kernels_xla::hlo::Built<_> {
+                    let scalar = |f: &mut Func, k: i64| -> engine_xla::lower::stablehlo::hlo::Built<_> {
                         let v = f.slice_axis(a, 1, k, k + 1)?;
                         f.reshape(v, &[])
                     };
@@ -149,8 +149,8 @@ fn search(lanes: u32, rung: u32, folded: u32, steps: u32, seed: u64) -> Option<(
                         slot: scalar(f, 2)?,
                         live: scalar(f, 3)?,
                     };
-                    let step = kernels_xla::beam::step(f, layout, st[0], p, at)?;
-                    let row = |f: &mut Func, v, w: u32| -> kernels_xla::hlo::Built<_> {
+                    let step = engine_xla::lower::stablehlo::beam::step(f, layout, st[0], p, at)?;
+                    let row = |f: &mut Func, v, w: u32| -> engine_xla::lower::stablehlo::hlo::Built<_> {
                         f.reshape(v, &[1, i64::from(w)])
                     };
                     let s_row = row(f, step.state, words)?;

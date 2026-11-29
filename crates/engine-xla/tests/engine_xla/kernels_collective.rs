@@ -2,7 +2,7 @@
 
 use dtype::Dtype;
 use engine_xla::bench::{Bench, assert_close, round_bf16};
-use kernels_xla::collective;
+use engine_xla::lower::stablehlo::collective;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)

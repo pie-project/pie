@@ -1,5 +1,5 @@
 //! The fingerprint of the code that emits a fire's program (this crate's
-//! and kernels-xla's sources): a traced fire's record (`Device::trace_record`)
+//! lowering sources): a traced fire's record (`Device::trace_record`)
 //! holds while it is unchanged, whatever else of pie changes.
 
 use std::path::{Path, PathBuf};
@@ -18,16 +18,10 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn main() {
-    let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo states it"));
-    let roots = [here.join("src"), here.join("../kernels-xla/src")];
+fn fnv_tree(root: &Path) -> u64 {
     let mut files = Vec::new();
-    for root in &roots {
-        println!("cargo:rerun-if-changed={}", root.display());
-        sources(root, &mut files);
-    }
+    sources(root, &mut files);
     files.sort();
-    // FNV-1a over each file's path (relative to its root) and bytes
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for &b in bytes {
@@ -35,12 +29,21 @@ fn main() {
         }
     };
     for file in &files {
-        let rel = roots
-            .iter()
-            .find_map(|r| file.strip_prefix(r).ok())
-            .unwrap_or(file);
+        let rel = file.strip_prefix(root).unwrap_or(file);
         eat(rel.to_string_lossy().as_bytes());
         eat(&std::fs::read(file).unwrap_or_default());
     }
-    println!("cargo:rustc-env=XLA_LOWERING_FINGERPRINT={hash:016x}");
+    hash
+}
+
+fn main() {
+    let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo states it"));
+    let src_root = here.join("src");
+    let stablehlo_root = src_root.join("lower/stablehlo");
+    println!("cargo:rerun-if-changed={}", src_root.display());
+    println!("cargo:rerun-if-changed={}", stablehlo_root.display());
+    let full = fnv_tree(&src_root);
+    let stablehlo = fnv_tree(&stablehlo_root);
+    println!("cargo:rustc-env=XLA_LOWERING_FINGERPRINT={full:016x}");
+    println!("cargo:rustc-env=XLA_STABLEHLO_SOURCE_FINGERPRINT={stablehlo:016x}");
 }

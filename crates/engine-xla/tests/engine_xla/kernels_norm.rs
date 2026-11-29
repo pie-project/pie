@@ -1,7 +1,7 @@
 //! The norm family against host references.
 
 use engine_xla::bench::{Bench, assert_close, round_bf16};
-use kernels_xla::elemwise::norm;
+use engine_xla::lower::stablehlo::elemwise::norm;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)

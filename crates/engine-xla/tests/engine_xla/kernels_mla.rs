@@ -4,7 +4,7 @@ use dtype::Dtype;
 use engine_xla::bench::{Bench, assert_close, round_bf16};
 use engine_xla::handle::{KvPool, RaggedTensor};
 use engine_xla::lower::attn::mla;
-use kernels_xla::tensor::PageMap;
+use engine_xla::lower::stablehlo::tensor::PageMap;
 
 struct Rng(u64);
 
@@ -360,7 +360,7 @@ fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
     let (h, r) = (heads as u32, rank as u32);
     if !b
         .run(|ctx| {
-            use kernels_xla::attn::mla as call;
+            use engine_xla::lower::stablehlo::attn::mla as call;
             mla::flash(
                 ctx,
                 call::attention_prefill(qr, qp, pt, rt, h, r, scale, outs[0]),

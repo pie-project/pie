@@ -16,8 +16,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::emit::{Cx, Emit, Env};
 use crate::handle::Tensor;
 use dtype::Dtype;
-use kernels_xla::elem_of;
-use kernels_xla::hlo::{Func, Ty, Val, bf16_bits};
+use crate::lower::stablehlo::elem_of;
+use crate::lower::stablehlo::hlo::{Func, Ty, Val, bf16_bits};
 
 use crate::pjrt::{Arg, Client, ElementType};
 
@@ -124,7 +124,7 @@ pub struct Bench {
     pub last_module: String,
     /// The kernel decisions a `run` lowers under (the registry's v6e
     /// defaults when unset).
-    tuning: Option<kernels_xla::tuning::Tuning>,
+    tuning: Option<crate::lower::stablehlo::tuning::Tuning>,
 }
 
 impl Bench {
@@ -135,7 +135,7 @@ impl Bench {
 
     /// Runs lower under `tuning` instead of the defaults.
     #[must_use]
-    pub fn with_tuning(mut self, tuning: kernels_xla::tuning::Tuning) -> Self {
+    pub fn with_tuning(mut self, tuning: crate::lower::stablehlo::tuning::Tuning) -> Self {
         self.tuning = Some(tuning);
         self
     }
@@ -242,7 +242,7 @@ impl Bench {
     pub fn time(
         &mut self,
         iters: u32,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), kernels_xla::Error>,
+        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
     ) -> Result<Option<f64>, String> {
         self.time_with(iters, &[], false, body)
     }
@@ -252,7 +252,7 @@ impl Bench {
     pub fn time_pipelined(
         &mut self,
         iters: u32,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), kernels_xla::Error>,
+        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
     ) -> Result<Option<f64>, String> {
         self.time_with(iters, &[], true, body)
     }
@@ -262,13 +262,13 @@ impl Bench {
         iters: u32,
         in_place: &[Tensor],
         pipelined: bool,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), kernels_xla::Error>,
+        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
     ) -> Result<Option<f64>, String> {
         let Some(client) = client() else {
             return Ok(None);
         };
         let tracer = Tracer {
-            tuning: self.tuning.unwrap_or(kernels_xla::tuning::Tuning::DEFAULT),
+            tuning: self.tuning.unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
             func: RefCell::new(Func::new("main")),
             env: RefCell::new(Roots {
                 shapes: self
@@ -375,13 +375,13 @@ impl Bench {
     /// `Ok(false)` when no device is present (the test should return).
     pub fn run(
         &mut self,
-        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), kernels_xla::Error>,
+        body: impl FnOnce(&crate::emit::Ctx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
     ) -> Result<bool, String> {
         let Some(client) = client() else {
             return Ok(false);
         };
         let tracer = Tracer {
-            tuning: self.tuning.unwrap_or(kernels_xla::tuning::Tuning::DEFAULT),
+            tuning: self.tuning.unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
             func: RefCell::new(Func::new("main")),
             env: RefCell::new(Roots {
                 shapes: self
@@ -439,7 +439,7 @@ struct Roots {
 }
 
 impl Env for Roots {
-    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, kernels_xla::Error> {
+    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, crate::lower::stablehlo::Error> {
         if let Some(&v) = self.current.get(&t.buf) {
             return Ok(v);
         }
@@ -451,14 +451,14 @@ impl Env for Roots {
         Ok(v)
     }
 
-    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), kernels_xla::Error> {
+    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), crate::lower::stablehlo::Error> {
         let (dtype, rows, width) = self.shapes[t.buf as usize];
         let want = Ty::new(
             elem_of("bench.write", dtype)?,
             &[i64::from(rows), i64::from(width)],
         );
         if f.ty(v) != &want {
-            return Err(kernels_xla::Error::Backend {
+            return Err(crate::lower::stablehlo::Error::Backend {
                 op: "bench.write",
                 detail: format!("wrote {} over a {want} handle", f.ty(v)),
             });
@@ -470,7 +470,7 @@ impl Env for Roots {
 }
 
 struct Tracer {
-    tuning: kernels_xla::tuning::Tuning,
+    tuning: crate::lower::stablehlo::tuning::Tuning,
     func: RefCell<Func>,
     env: RefCell<Roots>,
 }
@@ -478,8 +478,8 @@ struct Tracer {
 impl Emit for Tracer {
     fn emit(
         &self,
-        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), kernels_xla::Error>,
-    ) -> Result<(), kernels_xla::Error> {
+        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let mut func = self.func.borrow_mut();
         let mut env = self.env.borrow_mut();
         let mut cx = Cx::new(&mut func, &mut *env).with_tuning(self.tuning);

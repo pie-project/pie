@@ -1,4 +1,4 @@
-use kernels_xla::linear;
+use crate::lower::stablehlo::linear;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Linear, Operands};
 
@@ -19,7 +19,7 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_xla::Error> {
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             poem_ir::GluMatch {
                 packed: Some(packed),
@@ -80,7 +80,7 @@ impl Run<'_> {
                 if let Some(routes) = self.tiled_routes(*packed)
                     && let Some(t) = self.tiled(*packed, routes)
                 {
-                    let rows = kernels_xla::tensor::Operand {
+                    let rows = crate::lower::stablehlo::tensor::Operand {
                         val: t.rows,
                         rows: u32::try_from(t.plan.rows()).unwrap_or(u32::MAX),
                         width: u32::try_from(t.width).unwrap_or(u32::MAX),
@@ -92,13 +92,13 @@ impl Run<'_> {
                         *intermediate,
                         limit.unwrap_or(f32::MAX),
                         *alpha,
-                        kernels_xla::tensor::Landing {
+                        crate::lower::stablehlo::tensor::Landing {
                             rows: rows.rows,
                             width: *intermediate,
                             dtype: dtype::Dtype::Bf16,
                         },
                     )?;
-                    let unit = l.f().convert(unit, kernels_xla::hlo::Elem::Bf16);
+                    let unit = l.f().convert(unit, crate::lower::stablehlo::hlo::Elem::Bf16);
                     let kept = linear::moe::retile(t, unit, i64::from(*intermediate));
                     self.keep_tiled(*y, routes, kept);
                 }
@@ -235,11 +235,11 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            poem_ir::GluMatch { .. } => Err(kernels_xla::Error::Unsupported { op: "linear.glu" }),
+            poem_ir::GluMatch { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: "linear.glu" }),
         }
     }
 
-    fn linear(&mut self, op: &Linear) -> Result<(), kernels_xla::Error> {
+    fn linear(&mut self, op: &Linear) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
@@ -258,7 +258,7 @@ impl Run<'_> {
                 weights: None,
                 shared: Some(_),
                 ..
-            } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Linear::Matmul {
                 act,
                 w,
@@ -334,7 +334,7 @@ impl Run<'_> {
             Linear::Matmul { .. }
             | Linear::BatchedMatmul { .. }
             | Linear::MatmulIndexed { .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Linear::RelBias {
                 x,
@@ -601,7 +601,7 @@ impl Run<'_> {
                 Ok(())
             }),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Linear::GroupRoutes { groups, routes } => {
                 self.group_routes.push((*routes, *groups));
                 crate::lower::lower(self.ctx(), |l| {
@@ -625,9 +625,9 @@ impl Run<'_> {
                 // a whole-plane block of the pool, gathered at its slot.
                 let planes = |bank: poem_ir::ValueId,
                                   l: &mut crate::lower::Lower<'_, '_>|
-                 -> Result<kernels_xla::tensor::Operand, kernels_xla::Error> {
+                 -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
                     let (pool, plane, starts) =
-                        self.adapter_plane(bank).ok_or_else(|| kernels_xla::Error::Backend {
+                        self.adapter_plane(bank).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                             op: "linear.lora_correct",
                             detail: "a LoRA bank this fire binds no adapter planes for: an \
                                      adapter's planes lie in the pool's Adapter slots and \
@@ -646,18 +646,18 @@ impl Run<'_> {
                     let k = i64::from(starts.rows);
                     let at = f.reshape(starts_v.val, &[k, 1])?;
                     let at = f.broadcast(at, &[k, rows], &[0, 1])?;
-                    let step = f.iota(kernels_xla::hlo::Elem::I32, &[k, rows], 1);
+                    let step = f.iota(crate::lower::stablehlo::hlo::Elem::I32, &[k, rows], 1);
                     let at = f.add(at, step)?;
                     let at = f.reshape(at, &[k * rows])?;
                     let block = f.take_rows(pool_v.val, at)?;
-                    let block = f.bitcast(block, kernels_xla::hlo::Elem::Bf16)?;
+                    let block = f.bitcast(block, crate::lower::stablehlo::hlo::Elem::Bf16)?;
                     let flat = f.reshape(block, &[k, rows * width])?;
                     let val = if rows * width == plane {
                         flat
                     } else {
                         f.slice_axis(flat, 1, 0, plane)?
                     };
-                    Ok(kernels_xla::tensor::Operand {
+                    Ok(crate::lower::stablehlo::tensor::Operand {
                         val,
                         rows: u32::try_from(k).unwrap_or(u32::MAX),
                         width: u32::try_from(plane).unwrap_or(u32::MAX),
@@ -804,7 +804,7 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Linear::MoeCombine {
                 routed,
                 weights: Some(weights),
@@ -831,7 +831,7 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
         }
     }
 }
@@ -839,14 +839,14 @@ impl Run<'_> {
 /// A GeGLU of `from` rows and more lands in bf16 behind a barrier
 /// (`kernel.glu.land_from`): XLA fuses it into no dot that reads it.
 fn glu_landed(
-    f: &mut kernels_xla::hlo::Func,
-    v: kernels_xla::hlo::Val,
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    v: crate::lower::stablehlo::hlo::Val,
     y: crate::handle::Tensor,
     from: i64,
-) -> kernels_xla::hlo::Val {
+) -> crate::lower::stablehlo::hlo::Val {
     if from == 0 || i64::from(y.rows) < from || y.dtype != dtype::Dtype::Bf16 {
         return v;
     }
-    let v = f.convert(v, kernels_xla::hlo::Elem::Bf16);
+    let v = f.convert(v, crate::lower::stablehlo::hlo::Elem::Bf16);
     f.barrier(v)
 }

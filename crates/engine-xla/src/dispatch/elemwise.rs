@@ -1,5 +1,5 @@
 use crate::handle::Tensor;
-use kernels_xla::elemwise;
+use crate::lower::stablehlo::elemwise;
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, RopeForm, ValueId};
 use poem_ir::{NormAxis, NormWeight};
@@ -19,7 +19,7 @@ impl DispatchElemwise for Run<'_> {
 }
 
 impl Run<'_> {
-    /// `kernels_xla::elemwise::rope::normed`: a rope over q and k (where
+    /// `crate::lower::stablehlo::elemwise::rope::normed`: a rope over q and k (where
     /// given) that per-head rms norms landed, turned from the rows those
     /// norms read, from `kernel.norm.rope_from` rows; the norms' results go
     /// unread. `false` (nothing lowered) where the chip or the kernel
@@ -114,12 +114,12 @@ impl Run<'_> {
         }
     }
 
-    fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_xla::Error> {
+    fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Elemwise::Sinusoid {
                 t,
@@ -242,7 +242,7 @@ impl Run<'_> {
                 z,
                 op: binary,
             } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::{Cmp, Elem};
+                use crate::lower::stablehlo::hlo::{Cmp, Elem};
                 let x_v = l.read(self.tensor(*x))?.val;
                 let y_v = l.read(self.tensor(*y))?.val;
                 let o_z = self.tensor(*z);
@@ -254,9 +254,9 @@ impl Run<'_> {
                     poem_ir::Dtype::F16 => Elem::F16,
                     poem_ir::Dtype::I32 => Elem::I32,
                     poem_ir::Dtype::U32 => Elem::U32,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut kernels_xla::hlo::Func, v: kernels_xla::hlo::Val| -> Result<kernels_xla::hlo::Val, kernels_xla::Error> {
+                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func, v: crate::lower::stablehlo::hlo::Val| -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
                     let v = f.convert(v, Elem::F32);
                     let d = f.dims(v).to_vec();
                     if d == [rows, width] {
@@ -281,7 +281,7 @@ impl Run<'_> {
                         let b = f.broadcast(r, &[rows, g, rep], &[0, 1])?;
                         f.reshape(b, &[rows, width]).map_err(Into::into)
                     } else {
-                        Err(kernels_xla::Error::Unsupported { op: op.name() })
+                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
                     }
                 };
                 let a = bcast(l.f(), x_v)?;
@@ -329,7 +329,7 @@ impl Run<'_> {
                 l.land(o_z, out)
             }),
             Elemwise::Unary { x, op: uop, y } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::Elem;
+                use crate::lower::stablehlo::hlo::Elem;
                 let x_op = l.read(self.tensor(*x))?;
                 let o_y = self.tensor(*y);
                 let land = o_y.landing();
@@ -337,7 +337,7 @@ impl Run<'_> {
                     poem_ir::Dtype::F32 => Elem::F32,
                     poem_ir::Dtype::Bf16 => Elem::Bf16,
                     poem_ir::Dtype::F16 => Elem::F16,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
                 let f = l.f();
                 let xf = f.convert(x_op.val, Elem::F32);
@@ -391,7 +391,7 @@ impl Run<'_> {
                 l.land(o_y, out)
             }),
             Elemwise::Select { cond, a, b, y } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::{Cmp, Elem};
+                use crate::lower::stablehlo::hlo::{Cmp, Elem};
                 let c_v = l.read(self.tensor(*cond))?.val;
                 let a_v = l.read(self.tensor(*a))?.val;
                 let b_v = l.read(self.tensor(*b))?.val;
@@ -402,9 +402,9 @@ impl Run<'_> {
                     poem_ir::Dtype::F32 => Elem::F32,
                     poem_ir::Dtype::Bf16 => Elem::Bf16,
                     poem_ir::Dtype::F16 => Elem::F16,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut kernels_xla::hlo::Func, v: kernels_xla::hlo::Val| -> Result<kernels_xla::hlo::Val, kernels_xla::Error> {
+                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func, v: crate::lower::stablehlo::hlo::Val| -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
                     let v = f.convert(v, Elem::F32);
                     let d = f.dims(v).to_vec();
                     if d == [rows, width] {
@@ -420,7 +420,7 @@ impl Run<'_> {
                         let s = f.reshape(v, &[])?;
                         f.splat(s, &[rows, width]).map_err(Into::into)
                     } else {
-                        Err(kernels_xla::Error::Unsupported { op: op.name() })
+                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
                     }
                 };
                 let cf = bcast(l.f(), c_v)?;
@@ -438,14 +438,14 @@ impl Run<'_> {
                 value,
                 y,
             } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::Elem;
+                use crate::lower::stablehlo::hlo::Elem;
                 let o_y = self.tensor(*y);
                 let land = o_y.landing();
                 let target_elem = match land.dtype {
                     poem_ir::Dtype::F32 => Elem::F32,
                     poem_ir::Dtype::Bf16 => Elem::Bf16,
                     poem_ir::Dtype::F16 => Elem::F16,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
                 let v = l.f().const_f(
                     target_elem,
@@ -455,7 +455,7 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             Elemwise::Cast { x, y } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::Elem;
+                use crate::lower::stablehlo::hlo::Elem;
                 let x_v = l.read(self.tensor(*x))?.val;
                 let o_y = self.tensor(*y);
                 let target_elem = match o_y.landing().dtype {
@@ -464,7 +464,7 @@ impl Run<'_> {
                     poem_ir::Dtype::F16 => Elem::F16,
                     poem_ir::Dtype::I32 => Elem::I32,
                     poem_ir::Dtype::U32 => Elem::U32,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
                 let v = l.f().convert(x_v, target_elem);
                 l.land(o_y, v)
@@ -475,13 +475,13 @@ impl Run<'_> {
                 axis,
                 y,
             } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::{Elem, Fold};
+                use crate::lower::stablehlo::hlo::{Elem, Fold};
                 let x_v = l.read(self.tensor(*x))?.val;
                 let o_y = self.tensor(*y);
                 let f = l.f();
                 let xf = f.convert(x_v, Elem::F32);
                 let [rows, width] = *f.dims(xf) else {
-                    return Err(kernels_xla::Error::Unsupported { op: op.name() });
+                    return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
                 };
                 let fold = match rop {
                     poem_ir::ReduceOp::Sum => Fold::Sum,
@@ -513,7 +513,7 @@ impl Run<'_> {
                 width: _,
                 y,
             } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::Elem;
+                use crate::lower::stablehlo::hlo::Elem;
                 let o_y = self.tensor(*y);
                 let land = o_y.landing();
                 let i = l
@@ -522,15 +522,15 @@ impl Run<'_> {
                 let v = l.f().convert(i, Elem::F32);
                 l.land(o_y, v)
             }),
-            Elemwise::BitUnpack { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Elemwise::BitUnpack { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Elemwise::Peer { x, at, y } => crate::lower::lower(self.ctx(), |l| {
-                use kernels_xla::hlo::{Elem, GatherDims};
+                use crate::lower::stablehlo::hlo::{Elem, GatherDims};
                 let x_v = l.read(self.tensor(*x))?.val;
                 let at_v = l.read(self.tensor(*at))?.val;
                 let o_y = self.tensor(*y);
                 let f = l.f();
                 let [rows, out_w] = *f.dims(at_v) else {
-                    return Err(kernels_xla::Error::Unsupported { op: op.name() });
+                    return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
                 };
                 let col_idx = f.convert(at_v, Elem::I32);
                 let row_idx = f.iota(Elem::I32, &[rows, out_w], 0);
@@ -553,7 +553,7 @@ impl Run<'_> {
                     poem_ir::Dtype::F32 => Elem::F32,
                     poem_ir::Dtype::Bf16 => Elem::Bf16,
                     poem_ir::Dtype::F16 => Elem::F16,
-                    _ => return Err(kernels_xla::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
                 let out = f.convert(gathered, target_elem);
                 l.land(o_y, out)
@@ -634,7 +634,7 @@ impl Run<'_> {
                 l.land(o_x, v)
             }),
             // The forms no builder makes.
-            Elemwise::Act { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Elemwise::Act { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,
@@ -956,11 +956,11 @@ impl Run<'_> {
             }),
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
         }
     }
 
-    pub(super) fn rmsnorm_op(&mut self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_xla::Error> {
+    pub(super) fn rmsnorm_op(&mut self, m: &poem_ir::RmsnormMatch) -> Result<(), crate::lower::stablehlo::Error> {
         if let (
             weight @ (NormWeight::Scale(_) | NormWeight::PlusOne(_)),
             NormAxis::Head(head_dim),
@@ -1067,7 +1067,7 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            _ => Err(kernels_xla::Error::Unsupported {
+            _ => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "fused.rmsnorm",
             }),
         }
@@ -1076,7 +1076,7 @@ impl Run<'_> {
     pub(super) fn layernorm_op(
         &self,
         m: &poem_ir::LayernormMatch,
-    ) -> Result<(), kernels_xla::Error> {
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         match (m.weight, m.bias) {
             (Some(weight), Some(bias)) => crate::lower::lower(self.ctx(), |l| {
                 let x_v = l.read(self.tensor(m.x))?;
@@ -1092,7 +1092,7 @@ impl Run<'_> {
                 let v = elemwise::norm::layernorm_no_scale(l.f(), x_v, m.eps, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            _ => Err(kernels_xla::Error::Unsupported {
+            _ => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "elemwise.layernorm",
             }),
         }
@@ -1101,9 +1101,9 @@ impl Run<'_> {
     pub(super) fn norm_gate_op(
         &self,
         m: &poem_ir::NormGateMatch,
-    ) -> Result<(), kernels_xla::Error> {
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         if m.res.is_some() != m.gate.is_some() {
-            return Err(kernels_xla::Error::Unsupported {
+            return Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "elemwise.norm_gate",
             });
         }
@@ -1143,7 +1143,7 @@ impl Run<'_> {
     pub(super) fn rmsnorm_gated_op(
         &self,
         m: &poem_ir::RmsnormGatedMatch,
-    ) -> Result<(), kernels_xla::Error> {
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let sigmoid = matches!(m.act, poem_ir::GateActivation::Sigmoid);
         let Some(weight) = m.weight else {
             return crate::lower::lower(self.ctx(), |l| {
@@ -1207,7 +1207,7 @@ impl Run<'_> {
     pub(super) fn res_blend_op(
         &self,
         m: &poem_ir::ResBlendMatch,
-    ) -> Result<(), kernels_xla::Error> {
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let y = self.tensor(m.y);
         let blocks = self.stacked_blocks(&m.blocks, y)?;
         crate::lower::lower(self.ctx(), |l| {
@@ -1239,7 +1239,7 @@ impl Run<'_> {
         &self,
         blocks: &[poem_ir::ValueId],
         y: Tensor,
-    ) -> Result<Vec<Tensor>, kernels_xla::Error> {
+    ) -> Result<Vec<Tensor>, crate::lower::stablehlo::Error> {
         let _ = y;
         Ok(blocks.iter().map(|b| self.tensor(*b)).collect())
     }
@@ -1259,16 +1259,16 @@ fn lands(rows: u32, width: u32, from: i64, below: i64) -> bool {
 /// A dense gemm's rows a row norm reads, behind a barrier where [`lands`]:
 /// XLA fuses the norm's sum of squares into no dot that produced them.
 fn norm_landed(
-    f: &mut kernels_xla::hlo::Func,
-    x: kernels_xla::Operand,
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    x: crate::lower::stablehlo::Operand,
     dot: bool,
     from: i64,
     below: i64,
-) -> kernels_xla::Operand {
+) -> crate::lower::stablehlo::Operand {
     if !dot || !lands(x.rows, x.width, from, below) {
         return x;
     }
-    kernels_xla::Operand {
+    crate::lower::stablehlo::Operand {
         val: f.barrier(x.val),
         ..x
     }
@@ -1278,17 +1278,17 @@ fn norm_landed(
 /// barrier where [`lands`]: XLA fuses the norm into no dot that reads them
 /// (Gemma-4-12B cut's 1664-row fire 56.9 -> 56.5 ms).
 fn rows_landed(
-    f: &mut kernels_xla::hlo::Func,
-    v: kernels_xla::hlo::Val,
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    v: crate::lower::stablehlo::hlo::Val,
     rows: u32,
     width: u32,
     when: bool,
     from: i64,
     below: i64,
-) -> kernels_xla::hlo::Val {
+) -> crate::lower::stablehlo::hlo::Val {
     if !when || !lands(rows, width, from, below) {
         return v;
     }
-    let v = f.convert(v, kernels_xla::hlo::Elem::Bf16);
+    let v = f.convert(v, crate::lower::stablehlo::hlo::Elem::Bf16);
     f.barrier(v)
 }

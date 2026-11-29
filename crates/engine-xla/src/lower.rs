@@ -5,10 +5,10 @@
 
 use crate::emit::{Ctx, Cx};
 use crate::handle::{RaggedTensor, Tensor};
-use kernels_xla::Error;
-use kernels_xla::hlo::{Func, Val};
-use kernels_xla::tensor::Operand;
-use kernels_xla::tuning::Tuning;
+use crate::lower::stablehlo::Error;
+use crate::lower::stablehlo::hlo::{Func, Val};
+use crate::lower::stablehlo::tensor::Operand;
+use crate::lower::stablehlo::tuning::Tuning;
 
 /// A kernel call under construction.
 pub struct Lower<'a, 'b> {
@@ -38,20 +38,20 @@ impl Lower<'_, '_> {
     }
 
     /// A slot table `t` of a recurrent pool whose slots lie where `map`
-    /// puts them ([`kernels_xla::tensor::PageMap`]): each slot as its block
+    /// puts them ([`crate::lower::stablehlo::tensor::PageMap`]): each slot as its block
     /// of the pool's plane, the `-(s) - 1` encoding kept. The identity reads
     /// `t` as it is.
     pub fn read_slots(
         &mut self,
         t: Tensor,
-        map: kernels_xla::tensor::PageMap,
+        map: crate::lower::stablehlo::tensor::PageMap,
     ) -> Result<Operand, Error> {
         let o = self.read(t)?;
         if map.is_identity() {
             return Ok(o);
         }
         let f = self.cx.func();
-        let v = f.convert(o.val, kernels_xla::hlo::Elem::I32);
+        let v = f.convert(o.val, crate::lower::stablehlo::hlo::Elem::I32);
         let v = map.apply(f, v)?;
         Ok(Operand {
             val: v,
@@ -71,13 +71,13 @@ impl Lower<'_, '_> {
     }
 
     /// A bank, codes, then scales, then biases. A bank of pre-scaled weights
-    /// (`E5m2` codes, `kernels_xla::pack`) reads only its codes: its factor
+    /// (`E5m2` codes, `crate::lower::stablehlo::pack`) reads only its codes: its factor
     /// operands keep their planes' shapes over the codes' value, which no
     /// kernel reads for such a bank.
     pub fn bank(
         &mut self,
         w: crate::handle::Bank,
-    ) -> Result<kernels_xla::tensor::Bank<Operand>, Error> {
+    ) -> Result<crate::lower::stablehlo::tensor::Bank<Operand>, Error> {
         if w.codes.dtype != dtype::Dtype::E5m2 {
             return w.try_map(|t| self.read(t));
         }
@@ -88,7 +88,7 @@ impl Lower<'_, '_> {
             width: t.width,
             dtype: t.dtype,
         };
-        Ok(kernels_xla::tensor::Bank {
+        Ok(crate::lower::stablehlo::tensor::Bank {
             codes,
             scales: stand_in(w.scales),
             biases: w.biases.map(stand_in),
@@ -100,7 +100,7 @@ impl Lower<'_, '_> {
     /// Stages one layer's streamed banks (`crate::store::streamed`, an
     /// atom's planes) before any select reads them: the experts `routes`
     /// names in no slot are copied from each bank's host copy into its
-    /// staging rows (`kernels_xla::hlo::Func::stage_misses`; none missing,
+    /// staging rows (`crate::lower::stablehlo::hlo::Func::stage_misses`; none missing,
     /// no copy), the pool landed once. Answers each bank's table.
     pub fn stage_group(
         &mut self,
@@ -145,7 +145,7 @@ impl Lower<'_, '_> {
     }
 
     /// A streamed bank as the dense `[experts · rows, width]` value the base
-    /// build reads: a bank view of the pool (`kernels_xla::hlo::BankAt`),
+    /// build reads: a bank view of the pool (`crate::lower::stablehlo::hlo::BankAt`),
     /// expert `e`'s panels at pool row `table[e]`, which the grouped matmul
     /// reads in place.
     pub fn pooled_bank(
@@ -156,7 +156,7 @@ impl Lower<'_, '_> {
     ) -> Result<Operand, Error> {
         let pool = self.cx.read(bank.pool)?;
         let f = self.cx.func();
-        let val = f.bank_view(kernels_xla::hlo::BankAt {
+        let val = f.bank_view(crate::lower::stablehlo::hlo::BankAt {
             pool,
             table,
             offset: 0,
@@ -176,7 +176,7 @@ impl Lower<'_, '_> {
     pub fn ragged(
         &mut self,
         r: RaggedTensor,
-    ) -> Result<kernels_xla::tensor::RaggedTensor<Operand>, Error> {
+    ) -> Result<crate::lower::stablehlo::tensor::RaggedTensor<Operand>, Error> {
         r.try_map(|t| self.read(t))
     }
 
@@ -207,8 +207,8 @@ impl Lower<'_, '_> {
         }
         let old = self.cx.read(t)?;
         let f = self.cx.func();
-        let r = f.const_i(kernels_xla::hlo::Elem::I32, 0, &[]);
-        let c = f.const_i(kernels_xla::hlo::Elem::I32, i64::from(column), &[]);
+        let r = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
+        let c = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, i64::from(column), &[]);
         let merged = f.dynamic_update_slice(old, v, &[r, c])?;
         self.cx.write(t, merged)
     }
@@ -220,17 +220,18 @@ impl Lower<'_, '_> {
         if n == i64::from(t.rows) {
             return self.cx.write(t, v);
         }
-        let elem = kernels_xla::elem_of("layout", t.dtype)?;
+        let elem = crate::lower::stablehlo::elem_of("layout", t.dtype)?;
         let v = self.cx.func().convert(v, elem);
         let old = self.cx.read(t)?;
         let f = self.cx.func();
-        let zero = f.const_i(kernels_xla::hlo::Elem::I32, 0, &[]);
+        let zero = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
         let merged = f.dynamic_update_slice(old, v, &[zero, zero])?;
         self.cx.write(t, merged)
     }
 }
 
 pub mod attn;
+pub mod stablehlo;
 
 /// Lowers a kernel call that lands several pool planes: once a plane, each
 /// time reading its operands afresh and landing only that plane (the others'
@@ -296,8 +297,8 @@ pub fn lower(
 pub mod linear {
     use crate::emit::Ctx;
     use crate::handle::{Bank, Tensor};
-    use kernels_xla::Error;
-    use kernels_xla::linear::{decode, kquant, nvfp4, quant};
+    use crate::lower::stablehlo::Error;
+    use crate::lower::stablehlo::linear::{decode, kquant, nvfp4, quant};
 
     use super::lower;
 

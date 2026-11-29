@@ -13,7 +13,7 @@ use crate::weights::Weights;
 pub fn run(
     device: &Device,
     tracer: Tracer<'_>,
-    extra: &[kernels_xla::hlo::Val],
+    extra: &[crate::lower::stablehlo::hlo::Val],
     weights: Option<&Weights>,
     pools: &mut Pools,
     inputs: &Inputs,
@@ -43,7 +43,7 @@ pub fn run(
 pub fn compile(
     device: &Device,
     tracer: Tracer<'_>,
-    extra: &[kernels_xla::hlo::Val],
+    extra: &[crate::lower::stablehlo::hlo::Val],
 ) -> Result<std::sync::Arc<crate::device::Program>> {
     let (text, sig) = tracer.finish(extra);
     device.program(&text, sig)

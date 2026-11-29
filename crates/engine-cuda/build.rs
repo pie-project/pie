@@ -1,12 +1,8 @@
 //! The fingerprint of the code that shapes what a deployment's bodies hold
-//! (`serve::measured`): this crate's sources and the kernel crate it builds
-//! over (its Rust and its kernels' sources). A record of what the bodies
-//! took is kept across pie versions that change none of them, and measured
-//! again by one that changes any; nothing of the build's version, commit or
-//! file times keys it. Test-only code shapes no body: the items under
-//! `#[cfg(test)]` / `#[cfg(all(test, ...))]` are left out of the hash
-//! ([`strip_tests`]), as are `tests/` and `benches/` (outside the roots).
+//! (`serve::measured`), committed bodies records, and embedded NVRTC header
+//! shims (`shim/`) + public CUDA device headers (`kernels/cuda/include/`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -21,6 +17,32 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn walk_rel(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    sorted.sort();
+    for path in sorted {
+        if path.is_dir() {
+            walk_rel(&path, base, out);
+        } else {
+            out.push(
+                path.strip_prefix(base)
+                    .expect("walked from base")
+                    .to_path_buf(),
+            );
+        }
+    }
+}
+
+fn spell(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The end (exclusive) of the item starting at `at`: through its block's
@@ -82,7 +104,6 @@ fn item_end(src: &[u8], mut at: usize) -> usize {
                 continue;
             }
             b'\'' => {
-                // A char literal ('x', '\n', '\u{..}'), not a lifetime.
                 let close = if src.get(at + 1) == Some(&b'\\') {
                     src[at + 2..]
                         .iter()
@@ -118,9 +139,6 @@ fn item_end(src: &[u8], mut at: usize) -> usize {
     src.len()
 }
 
-/// `src` without its test-only items: each item an attribute
-/// `#[cfg(test)]` or `#[cfg(all(test, ...))]` gates, with its other
-/// attributes and doc comments.
 fn strip_tests(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -132,7 +150,6 @@ fn strip_tests(src: &str) -> String {
         if line_start
             && (trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,"))
         {
-            // Past the attribute's own closing bracket, then the item.
             let open = at + (rest.len() - trimmed.len()) + 1;
             let mut depth = 0i32;
             let mut k = open;
@@ -159,8 +176,75 @@ fn strip_tests(src: &str) -> String {
     out
 }
 
+fn emit_cuda_headers(manifest: &Path, out: &Path) {
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/engine-cuda lives two levels below workspace root");
+    let shim_dir = manifest.join("shim");
+    let include_dir = workspace.join("kernels/cuda/include");
+
+    println!("cargo:rerun-if-changed={}", shim_dir.display());
+    println!("cargo:rerun-if-changed={}", include_dir.display());
+
+    let mut shim_files = Vec::new();
+    walk_rel(&shim_dir, &shim_dir, &mut shim_files);
+    let mut include_files = Vec::new();
+    walk_rel(&include_dir, &include_dir, &mut include_files);
+
+    let mut shim_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for rel in shim_files {
+        shim_map.insert(spell(&rel), rel);
+    }
+    let mut include_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for rel in include_files {
+        include_map.insert(spell(&rel), rel);
+    }
+
+    let mut shim_rows = String::new();
+    for (name, rel) in &shim_map {
+        let rel_s = spell(rel);
+        println!("cargo:rerun-if-changed={}", shim_dir.join(rel).display());
+        shim_rows.push_str(&format!(
+            "    Header {{ name: {name:?}, text: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/shim/{rel_s}\")) }},\n"
+        ));
+    }
+
+    let mut include_rows = String::new();
+    for (name, rel) in &include_map {
+        let rel_s = spell(rel);
+        println!("cargo:rerun-if-changed={}", include_dir.join(rel).display());
+        include_rows.push_str(&format!(
+            "    Header {{ name: {name:?}, text: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../kernels/cuda/include/{rel_s}\")) }},\n"
+        ));
+        if !name.contains('/') {
+            let compat = format!("prim/{name}");
+            include_rows.push_str(&format!(
+                "    Header {{ name: {compat:?}, text: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../kernels/cuda/include/{rel_s}\")) }},\n"
+            ));
+        }
+    }
+
+    std::fs::write(
+        out.join("cuda_headers.rs"),
+        format!(
+            "// GENERATED by crates/engine-cuda/build.rs. Do not edit.\n\
+             #[rustfmt::skip]\n\
+             pub const SHIM: &[Header] = &[\n{shim_rows}];\n\n\
+             #[rustfmt::skip]\n\
+             pub const INCLUDE: &[Header] = &[\n{include_rows}];\n"
+        ),
+    )
+    .expect("OUT_DIR is writable");
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets it"));
+
+    emit_cuda_headers(&manifest, &out);
+
     let kernels = manifest
         .join("..")
         .join(if std::env::var_os("CARGO_FEATURE_ROCM").is_some() {
@@ -170,6 +254,7 @@ fn main() {
         });
     let roots = [
         manifest.join("src"),
+        manifest.join("shim"),
         kernels.join("src"),
         kernels.join("kernels"),
         kernels.join("shim"),
@@ -192,7 +277,6 @@ fn main() {
         })
         .collect();
     named.sort();
-    // FNV-1a over each file's name and bytes, in name order.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut eat = |bytes: &[u8]| {
         for byte in bytes {
@@ -214,16 +298,9 @@ fn main() {
         eat(&kept);
         eat(&[0]);
     }
-    std::fs::write(
-        PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets it")).join("bodies_build"),
-        format!("{hash:016x}"),
-    )
-    .expect("OUT_DIR is writable");
+    std::fs::write(out.join("bodies_build"), format!("{hash:016x}")).expect("OUT_DIR is writable");
     println!("cargo:rustc-env=PIE_BODIES_BUILD={hash:016x}");
 
-    // The committed bodies records (`profiles/bodies/<key>`, `pie tune
-    // export --engine cuda`), carried by key: a load whose cache holds no
-    // record of its key takes the committed one.
     let committed = manifest.join("profiles").join("bodies");
     println!("cargo:rerun-if-changed={}", committed.display());
     let mut records: Vec<(String, PathBuf)> = std::fs::read_dir(&committed)
@@ -250,6 +327,5 @@ fn main() {
         ));
     }
     table.push_str("];\n");
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets it"));
     std::fs::write(out.join("committed_bodies.rs"), table).expect("OUT_DIR is writable");
 }

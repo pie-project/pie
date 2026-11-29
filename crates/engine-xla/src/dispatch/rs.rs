@@ -6,7 +6,7 @@
 
 use crate::handle::Committed;
 use crate::handle::Tensor;
-use kernels_xla::Error;
+use crate::lower::stablehlo::Error;
 use poem_ir::ValueId;
 
 use crate::rs::{Seat, WindowInputs};
@@ -18,10 +18,10 @@ use crate::trace::{Root, Source};
 /// dropped row (`rs::DROP`) stays out of range.
 fn plane_rows(
     cx: &mut crate::emit::Cx<'_>,
-    rows: kernels_xla::hlo::Val,
+    rows: crate::lower::stablehlo::hlo::Val,
     map: crate::store::Map,
     tokens: i64,
-) -> Result<kernels_xla::hlo::Val, Error> {
+) -> Result<crate::lower::stablehlo::hlo::Val, Error> {
     if map.stride == 1 && map.offset == 0 {
         return Ok(rows);
     }
@@ -35,7 +35,7 @@ fn plane_rows(
     let row = cx.mul(block, t)?;
     let row = cx.add(row, token)?;
     let drop = cx.like_i(rows, i64::from(crate::rs::DROP));
-    let dropped = cx.compare(kernels_xla::hlo::Cmp::Eq, rows, drop)?;
+    let dropped = cx.compare(crate::lower::stablehlo::hlo::Cmp::Eq, rows, drop)?;
     Ok(cx.select(dropped, rows, row)?)
 }
 
@@ -112,7 +112,7 @@ impl Run<'_> {
             let replayed = cx.take_rows(buf, buffer_row)?;
             let owned = cx.take_rows(mine, own_row)?;
             let zero = cx.like_i(from_buffer, 0);
-            let pick = cx.compare(kernels_xla::hlo::Cmp::Ne, from_buffer, zero)?;
+            let pick = cx.compare(crate::lower::stablehlo::hlo::Cmp::Ne, from_buffer, zero)?;
             let width = cx.dims(replayed)[1];
             let pick = cx.broadcast(pick, &[n, width], &[0])?;
             let rows = cx.select(pick, replayed, owned)?;
@@ -120,7 +120,7 @@ impl Run<'_> {
             let rows_own = i64::from(own.rows);
             let stash = flat(cx, map.stash, rows_own)?;
             let stash = plane_rows(cx, stash, at, tokens)?;
-            let next = cx.put_rows(buf, stash, mine, kernels_xla::hlo::Combine::Set)?;
+            let next = cx.put_rows(buf, stash, mine, crate::lower::stablehlo::hlo::Combine::Set)?;
             cx.write(buffer, next)
         })?;
         Ok(ext)

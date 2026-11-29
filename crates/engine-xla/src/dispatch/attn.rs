@@ -1,14 +1,14 @@
-use kernels_xla::attn;
+use crate::lower::stablehlo::attn;
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operands, StructKind};
 
 use crate::run::{Run, StructSlot};
 
-fn segment(segment: VoxelSegment) -> kernels_xla::attn::voxel::Segment {
+fn segment(segment: VoxelSegment) -> crate::lower::stablehlo::attn::voxel::Segment {
     match segment {
-        VoxelSegment::Clip => kernels_xla::attn::voxel::Segment::Lane,
-        VoxelSegment::Frames(n) => kernels_xla::attn::voxel::Segment::Frames(n),
+        VoxelSegment::Clip => crate::lower::stablehlo::attn::voxel::Segment::Lane,
+        VoxelSegment::Frames(n) => crate::lower::stablehlo::attn::voxel::Segment::Frames(n),
     }
 }
 
@@ -21,7 +21,7 @@ impl DispatchAttn for Run<'_> {
 
 impl Run<'_> {
     /// What this fire appended to `cache`, for a prefill reading it.
-    fn fresh(&self, cache: poem_ir::ValueId) -> Option<kernels_xla::attn::flash::Appended> {
+    fn fresh(&self, cache: poem_ir::ValueId) -> Option<crate::lower::stablehlo::attn::flash::Appended> {
         self.appended
             .iter()
             .find(|(c, _)| *c == cache)
@@ -32,7 +32,7 @@ impl Run<'_> {
         u32::try_from(self.qo_indptr_host().len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
-    fn attention(&mut self, op: &Attn) -> Result<(), kernels_xla::Error> {
+    fn attention(&mut self, op: &Attn) -> Result<(), crate::lower::stablehlo::Error> {
         // A latent attention through a selection of every key its rows see
         // reads their causal range: the unselected walk (blocked for a
         // prompt), not a gather of each row's list.
@@ -74,7 +74,7 @@ impl Run<'_> {
             // region (`poem_ir::Dim::Capturing`); this backend lays none
             // yet, so a capturing fire is refused by name.
             Attn::ScoreCapture { .. } | Attn::ScorePages { .. } => {
-                Err(kernels_xla::Error::Backend {
+                Err(crate::lower::stablehlo::Error::Backend {
                     op: "attn.score_capture",
                     detail: "this backend does not yet lay a capturing lane's score rows in its \
                          reading program's guest region"
@@ -95,7 +95,7 @@ impl Run<'_> {
                 let k_v = l.read(self.tensor(*k))?;
                 let v_v = l.read(self.tensor(*v))?;
                 let o_y = self.tensor(*o);
-                let v = kernels_xla::attn::voxel::attention(
+                let v = crate::lower::stablehlo::attn::voxel::attention(
                     l.f(),
                     q_v,
                     k_v,
@@ -256,7 +256,7 @@ impl Run<'_> {
                     .iter()
                     .find(|g| g.indptr == Some(pool.page_indptr))
                     .and_then(|g| g.last_page_len)
-                    .ok_or(kernels_xla::Error::Unsupported { op: op.name() })?;
+                    .ok_or(crate::lower::stablehlo::Error::Unsupported { op: op.name() })?;
                 crate::lower::attn::kv_ends(
                     self.ctx(),
                     self.tensor(*request_of_token),
@@ -402,7 +402,7 @@ impl Run<'_> {
                         poem_ir::RaggedMask::None | poem_ir::RaggedMask::GroupBlockDiagonal,
                         Some(_),
                     ) => {
-                        return Err(kernels_xla::Error::Backend {
+                        return Err(crate::lower::stablehlo::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model states \
                                      none on: only an attention the model text spells \
@@ -411,7 +411,7 @@ impl Run<'_> {
                         });
                     }
                     (poem_ir::RaggedMask::RelativeBias { .. }, Some(_)) => {
-                        return Err(kernels_xla::Error::Backend {
+                        return Err(crate::lower::stablehlo::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention the \
                                      model already biases (a relative bias); the two do not \
@@ -813,7 +813,7 @@ impl Run<'_> {
                 window: Some(_),
                 selection: None,
                 ..
-            } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Attn::MlaDecode {
                 q,
                 plan: _,
@@ -1034,7 +1034,7 @@ impl Run<'_> {
             Attn::IndexTopk {
                 score: IndexScore::BlockMax,
                 ..
-            } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Attn::IndexKvAppend {
                 k,
                 keys,
@@ -1110,7 +1110,7 @@ impl Run<'_> {
                 // by the ratio they closed at.
                 self.boundaries.push((*boundary_pos, *ratio));
                 let Some(([state_kv, state_score], state_maps)) = self.pool_state(*pages) else {
-                    return Err(kernels_xla::Error::Unsupported {
+                    return Err(crate::lower::stablehlo::Error::Unsupported {
                         op: "attn.pool_gather",
                     });
                 };
@@ -1139,7 +1139,7 @@ impl Run<'_> {
                 ratio,
             } => {
                 let Some(([state_kv, state_score], state_maps)) = self.pool_state(*pages) else {
-                    return Err(kernels_xla::Error::Unsupported {
+                    return Err(crate::lower::stablehlo::Error::Unsupported {
                         op: "attn.pool_state_write",
                     });
                 };
@@ -1241,7 +1241,7 @@ impl Run<'_> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
         }
     }
 }
@@ -1270,7 +1270,7 @@ impl Run<'_> {
         w: poem_ir::ValueId,
         n: u32,
         k: u32,
-    ) -> Result<crate::handle::Tensor, kernels_xla::Error> {
+    ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
         match self.banked(w) {
             Some(bank) => {
                 let out = self.temp(n, k, poem_ir::Dtype::Bf16);

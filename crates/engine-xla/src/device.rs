@@ -266,7 +266,7 @@ impl Device {
 
     /// [`Device::upload`] into the device's pinned host memory, which its
     /// programs read through a host parameter
-    /// (`kernels_xla::hlo::Func::pin_host`).
+    /// (`crate::lower::stablehlo::hlo::Func::pin_host`).
     pub fn upload_host(&self, dtype: Dtype, rows: u32, width: u32, bytes: &[u8]) -> Result<Buffer> {
         let ty = storage(dtype, rows, width).ok_or_else(|| Fault::Unbound {
             what: format!("a {dtype:?} plane, which has no storage form on this device"),
@@ -303,7 +303,7 @@ impl Device {
         let ty = storage(dtype, rows, width).ok_or_else(|| Fault::Unbound {
             what: format!("a {dtype:?} plane, which has no storage form on this device"),
         })?;
-        let mut f = kernels_xla::hlo::Func::new("main");
+        let mut f = crate::lower::stablehlo::hlo::Func::new("main");
         let z = if ty.elem.is_float() {
             f.const_f(ty.elem, 0.0, &ty.dims)
         } else {
@@ -1228,8 +1228,8 @@ pub(crate) fn open_client(plugin: Option<&std::path::Path>) -> Result<Client> {
 
 /// The PJRT type an element lands as.
 #[must_use]
-pub fn element_type(elem: kernels_xla::hlo::Elem) -> ElementType {
-    use kernels_xla::hlo::Elem;
+pub fn element_type(elem: crate::lower::stablehlo::hlo::Elem) -> ElementType {
+    use crate::lower::stablehlo::hlo::Elem;
     match elem {
         Elem::Pred => ElementType::Pred,
         Elem::I8 => ElementType::S8,

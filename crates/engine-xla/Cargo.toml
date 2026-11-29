@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 dtype = { package = "pie-dtype", path = "../dtype" }
-kernels-xla = { path = "../kernels-xla" }
+poem-loop = { path = "../poem-loop" }
 libloading = "0.9"
 libc = "0.2"
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }

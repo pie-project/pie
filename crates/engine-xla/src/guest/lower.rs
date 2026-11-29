@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use eta_compiler::codegen::launch::{LaunchOp, LaunchPackage, ValueOrigin};
 use eta_ir::op::tags;
 use eta_ir::{Dtype, RngKind, rng};
-use kernels_xla::hlo::{Cmp, Elem, Fold, Func, Malformed, ScatterDims, Ty, Val};
+use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Malformed, ScatterDims, Ty, Val};
 
 /// Why a stage has no StableHLO form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +159,7 @@ fn pool_rows_write(f: &mut Func, pool: Val, ids: Val, rows: Val) -> Lowering<Val
     } else {
         rows
     };
-    Ok(f.put_rows(pool, ids, rows, kernels_xla::hlo::Combine::Set)?)
+    Ok(f.put_rows(pool, ids, rows, crate::lower::stablehlo::hlo::Combine::Set)?)
 }
 
 /// `a / b` and `a % b`, elementwise, truncating (Rust's `/` and `%`), for a
@@ -1139,12 +1139,12 @@ impl Lower<'_> {
         let values = self.f.gather(
             plane,
             at,
-            &kernels_xla::hlo::GatherDims {
+            &crate::lower::stablehlo::hlo::GatherDims {
                 offset_dims: vec![],
                 collapsed_slice_dims: vec![0],
                 start_index_map: vec![0],
                 index_vector_dim: 2,
-                ..kernels_xla::hlo::GatherDims::default()
+                ..crate::lower::stablehlo::hlo::GatherDims::default()
             },
             &[1],
         )?;
@@ -2147,14 +2147,14 @@ impl Lower<'_> {
                 // level's lanes up to a pivot index. Both are found by
                 // bisection, a masked reduce a round, without a sort
                 // (v6e census, sampled c64: the sort was most of the step).
-                let cut = Box::new(move |f: &mut Func| -> kernels_xla::hlo::Built<Vec<Val>> {
+                let cut = Box::new(move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
                     let keep = nucleus_prefix(f, x, key, p, per_row, &grid)?;
                     Ok(vec![f.convert(keep, Elem::I32)])
                 })
-                    as Box<dyn FnOnce(&mut Func) -> kernels_xla::hlo::Built<Vec<Val>>>;
+                    as Box<dyn FnOnce(&mut Func) -> crate::lower::stablehlo::hlo::Built<Vec<Val>>>;
                 // With a negative lane the mass before a lane need not grow:
                 // the lanes in order, their verdicts sorted back by index.
-                let general = Box::new(move |f: &mut Func| -> kernels_xla::hlo::Built<Vec<Val>> {
+                let general = Box::new(move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
                     let index = f.iota(Elem::I32, &grid, 2);
                     let sorted = f.sort(&[key, index], 2, true, |f, a, b| {
                         f.compare(Cmp::Gt, a[0], b[0])
@@ -2168,7 +2168,7 @@ impl Lower<'_> {
                     })?;
                     Ok(vec![back[1]])
                 })
-                    as Box<dyn FnOnce(&mut Func) -> kernels_xla::hlo::Built<Vec<Val>>>;
+                    as Box<dyn FnOnce(&mut Func) -> crate::lower::stablehlo::hlo::Built<Vec<Val>>>;
                 let verdict = self.f.case(branch, &[out_ty], vec![cut, general])?;
                 let zero = self.f.const_i(Elem::I32, 0, &grid);
                 self.f.compare(Cmp::Ne, verdict[0], zero)?
@@ -2253,9 +2253,9 @@ impl Lower<'_> {
         let table = self.f.reshape(base, &[b * n0, rest])?;
         let updates = self.f.reshape(updates, &[b * k, rest])?;
         let combine = if add {
-            kernels_xla::hlo::Combine::Add
+            crate::lower::stablehlo::hlo::Combine::Add
         } else {
-            kernels_xla::hlo::Combine::Set
+            crate::lower::stablehlo::hlo::Combine::Set
         };
         let y = self.f.scatter(
             table,
@@ -2277,7 +2277,7 @@ impl Lower<'_> {
 
 /// The exponent of positive finite nonzero f32 lanes: `floor(log2 v)`,
 /// subnormals included.
-fn exponent(f: &mut Func, v: Val) -> kernels_xla::hlo::Built<Val> {
+fn exponent(f: &mut Func, v: Val) -> crate::lower::stablehlo::hlo::Built<Val> {
     let bits = f.bitcast(v, Elem::I32)?;
     let s23 = f.like_i(bits, 23);
     let field = f.shr(bits, s23)?;
@@ -2292,7 +2292,7 @@ fn exponent(f: &mut Func, v: Val) -> kernels_xla::hlo::Built<Val> {
 }
 
 /// `2^k` for i32 lanes `k` in `0..=127`.
-fn pow2(f: &mut Func, k: Val) -> kernels_xla::hlo::Built<Val> {
+fn pow2(f: &mut Func, k: Val) -> crate::lower::stablehlo::hlo::Built<Val> {
     let bias = f.like_i(k, 127);
     let e = f.add(k, bias)?;
     let s23 = f.like_i(k, 23);
@@ -2304,7 +2304,7 @@ fn pow2(f: &mut Func, k: Val) -> kernels_xla::hlo::Built<Val> {
 /// XLA's float remainder rounds the quotient, so this subtracts `y`'s
 /// largest power-of-two multiple below the remainder until it is below
 /// `|y|`: every subtraction is exact (Sterbenz), and each halves the rest.
-fn fmod(f: &mut Func, x: Val, y: Val) -> kernels_xla::hlo::Built<Val> {
+fn fmod(f: &mut Func, x: Val, y: Val) -> crate::lower::stablehlo::hlo::Built<Val> {
     let dims = f.dims(x).to_vec();
     let ax = f.abs(x);
     let ay = f.abs(y);
@@ -2385,7 +2385,7 @@ fn flat_rows(dims: &[i64]) -> Vec<i64> {
 }
 
 /// The value an order key stands for (-0 read as +0, NaN as a NaN).
-fn key_value_of(f: &mut Func, key: Val) -> kernels_xla::hlo::Built<Val> {
+fn key_value_of(f: &mut Func, key: Val) -> crate::lower::stablehlo::hlo::Built<Val> {
     let flip = f.like_i(key, 0x7FFF_FFFF);
     let flipped = f.xor(key, flip)?;
     let zero = f.like_i(key, 0);
@@ -2396,12 +2396,12 @@ fn key_value_of(f: &mut Func, key: Val) -> kernels_xla::hlo::Built<Val> {
 
 /// The exclusive prefix sum of `x` (f32) along its last axis: log2(n)
 /// shifted adds.
-fn scan_sum_exclusive(f: &mut Func, x: Val) -> kernels_xla::hlo::Built<Val> {
+fn scan_sum_exclusive(f: &mut Func, x: Val) -> crate::lower::stablehlo::hlo::Built<Val> {
     let dims = f.dims(x).to_vec();
     let r = dims.len();
     let n = dims[r - 1];
     let zero = f.const_f(Elem::F32, 0.0, &[]);
-    let shift = |f: &mut Func, v: Val, k: i64| -> kernels_xla::hlo::Built<Val> {
+    let shift = |f: &mut Func, v: Val, k: i64| -> crate::lower::stablehlo::hlo::Built<Val> {
         let mut hi = dims.clone();
         hi[r - 1] = n - k;
         let head = f.slice(v, &vec![0; r], &hi, &vec![1; r])?;
@@ -2442,12 +2442,12 @@ fn kth_ukey(
     real: Val,
     t: Val,
     grid: &[i64; 3],
-) -> kernels_xla::hlo::Built<(Val, Val)> {
+) -> crate::lower::stablehlo::hlo::Built<(Val, Val)> {
     let row = [grid[0], grid[1]];
     let sign = f.like_i(key, i64::from(i32::MIN));
     let ukey = f.xor(key, sign)?;
     let ukey = f.bitcast(ukey, Elem::U32)?;
-    let count_ge = |f: &mut Func, at: Val| -> kernels_xla::hlo::Built<Val> {
+    let count_ge = |f: &mut Func, at: Val| -> crate::lower::stablehlo::hlo::Built<Val> {
         let at = f.broadcast(at, grid, &[0, 1])?;
         let ge = f.compare(Cmp::Ge, ukey, at)?;
         let ge = f.and(ge, real)?;
@@ -2483,7 +2483,7 @@ fn nucleus_prefix(
     p: Val,
     p_row: Val,
     grid: &[i64; 3],
-) -> kernels_xla::hlo::Built<Val> {
+) -> crate::lower::stablehlo::hlo::Built<Val> {
     let [b, rows, n] = *grid;
     let row = [b, rows];
     // the keys as unsigned, in the same order
@@ -2492,7 +2492,7 @@ fn nucleus_prefix(
     let ukey = f.bitcast(ukey, Elem::U32)?;
     let zero_x = f.const_f(Elem::F32, 0.0, grid);
     // the mass of the lanes whose key is above `at` (`[B, R]` u32)
-    let mass_above = |f: &mut Func, at: Val| -> kernels_xla::hlo::Built<Val> {
+    let mass_above = |f: &mut Func, at: Val| -> crate::lower::stablehlo::hlo::Built<Val> {
         let at = f.broadcast(at, grid, &[0, 1])?;
         let above = f.compare(Cmp::Gt, ukey, at)?;
         let v = f.select(above, x, zero_x)?;
@@ -2529,7 +2529,7 @@ fn nucleus_prefix(
     let col = f.iota(Elem::I32, grid, 2);
     // J: the last index whose mass before is below p (index 0 always is:
     // the mass above the level is below p, the level's key at or above T)
-    let mass_before = |f: &mut Func, j: Val| -> kernels_xla::hlo::Built<Val> {
+    let mass_before = |f: &mut Func, j: Val| -> crate::lower::stablehlo::hlo::Built<Val> {
         let j = f.broadcast(j, grid, &[0, 1])?;
         let earlier = f.compare(Cmp::Lt, col, j)?;
         let v = f.select(earlier, level_x, zero_x)?;

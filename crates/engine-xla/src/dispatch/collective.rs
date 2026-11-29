@@ -1,4 +1,4 @@
-use kernels_xla::collective;
+use crate::lower::stablehlo::collective;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 
@@ -14,7 +14,7 @@ impl DispatchCollective for Run<'_> {
 }
 
 impl Run<'_> {
-    fn collective(&mut self, op: &Collective) -> Result<(), kernels_xla::Error> {
+    fn collective(&mut self, op: &Collective) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Collective::AllReduce { buf, buf_out: _ } => collective::all_reduce(self.tensor(*buf)),
             Collective::AllGather { x, y } => crate::lower::lower(self.ctx(), |l| {
@@ -29,8 +29,8 @@ impl Run<'_> {
                 let v = collective::reduce_scatter(l.f(), x_v, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Collective::Dispatch { .. } => Err(kernels_xla::Error::Unsupported { op: "dispatch" }),
-            Collective::Combine { .. } => Err(kernels_xla::Error::Unsupported { op: "combine" }),
+            Collective::Dispatch { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: "dispatch" }),
+            Collective::Combine { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: "combine" }),
         }
     }
 }

@@ -1,4 +1,4 @@
-use kernels_xla::sampling;
+use crate::lower::stablehlo::sampling;
 use poem_exec::{DispatchSampling, KernelError};
 use poem_ir::{Operands, Sampling};
 
@@ -12,7 +12,7 @@ impl DispatchSampling for Run<'_> {
 }
 
 impl Run<'_> {
-    fn sampling(&mut self, op: &Sampling) -> Result<(), kernels_xla::Error> {
+    fn sampling(&mut self, op: &Sampling) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Sampling::TopK {
                 x,
@@ -105,7 +105,7 @@ impl Run<'_> {
                     l.land(picks, v)
                 })
             }
-            Sampling::MarkovWalk { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Sampling::MarkovWalk { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
         }
     }
 }

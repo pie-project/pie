@@ -1,10 +1,10 @@
-//! Mosaic kernels built in Rust (`kernels_xla::mosaic`), called from our
+//! Mosaic kernels built in Rust (`engine_xla::lower::stablehlo::mosaic`), called from our
 //! StableHLO through `stablehlo.custom_call @tpu_custom_call`, compiled by
 //! the PJRT plugin and run on the TPU.
 
 use engine_xla::bench::{Bench, assert_close};
-use kernels_xla::hlo::Elem;
-use kernels_xla::mosaic::{Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Window};
+use engine_xla::lower::stablehlo::hlo::Elem;
+use engine_xla::lower::stablehlo::mosaic::{Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Window};
 
 /// `z = x + y` over a `[rows, 256]` f32 array, one `[8, 256]` block per
 /// grid step (block `i` read at step `rows/8 - 1 - i`: the index map is
@@ -84,7 +84,7 @@ fn run_whole(
     name: &str,
     ins: &[(i64, i64, Vec<f32>)],
     out: (i64, i64),
-    body: impl FnOnce(&mut Body, &kernels_xla::mosaic::Blocks) -> kernels_xla::hlo::Built<()>,
+    body: impl FnOnce(&mut Body, &engine_xla::lower::stablehlo::mosaic::Blocks) -> engine_xla::lower::stablehlo::hlo::Built<()>,
 ) -> Option<Vec<f32>> {
     let kernel = Kernel {
         name: name.into(),
@@ -301,7 +301,7 @@ fn run_whole3(
     name: &str,
     ins: &[(Vec<i64>, Vec<f32>)],
     out: &[i64],
-    body: impl FnOnce(&mut Body, &kernels_xla::mosaic::Blocks) -> kernels_xla::hlo::Built<()>,
+    body: impl FnOnce(&mut Body, &engine_xla::lower::stablehlo::mosaic::Blocks) -> engine_xla::lower::stablehlo::hlo::Built<()>,
 ) -> Option<Vec<f32>> {
     let op = |d: &[i64]| Operand {
         array: d.to_vec(),

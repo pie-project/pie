@@ -8,7 +8,7 @@
 //! [`layout::Layout`] states (`ChunkFacts`), and every plane is read and
 //! written through a view of the whole buffer at its own element and width,
 //! a page or slot id resolved to the plane's block by its affine map
-//! (`kernels_xla::tensor::PageMap`). A fire's tables carry grain indices
+//! (`crate::lower::stablehlo::tensor::PageMap`). A fire's tables carry grain indices
 //! (`Layout::grain_of`), resolved here from the runtime's logical slot refs
 //! through the engine's [`ChunkTable`].
 //!
@@ -31,7 +31,7 @@ use engine::chunk::{
     SlotKind, SlotRole, SlotShape,
 };
 use engine::transfer::KvRun;
-use kernels_xla::hlo::Elem;
+use crate::lower::stablehlo::hlo::Elem;
 use poem_ir::{CacheRow, Dtype, Trace};
 
 use crate::device::Device;
@@ -86,7 +86,7 @@ const RESERVED_CHUNKS: u32 = 2;
 
 /// A plane's affine map: page or slot id `p` is the plane's block
 /// `p · stride + offset` of its view.
-pub type Map = kernels_xla::tensor::PageMap;
+pub type Map = crate::lower::stablehlo::tensor::PageMap;
 
 fn map_of(layout: &Layout, shape: &layout::Shape, plane: &Plane) -> Map {
     let (stride, offset) = layout.map(shape, plane);
@@ -171,7 +171,7 @@ pub struct Pools {
     /// ([`beam::Head`]): a fire stages its inputs and runs it, never traces
     /// it again.
     beam_heads: Vec<(
-        kernels_xla::beam::Layout,
+        crate::lower::stablehlo::beam::Layout,
         std::sync::Arc<crate::device::Program>,
     )>,
     /// Each streamed bank's miss copy in pinned host memory: `(param, pool
@@ -453,14 +453,14 @@ fn layout_rows<'a>(
     ))
 }
 
-/// The row order a kv plane's pages lie in (`kernels_xla::hlo::PoolOrder`):
+/// The row order a kv plane's pages lie in (`crate::lower::stablehlo::hlo::PoolOrder`):
 /// part `j` (512 bytes) of a page's token `t` at row `j · T + t` of the
 /// page's block, so a page's kv heads each lie as one run of whole tiles.
 /// A token of one pool row or less lies as the rows lie (`None`: the order
 /// is the identity there). A kv row past one pool row that is not whole
 /// pool rows has no place in it: the load refuses it (no XLA kv kernel
 /// takes such rows: the catalog's are e4m3 latent rows of 576 bytes).
-fn kv_order(plane: &layout::Plane, pool_rows: u64) -> Result<Option<kernels_xla::hlo::PoolOrder>> {
+fn kv_order(plane: &layout::Plane, pool_rows: u64) -> Result<Option<crate::lower::stablehlo::hlo::PoolOrder>> {
     if !matches!(plane.what, What::Keys { .. } | What::Values { .. }) {
         return Ok(None);
     }
@@ -481,7 +481,7 @@ fn kv_order(plane: &layout::Plane, pool_rows: u64) -> Result<Option<kernels_xla:
             ),
         });
     }
-    Ok(Some(kernels_xla::hlo::PoolOrder {
+    Ok(Some(crate::lower::stablehlo::hlo::PoolOrder {
         tokens: tokens as i64,
         rpt: (row_bytes / ROW_BYTES) as i64,
     }))
@@ -2040,7 +2040,7 @@ impl Pools {
                 let s = cx.slice_axis(all, 0, 0, n)?;
                 let d = cx.slice_axis(all, 0, n, 2 * n)?;
                 let rows = cx.take_rows(whole, s)?;
-                let next = cx.put_rows(whole, d, rows, kernels_xla::hlo::Combine::Set)?;
+                let next = cx.put_rows(whole, d, rows, crate::lower::stablehlo::hlo::Combine::Set)?;
                 cx.write(view, next)
             })?;
             crate::exec::maintain(device, tracer, self, &inputs)?;
@@ -2109,11 +2109,11 @@ impl Pools {
                 let got = f.gather(
                     whole,
                     list,
-                    &kernels_xla::hlo::GatherDims {
+                    &crate::lower::stablehlo::hlo::GatherDims {
                         offset_dims: vec![1, 2],
                         start_index_map: vec![0],
                         index_vector_dim: 1,
-                        ..kernels_xla::hlo::GatherDims::default()
+                        ..crate::lower::stablehlo::hlo::GatherDims::default()
                     },
                     &[rows as i64, 128],
                 )?;
@@ -2299,18 +2299,18 @@ fn list_into(
 /// one loop, whatever the count.
 fn each(
     cx: &mut crate::emit::Cx<'_>,
-    whole: kernels_xla::hlo::Val,
-    count: kernels_xla::hlo::Val,
+    whole: crate::lower::stablehlo::hlo::Val,
+    count: crate::lower::stablehlo::hlo::Val,
     body: impl FnOnce(
-        &mut kernels_xla::hlo::Func,
-        kernels_xla::hlo::Val,
-        kernels_xla::hlo::Val,
-    ) -> kernels_xla::hlo::Built<kernels_xla::hlo::Val>,
-) -> std::result::Result<kernels_xla::hlo::Val, kernels_xla::Error> {
+        &mut crate::lower::stablehlo::hlo::Func,
+        crate::lower::stablehlo::hlo::Val,
+        crate::lower::stablehlo::hlo::Val,
+    ) -> crate::lower::stablehlo::hlo::Built<crate::lower::stablehlo::hlo::Val>,
+) -> std::result::Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
     let zero = cx.const_i(Elem::I32, 0, &[]);
     let out = cx.while_loop(
         &[zero, whole],
-        |f, a| f.compare(kernels_xla::hlo::Cmp::Lt, a[0], count),
+        |f, a| f.compare(crate::lower::stablehlo::hlo::Cmp::Lt, a[0], count),
         |f, a| {
             let one = f.const_i(Elem::I32, 1, &[]);
             let next = f.add(a[0], one)?;
@@ -2323,11 +2323,11 @@ fn each(
 
 /// Entry `i · stride` of the i32 list `list` (`stride` 0: entry `i`).
 fn entry(
-    f: &mut kernels_xla::hlo::Func,
-    list: kernels_xla::hlo::Val,
-    i: kernels_xla::hlo::Val,
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    list: crate::lower::stablehlo::hlo::Val,
+    i: crate::lower::stablehlo::hlo::Val,
     stride: i64,
-) -> kernels_xla::hlo::Built<kernels_xla::hlo::Val> {
+) -> crate::lower::stablehlo::hlo::Built<crate::lower::stablehlo::hlo::Val> {
     let at = if stride == 0 {
         i
     } else {
@@ -2339,10 +2339,10 @@ fn entry(
 
 /// Entry `at` (an i32 scalar) of the i32 list `list`.
 fn pick(
-    f: &mut kernels_xla::hlo::Func,
-    list: kernels_xla::hlo::Val,
-    at: kernels_xla::hlo::Val,
-) -> kernels_xla::hlo::Built<kernels_xla::hlo::Val> {
+    f: &mut crate::lower::stablehlo::hlo::Func,
+    list: crate::lower::stablehlo::hlo::Val,
+    at: crate::lower::stablehlo::hlo::Val,
+) -> crate::lower::stablehlo::hlo::Built<crate::lower::stablehlo::hlo::Val> {
     let flat = f.reshape(list, &[f.ty(list).elements()])?;
     let one = f.dynamic_slice(flat, &[at], &[1])?;
     f.reshape(one, &[])
@@ -2430,7 +2430,7 @@ fn elem_bytes(name: &str, dtype: Dtype) -> Result<u64> {
 /// shape gives them, else one row; and a slot whose bytes fill no whole
 /// pool rows (a small state: a narrow conv's frame cache) laid one row
 /// padded to whole pool rows, the kernels reading its live stride at the
-/// row's front (`kernels_xla::lanes::slot_rows`).
+/// row's front (`crate::lower::stablehlo::lanes::slot_rows`).
 fn state_block(slab: &[u64], elem: u64) -> (u64, u64) {
     let stride: u64 = slab.iter().product();
     let (per, width) = match *slab {

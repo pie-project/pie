@@ -3,8 +3,8 @@
 //! land a checkpoint plane's bytes in that form (PJRT's host layout).
 
 use dtype::Dtype;
-use kernels_xla::hlo::Ty;
-use kernels_xla::pack::{code_bits, code_elem, codes_per_row};
+use crate::lower::stablehlo::hlo::Ty;
+use crate::lower::stablehlo::pack::{code_bits, code_elem, codes_per_row};
 
 /// The device type of a codes plane `rows` x `width` (as declared), or
 /// `None` for a dtype that is not a bank's codes.

@@ -33,9 +33,9 @@ const TOKENS_FLOOR: u32 = 1024;
 
 /// Where the kernels' compiled code lands under the cache directory.
 #[cfg(not(feature = "rocm"))]
-const CODE_DIR: &str = kernels_cuda::disk::CUBINS;
+const CODE_DIR: &str = crate::disk::CUBINS;
 #[cfg(feature = "rocm")]
-const CODE_DIR: &str = kernels_cuda::disk::CODE_OBJECTS;
+const CODE_DIR: &str = crate::disk::CODE_OBJECTS;
 
 pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A load lays its own buffers from its first, whatever this thread
@@ -196,7 +196,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // count's.
     boot.slots = poem_compiler::state_slots(boot.slots, &boot.trace, boot.budget.max_lanes.max(1));
 
-    kernels_cuda::disk::install(boot.cache_dir);
+    crate::disk::install(boot.cache_dir);
 
     let stated_buckets = std::mem::take(&mut boot.budget.buckets);
     // Unstated, a load's fires are rungs of the lattice its rates were timed

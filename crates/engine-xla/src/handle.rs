@@ -3,8 +3,8 @@
 //! calls from handles; only the engine resolves one to a value.
 
 use dtype::Dtype;
-use kernels_xla::attn::{mla, paged, pool, ragged, rel};
-use kernels_xla::tensor::{Landing, Stored};
+use crate::lower::stablehlo::attn::{mla, paged, pool, ragged, rel};
+use crate::lower::stablehlo::tensor::{Landing, Stored};
 
 /// A handle the engine resolves: `buf` names a binding (a root plus a row
 /// window), `rows × width` is its shape in elements of `dtype`. The same
@@ -66,13 +66,13 @@ impl Stored for Tensor {
     }
 }
 
-pub type RaggedTensor = kernels_xla::tensor::RaggedTensor<Tensor>;
-pub type KvPool = kernels_xla::tensor::KvPool<Tensor>;
-pub type RecurrentPool = kernels_xla::tensor::RecurrentPool<Tensor>;
-pub type Bank = kernels_xla::tensor::Bank<Tensor>;
-pub type Committed = kernels_xla::lanes::Committed<Tensor>;
-pub type DecodePlan = kernels_xla::attn::DecodePlan<Tensor>;
-pub type PrefillPlan = kernels_xla::attn::PrefillPlan<Tensor>;
+pub type RaggedTensor = crate::lower::stablehlo::tensor::RaggedTensor<Tensor>;
+pub type KvPool = crate::lower::stablehlo::tensor::KvPool<Tensor>;
+pub type RecurrentPool = crate::lower::stablehlo::tensor::RecurrentPool<Tensor>;
+pub type Bank = crate::lower::stablehlo::tensor::Bank<Tensor>;
+pub type Committed = crate::lower::stablehlo::lanes::Committed<Tensor>;
+pub type DecodePlan = crate::lower::stablehlo::attn::DecodePlan<Tensor>;
+pub type PrefillPlan = crate::lower::stablehlo::attn::PrefillPlan<Tensor>;
 pub type Paged = paged::Paged<Tensor>;
 pub type MlaCall = mla::MlaCall<Tensor>;
 pub type PoolLse = pool::PoolLse<Tensor>;

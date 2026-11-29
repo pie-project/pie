@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use crate::emit::{Cx, Emit, Env};
 use crate::handle::Tensor;
 use dtype::Dtype;
-use kernels_xla::hlo::{Elem, Func, Ty, Val};
+use crate::lower::stablehlo::hlo::{Elem, Func, Ty, Val};
 
 /// Where a root's value comes from when the program first reads it.
 #[derive(
@@ -117,7 +117,7 @@ pub fn storage(dtype: Dtype, rows: u32, width: u32) -> Option<Ty> {
         Dtype::U32 => plain(Elem::U32),
         Dtype::U16 => plain(Elem::U16),
         Dtype::U8 | Dtype::Bool => plain(Elem::U8),
-        packed if kernels_xla::pack::code_elem(packed).is_some() => {
+        packed if crate::lower::stablehlo::pack::code_elem(packed).is_some() => {
             crate::pack::storage(packed, rows, width)
         }
         packed => {
@@ -145,8 +145,8 @@ pub fn packed_row_bytes(dtype: Dtype, width: u64) -> Option<u64> {
 struct Binding {
     root: u32,
     row_offset: u32,
-    /// A pool plane's row order (`kernels_xla::hlo::PoolOrder`).
-    order: Option<kernels_xla::hlo::PoolOrder>,
+    /// A pool plane's row order (`crate::lower::stablehlo::hlo::PoolOrder`).
+    order: Option<crate::lower::stablehlo::hlo::PoolOrder>,
 }
 
 /// The root and handle tables. Roots and handles minted before [`seal`](Self::seal)
@@ -181,7 +181,7 @@ impl Handles {
 
     /// A handle over the whole of `t`'s root read as `width`-wide rows of
     /// `dtype`: a plane of the pool, as many rows as the root's bits hold.
-    pub fn view(&self, t: Tensor, dtype: Dtype, width: u32) -> Result<Tensor, kernels_xla::Error> {
+    pub fn view(&self, t: Tensor, dtype: Dtype, width: u32) -> Result<Tensor, crate::lower::stablehlo::Error> {
         self.view_ordered(t, dtype, width, None)
     }
 
@@ -192,8 +192,8 @@ impl Handles {
         t: Tensor,
         dtype: Dtype,
         width: u32,
-        order: Option<kernels_xla::hlo::PoolOrder>,
-    ) -> Result<Tensor, kernels_xla::Error> {
+        order: Option<crate::lower::stablehlo::hlo::PoolOrder>,
+    ) -> Result<Tensor, crate::lower::stablehlo::Error> {
         let b = self.bindings.borrow()[t.buf as usize];
         let root = self.root_of(b.root);
         let probe = Tensor::new(t.buf, 0, width, dtype);
@@ -233,7 +233,7 @@ impl Handles {
 
     /// The row order a handle reads and writes its pool plane in.
     #[must_use]
-    pub fn order_of(&self, buf: u32) -> Option<kernels_xla::hlo::PoolOrder> {
+    pub fn order_of(&self, buf: u32) -> Option<crate::lower::stablehlo::hlo::PoolOrder> {
         self.bindings
             .borrow()
             .get(buf as usize)
@@ -279,7 +279,7 @@ pub struct Signature {
 pub struct Tracer<'h> {
     handles: &'h Handles,
     state: RefCell<State>,
-    tuning: kernels_xla::tuning::Tuning,
+    tuning: crate::lower::stablehlo::tuning::Tuning,
 }
 
 /// Where the staged image's device value is kept among the traced roots.
@@ -315,7 +315,7 @@ impl<'h> Tracer<'h> {
     #[must_use]
     pub fn new(handles: &'h Handles) -> Self {
         Self {
-            tuning: kernels_xla::tuning::Tuning::DEFAULT,
+            tuning: crate::lower::stablehlo::tuning::Tuning::DEFAULT,
             handles,
             state: RefCell::new(State {
                 stage: StageAt::default(),
@@ -331,7 +331,7 @@ impl<'h> Tracer<'h> {
     }
 
     #[must_use]
-    pub fn with_tuning(mut self, tuning: kernels_xla::tuning::Tuning) -> Self {
+    pub fn with_tuning(mut self, tuning: crate::lower::stablehlo::tuning::Tuning) -> Self {
         self.tuning = tuning;
         self.state
             .borrow_mut()
@@ -353,7 +353,7 @@ impl<'h> Tracer<'h> {
 
     /// The current whole value of `t`'s root, materialized as a parameter or
     /// zeros if nothing has named it yet.
-    pub fn value(&self, t: Tensor) -> Result<Val, kernels_xla::Error> {
+    pub fn value(&self, t: Tensor) -> Result<Val, crate::lower::stablehlo::Error> {
         let mut state = self.state.borrow_mut();
         let State {
             func,
@@ -372,10 +372,10 @@ impl<'h> Tracer<'h> {
         f(&mut self.state.borrow_mut().func)
     }
 
-    fn locate(&self, t: Tensor) -> Result<(u32, u32), kernels_xla::Error> {
+    fn locate(&self, t: Tensor) -> Result<(u32, u32), crate::lower::stablehlo::Error> {
         self.handles
             .locate(t.buf)
-            .ok_or_else(|| kernels_xla::Error::Backend {
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                 op: "trace",
                 detail: format!("handle {} was never minted", t.buf),
             })
@@ -444,13 +444,13 @@ fn root_value(
     stage: StageAt,
     written: &mut BTreeMap<u32, ()>,
     root: u32,
-) -> Result<Val, kernels_xla::Error> {
+) -> Result<Val, crate::lower::stablehlo::Error> {
     if let Some(&v) = current.get(&root) {
         return Ok(v);
     }
     let r = handles.root_of(root);
     if let Source::Streamed { param } = r.source {
-        return Err(kernels_xla::Error::Backend {
+        return Err(crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!(
                 "weight {param} streams through the pool and is read only through its \
@@ -458,7 +458,7 @@ fn root_value(
             ),
         });
     }
-    let ty = storage(r.dtype, r.rows, r.width).ok_or_else(|| kernels_xla::Error::Backend {
+    let ty = storage(r.dtype, r.rows, r.width).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
         op: "trace",
         detail: format!("root {root} is {:?}, which has no storage form", r.dtype),
     })?;
@@ -529,12 +529,12 @@ fn stage_rows(
     current: &mut BTreeMap<u32, Val>,
     params: &mut Vec<(u32, Source)>,
     stage: StageAt,
-) -> Result<Val, kernels_xla::Error> {
+) -> Result<Val, crate::lower::stablehlo::Error> {
     if let Some(&v) = current.get(&STAGE_ROOT) {
         return Ok(v);
     }
     if stage.used_rows == 0 || stage.used_rows > stage.slab_rows {
-        return Err(kernels_xla::Error::Backend {
+        return Err(crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!(
                 "a staged input in a fire staging {} of a {}-row slab",
@@ -557,7 +557,7 @@ fn stage_rows(
 /// The `ty` array laid from word `word` of the flat image `words` (u32): a
 /// 32-bit element a word, narrower ones packed low first, 64-bit ones two
 /// words each.
-fn from_words(func: &mut Func, words: Val, word: i64, ty: &Ty) -> Result<Val, kernels_xla::Error> {
+fn from_words(func: &mut Func, words: Val, word: i64, ty: &Ty) -> Result<Val, crate::lower::stablehlo::Error> {
     let n = ty.elements();
     let bits = i64::from(ty.elem.bits());
     let v = if bits == 32 {
@@ -601,11 +601,11 @@ impl Lens<'_> {
 }
 
 impl Env for Lens<'_> {
-    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, kernels_xla::Error> {
+    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, crate::lower::stablehlo::Error> {
         let (root, offset) =
             self.handles
                 .locate(t.buf)
-                .ok_or_else(|| kernels_xla::Error::Backend {
+                .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                     op: "trace",
                     detail: format!("handle {} was never minted", t.buf),
                 })?;
@@ -641,11 +641,11 @@ impl Env for Lens<'_> {
         Ok(f.slice_axis(whole, 0, i64::from(offset), i64::from(offset + t.rows))?)
     }
 
-    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), kernels_xla::Error> {
+    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), crate::lower::stablehlo::Error> {
         let (root, offset) =
             self.handles
                 .locate(t.buf)
-                .ok_or_else(|| kernels_xla::Error::Backend {
+                .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                     op: "trace",
                     detail: format!("handle {} was never minted", t.buf),
                 })?;
@@ -654,7 +654,7 @@ impl Env for Lens<'_> {
             // A view of a pool lands whole, as the pool's own bits.
             let rows = view_rows(r, t)?;
             if !r.source.persistent() || offset != 0 || t.rows != rows {
-                return Err(kernels_xla::Error::Backend {
+                return Err(crate::lower::stablehlo::Error::Backend {
                     op: "trace",
                     detail: format!(
                         "a {}-wide {:?} write of {} rows lands on a {}-wide {:?} root",
@@ -725,9 +725,9 @@ impl Lens<'_> {
     /// plane, and a whole-plane result read before the other plane's write
     /// would land without it. A lowering lands one plane of a pool an emit,
     /// reading it after the last write.
-    fn stale(&self, root: u32, t: Tensor) -> Result<(), kernels_xla::Error> {
+    fn stale(&self, root: u32, t: Tensor) -> Result<(), crate::lower::stablehlo::Error> {
         match (self.view_reads.get(&t.buf), self.current.get(&root)) {
-            (Some(read), Some(now)) if read != now => Err(kernels_xla::Error::Backend {
+            (Some(read), Some(now)) if read != now => Err(crate::lower::stablehlo::Error::Backend {
                 op: "trace",
                 detail: format!(
                     "pool handle {} lands a value built on the pool as it stood before \
@@ -742,7 +742,7 @@ impl Lens<'_> {
 
 /// The rows `t` views its root as: the root's bits at `t`'s width and
 /// element (the root's own rows when they are the same).
-fn view_rows(root: Root, t: Tensor) -> Result<u32, kernels_xla::Error> {
+fn view_rows(root: Root, t: Tensor) -> Result<u32, crate::lower::stablehlo::Error> {
     if t.width == root.width && t.dtype == root.dtype {
         return Ok(root.rows);
     }
@@ -753,12 +753,12 @@ fn view_rows(root: Root, t: Tensor) -> Result<u32, kernels_xla::Error> {
     let row = bits(t.dtype, 1, t.width);
     match (all, row) {
         (Some(all), Some(row)) if row > 0 && all % row == 0 => {
-            u32::try_from(all / row).map_err(|_| kernels_xla::Error::Backend {
+            u32::try_from(all / row).map_err(|_| crate::lower::stablehlo::Error::Backend {
                 op: "trace",
                 detail: format!("a view of {} rows", all / row),
             })
         }
-        _ => Err(kernels_xla::Error::Backend {
+        _ => Err(crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!(
                 "a {}-wide {:?} view of a {}x{} {:?} root",
@@ -772,7 +772,7 @@ fn view_rows(root: Root, t: Tensor) -> Result<u32, kernels_xla::Error> {
 fn is_pool(root: Root) -> bool {
     root.source.persistent()
         && root.dtype == Dtype::U32
-        && root.width == kernels_xla::hlo::POOL_LANES as u32
+        && root.width == crate::lower::stablehlo::hlo::POOL_LANES as u32
 }
 
 /// A view's whole value back as its root's: the inverse of [`reinterpret`].
@@ -780,13 +780,13 @@ fn unview(
     f: &mut Func,
     v: Val,
     root: Root,
-    order: Option<kernels_xla::hlo::PoolOrder>,
-) -> Result<Val, kernels_xla::Error> {
+    order: Option<crate::lower::stablehlo::hlo::PoolOrder>,
+) -> Result<Val, crate::lower::stablehlo::Error> {
     if is_pool(root) {
         return Ok(f.pool_of_ordered(v, f.elem(v), order)?);
     }
     let want =
-        storage(root.dtype, root.rows, root.width).ok_or_else(|| kernels_xla::Error::Backend {
+        storage(root.dtype, root.rows, root.width).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!("a {:?} root, which has no storage form", root.dtype),
         })?;
@@ -805,15 +805,15 @@ fn unview(
 /// weight read as raw bytes, a pool plane read out of the one pool.
 /// A cached view: the root value, the element and width it is read at,
 /// and its row order.
-type ViewKey = (Val, Dtype, u32, Option<kernels_xla::hlo::PoolOrder>);
+type ViewKey = (Val, Dtype, u32, Option<crate::lower::stablehlo::hlo::PoolOrder>);
 
 fn reinterpret(
     f: &mut Func,
     v: Val,
     root: Root,
     t: Tensor,
-    order: Option<kernels_xla::hlo::PoolOrder>,
-) -> Result<Val, kernels_xla::Error> {
+    order: Option<crate::lower::stablehlo::hlo::PoolOrder>,
+) -> Result<Val, crate::lower::stablehlo::Error> {
     if t.width == root.width && t.dtype == root.dtype {
         return Ok(v);
     }
@@ -822,7 +822,7 @@ fn reinterpret(
         && let Some(ty) = &want
     {
         // Never the whole pool at another element: a lazy view whose reads
-        // and writes go by pool rows (`kernels_xla::hlo` view).
+        // and writes go by pool rows (`crate::lower::stablehlo::hlo` view).
         return Ok(f.pool_view_ordered(v, ty.elem, &ty.dims, order)?);
     }
     match want {
@@ -841,7 +841,7 @@ fn reinterpret(
             };
             Ok(r)
         }
-        _ => Err(kernels_xla::Error::Backend {
+        _ => Err(crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!(
                 "a {}-wide {:?} view of a {}-wide {:?} root",
@@ -858,8 +858,8 @@ impl Emit for Tracer<'_> {
 
     fn emit(
         &self,
-        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), kernels_xla::Error>,
-    ) -> Result<(), kernels_xla::Error> {
+        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), crate::lower::stablehlo::Error>,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let mut state = self.state.borrow_mut();
         let State {
             func,

@@ -762,7 +762,7 @@ pub fn land(
             let v = match from {
                 Some(input) => cx.read(input)?,
                 None => {
-                    let elem = kernels_xla::elem_of("serve.land", at.dtype)?;
+                    let elem = crate::lower::stablehlo::elem_of("serve.land", at.dtype)?;
                     cx.const_f(elem, 0.0, &[i64::from(at.rows), i64::from(at.width)])
                 }
             };

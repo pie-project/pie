@@ -28,6 +28,7 @@ pub mod decoded;
 pub(crate) mod feeds;
 pub mod inputs;
 mod keepalive;
+pub mod layout_abi;
 mod legs;
 pub mod mapping;
 pub mod mask;

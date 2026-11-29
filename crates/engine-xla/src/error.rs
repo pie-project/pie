@@ -403,29 +403,29 @@ impl From<poem_exec::KernelError> for Fault {
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
-impl From<kernels_xla::Error> for Fault {
-    fn from(error: kernels_xla::Error) -> Self {
+impl From<crate::lower::stablehlo::Error> for Fault {
+    fn from(error: crate::lower::stablehlo::Error) -> Self {
         Fault::from(kernel(error))
     }
 }
 
-pub fn kernel(error: kernels_xla::Error) -> KernelError {
+pub fn kernel(error: crate::lower::stablehlo::Error) -> KernelError {
     match error {
-        kernels_xla::Error::Unsupported { op } => KernelError::Unsupported { op },
-        kernels_xla::Error::DtypeUnsupported { op, dtype } => {
+        crate::lower::stablehlo::Error::Unsupported { op } => KernelError::Unsupported { op },
+        crate::lower::stablehlo::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        kernels_xla::Error::Backend { op, detail } => KernelError::Backend { op, detail },
-        kernels_xla::Error::Malformed(m) => KernelError::Backend {
+        crate::lower::stablehlo::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        crate::lower::stablehlo::Error::Malformed(m) => KernelError::Backend {
             op: "stablehlo",
             detail: m.to_string(),
         },
     }
 }
 
-impl From<kernels_xla::hlo::Malformed> for Fault {
-    fn from(m: kernels_xla::hlo::Malformed) -> Self {
-        Fault::from(kernels_xla::Error::from(m))
+impl From<crate::lower::stablehlo::hlo::Malformed> for Fault {
+    fn from(m: crate::lower::stablehlo::hlo::Malformed) -> Self {
+        Fault::from(crate::lower::stablehlo::Error::from(m))
     }
 }
 

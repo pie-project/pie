@@ -1,5 +1,5 @@
-use kernels_xla::conv;
-use kernels_xla::linear::moe::ExpertGlu;
+use crate::lower::stablehlo::conv;
+use crate::lower::stablehlo::linear::moe::ExpertGlu;
 use poem_exec::{DispatchConv, DispatchFused, DispatchProbe, KernelError};
 use poem_ir::{
     BoundCall, Conv, GateActivation, GluAct, GridRule, NormAxis, NormWeight, Operands, TimePad,
@@ -82,7 +82,7 @@ impl DispatchFused for Run<'_> {
                         let gates_v = l.read(self.tensor(call.req_in(0)))?;
                         let normed_v = l.read(self.tensor(call.req_in(1)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::mix(
+                        let v = crate::lower::stablehlo::elemwise::hc::mix(
                             l.f(),
                             gates_v,
                             normed_v,
@@ -102,7 +102,7 @@ impl DispatchFused for Run<'_> {
                         let o_v = l.read(self.tensor(call.req_in(0)))?;
                         let hyper_v = l.read(self.tensor(call.req_in(2)))?;
                         let o_out = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::inject(
+                        let v = crate::lower::stablehlo::elemwise::hc::inject(
                             l.f(),
                             o_v,
                             gates_v,
@@ -122,7 +122,7 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(self.tensor(call.req_in(0)))?;
                             let o_y = self.tensor(call.req_out(0));
-                            let v = kernels_xla::elemwise::clip::clamp(l.f(), lo, hi, x_v)?;
+                            let v = crate::lower::stablehlo::elemwise::clip::clamp(l.f(), lo, hi, x_v)?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -135,7 +135,7 @@ impl DispatchFused for Run<'_> {
                             let hi_v = l.read(self.tensor(hi))?;
                             let o_y = self.tensor(call.req_out(0));
                             let v =
-                                kernels_xla::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
+                                crate::lower::stablehlo::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -149,7 +149,7 @@ impl DispatchFused for Run<'_> {
                         let scale_v = l.read(self.tensor(call.req_in(2)))?;
                         let out_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::norm::standardize(
+                        let v = crate::lower::stablehlo::elemwise::norm::standardize(
                             l.f(),
                             bias_v,
                             scale_v,
@@ -168,7 +168,7 @@ impl DispatchFused for Run<'_> {
                         let key_v = l.read(self.tensor(call.req_in(0)))?;
                         let query_v = l.read(self.tensor(call.req_in(1)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::ple_gate(
+                        let v = crate::lower::stablehlo::elemwise::hc::ple_gate(
                             l.f(),
                             key_v,
                             query_v,
@@ -187,7 +187,7 @@ impl DispatchFused for Run<'_> {
                     crate::lower::lower(self.ctx(), |l| {
                         let streams_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::rmsnorm_f32(
+                        let v = crate::lower::stablehlo::elemwise::hc::rmsnorm_f32(
                             l.f(),
                             streams_v,
                             eps,
@@ -208,7 +208,7 @@ impl DispatchFused for Run<'_> {
                         let scale_v = l.read(self.tensor(call.req_in(2)))?;
                         let base_v = l.read(self.tensor(call.req_in(3)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::collapse(
+                        let v = crate::lower::stablehlo::elemwise::hc::collapse(
                             l.f(),
                             mixes_v,
                             streams_v,
@@ -234,7 +234,7 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let gate_v = l.read(gate_t)?;
                             let x_v = l.read(x_t)?;
-                            let v = kernels_xla::elemwise::gate::sigmoid_mul_heads(
+                            let v = crate::lower::stablehlo::elemwise::gate::sigmoid_mul_heads(
                                 l.f(),
                                 gate_v,
                                 head_dim,
@@ -248,7 +248,7 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let gate_v = l.read(gate_t)?;
                             let x_v = l.read(x_t)?;
-                            let v = kernels_xla::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
+                            let v = crate::lower::stablehlo::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -263,7 +263,7 @@ impl DispatchFused for Run<'_> {
                         let comb_mix_v = l.read(self.tensor(call.req_in(3)))?;
                         let streams_v = l.read(self.tensor(call.req_in(1)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::hc::fold(
+                        let v = crate::lower::stablehlo::elemwise::hc::fold(
                             l.f(),
                             x_v,
                             streams_v,
@@ -303,7 +303,7 @@ impl DispatchFused for Run<'_> {
                         let wv = l.read(self.tensor(call.req_in(2)))?;
                         let bv = l.read(self.tensor(call.req_in(3)))?;
                         let o_k = self.tensor(call.req_out(0));
-                        let v = kernels_xla::attn::index::layernorm_rope(
+                        let v = crate::lower::stablehlo::attn::index::layernorm_rope(
                             l.f(),
                             kv,
                             pv,
@@ -328,7 +328,7 @@ impl DispatchFused for Run<'_> {
                         let qv = l.read(self.tensor(call.req_in(0)))?;
                         let pv = l.read(self.tensor(call.req_in(1)))?;
                         let o_q = self.tensor(call.req_out(0));
-                        let v = kernels_xla::attn::index::rope(
+                        let v = crate::lower::stablehlo::attn::index::rope(
                             l.f(),
                             qv,
                             pv,
@@ -376,7 +376,7 @@ impl DispatchFused for Run<'_> {
                             let y_v = l.read(self.tensor(x))?;
                             let lane_of_row_v =
                                 l.read_opt(lane_of_row.map(|lanes| self.tensor(lanes)))?;
-                            let v = kernels_xla::elemwise::act::gated_residual_add(
+                            let v = crate::lower::stablehlo::elemwise::act::gated_residual_add(
                                 l.f(),
                                 r_v,
                                 g_v,
@@ -401,7 +401,7 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(x_t)?;
                             let y_v = l.read(y_t)?;
-                            let v = kernels_xla::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
+                            let v = crate::lower::stablehlo::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
                             l.land(out_t, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -414,7 +414,7 @@ impl DispatchFused for Run<'_> {
                         let bias_v = l.read(self.tensor(call.req_in(1)))?;
                         let out_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_out = self.tensor(call.req_out(0));
-                        let v = kernels_xla::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
+                        let v = crate::lower::stablehlo::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
                         l.land(o_out, v)
                     })
                     .map_err(crate::error::kernel)?;
@@ -459,7 +459,7 @@ impl DispatchFused for Run<'_> {
                         let o_x = self.tensor(call.req_out(0));
                         let o_post_mix = self.tensor(call.req_out(1));
                         let o_comb_mix = self.tensor(call.req_out(2));
-                        let (v0, v1, v2) = kernels_xla::elemwise::hc::gates_with(
+                        let (v0, v1, v2) = crate::lower::stablehlo::elemwise::hc::gates_with(
                             l.f(),
                             normed_v,
                             streams_v,
@@ -483,7 +483,7 @@ impl DispatchFused for Run<'_> {
                     return Ok(true);
                 }
                 "fused.modulate" => {
-                    use kernels_xla::elemwise::act::Form;
+                    use crate::lower::stablehlo::elemwise::act::Form;
                     let form = match call.attr(0).as_str() {
                         "scale_shift" => Form::ScaleShift,
                         "scale" => Form::Scale,
@@ -500,7 +500,7 @@ impl DispatchFused for Run<'_> {
                         let m_v = l.read(self.per_lane(m, lanes))?;
                         let lanes_v = l.read_opt(lanes.map(|id| self.tensor(id)))?;
                         let o_y = self.tensor(y);
-                        let v = kernels_xla::elemwise::act::modulate(
+                        let v = crate::lower::stablehlo::elemwise::act::modulate(
                             l.f(),
                             form,
                             x_v,
@@ -521,7 +521,7 @@ impl DispatchFused for Run<'_> {
                         let routes_v = l.read(self.tensor(call.req_in(2)))?;
                         let weights_v = l.read(self.tensor(call.req_in(3)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::linear::moe::bias_sum(
+                        let v = crate::lower::stablehlo::linear::moe::bias_sum(
                             l.f(),
                             x_v,
                             bias_v,
@@ -539,7 +539,7 @@ impl DispatchFused for Run<'_> {
                     crate::lower::lower(self.ctx(), |l| {
                         let x_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
+                        let v = crate::lower::stablehlo::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
                         l.land(o_y, v)
                     })
                     .map_err(crate::error::kernel)?;
@@ -552,7 +552,7 @@ impl DispatchFused for Run<'_> {
                         let shared_v = l.read(self.tensor(call.req_in(1)))?;
                         let gate_v = l.read(self.tensor(call.req_in(2)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                        let v = crate::lower::stablehlo::linear::moe::sigmoid_gate_add(
                             l.f(),
                             routed_v,
                             shared_v,
@@ -694,7 +694,7 @@ impl DispatchFused for Run<'_> {
 }
 
 impl Run<'_> {
-    /// `kernels_xla::linear::glu_gemm` over a dense bf16 gate-up weight and
+    /// `crate::lower::stablehlo::linear::glu_gemm` over a dense bf16 gate-up weight and
     /// its GeGLU, from `kernel.glu.gemm_from` rows; `false` (nothing lowered)
     /// for any other form, or where the kernel declines the fire.
     fn glu_gemm(
@@ -720,7 +720,7 @@ impl Run<'_> {
             // takes the landing.
             let wv = l.read(wt)?.val;
             let wv = l.f().transpose(wv, &[1, 0])?;
-            match kernels_xla::linear::glu_gemm::geglu(
+            match crate::lower::stablehlo::linear::glu_gemm::geglu(
                 l.f(),
                 x,
                 wv,
@@ -738,7 +738,7 @@ impl Run<'_> {
         Ok(fused)
     }
 
-    /// `kernels_xla::linear::moe::experts` over a plain gate-up select, its
+    /// `crate::lower::stablehlo::linear::moe::experts` over a plain gate-up select, its
     /// packed SwiGLU or GeGLU, a plain down select on the same routes and
     /// their weighted sum (plus optional gated shared expert); `false`
     /// (nothing lowered) for any other form, or where the kernel declines
@@ -790,12 +790,12 @@ impl Run<'_> {
         let routes_t = self.tensor(routes);
         let o_y = self.tensor(y);
         let pairs = routes_t.rows * routes_t.width;
-        let packed_landing = kernels_xla::tensor::Landing {
+        let packed_landing = crate::lower::stablehlo::tensor::Landing {
             rows: pairs,
             width: 2 * intermediate,
             dtype: x_t.dtype,
         };
-        let routed_landing = kernels_xla::tensor::Landing {
+        let routed_landing = crate::lower::stablehlo::tensor::Landing {
             rows: pairs,
             width: o_y.width,
             dtype: o_y.dtype,
@@ -816,7 +816,7 @@ impl Run<'_> {
             };
             let weights_v = l.read(self.tensor(weights))?;
             let tuning = l.tuning();
-            let v = kernels_xla::linear::moe::experts(
+            let v = crate::lower::stablehlo::linear::moe::experts(
                 l.f(),
                 x_v,
                 up_v,
@@ -834,12 +834,12 @@ impl Run<'_> {
                 Some(v) => {
                     fused = true;
                     if let Some((shared, gate)) = gate_add {
-                        let elem = kernels_xla::elem_of("linear.moe_experts", o_y.dtype)?;
+                        let elem = crate::lower::stablehlo::elem_of("linear.moe_experts", o_y.dtype)?;
                         let v = l.f().convert(v, elem);
                         let v = l
                             .f()
                             .reshape(v, &[i64::from(o_y.rows), i64::from(o_y.width)])?;
-                        let routed_v = kernels_xla::tensor::Operand {
+                        let routed_v = crate::lower::stablehlo::tensor::Operand {
                             val: v,
                             rows: o_y.rows,
                             width: o_y.width,
@@ -847,7 +847,7 @@ impl Run<'_> {
                         };
                         let shared_v = l.read(self.tensor(shared))?;
                         let gate_v = l.read(self.tensor(gate))?;
-                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                        let v = crate::lower::stablehlo::linear::moe::sigmoid_gate_add(
                             l.f(),
                             routed_v,
                             shared_v,
@@ -892,7 +892,7 @@ impl DispatchProbe for Run<'_> {
             let mut read = None;
             let emitted = self.ctx().emit(&mut |cx| {
                 let v = cx.read(t)?;
-                read = Some(cx.convert(v, kernels_xla::hlo::Elem::F32));
+                read = Some(cx.convert(v, crate::lower::stablehlo::hlo::Elem::F32));
                 Ok(())
             });
             if let (Ok(()), Some(read)) = (emitted, read) {
@@ -941,12 +941,12 @@ impl Run<'_> {
         w: crate::handle::Tensor,
         c_in: u32,
         taps: u32,
-    ) -> Result<crate::handle::Tensor, kernels_xla::Error> {
+    ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
         if taps <= 1 || c_in <= 1 {
             return Ok(w);
         }
         if u64::from(w.width) != u64::from(c_in) * u64::from(taps) {
-            return Err(kernels_xla::Error::Backend {
+            return Err(crate::lower::stablehlo::Error::Backend {
                 op: "conv.conv3d",
                 detail: format!(
                     "a weight {} wide does not hold {c_in} input channels by {taps} taps",
@@ -968,9 +968,9 @@ impl Run<'_> {
     fn clip_slot_table(
         &self,
         op: &'static str,
-    ) -> Result<crate::handle::Tensor, kernels_xla::Error> {
+    ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
         self.clip_slots()
-            .ok_or_else(|| kernels_xla::Error::Backend {
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                 op,
                 detail:
                     "a frame cache needs the fire's clip slot table, which no lane of it staged"
@@ -982,7 +982,7 @@ impl Run<'_> {
     /// are device data, so a convolution runs the table-as-data
     /// `conv::conv3d::conv3d`; `conv3d_boxed` (clip boxes as static attributes)
     /// needs the boxes on the host, which the walk does not hold.
-    fn spatial(&mut self, op: &Conv) -> Result<(), kernels_xla::Error> {
+    fn spatial(&mut self, op: &Conv) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => crate::lower::lower(self.ctx(), |l| {
                 let grid_v = l.read(self.tensor(*grid))?;
@@ -1008,7 +1008,7 @@ impl Run<'_> {
                 y,
             } => {
                 if *dilation != [1, 1, 1] || *depthwise {
-                    return Err(kernels_xla::Error::Unsupported {
+                    return Err(crate::lower::stablehlo::Error::Unsupported {
                         op: "conv.conv3d (dilated or depthwise)",
                     });
                 }

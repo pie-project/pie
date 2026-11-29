@@ -2103,7 +2103,7 @@ impl Xla {
         // Beam groups (BEAM-PAGE-LISTS): an instance stating parents, its
         // lanes its beams; each group's head runs before the fire.
         let mut beam_lanes: Vec<Option<crate::beam::BeamLane>> = vec![None; submission.lanes.len()];
-        let mut heads: Vec<(kernels_xla::beam::Layout, crate::store::beam::Head)> = Vec::new();
+        let mut heads: Vec<(crate::lower::stablehlo::beam::Layout, crate::store::beam::Head)> = Vec::new();
         let mut groups: Vec<(InstanceId, u32, u32)> = Vec::new();
         for attachment in &submission.attachments {
             let Some(seat) = self.programs.beam_seat(attachment.instance) else {

@@ -2,8 +2,8 @@ use crate::handle::Committed;
 use crate::handle::{RecurrentPool, Tensor};
 use crate::lower::{Lower, lower};
 use crate::run::Run;
-use kernels_xla::ssm;
-use kernels_xla::tensor::Operand;
+use crate::lower::stablehlo::ssm;
+use crate::lower::stablehlo::tensor::Operand;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 
@@ -16,9 +16,9 @@ impl DispatchSsm for Run<'_> {
 
 /// The conv kernels roll the conv bank in place: a pool naming two banks
 /// for it is refused.
-fn conv_bank(op: &'static str, pool: &RecurrentPool) -> Result<(), kernels_xla::Error> {
+fn conv_bank(op: &'static str, pool: &RecurrentPool) -> Result<(), crate::lower::stablehlo::Error> {
     if pool.conv_state.buf != pool.new_conv_state.buf {
-        return Err(kernels_xla::Error::Backend {
+        return Err(crate::lower::stablehlo::Error::Backend {
             op,
             detail: "this plane rolls the conv state in place, and the pool names two banks"
                 .to_string(),
@@ -31,9 +31,9 @@ fn conv_bank(op: &'static str, pool: &RecurrentPool) -> Result<(), kernels_xla::
 fn read_seat(
     l: &mut Lower<'_, '_>,
     seat: &Committed,
-    map: kernels_xla::tensor::PageMap,
-) -> Result<kernels_xla::lanes::Committed<Operand>, kernels_xla::Error> {
-    Ok(kernels_xla::lanes::Committed {
+    map: crate::lower::stablehlo::tensor::PageMap,
+) -> Result<crate::lower::stablehlo::lanes::Committed<Operand>, crate::lower::stablehlo::Error> {
+    Ok(crate::lower::stablehlo::lanes::Committed {
         replay: l.read(seat.replay)?,
         commit: l.read(seat.commit)?,
         slots: l.read_slots(seat.slots, map)?,
@@ -42,7 +42,7 @@ fn read_seat(
 }
 
 impl Run<'_> {
-    fn ssm(&mut self, op: &Ssm) -> Result<(), kernels_xla::Error> {
+    fn ssm(&mut self, op: &Ssm) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Ssm::Mamba2 {
                 xbc,
@@ -123,7 +123,7 @@ impl Run<'_> {
                         let tuning = l.tuning();
                         let (yv, next) = ssm::mamba2_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             dt,
                             z,
                             m,
@@ -320,7 +320,7 @@ impl Run<'_> {
                         let slots = l.slots(&pool)?;
                         let (yv, next) = ssm::causal_conv1d_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             w,
                             bias,
                             bank,
@@ -381,7 +381,7 @@ impl Run<'_> {
                         let tuning = l.tuning();
                         let (yv, next) = ssm::gated_delta_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             gates,
                             slab,
                             slots,
@@ -455,7 +455,7 @@ impl Run<'_> {
                         let tuning = l.tuning();
                         let (yv, next) = ssm::kda_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             forget,
                             beta,
                             dt_bias,
@@ -506,7 +506,7 @@ impl Run<'_> {
                         let slots = l.slots(&pool)?;
                         let (yv, next) = ssm::short_conv_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             w,
                             bank,
                             slots,
@@ -551,7 +551,7 @@ impl Run<'_> {
         &self,
         l: &mut Lower<'_, '_>,
         op: &Ssm,
-    ) -> Result<ssm::Mamba2, kernels_xla::Error> {
+    ) -> Result<ssm::Mamba2, crate::lower::stablehlo::Error> {
         let Ssm::Mamba2 {
             a_log,
             dt_bias,
@@ -564,7 +564,7 @@ impl Run<'_> {
             ..
         } = op
         else {
-            return Err(kernels_xla::Error::Unsupported { op: op.name() });
+            return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
         };
         Ok(ssm::Mamba2 {
             a_log: l.read(self.tensor(*a_log))?,
@@ -585,7 +585,7 @@ impl Run<'_> {
         dt_bias: poem_ir::ValueId,
         a_log: poem_ir::ValueId,
         gates: Tensor,
-    ) -> Result<(), kernels_xla::Error> {
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         lower(self.ctx(), |l| {
             let ba = l.read(ba)?;
             let dt_bias = l.read(self.tensor(dt_bias))?;

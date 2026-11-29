@@ -281,7 +281,7 @@ pub(super) fn fill(
 }
 
 /// The pool row `plane` of an expert in `slot` starts at; -1 for an expert
-/// in no slot (a fire stages it: `kernels_xla::hlo::Func::stage_misses`).
+/// in no slot (a fire stages it: `crate::lower::stablehlo::hlo::Func::stage_misses`).
 fn expert_row(
     pools: &crate::store::Pools,
     shape: &crate::store::streamed::Shape,

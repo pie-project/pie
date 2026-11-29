@@ -7,7 +7,7 @@
 use dtype::Dtype;
 use engine_xla::bench::{Bench, assert_close, round_bf16};
 use engine_xla::handle::{Bank, KvPool, Tensor};
-use kernels_xla::elemwise::norm;
+use engine_xla::lower::stablehlo::elemwise::norm;
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -155,7 +155,7 @@ fn mul_scalar_rounds_its_scalar_to_the_row_element() {
     let xb = b.bf16(rows as u32, width as u32, &xs);
     let f16_bytes: Vec<u8> = xs
         .iter()
-        .flat_map(|&v| kernels_xla::hlo::f16_bits(v).to_le_bytes())
+        .flat_map(|&v| engine_xla::lower::stablehlo::hlo::f16_bits(v).to_le_bytes())
         .collect();
     let xh = b.raw(Dtype::F16, rows as u32, width as u32, f16_bytes);
     let ran = b
@@ -225,8 +225,8 @@ fn a_pooled_reader_whose_bound_closes_no_block_reads_nothing() {
         max_pages: 3,
         seq_stride: hd as u64,
         head_stride: hd as u64,
-        keys_map: kernels_xla::tensor::PageMap::IDENTITY,
-        values_map: kernels_xla::tensor::PageMap::IDENTITY,
+        keys_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        values_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     };
     let o = b.bf16(
         rows as u32,
@@ -236,7 +236,7 @@ fn a_pooled_reader_whose_bound_closes_no_block_reads_nothing() {
     let lse = b.f32(rows as u32, heads as u32, &vec![1.0; rows * heads]);
     let ran = b
         .run(|ctx| {
-            let call = kernels_xla::attn::pool::attention_lse(
+            let call = engine_xla::lower::stablehlo::attn::pool::attention_lse(
                 q,
                 pos,
                 req,

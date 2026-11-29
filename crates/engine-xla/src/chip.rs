@@ -194,7 +194,7 @@ pub struct PadHalfRungs(pub u32);
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     let mut r = Registry::new("xla", FACTS, &["rows"]);
-    kernels_xla::tuning::register(&mut r);
+    crate::lower::stablehlo::tuning::register(&mut r);
     r.add::<Mxfp4Prescale>()
         .add::<GemmTranspose>()
         .add::<EmbedFold>()
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(report.used, profile::Source::Seeded("v6e.toml".into()));
         assert!(!report.untuned());
         // the defaults, but for its 256-row attention blocks and flat rope
-        let mut want = kernels_xla::tuning::Tuning::DEFAULT;
+        let mut want = crate::lower::stablehlo::tuning::Tuning::DEFAULT;
         want.chunks.block_rows = 256;
         want.rope_flat_rows = 1024;
         want.glu_land_from = 1024;
@@ -399,7 +399,7 @@ mod tests {
         want.moe_gmm_glu = true;
         want.moe_gmm_fuse_from = 1024;
         assert_eq!(
-            kernels_xla::tuning::Tuning::on(&profile, Tpu::of("TPU v6 lite").vmem_bytes()),
+            crate::lower::stablehlo::tuning::Tuning::on(&profile, Tpu::of("TPU v6 lite").vmem_bytes()),
             want
         );
         assert_eq!(
@@ -460,9 +460,9 @@ mod tests {
         assert_eq!(Tpu::V6E.headroom(), 2 << 30);
         assert_eq!(Tpu::of("TPU v5 lite").headroom(), 1 << 30);
         assert!(!Tpu::V6E.fp8_native());
-        let v4 = kernels_xla::tuning::Tuning {
+        let v4 = crate::lower::stablehlo::tuning::Tuning {
             vmem_bytes: Tpu::of("TPU v4").vmem_bytes(),
-            ..kernels_xla::tuning::Tuning::DEFAULT
+            ..crate::lower::stablehlo::tuning::Tuning::DEFAULT
         };
         assert!(v4.vmem_cap() < 16 << 20, "a v4 never asks past its VMEM");
 
@@ -471,12 +471,12 @@ mod tests {
         assert_eq!(v7.headroom(), 6 << 30);
         assert_eq!(v7.hbm_bytes() / 8 * 5, 60 << 30, "the dry prescale bound");
         let (profile, _) = resolve("TPU7x", None);
-        let tuning = kernels_xla::tuning::Tuning::on(&profile, v7.vmem_bytes());
+        let tuning = crate::lower::stablehlo::tuning::Tuning::on(&profile, v7.vmem_bytes());
         assert_eq!(
             tuning,
-            kernels_xla::tuning::Tuning {
+            crate::lower::stablehlo::tuning::Tuning {
                 vmem_bytes: 64 << 20,
-                ..kernels_xla::tuning::Tuning::DEFAULT
+                ..crate::lower::stablehlo::tuning::Tuning::DEFAULT
             }
         );
         assert_eq!(tuning.vmem_cap(), 55 << 20);

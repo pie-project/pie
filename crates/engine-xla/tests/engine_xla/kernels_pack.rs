@@ -1,4 +1,4 @@
-//! The weight storage contract (`kernels_xla::pack`): banks landed the way
+//! The weight storage contract (`engine_xla::lower::stablehlo::pack`): banks landed the way
 //! the engine lands them (`engine_xla::pack`) — codes one per element in a
 //! native narrow type, mxfp4 pre-scaled to e5m2 — read by the dense, routed
 //! and gather kernels.
@@ -16,10 +16,10 @@ use engine_xla::handle::{Bank, Tensor};
 use engine_xla::pack;
 use engine_xla::pjrt::Arg;
 use engine_xla::trace::storage;
-use kernels_xla::gather;
-use kernels_xla::hlo::{Func, Val, bf16_bits};
-use kernels_xla::linear::moe;
-use kernels_xla::tuning::{MoePath, Tuning};
+use engine_xla::lower::stablehlo::gather;
+use engine_xla::lower::stablehlo::hlo::{Func, Val, bf16_bits};
+use engine_xla::lower::stablehlo::linear::moe;
+use engine_xla::lower::stablehlo::tuning::{MoePath, Tuning};
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -72,7 +72,7 @@ impl Native {
 
     fn run(
         &mut self,
-        body: impl FnOnce(&engine_xla::emit::Ctx<'_>) -> Result<(), kernels_xla::Error>,
+        body: impl FnOnce(&engine_xla::emit::Ctx<'_>) -> Result<(), engine_xla::lower::stablehlo::Error>,
     ) -> bool {
         let Some(client) = client() else {
             return false;
@@ -128,7 +128,7 @@ struct Roots {
 }
 
 impl Env for Roots {
-    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, kernels_xla::Error> {
+    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, engine_xla::lower::stablehlo::Error> {
         let v = if let Some(&v) = self.current.get(&t.buf) {
             v
         } else {
@@ -148,7 +148,7 @@ impl Env for Roots {
         }
     }
 
-    fn write(&mut self, _f: &mut Func, t: Tensor, v: Val) -> Result<(), kernels_xla::Error> {
+    fn write(&mut self, _f: &mut Func, t: Tensor, v: Val) -> Result<(), engine_xla::lower::stablehlo::Error> {
         self.current.insert(t.buf, v);
         self.written.insert(t.buf);
         Ok(())
@@ -164,8 +164,8 @@ struct Tracer {
 impl Emit for Tracer {
     fn emit(
         &self,
-        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), kernels_xla::Error>,
-    ) -> Result<(), kernels_xla::Error> {
+        body: &mut dyn FnMut(&mut Cx<'_>) -> Result<(), engine_xla::lower::stablehlo::Error>,
+    ) -> Result<(), engine_xla::lower::stablehlo::Error> {
         let mut func = self.func.borrow_mut();
         let mut env = self.env.borrow_mut();
         let mut cx = Cx::new(&mut func, &mut *env).with_tuning(self.tuning);

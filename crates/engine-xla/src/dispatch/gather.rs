@@ -1,4 +1,4 @@
-use kernels_xla::gather;
+use crate::lower::stablehlo::gather;
 use poem_exec::{DispatchGather, KernelError};
 use poem_ir::Gather;
 
@@ -14,7 +14,7 @@ impl DispatchGather for Run<'_> {
 }
 
 impl Run<'_> {
-    fn gather(&mut self, op: &Gather) -> Result<(), kernels_xla::Error> {
+    fn gather(&mut self, op: &Gather) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             Gather::NgramIds {
                 ids,
@@ -61,7 +61,7 @@ impl Run<'_> {
                         let slots = l.slots(&pool)?;
                         let (rows, next) = gather::ngram::ngram_ids_chunked(
                             l.f(),
-                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             slab,
                             slots,
                             *eos,
@@ -162,7 +162,7 @@ impl Run<'_> {
                 weights: None,
                 concat: true,
                 ..
-            } => Err(kernels_xla::Error::Unsupported {
+            } => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "gather.embed(mxfp8)",
             }),
             Gather::Embed {
@@ -333,7 +333,7 @@ impl Run<'_> {
                 let groups_v = l.read(self.tensor(*groups))?;
                 let lanes_v = l.read(self.tensor(*lanes))?;
                 let o_y = self.tensor(*y);
-                let v = kernels_xla::conv::rule::group_rows(
+                let v = crate::lower::stablehlo::conv::rule::group_rows(
                     l.f(),
                     csr_v,
                     groups_v,
@@ -354,7 +354,7 @@ impl Run<'_> {
                 let groups_v = l.read(self.tensor(*groups))?;
                 let lanes_v = l.read(self.tensor(*lanes))?;
                 let o_y = self.tensor(*y);
-                let v = kernels_xla::conv::rule::group_first(
+                let v = crate::lower::stablehlo::conv::rule::group_first(
                     l.f(),
                     x_v,
                     csr_v,
@@ -368,7 +368,7 @@ impl Run<'_> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x_v = l.read(self.tensor(xs[0]))?;
                     let o_y = self.tensor(*y);
-                    let v = kernels_xla::elemwise::hc::expand(
+                    let v = crate::lower::stablehlo::elemwise::hc::expand(
                         l.f(),
                         x_v,
                         xs.len() as u32,
@@ -384,7 +384,7 @@ impl Run<'_> {
                 let v = gather::concat_cols(l.f(), &vals, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::SplitQkvPadded { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Gather::SplitQkvPadded { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Gather::GridTaps {
                 positions,
                 grids,
@@ -463,7 +463,7 @@ impl Run<'_> {
             }),
 
             // The forms no builder makes.
-            Gather::Embed { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
+            Gather::Embed { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Gather::ScatterRows {
                 src,
                 routes,
@@ -512,7 +512,7 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
-                Err(kernels_xla::Error::Unsupported { op: op.name() })
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
         }
     }

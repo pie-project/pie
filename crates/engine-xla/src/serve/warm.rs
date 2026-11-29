@@ -689,7 +689,7 @@ impl Shell {
     /// Runs a beam group's head (`crate::store::beam`) before its fire.
     pub fn run_beam_head(
         &mut self,
-        layout: kernels_xla::beam::Layout,
+        layout: crate::lower::stablehlo::beam::Layout,
         head: &crate::store::beam::Head,
     ) -> Result<crate::pjrt::Buffer> {
         self.pools

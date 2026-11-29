@@ -1,11 +1,11 @@
 //! Beam groups' page lists on XLA (`state-geometry.parents`: each beam's
 //! own list of kv pages, the shared prefix's pages once): what an instance whose program
 //! states each beam's parent keeps on the device, laid from the load's
-//! paging and frames in flight. The step itself is `kernels_xla::beam`,
+//! paging and frames in flight. The step itself is `crate::lower::stablehlo::beam`,
 //! run in the fire's own program ahead of its first append or read.
 
 use eta_compiler::codegen::launch::LaunchPackage;
-use kernels_xla::beam::Layout;
+use crate::lower::stablehlo::beam::Layout;
 
 /// A program's beam group: its beams (the parents channel's elements) and
 /// the parents channel.

@@ -350,7 +350,7 @@ pub(crate) struct TraceRecord {
 pub struct Shell {
     /// First, so it stops before anything it loads into drops.
     behind: Behind,
-    tuning: kernels_xla::tuning::Tuning,
+    tuning: crate::lower::stablehlo::tuning::Tuning,
     pad: crate::chip::Pad,
     tpu: crate::chip::Tpu,
     handles: Handles,
@@ -700,7 +700,7 @@ impl Shell {
                 device.kind()
             );
         }
-        let tuning = kernels_xla::tuning::Tuning::on(&chip, tpu.vmem_bytes());
+        let tuning = crate::lower::stablehlo::tuning::Tuning::on(&chip, tpu.vmem_bytes());
         let engine = crate::chip::Engine::of(&chip);
         let pad = engine.pad;
         let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
@@ -4329,7 +4329,7 @@ impl Shell {
         if let Some(program) = self.gathers.get(&(rows, width, count)) {
             return Ok(std::sync::Arc::clone(program));
         }
-        use kernels_xla::hlo::{Elem, Func, Ty};
+        use crate::lower::stablehlo::hlo::{Elem, Func, Ty};
         let mut f = Func::new("main");
         let plane = f.param(
             Ty::new(Elem::F32, &[i64::from(rows), i64::from(width)]),
@@ -4613,9 +4613,9 @@ impl Shell {
                 })?;
             let cap = i64::from(self.readout_specs[ring].cap);
             let elem = if out.decl.dtype == Dtype::I32 {
-                kernels_xla::hlo::Elem::I32
+                crate::lower::stablehlo::hlo::Elem::I32
             } else {
-                kernels_xla::hlo::Elem::F32
+                crate::lower::stablehlo::hlo::Elem::F32
             };
             let mut layers = Vec::with_capacity(out.values.len());
             for value in &out.values {
@@ -4630,8 +4630,8 @@ impl Shell {
                 let mut whole = cx.read(root)?;
                 for (layer, &rows) in layers.iter().enumerate() {
                     let f = cx.func();
-                    let at = f.const_i(kernels_xla::hlo::Elem::I32, layer as i64 * cap, &[]);
-                    let col = f.const_i(kernels_xla::hlo::Elem::I32, 0, &[]);
+                    let at = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, layer as i64 * cap, &[]);
+                    let col = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
                     whole = f.dynamic_update_slice(whole, rows, &[at, col])?;
                 }
                 cx.write(root, whole)
@@ -4784,18 +4784,18 @@ impl Shell {
                 let n = i64::from(tokens.rows) * i64::from(tokens.width);
                 let at = cx.reshape(at, &[n])?;
                 let col = cx.reshape(col, &[n])?;
-                let zero = cx.const_i(kernels_xla::hlo::Elem::I32, 0, &[n]);
-                let fed = cx.compare(kernels_xla::hlo::Cmp::Ge, at, zero)?;
+                let zero = cx.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[n]);
+                let fed = cx.compare(crate::lower::stablehlo::hlo::Cmp::Ge, at, zero)?;
                 let row = cx.max(at, zero)?;
                 let rows = cx.take_rows(pool, row)?;
                 let col = cx.reshape(col, &[n, 1])?;
                 let col = cx.broadcast(col, &[n, 128], &[0, 1])?;
-                let iota = cx.iota(kernels_xla::hlo::Elem::I32, &[n, 128], 1);
-                let hit = cx.compare(kernels_xla::hlo::Cmp::Eq, col, iota)?;
-                let none = cx.const_i(kernels_xla::hlo::Elem::U32, 0, &[n, 128]);
+                let iota = cx.iota(crate::lower::stablehlo::hlo::Elem::I32, &[n, 128], 1);
+                let hit = cx.compare(crate::lower::stablehlo::hlo::Cmp::Eq, col, iota)?;
+                let none = cx.const_i(crate::lower::stablehlo::hlo::Elem::U32, 0, &[n, 128]);
                 let picked = cx.select(hit, rows, none)?;
-                let picked = cx.reduce(picked, &[1], kernels_xla::hlo::Fold::Sum)?;
-                let picked = cx.bitcast(picked, kernels_xla::hlo::Elem::I32)?;
+                let picked = cx.reduce(picked, &[1], crate::lower::stablehlo::hlo::Fold::Sum)?;
+                let picked = cx.bitcast(picked, crate::lower::stablehlo::hlo::Elem::I32)?;
                 let host = cx.reshape(host, &[n])?;
                 let v = cx.select(fed, picked, host)?;
                 let v = cx.reshape(v, &[i64::from(tokens.rows), i64::from(tokens.width)])?;
@@ -4817,7 +4817,7 @@ impl Shell {
             .collect();
             for (staged, rows_t, lanes_t) in picks {
                 tracer.emit(&mut |cx| {
-                    use kernels_xla::hlo::{Cmp, Elem};
+                    use crate::lower::stablehlo::hlo::{Cmp, Elem};
                     let pool = cx.read(root)?;
                     let n = i64::from(staged.rows) * i64::from(staged.width);
                     let at = cx.read(rows_t)?;
@@ -4833,12 +4833,12 @@ impl Shell {
                     let got = cx.gather(
                         pool,
                         idx,
-                        &kernels_xla::hlo::GatherDims {
+                        &crate::lower::stablehlo::hlo::GatherDims {
                             offset_dims: vec![],
                             collapsed_slice_dims: vec![0, 1],
                             start_index_map: vec![0, 1],
                             index_vector_dim: 1,
-                            ..kernels_xla::hlo::GatherDims::default()
+                            ..crate::lower::stablehlo::hlo::GatherDims::default()
                         },
                         &[1, 1],
                     )?;
@@ -4896,14 +4896,14 @@ impl Shell {
         for plane in planes {
             let readout = self.exports[plane.export].decl.readout;
             let elem = if plane.dtype == Dtype::I32 {
-                kernels_xla::hlo::Elem::I32
+                crate::lower::stablehlo::hlo::Elem::I32
             } else {
-                kernels_xla::hlo::Elem::F32
+                crate::lower::stablehlo::hlo::Elem::F32
             };
             let mut layers = Vec::with_capacity(plane.handles.len());
             for &handle in &plane.handles {
                 let whole = tracer.value(handle)?;
-                layers.push(tracer.with(|f| -> Result<kernels_xla::hlo::Val> {
+                layers.push(tracer.with(|f| -> Result<crate::lower::stablehlo::hlo::Val> {
                     let picked = match (readout, ids) {
                         (false, _) => whole,
                         (true, None) => f.slice_axis(whole, 0, 0, n)?,
@@ -4940,8 +4940,8 @@ impl Shell {
                         for (layer, &rows) in layers.iter().enumerate() {
                             let f = cx.func();
                             let row = layer as i64 * cap;
-                            let at = f.const_i(kernels_xla::hlo::Elem::I32, row, &[]);
-                            let col = f.const_i(kernels_xla::hlo::Elem::I32, 0, &[]);
+                            let at = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, row, &[]);
+                            let col = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
                             whole = f.dynamic_update_slice(whole, rows, &[at, col])?;
                         }
                         cx.write(root, whole)
@@ -4960,7 +4960,7 @@ impl Shell {
                 })?;
                 let whole = tracer.value(handle)?;
                 extras.push(if what == "plane" {
-                    tracer.with(|f| f.convert(whole, kernels_xla::hlo::Elem::F32))
+                    tracer.with(|f| f.convert(whole, crate::lower::stablehlo::hlo::Elem::F32))
                 } else {
                     whole
                 });
@@ -5382,7 +5382,7 @@ pub(crate) fn timing() -> bool {
 }
 
 /// Refuses a fire whose kv rows the append does not take, before it is
-/// dispatched: a tall fire's rows land by page runs (`kernels_xla`'s
+/// dispatched: a tall fire's rows land by page runs (`crate::lower::stablehlo`'s
 /// `append_run_capacity`), and the device lays at most the capacity's runs,
 /// each a page's consecutive offsets, no page in two. Runs are found as the
 /// device finds them: a row bound for the sink (padding) is no run's, and a
@@ -5401,7 +5401,7 @@ fn append_runs(
 ) -> Result<()> {
     let n = page.len();
     let ps = i64::from(page_size);
-    let Some(m) = kernels_xla::attn::paged::append_run_capacity(n as i64, ps, lanes as i64) else {
+    let Some(m) = crate::lower::stablehlo::attn::paged::append_run_capacity(n as i64, ps, lanes as i64) else {
         return Ok(());
     };
     let refuse = |why: String| Fault::Program {
@@ -5485,7 +5485,7 @@ impl Shell {
         format!(
             "xla|{}|kernels {}|tuning {:016x}|chip {:016x}|flags {:016x}",
             self.device.kind(),
-            kernels_xla::SOURCE_FINGERPRINT,
+            crate::lower::stablehlo::SOURCE_FINGERPRINT,
             fnv(format!("{:?}", self.tuning).as_bytes()),
             fnv(format!("{:?}|{:?}", self.tpu, self.pad).as_bytes()),
             fnv(flags.as_bytes()),

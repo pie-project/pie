@@ -10,8 +10,8 @@ use super::{Fault, Pools, Result};
 use crate::device::Device;
 use crate::trace::Handles;
 use crate::trace::Tracer;
-use kernels_xla::beam::{At, Layout};
-use kernels_xla::hlo::{Cmp, Elem};
+use crate::lower::stablehlo::beam::{At, Layout};
+use crate::lower::stablehlo::hlo::{Cmp, Elem};
 
 /// Words a pool row holds.
 const ROW_WORDS: i64 = 128;
@@ -131,7 +131,7 @@ impl Pools {
         handles: &'h Handles,
         layout: Layout,
         head: &Head,
-    ) -> Result<(Tracer<'h>, crate::inputs::Inputs, kernels_xla::hlo::Val)> {
+    ) -> Result<(Tracer<'h>, crate::inputs::Inputs, crate::lower::stablehlo::hlo::Val)> {
         let Some(kv) = self.kv_shape() else {
             return Err(Fault::Unbound {
                 what: "a beam group's pages on a load that keeps no kv".to_string(),
@@ -160,7 +160,7 @@ impl Pools {
         }
         let root = self.root();
         let tracer = Tracer::new(handles).with_stage(self.stage_at(inputs.rows()));
-        let faults_out: std::cell::Cell<Option<kernels_xla::hlo::Val>> = std::cell::Cell::new(None);
+        let faults_out: std::cell::Cell<Option<crate::lower::stablehlo::hlo::Val>> = std::cell::Cell::new(None);
         let (b_n, words) = (layout.lanes, layout.words());
         let (state_rows, result_rows) = (rows_of(words), rows_of(results_words(layout)));
         {
@@ -197,18 +197,18 @@ impl Pools {
                 let parents = cx.bitcast(parents, Elem::I32)?;
                 let parents = cx.reshape(parents, &[ROW_WORDS])?;
                 let parents = cx.slice_axis(parents, 0, 0, b_n)?;
-                let step = kernels_xla::beam::step(cx, layout, state, parents, at)?;
+                let step = crate::lower::stablehlo::beam::step(cx, layout, state, parents, at)?;
                 // the fire's faults, then the group's common slot (§11.3)
                 let common = cx.reshape(step.common, &[1])?;
                 faults_out.set(Some(cx.concat(&[step.faults, common], 0)?));
-                let entries = kernels_xla::beam::resolve(cx, step.lists, translation)?;
+                let entries = crate::lower::stablehlo::beam::resolve(cx, step.lists, translation)?;
                 // each beam's write page: its entry at the fire's column
                 let col = cx.iota(Elem::I32, &[b_n, cap], 1);
                 let c = cx.splat(step.column, &[b_n, cap])?;
                 let at_c = cx.compare(Cmp::Eq, col, c)?;
                 let none = cx.const_i(Elem::I32, 0, &[b_n, cap]);
                 let w = cx.select(at_c, entries, none)?;
-                let write = cx.reduce(w, &[1], kernels_xla::hlo::Fold::Sum)?;
+                let write = cx.reduce(w, &[1], crate::lower::stablehlo::hlo::Fold::Sum)?;
 
                 // The forks' tail copies (§6.4), before anything of the fire reads
                 // or appends: a forking beam's page copied whole, every plane at
@@ -221,8 +221,8 @@ impl Pools {
                 let dst = cx.reshape(dst, &[b_n])?;
                 let tok = cx.slice_axis(step.copies, 1, 2, 3)?;
                 let tok = cx.reshape(tok, &[b_n])?;
-                let src_g = kernels_xla::beam::resolve(cx, src, translation)?;
-                let dst_g = kernels_xla::beam::resolve(cx, dst, translation)?;
+                let src_g = crate::lower::stablehlo::beam::resolve(cx, src, translation)?;
+                let dst_g = crate::lower::stablehlo::beam::resolve(cx, dst, translation)?;
                 let zero_b = cx.const_i(Elem::I32, 0, &[b_n]);
                 let some = cx.compare(Cmp::Gt, tok, zero_b)?;
                 let clean = cx.compare(Cmp::Eq, step.faults, zero_b)?;
@@ -231,7 +231,7 @@ impl Pools {
                 let src_row = cx.mul(src_g, grain_b)?;
                 let dst_row = cx.mul(dst_g, grain_b)?;
                 let moves_i = cx.convert(moves, Elem::I32);
-                let n_moves = cx.reduce(moves_i, &[0], kernels_xla::hlo::Fold::Sum)?;
+                let n_moves = cx.reduce(moves_i, &[0], crate::lower::stablehlo::hlo::Fold::Sum)?;
                 // each forking beam's place among them
                 let rank = {
                     let me = cx.broadcast(moves_i, &[b_n, b_n], &[1])?;
@@ -240,7 +240,7 @@ impl Pools {
                     let before = cx.compare(Cmp::Lt, ei, bi)?;
                     let z = cx.const_i(Elem::I32, 0, &[b_n, b_n]);
                     let me = cx.select(before, me, z)?;
-                    cx.reduce(me, &[1], kernels_xla::hlo::Fold::Sum)?
+                    cx.reduce(me, &[1], crate::lower::stablehlo::hlo::Fold::Sum)?
                 };
                 let whole = cx.read(root)?;
                 let zero = cx.const_i(Elem::I32, 0, &[]);
@@ -253,9 +253,9 @@ impl Pools {
                         let pick = cx.and(at, moves)?;
                         let z = cx.const_i(Elem::I32, 0, &[b_n]);
                         let s_row = cx.select(pick, src_row, z)?;
-                        let s_row = cx.reduce(s_row, &[0], kernels_xla::hlo::Fold::Sum)?;
+                        let s_row = cx.reduce(s_row, &[0], crate::lower::stablehlo::hlo::Fold::Sum)?;
                         let d_row = cx.select(pick, dst_row, z)?;
-                        let d_row = cx.reduce(d_row, &[0], kernels_xla::hlo::Fold::Sum)?;
+                        let d_row = cx.reduce(d_row, &[0], crate::lower::stablehlo::hlo::Fold::Sum)?;
                         let lane0 = cx.const_i(Elem::I32, 0, &[]);
                         let block =
                             cx.dynamic_slice(a[1], &[s_row, lane0], &[slot_rows, ROW_WORDS])?;

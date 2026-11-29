@@ -7,7 +7,7 @@
 //! reads a plane through a view of the whole pool at the plane's own element
 //! and width (`[pool bytes / row bytes, width]`) — a lazy view that is never
 //! built: its reads and writes go by pool rows, the elements of a row in the
-//! packed rows order a Mosaic kernel's bitcast sees (`kernels_xla::hlo`
+//! packed rows order a Mosaic kernel's bitcast sees (`crate::lower::stablehlo::hlo`
 //! `pool_view`), so every run covers whole 512-byte rows — and a plane's run — its
 //! `per` rows of one slot: `T` tokens of a kv or rs plane, one working
 //! set's block of a state row — is a block of that view wherever it starts
@@ -457,7 +457,7 @@ impl Layout {
             for plane in &shape.planes {
                 let r = plane.run;
                 // Whole pool rows: a row holds one plane's elements in the
-                // packed rows order (`kernels_xla::hlo` pool views).
+                // packed rows order (`crate::lower::stablehlo::hlo` pool views).
                 if r == 0
                     || !r.is_multiple_of(ROW_BYTES)
                     || !c.is_multiple_of(r)

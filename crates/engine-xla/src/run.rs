@@ -169,7 +169,7 @@ pub enum StructSlot {
 
     Prefill(PrefillPlan),
 
-    Mla(kernels_xla::attn::mla::MlaPlan),
+    Mla(crate::lower::stablehlo::attn::mla::MlaPlan),
 }
 
 pub struct Run<'c> {
@@ -209,7 +209,7 @@ pub struct Run<'c> {
     /// Values whose planes a debugging reader asked for, and what the walk
     /// read of them as their writers ran (see `DispatchProbe`).
     probes: Vec<ValueId>,
-    probed: std::cell::RefCell<Vec<(ValueId, kernels_xla::hlo::Val)>>,
+    probed: std::cell::RefCell<Vec<(ValueId, crate::lower::stablehlo::hlo::Val)>>,
 
     /// The values an unweighted per-head rms norm reads, with the head width:
     /// the projection landing one keeps the heads' sums of squares for it.
@@ -227,7 +227,7 @@ pub struct Run<'c> {
 
     /// What this fire appended to each kv cache, as the append read it: a
     /// prefill reads its own keys from it (`attn::flash`).
-    pub(crate) appended: Vec<(ValueId, kernels_xla::attn::flash::Appended)>,
+    pub(crate) appended: Vec<(ValueId, crate::lower::stablehlo::attn::flash::Appended)>,
     /// Routes `linear.group_routes` built (every row's slot `g` routed to
     /// group `g`), with their group count.
     pub(crate) group_routes: Vec<(ValueId, u32)>,
@@ -247,7 +247,7 @@ pub struct Run<'c> {
 
 type StagedGroup = (
     (u32, ValueId, (u32, u32)),
-    Vec<(usize, kernels_xla::hlo::Val)>,
+    Vec<(usize, crate::lower::stablehlo::hlo::Val)>,
 );
 
 /// A tile-ordered routed result: its value, the routes value it was sorted
@@ -256,7 +256,7 @@ type TiledEntry = (
     ValueId,
     ValueId,
     (u32, u32),
-    kernels_xla::linear::moe::Tiled,
+    crate::lower::stablehlo::linear::moe::Tiled,
 );
 
 impl<'c> Run<'c> {
@@ -358,8 +358,8 @@ impl<'c> Run<'c> {
         param: usize,
         width: u32,
         routes: ValueId,
-        routes_v: kernels_xla::hlo::Val,
-    ) -> Result<kernels_xla::tensor::Operand, kernels_xla::Error> {
+        routes_v: crate::lower::stablehlo::hlo::Val,
+    ) -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
         let span = self.window().span;
         let key = (bank.group, routes, (span.lane_offset, span.lanes));
         let known = self
@@ -397,7 +397,7 @@ impl<'c> Run<'c> {
             .iter()
             .find(|(p, _)| *p == param)
             .map(|&(_, t)| t)
-            .ok_or_else(|| kernels_xla::Error::Backend {
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
                 op: "linear.moe_select",
                 detail: format!("streamed bank {param} staged with no table"),
             })?;
@@ -414,7 +414,7 @@ impl<'c> Run<'c> {
         &self,
         value: ValueId,
         routes: ValueId,
-    ) -> Option<kernels_xla::linear::moe::Tiled> {
+    ) -> Option<crate::lower::stablehlo::linear::moe::Tiled> {
         let span = self.window().span;
         let key = (span.lane_offset, span.lanes);
         self.tiled
@@ -429,7 +429,7 @@ impl<'c> Run<'c> {
         &self,
         value: ValueId,
         routes: ValueId,
-        tiled: kernels_xla::linear::moe::Tiled,
+        tiled: crate::lower::stablehlo::linear::moe::Tiled,
     ) {
         let span = self.window().span;
         self.tiled
@@ -491,12 +491,12 @@ impl<'c> Run<'c> {
         &self.probes
     }
 
-    pub(crate) fn record_probe(&self, value: ValueId, read: kernels_xla::hlo::Val) {
+    pub(crate) fn record_probe(&self, value: ValueId, read: crate::lower::stablehlo::hlo::Val) {
         self.probed.borrow_mut().push((value, read));
     }
 
     /// What the walk read of the probed values, in the order it wrote them.
-    pub fn take_probed(&self) -> Vec<(ValueId, kernels_xla::hlo::Val)> {
+    pub fn take_probed(&self) -> Vec<(ValueId, crate::lower::stablehlo::hlo::Val)> {
         std::mem::take(&mut self.probed.borrow_mut())
     }
 
@@ -947,7 +947,7 @@ impl<'c> Run<'c> {
         let row = *w as usize;
         match self.weights.0.get(row).copied().flatten() {
             // A bank's codes reach the kernels as the handle of their stored
-            // form (`kernels_xla::pack`): one code per element under the
+            // form (`crate::lower::stablehlo::pack`): one code per element under the
             // checkpoint's packed dtype, or `E5m2` pre-scaled mxfp4 weights.
             Some(WeightRow::Planes(bank)) => Some(bank),
             Some(WeightRow::Dense(_)) => None,

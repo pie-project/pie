@@ -8,8 +8,8 @@
 use std::ops::{Deref, DerefMut};
 
 use crate::handle::Tensor;
-use kernels_xla::hlo::{Elem, Func, Val};
-use kernels_xla::{Error, elem_of};
+use crate::lower::stablehlo::hlo::{Elem, Func, Val};
+use crate::lower::stablehlo::{Error, elem_of};
 
 /// What a lowering emits into: the engine's sink for one node (or one
 /// fire). A lowering hands its body to [`Emit::emit`], which lends it a [`Cx`]
@@ -49,7 +49,7 @@ pub trait Env {
 pub struct Cx<'a> {
     f: &'a mut Func,
     env: &'a mut dyn Env,
-    tuning: kernels_xla::tuning::Tuning,
+    tuning: crate::lower::stablehlo::tuning::Tuning,
 }
 
 impl<'a> Cx<'a> {
@@ -57,20 +57,20 @@ impl<'a> Cx<'a> {
         Self {
             f,
             env,
-            tuning: kernels_xla::tuning::Tuning::DEFAULT,
+            tuning: crate::lower::stablehlo::tuning::Tuning::DEFAULT,
         }
     }
 
     /// The kernel decisions of the sink's load; a nested view takes its
     /// parent's.
     #[must_use]
-    pub fn with_tuning(mut self, tuning: kernels_xla::tuning::Tuning) -> Self {
+    pub fn with_tuning(mut self, tuning: crate::lower::stablehlo::tuning::Tuning) -> Self {
         self.tuning = tuning;
         self
     }
 
     #[must_use]
-    pub fn tuning(&self) -> kernels_xla::tuning::Tuning {
+    pub fn tuning(&self) -> crate::lower::stablehlo::tuning::Tuning {
         self.tuning
     }
 

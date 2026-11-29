@@ -1,0 +1,14 @@
+// `cstddef` for NVRTC, which ships no device headers (see README.md).
+// `std::size_t` and `std::ptrdiff_t`.
+
+#ifndef PIE_NVRTC_CSTDDEF_
+#define PIE_NVRTC_CSTDDEF_
+
+namespace std {
+
+using ::ptrdiff_t;
+using ::size_t;
+
+}  // namespace std
+
+#endif  // PIE_NVRTC_CSTDDEF_

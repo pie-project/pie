@@ -5,13 +5,13 @@
 //! in the handle it updates.
 #![allow(clippy::too_many_arguments)]
 
-use kernels_xla::attn::flash::Appended;
-use kernels_xla::attn::paged;
+use crate::lower::stablehlo::attn::flash::Appended;
+use crate::lower::stablehlo::attn::paged;
 
 use crate::emit::Ctx;
 use crate::handle::Paged;
 use crate::handle::{KvPool, Tensor};
-use kernels_xla::Error;
+use crate::lower::stablehlo::Error;
 
 use super::lower;
 
@@ -72,13 +72,13 @@ pub fn attend_readouts(
             tables.push((&mut call_v.tables.mask, mask));
         }
         for (table, wide) in tables {
-            let tight = kernels_xla::tensor::Landing {
+            let tight = crate::lower::stablehlo::tensor::Landing {
                 rows,
                 width: wide.width,
                 dtype: wide.dtype,
             };
-            let val = kernels_xla::gather::gather_rows(l.f(), wide, index, tight)?;
-            *table = kernels_xla::tensor::Operand {
+            let val = crate::lower::stablehlo::gather::gather_rows(l.f(), wide, index, tight)?;
+            *table = crate::lower::stablehlo::tensor::Operand {
                 val,
                 rows,
                 width: wide.width,
@@ -122,7 +122,7 @@ pub fn replay_floor(
         let slab = l.read(state.state)?;
         let slots = l.slots(&state)?;
         let (v, next) =
-            kernels_xla::attn::replay::floor(l.f(), pos, slab, slots, mark, floor.landing())?;
+            crate::lower::stablehlo::attn::replay::floor(l.f(), pos, slab, slots, mark, floor.landing())?;
         l.land(floor, v)?;
         match next {
             Some(next) => l.land(state.state, next),
@@ -144,7 +144,7 @@ pub fn kv_ends(
         let ip = l.read(pool.page_indptr)?;
         let lp = l.read(last_page_len)?;
         let v =
-            kernels_xla::attn::replay::kv_ends(l.f(), req, ip, lp, pool.page_size, ends.landing())?;
+            crate::lower::stablehlo::attn::replay::kv_ends(l.f(), req, ip, lp, pool.page_size, ends.landing())?;
         l.land(ends, v)
     })
 }
@@ -204,7 +204,7 @@ pub fn merge_lse(
         let b = l.read(o2)?;
         let l1 = l.read(lse1)?;
         let l2 = l.read(lse2)?;
-        let (ov, lv) = kernels_xla::attn::merge::merge_lse(
+        let (ov, lv) = crate::lower::stablehlo::attn::merge::merge_lse(
             l.f(),
             a,
             l1,
@@ -272,7 +272,7 @@ pub fn kv_append_shared(
 pub mod dense {
     use crate::emit::Ctx;
     use crate::handle::Tensor;
-    use kernels_xla::Error;
+    use crate::lower::stablehlo::Error;
 
     use super::super::lower;
 
@@ -293,7 +293,7 @@ pub mod dense {
             let kv = l.read(k)?;
             let vv = l.read(v)?;
             let tuning = l.tuning();
-            let y = kernels_xla::attn::dense::bidirectional(
+            let y = crate::lower::stablehlo::attn::dense::bidirectional(
                 l.f(),
                 qv,
                 kv,
@@ -313,7 +313,7 @@ pub mod ragged {
     use crate::emit::Ctx;
     use crate::handle::RaggedMask;
     use crate::handle::Tensor;
-    use kernels_xla::Error;
+    use crate::lower::stablehlo::Error;
 
     use super::super::lower;
 
@@ -339,7 +339,7 @@ pub mod ragged {
             let kv = l.read(k)?;
             let vv = l.read(v)?;
             let tuning = l.tuning();
-            let y = kernels_xla::attn::ragged::forward(
+            let y = crate::lower::stablehlo::attn::ragged::forward(
                 l.f(),
                 qv,
                 kv,
@@ -359,12 +359,12 @@ pub mod ragged {
 }
 
 pub mod mla {
-    use kernels_xla::attn::mla;
+    use crate::lower::stablehlo::attn::mla;
 
     use crate::emit::Ctx;
     use crate::handle::MlaCall;
     use crate::handle::{KvPool, Tensor};
-    use kernels_xla::Error;
+    use crate::lower::stablehlo::Error;
 
     use super::super::{Lower, lower};
 
@@ -393,7 +393,7 @@ pub mod mla {
         l: &mut Lower<'_, '_>,
         kv_c: Tensor,
         k_pe: Tensor,
-        (c, pe): (kernels_xla::hlo::Val, Option<kernels_xla::hlo::Val>),
+        (c, pe): (crate::lower::stablehlo::hlo::Val, Option<crate::lower::stablehlo::hlo::Val>),
     ) -> Result<(), Error> {
         l.land(kv_c, c)?;
         match pe {
@@ -577,9 +577,9 @@ pub mod mla {
 pub mod index {
     use crate::emit::Ctx;
     use crate::handle::{KvPool, Tensor};
-    use kernels_xla::Error;
-    use kernels_xla::attn::index;
-    use kernels_xla::attn::pool::Entries;
+    use crate::lower::stablehlo::Error;
+    use crate::lower::stablehlo::attn::index;
+    use crate::lower::stablehlo::attn::pool::Entries;
 
     use super::super::{Lower, lower};
 
@@ -773,12 +773,12 @@ pub mod index {
 }
 
 pub mod pool {
-    use kernels_xla::attn::pool;
+    use crate::lower::stablehlo::attn::pool;
 
     use crate::emit::Ctx;
     use crate::handle::PoolLse;
     use crate::handle::{KvPool, RaggedTensor, Tensor};
-    use kernels_xla::Error;
+    use crate::lower::stablehlo::Error;
 
     use super::super::lower;
 
@@ -893,7 +893,7 @@ pub mod pool {
         ratio: u32,
         state_kv: Tensor,
         state_score: Tensor,
-        maps: [kernels_xla::tensor::PageMap; 2],
+        maps: [crate::lower::stablehlo::tensor::PageMap; 2],
     ) -> Result<(), Error> {
         crate::lower::lower_planes(ctx, &[state_kv, state_score], |l| {
             let wp = l.read(write_page)?;
@@ -918,7 +918,7 @@ pub mod pool {
         ratio: u32,
         state_kv: Tensor,
         state_score: Tensor,
-        maps: [kernels_xla::tensor::PageMap; 2],
+        maps: [crate::lower::stablehlo::tensor::PageMap; 2],
         ape: Option<Tensor>,
         entries: Tensor,
     ) -> Result<(), Error> {
