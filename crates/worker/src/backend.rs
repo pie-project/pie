@@ -709,12 +709,17 @@ fn comm_auth(auth_token: Option<&String>) -> comm::CommAuth {
 
 #[cfg(feature = "net")]
 fn cap_loopback_vram(residency: &mut engine::Residency, all_loopback: bool, bytes: u64) {
-    if all_loopback
-        && residency.device.budget.is_none()
+    if !all_loopback {
+        return;
+    }
+    if residency.device.budget.is_none()
         && residency.device_kv_budget.is_none()
         && residency.device_kv_tokens.is_none()
     {
         residency.device.budget = Some(bytes);
+    }
+    if residency.device_kv_budget.is_none() && residency.device_kv_tokens.is_none() {
+        residency.device_kv_budget = Some(1u64 << 30);
     }
 }
 
@@ -1488,7 +1493,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(tp_shards, "--tp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(tp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, 6u64 << 30);
+    cap_loopback_vram(&mut residency, all_loopback, 8u64 << 30);
 
     let (tp_coord, tp_transport, tp_addr_str) = if tp_uses_uds_shm(all_loopback) {
         #[cfg(unix)]

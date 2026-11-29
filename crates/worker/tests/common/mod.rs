@@ -64,7 +64,8 @@ pub fn gpu_load_req(
             max_clips: None,
         },
         residency: engine::load::Residency {
-            device: engine::load::Allowance { budget: Some(6u64 << 30) },
+            device: engine::load::Allowance { budget: Some(10u64 << 30) },
+            device_kv_budget: Some(512 << 20),
             disk_kv_budget: Some(0),
             ..Default::default()
         },

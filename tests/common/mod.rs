@@ -730,7 +730,6 @@ pub fn spawn_serve(
 }
 
 pub fn start_tcp_pool(cap_bytes: usize) -> (SocketAddr, mpsc::Sender<()>) {
-    let pool_addr = free_loopback_addr();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -740,13 +739,14 @@ pub fn start_tcp_pool(cap_bytes: usize) -> (SocketAddr, mpsc::Sender<()>) {
             .unwrap();
         rt.block_on(async move {
             let store = Arc::new(pool::Pool::new(cap_bytes));
-            let listener = tokio::net::TcpListener::bind(pool_addr).await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
             let task = tokio::spawn(transport::tcp::serve(listener, store));
-            let _ = ready_tx.send(());
+            let _ = ready_tx.send(addr);
             let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
             task.abort();
         });
     });
-    ready_rx.recv_timeout(Duration::from_secs(10)).expect("pool ready");
+    let pool_addr = ready_rx.recv_timeout(Duration::from_secs(10)).expect("pool ready");
     (pool_addr, stop_tx)
 }
