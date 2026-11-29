@@ -1,1441 +1,695 @@
 use kernels_xla::conv;
 use kernels_xla::linear::moe::ExpertGlu;
 use poem_exec::{DispatchConv, DispatchFused, DispatchProbe, KernelError};
-use poem_ir::{Conv, GluAct, GridRule, Linear, Operands, TimePad};
+use poem_ir::{
+    BoundCall, Conv, GateActivation, GluAct, GridRule, NormAxis, NormWeight, Operands, TimePad,
+};
 
 use crate::run::Run;
+
+fn parse_glu_act(call: &BoundCall, base: usize) -> Option<GluAct> {
+    match call.attr(base).as_str() {
+        "swiglu" => Some(GluAct::Swiglu),
+        "swiglu_alpha" => Some(GluAct::SwigluAlpha {
+            alpha: call.attr(base + 1).as_f32(),
+        }),
+        "geglu_tanh" => Some(GluAct::GegluTanh),
+        "situ" => Some(GluAct::Situ {
+            beta: call.attr(base + 1).as_f32(),
+            up_cap: call.attr(base + 2).as_opt_f32(),
+        }),
+        _ => None,
+    }
+}
 
 impl DispatchFused for Run<'_> {
     fn cover(
         &mut self,
-        trace: &poem_ir::Trace,
+        _trace: &poem_ir::Trace,
         cover: &poem_ir::Cover,
         _rows: u32,
     ) -> Result<bool, KernelError> {
-        use poem_ir::{ActFn, Elemwise, Gather, NormAxis, NormWeight, Operation, Turn};
-        let nodes = &trace.nodes[cover.span.start as usize..cover.span.end as usize];
-        // Softcap: [Act(1/cap), Act(Tanh), Act(cap)]
-        if let [
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Act {
-                        x,
-                        s: None,
-                        scale: Some(inv_cap),
-                        act: ActFn::Identity,
-                        x_out: s_out,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Act {
-                        x: t_in,
-                        s: None,
-                        scale: None,
-                        act: ActFn::Tanh,
-                        x_out: t_out,
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Act {
-                        x: c_in,
-                        s: None,
-                        scale: Some(cap),
-                        act: ActFn::Identity,
-                        x_out: _,
-                    }),
-                ..
-            },
-        ] = nodes
-            && t_in == s_out
-            && c_in == t_out
-            && (*inv_cap * *cap - 1.0).abs() < 1e-4
-        {
-            self.ctx().scope("fused.softcap");
-            crate::lower::attn::logit_softcap(self.ctx(), self.tensor(*x), *cap)
-                .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MlaLatents: [SplitRows, Rmsnorm]
-        if let Some(poem_ir::Node {
-            op:
-                Operation::Gather(Gather::SplitRows {
-                    x: kv_a,
-                    width: kv_lora_rank,
-                    left: kv_c_raw,
-                    right: k_pe,
-                }),
-            ..
-        }) = nodes.first()
-            && let Some(poem_ir::RmsnormMatch {
-                x: nx,
-                weight: NormWeight::Scale(weight),
-                axis: NormAxis::Row,
-                eps,
-                y: kv_c,
-            }) = poem_ir::decode_rmsnorm(&nodes[1..], self.values())
-            && nx == *kv_c_raw
-        {
-            self.ctx().scope("fused.mla_latents");
-            crate::lower::attn::mla::latents(
-                self.ctx(),
-                self.tensor(*kv_a),
-                self.tensor(weight),
-                eps,
-                *kv_lora_rank,
-                self.tensor(kv_c),
-                self.tensor(*k_pe),
-            )
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MlaLatentsRope: [SplitRows, Rmsnorm, Rope(Partial)]
-        if let Some(poem_ir::Node {
-            op:
-                Operation::Gather(Gather::SplitRows {
-                    x: kv_a,
-                    width: kv_lora_rank,
-                    left: kv_c_raw,
-                    right: k_pe_raw,
-                }),
-            ..
-        }) = nodes.first()
-            && let Some((
-                nlen,
-                poem_ir::RmsnormMatch {
-                    x: nx,
-                    weight: NormWeight::Scale(weight),
-                    axis: NormAxis::Row,
-                    eps,
-                    y: kv_c,
-                },
-            )) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[1..])
-            && 1 + nlen + 1 == nodes.len()
-            && let Operation::Elemwise(Elemwise::Rope {
-                q: rq,
-                k: None,
-                positions,
-                head_dim: rope_dim,
-                theta,
-                turn: Turn::Partial { .. },
-                freqs: None,
-                q_out: k_pe,
-                k_out: None,
-            }) = &nodes[1 + nlen].op
-            && nx == *kv_c_raw
-            && rq == k_pe_raw
-        {
-            self.ctx().scope("fused.mla_latents_rope");
-            crate::lower::attn::mla::latents_rope(
-                self.ctx(),
-                self.tensor(*kv_a),
-                self.tensor(*positions),
-                self.tensor(weight),
-                eps,
-                *kv_lora_rank,
-                *rope_dim,
-                *theta,
-                self.tensor(kv_c),
-                self.tensor(*k_pe),
-            )
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // HcMix: 8-node pattern
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: gates, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Unary { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: normed, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Reduce {
-                        axis: poem_ir::ReduceAxis::Stride(h),
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.hc_mix");
-            let normed_t = self.tensor(*normed);
-            let streams = normed_t.width / *h;
-            crate::lower::lower(self.ctx(), |l| {
-                let gates_v = l.read(self.tensor(*gates))?;
-                let normed_v = l.read(normed_t)?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::hc::mix(
-                    l.f(),
-                    gates_v,
-                    normed_v,
-                    streams,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // HcInject: 15-node pattern
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Iota { like: hyper, .. }),
-                ..
-            },
-            _,
-            _,
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Peer { x: o, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { like: gates, .. }),
-                ..
-            },
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y: hyper_out, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.hc_inject");
-            let o_t = self.tensor(*o);
-            let hyper_t = self.tensor(*hyper);
-            let streams = hyper_t.width / o_t.width;
-            crate::lower::lower(self.ctx(), |l| {
-                let gates_v = l.read(self.tensor(*gates))?;
-                let o_v = l.read(o_t)?;
-                let hyper_v = l.read(hyper_t)?;
-                let o_out = self.tensor(*hyper_out);
-                let v = kernels_xla::elemwise::hc::inject(l.f(), o_v, gates_v, streams, hyper_v)?;
-                l.land(o_out, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Clamp (fixed / learned)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { value: lo, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { value: hi, .. }),
-                ..
-            },
-            _,
-            _,
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.clamp");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::clip::clamp(l.f(), *lo, *hi, x_v)?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    y: lo,
-                    op: poem_ir::BinaryOp::Max,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    y: hi,
-                    op: poem_ir::BinaryOp::Min,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.clamp");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let lo_v = l.read(self.tensor(*lo))?;
-                let hi_v = l.read(self.tensor(*hi))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standardize
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    y: bias,
-                    op: poem_ir::BinaryOp::Sub,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    y: scale,
-                    op: poem_ir::BinaryOp::Mul,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.standardize");
-            crate::lower::lower(self.ctx(), |l| {
-                let bias_v = l.read(self.tensor(*bias))?;
-                let scale_v = l.read(self.tensor(*scale))?;
-                let out_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::norm::standardize(l.f(), bias_v, scale_v, out_v)?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // PleGate
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: key, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: query, .. }),
-                ..
-            },
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Peer { x: value, .. }),
-                ..
-            },
-            _,
-            _,
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.ple_gate");
-            let key_t = self.tensor(*key);
-            let value_t = self.tensor(*value);
-            let streams = key_t.width / value_t.width;
-            crate::lower::lower(self.ctx(), |l| {
-                let value_v = l.read(value_t)?;
-                let key_v = l.read(key_t)?;
-                let query_v = l.read(self.tensor(*query))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::hc::ple_gate(
-                    l.f(),
-                    key_v,
-                    query_v,
-                    value_v,
-                    streams,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // HcRmsnormF32 (9 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Mul,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Reduce {
-                    op: poem_ir::ReduceOp::Sum,
-                    axis: poem_ir::ReduceAxis::Row,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Mul,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { value: eps, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Add,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Unary {
-                    op: poem_ir::UnaryOp::Rsqrt,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Mul,
-                    z: y,
-                    ..
-                }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.hc_rmsnorm_f32");
-            crate::lower::lower(self.ctx(), |l| {
-                let streams_v = l.read(self.tensor(*streams))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::hc::rmsnorm_f32(
-                    l.f(),
-                    streams_v,
-                    *eps,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // HcCollapse (9 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    x: mixes,
-                    y: scale,
-                    op: poem_ir::BinaryOp::Mul,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    y: base,
-                    op: poem_ir::BinaryOp::Add,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Unary {
-                    op: poem_ir::UnaryOp::Sigmoid,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { value: hc_eps, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Add,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: streams, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Mul,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Reduce {
-                    op: poem_ir::ReduceOp::Sum,
-                    axis: poem_ir::ReduceAxis::Stride(h),
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.hc_collapse");
-            let streams_t = self.tensor(*streams);
-            let stream_count = streams_t.width / *h;
-            crate::lower::lower(self.ctx(), |l| {
-                let mixes_v = l.read(self.tensor(*mixes))?;
-                let streams_v = l.read(streams_t)?;
-                let scale_v = l.read(self.tensor(*scale))?;
-                let base_v = l.read(self.tensor(*base))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::hc::collapse(
-                    l.f(),
-                    mixes_v,
-                    streams_v,
-                    scale_v,
-                    base_v,
-                    stream_count,
-                    *hc_eps,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // GateSigmoidMul plain (5 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Unary {
-                        op: poem_ir::UnaryOp::Sigmoid,
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Binary {
-                        op: poem_ir::BinaryOp::Mul,
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.gate_sigmoid_mul");
-            crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(self.tensor(*gate))?;
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // GateSigmoidMul heads (7 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Unary {
-                        op: poem_ir::UnaryOp::Sigmoid,
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Binary {
-                        op: poem_ir::BinaryOp::Mul,
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op:
-                    Operation::Elemwise(Elemwise::Binary {
-                        op: poem_ir::BinaryOp::Mul,
-                        ..
-                    }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { y, .. }),
-                ..
-            },
-        ] = nodes
-        {
-            self.ctx().scope("fused.gate_sigmoid_mul");
-            let x_t = self.tensor(*x);
-            let gate_t = self.tensor(*gate);
-            let head_dim = x_t.width / gate_t.width;
-            crate::lower::lower(self.ctx(), |l| {
-                let gate_v = l.read(gate_t)?;
-                let x_v = l.read(x_t)?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::gate::sigmoid_mul_heads(
-                    l.f(),
-                    gate_v,
-                    head_dim,
-                    *scale,
-                    x_v,
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // HcFold (11 + 8*m nodes)
-        if nodes.len() >= 19
-            && (nodes.len() - 11).is_multiple_of(8)
-            && let Operation::Elemwise(Elemwise::Cast { x, .. }) = &nodes[0].op
-            && let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[1].op
-            && matches!(nodes[2].op, Operation::Elemwise(Elemwise::Iota { .. }))
-            && let Operation::Elemwise(Elemwise::Peer { x: post_mix, .. }) = &nodes[7].op
-            && let Operation::Elemwise(Elemwise::Peer { x: comb_mix, .. }) = &nodes[14].op
-            && let Operation::Elemwise(Elemwise::Cast { y, .. }) = &nodes[nodes.len() - 1].op
-        {
-            self.ctx().scope("fused.hc_fold");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let post_mix_v = l.read(self.tensor(*post_mix))?;
-                let comb_mix_v = l.read(self.tensor(*comb_mix))?;
-                let streams_v = l.read(self.tensor(*streams))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::elemwise::hc::fold(
-                    l.f(),
-                    x_v,
-                    streams_v,
-                    post_mix_v,
-                    comb_mix_v,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MergeLse (31 nodes)
-        if nodes.len() == 31
-            && let Operation::Elemwise(Elemwise::Cast { x: o1, .. }) = &nodes[0].op
-            && let Operation::Elemwise(Elemwise::Cast { x: o2, .. }) = &nodes[1].op
-            && let Operation::Elemwise(Elemwise::Binary {
-                x: lse1,
-                y: lse2,
-                op: poem_ir::BinaryOp::Max,
-                ..
-            }) = &nodes[7].op
-            && let Operation::Elemwise(Elemwise::Cast { y: o, .. }) = &nodes[24].op
-            && let Operation::Elemwise(Elemwise::Select { y: lse, .. }) = &nodes[30].op
-        {
-            self.ctx().scope("fused.merge_lse");
-            let o1_t = self.tensor(*o1);
-            let lse1_t = self.tensor(*lse1);
-            let heads = lse1_t.width;
-            let head_dim = o1_t.width / heads;
-            crate::lower::attn::merge_lse(
-                self.ctx(),
-                o1_t,
-                lse1_t,
-                self.tensor(*o2),
-                self.tensor(*lse2),
-                heads,
-                head_dim,
-                self.tensor(*o),
-                self.tensor(*lse),
-            )
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // IndexLayernormRope (47 nodes: 17-node layernorm + 30-node index_rope)
-        if nodes.len() == 47
-            && let Some((
-                17,
-                poem_ir::LayernormMatch {
-                    x: k,
-                    weight: Some(weight),
-                    bias: Some(bias),
-                    eps,
-                    ..
-                },
-            )) = poem_ir::decode_layernorm_prefix(&nodes[0..17])
-            && let Operation::Elemwise(Elemwise::Iota { .. }) = &nodes[17].op
-            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[26].op
-            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[28].op
-            && matches!(
-                nodes[30].op,
-                Operation::Elemwise(Elemwise::Unary {
-                    op: poem_ir::UnaryOp::Cos,
-                    ..
-                })
-            )
-            && let Operation::Elemwise(Elemwise::Fill {
-                value: rope_dim_f, ..
-            }) = &nodes[43].op
-            && let Operation::Elemwise(Elemwise::Cast { y: k_out, .. }) = &nodes[46].op
-        {
-            self.ctx().scope("fused.index_layernorm_rope");
-            crate::lower::lower(self.ctx(), |l| {
-                let kv = l.read(self.tensor(k))?;
-                let pv = l.read(self.tensor(*positions))?;
-                let wv = l.read(self.tensor(weight))?;
-                let bv = l.read(self.tensor(bias))?;
-                let o_k = self.tensor(*k_out);
-                let v = kernels_xla::attn::index::layernorm_rope(
-                    l.f(),
-                    kv,
-                    pv,
-                    wv,
-                    bv,
-                    eps,
-                    *rope_dim_f as u32,
-                    *theta,
-                )?;
-                l.land(o_k, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // IndexRope (30 nodes)
-        if nodes.len() == 30
-            && let Operation::Elemwise(Elemwise::Iota { like: q, .. }) = &nodes[0].op
-            && let Operation::Elemwise(Elemwise::Fill {
-                value: head_dim_f, ..
-            }) = &nodes[1].op
-            && let Operation::Elemwise(Elemwise::Fill { value: theta, .. }) = &nodes[9].op
-            && let Operation::Elemwise(Elemwise::Cast { x: positions, .. }) = &nodes[11].op
-            && matches!(
-                nodes[13].op,
-                Operation::Elemwise(Elemwise::Unary {
-                    op: poem_ir::UnaryOp::Cos,
-                    ..
-                })
-            )
-            && let Operation::Elemwise(Elemwise::Fill {
-                value: rope_dim_f, ..
-            }) = &nodes[26].op
-            && let Operation::Elemwise(Elemwise::Cast { y: q_out, .. }) = &nodes[29].op
-        {
-            self.ctx().scope("fused.index_rope");
-            let q_t = self.tensor(*q);
-            let head_dim = *head_dim_f as u32;
-            let heads = q_t.width / head_dim;
-            crate::lower::lower(self.ctx(), |l| {
-                let qv = l.read(q_t)?;
-                let pv = l.read(self.tensor(*positions))?;
-                let o_q = self.tensor(*q_out);
-                let v = kernels_xla::attn::index::rope(
-                    l.f(),
-                    qv,
-                    pv,
-                    heads,
-                    head_dim,
-                    *rope_dim_f as u32,
-                    *theta,
-                )?;
-                l.land(o_q, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MatmulGlu: [Linear::Matmul, Glu (packed)]
-        if nodes.len() >= 6
-            && let Operation::Linear(Linear::Matmul {
-                act,
-                w,
-                input_scales: None,
-                scales: None,
-                quant: None,
-                logits: false,
-                y: packed,
-            }) = &nodes[0].op
-            && let Some(poem_ir::GluMatch {
-                packed: Some(glu_in),
-                gate: None,
-                up: None,
-                weights: None,
-                intermediate,
-                act: glu,
-                limit: None,
-                y,
-            }) = poem_ir::decode_glu(&nodes[1..], self.values())
-            && glu_in == *packed
-        {
-            self.ctx().scope("fused.matmul_glu");
-            return self.glu_gemm(*act, *w, intermediate, glu, y);
-        }
-        // ResidualAdd (4 nodes ungated; 6 or 7 nodes gated)
-        if let Some((x, y, y_out)) = poem_ir::decode_residual_add(nodes) {
-            self.ctx().scope("fused.residual_add");
-            let (x_t, y_t, out_t) = (self.tensor(x), self.tensor(y), self.tensor(y_out));
-            let (y_t, out_t) = if x_t.rows < y_t.rows {
-                (
-                    self.handles().cut(y_t, 0, x_t.rows),
-                    self.handles().cut(out_t, 0, x_t.rows),
-                )
-            } else {
-                (y_t, out_t)
+        for cand in &cover.candidates {
+            let Some(call) = cand.call.as_ref() else {
+                continue;
             };
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(x_t)?;
-                let y_v = l.read(y_t)?;
-                let v = kernels_xla::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
-                l.land(out_t, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        if let Some(m) = poem_ir::decode_gated_residual_add(nodes) {
-            self.ctx().scope("fused.residual_add");
-            let r = self.tensor(m.y);
-            let o_r_out = self.tensor(m.y_out);
-            crate::lower::lower(self.ctx(), |l| {
-                let r_v = l.read(r)?;
-                let g_v = l.read(self.per_lane(m.g, m.lane_of_row))?;
-                let y_v = l.read(self.tensor(m.x))?;
-                let lane_of_row_v =
-                    l.read_opt(m.lane_of_row.map(|lanes| self.tensor(lanes)))?;
-                let v = kernels_xla::elemwise::act::gated_residual_add(
-                    l.f(),
-                    r_v,
-                    g_v,
-                    y_v,
-                    lane_of_row_v,
-                    o_r_out.landing(),
-                )?;
-                l.land(o_r_out, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // AddBias (3 nodes)
-        if let Some((bias, out, out_out)) = poem_ir::decode_add_bias(nodes) {
-            self.ctx().scope("fused.add_bias");
-            crate::lower::lower(self.ctx(), |l| {
-                let bias_v = l.read(self.tensor(bias))?;
-                let out_v = l.read(self.tensor(out))?;
-                let o_out = self.tensor(out_out);
-                let v = kernels_xla::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
-                l.land(o_out, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // GdnGates (19 nodes)
-        if let Some(m) = poem_ir::decode_gdn_gates(nodes) {
-            self.ctx().scope("fused.gdn_gates");
-            if let Some(seat) = self.rs_seat() {
-                const OP: &str = "ssm.gdn_gates";
-                let ext_ba = self
-                    .rs_extend(OP, &seat, m.ba)
+            match call.symbol.as_str() {
+                "fused.softcap" => {
+                    self.ctx().scope("fused.softcap");
+                    crate::lower::attn::logit_softcap(
+                        self.ctx(),
+                        self.tensor(call.req_in(0)),
+                        call.attr(0).as_f32(),
+                    )
                     .map_err(crate::error::kernel)?;
-                let ext_gates = self
-                    .rs_out(OP, &seat, m.gates)
+                    return Ok(true);
+                }
+                "fused.mla_latents" => {
+                    self.ctx().scope("fused.mla_latents");
+                    crate::lower::attn::mla::latents(
+                        self.ctx(),
+                        self.tensor(call.req_in(0)),
+                        self.tensor(call.req_in(1)),
+                        call.attr(1).as_f32(),
+                        call.attr(0).as_u32(),
+                        self.tensor(call.req_out(0)),
+                        self.tensor(call.req_out(1)),
+                    )
                     .map_err(crate::error::kernel)?;
-                self.gdn_prep(ext_ba, m.dt_bias, m.a_log, ext_gates)
+                    return Ok(true);
+                }
+                "fused.mla_latents_rope" => {
+                    self.ctx().scope("fused.mla_latents_rope");
+                    crate::lower::attn::mla::latents_rope(
+                        self.ctx(),
+                        self.tensor(call.req_in(0)),
+                        self.tensor(call.req_in(1)),
+                        self.tensor(call.req_in(2)),
+                        call.attr(1).as_f32(),
+                        call.attr(0).as_u32(),
+                        call.attr(2).as_u32(),
+                        call.attr(4).as_f32(),
+                        self.tensor(call.req_out(0)),
+                        self.tensor(call.req_out(1)),
+                    )
                     .map_err(crate::error::kernel)?;
-                self.rs_land(OP, &seat, ext_gates, m.gates)
+                    return Ok(true);
+                }
+                "fused.hc_mix" => {
+                    self.ctx().scope("fused.hc_mix");
+                    let streams = call.attr(0).as_u32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let gates_v = l.read(self.tensor(call.req_in(0)))?;
+                        let normed_v = l.read(self.tensor(call.req_in(1)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::mix(
+                            l.f(),
+                            gates_v,
+                            normed_v,
+                            streams,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
                     .map_err(crate::error::kernel)?;
-            } else {
-                self.gdn_prep(self.tensor(m.ba), m.dt_bias, m.a_log, self.tensor(m.gates))
+                    return Ok(true);
+                }
+                "fused.hc_inject" => {
+                    self.ctx().scope("fused.hc_inject");
+                    let streams = call.attr(0).as_u32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let gates_v = l.read(self.tensor(call.req_in(1)))?;
+                        let o_v = l.read(self.tensor(call.req_in(0)))?;
+                        let hyper_v = l.read(self.tensor(call.req_in(2)))?;
+                        let o_out = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::inject(
+                            l.f(),
+                            o_v,
+                            gates_v,
+                            streams,
+                            hyper_v,
+                        )?;
+                        l.land(o_out, v)
+                    })
                     .map_err(crate::error::kernel)?;
-            }
-            return Ok(true);
-        }
-        // HcGates (comb=false: 35 nodes, comb=true: 42 + 7*sinkhorn nodes)
-        if let Some((
-            normed,
-            streams,
-            scale,
-            base,
-            stream_count,
-            gate_eps,
-            alpha,
-            sinkhorn,
-            comb,
-            x,
-            post_mix,
-            comb_mix,
-        )) = decode_hc_gates_xla(nodes)
-        {
-            self.ctx().scope("fused.hc_gates");
-            crate::lower::lower(self.ctx(), |l| {
-                let normed_v = l.read(self.tensor(normed))?;
-                let scale_v = l.read(self.tensor(scale))?;
-                let base_v = l.read(self.tensor(base))?;
-                let streams_v = l.read(self.tensor(streams))?;
-                let o_x = self.tensor(x);
-                let o_post_mix = self.tensor(post_mix);
-                let o_comb_mix = self.tensor(comb_mix);
-                let (v0, v1, v2) = kernels_xla::elemwise::hc::gates_with(
-                    l.f(),
-                    normed_v,
-                    streams_v,
-                    scale_v,
-                    base_v,
-                    stream_count,
-                    gate_eps,
-                    alpha,
-                    sinkhorn,
-                    comb,
-                    o_x.landing(),
-                    o_post_mix.landing(),
-                    o_comb_mix.landing(),
-                )?;
-                l.land(o_post_mix, v0)?;
-                l.land(o_comb_mix, v1)?;
-                l.land(o_x, v2)?;
-                Ok(())
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Modulate (ScaleShift/Scale/TanhGate × optional Gather::Rows)
-        if let Some((form, x, m, lanes, y)) = decode_modulate_xla(nodes) {
-            self.ctx().scope("fused.modulate");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(x))?;
-                let m_v = l.read(self.per_lane(m, lanes))?;
-                let lanes_v = l.read_opt(lanes.map(|id| self.tensor(id)))?;
-                let o_y = self.tensor(y);
-                let v = kernels_xla::elemwise::act::modulate(
-                    l.f(),
-                    form,
-                    x_v,
-                    m_v,
-                    lanes_v,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MoeBiasSum (5 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Gather(Gather::Embed {
-                    ids: routes,
-                    weights: Some(weights),
-                    table: bias,
-                    scales: None,
-                    concat: false,
-                    y: b,
-                    ..
-                }),
-                ..
-            },
-            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }), .. },
-            poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: poem_ir::BinaryOp::Add, z: sum }), .. },
-            poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
-        ] = nodes
-            && b_in == b
-            && a0 == xf
-            && a1 == bf
-            && c_in == sum
-        {
-            self.ctx().scope("fused.moe_bias_sum");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let bias_v = l.read(self.tensor(*bias))?;
-                let routes_v = l.read(self.tensor(*routes))?;
-                let weights_v = l.read(self.tensor(*weights))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::linear::moe::bias_sum(
-                    l.f(),
-                    x_v,
-                    bias_v,
-                    routes_v,
-                    weights_v,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Relu2 (5 nodes)
-        if let [
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: zero }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: poem_ir::BinaryOp::Max, z: r }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: poem_ir::BinaryOp::Mul, z: sq }),
-                ..
-            },
-            poem_ir::Node {
-                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
-                ..
-            },
-        ] = nodes
-            && like == xf
-            && *value == 0.0
-            && mx == xf
-            && my == zero
-            && m0 == r
-            && m1 == r
-            && c_in == sq
-        {
-            self.ctx().scope("fused.relu2");
-            crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_y = self.tensor(*y);
-                let v = kernels_xla::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MoeSigmoidGateAdd (7 nodes)
-        if let Some((routed, shared, gate, y)) = decode_moe_sigmoid_gate_add(nodes) {
-            self.ctx().scope("fused.moe_sigmoid_gate_add");
-            crate::lower::lower(self.ctx(), |l| {
-                let routed_v = l.read(self.tensor(routed))?;
-                let shared_v = l.read(self.tensor(shared))?;
-                let gate_v = l.read(self.tensor(gate))?;
-                let o_y = self.tensor(y);
-                let v = kernels_xla::linear::moe::sigmoid_gate_add(
-                    l.f(),
-                    routed_v,
-                    shared_v,
-                    gate_v,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            })
-            .map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // MoeExperts: [MoeSelect, Glu, MoeSelect, MoeCombine] (+ optional 7-node MoeSigmoidGateAdd)
-        if nodes.len() >= 8
-            && let Operation::Linear(select @ Linear::MoeSelect { .. }) = &nodes[0].op
-            && let Some((glu_len, glu)) = poem_ir::decode_glu_prefix(&nodes[1..], self.values())
-            && let tail = &nodes[1 + glu_len..]
-            && (tail.len() == 2 || tail.len() == 9)
-            && let [
-                poem_ir::Node {
-                    op: Operation::Linear(down @ Linear::MoeSelect { .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Linear(sum @ Linear::MoeCombine { .. }),
-                    ..
-                },
-            ] = &tail[0..2]
-        {
-            let gate_add = if tail.len() == 2 {
-                Some(None)
-            } else {
-                decode_moe_sigmoid_gate_add(&tail[2..9]).map(Some)
-            };
-            if let Some(gate_add) = gate_add {
-                self.ctx().scope("fused.moe_experts");
-                if self.moe_experts(select, &glu, down, sum)? {
-                    if let Some((routed, shared, gate, y)) = gate_add {
+                    return Ok(true);
+                }
+                "fused.clamp" => {
+                    self.ctx().scope("fused.clamp");
+                    if let (Some(lo), Some(hi)) =
+                        (call.attr(0).as_opt_f32(), call.attr(1).as_opt_f32())
+                    {
                         crate::lower::lower(self.ctx(), |l| {
-                            let routed_v = l.read(self.tensor(routed))?;
-                            let shared_v = l.read(self.tensor(shared))?;
-                            let gate_v = l.read(self.tensor(gate))?;
-                            let o_y = self.tensor(y);
-                            let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                            let x_v = l.read(self.tensor(call.req_in(0)))?;
+                            let o_y = self.tensor(call.req_out(0));
+                            let v = kernels_xla::elemwise::clip::clamp(l.f(), lo, hi, x_v)?;
+                            l.land(o_y, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                        return Ok(true);
+                    }
+                    if let (Some(lo), Some(hi)) = (call.opt_in(1), call.opt_in(2)) {
+                        crate::lower::lower(self.ctx(), |l| {
+                            let x_v = l.read(self.tensor(call.req_in(0)))?;
+                            let lo_v = l.read(self.tensor(lo))?;
+                            let hi_v = l.read(self.tensor(hi))?;
+                            let o_y = self.tensor(call.req_out(0));
+                            let v =
+                                kernels_xla::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
+                            l.land(o_y, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                        return Ok(true);
+                    }
+                }
+                "fused.standardize" => {
+                    self.ctx().scope("fused.standardize");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let bias_v = l.read(self.tensor(call.req_in(1)))?;
+                        let scale_v = l.read(self.tensor(call.req_in(2)))?;
+                        let out_v = l.read(self.tensor(call.req_in(0)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::norm::standardize(
+                            l.f(),
+                            bias_v,
+                            scale_v,
+                            out_v,
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.ple_gate" => {
+                    self.ctx().scope("fused.ple_gate");
+                    let streams = call.attr(0).as_u32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let value_v = l.read(self.tensor(call.req_in(2)))?;
+                        let key_v = l.read(self.tensor(call.req_in(0)))?;
+                        let query_v = l.read(self.tensor(call.req_in(1)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::ple_gate(
+                            l.f(),
+                            key_v,
+                            query_v,
+                            value_v,
+                            streams,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.hc_rmsnorm_f32" => {
+                    self.ctx().scope("fused.hc_rmsnorm_f32");
+                    let eps = call.attr(0).as_f32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let streams_v = l.read(self.tensor(call.req_in(0)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::rmsnorm_f32(
+                            l.f(),
+                            streams_v,
+                            eps,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.hc_collapse" => {
+                    self.ctx().scope("fused.hc_collapse");
+                    let stream_count = call.attr(0).as_u32();
+                    let hc_eps = call.attr(1).as_f32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let mixes_v = l.read(self.tensor(call.req_in(0)))?;
+                        let streams_v = l.read(self.tensor(call.req_in(1)))?;
+                        let scale_v = l.read(self.tensor(call.req_in(2)))?;
+                        let base_v = l.read(self.tensor(call.req_in(3)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::collapse(
+                            l.f(),
+                            mixes_v,
+                            streams_v,
+                            scale_v,
+                            base_v,
+                            stream_count,
+                            hc_eps,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.gate_sigmoid_mul" => {
+                    self.ctx().scope("fused.gate_sigmoid_mul");
+                    let x_t = self.tensor(call.req_in(0));
+                    let gate_t = self.tensor(call.req_in(1));
+                    let o_y = self.tensor(call.req_out(0));
+                    if call.attr(0).as_bool() {
+                        let head_dim = x_t.width / gate_t.width;
+                        let scale = call.attr(1).as_f32();
+                        crate::lower::lower(self.ctx(), |l| {
+                            let gate_v = l.read(gate_t)?;
+                            let x_v = l.read(x_t)?;
+                            let v = kernels_xla::elemwise::gate::sigmoid_mul_heads(
                                 l.f(),
-                                routed_v,
-                                shared_v,
                                 gate_v,
-                                o_y.landing(),
+                                head_dim,
+                                scale,
+                                x_v,
                             )?;
+                            l.land(o_y, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                    } else {
+                        crate::lower::lower(self.ctx(), |l| {
+                            let gate_v = l.read(gate_t)?;
+                            let x_v = l.read(x_t)?;
+                            let v = kernels_xla::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
                     }
                     return Ok(true);
                 }
+                "fused.hc_fold" => {
+                    self.ctx().scope("fused.hc_fold");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(call.req_in(0)))?;
+                        let post_mix_v = l.read(self.tensor(call.req_in(2)))?;
+                        let comb_mix_v = l.read(self.tensor(call.req_in(3)))?;
+                        let streams_v = l.read(self.tensor(call.req_in(1)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::hc::fold(
+                            l.f(),
+                            x_v,
+                            streams_v,
+                            post_mix_v,
+                            comb_mix_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.merge_lse" => {
+                    self.ctx().scope("fused.merge_lse");
+                    crate::lower::attn::merge_lse(
+                        self.ctx(),
+                        self.tensor(call.req_in(0)),
+                        self.tensor(call.req_in(1)),
+                        self.tensor(call.req_in(2)),
+                        self.tensor(call.req_in(3)),
+                        call.attr(0).as_u32(),
+                        call.attr(1).as_u32(),
+                        self.tensor(call.req_out(0)),
+                        self.tensor(call.req_out(1)),
+                    )
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.index_layernorm_rope" => {
+                    self.ctx().scope("fused.index_layernorm_rope");
+                    let eps = call.attr(0).as_f32();
+                    let rope_dim = call.attr(1).as_u32();
+                    let theta = call.attr(2).as_f32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let kv = l.read(self.tensor(call.req_in(0)))?;
+                        let pv = l.read(self.tensor(call.req_in(1)))?;
+                        let wv = l.read(self.tensor(call.req_in(2)))?;
+                        let bv = l.read(self.tensor(call.req_in(3)))?;
+                        let o_k = self.tensor(call.req_out(0));
+                        let v = kernels_xla::attn::index::layernorm_rope(
+                            l.f(),
+                            kv,
+                            pv,
+                            wv,
+                            bv,
+                            eps,
+                            rope_dim,
+                            theta,
+                        )?;
+                        l.land(o_k, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.index_rope" => {
+                    self.ctx().scope("fused.index_rope");
+                    let heads = call.attr(0).as_u32();
+                    let head_dim = call.attr(1).as_u32();
+                    let rope_dim = call.attr(2).as_u32();
+                    let theta = call.attr(3).as_f32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let qv = l.read(self.tensor(call.req_in(0)))?;
+                        let pv = l.read(self.tensor(call.req_in(1)))?;
+                        let o_q = self.tensor(call.req_out(0));
+                        let v = kernels_xla::attn::index::rope(
+                            l.f(),
+                            qv,
+                            pv,
+                            heads,
+                            head_dim,
+                            rope_dim,
+                            theta,
+                        )?;
+                        l.land(o_q, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.matmul_glu" => {
+                    if call.opt_in(2).is_none()
+                        && call.opt_in(3).is_none()
+                        && call.attr(5).as_opt_str().is_none()
+                        && call.attr(3).as_opt_f32().is_none()
+                        && let Some(glu) = parse_glu_act(call, 0)
+                    {
+                        self.ctx().scope("fused.matmul_glu");
+                        if self.glu_gemm(
+                            call.req_in(0),
+                            call.req_in(1),
+                            call.attr(4).as_u32(),
+                            glu,
+                            call.req_out(0),
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                "fused.residual_add" => {
+                    self.ctx().scope("fused.residual_add");
+                    let x = call.req_in(0);
+                    let y = call.req_in(1);
+                    let y_out = call.req_out(0);
+                    if let Some(g) = call.opt_in(2) {
+                        let lane_of_row = call.opt_in(3);
+                        let r = self.tensor(y);
+                        let o_r_out = self.tensor(y_out);
+                        crate::lower::lower(self.ctx(), |l| {
+                            let r_v = l.read(r)?;
+                            let g_v = l.read(self.per_lane(g, lane_of_row))?;
+                            let y_v = l.read(self.tensor(x))?;
+                            let lane_of_row_v =
+                                l.read_opt(lane_of_row.map(|lanes| self.tensor(lanes)))?;
+                            let v = kernels_xla::elemwise::act::gated_residual_add(
+                                l.f(),
+                                r_v,
+                                g_v,
+                                y_v,
+                                lane_of_row_v,
+                                o_r_out.landing(),
+                            )?;
+                            l.land(o_r_out, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                    } else {
+                        let (x_t, y_t, out_t) =
+                            (self.tensor(x), self.tensor(y), self.tensor(y_out));
+                        let (y_t, out_t) = if x_t.rows < y_t.rows {
+                            (
+                                self.handles().cut(y_t, 0, x_t.rows),
+                                self.handles().cut(out_t, 0, x_t.rows),
+                            )
+                        } else {
+                            (y_t, out_t)
+                        };
+                        crate::lower::lower(self.ctx(), |l| {
+                            let x_v = l.read(x_t)?;
+                            let y_v = l.read(y_t)?;
+                            let v = kernels_xla::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
+                            l.land(out_t, v)
+                        })
+                        .map_err(crate::error::kernel)?;
+                    }
+                    return Ok(true);
+                }
+                "fused.add_bias" => {
+                    self.ctx().scope("fused.add_bias");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let bias_v = l.read(self.tensor(call.req_in(1)))?;
+                        let out_v = l.read(self.tensor(call.req_in(0)))?;
+                        let o_out = self.tensor(call.req_out(0));
+                        let v = kernels_xla::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
+                        l.land(o_out, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.gdn_gates" => {
+                    self.ctx().scope("fused.gdn_gates");
+                    let ba = call.req_in(0);
+                    let dt_bias = call.req_in(1);
+                    let a_log = call.req_in(2);
+                    let gates = call.req_out(0);
+                    if let Some(seat) = self.rs_seat() {
+                        const OP: &str = "ssm.gdn_gates";
+                        let ext_ba = self
+                            .rs_extend(OP, &seat, ba)
+                            .map_err(crate::error::kernel)?;
+                        let ext_gates = self
+                            .rs_out(OP, &seat, gates)
+                            .map_err(crate::error::kernel)?;
+                        self.gdn_prep(ext_ba, dt_bias, a_log, ext_gates)
+                            .map_err(crate::error::kernel)?;
+                        self.rs_land(OP, &seat, ext_gates, gates)
+                            .map_err(crate::error::kernel)?;
+                    } else {
+                        self.gdn_prep(self.tensor(ba), dt_bias, a_log, self.tensor(gates))
+                            .map_err(crate::error::kernel)?;
+                    }
+                    return Ok(true);
+                }
+                "fused.hc_gates" => {
+                    self.ctx().scope("fused.hc_gates");
+                    let comb = !call.attr(0).as_bool();
+                    let stream_count = call.attr(1).as_u32();
+                    let gate_eps = call.attr(2).as_f32();
+                    let alpha = call.attr(3).as_f32();
+                    let sinkhorn = call.attr(4).as_u32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let normed_v = l.read(self.tensor(call.req_in(0)))?;
+                        let scale_v = l.read(self.tensor(call.req_in(2)))?;
+                        let base_v = l.read(self.tensor(call.req_in(3)))?;
+                        let streams_v = l.read(self.tensor(call.req_in(1)))?;
+                        let o_x = self.tensor(call.req_out(0));
+                        let o_post_mix = self.tensor(call.req_out(1));
+                        let o_comb_mix = self.tensor(call.req_out(2));
+                        let (v0, v1, v2) = kernels_xla::elemwise::hc::gates_with(
+                            l.f(),
+                            normed_v,
+                            streams_v,
+                            scale_v,
+                            base_v,
+                            stream_count,
+                            gate_eps,
+                            alpha,
+                            sinkhorn,
+                            comb,
+                            o_x.landing(),
+                            o_post_mix.landing(),
+                            o_comb_mix.landing(),
+                        )?;
+                        l.land(o_post_mix, v0)?;
+                        l.land(o_comb_mix, v1)?;
+                        l.land(o_x, v2)?;
+                        Ok(())
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.modulate" => {
+                    use kernels_xla::elemwise::act::Form;
+                    let form = match call.attr(0).as_str() {
+                        "scale_shift" => Form::ScaleShift,
+                        "scale" => Form::Scale,
+                        "tanh_gate" => Form::TanhGate,
+                        _ => continue,
+                    };
+                    self.ctx().scope("fused.modulate");
+                    let x = call.req_in(0);
+                    let m = call.req_in(1);
+                    let lanes = call.opt_in(2);
+                    let y = call.req_out(0);
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(x))?;
+                        let m_v = l.read(self.per_lane(m, lanes))?;
+                        let lanes_v = l.read_opt(lanes.map(|id| self.tensor(id)))?;
+                        let o_y = self.tensor(y);
+                        let v = kernels_xla::elemwise::act::modulate(
+                            l.f(),
+                            form,
+                            x_v,
+                            m_v,
+                            lanes_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.moe_bias_sum" => {
+                    self.ctx().scope("fused.moe_bias_sum");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(call.req_in(0)))?;
+                        let bias_v = l.read(self.tensor(call.req_in(1)))?;
+                        let routes_v = l.read(self.tensor(call.req_in(2)))?;
+                        let weights_v = l.read(self.tensor(call.req_in(3)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::linear::moe::bias_sum(
+                            l.f(),
+                            x_v,
+                            bias_v,
+                            routes_v,
+                            weights_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.relu2" => {
+                    self.ctx().scope("fused.relu2");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(call.req_in(0)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.moe_sigmoid_gate_add" => {
+                    self.ctx().scope("fused.moe_sigmoid_gate_add");
+                    crate::lower::lower(self.ctx(), |l| {
+                        let routed_v = l.read(self.tensor(call.req_in(0)))?;
+                        let shared_v = l.read(self.tensor(call.req_in(1)))?;
+                        let gate_v = l.read(self.tensor(call.req_in(2)))?;
+                        let o_y = self.tensor(call.req_out(0));
+                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                            l.f(),
+                            routed_v,
+                            shared_v,
+                            gate_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.moe_experts" => {
+                    self.ctx().scope("fused.moe_experts");
+                    if self.moe_experts(call)? {
+                        return Ok(true);
+                    }
+                }
+                "fused.glu" => {
+                    let Some(act) = parse_glu_act(call, 0) else {
+                        continue;
+                    };
+                    self.ctx().scope("fused.glu");
+                    let m = poem_ir::GluMatch {
+                        packed: call.opt_in(0),
+                        gate: call.opt_in(1),
+                        up: call.opt_in(2),
+                        weights: call.opt_in(3),
+                        intermediate: call.attr(4).as_u32(),
+                        act,
+                        limit: call.attr(3).as_opt_f32(),
+                        y: call.req_out(0),
+                    };
+                    self.glu_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.layernorm" => {
+                    self.ctx().scope("fused.layernorm");
+                    let m = poem_ir::LayernormMatch {
+                        x: call.req_in(0),
+                        weight: call.opt_in(1),
+                        bias: call.opt_in(2),
+                        eps: call.attr(0).as_f32(),
+                        y: call.req_out(0),
+                    };
+                    self.layernorm_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.rmsnorm_gated" => {
+                    let act = match call.attr(2).as_str() {
+                        "silu" => GateActivation::Silu,
+                        "sigmoid" => GateActivation::Sigmoid,
+                        _ => continue,
+                    };
+                    self.ctx().scope("fused.rmsnorm_gated");
+                    let m = poem_ir::RmsnormGatedMatch {
+                        x: call.req_in(0),
+                        gate: call.req_in(1),
+                        weight: call.opt_in(2),
+                        head_dim: call.attr(1).as_u32(),
+                        eps: call.attr(0).as_f32(),
+                        act,
+                        y: call.req_out(0),
+                    };
+                    self.rmsnorm_gated_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.norm_gate" => {
+                    let next = match (
+                        call.opt_in(4),
+                        call.attr(2).as_opt_f32(),
+                        call.opt_out(1),
+                    ) {
+                        (Some(weight), Some(eps), Some(y)) => Some(poem_ir::NormGateNext {
+                            weight,
+                            eps,
+                            plus_one: call.attr(3).as_bool(),
+                            y,
+                        }),
+                        _ => None,
+                    };
+                    self.ctx().scope("fused.norm_gate");
+                    let m = poem_ir::NormGateMatch {
+                        x: call.req_in(0),
+                        scale: call.opt_in(1),
+                        res: call.opt_in(2),
+                        gate: call.opt_in(3),
+                        eps: call.attr(0).as_f32(),
+                        temperature: call.attr(1).as_f32(),
+                        y: call.req_out(0),
+                        next,
+                    };
+                    self.norm_gate_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.res_blend" => {
+                    let block_count = call.attr(1).as_u32() as usize;
+                    let blocks = (0..block_count).map(|i| call.req_in(3 + i)).collect();
+                    self.ctx().scope("fused.res_blend");
+                    let m = poem_ir::ResBlendMatch {
+                        prefix: call.req_in(0),
+                        blocks,
+                        weight: call.req_in(1),
+                        proj: call.req_in(2),
+                        eps: call.attr(0).as_f32(),
+                        y: call.req_out(0),
+                    };
+                    self.res_blend_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                "fused.rmsnorm" => {
+                    let plus_one = call.attr(0).as_bool();
+                    let weight = match (call.opt_in(1), plus_one) {
+                        (None, _) => NormWeight::None,
+                        (Some(w), false) => NormWeight::Scale(w),
+                        (Some(w), true) => NormWeight::PlusOne(w),
+                    };
+                    let axis = match call.attr(2).as_str() {
+                        "row" => NormAxis::Row,
+                        "per_head" => NormAxis::Head(call.attr(3).as_u32()),
+                        "grouped" => NormAxis::Group(call.attr(3).as_u32()),
+                        _ => continue,
+                    };
+                    self.ctx().scope("fused.rmsnorm");
+                    let m = poem_ir::RmsnormMatch {
+                        x: call.req_in(0),
+                        weight,
+                        axis,
+                        eps: call.attr(1).as_f32(),
+                        y: call.req_out(0),
+                    };
+                    self.rmsnorm_op(&m).map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
+                _ => {}
             }
         }
-        // Standalone GLU
-        if let Some(m) = poem_ir::decode_glu(nodes, self.values()) {
-            self.ctx().scope("fused.glu");
-            self.glu_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standalone Layernorm
-        if let Some(m) = poem_ir::decode_layernorm(nodes) {
-            self.ctx().scope("fused.layernorm");
-            self.layernorm_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standalone RmsnormGated
-        if let Some(m) = poem_ir::decode_rmsnorm_gated(nodes) {
-            self.ctx().scope("fused.rmsnorm_gated");
-            self.rmsnorm_gated_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standalone NormGate
-        if let Some(m) = poem_ir::decode_norm_gate(nodes) {
-            self.ctx().scope("fused.norm_gate");
-            self.norm_gate_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standalone ResBlend
-        if let Some(m) = poem_ir::decode_res_blend(nodes) {
-            self.ctx().scope("fused.res_blend");
-            self.res_blend_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
-        // Standalone Rmsnorm
-        if let Some(m) = poem_ir::decode_rmsnorm(nodes, self.values()) {
-            self.ctx().scope("fused.rmsnorm");
-            self.rmsnorm_op(&m).map_err(crate::error::kernel)?;
-            return Ok(true);
-        }
         Ok(false)
-    }
-}
-
-#[allow(clippy::type_complexity)]
-fn decode_hc_gates_xla(
-    nodes: &[poem_ir::Node],
-) -> Option<(
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-    u32,
-    f32,
-    f32,
-    u32,
-    bool,
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-)> {
-    use poem_ir::{BinaryOp, Elemwise, Operation};
-    let n = nodes.len();
-    if n < 35 {
-        return None;
-    }
-    let Operation::Elemwise(Elemwise::Fill { like: normed, .. }) = &nodes[0].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Binary { y: scale, .. }) = &nodes[1].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Binary { y: base, .. }) = &nodes[3].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Iota {
-        width: stream_count,
-        ..
-    }) = &nodes[8].op
-    else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Fill {
-        value: gate_eps, ..
-    }) = &nodes[16].op
-    else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Fill { value: alpha, .. }) = &nodes[23].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Binary { z: post_scaled, .. }) = &nodes[24].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Cast { x: streams, .. }) = &nodes[n - 4].op else {
-        return None;
-    };
-    let Operation::Elemwise(Elemwise::Cast { y: x, .. }) = &nodes[n - 1].op else {
-        return None;
-    };
-    if n == 35
-        && let Operation::Elemwise(Elemwise::Binary {
-            op: BinaryOp::Add,
-            z: post_mix,
-            ..
-        }) = &nodes[27].op
-        && let Operation::Elemwise(Elemwise::Binary {
-            op: BinaryOp::Eq,
-            z: comb_mix,
-            ..
-        }) = &nodes[30].op
-    {
-        return Some((
-            *normed,
-            *streams,
-            *scale,
-            *base,
-            *stream_count,
-            *gate_eps,
-            *alpha,
-            0,
-            false,
-            *x,
-            *post_mix,
-            *comb_mix,
-        ));
-    }
-    if n >= 49
-        && (n - 42).is_multiple_of(7)
-        && let Operation::Elemwise(Elemwise::Binary {
-            op: BinaryOp::Div,
-            z: comb_mix,
-            ..
-        }) = &nodes[n - 5].op
-    {
-        let sinkhorn = u32::try_from((n - 42) / 7).ok()?;
-        return Some((
-            *normed,
-            *streams,
-            *scale,
-            *base,
-            *stream_count,
-            *gate_eps,
-            *alpha,
-            sinkhorn,
-            true,
-            *x,
-            *post_scaled,
-            *comb_mix,
-        ));
-    }
-    None
-}
-
-fn decode_modulate_xla(
-    nodes: &[poem_ir::Node],
-) -> Option<(
-    kernels_xla::elemwise::act::Form,
-    poem_ir::ValueId,
-    poem_ir::ValueId,
-    Option<poem_ir::ValueId>,
-    poem_ir::ValueId,
-)> {
-    use kernels_xla::elemwise::act::Form;
-    use poem_ir::{BinaryOp, Elemwise, Gather, Node, Operation, UnaryOp};
-    let (m_orig, lanes, m_rows, rest) = match nodes.first() {
-        Some(Node {
-            op: Operation::Gather(Gather::Rows { x: m, rows, y: mr }),
-            ..
-        }) => (Some(*m), Some(*rows), Some(*mr), &nodes[1..]),
-        _ => (None, None, None, nodes),
-    };
-    let resolve_m = |seen| match (m_orig, m_rows) {
-        (Some(orig), Some(mr)) => (seen == mr).then_some(orig),
-        _ => Some(seen),
-    };
-    if let [
-        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        Node { op: Operation::Gather(Gather::SplitRows { x: m, left: sc, right: sh, .. }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: sc_in, y: scf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: sh_in, y: shf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: grown }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: s0, y: s1, op: BinaryOp::Add, z: sum }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
-    ] = rest
-        && sc_in == sc
-        && sh_in == sh
-        && like == xf
-        && *value == 1.0
-        && a0 == scf
-        && a1 == one
-        && m0 == xf
-        && m1 == grown
-        && s0 == prod
-        && s1 == shf
-        && c_in == sum
-    {
-        return resolve_m(*m).map(|m| (Form::ScaleShift, *x, m, lanes, *y));
-    }
-    if let [
-        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: scf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, y: one }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: grown }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
-    ] = rest
-        && like == xf
-        && *value == 1.0
-        && a0 == scf
-        && a1 == one
-        && m0 == xf
-        && m1 == grown
-        && c_in == prod
-    {
-        return resolve_m(*m).map(|m| (Form::Scale, *x, m, lanes, *y));
-    }
-    if let [
-        Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: m, y: mf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: t_in, op: UnaryOp::Tanh, y: t }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: prod }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
-    ] = rest
-        && t_in == mf
-        && m0 == xf
-        && m1 == t
-        && c_in == prod
-    {
-        return resolve_m(*m).map(|m| (Form::TanhGate, *x, m, lanes, *y));
-    }
-    None
-}
-
-fn decode_moe_sigmoid_gate_add(
-    nodes: &[poem_ir::Node],
-) -> Option<(poem_ir::ValueId, poem_ir::ValueId, poem_ir::ValueId, poem_ir::ValueId)> {
-    use poem_ir::{BinaryOp, Elemwise, Operation, UnaryOp};
-    let [
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Unary { x: sig_in, op: UnaryOp::Sigmoid, y: sig }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Binary { x: m0, y: m1, op: BinaryOp::Mul, z: gs }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Binary { x: a0, y: a1, op: BinaryOp::Add, z: sum }),
-            ..
-        },
-        poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
-            ..
-        },
-    ] = nodes
-    else {
-        return None;
-    };
-    if sig_in == gf && m0 == sig && m1 == sf && a0 == rf && a1 == gs && c_in == sum {
-        Some((*routed, *shared, *gate, *y))
-    } else {
-        None
     }
 }
 
@@ -1486,63 +740,42 @@ impl Run<'_> {
 
     /// `kernels_xla::linear::moe::experts` over a plain gate-up select, its
     /// packed SwiGLU or GeGLU, a plain down select on the same routes and
-    /// their weighted sum; `false` (nothing lowered) for any other form, or
-    /// where the kernel declines the fire.
-    fn moe_experts(
-        &mut self,
-        select: &Linear,
-        glu: &poem_ir::GluMatch,
-        down: &Linear,
-        sum: &Linear,
-    ) -> Result<bool, KernelError> {
-        let plain = |op: &Linear| match op {
-            Linear::MoeSelect {
-                x,
-                bank,
-                bias: None,
-                routes,
-                input_scales: None,
-                quantized: false,
-                quant: None,
-                y,
-            } => Some((*x, *bank, *routes, *y)),
-            _ => None,
-        };
-        let (Some((x, up_bank, routes, packed)), Some((hidden, down_bank, down_routes, routed))) =
-            (plain(select), plain(down))
-        else {
-            return Ok(false);
-        };
-        let poem_ir::GluMatch {
-            packed: Some(glu_in),
-            gate: None,
-            up: None,
-            weights: None,
-            intermediate,
-            act,
-            limit: None,
-            y: glu_out,
-        } = glu
-        else {
-            return Ok(false);
-        };
-        let act = match act {
-            GluAct::Swiglu => ExpertGlu::Swiglu,
-            GluAct::GegluTanh => ExpertGlu::GegluTanh,
-            _ => return Ok(false),
-        };
-        let Linear::MoeCombine {
-            routed: summed,
-            weights: Some(weights),
-            shared: None,
-            y,
-        } = sum
-        else {
-            return Ok(false);
-        };
-        if *glu_in != packed || *glu_out != hidden || down_routes != routes || *summed != routed {
+    /// their weighted sum (plus optional gated shared expert); `false`
+    /// (nothing lowered) for any other form, or where the kernel declines
+    /// the fire.
+    fn moe_experts(&mut self, call: &BoundCall) -> Result<bool, KernelError> {
+        if call.opt_in(5).is_some()
+            || call.opt_in(6).is_some()
+            || call.opt_in(7).is_some()
+            || call.opt_in(8).is_some()
+            || call.opt_in(9).is_some()
+            || call.attr(0).as_bool()
+            || call.attr(1).as_opt_str().is_some()
+            || call.attr(2).as_bool()
+            || call.attr(3).as_opt_str().is_some()
+            || call.attr(7).as_opt_f32().is_some()
+            || call.attr(9).as_bool()
+            || call.attr(10).as_opt_f32().is_some()
+        {
             return Ok(false);
         }
+        let act = match call.attr(4).as_str() {
+            "swiglu" => ExpertGlu::Swiglu,
+            "geglu_tanh" => ExpertGlu::GegluTanh,
+            _ => return Ok(false),
+        };
+        let gate_add = match (call.opt_in(10), call.opt_in(11)) {
+            (None, None) => None,
+            (Some(shared), Some(gate)) => Some((shared, gate)),
+            _ => return Ok(false),
+        };
+        let x = call.req_in(0);
+        let routes = call.req_in(1);
+        let weights = call.req_in(2);
+        let up_bank = call.req_in(3);
+        let down_bank = call.req_in(4);
+        let y = call.req_out(0);
+        let intermediate = call.attr(8).as_u32();
         if self.maybe_stored(up_bank).is_some()
             || self.maybe_stored(down_bank).is_some()
             || self.banked(up_bank).is_some()
@@ -1553,10 +786,24 @@ impl Run<'_> {
         let streamed = |bank| self.streamed_bank(bank).zip(self.weight_param_of(bank));
         let (up_streamed, down_streamed) = (streamed(up_bank), streamed(down_bank));
         let (up_t, down_t) = (self.tensor(up_bank), self.tensor(down_bank));
+        let x_t = self.tensor(x);
+        let routes_t = self.tensor(routes);
+        let o_y = self.tensor(y);
+        let pairs = routes_t.rows * routes_t.width;
+        let packed_landing = kernels_xla::tensor::Landing {
+            rows: pairs,
+            width: 2 * intermediate,
+            dtype: x_t.dtype,
+        };
+        let routed_landing = kernels_xla::tensor::Landing {
+            rows: pairs,
+            width: o_y.width,
+            dtype: o_y.dtype,
+        };
         let mut fused = false;
         crate::lower::lower(self.ctx(), |l| {
-            let x_v = l.read(self.tensor(x))?;
-            let routes_v = l.read(self.tensor(routes))?;
+            let x_v = l.read(x_t)?;
+            let routes_v = l.read(routes_t)?;
             let up_v = match up_streamed {
                 Some((b, p)) => self.streamed_operand(l, b, p, up_t.width, routes, routes_v.val)?,
                 None => l.read(up_t)?,
@@ -1567,19 +814,18 @@ impl Run<'_> {
                 }
                 None => l.read(down_t)?,
             };
-            let weights_v = l.read(self.tensor(*weights))?;
-            let o_y = self.tensor(*y);
+            let weights_v = l.read(self.tensor(weights))?;
             let tuning = l.tuning();
             let v = kernels_xla::linear::moe::experts(
                 l.f(),
                 x_v,
                 up_v,
                 routes_v,
-                self.tensor(packed).landing(),
+                packed_landing,
                 act,
-                *intermediate,
+                intermediate,
                 down_v,
-                self.tensor(routed).landing(),
+                routed_landing,
                 weights_v,
                 o_y.landing(),
                 tuning,
@@ -1587,7 +833,31 @@ impl Run<'_> {
             match v {
                 Some(v) => {
                     fused = true;
-                    l.land(o_y, v)
+                    if let Some((shared, gate)) = gate_add {
+                        let elem = kernels_xla::elem_of("linear.moe_experts", o_y.dtype)?;
+                        let v = l.f().convert(v, elem);
+                        let v = l
+                            .f()
+                            .reshape(v, &[i64::from(o_y.rows), i64::from(o_y.width)])?;
+                        let routed_v = kernels_xla::tensor::Operand {
+                            val: v,
+                            rows: o_y.rows,
+                            width: o_y.width,
+                            dtype: o_y.dtype,
+                        };
+                        let shared_v = l.read(self.tensor(shared))?;
+                        let gate_v = l.read(self.tensor(gate))?;
+                        let v = kernels_xla::linear::moe::sigmoid_gate_add(
+                            l.f(),
+                            routed_v,
+                            shared_v,
+                            gate_v,
+                            o_y.landing(),
+                        )?;
+                        l.land(o_y, v)
+                    } else {
+                        l.land(o_y, v)
+                    }
                 }
                 None => Ok(()),
             }

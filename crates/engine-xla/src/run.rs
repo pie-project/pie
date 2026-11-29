@@ -303,6 +303,7 @@ impl<'c> Run<'c> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn values(&self) -> &'c [ValueDecl] {
         self.values
     }

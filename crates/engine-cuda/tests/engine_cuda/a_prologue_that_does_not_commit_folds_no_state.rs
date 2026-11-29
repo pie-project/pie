@@ -56,12 +56,13 @@ impl ForwardHybrid for Micro {
         let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
         let table = w("embed", u64::from(VOCAB), WIDTH);
         let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
-        let c = ops::ssm::causal_conv1d_chunked(
+        let c = ops::ssm::causal_conv1d_dilated(
             &x,
             &w("conv", WIDTH, u64::from(TAPS)),
             None,
             inputs.state(CONV_ROW),
             TAPS,
+            1,
         );
         let q = ops::linear::matmul(&c, &w("q", plane, WIDTH));
         let k = ops::linear::matmul(&c, &w("k", plane, WIDTH));
