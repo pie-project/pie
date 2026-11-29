@@ -1387,7 +1387,6 @@ impl CpuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::Engine;
     use engine::fire::{FrameSubmission, KvDelta, Lane, Step};
     use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
     use engine::wire::{ControlPlan, ShardCoord, ShardHandshake, StepPacket, WaveSlot};

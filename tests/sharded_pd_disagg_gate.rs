@@ -139,7 +139,6 @@ fn sharded_pd_asymmetric_cpu_tp2_to_tp1_serving_and_decode_fault_gate() {
 fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     use backend_cpu::{CpuBackend, deterministic_weights};
     use comm::{CommConfig, CommGroupKind, CommTransportKind};
-    use engine::Engine;
     use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
     use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
     use engine::wire::{
@@ -249,7 +248,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     let _ = prefill_group.submit(&FrameSubmission::of(make_step(&prompt, 0, &[10, 11]))).unwrap();
 
     let logical_keys = [[0xA1u8; 32], [0xB2u8; 32]];
-    let (exported_bytes, src_layouts) = prefill_group.peers().unwrap().export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[10, 11]).unwrap();
+    let (exported_bytes, src_layouts) = prefill_group.export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[10, 11]).unwrap();
     assert_eq!(src_layouts.len(), 2);
     assert!(exported_bytes > 0);
     assert!(src_layouts[0].layers.iter().any(|l| matches!(l.kind, state::LayerKind::WindowedKv { window: 32 })));
@@ -259,7 +258,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     let mut decode_shard = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
     decode_shard.load(make_req(trace)).unwrap();
     decode_shard.apply(vec![ShardMutation::AllocPages { kind: PageKind::Kv, pages: vec![20, 21, 22] }]).unwrap();
-    let imported_bytes = decode_shard.peers().unwrap().import_kv_from_pool(&pool_addr.to_string(), &src_layouts, &logical_keys, &[20, 21]).unwrap();
+    let imported_bytes = decode_shard.import_kv_from_pool(&pool_addr.to_string(), &src_layouts, &logical_keys, &[20, 21]).unwrap();
     assert!(imported_bytes > 0);
 
     let max_err = suffix.iter().enumerate().map(|(i, &tok)| {
@@ -274,7 +273,6 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
 #[cfg(feature = "cuda")]
 fn run_cuda_two_process_pd_teacher_forced_logits_gate(cuda_zt: &std::path::Path, tmp: &std::path::Path) {
     use common::{argmax, build_load_req, kv_shape_id, make_recorded_step, single_token_word, spawn_shard, submit_recorded_step, test_budgets, test_residency};
-    use engine::Engine;
     use engine::wire::PageKind;
     use shard::Shard;
     use shard::remote::RemoteConnectConfig;
@@ -296,13 +294,13 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(cuda_zt: &std::path::Path,
     let mut prefill_shard = Shard::connect(&prefill_addr.to_string(), RemoteConnectConfig::new(token.clone())).unwrap();
     let loaded = prefill_shard.load(load_req()).unwrap();
     let (stated, decode_word, kv_shape) = (loaded.caps.steps.clone(), single_token_word(&loaded), kv_shape_id(&loaded));
-    prefill_shard.vm_memory().unwrap().alloc_pages(PageKind::Kv, &[0, 1, 2]).unwrap();
+    prefill_shard.alloc_pages(PageKind::Kv, &[0, 1, 2]).unwrap();
     let _ = submit_recorded_step(&mut prefill_shard, make_recorded_step(kv_shape, &PROMPT[..16], 0, &[0], 0, &stated));
     let l_p1 = submit_recorded_step(&mut prefill_shard, make_recorded_step(kv_shape, &PROMPT[16..32], 16, &[0, 1], 0, &stated));
     let mut cur_tok = argmax(&l_p1);
 
     let logical_keys = [[0xC1u8; 32], [0xD2u8; 32]];
-    let (exported_bytes, src_layout) = prefill_shard.peers().unwrap().export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[0, 1]).unwrap();
+    let (exported_bytes, src_layout) = prefill_shard.export_kv_to_pool(&pool_addr.to_string(), &logical_keys, &[0, 1]).unwrap();
     assert!(exported_bytes > 0);
 
     let mut teacher_tokens = Vec::with_capacity(DECODE_STEPS);
@@ -318,8 +316,8 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(cuda_zt: &std::path::Path,
     let (_decode_child, decode_addr) = spawn_shard(&tmp.join("pd-shard-decode"), &token_file, "cuda", Some("cuda:0"), None, "CUDA decode shard");
     let mut decode_shard = Shard::connect(&decode_addr.to_string(), RemoteConnectConfig::new(token)).unwrap();
     let _ = decode_shard.load(load_req()).unwrap();
-    decode_shard.vm_memory().unwrap().alloc_pages(PageKind::Kv, &[10, 11, 12]).unwrap();
-    let imported_bytes = decode_shard.peers().unwrap().import_kv_from_pool(&pool_addr.to_string(), &src_layout, &logical_keys, &[10, 11]).unwrap();
+    decode_shard.alloc_pages(PageKind::Kv, &[10, 11, 12]).unwrap();
+    let imported_bytes = decode_shard.import_kv_from_pool(&pool_addr.to_string(), &src_layout, &logical_keys, &[10, 11]).unwrap();
     assert_eq!(imported_bytes, exported_bytes);
 
     let (mut max_rmse, mut sum_rmse, mut matches) = (0.0f64, 0.0f64, 0usize);

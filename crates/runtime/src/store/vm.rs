@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use engine::wire::{PageKind, ShardMutation, UnpinMode};
-use engine::{CapacityUpdate, Engine, FrameSubmission, Result};
+use engine::{CapacityUpdate, FrameSubmission, Result};
+use shard::group::ShardGroup;
 
 /// Callback invoked whenever a shard autonomously drops `Unpinned(Droppable)` pages.
 pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
@@ -244,14 +245,11 @@ impl VmTracker {
 
     /// Flushes prior pending ops and then applies explicit `PinPages` ops
     /// directly without leaving failed pins in the pending queue.
-    pub fn apply_vm_pins(&self, engine: &mut dyn Engine, pin_ops: Vec<ShardMutation>) -> Result<()> {
+    pub fn apply_vm_pins(&self, engine: &mut ShardGroup, pin_ops: Vec<ShardMutation>) -> Result<()> {
         let _ = self.flush_pending_ops(engine)?;
-        if pin_ops.is_empty() {
+        if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
-        let Some(vm) = engine.vm_memory() else {
-            return Ok(());
-        };
         let n_pin: u64 = pin_ops
             .iter()
             .map(|op| match op {
@@ -271,7 +269,7 @@ impl VmTracker {
             .flatten()
             .copied()
             .collect();
-        vm.apply_vm_batch(pin_ops)?;
+        engine.apply_vm_batch(pin_ops)?;
         {
             let mut s = self.state.lock().unwrap();
             s.pin_ops += n_pin;
@@ -335,12 +333,12 @@ impl VmTracker {
     /// cleanly so no allocation/unpin/free or budget transition is ever lost.
     pub fn flush_before_fire(
         &self,
-        engine: &mut dyn Engine,
+        engine: &mut ShardGroup,
         submission: &FrameSubmission,
     ) -> Result<()> {
-        let Some(vm) = engine.vm_memory() else {
+        if !engine.supports_vm_memory() {
             return Ok(());
-        };
+        }
 
         let max_step_rows = submission
             .steps
@@ -449,7 +447,7 @@ impl VmTracker {
             }
         }
 
-        if let Err(err) = vm.apply_vm_batch(mutations) {
+        if let Err(err) = engine.apply_vm_batch(mutations) {
             // Roll back unsent ops, unpinned tracking, and budget state so retries
             // never lose earlier AllocPages/UnpinPages/FreePages or budget updates.
             let mut s = self.state.lock().unwrap();
@@ -512,11 +510,8 @@ impl VmTracker {
 
     /// Flushes any queued mutations immediately (without a `FrameSubmission`), e.g.
     /// after active-pin debt preemption enqueues `UnpinPages { mode: Preserve }`.
-    pub fn flush_pending_ops(&self, engine: &mut dyn Engine) -> Result<usize> {
-        let Some(vm) = engine.vm_memory() else {
-            return Ok(0);
-        };
-        if !self.has_pending.load(Ordering::Acquire) {
+    pub fn flush_pending_ops(&self, engine: &mut ShardGroup) -> Result<usize> {
+        if !self.has_pending.load(Ordering::Acquire) || !engine.supports_vm_memory() {
             return Ok(0);
         }
         let ops = {
@@ -527,7 +522,7 @@ impl VmTracker {
         let count = ops.len();
         if count > 0 {
             let backup = ops.clone();
-            if let Err(err) = vm.apply_vm_batch(ops) {
+            if let Err(err) = engine.apply_vm_batch(ops) {
                 let mut s = self.state.lock().unwrap();
                 let mut restored = backup;
                 restored.append(&mut s.ops);
@@ -550,6 +545,10 @@ pub fn register_tracker(engine_idx: usize, tracker: Arc<VmTracker>) {
     trackers().write().unwrap().insert(engine_idx, tracker);
 }
 
+pub fn unregister_tracker(engine_idx: usize) {
+    trackers().write().unwrap().remove(&engine_idx);
+}
+
 #[must_use]
 pub fn tracker(engine_idx: usize) -> Option<Arc<VmTracker>> {
     trackers().read().unwrap().get(&engine_idx).cloned()
@@ -557,7 +556,7 @@ pub fn tracker(engine_idx: usize) -> Option<Arc<VmTracker>> {
 
 pub fn flush_before_fire(
     engine_idx: usize,
-    engine: &mut dyn Engine,
+    engine: &mut ShardGroup,
     submission: &FrameSubmission,
 ) -> Result<()> {
     let Some(t) = tracker(engine_idx) else {
@@ -566,7 +565,7 @@ pub fn flush_before_fire(
     t.flush_before_fire(engine, submission)
 }
 
-pub fn flush_pending_ops(engine_idx: usize, engine: &mut dyn Engine) -> Result<usize> {
+pub fn flush_pending_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<usize> {
     let Some(t) = tracker(engine_idx) else {
         return Ok(0);
     };
@@ -575,7 +574,7 @@ pub fn flush_pending_ops(engine_idx: usize, engine: &mut dyn Engine) -> Result<u
 
 pub fn apply_vm_pins(
     engine_idx: usize,
-    engine: &mut dyn Engine,
+    engine: &mut ShardGroup,
     ops: Vec<ShardMutation>,
 ) -> Result<()> {
     let Some(t) = tracker(engine_idx) else {
@@ -593,71 +592,111 @@ mod tests {
     use super::*;
     use crate::store::kv::KvStore;
     use crate::store::kv::write::PageCommit;
-    use engine::fire::{FrameSubmission, FrameTicket, Lane, Step};
-    use engine::load::{LoadRequest, Loaded};
-    use engine::{Engine, Error, VmMemory};
+    use engine::Error;
+    use engine::caps::{Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts};
+    use engine::chunk::ChunkFacts;
+    use engine::fire::{FrameSubmission, Lane, Step};
+    use engine::load::{Budgets, Checkpoint, LoadFacts, LoadRequest, Loaded, Residency};
+    use engine::program::ReadoutFacts;
+    use engine::transfer::MemoryDomain;
+    use engine::wire::{
+        ApplyAck, ApplyResult, Backend, ChannelHoldPolicy, FrameAck, FramePacket, ShardFacts,
+        ShardLoadPlan,
+    };
+    use engine::{StatedSteps, StepRules};
+    use eta_ir::registry::{GeometryClass, PortMask};
+    use shard::Shard;
 
-    struct RejectPinEngine {
-        reject_pin: bool,
-        seen: Vec<ShardMutation>,
+    struct RejectPinBackend {
+        reject_pin: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<ShardMutation>>>,
     }
 
-    impl Engine for RejectPinEngine {
-        fn committed_covers(&self) -> &'static [&'static str] {
-            &[]
-        }
-        fn measured_at_load(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn skips_measuring(&self) -> bool {
-            true
-        }
-        fn kind(&self) -> &'static str {
+    impl Backend for RejectPinBackend {
+        fn kind(&self) -> &str {
             "mock-vm"
         }
-        fn load(&mut self, _req: LoadRequest) -> Result<Loaded> {
-            Err(Error::unsupported("mock-vm", "load"))
-        }
-        fn submit(&mut self, _frame: &FrameSubmission) -> Result<FrameTicket> {
-            Ok(FrameTicket {
-                id: engine::fire::FrameId(1),
-                steps: Vec::new(),
-                refused: Vec::new(),
+        fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+            let caps = Capabilities {
+                device: DeviceFacts {
+                    backend: "cpu".into(),
+                    domain: MemoryDomain::HostPinned,
+                    sms: 1,
+                    unified_memory: true,
+                    fp8_native: false,
+                    native_mxfp4_moe: false,
+                    storage_alignment: 64,
+                    storage_max_tile_bytes: 0,
+                    codegen_backend: None,
+                    library_forms: LibraryForms::default(),
+                },
+                pools: PoolFacts::default(),
+                chunks: ChunkFacts::default(),
+                limits: FireLimits {
+                    max_lanes: 16,
+                    max_tokens: 2048,
+                    max_page_refs: 256,
+                    max_context: 2048,
+                    prefill_rows: 0,
+                    prefill_lanes: 0,
+                    max_readouts: 0,
+                    replayed_rows: 0,
+                    dispatch_depth: 1,
+                },
+                ports: PortMask::NONE,
+                geometry: GeometryClass::Host,
+                kv_handle: None,
+                media_encode: false,
+                rs_verbs: false,
+                windowed_state: false,
+                rs_snapshots: 0,
+                bidirectional_attention: false,
+                adapter_attachments: false,
+                has_lora: false,
+                has_attn_page_mask: false,
+                draft_block: 0,
+                draft_mask_token: 0,
+                draft_proposals_from: 0,
+                facts: poem_ir::Facts::default(),
+                inputs: Vec::new(),
+                classes: poem_ir::LaneClasses::default(),
+                guest_cost: GuestCost::default(),
+                frames_in_flight: 1,
+                mixed_lanes: MixedLanes::default(),
+                host_ops: HostOps::default(),
+                steps: StatedSteps::default(),
+                pages_per_lane: false,
+                hold_for_arrivals: false,
+            };
+            Ok(ShardFacts {
+                kind: "mock-vm".into(),
+                page_size: 16,
+                loaded: Loaded { caps, facts: LoadFacts::default() },
+                device_facts: None,
+                readout_facts: ReadoutFacts::default(),
+                fire_ceiling: None,
+                tap_groups: None,
+                cover_fingerprint: None,
+                committed_covers: Vec::new(),
+                skips_measuring: true,
+                measured_at_load: Vec::new(),
+                asynchronous: false,
+                disk_kv_tier: false,
+                supports_programs: false,
+                supports_channels: false,
+                channel_hold_policy: ChannelHoldPolicy::None,
+                supports_peers: false,
+                supports_taps: false,
+                supports_vm_memory: true,
+                vm_swap_pages: 0,
+                shard_layout: None,
             })
         }
-        fn settle_frame(&mut self, _ticket: &mut FrameTicket) -> Result<()> {
-            Ok(())
-        }
-        fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
-            Some(self)
-        }
-    }
-
-    impl VmMemory for RejectPinEngine {
-        fn alloc_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
-            Ok(())
-        }
-        fn clone_pages(&mut self, _: PageKind, _: &[(u32, u32)]) -> Result<()> {
-            Ok(())
-        }
-        fn unpin_pages(&mut self, _: PageKind, _: &[u32], _: UnpinMode) -> Result<()> {
-            Ok(())
-        }
-        fn pin_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
-            Ok(())
-        }
-        fn free_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
-            Ok(())
-        }
-        fn ensure_fire_tokens(&mut self, n: u32) -> Result<u32> {
-            Ok(n)
-        }
-        fn update_budget(&mut self, _: Option<u64>, _: f32) -> Result<()> {
-            Ok(())
-        }
-        fn apply_vm_batch(&mut self, ops: Vec<ShardMutation>) -> Result<()> {
+        fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
             for op in &ops {
-                if self.reject_pin && matches!(op, ShardMutation::PinPages { .. }) {
+                if self.reject_pin.load(Ordering::Acquire)
+                    && matches!(op, ShardMutation::PinPages { .. })
+                {
                     return Err(Error::Exhausted {
                         resource: "kv_pages",
                         wanted: 1,
@@ -665,11 +704,49 @@ mod tests {
                     });
                 }
             }
-            self.seen.extend(ops);
-            Ok(())
+            let n = ops.len();
+            self.seen.lock().unwrap().extend(ops);
+            Ok(ApplyAck { results: vec![ApplyResult::Unit; n] })
         }
-        fn on_evicted(&mut self, _sink: engine::EvictionSink) {}
-        fn on_capacity(&mut self, _sink: engine::CapacitySink) {}
+        fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+            Ok(FrameAck {
+                frame_id: p.frame_id,
+                steps: Vec::new(),
+                refused: Vec::new(),
+                live_tallies: Vec::new(),
+            })
+        }
+    }
+
+    fn open_mock_vm_group(reject_pin: bool) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
+        let reject = Arc::new(AtomicBool::new(reject_pin));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut group = ShardGroup::solo(Shard::local(Box::new(RejectPinBackend {
+            reject_pin: Arc::clone(&reject),
+            seen: Arc::clone(&seen),
+        })));
+        let req = LoadRequest {
+            trace: poem_ir::Trace {
+                name: "test".into(),
+                platform: poem_ir::Platform::Cuda,
+                params: Vec::new(),
+                caches: Vec::new(),
+                values: Vec::new(),
+                nodes: Vec::new(),
+                outputs: Vec::new(),
+                drafter: None,
+                facts: poem_ir::Facts::default(),
+                inputs: Vec::new(),
+            },
+            checkpoint: Checkpoint::None,
+            budgets: Budgets::default(),
+            residency: Residency::default(),
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: StepRules::default(),
+        };
+        let _ = group.load(req).expect("open mock vm group");
+        (group, reject, seen)
     }
 
     #[test]
@@ -743,10 +820,7 @@ mod tests {
         // subsequent retry still issues `PinPages` instead of silently dropping it.
         tracker.note_alloc(PageKind::Kv, &[99]);
         tracker.note_unpin(PageKind::Kv, &[99], UnpinMode::Preserve);
-        let mut engine = RejectPinEngine {
-            reject_pin: true,
-            seen: Vec::new(),
-        };
+        let (mut engine, reject, seen) = open_mock_vm_group(true);
         let mut lane = Lane::default();
         lane.tables.push((::engine::chunk::ShapeId(0), vec![99]));
         let sub = FrameSubmission {
@@ -762,12 +836,13 @@ mod tests {
 
         // Once capacity recovers, retrying `flush_before_fire` must re-issue BOTH the
         // original AllocPages/UnpinPages AND `PinPages(99)` (lossless rollback!).
-        engine.reject_pin = false;
+        reject.store(false, Ordering::Release);
         tracker
             .flush_before_fire(&mut engine, &sub)
             .expect("retry after rollback succeeds");
+        let ops = seen.lock().unwrap();
         assert!(
-            engine.seen.iter().any(|op| matches!(
+            ops.iter().any(|op| matches!(
                 op,
                 ShardMutation::AllocPages {
                     kind: PageKind::Kv,
@@ -775,10 +850,10 @@ mod tests {
                 } if pages == &[99]
             )),
             "failed flush_before_fire must restore queued AllocPages(99) on rollback, got {:?}",
-            engine.seen
+            *ops
         );
         assert!(
-            engine.seen.iter().any(|op| matches!(
+            ops.iter().any(|op| matches!(
                 op,
                 ShardMutation::PinPages {
                     kind: PageKind::Kv,
@@ -800,10 +875,7 @@ mod tests {
         budgets::set_static_floor(Some(16 * 1024 * 1024), 0.25);
 
         let tracker = VmTracker::new(64);
-        let mut engine = RejectPinEngine {
-            reject_pin: false,
-            seen: Vec::new(),
-        };
+        let (mut engine, _, seen) = open_mock_vm_group(false);
         let empty = FrameSubmission { steps: Vec::new() };
 
         // 1. Grant a short-lived PLEX budget lease for this worker -> flush_before_fire emits UpdateBudget.
@@ -827,7 +899,7 @@ mod tests {
             .flush_before_fire(&mut engine, &empty)
             .expect("flush active lease");
         assert!(
-            engine.seen.iter().any(|op| matches!(
+            seen.lock().unwrap().iter().any(|op| matches!(
                 op,
                 ShardMutation::UpdateBudget {
                     device_bytes: Some(bytes),
@@ -835,20 +907,20 @@ mod tests {
                 } if *bytes == 8 * 1024 * 1024 && (*yield_ratio - 0.75).abs() < 1e-6
             )),
             "expected UpdateBudget(8 MiB, 0.75) from active lease, got {:?}",
-            engine.seen
+            *seen.lock().unwrap()
         );
         let after_lease = tracker.budget_updates();
         assert!(after_lease >= 1);
 
         // 2. Repeated flush with unchanged lease is a zero-op (no duplicate UpdateBudget).
-        engine.seen.clear();
+        seen.lock().unwrap().clear();
         tracker
             .flush_before_fire(&mut engine, &empty)
             .expect("steady-state flush");
         assert!(
-            engine.seen.is_empty(),
+            seen.lock().unwrap().is_empty(),
             "unchanged lease must not re-emit UpdateBudget, got {:?}",
-            engine.seen
+            *seen.lock().unwrap()
         );
 
         // 3. After TTL expiry, flush_before_fire fails closed and reverts to static floor (16 MiB, 0.25).
@@ -857,7 +929,7 @@ mod tests {
             .flush_before_fire(&mut engine, &empty)
             .expect("flush expired lease");
         assert!(
-            engine.seen.iter().any(|op| matches!(
+            seen.lock().unwrap().iter().any(|op| matches!(
                 op,
                 ShardMutation::UpdateBudget {
                     device_bytes: Some(bytes),
@@ -865,7 +937,7 @@ mod tests {
                 } if *bytes == 16 * 1024 * 1024 && (*yield_ratio - 0.25).abs() < 1e-6
             )),
             "expired lease must fail closed to static floor (16 MiB, 0.25), got {:?}",
-            engine.seen
+            *seen.lock().unwrap()
         );
         assert_eq!(tracker.budget_updates(), after_lease + 1);
 

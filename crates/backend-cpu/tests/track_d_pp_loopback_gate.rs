@@ -16,7 +16,6 @@ use engine::wire::{
     CohortId, ControlPlan, FramePacket, MeshDims, PageKind, ShardCoord, ShardGroupPlan,
     ShardHandshake, ShardLoadPlan, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
 };
-use engine::{Taps, VmMemory};
 use engine_cpu::exchange::{COMM_CONTROL_OVERLAY, MeshComm};
 use engine_cpu::forward::{Forward, Values};
 use poem::Trace;
@@ -214,10 +213,10 @@ fn pp3_port_id_direct_exit_voxels_and_taps_bypass_tail_stage() {
     };
 
     let mut group = build_group(&whole, 3, 1, seed, None);
-    assert!(group.groups().is_some());
+    assert!(group.tap_groups().is_some());
     let seen_taps = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen_taps);
-    group.subscribe(Arc::new(move |tapped| seen_cb.lock().unwrap().push(tapped)));
+    group.subscribe_taps(Arc::new(move |tapped| seen_cb.lock().unwrap().push(tapped)));
 
     let mut pkt = make_frame(9, 0, &[2, 5, 11], 0);
     pkt.steps[0].step.lanes[0].tap = Some(engine::fire::Tap { tag: 777, pages: vec![0], slots: vec![0] });

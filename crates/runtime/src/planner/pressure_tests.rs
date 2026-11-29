@@ -185,14 +185,21 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     };
     use crate::store::kv::write::PageCommit;
     use crate::store::kv::working_set::KvSuspendHandle;
-    use crate::store::vm::{VmTracker, register_tracker};
+    use crate::store::vm::{VmTracker, register_tracker, unregister_tracker};
 
     let model = crate::store::registry::register_model(16, &[32], &[0]);
     let engine = 0usize;
     let stores = crate::store::registry::get(model, engine);
 
+    struct TrackerGuard(usize);
+    impl Drop for TrackerGuard {
+        fn drop(&mut self) {
+            unregister_tracker(self.0);
+        }
+    }
     let tracker = Arc::new(VmTracker::new(64));
     register_tracker(engine, Arc::clone(&tracker));
+    let _tracker_guard = TrackerGuard(engine);
 
     struct LocatedPool {
         locus: (usize, usize),

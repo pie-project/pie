@@ -54,6 +54,9 @@ pub enum EngineOptions {
 
 pub use engine::Capabilities as EngineCapabilities;
 
+/// Pre-shard hardware engine handle wrapped into [`shard::EngineBackendAdapter`].
+pub type RawEngineBox = Box<dyn engine::Engine>;
+
 /// The index in a device name (`vulkan:1`, `tpu:0`), for a shell that drives
 /// one device; its family must be one of `families`.
 #[cfg(any(feature = "vulkan", feature = "wgpu", feature = "xla"))]
@@ -413,9 +416,9 @@ fn open_local_engine(
     max_context: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
-    opened: Option<runtime::engine::EngineBox>,
+    opened: Option<RawEngineBox>,
 ) -> Result<(
-    runtime::engine::EngineBox,
+    RawEngineBox,
     engine::Budgets,
     poem_ir::Platform,
     &'static str,
@@ -441,7 +444,7 @@ fn open_local_engine(
                 dump_device_boot(home, &boot, group_id, None);
             }
             let backend = engine_cuda::open(boot, runtime::engine::load::contract_for)
-                .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                .map(|engine| Box::new(engine) as RawEngineBox)
                 .map_err(::anyhow::Error::msg)?;
             Ok((
                 backend,
@@ -456,7 +459,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map(|engine| Box::new(engine) as RawEngineBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -479,7 +482,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map(|engine| Box::new(engine) as RawEngineBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -499,7 +502,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map(|engine| Box::new(engine) as RawEngineBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -529,7 +532,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_xla::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as runtime::engine::EngineBox)
+                        .map(|engine| Box::new(engine) as RawEngineBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -602,7 +605,7 @@ pub(crate) fn create_engine_backend(
     max_context: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
-    opened: Option<runtime::engine::EngineBox>,
+    opened: Option<RawEngineBox>,
 ) -> Result<GroupEngine> {
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
@@ -625,7 +628,7 @@ pub(crate) fn create_engine_backend(
         );
     }
 
-    let (mut backend, budgets, platform, _kind) = open_local_engine(
+    let (raw_backend, budgets, platform, _kind) = open_local_engine(
         options,
         snapshot_dir,
         home,
@@ -654,9 +657,10 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    backend = Box::new(shard::group::ShardGroup::solo(shard::Shard::local(
-        Box::new(shard::EngineBackendAdapter::from_box(backend)),
-    )));
+    let mut backend: runtime::engine::EngineBox =
+        Box::new(shard::group::ShardGroup::solo(shard::Shard::local(
+            Box::new(shard::EngineBackendAdapter::from_box(raw_backend)),
+        )));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
         snapshot_dir,
@@ -926,7 +930,6 @@ fn open_gpu_endpoints(
     cuda_only_local: bool,
     remote_fallback_budgets: impl Fn() -> engine::Budgets,
 ) -> Result<OpenedEndpoints> {
-    use engine::Engine as _;
     use shard::remote::RemoteConnectConfig;
 
     let mut shards = std::collections::BTreeMap::new();

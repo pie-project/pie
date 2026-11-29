@@ -159,6 +159,109 @@ impl EngineBackendAdapter {
     pub fn inner(&self) -> &dyn Engine { self.inner.as_ref() }
     pub fn inner_mut(&mut self) -> &mut dyn Engine { self.inner.as_mut() }
 
+    /// Installs completion/tap sinks and captures sync/async flags without running
+    /// [`Engine::load`], for unit tests wrapping mock engines.
+    pub fn prime_without_load(&mut self) -> ShardFacts {
+        self.install_sinks();
+        let has_completion = self.inner.completion().is_some();
+        let asynchronous = self.inner.completion().is_some_and(|c| c.asynchronous());
+        self.has_completion = has_completion;
+        self.asynchronous = asynchronous;
+        let channel_hold_policy = match self.inner.channels_ref() {
+            None => ChannelHoldPolicy::None,
+            Some(ch) => {
+                let probe = engine::ChannelRegistration {
+                    id: engine::ChannelId(0),
+                    shape: vec![1],
+                    dtype: eta_ir::container::ChanDType::Act,
+                    host_role: eta_ir::container::HostRole::Reader,
+                    seeded: false,
+                    extern_dir: None,
+                    capacity: 1,
+                    extern_name: Vec::new(),
+                    slots: Vec::new(),
+                };
+                if ch.holds(&probe) { ChannelHoldPolicy::All } else { ChannelHoldPolicy::DeviceOnly }
+            }
+        };
+        ShardFacts {
+            kind: self.inner.kind().to_string(),
+            page_size: self.page_size,
+            loaded: engine::load::Loaded {
+                caps: engine::caps::Capabilities {
+                    device: engine::caps::DeviceFacts {
+                        backend: self.inner.kind().to_string(),
+                        domain: engine::transfer::MemoryDomain::HostPinned,
+                        sms: 1,
+                        unified_memory: true,
+                        fp8_native: false,
+                        native_mxfp4_moe: false,
+                        storage_alignment: 64,
+                        storage_max_tile_bytes: 0,
+                        codegen_backend: None,
+                        library_forms: engine::caps::LibraryForms::default(),
+                    },
+                    pools: engine::caps::PoolFacts::default(),
+                    chunks: engine::chunk::ChunkFacts::default(),
+                    limits: engine::caps::FireLimits {
+                        max_lanes: 16,
+                        max_tokens: 2048,
+                        max_page_refs: 256,
+                        max_context: 2048,
+                        prefill_rows: 0,
+                        prefill_lanes: 0,
+                        max_readouts: 0,
+                        replayed_rows: 0,
+                        dispatch_depth: 1,
+                    },
+                    ports: eta_ir::registry::PortMask::NONE,
+                    geometry: eta_ir::registry::GeometryClass::Host,
+                    kv_handle: None,
+                    media_encode: false,
+                    rs_verbs: false,
+                    windowed_state: false,
+                    rs_snapshots: 0,
+                    bidirectional_attention: false,
+                    adapter_attachments: false,
+                    has_lora: false,
+                    has_attn_page_mask: false,
+                    draft_block: 0,
+                    draft_mask_token: 0,
+                    draft_proposals_from: 0,
+                    facts: Default::default(),
+                    inputs: Vec::new(),
+                    classes: Default::default(),
+                    guest_cost: engine::caps::GuestCost::default(),
+                    frames_in_flight: 1,
+                    mixed_lanes: engine::caps::MixedLanes::default(),
+                    host_ops: engine::caps::HostOps::default(),
+                    steps: engine::StatedSteps::default(),
+                    pages_per_lane: false,
+                    hold_for_arrivals: false,
+                },
+                facts: engine::load::LoadFacts::default(),
+            },
+            device_facts: self.inner.device_facts().cloned(),
+            readout_facts: self.inner.readout_facts().unwrap_or_default(),
+            fire_ceiling: self.inner.fire_ceiling(),
+            tap_groups: self.inner.taps().and_then(|t| t.groups()),
+            cover_fingerprint: self.inner.cover_fingerprint(),
+            committed_covers: self.inner.committed_covers().iter().map(|s| (*s).to_string()).collect(),
+            skips_measuring: self.inner.skips_measuring(),
+            measured_at_load: self.inner.measured_at_load(),
+            asynchronous,
+            disk_kv_tier: self.inner.disk_kv_tier(),
+            supports_programs: self.inner.programs_ref().is_some(),
+            supports_channels: self.inner.channels_ref().is_some(),
+            channel_hold_policy,
+            supports_peers: self.inner.peers().is_some(),
+            supports_taps: self.inner.taps().is_some(),
+            supports_vm_memory: self.inner.vm_memory().is_some(),
+            vm_swap_pages: 0,
+            shard_layout: None,
+        }
+    }
+
     fn emit(&self, event: ShardEvent) { push_event(&self.sink, &self.events, event); }
 
     fn run_vm<T>(&mut self, f: impl FnOnce(&mut crate::vm_pool::VmPool, &mut dyn Engine, &mut Vec<ShardEvent>) -> Result<T>) -> Result<T> {
@@ -242,6 +345,10 @@ impl EngineBackendAdapter {
             ShardMutation::BeamList { instance, beam } => {
                 let phys = sub!(programs, "beam_list").beam_list(instance, beam)?;
                 Ok(ApplyResult::U32Vec(self.vm_pool.reverse_translate_kv_pages(phys)))
+            }
+            ShardMutation::RegisterAdapter(reg) => {
+                sub!(programs, "register_adapter").adapter(&reg)?;
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::OpenChannel(mut reg) => {
                 let slots = self.run_vm(|vm, eng, evs| vm.prepare_channel(eng, &mut reg, evs))?;

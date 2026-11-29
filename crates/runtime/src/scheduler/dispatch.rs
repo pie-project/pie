@@ -502,7 +502,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = crate::engine::backend::register_engine_backend(
             spec(::engine::HostOps::NONE),
-            Box::new(NoBeamList {
+            crate::engine::backend::wrap_test_engine(NoBeamList {
                 calls: Arc::clone(&calls),
             }),
             Vec::new(),
@@ -538,7 +538,7 @@ mod tests {
             .expect("a program without parents needs no host op");
         let serving = crate::engine::backend::register_engine_backend(
             spec(::engine::HostOps { beam_list: true }),
-            Box::new(NoBeamList {
+            crate::engine::backend::wrap_test_engine(NoBeamList {
                 calls: Arc::clone(&calls),
             }),
             Vec::new(),

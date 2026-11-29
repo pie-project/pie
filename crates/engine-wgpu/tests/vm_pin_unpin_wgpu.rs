@@ -146,7 +146,27 @@ fn argmax(xs: &[f32]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-fn step_logits<E: Engine>(
+trait StepRunner {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
+}
+
+impl StepRunner for engine_gpu::api::Gpu<engine_wgpu::device::Api> {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(sub).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket
+    }
+}
+
+impl StepRunner for Shard {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(sub).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket
+    }
+}
+
+fn step_logits<E: StepRunner>(
     eng: &mut E,
     kv_shape: engine::chunk::ShapeId,
     slot: u32,
@@ -174,8 +194,7 @@ fn step_logits<E: Engine>(
         }],
         ..Step::default()
     });
-    let mut ticket = eng.submit(&sub).expect("submit");
-    eng.settle_frame(&mut ticket).expect("settle");
+    let ticket = eng.submit_and_settle(&sub);
     ticket.steps[0].readouts[0].values.clone()
 }
 
@@ -214,12 +233,7 @@ fn run_vm_shard_check(
     let loaded = shard
         .load(load_request(trace.clone(), checkpoint.to_path_buf()))
         .expect("wgpu shard vm load");
-    assert!(shard.vm_memory().is_some(), "wgpu VM shard exposes VmMemory");
-    assert!(shard.pool().is_none(), "wgpu VM shard hides raw Pool");
-    assert!(
-        shard.tiers().is_some(),
-        "wgpu VM shard exposes VM-translated Tiers for CoW and swap copies"
-    );
+    assert!(shard.supports_vm_memory(), "wgpu VM shard exposes VM memory");
 
     let kv_shape = loaded
         .caps
@@ -232,8 +246,6 @@ fn run_vm_shard_check(
 
     let pages = vec![500, 501, 502, 503];
     shard
-        .vm_memory()
-        .unwrap()
         .alloc_pages(PageKind::Kv, &pages)
         .expect("alloc logical KV pages");
 
@@ -265,8 +277,6 @@ fn run_vm_shard_check(
 
     // Unpin(Droppable) -> Fire must refuse -> warm re-pin stays bitwise exact.
     shard
-        .vm_memory()
-        .unwrap()
         .unpin_pages(PageKind::Kv, &pages, UnpinMode::Droppable)
         .expect("unpin droppable");
     if !use_loopback {
@@ -291,8 +301,6 @@ fn run_vm_shard_check(
         assert!(refused.is_err(), "Fire on unpinned wgpu pages must be refused");
     }
     shard
-        .vm_memory()
-        .unwrap()
         .pin_pages(PageKind::Kv, &pages)
         .expect("warm re-pin");
     let l5 = step_logits(
@@ -312,24 +320,16 @@ fn run_vm_shard_check(
 
     // Unpin(Preserve) + budget shrink -> CapacityChanged -> restore -> PinPages -> bitwise match.
     shard
-        .vm_memory()
-        .unwrap()
         .unpin_pages(PageKind::Kv, &pages, UnpinMode::Preserve)
         .expect("unpin preserve");
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(Some(1), 1.0)
         .expect("shrink budget");
     assert!(!cap_log.lock().unwrap().is_empty(), "UpdateBudget emitted CapacityChanged");
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(None, 0.0)
         .expect("restore budget");
     shard
-        .vm_memory()
-        .unwrap()
         .pin_pages(PageKind::Kv, &pages)
         .expect("pin back after preserve swap");
 
@@ -356,8 +356,6 @@ fn run_vm_shard_check(
 
     let cap_before = cap_log.lock().unwrap().len();
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(Some(1), 1.0)
         .expect("shrink under active pins");
     assert!(cap_log.lock().unwrap().len() > cap_before);

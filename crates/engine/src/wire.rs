@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use crate::engine::{LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
@@ -524,6 +525,7 @@ pub enum ShardMutation {
     BindInstance(InstanceBinding),
     CloseInstance(InstanceId),
     BeamList { instance: InstanceId, beam: u32 },
+    RegisterAdapter(AdapterRegistration),
     OpenChannel(ChannelRegistration),
     CloseChannel(ChannelId),
     PublishChannel { instance: InstanceId, channel: u32, cell: Vec<u8> },

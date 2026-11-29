@@ -92,14 +92,66 @@ fn load_request(trace: poem::Trace, checkpoint: std::path::PathBuf) -> LoadReque
     }
 }
 
+trait TestRunner {
+    fn load_model(&mut self, req: LoadRequest) -> engine::load::Loaded;
+    fn prep_pages(&mut self, loaded: &engine::load::Loaded, pages: &[u32]);
+    fn register_lora(&mut self, reg: &engine::adapter::AdapterRegistration);
+    fn fire_step(&mut self, step: Step) -> engine::fire::FrameTicket;
+}
+
+impl TestRunner for engine_cuda::Cuda {
+    fn load_model(&mut self, req: LoadRequest) -> engine::load::Loaded {
+        self.load(req).expect("cuda model loads")
+    }
+    fn prep_pages(&mut self, loaded: &engine::load::Loaded, pages: &[u32]) {
+        let chunks = &loaded.caps.chunks;
+        if let Some(vm) = self.vm_memory() {
+            vm.alloc_pages(engine::wire::PageKind::Kv, pages)
+                .expect("alloc logical kv pages");
+        } else if chunks.segments.max > 0
+            && let Some(pool) = self.pool()
+        {
+            pool.commit(chunks.segments.committed.max(1))
+                .expect("commit initial pool segment");
+        }
+    }
+    fn register_lora(&mut self, reg: &engine::adapter::AdapterRegistration) {
+        self.programs()
+            .expect("programs")
+            .adapter(reg)
+            .expect("register LoRA adapter");
+    }
+    fn fire_step(&mut self, step: Step) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(&FrameSubmission::of(step)).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket
+    }
+}
+
+impl TestRunner for Shard {
+    fn load_model(&mut self, req: LoadRequest) -> engine::load::Loaded {
+        self.load(req).expect("shard model loads")
+    }
+    fn prep_pages(&mut self, _loaded: &engine::load::Loaded, pages: &[u32]) {
+        self.alloc_pages(engine::wire::PageKind::Kv, pages)
+            .expect("alloc logical kv pages");
+    }
+    fn register_lora(&mut self, reg: &engine::adapter::AdapterRegistration) {
+        self.register_adapter(reg).expect("register LoRA adapter");
+    }
+    fn fire_step(&mut self, step: Step) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(&FrameSubmission::of(step)).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket
+    }
+}
+
 fn run_engine(
-    engine: &mut dyn Engine,
+    engine: &mut dyn TestRunner,
     trace: poem::Trace,
     checkpoint: std::path::PathBuf,
 ) -> (Vec<f32>, Vec<f32>, std::time::Duration) {
-    let loaded = engine
-        .load(load_request(trace, checkpoint))
-        .expect("cuda model loads");
+    let loaded = engine.load_model(load_request(trace, checkpoint));
 
     let chunks = &loaded.caps.chunks;
     let kv_shape = chunks
@@ -111,15 +163,7 @@ fn run_engine(
     let first_slot = kv_shape.slots_per_chunk;
     let pages: Vec<u32> = (first_slot..first_slot + 8).collect();
     let kv_shape = kv_shape.id;
-    if let Some(vm) = engine.vm_memory() {
-        vm.alloc_pages(engine::wire::PageKind::Kv, &pages)
-            .expect("alloc logical kv pages");
-    } else if chunks.segments.max > 0
-        && let Some(pool) = engine.pool()
-    {
-        pool.commit(chunks.segments.committed.max(1))
-            .expect("commit initial pool segment");
-    }
+    engine.prep_pages(&loaded, &pages);
 
     // Prefill 16 tokens
     let prompt_tokens: Vec<u32> = (0..16).map(|i| (i * 3 + 1) % VOCAB).collect();
@@ -142,12 +186,7 @@ fn run_engine(
         }],
         ..Step::default()
     };
-    let mut prefill_ticket = engine
-        .submit(&FrameSubmission::of(prefill))
-        .expect("prefill submit");
-    engine
-        .settle_frame(&mut prefill_ticket)
-        .expect("prefill settle");
+    let prefill_ticket = engine.fire_step(prefill);
     let prefill_logits = prefill_ticket.steps[0].readouts[0].values.clone();
 
     // Decode DECODE_STEPS tokens (with CUDA Graphs captured)
@@ -174,10 +213,7 @@ fn run_engine(
             }],
             ..Step::default()
         };
-        let mut ticket = engine
-            .submit(&FrameSubmission::of(decode))
-            .expect("decode submit");
-        engine.settle_frame(&mut ticket).expect("decode settle");
+        let ticket = engine.fire_step(decode);
         last_logits = ticket.steps[0].readouts[0].values.clone();
     }
     let decode_elapsed = decode_start.elapsed();
@@ -335,13 +371,13 @@ fn bf16_ramp(count: usize, seed: u32) -> Vec<u8> {
 }
 
 fn run_lora_engine(
-    engine: &mut dyn Engine,
+    engine: &mut dyn TestRunner,
     trace: poem::Trace,
     checkpoint: std::path::PathBuf,
 ) -> (Vec<f32>, Vec<f32>) {
     let mut req = load_request(trace.clone(), checkpoint);
     req.budgets.max_adapters = 4;
-    let loaded = engine.load(req).expect("cuda lora model loads");
+    let loaded = engine.load_model(req);
     assert!(loaded.caps.has_lora, "trace must expose LoRA banks");
     let kv_shape = loaded
         .caps
@@ -353,11 +389,7 @@ fn run_lora_engine(
     let first_slot = kv_shape.slots_per_chunk;
     let pages: Vec<u32> = (first_slot..first_slot + 4).collect();
     let kv_id = kv_shape.id;
-    if let Some(vm) = engine.vm_memory() {
-        vm.alloc_pages(engine::wire::PageKind::Kv, &pages).expect("alloc kv");
-    } else if let Some(pool) = engine.pool() {
-        pool.commit(loaded.caps.chunks.segments.committed.max(1)).expect("commit");
-    }
+    engine.prep_pages(&loaded, &pages);
     let reg = engine::adapter::AdapterRegistration {
         id: 0,
         planes: vec![
@@ -371,11 +403,7 @@ fn run_lora_engine(
             },
         ],
     };
-    engine
-        .programs()
-        .expect("programs")
-        .adapter(&reg)
-        .expect("register LoRA adapter");
+    engine.register_lora(&reg);
 
     let tokens: Vec<u32> = (0..12u32).map(|i| (i * 5 + 3) % VOCAB).collect();
     let positions: Vec<u32> = (0..tokens.len() as u32).collect();
@@ -399,8 +427,7 @@ fn run_lora_engine(
         ],
         ..Step::default()
     };
-    let mut ticket = engine.submit(&FrameSubmission::of(step)).expect("submit lora step");
-    engine.settle_frame(&mut ticket).expect("settle lora step");
+    let ticket = engine.fire_step(step);
     let plain = ticket.steps[0].readouts[0].values.clone();
     let adapted = ticket.steps[0].readouts[1].values.clone();
     (plain, adapted)

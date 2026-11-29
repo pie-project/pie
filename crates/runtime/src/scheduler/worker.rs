@@ -4,9 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ::engine::{ChannelRegistration, Engine, ProgramRegistration, StateCopy};
+use ::engine::{ChannelRegistration, ProgramRegistration, StateCopy};
 
-use crate::engine::verbs::serve;
 use crate::engine::{
     BoundInstance, ChannelJoin, EngineBox, EngineId, InstanceBindingPlan, RegisteredChannel,
     SchedulerLimits, SubmissionCompletion, WorkItemCompletion,
@@ -355,6 +354,7 @@ pub(super) fn seal_rows(cap: u32, held: u32, granted: Option<u32>, queued: usize
 
 /// A change to how much of the pool has memory under it.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) enum PoolOp {
     /// A shared pool backs segments `0..n` (`Pool::commit`).
     CommitSegments(u32),
@@ -416,7 +416,7 @@ impl PoolOp {
 /// A read or write of host kv slots' bytes, behind every copy queued before
 /// it.
 #[derive(Debug)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) enum HostKvOp {
     Write(Vec<u32>, Vec<u8>),
     /// The engine's host-tier layout, as JSON; empty when it cannot say.
@@ -572,6 +572,7 @@ impl std::future::Future for ReplyWait {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) enum PreLaunchCopy {
     Kv(::engine::KvCopy),
     State(StateCopy),
@@ -1760,8 +1761,7 @@ impl BatchScheduler {
         let outstanding = std::mem::take(instances);
         for (instance_id, instance) in outstanding {
             if let Some(engine) = engine.as_mut()
-                && let Err(err) = serve(engine, Engine::programs, "close_instance")
-                    .and_then(|programs| programs.close(instance_id))
+                && let Err(err) = engine.close_instance(instance_id)
             {
                 tracing::warn!(
                     instance_id = instance_id.0,
@@ -1777,8 +1777,7 @@ impl BatchScheduler {
         let outstanding = std::mem::take(channels).into_ids();
         for channel_id in outstanding {
             if let Some(engine) = engine.as_mut()
-                && let Err(err) = serve(engine, Engine::channels, "close_channel")
-                    .and_then(|channels| channels.close(channel_id))
+                && let Err(err) = engine.close_channel(channel_id)
             {
                 tracing::warn!(
                     channel_id = channel_id.0,

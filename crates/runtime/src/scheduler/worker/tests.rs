@@ -1,4 +1,5 @@
 use super::*;
+use ::engine::Engine;
 
 struct PanickingEngine;
 
@@ -544,7 +545,11 @@ fn a_pass_that_only_reorders_lets_the_worker_park() {
         },
     ))));
     let stats = Arc::new(SchedulerStats::default());
-    let mut lane = Lane::spawn(0, Some(Box::new(PanickingEngine)), Arc::clone(&stats));
+    let mut lane = Lane::spawn(
+        0,
+        Some(crate::engine::backend::wrap_test_engine(PanickingEngine)),
+        Arc::clone(&stats),
+    );
     let (progress, _) = BatchScheduler::dispatch_ready_items(
         &lane,
         &mut LaneReplies::default(),
@@ -698,7 +703,7 @@ fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
 fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
     let mut lane = Lane::spawn(
         0,
-        Some(Box::new(PanickingEngine)),
+        Some(crate::engine::backend::wrap_test_engine(PanickingEngine)),
         Arc::new(SchedulerStats::default()),
     );
 
@@ -922,7 +927,7 @@ fn a_retryable_refusal_past_admission_fails_by_name_instead_of_replaying() {
     let submits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut lane = Lane::spawn(
         0,
-        Some(Box::new(ExhaustedEngine {
+        Some(crate::engine::backend::wrap_test_engine(ExhaustedEngine {
             submits: Arc::clone(&submits),
         })),
         Arc::new(SchedulerStats::default()),
@@ -1274,7 +1279,7 @@ fn fire_and_settle(
 fn one_faulted_lane_fails_its_own_fire_alone(asynchronous: bool) {
     let mut lane = Lane::spawn(
         0,
-        Some(Box::new(LaneFaultEngine {
+        Some(crate::engine::backend::wrap_test_engine(LaneFaultEngine {
             sink: None,
             asynchronous,
             faulting: Some(::engine::InstanceId(102)),
@@ -1319,7 +1324,7 @@ fn a_faulted_lane_fails_its_own_fire_alone_inside_the_submit() {
 fn a_refused_submit_fails_every_fire_of_its_frame() {
     let mut lane = Lane::spawn(
         0,
-        Some(Box::new(LaneFaultEngine {
+        Some(crate::engine::backend::wrap_test_engine(LaneFaultEngine {
             sink: None,
             asynchronous: true,
             faulting: None,
@@ -1724,7 +1729,7 @@ fn fire_refusing_frame(
     let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut lane = Lane::spawn(
         0,
-        Some(Box::new(LaneRefusalEngine {
+        Some(crate::engine::backend::wrap_test_engine(LaneRefusalEngine {
             sink: None,
             asynchronous,
             fired: Arc::clone(&fired),

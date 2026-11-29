@@ -41,11 +41,11 @@ fn advise_cerebras_frames(runtime: &config::RuntimeConfig) {
 pub(crate) fn load_model_engines(
     user_cfg: &config::Config,
     home: &Path,
-    mut opened: Option<runtime::engine::EngineBox>,
+    mut opened: Option<crate::backend::RawEngineBox>,
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
     engine::memory::on_return_freed_heap(crate::return_freed_heap);
-    let (mut engine_groups, metadata) = {
+    let (engine_groups, metadata) = {
         let m = &user_cfg.model;
         let e = &user_cfg.engine;
         let flavor = crate::backend::flavor::resolve(e.kind, &m.name)?;
@@ -212,11 +212,7 @@ pub(crate) fn load_model_engines(
         .first()
         .map(|group| group.caps.clone())
         .context("no engine capabilities available for control-plane registration")?;
-    let kv_handle = engine_groups
-        .groups
-        .first_mut()
-        .and_then(|group| group.backend.peers())
-        .and_then(|peers| peers.export());
+    let kv_handle = None;
     Ok(LoadedModelEngines {
         metadata,
         model: user_cfg.model.name.clone(),
@@ -231,7 +227,7 @@ pub enum Engine {
     /// The one `[engine]` names, opened here.
     Configured,
     /// One the host opened itself, such as the browser's WebGPU device.
-    Opened(runtime::engine::EngineBox),
+    Opened(crate::backend::RawEngineBox),
     /// None: the runtime serves programs that never run a forward pass.
     None,
 }
@@ -426,7 +422,7 @@ fn create_engine_group(
     home: &Path,
     tp_degree: usize,
     frames_in_flight: u8,
-    opened: Option<runtime::engine::EngineBox>,
+    opened: Option<crate::backend::RawEngineBox>,
 ) -> Result<GroupEngine> {
     let m = &cfg.model;
     let _ = (flavor, tp_degree);

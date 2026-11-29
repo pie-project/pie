@@ -5,18 +5,22 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use engine::caps::DeviceFacts;
+use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::error::{Error, Result};
-use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
+use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
-use engine::program::ReadoutFacts;
+use engine::program::{
+    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
+    ReadoutFacts,
+};
 use engine::wire::{
     ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
     ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation,
     StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
 };
 use engine::{
-    CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    Peers, Programs, TapGroups, TapSink, Tapped, Taps, VmMemory,
+    CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
+    TapGroups, TapSink, Tapped,
 };
 
 use crate::Shard;
@@ -616,25 +620,35 @@ impl ShardGroup {
     }
 }
 
-impl Engine for ShardGroup {
-    fn kind(&self) -> &'static str { self.eta_shard().kind() }
-    fn device_facts(&self) -> Option<&DeviceFacts> { self.eta_shard().device_facts() }
-    fn disk_kv_tier(&self) -> bool { self.eta_shard().disk_kv_tier() }
-    fn cover_fingerprint(&self) -> Option<String> { self.eta_shard().cover_fingerprint() }
-    fn committed_covers(&self) -> &'static [&'static str] { self.eta_shard().committed_covers() }
-    fn skips_measuring(&self) -> bool { self.eta_shard().skips_measuring() }
-    fn measured_at_load(&self) -> Vec<String> { self.eta_shard().measured_at_load() }
-    fn host_room(&self) -> Option<engine::HostRoom> { self.eta_shard().host_room() }
-    fn live(&self) -> engine::live::Live { self.eta_shard().live() }
-    fn pp_stages(&self) -> u32 { self.spec.mesh.pp.max(1) }
-    fn readout_facts(&self) -> Result<ReadoutFacts> { self.eta_shard().readout_facts() }
-    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> { self.eta_shard_mut().settle_frame(ticket) }
-    fn programs(&mut self) -> Option<&mut dyn Programs> { self.eta_shard_mut().programs() }
-    fn channels(&mut self) -> Option<&mut dyn Channels> { self.eta_shard_mut().channels() }
-    fn programs_ref(&self) -> Option<&dyn Programs> { self.eta_shard().programs_ref() }
-    fn channels_ref(&self) -> Option<&dyn Channels> { self.eta_shard().channels_ref() }
+impl ShardGroup {
+    #[must_use] pub fn kind(&self) -> &'static str { self.eta_shard().kind() }
+    #[must_use] pub fn device_facts(&self) -> Option<&DeviceFacts> { self.eta_shard().device_facts() }
+    #[must_use] pub fn disk_kv_tier(&self) -> bool { self.eta_shard().disk_kv_tier() }
+    #[must_use] pub fn cover_fingerprint(&self) -> Option<String> { self.eta_shard().cover_fingerprint() }
+    #[must_use] pub fn committed_covers(&self) -> &'static [&'static str] { self.eta_shard().committed_covers() }
+    #[must_use] pub fn skips_measuring(&self) -> bool { self.eta_shard().skips_measuring() }
+    #[must_use] pub fn measured_at_load(&self) -> Vec<String> { self.eta_shard().measured_at_load() }
+    #[must_use] pub fn host_room(&self) -> Option<engine::HostRoom> { self.eta_shard().host_room() }
+    #[must_use] pub fn live(&self) -> engine::live::Live { self.eta_shard().live() }
+    #[must_use] pub fn pp_stages(&self) -> u32 { self.spec.mesh.pp.max(1) }
+    #[must_use] pub fn asynchronous(&self) -> bool { self.eta_shard().asynchronous() }
+    #[must_use] pub fn supports_programs(&self) -> bool { self.eta_shard().supports_programs() }
+    #[must_use] pub fn supports_channels(&self) -> bool { self.eta_shard().supports_channels() }
+    #[must_use] pub fn supports_peers(&self) -> bool { if self.spec.is_solo() { self.eta_shard().supports_peers() } else { true } }
+    #[must_use] pub fn supports_taps(&self) -> bool {
+        if self.spec.is_solo() { self.eta_shard().supports_taps() }
+        else { self.facts.values().any(|f| f.tap_groups.is_some()) }
+    }
+    #[must_use] pub fn supports_vm_memory(&self) -> bool {
+        if self.spec.is_solo() { self.eta_shard().supports_vm_memory() }
+        else { self.facts.values().all(|f| f.supports_vm_memory) }
+    }
 
-    fn fire_ceiling(&self) -> Option<FireCeiling> {
+    pub fn readout_facts(&self) -> Result<ReadoutFacts> { self.eta_shard().readout_facts() }
+    pub fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> { self.eta_shard_mut().settle_frame(ticket) }
+
+    #[must_use]
+    pub fn fire_ceiling(&self) -> Option<FireCeiling> {
         if self.spec.is_solo() { return self.eta_shard().fire_ceiling(); }
         if self.facts.is_empty() { return None; }
         let (mut lanes, mut tokens, mut page_size, mut context_binds) = (u32::MAX, u32::MAX, None, false);
@@ -652,12 +666,12 @@ impl Engine for ShardGroup {
         Some(FireCeiling { lanes, tokens, page_size, context_binds })
     }
 
-    fn bind_thread(&mut self) -> Result<()> {
+    pub fn bind_thread(&mut self) -> Result<()> {
         for sh in self.shards.values_mut() { sh.bind_thread()?; }
         Ok(())
     }
 
-    fn load(&mut self, request: LoadRequest) -> Result<Loaded> {
+    pub fn load(&mut self, request: LoadRequest) -> Result<Loaded> {
         if self.spec.is_solo() {
             let loaded = self.eta_shard_mut().load(request)?;
             if let Some(f) = self.eta_shard().facts().cloned() { self.facts.insert(0, f); }
@@ -666,9 +680,9 @@ impl Engine for ShardGroup {
         self.loaded().ok_or_else(|| Error::Load("multi-shard ShardGroup must be opened via ShardGroup::open".into()))
     }
 
-    fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> { self.submit_wave(0, frame) }
+    pub fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> { self.submit_wave(0, frame) }
 
-    fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
+    pub fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
         if self.spec.is_solo() { return self.eta_shard_mut().submit(frame); }
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
@@ -697,37 +711,38 @@ impl Engine for ShardGroup {
         Ok(FrameTicket { id: wave.tail_ack.frame_id, steps: wave.tail_ack.steps, refused: wave.tail_ack.refused })
     }
 
-    fn completion(&mut self) -> Option<&mut dyn Completion> { if self.spec.is_solo() { self.eta_shard_mut().completion() } else { Some(self) } }
-    fn peers(&mut self) -> Option<&mut dyn Peers> { if self.spec.is_solo() { self.eta_shard_mut().peers() } else { Some(self) } }
-    fn taps(&mut self) -> Option<&mut dyn Taps> {
-        if self.spec.is_solo() { self.eta_shard_mut().taps() }
-        else { self.facts.values().any(|f| f.tap_groups.is_some()).then_some(self as &mut dyn Taps) }
+    pub fn on_complete(&mut self, sink: CompletionSink) {
+        if self.spec.is_solo() { self.eta_shard_mut().on_complete(sink); }
+        else { self.on_completion(sink); }
     }
-    fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
-        if self.spec.is_solo() { self.eta_shard_mut().vm_memory() }
-        else { self.facts.values().all(|f| f.supports_vm_memory).then_some(self as &mut dyn VmMemory) }
+
+    pub fn register_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> { self.eta_shard_mut().register_program(reg) }
+    pub fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> { self.eta_shard_mut().prewarm_programs(regs) }
+    pub fn prepare_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramCompile> { self.eta_shard_mut().prepare_program(reg) }
+    pub fn finish_program(&mut self, prepared: Prepared) -> Result<ProgramId> { self.eta_shard_mut().finish_program(prepared) }
+    pub fn close_program(&mut self, program: ProgramId) -> Result<()> { self.eta_shard_mut().close_program(program) }
+    pub fn fire_facts(&self, program: ProgramId) -> Result<FireFacts> { self.eta_shard().fire_facts(program) }
+    pub fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> { self.eta_shard_mut().bind_instance(binding) }
+    pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> { self.eta_shard_mut().close_instance(id) }
+    pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> { self.eta_shard_mut().beam_list(instance, beam) }
+    pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
+        self.apply_all(ShardMutation::RegisterAdapter(reg.clone()))
     }
-}
 
-impl Completion for ShardGroup {
-    fn on_complete(&mut self, sink: CompletionSink) { self.on_completion(sink); }
-    fn asynchronous(&self) -> bool { self.eta_facts().is_some_and(|f| f.asynchronous) }
-    fn publish_landed(&mut self) -> Result<()> { Ok(()) }
-    fn expect_fire(&mut self, _s: &Step) {}
-}
+    #[must_use] pub fn channel_holds(&self, reg: &ChannelRegistration) -> bool { self.eta_shard().channel_holds(reg) }
+    pub fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> { self.eta_shard_mut().open_channel(reg) }
+    pub fn close_channel(&mut self, id: ChannelId) -> Result<()> { self.eta_shard_mut().close_channel(id) }
+    pub fn publish_channel(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> Result<bool> { self.eta_shard_mut().publish_channel(instance, channel, cell) }
+    pub fn take_channel(&mut self, instance: InstanceId, channel: u32) -> Result<Option<Vec<u8>>> { self.eta_shard_mut().take_channel(instance, channel) }
 
-impl VmMemory for ShardGroup {
-    fn alloc_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::alloc_pages(self, kind, pages) } }
-    fn clone_pages(&mut self, kind: PageKind, pairs: &[(u32, u32)]) -> Result<()> {
+    pub fn clone_pages(&self, kind: PageKind, pairs: &[(u32, u32)]) -> Result<()> {
         if pairs.is_empty() { Ok(()) } else { self.apply_all(ShardMutation::ClonePages { kind, pairs: pairs.to_vec() }) }
     }
-    fn unpin_pages(&mut self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::unpin_pages(self, kind, pages, mode) } }
-    fn pin_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::pin_pages(self, kind, pages) } }
-    fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::free_pages(self, kind, pages) } }
-    fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> { ShardGroup::ensure_fire_tokens(self, min_tokens) }
-    fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> { self.apply_all(ShardMutation::UpdateBudget { device_bytes, yield_ratio }) }
+    pub fn update_budget(&self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
+        self.apply_all(ShardMutation::UpdateBudget { device_bytes, yield_ratio })
+    }
 
-    fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
+    pub fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
         if mutations.is_empty() { return Ok(()); }
         if self.spec.is_solo() { let _ = self.eta_shard().apply(mutations)?; return Ok(()); }
         let mut batch = Vec::new();
@@ -747,27 +762,31 @@ impl VmMemory for ShardGroup {
         flush(&self.shards, &mut batch)
     }
 
-    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
+    #[must_use]
+    pub fn shard_layouts(&self) -> Vec<state::ShardLayout> {
         let mut out: Vec<_> = self.shards.values().filter_map(|s| s.facts().and_then(|f| f.shard_layout.clone())).collect();
         out.sort_by_key(|l| l.shard_id);
         out
     }
 
-    fn swap_pages(&self) -> u32 {
+    #[must_use]
+    pub fn swap_pages(&self) -> u32 {
+        if self.spec.is_solo() { return self.eta_shard().swap_pages(); }
         self.facts.values().map(|f| f.vm_swap_pages).min().unwrap_or(0)
     }
 
-    fn on_evicted(&mut self, sink: EvictionSink) { self.on_evict(sink); }
-    fn on_capacity(&mut self, sink: CapacitySink) { self.on_capacity_change(sink); }
-}
+    pub fn on_evicted(&mut self, sink: EvictionSink) {
+        if self.spec.is_solo() { self.eta_shard_mut().on_evicted(sink); }
+        else { self.on_evict(sink); }
+    }
 
-impl Peers for ShardGroup {
-    fn export(&self) -> Option<engine::KvHandle> { self.eta_shard().export() }
-    fn layout(&self) -> Option<state::PageLayout> { self.eta_shard().layout() }
-    fn read(&mut self, slots: &[u32]) -> Result<Vec<u8>> { Peers::read(self.eta_shard_mut(), slots) }
-    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()> { Peers::write(self.eta_shard_mut(), slots, bytes) }
+    pub fn on_capacity(&mut self, sink: CapacitySink) {
+        if self.spec.is_solo() { self.eta_shard_mut().on_capacity(sink); }
+        else { self.on_capacity_change(sink); }
+    }
 
-    fn export_kv_to_pool(&mut self, pool_addr: &str, logical_keys: &[[u8; 32]], pages: &[u32]) -> Result<(u64, Vec<state::ShardLayout>)> {
+    pub fn export_kv_to_pool(&mut self, pool_addr: &str, logical_keys: &[[u8; 32]], pages: &[u32]) -> Result<(u64, Vec<state::ShardLayout>)> {
+        if self.spec.is_solo() { return self.eta_shard_mut().export_kv_to_pool(pool_addr, logical_keys, pages); }
         let (mut total, mut layouts) = (0u64, Vec::with_capacity(self.shards.len()));
         let m = ShardMutation::ExportKvToPool { pool_addr: pool_addr.into(), logical_keys: logical_keys.to_vec(), pages: pages.to_vec() };
         for sh in self.shards.values() {
@@ -780,7 +799,8 @@ impl Peers for ShardGroup {
         Ok((total, layouts))
     }
 
-    fn import_kv_from_pool(&mut self, pool_addr: &str, src_layouts: &[state::ShardLayout], logical_keys: &[[u8; 32]], local_pages: &[u32]) -> Result<u64> {
+    pub fn import_kv_from_pool(&mut self, pool_addr: &str, src_layouts: &[state::ShardLayout], logical_keys: &[[u8; 32]], local_pages: &[u32]) -> Result<u64> {
+        if self.spec.is_solo() { return self.eta_shard_mut().import_kv_from_pool(pool_addr, src_layouts, logical_keys, local_pages); }
         let mut total = 0u64;
         let m = ShardMutation::ImportKvFromPool {
             pool_addr: pool_addr.into(), src_layouts: src_layouts.to_vec(), logical_keys: logical_keys.to_vec(), local_pages: local_pages.to_vec(),
@@ -793,14 +813,18 @@ impl Peers for ShardGroup {
         }
         Ok(total)
     }
-}
 
-impl Taps for ShardGroup {
-    fn groups(&self) -> Option<TapGroups> {
+    #[must_use]
+    pub fn tap_groups(&self) -> Option<TapGroups> {
+        if self.spec.is_solo() { return self.eta_shard().tap_groups(); }
         let combined: Vec<_> = self.facts.values().filter_map(|f| f.tap_groups.as_ref()).flatten().cloned().collect();
         (!combined.is_empty()).then_some(combined)
     }
-    fn subscribe(&mut self, sink: TapSink) { self.on_tap(sink); }
+
+    pub fn subscribe_taps(&mut self, sink: TapSink) {
+        if self.spec.is_solo() { self.eta_shard_mut().subscribe_taps(sink); }
+        else { self.on_tap(sink); }
+    }
 }
 
 impl Drop for ShardGroup {
@@ -872,7 +896,7 @@ fn resolve_shard_shape(shard_id: u32, stated: Option<&engine::StatedSteps>, lane
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::fire::FireTicket;
+    use engine::fire::{FireTicket, Step};
 
     fn sample_pp_plan() -> ShardGroupPlan {
         ShardGroupPlan {

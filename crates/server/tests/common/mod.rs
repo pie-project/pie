@@ -98,13 +98,49 @@ pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::Engine> {
 }
 
 #[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
-pub fn run_teacher_forced(
-    eng: &mut dyn engine::Engine,
+pub trait TestRunner {
+    fn alloc_kv(&mut self, pages: &[u32]);
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32>;
+}
+
+#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+impl TestRunner for shard::Shard {
+    fn alloc_kv(&mut self, pages: &[u32]) {
+        self.alloc_pages(engine::wire::PageKind::Kv, pages)
+            .expect("alloc kv pages");
+    }
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
+        let mut ticket = self
+            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
+            .expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket.steps[0].readouts[0].values.clone()
+    }
+}
+
+#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+impl TestRunner for shard::group::ShardGroup {
+    fn alloc_kv(&mut self, pages: &[u32]) {
+        self.alloc_pages(engine::wire::PageKind::Kv, pages)
+            .expect("alloc kv pages");
+    }
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
+        let mut ticket = self
+            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
+            .expect("submit");
+        self.settle_frame(&mut ticket).expect("settle");
+        ticket.steps[0].readouts[0].values.clone()
+    }
+}
+
+#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+pub fn run_teacher_forced<R: TestRunner + ?Sized>(
+    eng: &mut R,
     loaded: &engine::load::Loaded,
     teacher_tokens: Option<&[u32]>,
 ) -> (Vec<u32>, Vec<Vec<f32>>) {
     use engine::chunk::SlotRole;
-    use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
+    use engine::fire::{KvDelta, Lane, Readout, Step};
 
     let stated = &loaded.caps.steps;
     let decode_word = loaded
@@ -124,12 +160,9 @@ pub fn run_teacher_forced(
         .id;
     let num_pages = ((PROMPT_TOKENS.len() + DECODE_STEPS) as u32).div_ceil(PAGE_SIZE);
     let pages: Vec<u32> = (0..num_pages).collect();
-    eng.vm_memory()
-        .expect("GPU shard exposes VmMemory")
-        .alloc_pages(engine::wire::PageKind::Kv, &pages)
-        .expect("alloc kv pages");
+    eng.alloc_kv(&pages);
 
-    let submit_step = |eng: &mut dyn engine::Engine, tokens: &[u32], pos: u32, p_len: usize, word: u64| {
+    let submit_step = |eng: &mut R, tokens: &[u32], pos: u32, p_len: usize, word: u64| {
         let n = tokens.len() as u32;
         let mut step = Step {
             lanes: vec![Lane {
@@ -148,9 +181,7 @@ pub fn run_teacher_forced(
         let shape = stated.shapes.fire_shape(&comp).unwrap_or_else(|e| panic!("no rung for {comp}: {e}"));
         assert!(!stated.eager.contains(&shape.id), "step {comp} matched eager rung {}", shape.id);
         step.shape = Some(shape);
-        let mut ticket = eng.submit(&FrameSubmission { steps: vec![step] }).expect("submit");
-        eng.settle_frame(&mut ticket).expect("settle");
-        ticket.steps[0].readouts[0].values.clone()
+        eng.submit_step(step)
     };
 
     let mut generated = Vec::with_capacity(DECODE_STEPS);

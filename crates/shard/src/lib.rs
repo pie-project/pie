@@ -16,25 +16,23 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use engine::adapter::AdapterRegistration;
 use engine::caps::DeviceFacts;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::error::{Error, Result};
-use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
+use engine::fire::{FrameId, FrameSubmission, FrameTicket};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::{
-    BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
-    ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
+    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
+    ReadoutFacts,
 };
-use engine::transfer::KvHandle;
 use engine::wire::{
-    ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, ShardCoord,
-    ShardEvent, ShardFacts, ShardHandshake, ShardLoadPlan, ShardMutation, StepControl, StepPacket,
-    WaveSlot,
+    ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
+    ShardCoord, ShardEvent, ShardFacts, ShardHandshake, ShardLoadPlan, ShardMutation, StepControl,
+    StepPacket, UnpinMode, WaveSlot,
 };
 use engine::{
-    CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, VmMemory,
+    CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
+    TapGroups, TapSink,
 };
 
 pub use adapter::EngineBackendAdapter;
@@ -134,6 +132,22 @@ impl Shard {
         let cb = Arc::clone(&bridge);
         backend.set_event_sink(Arc::new(move |ev| dispatch_event(&cb, ev)));
         Self::new_with_transport(Transport::Local(backend), kind_static, covers, bridge, false)
+    }
+
+    pub fn local_opened(backend: Box<dyn Backend>, facts: ShardFacts) -> Self {
+        let kind_static = intern_kind(&facts.kind);
+        Self::local_opened_with_kind(backend, kind_static, facts)
+    }
+
+    pub fn local_opened_with_kind(
+        backend: Box<dyn Backend>,
+        kind_static: &'static str,
+        facts: ShardFacts,
+    ) -> Self {
+        let mut shard = Self::local(backend);
+        shard.kind_static = kind_static;
+        shard.facts = Some(facts);
+        shard
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,17 +287,24 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
     }
 }
 
-impl Engine for Shard {
-    fn kind(&self) -> &'static str { self.kind_static }
-    fn device_facts(&self) -> Option<&DeviceFacts> { self.facts.as_ref().and_then(|f| f.device_facts.as_ref()) }
-    fn disk_kv_tier(&self) -> bool { self.facts.as_ref().is_none_or(|f| f.disk_kv_tier) }
-    fn fire_ceiling(&self) -> Option<FireCeiling> { self.facts.as_ref().and_then(|f| f.fire_ceiling) }
-    fn cover_fingerprint(&self) -> Option<String> { self.facts.as_ref().and_then(|f| f.cover_fingerprint.clone()) }
-    fn committed_covers(&self) -> &'static [&'static str] { self.committed_covers }
-    fn skips_measuring(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.skips_measuring) }
-    fn measured_at_load(&self) -> Vec<String> { self.facts.as_ref().map_or_default(|f| f.measured_at_load.clone()) }
+impl Shard {
+    #[must_use] pub fn kind(&self) -> &'static str { self.kind_static }
+    #[must_use] pub fn device_facts(&self) -> Option<&DeviceFacts> { self.facts.as_ref().and_then(|f| f.device_facts.as_ref()) }
+    #[must_use] pub fn disk_kv_tier(&self) -> bool { self.facts.as_ref().is_none_or(|f| f.disk_kv_tier) }
+    #[must_use] pub fn fire_ceiling(&self) -> Option<FireCeiling> { self.facts.as_ref().and_then(|f| f.fire_ceiling) }
+    #[must_use] pub fn cover_fingerprint(&self) -> Option<String> { self.facts.as_ref().and_then(|f| f.cover_fingerprint.clone()) }
+    #[must_use] pub fn committed_covers(&self) -> &'static [&'static str] { self.committed_covers }
+    #[must_use] pub fn skips_measuring(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.skips_measuring) }
+    #[must_use] pub fn measured_at_load(&self) -> Vec<String> { self.facts.as_ref().map_or_default(|f| f.measured_at_load.clone()) }
+    #[must_use] pub fn asynchronous(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.asynchronous) }
+    #[must_use] pub fn supports_programs(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.supports_programs) }
+    #[must_use] pub fn supports_channels(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.supports_channels) }
+    #[must_use] pub fn supports_peers(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.supports_peers) }
+    #[must_use] pub fn supports_taps(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.supports_taps) }
+    #[must_use] pub fn supports_vm_memory(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.supports_vm_memory) }
 
-    fn host_room(&self) -> Option<engine::HostRoom> {
+    #[must_use]
+    pub fn host_room(&self) -> Option<engine::HostRoom> {
         match &*self.transport.lock().unwrap() {
             Transport::Local(b) => b.host_room(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -291,11 +312,12 @@ impl Engine for Shard {
         }
     }
 
-    fn live(&self) -> engine::live::Live {
+    #[must_use]
+    pub fn live(&self) -> engine::live::Live {
         dispatch_transport!(&*self.transport.lock().unwrap(), t => t.live())
     }
 
-    fn bind_thread(&mut self) -> Result<()> {
+    pub fn bind_thread(&mut self) -> Result<()> {
         match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.bind_thread(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -303,7 +325,7 @@ impl Engine for Shard {
         }
     }
 
-    fn load(&mut self, request: LoadRequest) -> Result<Loaded> {
+    pub fn load(&mut self, request: LoadRequest) -> Result<Loaded> {
         let facts = self.open(ShardLoadPlan {
             handshake: ShardHandshake::default(),
             coord: ShardCoord::default(),
@@ -314,11 +336,11 @@ impl Engine for Shard {
         Ok(facts.loaded)
     }
 
-    fn readout_facts(&self) -> Result<ReadoutFacts> {
+    pub fn readout_facts(&self) -> Result<ReadoutFacts> {
         Ok(self.facts.as_ref().map_or_default(|f| f.readout_facts))
     }
 
-    fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> {
+    pub fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> {
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.page_size();
@@ -333,30 +355,15 @@ impl Engine for Shard {
         Ok(FrameTicket { id: ack.frame_id, steps: ack.steps, refused: ack.refused })
     }
 
-    fn settle_frame(&mut self, _ticket: &mut FrameTicket) -> Result<()> {
+    pub fn settle_frame(&mut self, _ticket: &mut FrameTicket) -> Result<()> {
         let _ = self.drain_events();
         Ok(())
     }
 
-    fn completion(&mut self) -> Option<&mut dyn Completion> { Some(self) }
-    fn programs(&mut self) -> Option<&mut dyn Programs> { self.facts.as_ref().is_some_and(|f| f.supports_programs).then_some(self as &mut dyn Programs) }
-    fn channels(&mut self) -> Option<&mut dyn Channels> { self.facts.as_ref().is_some_and(|f| f.supports_channels).then_some(self as &mut dyn Channels) }
-    fn programs_ref(&self) -> Option<&dyn Programs> { self.facts.as_ref().is_some_and(|f| f.supports_programs).then_some(self as &dyn Programs) }
-    fn channels_ref(&self) -> Option<&dyn Channels> { self.facts.as_ref().is_some_and(|f| f.supports_channels).then_some(self as &dyn Channels) }
-    fn peers(&mut self) -> Option<&mut dyn Peers> { self.facts.as_ref().is_some_and(|f| f.supports_peers).then_some(self as &mut dyn Peers) }
-    fn taps(&mut self) -> Option<&mut dyn Taps> { self.facts.as_ref().is_some_and(|f| f.supports_taps).then_some(self as &mut dyn Taps) }
-    fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> { self.facts.as_ref().is_some_and(|f| f.supports_vm_memory).then_some(self as &mut dyn VmMemory) }
-}
+    pub fn on_complete(&mut self, sink: CompletionSink) { self.bridge.lock().unwrap().completion = Some(sink); }
 
-impl Completion for Shard {
-    fn on_complete(&mut self, sink: CompletionSink) { self.bridge.lock().unwrap().completion = Some(sink); }
-    fn asynchronous(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.asynchronous) }
-    fn publish_landed(&mut self) -> Result<()> { Ok(()) }
-    fn expect_fire(&mut self, _submission: &Step) {}
-}
-
-impl Programs for Shard {
-    fn register(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {
+    pub fn register_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "register_program")); }
         let (id, ff) = apply_expect!(
             self,
             ShardMutation::RegisterProgram { reg: reg.clone(), prewarm_only: false },
@@ -365,68 +372,87 @@ impl Programs for Shard {
         self.fire_facts.lock().unwrap().insert(id, ff);
         Ok(id)
     }
-    fn prewarm(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
+
+    pub fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "prewarm_programs")); }
         if regs.is_empty() { return Ok(()); }
         let ops = regs.iter().cloned().map(|reg| ShardMutation::RegisterProgram { reg, prewarm_only: true }).collect();
         let _ = self.apply(ops)?;
         Ok(())
     }
-    fn prepare(&mut self, reg: &ProgramRegistration) -> Result<ProgramCompile> {
+
+    pub fn prepare_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramCompile> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "prepare_program")); }
         let reg = reg.clone();
         Ok(Box::new(move || Prepared(Box::new(reg))))
     }
-    fn finish(&mut self, prepared: Prepared) -> Result<ProgramId> {
+
+    pub fn finish_program(&mut self, prepared: Prepared) -> Result<ProgramId> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "finish_program")); }
         let reg = prepared.0.downcast::<ProgramRegistration>()
-            .map_err(|_| Error::Program("Shard::finish received foreign Prepared payload".into()))?;
-        self.register(&reg)
+            .map_err(|_| Error::Program("Shard::finish_program received foreign Prepared payload".into()))?;
+        self.register_program(&reg)
     }
-    fn close_program(&mut self, program: ProgramId) -> Result<()> {
+
+    pub fn close_program(&mut self, program: ProgramId) -> Result<()> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "close_program")); }
         self.fire_facts.lock().unwrap().remove(&program);
         apply_unit!(self, ShardMutation::CloseProgram(program))
     }
-    fn facts(&self, _program: ProgramId) -> Result<ProgramFacts> { Ok(ProgramFacts::default()) }
-    fn adapter_key(&self, _binding: &InstanceBinding) -> Result<Option<u128>> { Ok(None) }
-    fn fire_facts(&self, program: ProgramId, _extents: &BindExtents) -> Result<FireFacts> {
+
+    pub fn fire_facts(&self, program: ProgramId) -> Result<FireFacts> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "fire_facts")); }
         Ok(self.fire_facts.lock().unwrap().get(&program).copied().unwrap_or_default())
     }
-    fn guest_state(&self, _program: ProgramId, _extents: &BindExtents, _geometry: eta_ir::registry::GeometryClass) -> Result<GuestState> {
-        Ok(GuestState::default())
-    }
-    fn standing_after(&self, _binding: &InstanceBinding) -> Result<u64> { Ok(0) }
-    fn rebind(&mut self, _rebind: Rebind) -> Result<()> { Ok(()) }
-    fn bind(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
+
+    pub fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "bind_instance")); }
         apply_expect!(self, ShardMutation::BindInstance(binding.clone()), ApplyResult::BoundInstance(b) => b)
     }
-    fn close(&mut self, id: InstanceId) -> Result<u64> {
+
+    pub fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "close_instance")); }
         self.pending_inbound.lock().unwrap().retain(|(inst, _, _)| *inst != id);
         self.bridge.lock().unwrap().outbound_cells.retain(|(inst, _), _| *inst != id);
         apply_expect!(self, ShardMutation::CloseInstance(id), ApplyResult::U64(f) => f)
     }
-    fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
+
+    pub fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "beam_list")); }
         apply_expect!(self, ShardMutation::BeamList { instance, beam }, ApplyResult::U32Vec(v) => v)
     }
-    fn adapter(&mut self, _reg: &AdapterRegistration) -> Result<()> {
-        Err(Error::unsupported(self.kind_static, "register_adapter"))
-    }
-}
 
-impl Channels for Shard {
-    fn holds(&self, reg: &ChannelRegistration) -> bool {
-        self.facts.as_ref().is_some_and(|f| f.channel_hold_policy.holds(reg))
+    pub fn register_adapter(&mut self, reg: &engine::adapter::AdapterRegistration) -> Result<()> {
+        if !self.supports_programs() { return Err(Error::unsupported(self.kind_static, "register_adapter")); }
+        apply_unit!(self, ShardMutation::RegisterAdapter(reg.clone()))
     }
-    fn ring_facts(&self, _reg: &ChannelRegistration) -> Result<Option<RingFacts>> { Ok(None) }
-    fn open(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
+
+    #[must_use]
+    pub fn channel_holds(&self, reg: &ChannelRegistration) -> bool {
+        self.facts.as_ref().is_some_and(|f| f.supports_channels && f.channel_hold_policy.holds(reg))
+    }
+
+    pub fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
+        if !self.supports_channels() { return Err(Error::unsupported(self.kind_static, "register_channel")); }
         apply_expect!(self, ShardMutation::OpenChannel(reg.clone()), ApplyResult::RegisteredChannel(c) => c)
     }
-    fn close(&mut self, id: ChannelId) -> Result<()> { apply_unit!(self, ShardMutation::CloseChannel(id)) }
-    fn publish(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> Result<bool> {
+
+    pub fn close_channel(&mut self, id: ChannelId) -> Result<()> {
+        if !self.supports_channels() { return Err(Error::unsupported(self.kind_static, "close_channel")); }
+        apply_unit!(self, ShardMutation::CloseChannel(id))
+    }
+
+    pub fn publish_channel(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> Result<bool> {
+        if !self.supports_channels() { return Err(Error::unsupported(self.kind_static, "publish_channel")); }
         if self.piggyback_channels && self.facts.as_ref().is_some_and(|f| f.asynchronous) {
             self.pending_inbound.lock().unwrap().push((instance, channel, cell.to_vec()));
             return Ok(true);
         }
         apply_expect!(self, ShardMutation::PublishChannel { instance, channel, cell: cell.to_vec() }, ApplyResult::Bool(ok) => ok)
     }
-    fn take(&mut self, instance: InstanceId, channel: u32) -> Result<Option<Vec<u8>>> {
+
+    pub fn take_channel(&mut self, instance: InstanceId, channel: u32) -> Result<Option<Vec<u8>>> {
+        if !self.supports_channels() { return Err(Error::unsupported(self.kind_static, "take_channel")); }
         {
             let mut b = self.bridge.lock().unwrap();
             if let Some(q) = b.outbound_cells.get_mut(&(instance, channel))
@@ -440,77 +466,68 @@ impl Channels for Shard {
         }
         apply_expect!(self, ShardMutation::TakeChannel { instance, channel }, ApplyResult::OptBytes(b) => b)
     }
-}
 
-impl Peers for Shard {
-    fn export(&self) -> Option<KvHandle> { None }
-    fn layout(&self) -> Option<state::PageLayout> { None }
-    fn read(&mut self, _slots: &[u32]) -> Result<Vec<u8>> {
-        Err(Error::unsupported(self.kind_static, "read_host_kv"))
-    }
-    fn write(&mut self, _slots: &[u32], _bytes: &[u8]) -> Result<()> {
-        Err(Error::unsupported(self.kind_static, "write_host_kv"))
-    }
-    fn export_kv_to_pool(&mut self, pool_addr: &str, logical_keys: &[[u8; 32]], pages: &[u32]) -> Result<(u64, Vec<state::ShardLayout>)> {
+    pub fn export_kv_to_pool(&mut self, pool_addr: &str, logical_keys: &[[u8; 32]], pages: &[u32]) -> Result<(u64, Vec<state::ShardLayout>)> {
+        if !self.supports_peers() { return Err(Error::unsupported(self.kind_static, "export_kv_to_pool")); }
         apply_expect!(
             self,
             ShardMutation::ExportKvToPool { pool_addr: pool_addr.into(), logical_keys: logical_keys.to_vec(), pages: pages.to_vec() },
             ApplyResult::KvExported { bytes_transferred, layout } => (bytes_transferred, vec![*layout])
         )
     }
-    fn import_kv_from_pool(&mut self, pool_addr: &str, src_layouts: &[state::ShardLayout], logical_keys: &[[u8; 32]], local_pages: &[u32]) -> Result<u64> {
+
+    pub fn import_kv_from_pool(&mut self, pool_addr: &str, src_layouts: &[state::ShardLayout], logical_keys: &[[u8; 32]], local_pages: &[u32]) -> Result<u64> {
+        if !self.supports_peers() { return Err(Error::unsupported(self.kind_static, "import_kv_from_pool")); }
         apply_expect!(
             self,
             ShardMutation::ImportKvFromPool { pool_addr: pool_addr.into(), src_layouts: src_layouts.to_vec(), logical_keys: logical_keys.to_vec(), local_pages: local_pages.to_vec() },
             ApplyResult::KvImported { bytes_transferred } => bytes_transferred
         )
     }
-}
 
-impl Taps for Shard {
-    fn groups(&self) -> Option<TapGroups> { self.facts.as_ref().and_then(|f| f.tap_groups.clone()) }
-    fn subscribe(&mut self, sink: TapSink) { self.bridge.lock().unwrap().taps = Some(sink); }
-}
+    #[must_use] pub fn tap_groups(&self) -> Option<TapGroups> { self.facts.as_ref().and_then(|f| f.tap_groups.clone()) }
+    pub fn subscribe_taps(&mut self, sink: TapSink) { self.bridge.lock().unwrap().taps = Some(sink); }
 
-impl VmMemory for Shard {
-    fn alloc_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+    pub fn alloc_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::AllocPages { kind, pages: pages.to_vec() })
     }
-    fn clone_pages(&mut self, kind: engine::wire::PageKind, pairs: &[(u32, u32)]) -> Result<()> {
+    pub fn clone_pages(&mut self, kind: PageKind, pairs: &[(u32, u32)]) -> Result<()> {
         if pairs.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::ClonePages { kind, pairs: pairs.to_vec() })
     }
-    fn unpin_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32], mode: engine::wire::UnpinMode) -> Result<()> {
+    pub fn unpin_pages(&mut self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::UnpinPages { kind, pages: pages.to_vec(), mode })
     }
-    fn pin_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+    pub fn pin_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::PinPages { kind, pages: pages.to_vec() })
     }
-    fn free_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
+    pub fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::FreePages { kind, pages: pages.to_vec() })
     }
-    fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> {
+    pub fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> {
         apply_expect!(self, ShardMutation::EnsureFireTokens(min_tokens), ApplyResult::U32(n) => n)
     }
-    fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
+    pub fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> {
         apply_unit!(self, ShardMutation::UpdateBudget { device_bytes, yield_ratio })
     }
-    fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
+    pub fn apply_vm_batch(&mut self, mutations: Vec<ShardMutation>) -> Result<()> {
         if !mutations.is_empty() { let _ = self.apply(mutations)?; }
         Ok(())
     }
-    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
+    #[must_use]
+    pub fn shard_layouts(&self) -> Vec<state::ShardLayout> {
         self.facts.as_ref().and_then(|f| f.shard_layout.clone()).into_iter().collect()
     }
-    fn swap_pages(&self) -> u32 {
+    #[must_use]
+    pub fn swap_pages(&self) -> u32 {
         self.facts.as_ref().map_or(0, |f| f.vm_swap_pages)
     }
-    fn on_evicted(&mut self, sink: EvictionSink) { self.bridge.lock().unwrap().evicted = Some(sink); }
-    fn on_capacity(&mut self, sink: CapacitySink) { self.bridge.lock().unwrap().capacity = Some(sink); }
+    pub fn on_evicted(&mut self, sink: EvictionSink) { self.bridge.lock().unwrap().evicted = Some(sink); }
+    pub fn on_capacity(&mut self, sink: CapacitySink) { self.bridge.lock().unwrap().capacity = Some(sink); }
 }
 
 #[cfg(test)]
@@ -518,7 +535,7 @@ mod tests {
     use super::*;
     use engine::caps::{Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts};
     use engine::chunk::ChunkFacts;
-    use engine::fire::{FireId, FireTicket, KvDelta, Lane, LaneReadout, Readout};
+    use engine::fire::{FireId, FireTicket, KvDelta, Lane, LaneReadout, Readout, Step};
     use engine::load::{Budgets, Checkpoint, LoadFacts, Residency};
     use engine::transfer::MemoryDomain;
     use engine::wire::{CommId, PageKind, UnpinMode};

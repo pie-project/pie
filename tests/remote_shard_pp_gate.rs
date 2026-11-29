@@ -14,7 +14,7 @@ use comm::{CommConfig, CommGroupKind, CommTransportKind};
 use common::{ProcessGuard, argmax, bind_tcp_coord, comm_channel, free_loopback_addr, pie_bin};
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "wgpu"))]
 use common::{query_chat_concurrent, spawn_serve, spawn_shard};
-use engine::{Engine, StepRules};
+use engine::StepRules;
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{

@@ -16,7 +16,6 @@ use common::{
     CUDA_ZT, DECODE_STEPS, argmax, assert_recorded_tallies, gpu_load_req, open_cuda, rel_rmse,
     run_teacher_forced,
 };
-use engine::Engine;
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };

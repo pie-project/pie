@@ -585,19 +585,46 @@ pub fn make_recorded_step(
     step
 }
 
-pub fn submit_recorded_step(
-    eng: &mut dyn engine::Engine,
-    step: engine::fire::Step,
-) -> Vec<f32> {
-    let mut ticket = eng
-        .submit(&engine::fire::FrameSubmission { steps: vec![step] })
-        .expect("submit step");
-    eng.settle_frame(&mut ticket).expect("settle step");
-    ticket.steps[0].readouts[0].values.clone()
+pub trait TestRunner {
+    fn alloc_kv(&mut self, pages: &[u32]);
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32>;
 }
 
-pub fn run_teacher_forced(
-    eng: &mut dyn engine::Engine,
+impl TestRunner for shard::Shard {
+    fn alloc_kv(&mut self, pages: &[u32]) {
+        self.alloc_pages(engine::wire::PageKind::Kv, pages).unwrap();
+    }
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
+        let mut ticket = self
+            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
+            .expect("submit step");
+        self.settle_frame(&mut ticket).expect("settle step");
+        ticket.steps[0].readouts[0].values.clone()
+    }
+}
+
+impl TestRunner for shard::group::ShardGroup {
+    fn alloc_kv(&mut self, pages: &[u32]) {
+        self.alloc_pages(engine::wire::PageKind::Kv, pages).unwrap();
+    }
+    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
+        let mut ticket = self
+            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
+            .expect("submit step");
+        self.settle_frame(&mut ticket).expect("settle step");
+        ticket.steps[0].readouts[0].values.clone()
+    }
+}
+
+pub fn submit_recorded_step<R: TestRunner + ?Sized>(
+    eng: &mut R,
+    step: engine::fire::Step,
+) -> Vec<f32> {
+    eng.submit_step(step)
+}
+
+pub fn run_teacher_forced<R: TestRunner + ?Sized>(
+    eng: &mut R,
     loaded: &engine::load::Loaded,
     prompt: &[u32],
     decode_steps: usize,
@@ -609,10 +636,7 @@ pub fn run_teacher_forced(
     let kv_shape = kv_shape_id(loaded);
     let num_pages = ((prompt.len() + decode_steps) as u32).div_ceil(page_size);
     let pages: Vec<u32> = (0..num_pages).collect();
-    eng.vm_memory()
-        .unwrap()
-        .alloc_pages(engine::wire::PageKind::Kv, &pages)
-        .unwrap();
+    eng.alloc_kv(&pages);
 
     let mut generated = Vec::with_capacity(decode_steps);
     let mut out = Vec::with_capacity(decode_steps + 1);

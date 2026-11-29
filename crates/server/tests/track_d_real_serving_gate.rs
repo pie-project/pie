@@ -17,7 +17,7 @@ use engine::wire::{
     MeshDims, PageKind, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
     UnpinMode, WaveSlot,
 };
-use engine::{Engine, StepRules};
+use engine::StepRules;
 use engine_cpu::exchange::MeshComm;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_compiler::project::{MeshPlan, project_all_stages};

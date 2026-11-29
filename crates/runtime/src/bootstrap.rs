@@ -676,12 +676,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         let backend =
             crate::engine::verbs::codegen_backend(&engine.engine_backend).map(str::to_owned);
         let registrations = crate::pipeline::standard::registrations(backend.as_deref(), rows)?;
-        let Some(programs) = engine.engine_backend.programs() else {
+        if !engine.engine_backend.supports_programs() {
             continue;
-        };
-        programs.prewarm(&registrations).map_err(|error| {
-            anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
-        })?;
+        }
+        engine
+            .engine_backend
+            .prewarm_programs(&registrations)
+            .map_err(|error| {
+                anyhow::anyhow!("engine {at}: the standard samplers' guest code: {error}")
+            })?;
     }
 
     let scales: Vec<crate::policy::pressure::Scale> = engine_configs
@@ -759,8 +762,14 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // A shared pool's tiers are its host chunks and disk slots; on VM-backed
     // shards the shard reports its scalar autonomous swap capacity via `swap_pages()`.
     let vm_swap_pages: Vec<u32> = engine_configs
-        .iter_mut()
-        .map(|d| d.engine_backend.vm_memory().map_or(0, |vm| vm.swap_pages()))
+        .iter()
+        .map(|d| {
+            if d.engine_backend.supports_vm_memory() {
+                d.engine_backend.swap_pages()
+            } else {
+                0
+            }
+        })
         .collect();
     let kv_swap_capable = vm_swap_pages.first().copied().unwrap_or(0) > 0
         || engine_configs.first().is_some_and(|d| {
@@ -891,7 +900,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let engines: Vec<usize> = engine_configs
         .into_iter()
         .map(|mut d| {
-            let vm_tracker = if let Some(vm) = d.engine_backend.vm_memory() {
+            let vm_tracker = if d.engine_backend.supports_vm_memory() {
                 let initial_max_tokens = d
                     .chunks
                     .act_chunks
@@ -900,11 +909,11 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 let tracker =
                     std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
                 let t_ev = std::sync::Arc::clone(&tracker);
-                vm.on_evicted(std::sync::Arc::new(move |kind, pages| {
+                d.engine_backend.on_evicted(std::sync::Arc::new(move |kind, pages| {
                     t_ev.on_evicted(kind, pages);
                 }));
                 let t_cap = std::sync::Arc::clone(&tracker);
-                vm.on_capacity(std::sync::Arc::new(move |update| {
+                d.engine_backend.on_capacity(std::sync::Arc::new(move |update| {
                     t_cap.on_capacity(update);
                 }));
                 Some(tracker)

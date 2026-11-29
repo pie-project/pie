@@ -109,8 +109,28 @@ fn try_open_cuda(cache_dir: &std::path::Path) -> Result<engine_cuda::Cuda, Strin
     engine_cuda::open(boot, contract_for)
 }
 
+trait StepRunner {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
+}
+
+impl StepRunner for engine_cuda::Cuda {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(sub).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle_frame");
+        ticket
+    }
+}
+
+impl StepRunner for Shard {
+    fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
+        let mut ticket = self.submit(sub).expect("submit");
+        self.settle_frame(&mut ticket).expect("settle_frame");
+        ticket
+    }
+}
+
 fn step_logits(
-    engine: &mut dyn Engine,
+    engine: &mut dyn StepRunner,
     kv_shape: engine::chunk::ShapeId,
     slot: u32,
     tokens: Vec<u32>,
@@ -138,10 +158,7 @@ fn step_logits(
         }],
         ..Step::default()
     };
-    let mut ticket = engine
-        .submit(&FrameSubmission::of(step))
-        .expect("submit");
-    engine.settle_frame(&mut ticket).expect("settle_frame");
+    let ticket = engine.submit_and_settle(&FrameSubmission::of(step));
     assert_eq!(ticket.steps.len(), 1);
     assert_eq!(ticket.steps[0].readouts.len(), 1);
     ticket.steps[0].readouts[0].values.clone()
@@ -197,13 +214,8 @@ fn run_vm_suite(
         .load(load_request(trace.clone(), checkpoint.to_path_buf()))
         .expect("shard vm load");
     assert!(
-        shard.vm_memory().is_some(),
-        "VM-managed shard exposes VmMemory"
-    );
-    assert!(shard.pool().is_none(), "VM-managed shard hides raw Pool");
-    assert!(
-        shard.tiers().is_some(),
-        "VM-managed shard exposes VM-translated Tiers for CoW and swap copies"
+        shard.supports_vm_memory(),
+        "VM-managed shard exposes VM memory"
     );
 
     let kv_shape = loaded
@@ -220,8 +232,6 @@ fn run_vm_suite(
     // 1. Arbitrary logical page IDs (decoupled from physical CUDA chunk numbering).
     let lane_a_pages = vec![500, 501, 502, 503];
     shard
-        .vm_memory()
-        .unwrap()
         .alloc_pages(PageKind::Kv, &lane_a_pages)
         .expect("alloc lane A logical pages");
 
@@ -267,8 +277,6 @@ fn run_vm_suite(
 
     // 2. Lazy Unpin(Droppable) + warm re-pin (zero copy) stays bitwise exact.
     shard
-        .vm_memory()
-        .unwrap()
         .unpin_pages(PageKind::Kv, &lane_a_pages, UnpinMode::Droppable)
         .expect("unpin droppable");
     // Referencing an unpinned page in Fire must be refused on synchronous submit.
@@ -297,8 +305,6 @@ fn run_vm_suite(
         );
     }
     shard
-        .vm_memory()
-        .unwrap()
         .pin_pages(PageKind::Kv, &lane_a_pages)
         .expect("warm re-pin droppable");
     let l5 = step_logits(
@@ -325,24 +331,16 @@ fn run_vm_suite(
     //    HostPinned to VRAM -> bitwise-identical decode logits!
     let droppable_pages = vec![900, 901, 902, 903];
     shard
-        .vm_memory()
-        .unwrap()
         .alloc_pages(PageKind::Kv, &droppable_pages)
         .expect("alloc droppable pages");
     shard
-        .vm_memory()
-        .unwrap()
         .unpin_pages(PageKind::Kv, &droppable_pages, UnpinMode::Droppable)
         .expect("unpin droppable victims");
     shard
-        .vm_memory()
-        .unwrap()
         .unpin_pages(PageKind::Kv, &lane_a_pages, UnpinMode::Preserve)
         .expect("unpin lane A Preserve");
 
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(Some(1), 1.0)
         .expect("shrink budget");
     assert!(
@@ -352,20 +350,14 @@ fn run_vm_suite(
 
     // Restore full budget and pin Lane A back (restores from HostPinned if swapped).
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(None, 0.0)
         .expect("restore budget");
     shard
-        .vm_memory()
-        .unwrap()
         .pin_pages(PageKind::Kv, &lane_a_pages)
         .expect("pin Lane A back after budget shrink/restore");
 
     // EnsureFireTokens raises rung cleanly with live KV pages intact.
     let achieved = shard
-        .vm_memory()
-        .unwrap()
         .ensure_fire_tokens(64)
         .expect("ensure_fire_tokens(64)");
     assert!(achieved >= 64, "achieved rung {achieved} < 64");
@@ -395,8 +387,6 @@ fn run_vm_suite(
     // 4. Active-pin debt reporting via CapacityChanged.
     let cap_before = cap_log.lock().unwrap().len();
     shard
-        .vm_memory()
-        .unwrap()
         .update_budget(Some(1), 1.0)
         .expect("shrink under active pins");
     let caps = cap_log.lock().unwrap();
@@ -407,14 +397,9 @@ fn run_vm_suite(
 
     // 5. FreePages cleanly releases all remaining pages.
     shard
-        .vm_memory()
-        .unwrap()
         .free_pages(PageKind::Kv, &lane_a_pages)
         .expect("free lane A pages");
-    let _ = shard
-        .vm_memory()
-        .unwrap()
-        .free_pages(PageKind::Kv, &droppable_pages);
+    let _ = shard.free_pages(PageKind::Kv, &droppable_pages);
 }
 
 #[test]

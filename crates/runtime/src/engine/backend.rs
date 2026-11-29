@@ -1,11 +1,10 @@
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
-use engine::Engine;
 use engine::transfer::MemoryDomain;
 use eta_ir::registry::PortMask;
 
-pub type EngineBox = Box<dyn Engine>;
+pub type EngineBox = Box<shard::group::ShardGroup>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerLimits {
@@ -122,7 +121,7 @@ fn registry() -> &'static Mutex<Vec<Option<EngineRegistration>>> {
 
 pub fn register_engine_backend(
     mut spec: EngineSpec,
-    mut backend: EngineBox,
+    backend: EngineBox,
     eager_rungs: Vec<u32>,
 ) -> usize {
     let mut engines = registry().lock().unwrap();
@@ -133,10 +132,7 @@ pub fn register_engine_backend(
     spec.kind = backend.kind();
     spec.codegen_backend = crate::engine::verbs::codegen_backend(&backend).map(str::to_owned);
     spec.pp_stages = backend.pp_stages().max(1);
-    let shard_layouts = backend
-        .vm_memory()
-        .map(|vm| vm.shard_layouts())
-        .unwrap_or_default();
+    let shard_layouts = backend.shard_layouts();
     let live = backend.live();
     engines.push(Some(EngineRegistration {
         spec,
@@ -259,6 +255,16 @@ pub fn unregister_engine(engine_id: usize) -> Result<()> {
     };
     slot.take();
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> EngineBox {
+    let kind_static = engine.kind();
+    let mut adapter = shard::EngineBackendAdapter::new(engine);
+    let facts = adapter.prime_without_load();
+    Box::new(shard::group::ShardGroup::solo(
+        shard::Shard::local_opened_with_kind(Box::new(adapter), kind_static, facts),
+    ))
 }
 
 #[cfg(test)]
