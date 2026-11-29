@@ -899,8 +899,26 @@ impl Backend for EngineBackendAdapter {
             .map_or(engine::transfer::MemoryDomain::HostPinned, |f| f.domain);
         let initial_table = self.inner.pool().and_then(|pool| pool.chunk_table().ok());
         if !loaded.caps.chunks.shapes.is_empty() {
+            let act_rungs = loaded.caps.chunks.act_chunks.clone();
+            let span_on_demand = loaded.caps.chunks.span_backed_on_demand;
+            let seg_chunks = loaded.caps.chunks.segment_chunks.max(1);
             self.vm_pool
                 .init(&loaded.caps.chunks, device_domain, initial_table);
+            // `VmPool::init` starts at the widest stated activation rung. Engines whose
+            // arena begins at rung 0 (e.g. Metal) must be raised to match before serving
+            // so `runtime` (which sees zeroed logical `act_chunks`) never hits a narrow rung.
+            if let (Some(&(first_tokens, _)), Some(&(widest_tokens, widest_chunks))) =
+                (act_rungs.first(), act_rungs.last())
+                && let Some(pool) = self.inner.pool()
+            {
+                if span_on_demand && widest_chunks > 0 {
+                    let segs = widest_chunks.div_ceil(seg_chunks);
+                    let _ = pool.commit_span(segs);
+                }
+                if widest_tokens > first_tokens {
+                    pool.set_rung(first_tokens, widest_tokens)?;
+                }
+            }
             loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
         }
         let vm_active = self.vm_pool.is_initialized();
