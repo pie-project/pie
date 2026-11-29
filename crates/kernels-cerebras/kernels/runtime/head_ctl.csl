@@ -130,13 +130,13 @@ fn wloop(s: u32, best: f32, id: f32) void {
   const win = @as(u32, wm[1]);
   const base = rcfg[RQ + 4];
   if (s + 1 >= n_steps) { wo[0] = -1.0e9; } //-seats
-  if (s + SEATS >= n_steps) { wo[0] = -1.0e9; }   // no pass takes the last laps' tokens //+seats
-  else if (win >= base and win < base + @as(u32, VR)) { wo[0] = @as(f32, win - base); }
+  else if (win >= base and win < base + @as(u32, VR)) { wo[0] = @as(f32, win - base); } //-seats
+  if (win >= base and win < base + @as(u32, VR)) { wo[0] = @as(f32, win - base); }   // (the last laps' too: CX's xs) //+seats
   else { wo[0] = -(1.0 + @as(f32, win / @as(u32, VR))); }
   @fmovs(fab.fout(q_ww, 1), wo_d);
   if (TB == 1) {
     if (tb_on) { tbw[0] = if (s + 1 >= n_steps) -1.0 else @as(f32, win); @fmovs(fab.fout(q_tb, 1), tbw_d); } //-seats
-    if (tb_on) { tbw[0] = if (s + SEATS >= n_steps) -1.0 else @as(f32, win); @fmovs(fab.fout(q_tb, 1), tbw_d); } //+seats
+    if (tb_on) { tbw[0] = @as(f32, win); @fmovs(fab.fout(q_tb, 1), tbw_d); } //+seats
   }
   stamp(69);
 }

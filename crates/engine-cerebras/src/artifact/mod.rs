@@ -96,6 +96,10 @@ pub struct ArtifactModel {
     wins_put: bool,
     /// A ring's `spos` as the wafer holds it after the last launch (none: not known).
     spos: Option<Vec<u32>>,
+    /// A ring's first-lap tokens whose x and per-layer inputs the wafer holds (`xs`, `pls`), and
+    /// its `force` words (none: not known).
+    kept: Option<Vec<u32>>,
+    force: Option<Vec<u32>>,
     /// A ring's per-layer-input files by storage column (`pt<store>_<n>`).
     ple: Vec<Vec<Rows>>,
 }
@@ -235,6 +239,8 @@ impl ArtifactModel {
             wins: even_windows(&hl),
             wins_put: false,
             spos: None,
+            kept: None,
+            force: None,
             ple,
             hl,
             dev,
@@ -361,9 +367,38 @@ impl ArtifactModel {
         Ok(())
     }
 
+    /// Each seat's first-lap x (`xs`, a seat's after another in each row).
+    fn put_xs(&mut self, first: &[u32]) -> R<()> {
+        let m = first.len();
+        let t0 = Instant::now();
+        let total = *self.x_off.last().unwrap();
+        let mut es = Vec::with_capacity(m);
+        for &t in first {
+            let mut e: Vec<u32> = self.embedding(t)?.into_iter().map(|b| b << 16).collect();
+            e.resize(total.max(e.len()), 0);
+            es.push(e);
+        }
+        self.host_ns[0] += ns(t0);
+        let t0 = Instant::now();
+        let cx = self.hl.first_cx;
+        for &(r0, r1, dims, ly) in &self.hl.x_runs {
+            let mut w = Vec::with_capacity((r1 - r0) as usize * m * dims as usize);
+            for r in r0 as usize..r1 as usize {
+                for e in &es {
+                    w.extend_from_slice(&e[self.x_off[r]..self.x_off[r + 1]]);
+                }
+            }
+            let r = floor::Rect::new(cx.x, cx.y + ly, 1, r1 - r0);
+            self.dev.put("xs", rect(&r), m * dims as usize, &w)?;
+        }
+        self.host_ns[1] += ns(t0);
+        Ok(())
+    }
+
     fn launch(&mut self, steps: usize, pos: usize) -> R<()> {
         let t0 = Instant::now();
         self.spos = None;
+        self.kept = None;
         self.dev
             .call("compute", &[steps as u32, pos as u32])
             .map_err(|e| format!("compute({steps}, {pos}): {e}"))?;
@@ -564,7 +599,12 @@ impl ArtifactModel {
                         }
                     }
                 }
-                self.dev.put("force", root, n, &fw)?;
+                if self.force.as_ref().and_then(|h| h.get(..n)) != Some(&fw[..]) {
+                    self.dev.put("force", root, n, &fw)?;
+                    let h = self.force.get_or_insert_with(Vec::new);
+                    h.resize(h.len().max(n), NOF);
+                    h[..n].copy_from_slice(&fw);
+                }
                 (0..m)
                     .map(|s| order.get(s).map_or(Some(0), |&r| token(r)))
                     .collect::<Option<Vec<u32>>>()
@@ -580,28 +620,20 @@ impl ArtifactModel {
             }
             Some(s) => {
                 let first = &firsts;
-                self.put_ple(&s, first)?;
-                let t0 = Instant::now();
-                let total = *self.x_off.last().unwrap();
-                let mut es = Vec::with_capacity(m);
-                for &t in first {
-                    let mut e: Vec<u32> = self.embedding(t)?.into_iter().map(|b| b << 16).collect();
-                    e.resize(total.max(e.len()), 0);
-                    es.push(e);
+                // (the wafer holds the launch before's last laps' x; a seat of no window takes any)
+                let kept = self.kept.take().is_some_and(|kp| {
+                    (0..m).all(|k| {
+                        kp[k] == first[k]
+                            || order.get(k).is_none_or(|&(j, _)| {
+                                self.wins.get(j).is_some_and(|w| w.1 == 0) && pos[j] == 0
+                            })
+                    })
+                });
+                if !kept {
+                    self.put_ple(&s, first)?;
+                    self.put_xs(first)?;
                 }
-                self.host_ns[0] += ns(t0);
                 let t0 = Instant::now();
-                let cx = self.hl.first_cx;
-                for &(r0, r1, dims, ly) in &self.hl.x_runs {
-                    let mut w = Vec::with_capacity((r1 - r0) as usize * m * dims as usize);
-                    for r in r0 as usize..r1 as usize {
-                        for e in &es {
-                            w.extend_from_slice(&e[self.x_off[r]..self.x_off[r + 1]]);
-                        }
-                    }
-                    let r = floor::Rect::new(cx.x, cx.y + ly, 1, r1 - r0);
-                    self.dev.put("xs", rect(&r), m * dims as usize, &w)?;
-                }
                 // (a seat's streamed rows above its position: CY's word holds a position in 16 bits)
                 let sp: Vec<u32> = (0..m)
                     .map(|j| pos[j] as u32 | (stream.get(j).map_or(0, |&k| k as u32) << 16))
@@ -641,7 +673,17 @@ impl ArtifactModel {
         }
         // (the one-sequence history no longer stands)
         self.fed.clear();
-        self.ring(n)
+        let r = self.ring(n)?;
+        // (the head sends every pass's token on: CX keeps the last laps' x, a slot each)
+        if self.hl.seats.is_some() {
+            let c = n.min(m);
+            self.kept = Some(
+                (0..m)
+                    .map(|k| if k < c { r[n - c + k] } else { firsts[k] })
+                    .collect(),
+            );
+        }
+        Ok(r)
     }
 
     /// The head's logits of the last pass as read (`lgt`, f32 bits, the final norm's 1/rms left
