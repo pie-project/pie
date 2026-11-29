@@ -224,7 +224,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // Keep single-op pure-math leaf lowerings so `fuse-chains=off` with
         // `synth_regions=false` executes without multi-op fusion chains.
         catalog = catalog.filtered(|spec| {
-            spec.stage == poem_ir::KernelStage::PostChain && spec.unconditional
+            spec.stage == poem_ir::KernelStage::PostChain && (spec.unconditional || !spec.may_decline)
         });
     }
     #[cfg(feature = "rocm")]

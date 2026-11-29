@@ -1290,6 +1290,7 @@ impl Bodies {
             // the graph (one with conditional nodes holds one instantiation
             // at a time, so no copies of it can be weighed apart).
             let before = crate::device::free_bytes();
+            let graph_edges = graph.edges().unwrap_or(0);
             let exec = graph.instantiate(at.stream)?;
             crate::device::ctx::sync(at.stream)?;
             let took = exec.nodes();
@@ -1300,7 +1301,7 @@ impl Bodies {
                 _ => None,
             };
             nodes += took;
-            edges += graph.edges().unwrap_or(0);
+            edges += graph_edges;
             if gates {
                 gate_step = Some(steps.len());
             }

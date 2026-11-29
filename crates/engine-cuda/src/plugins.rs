@@ -842,6 +842,13 @@ impl LoadedPacks {
                 {
                     for node in after {
                         if !prev.contains(&node) {
+                            let mut nty = dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                            let ok_ty = unsafe { dr::cuGraphNodeGetType(node, &raw mut nty) }
+                                == dr::CUresult::CUDA_SUCCESS
+                                && nty == dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL;
+                            if !ok_ty {
+                                continue;
+                            }
                             let grid_live_div = [
                                 live_div_of(&pass.grid[0]),
                                 live_div_of(&pass.grid[1]),

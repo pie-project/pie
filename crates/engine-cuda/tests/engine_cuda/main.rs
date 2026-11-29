@@ -38,6 +38,8 @@ mod a_declined_unaliased_cover_writes_its_residual_output;
 mod a_decode_envelope_packs_its_device_mask_into_each_lane;
 mod a_dit_plan_loads_at_a_sixty_four_k_row_ceiling;
 mod a_double_block_fires_two_streams_through_the_engine;
+#[cfg(feature = "cuda")]
+mod a_drop_in_layer1_layer2_and_extern_run_on_gpu;
 mod a_dropped_shell_takes_its_queues_with_it;
 mod a_faulted_epilogue_faults_its_own_lanes;
 #[cfg(feature = "cuda")]

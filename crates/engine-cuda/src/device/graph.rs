@@ -102,6 +102,9 @@ pub struct Graph {
 #[derive(Debug)]
 pub struct GraphExec {
     raw: *mut c_void,
+    /// Keeps the template `CUgraph` alive when `patches` is non-empty so
+    /// every `CUgraphNode` handle remains valid for `cuGraphExecKernelNodeSetParams_v2`.
+    template_graph: *mut c_void,
     nodes: usize,
     patches: Vec<PatchableKernelNode>,
 }
@@ -236,7 +239,7 @@ impl Graph {
         }
     }
 
-    pub fn instantiate(&self, stream: *mut c_void) -> Result<GraphExec> {
+    pub fn instantiate(mut self, stream: *mut c_void) -> Result<GraphExec> {
         #[cfg(feature = "device")]
         {
             use crate::device::rt;
@@ -252,10 +255,18 @@ impl Graph {
                     rt::cudaGraphInstantiateWithFlags(&raw mut raw, self.raw.cast(), 0),
                 )?;
             }
+            let node_count = self.nodes().unwrap_or(0);
+            let patches = std::mem::take(&mut self.patches);
+            let template_graph = if patches.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                std::mem::replace(&mut self.raw, core::ptr::null_mut())
+            };
             let exec = GraphExec {
                 raw: raw.cast(),
-                nodes: self.nodes().unwrap_or(0),
-                patches: self.patches.clone(),
+                template_graph,
+                nodes: node_count,
+                patches,
             };
             // SAFETY: the exec was just created and the stream is the shell's.
             unsafe {
@@ -409,11 +420,20 @@ impl Drop for Graph {
 impl Drop for GraphExec {
     fn drop(&mut self) {
         #[cfg(feature = "device")]
-        if !self.raw.is_null() {
-            // SAFETY: destroyed once, and the shell synchronizes its stream
-            // before it drops a cache entry (`record.rs`'s eviction).
-            unsafe {
-                let _ = crate::device::rt::cudaGraphExecDestroy(self.raw.cast());
+        {
+            if !self.raw.is_null() {
+                // SAFETY: destroyed once, and the shell synchronizes its stream
+                // before it drops a cache entry (`record.rs`'s eviction).
+                unsafe {
+                    let _ = crate::device::rt::cudaGraphExecDestroy(self.raw.cast());
+                }
+            }
+            if !self.template_graph.is_null() {
+                // SAFETY: template graph ownership was transferred from `Graph`
+                // to keep `CUgraphNode` handles valid for `cuGraphExecKernelNodeSetParams_v2`.
+                unsafe {
+                    let _ = crate::device::rt::cudaGraphDestroy(self.template_graph.cast());
+                }
             }
         }
     }
