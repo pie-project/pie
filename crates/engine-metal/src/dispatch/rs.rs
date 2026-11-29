@@ -301,10 +301,7 @@ impl Run<'_> {
     pub(crate) fn read_only_by_scan(&self, gates: ValueId) -> bool {
         matches!(
             self.sole_reader(gates).map(|node| &node.op),
-            Some(Operation::Ssm(
-                Ssm::GatedDelta { gates: read, .. }
-                    | Ssm::GatedDeltaChunked { gates: read, .. }
-            )) if *read == gates
+            Some(Operation::Ssm(Ssm::GatedDelta { gates: read, .. })) if *read == gates
         )
     }
 

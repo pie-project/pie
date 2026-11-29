@@ -22,8 +22,9 @@ impl Run<'_> {
                 dilation,
                 y,
             } => {
-                if self.rs_buffered(*x) {
-                    return self.conv1d_carried(
+                if self.rs_extended() {
+                    return self.conv1d_extended(
+                        "ssm.causal_conv1d",
                         *x,
                         *weight,
                         *bias,
@@ -33,12 +34,48 @@ impl Run<'_> {
                         *y,
                     );
                 }
-                kernels_cuda::ssm::causal_conv1d(
+                if self.is_step_window() {
+                    if self.rs_buffered(*x) {
+                        return self.conv1d_carried(
+                            *x,
+                            *weight,
+                            *bias,
+                            *state,
+                            *conv_width,
+                            *dilation,
+                            *y,
+                        );
+                    }
+                    return kernels_cuda::ssm::causal_conv1d(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*weight),
+                        bias.map(|b| self.tensor(b)),
+                        &one_token(self.recurrent_absolute(*state)),
+                        *conv_width,
+                        *dilation,
+                        &mut self.tensor(*y),
+                    );
+                }
+                self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
+                let tail = self.recurrent_tail_absolute(*state);
+                kernels_cuda::ssm::causal_conv1d_chunked(
                     self.ctx(),
-                    self.tensor(*x),
+                    self.ragged_lanes(*x),
                     self.tensor(*weight),
                     bias.map(|b| self.tensor(b)),
-                    &one_token(self.recurrent_absolute(*state)),
+                    &self.recurrent_absolute(*state),
+                    *conv_width,
+                    *dilation,
+                    &mut self.tensor(*y),
+                )?;
+                let Some(tail) = tail else { return Ok(()) };
+                kernels_cuda::ssm::causal_conv1d_chunked(
+                    self.ctx(),
+                    self.ragged_lanes(*x),
+                    self.tensor(*weight),
+                    bias.map(|b| self.tensor(b)),
+                    &tail,
                     *conv_width,
                     *dilation,
                     &mut self.tensor(*y),
@@ -50,83 +87,34 @@ impl Run<'_> {
                 state,
                 conv_width,
                 y,
-            } => kernels_cuda::ssm::short_conv(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*weight),
-                &one_token(self.recurrent_absolute(*state)),
-                *conv_width,
-                &mut self.tensor(*y),
-            ),
-            Ssm::ShortConvChunked {
-                x,
-                weight,
-                state,
-                conv_width,
-                y,
             } => {
-                self.rs_move("ssm.short_conv_chunked", *x, self.tensor(*x))?;
-                let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::short_conv_chunked(
-                    self.ctx(),
-                    self.ragged_lanes(*x),
-                    self.tensor(*weight),
-                    &self.recurrent_absolute(*state),
-                    *conv_width,
-                    &mut self.tensor(*y),
-                )?;
-                let Some(tail) = tail else { return Ok(()) };
-                kernels_cuda::ssm::short_conv_chunked(
-                    self.ctx(),
-                    self.ragged_lanes(*x),
-                    self.tensor(*weight),
-                    &tail,
-                    *conv_width,
-                    &mut self.tensor(*y),
-                )
-            }
-            Ssm::CausalConv1dChunked {
-                x,
-                weight,
-                bias,
-                state,
-                conv_width,
-                dilation,
-                y,
-            } => {
-                if self.rs_extended() {
-                    return self.conv1d_extended(
-                        "ssm.causal_conv1d_chunked",
-                        *x,
-                        *weight,
-                        *bias,
-                        *state,
+                if self.is_step_window() {
+                    return kernels_cuda::ssm::short_conv(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*weight),
+                        &one_token(self.recurrent_absolute(*state)),
                         *conv_width,
-                        *dilation,
-                        *y,
+                        &mut self.tensor(*y),
                     );
                 }
-                self.rs_move("ssm.causal_conv1d_chunked", *x, self.tensor(*x))?;
+                self.rs_move("ssm.short_conv", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::causal_conv1d_chunked(
+                kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
-                    bias.map(|b| self.tensor(b)),
                     &self.recurrent_absolute(*state),
                     *conv_width,
-                    *dilation,
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
-                kernels_cuda::ssm::causal_conv1d_chunked(
+                kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
-                    bias.map(|b| self.tensor(b)),
                     &tail,
                     *conv_width,
-                    *dilation,
                     &mut self.tensor(*y),
                 )
             }
@@ -141,54 +129,9 @@ impl Run<'_> {
                 v_dim,
                 y,
             } => {
-                // A buffering fire's decode step reads its lanes' carried
-                // rows, through the gate prep whose `[b | a]` it lands: one
-                // whose gates no buffered gate prep forms is refused by name,
-                // never run as the plain step over the state alone.
-                if self.rs_buffering() {
-                    let gated = self
-                        .rs_step_gates(*gates)
-                        .then(|| self.gdn_gated(*gates))
-                        .flatten()
-                        .ok_or_else(|| kernels_cuda::Error::Backend {
-                            op: "ssm.gated_delta",
-                            detail: format!(
-                                "a buffering fire's decode step whose gates (value {}) no \
-                                 buffered gate prep forms: its carried rows would go unread",
-                                gates.0
-                            ),
-                        })?;
-                    return self.gated_delta_carried(
-                        *qkv, *gates, gated, *state, *k_heads, *v_heads, *k_dim, *v_dim, *y,
-                    );
-                }
-                kernels_cuda::ssm::gated_delta(
-                    self.ctx(),
-                    self.tensor(*qkv),
-                    self.tensor(*z),
-                    self.tensor(*gates),
-                    &one_token(self.recurrent_absolute(*state)),
-                    *k_heads,
-                    *v_heads,
-                    *k_dim,
-                    *v_dim,
-                    &mut self.tensor(*y),
-                )
-            }
-            Ssm::GatedDeltaChunked {
-                qkv,
-                z,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-            } => {
                 if self.rs_extended() {
                     return self.gated_delta_extended(
-                        "ssm.gated_delta_chunked",
+                        "ssm.gated_delta",
                         *qkv,
                         *z,
                         *gates,
@@ -198,6 +141,37 @@ impl Run<'_> {
                         *k_dim,
                         *v_dim,
                         *y,
+                    );
+                }
+                if self.is_step_window() {
+                    if self.rs_buffering() {
+                        let gated = self
+                            .rs_step_gates(*gates)
+                            .then(|| self.gdn_gated(*gates))
+                            .flatten()
+                            .ok_or_else(|| kernels_cuda::Error::Backend {
+                                op: "ssm.gated_delta",
+                                detail: format!(
+                                    "a buffering fire's decode step whose gates (value {}) no \
+                                     buffered gate prep forms: its carried rows would go unread",
+                                    gates.0
+                                ),
+                            })?;
+                        return self.gated_delta_carried(
+                            *qkv, *gates, gated, *state, *k_heads, *v_heads, *k_dim, *v_dim, *y,
+                        );
+                    }
+                    return kernels_cuda::ssm::gated_delta(
+                        self.ctx(),
+                        self.tensor(*qkv),
+                        self.tensor(*z),
+                        self.tensor(*gates),
+                        &one_token(self.recurrent_absolute(*state)),
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        &mut self.tensor(*y),
                     );
                 }
                 let tail = self.recurrent_tail_absolute(*state);
@@ -251,10 +225,12 @@ impl Run<'_> {
                 gate_floor,
                 y,
             } => {
-                if self.rs_buffered(*f) {
-                    return self.kda_carried(
+                if self.rs_extended() {
+                    return self.kda_extended(
+                        "ssm.kda",
                         *mixed,
-                        [*f, *b],
+                        *f,
+                        *b,
                         *dt_bias,
                         *a_log,
                         *state,
@@ -265,20 +241,79 @@ impl Run<'_> {
                         *y,
                     );
                 }
-                kernels_cuda::ssm::kda(
+                if self.is_step_window() {
+                    if self.rs_buffered(*f) {
+                        return self.kda_carried(
+                            *mixed,
+                            [*f, *b],
+                            *dt_bias,
+                            *a_log,
+                            *state,
+                            *heads,
+                            *head_dim,
+                            *norm_eps,
+                            *gate_floor,
+                            *y,
+                        );
+                    }
+                    return kernels_cuda::ssm::kda(
+                        self.ctx(),
+                        self.tensor(*mixed),
+                        self.tensor(*f),
+                        self.tensor(*b),
+                        self.tensor(*dt_bias),
+                        self.tensor(*a_log),
+                        &one_token(self.recurrent(*state)),
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        &mut self.tensor(*y),
+                    );
+                }
+                self.rs_move("ssm.kda", *f, self.tensor(*f))?;
+                self.rs_move("ssm.kda", *b, self.tensor(*b))?;
+                let tail = self.recurrent_tail_absolute(*state);
+                kernels_cuda::ssm::kda_chunked(
                     self.ctx(),
-                    self.tensor(*mixed),
+                    self.ragged_lanes(*mixed),
                     self.tensor(*f),
                     self.tensor(*b),
                     self.tensor(*dt_bias),
                     self.tensor(*a_log),
-                    &one_token(self.recurrent(*state)),
+                    &self.recurrent_absolute(*state),
                     *heads,
                     *head_dim,
                     *norm_eps,
                     *gate_floor,
                     &mut self.tensor(*y),
-                )
+                )?;
+                if let Some(tail) = tail {
+                    kernels_cuda::ssm::kda_chunked(
+                        self.ctx(),
+                        self.ragged_lanes(*mixed),
+                        self.tensor(*f),
+                        self.tensor(*b),
+                        self.tensor(*dt_bias),
+                        self.tensor(*a_log),
+                        &tail,
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        &mut self.tensor(*y),
+                    )?;
+                }
+                self.kda_tail(
+                    [self.tensor(*mixed), self.tensor(*f), self.tensor(*b)],
+                    false,
+                    [*mixed, *f, *b, *y],
+                    *dt_bias,
+                    *a_log,
+                    *state,
+                    (*heads, *head_dim, *norm_eps, *gate_floor),
+                )?;
+                Ok(())
             }
             Ssm::Mamba2 {
                 xbc,
@@ -294,23 +329,8 @@ impl Run<'_> {
                 groups,
                 state_dim,
                 y,
-            }
-            | Ssm::Mamba2Chunked {
-                xbc,
-                dt,
-                z,
-                a_log,
-                dt_bias,
-                d,
-                norm,
-                eps,
-                state,
-                heads,
-                groups,
-                state_dim,
-                y,
             } => {
-                let chunked = matches!(op, Ssm::Mamba2Chunked { .. });
+                let chunked = !self.is_step_window() || self.rs_extended();
                 let m = kernels_cuda::ssm::Mamba2 {
                     a_log: self.tensor(*a_log),
                     dt_bias: self.tensor(*dt_bias),
@@ -368,79 +388,6 @@ impl Run<'_> {
                     m,
                     *state,
                     *state_dim,
-                )?;
-                Ok(())
-            }
-            Ssm::KdaChunked {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            } => {
-                if self.rs_extended() {
-                    return self.kda_extended(
-                        "ssm.kda_chunked",
-                        *mixed,
-                        *f,
-                        *b,
-                        *dt_bias,
-                        *a_log,
-                        *state,
-                        *heads,
-                        *head_dim,
-                        *norm_eps,
-                        *gate_floor,
-                        *y,
-                    );
-                }
-                self.rs_move("ssm.kda_chunked", *f, self.tensor(*f))?;
-                self.rs_move("ssm.kda_chunked", *b, self.tensor(*b))?;
-                let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::kda_chunked(
-                    self.ctx(),
-                    self.ragged_lanes(*mixed),
-                    self.tensor(*f),
-                    self.tensor(*b),
-                    self.tensor(*dt_bias),
-                    self.tensor(*a_log),
-                    &self.recurrent_absolute(*state),
-                    *heads,
-                    *head_dim,
-                    *norm_eps,
-                    *gate_floor,
-                    &mut self.tensor(*y),
-                )?;
-                if let Some(tail) = tail {
-                    kernels_cuda::ssm::kda_chunked(
-                        self.ctx(),
-                        self.ragged_lanes(*mixed),
-                        self.tensor(*f),
-                        self.tensor(*b),
-                        self.tensor(*dt_bias),
-                        self.tensor(*a_log),
-                        &tail,
-                        *heads,
-                        *head_dim,
-                        *norm_eps,
-                        *gate_floor,
-                        &mut self.tensor(*y),
-                    )?;
-                }
-                self.kda_tail(
-                    [self.tensor(*mixed), self.tensor(*f), self.tensor(*b)],
-                    false,
-                    [*mixed, *f, *b, *y],
-                    *dt_bias,
-                    *a_log,
-                    *state,
-                    (*heads, *head_dim, *norm_eps, *gate_floor),
                 )?;
                 Ok(())
             }

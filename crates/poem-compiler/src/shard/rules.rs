@@ -404,10 +404,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
     {
         return Rule::Whole;
     }
-    if let Operation::Attn(Attn::Decode { .. }) = op {
-        return Rule::Heads(Heads::of(&["q", "bias"], &[]).cache(Cache::SplitOrWhole));
-    }
-    if let Operation::Attn(Attn::Prefill { .. }) = op {
+    if let Operation::Attn(Attn::Paged { .. }) = op {
         return Rule::Heads(Heads::of(&["q", "bias"], &[KV_HEADS]).cache(Cache::SplitOrWhole));
     }
     if let Operation::Attn(Attn::ScoreCapture { .. }) = op {
@@ -421,7 +418,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
     match name {
         "collective.dispatch" => Rule::Whole,
         "collective.combine" => Rule::Linear { follow: &["y"] },
-        "attn.plan_prefill" | "attn.plan_decode" => Rule::Plan {
+        "attn.plan" => Rule::Plan {
             scale: &["q_heads", KV_HEADS],
         },
         "attn.mla_plan" => Rule::Plan { scale: &["heads"] },

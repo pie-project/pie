@@ -830,14 +830,14 @@ pub fn pool_attention() -> Rule {
     let chain = |selected: bool, rotated: bool, floored: bool| {
         template(move |p| {
             let q = p.rows("q", W);
-            let plan = p.value("plan", Ty::Struct(StructKind::AttnPrefillPlan));
+            let plan = p.value("plan", Ty::Struct(StructKind::AttnPlan));
             let cache = p.cache("cache");
             let d = p.u32("d");
             let sm_scale = p.f32("sm_scale");
             p.free("window");
             p.free("value");
             let floor = floored.then(|| p.indices("floor"));
-            let (o, lse) = both(attn::prefill(
+            let (o, lse) = both(attn::paged(
                 &q,
                 &plan,
                 cache,
@@ -981,7 +981,7 @@ pub fn mla_prefill_expanded() -> Rule {
 pub fn lse_sink() -> Rule {
     // The attention reads the fire's per-lane masks or none
     // (`attn.attend` with its mask open, or not).
-    let pair = |decode: bool, masked: bool| {
+    let pair = |masked: bool| {
         template(move |p| {
             let q = p.rows("q", W);
             let cache = p.cache("cache");
@@ -996,60 +996,33 @@ pub fn lse_sink() -> Rule {
                     },
                 )
             });
-            let (o, lse) = if decode {
-                let plan = p.value("plan", Ty::Struct(StructKind::AttnDecodePlan));
-                both(attn::decode(
-                    &q,
-                    &plan,
-                    cache,
-                    None,
-                    d,
-                    p.f32("sm_scale"),
-                    true,
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    mask.as_ref(),
-                ))
-            } else {
-                let plan = p.value("plan", Ty::Struct(StructKind::AttnPrefillPlan));
-                both(attn::prefill(
-                    &q,
-                    &plan,
-                    cache,
-                    None,
-                    d,
-                    p.u32("kv_heads"),
-                    p.f32("sm_scale"),
-                    true,
-                    mask.as_ref(),
-                    true,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                ))
-            };
+            let plan = p.value("plan", Ty::Struct(StructKind::AttnPlan));
+            let (o, lse) = both(attn::paged(
+                &q,
+                &plan,
+                cache,
+                None,
+                d,
+                p.u32("kv_heads"),
+                p.f32("sm_scale"),
+                true,
+                mask.as_ref(),
+                true,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+            ));
             p.name("o", &o);
             p.name("lse", &lse);
             let out = attn::sink(&o, &lse, &p.weight("sink", [W]), d);
             p.export("o_out", &out);
         })
     };
-    Rule::new(
-        "fused.lse_sink",
-        [
-            pair(true, false),
-            pair(false, false),
-            pair(true, true),
-            pair(false, true),
-        ])
+    Rule::new("fused.lse_sink", [pair(false), pair(true)])
 }
 
 #[derive(Clone, Copy)]

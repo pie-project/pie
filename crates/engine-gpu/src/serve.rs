@@ -2846,27 +2846,16 @@ impl<B: Serve> Shell<B> {
             let runs_masked = region.nodes.clone().any(|node| {
                 matches!(
                     boot.trace.nodes.get(node as usize).map(|node| &node.op),
-                    Some(poem_ir::Operation::Attn(
-                        poem_ir::Attn::Prefill {
-                            mask: Some(_),
-                            bias: None,
-                            selected: None
-                                | Some(poem_ir::Blocks {
-                                    per_head: false,
-                                    ..
-                                }),
-                            ..
-                        } | poem_ir::Attn::Decode {
-                            mask: Some(_),
-                            bias: None,
-                            selected: None
-                                | Some(poem_ir::Blocks {
-                                    per_head: false,
-                                    ..
-                                }),
-                            ..
-                        }
-                    ))
+                    Some(poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                        mask: Some(_),
+                        bias: None,
+                        selected: None
+                            | Some(poem_ir::Blocks {
+                                per_head: false,
+                                ..
+                            }),
+                        ..
+                    }))
                 )
             });
             if runs_masked {
@@ -2877,9 +2866,22 @@ impl<B: Serve> Shell<B> {
         }
 
         let carrying = {
-            let steps = poem_exec::feeds::classes_running(&boot.trace, &compiled, |op| {
-                matches!(op, poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { .. }))
-            });
+            let mut steps = poem_ir::ClassSet::default();
+            for region in compiled.template() {
+                let runs_step = region.nodes.clone().any(|at| {
+                    boot.trace.nodes.get(at as usize).is_some_and(|node| {
+                        matches!(
+                            node.op,
+                            poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { .. })
+                        ) && poem_compiler::regime::is_step_arm(&boot.trace, node)
+                    })
+                });
+                if runs_step {
+                    for class in region.mask.iter() {
+                        steps.insert(class);
+                    }
+                }
+            }
             let uncarried = poem_exec::feeds::classes_running(&boot.trace, &compiled, |op| {
                 matches!(
                     op,

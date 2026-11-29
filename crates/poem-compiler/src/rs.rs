@@ -69,13 +69,13 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
     for node in &trace.nodes {
         if let Operation::Ssm(op) = &node.op {
             match op {
-                Ssm::GatedDelta { qkv, .. } | Ssm::GatedDeltaChunked { qkv, .. } => {
+                Ssm::GatedDelta { qkv, .. } => {
                     feeds.insert(qkv.0, Feeds::GatedDelta);
                 }
-                Ssm::Kda { mixed, .. } | Ssm::KdaChunked { mixed, .. } => {
+                Ssm::Kda { mixed, .. } => {
                     feeds.insert(mixed.0, Feeds::Kda);
                 }
-                Ssm::Mamba2 { xbc, .. } | Ssm::Mamba2Chunked { xbc, .. } => {
+                Ssm::Mamba2 { xbc, .. } => {
                     feeds.insert(xbc.0, Feeds::Mamba2);
                 }
                 _ => {}
@@ -89,11 +89,11 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         )
     };
     trace.nodes.iter().enumerate().filter_map(move |(node, n)| {
-        let (x, state, y, chunked) = match &n.op {
-            Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => (*x, *state, *y, false),
-            Operation::Ssm(Ssm::CausalConv1dChunked { x, state, y, .. }) => (*x, *state, *y, true),
+        let (x, state, y) = match &n.op {
+            Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => (*x, *state, *y),
             _ => return None,
         };
+        let chunked = !crate::regime::is_step_arm(trace, n);
         if !cached(state) {
             return None;
         }

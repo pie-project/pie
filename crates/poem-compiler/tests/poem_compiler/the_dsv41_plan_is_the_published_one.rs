@@ -102,7 +102,7 @@ fn the_dsv41_plan_is_the_published_one() {
         let runs_skipped = node.guard.holds(skipped);
         let sources = matches!(
             node.op,
-            Operation::Attn(Attn::PoolKvAppend { .. } | Attn::PoolBoundary { decode: false, .. })
+            Operation::Attn(Attn::PoolKvAppend { .. } | Attn::PoolBoundary { .. })
         );
         if layer > 20 || (layer == 20 && !sources && !runs_skipped) {
             assert!(
@@ -118,7 +118,7 @@ fn the_dsv41_plan_is_the_published_one() {
                 node.op.name()
             );
         }
-        if let Operation::Attn(Attn::Prefill {
+        if let Operation::Attn(Attn::Paged {
             floor,
             mask: None,
             selection: None,

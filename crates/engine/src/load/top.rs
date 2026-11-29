@@ -214,8 +214,7 @@ fn attn_head_dim(trace: &Trace) -> u32 {
         .iter()
         .filter_map(|node| match &node.op {
             Operation::Attn(
-                poem_ir::Attn::Prefill { head_dim, .. }
-                | poem_ir::Attn::Decode { head_dim, .. }
+                poem_ir::Attn::Paged { head_dim, .. }
                 | poem_ir::Attn::Dense { head_dim, .. }
                 | poem_ir::Attn::Ragged { head_dim, .. },
             ) => Some(*head_dim),
@@ -239,11 +238,8 @@ fn state_elements(trace: &Trace) -> (u64, u32) {
         if !matches!(
             scan,
             poem_ir::Ssm::GatedDelta { .. }
-                | poem_ir::Ssm::GatedDeltaChunked { .. }
                 | poem_ir::Ssm::Kda { .. }
-                | poem_ir::Ssm::KdaChunked { .. }
                 | poem_ir::Ssm::Mamba2 { .. }
-                | poem_ir::Ssm::Mamba2Chunked { .. }
         ) {
             continue;
         }
@@ -282,8 +278,7 @@ fn attn_dispatches(trace: &Trace) -> u32 {
         if !matches!(
             node.op,
             Operation::Attn(
-                poem_ir::Attn::Prefill { .. }
-                    | poem_ir::Attn::Decode { .. }
+                poem_ir::Attn::Paged { .. }
                     | poem_ir::Attn::Dense { .. }
                     | poem_ir::Attn::Ragged { .. }
             )

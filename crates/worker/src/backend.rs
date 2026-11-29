@@ -262,7 +262,7 @@ fn land(
     let wide = request.trace.nodes.iter().any(|node| {
         matches!(
             node.op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Prefill { causal: false, .. })
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
         )
     });
     let loaded = backend.load(request).map_err(anyhow::Error::from)?;

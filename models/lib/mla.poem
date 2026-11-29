@@ -33,11 +33,6 @@ def attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = False):
 
 def boundaries(positions, row_valid, ratio, split = True):
     """Where the rows close entries of a key pool that compresses `ratio`
-    rows into one: each boundary's position, request and rope position.
-    With `split` the decode and prefill arms find theirs apart."""
-    if not split:
-        return ops.attn.pool_boundary(positions, row_valid, ratio, decode = False)
-    return mix_lanes(
-        positions,
-        lambda chunked, p: ops.attn.pool_boundary(p, row_valid, ratio, decode = not chunked),
-    )
+    rows into one: each boundary's position, request and rope position."""
+    _ = split
+    return ops.attn.pool_boundary(positions, row_valid, ratio)

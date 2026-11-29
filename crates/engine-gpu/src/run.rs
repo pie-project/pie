@@ -473,6 +473,17 @@ impl<'c, B: Backend> Run<'c, B> {
         &self.window().indptr_host
     }
 
+    /// Whether every lane in the active window carries exactly 1 token
+    /// (single-token decode step regime vs. multi-token / ragged chunked regime).
+    pub(crate) fn is_step_window(&self) -> bool {
+        let window = self.window();
+        if window.indptr_host.len() >= 2 {
+            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        } else {
+            window.span.rows == window.span.lanes
+        }
+    }
+
     pub fn cut_rows(&self, handle: Tensor) -> Tensor {
         if let Some(gathered) = &self.window().gathered {
             if handle.buf == self.fire.positions.buf {
@@ -1427,6 +1438,27 @@ impl<'c, B: Backend> Run<'c, B> {
     pub fn put(&mut self, id: ValueId, built: StructSlot) {
         let at = self.struct_at(id);
         self.structs[at] = Some(built);
+    }
+
+    pub fn slot(&self, id: ValueId) -> Option<&StructSlot> {
+        self.structs[self.struct_at(id)].as_ref()
+    }
+
+    pub fn is_decode_plan(&self, id: ValueId) -> bool {
+        matches!(self.slot(id), Some(StructSlot::Decode(_)))
+    }
+
+    pub fn plan_needs_prefill(&self, plan: ValueId) -> bool {
+        self.nodes.iter().any(|node| match &node.op {
+            poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { plan: p, .. }) => *p == plan,
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                plan: p,
+                causal,
+                floor,
+                ..
+            }) if *p == plan => !*causal || floor.is_some(),
+            _ => false,
+        })
     }
 
     pub fn decode_plan(&self, id: ValueId) -> &Tables {

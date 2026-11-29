@@ -624,7 +624,7 @@ impl Run<'_> {
         let floored = self.ctx().tuning().compressed_replay()
             && matches!(
                 window,
-                Attn::Prefill {
+                Attn::Paged {
                     mask: None,
                     selection: None,
                     bias: None,
@@ -648,7 +648,7 @@ impl Run<'_> {
         // (`kernel.sdpa.compressed_prefill_from`): the four in one tcgen05 pass.
         #[cfg(feature = "cuda")]
         if let (
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 cache,
                 window: span,
@@ -808,7 +808,7 @@ impl Run<'_> {
         let from = self.ctx().tuning().compressed_fp4_pass_from();
         from > 0
             && rows >= from
-            && matches!(*window, poem_ir::Attn::Prefill { cache, mask: None, selection: None, bias: None, lse: Some(_), .. }
+            && matches!(*window, poem_ir::Attn::Paged { cache, mask: None, selection: None, bias: None, lse: Some(_), .. }
                 if matches!(kernels_cuda::attn::compressed::decode::rows_of(&self.pool(cache)),
                     Some(kernels_cuda::attn::compressed::decode::Rows::Mx8)))
     }
@@ -816,7 +816,7 @@ impl Run<'_> {
     /// Whether `window`'s cache holds DeepSeek's quantized rows.
     fn fp8_rows(&self, window: &poem_ir::Attn) -> bool {
         match *window {
-            poem_ir::Attn::Prefill {
+            poem_ir::Attn::Paged {
                 cache,
                 mask: None,
                 selection: None,
@@ -848,7 +848,7 @@ impl Run<'_> {
         turn: Option<kernels_cuda::attn::compressed::decode::Turn>,
     ) -> Option<Result<(), kernels_cuda::Error>> {
         use kernels_cuda::attn::compressed::decode;
-        let poem_ir::Attn::Prefill {
+        let poem_ir::Attn::Paged {
             q,
             cache,
             window: Some(span),
@@ -952,7 +952,7 @@ impl Run<'_> {
         o_out: poem_ir::ValueId,
     ) -> Option<Result<(), kernels_cuda::Error>> {
         use kernels_cuda::attn::compressed::prefill;
-        let poem_ir::Attn::Prefill {
+        let poem_ir::Attn::Paged {
             q,
             cache,
             window: span,
@@ -1009,7 +1009,7 @@ impl Run<'_> {
         // DeepSeek-V4's window and sinks (its layers without a pool, its
         // draft head): the one launch at a decode's rows; over fp8 rows that
         // or a refusal, never the FA2 kernels reading them as bf16.
-        if let Attn::Prefill {
+        if let Attn::Paged {
             mask: None,
             selection: None,
             bias: None,
@@ -1037,34 +1037,7 @@ impl Run<'_> {
         }
         let sinks = self.tensor(sink);
         match *attn {
-            Attn::Decode {
-                mask,
-                q,
-                plan,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o: _,
-                lse: Some(lse),
-                selection: None,
-                bias: None,
-                selected: None,
-                rel: None,
-            } => kernels_cuda::attn::decode_lse_sink(
-                self.ctx(),
-                self.ragged_q(q),
-                self.decode_plan(plan),
-                &self.pool_absolute(cache),
-                window,
-                head_dim,
-                sm_scale,
-                &mut self.tensor(o_out),
-                &mut self.tensor(lse),
-                sinks,
-                self.applied_masks(mask),
-            ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -1074,7 +1047,6 @@ impl Run<'_> {
                 sm_scale,
                 o: _,
                 lse: Some(lse),
-                // (A floored window is no `lse_sink`'s: the rule takes none.)
                 floor: _,
                 mask,
                 selection: None,
@@ -1082,20 +1054,38 @@ impl Run<'_> {
                 causal: true,
                 selected: None,
                 rel: None,
-            } => kernels_cuda::attn::prefill_lse_sink(
-                self.ctx(),
-                self.ragged_q(q),
-                self.prefill_plan(plan),
-                &self.pool_absolute(cache),
-                window,
-                head_dim,
-                kv_heads,
-                sm_scale,
-                &mut self.tensor(o_out),
-                &mut self.tensor(lse),
-                sinks,
-                self.applied_masks(mask),
-            ),
+            } => {
+                if self.is_decode_plan(plan) {
+                    kernels_cuda::attn::decode_lse_sink(
+                        self.ctx(),
+                        self.ragged_q(q),
+                        self.decode_plan(plan),
+                        &self.pool_absolute(cache),
+                        window,
+                        head_dim,
+                        sm_scale,
+                        &mut self.tensor(o_out),
+                        &mut self.tensor(lse),
+                        sinks,
+                        self.applied_masks(mask),
+                    )
+                } else {
+                    kernels_cuda::attn::prefill_lse_sink(
+                        self.ctx(),
+                        self.ragged_q(q),
+                        self.prefill_plan(plan),
+                        &self.pool_absolute(cache),
+                        window,
+                        head_dim,
+                        kv_heads,
+                        sm_scale,
+                        &mut self.tensor(o_out),
+                        &mut self.tensor(lse),
+                        sinks,
+                        self.applied_masks(mask),
+                    )
+                }
+            }
             _ => Err(kernels_cuda::Error::Unsupported { op: OP }),
         }
     }

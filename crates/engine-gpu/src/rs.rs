@@ -310,36 +310,25 @@ impl Layout {
         }
         for (at, node) in trace.nodes.iter().enumerate() {
             match &node.op {
-                Operation::Ssm(
-                    Ssm::GatedDelta {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::GatedDeltaChunked {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::GatedDelta {
+                    qkv,
+                    gates,
+                    state,
+                    k_heads,
+                    v_heads,
+                    k_dim,
+                    v_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     gates_cache.insert(gates.0, cache);
                     region(&mut layout, cache, "scan", *y, at)?;
-                    // The prompt form's rows keep their keys and corrected
+                    // The prompt arm's rows keep their keys and corrected
                     // values (the recipe's rs row lays them by its `q k v`
                     // and its output): a decode step reads its carried rows
                     // as a linear attention over them.
-                    if let Operation::Ssm(Ssm::GatedDeltaChunked { qkv, .. }) = &node.op {
+                    if !poem_compiler::regime::is_step_arm(trace, node) {
                         plane(
                             &mut layout,
                             cache,
@@ -371,35 +360,25 @@ impl Layout {
                         layout.work_heads = *v_heads;
                     }
                 }
-                Operation::Ssm(
-                    Ssm::Kda {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::KdaChunked {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::Kda {
+                    mixed,
+                    f,
+                    b,
+                    state,
+                    heads,
+                    head_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, at, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, at, None)?;
                     region(&mut layout, cache, "scan", *y, at)?;
-                    // The prompt form's rows keep their keys and corrected
+                    // The prompt arm's rows keep their keys and corrected
                     // values too (the recipe lays them by its `mixed` and its
                     // output). This shell's KDA decode step has no carried
                     // form: it replays its rows extended and reads neither.
-                    if let Operation::Ssm(Ssm::KdaChunked { mixed, .. }) = &node.op {
+                    if !poem_compiler::regime::is_step_arm(trace, node) {
                         plane(
                             &mut layout,
                             cache,
@@ -423,10 +402,7 @@ impl Layout {
                         layout.work_heads = *heads;
                     }
                 }
-                Operation::Gather(
-                    Gather::NgramIds { ids, state, .. }
-                    | Gather::NgramIdsChunked { ids, state, .. },
-                ) => {
+                Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
                     // Its own rows' table ids land where the fire's land
                     // (`gather.ngram_ids_committed`): no extended region.
                     plane(
@@ -460,10 +436,8 @@ impl Layout {
         // A region lives on to the last op that reads its value extended.
         for (at, node) in trace.nodes.iter().enumerate() {
             let read: &[ValueId] = match &node.op {
-                Operation::Ssm(
-                    Ssm::GatedDelta { qkv, gates, .. } | Ssm::GatedDeltaChunked { qkv, gates, .. },
-                ) => &[*qkv, *gates],
-                Operation::Ssm(Ssm::Kda { mixed, .. } | Ssm::KdaChunked { mixed, .. }) => &[*mixed],
+                Operation::Ssm(Ssm::GatedDelta { qkv, gates, .. }) => &[*qkv, *gates],
+                Operation::Ssm(Ssm::Kda { mixed, .. }) => &[*mixed],
                 _ => &[],
             };
             for value in read {
@@ -918,14 +892,7 @@ pub fn snapshots(trace: &poem_ir::Trace) -> u32 {
         any = true;
         matches!(
             &node.op,
-            Operation::Ssm(
-                Ssm::CausalConv1d { .. }
-                    | Ssm::CausalConv1dChunked { .. }
-                    | Ssm::GatedDelta { .. }
-                    | Ssm::GatedDeltaChunked { .. }
-                    | Ssm::Kda { .. }
-                    | Ssm::KdaChunked { .. },
-            )
+            Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. })
         )
     });
     if lands && any {

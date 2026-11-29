@@ -69,7 +69,7 @@ def qwen3_encode(arm, te, tap = None):
     """The encoder over `arm`'s tokens. `tap(l, y)` sees each layer's output
     rows and reads the encoder out; without one, the last layer's rows are
     its readout."""
-    plan = ops.attn.plan_prefill(arm, te.q_heads, te.kv_heads, te.head_dim, None)
+    plan = ops.attn.plan(arm, te.q_heads, te.kv_heads, te.head_dim, None)
     ids = arm.tokens()
     positions = arm.positions()
     y = ops.gather.embed(ids, te.embed, te.vocab)
@@ -85,7 +85,7 @@ def qwen3_encode(arm, te, tap = None):
         k = rmsnorm_per_head(k, w.k_norm, te.head_dim, te.eps)
         q, k = ops.elemwise.rope(q, positions, te.head_dim, te.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
-        o = ops.attn.prefill(q, plan, pages, None, te.head_dim, te.kv_heads, te.sm_scale)
+        o = ops.attn.paged(q, plan, pages, None, te.head_dim, te.kv_heads, te.sm_scale)
         y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
 
         x = rmsnorm(y, w.mlp_norm, te.eps)

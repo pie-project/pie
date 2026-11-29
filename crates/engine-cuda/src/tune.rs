@@ -269,16 +269,7 @@ fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
     #[cfg(not(feature = "rocm"))]
     let trace = {
         let tuning = kernels_cuda::tuning::Tuning::of(chip);
-        crate::narrow::gdn_out_bf16(
-            crate::grouped_decode::rewrite_with(
-                trace,
-                tuning.decode_grouped_prefill_from(),
-                tuning.decode_grouped_prefill_lse(),
-                tuning.decode_grouped_prefill_window(),
-                kernels_cuda::attn::decode_gqa::Gate::of(tuning),
-            ),
-            || tuning.ssm_gdn_out_bf16(),
-        )
+        crate::narrow::gdn_out_bf16(trace, || tuning.ssm_gdn_out_bf16())
     };
     #[cfg(not(feature = "rocm"))]
     let trace = poem_compiler::fuse::cover::annotate_rules(trace, residual_rules, &pack);

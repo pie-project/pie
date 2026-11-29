@@ -41,8 +41,7 @@ impl Expect {
     pub const F32: Self = Self::Tensor(Dtype::F32);
     pub const U8: Self = Self::Tensor(Dtype::U8);
     pub const CACHE: Self = Self::Cache;
-    pub const DECODE_PLAN: Self = Self::Struct(&[StructKind::AttnDecodePlan]);
-    pub const PREFILL_PLAN: Self = Self::Struct(&[StructKind::AttnPrefillPlan]);
+    pub const ATTN_PLAN: Self = Self::Struct(&[StructKind::AttnPlan]);
     pub const MLA_PLAN: Self = Self::Struct(&[StructKind::MlaPlan]);
 }
 

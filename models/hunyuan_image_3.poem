@@ -132,7 +132,7 @@ def trunk_layer(d, banks, experts, kv):
         ),
         shared_down = linear(sw, hidden, banks),
     )
-    def layer_fwd(s, y, first, all, m, positions, rope_dims, classes, plan_den, plan_dec, plan_pre, mask):
+    def layer_fwd(s, y, first, all, m, positions, rope_dims, classes, plan_den, plan_ar, mask):
         d = m.dims
         hd = d.head_dim
         sm = m.sm_scale
@@ -145,11 +145,10 @@ def trunk_layer(d, banks, experts, kv):
         pages = all.kv(s.kv)
         ops.attn.kv_append(k, v, pages, all.write_page(s.kv), all.write_offset(s.kv))
 
-        ([dq, aq], pq) = q.partition(classes)
+        ([dq], aq) = q.partition(classes)
         a = merge([
-            ops.attn.prefill(dq, plan_den, pages, None, hd, d.kv_heads, sm, mask = mask, causal = False),
-            ops.attn.decode(aq, plan_dec, pages, None, hd, sm),
-            ops.attn.prefill(pq, plan_pre, pages, None, hd, d.kv_heads, sm),
+            ops.attn.paged(dq, plan_den, pages, None, hd, d.kv_heads, sm, mask = mask, causal = False),
+            ops.attn.paged(aq, plan_ar, pages, None, hd, d.kv_heads, sm),
         ])
         o = s.o_proj(a)
         if first:
@@ -358,12 +357,11 @@ def forward(m, inputs):
 def trunk(all, den, m):
     d = m.dims
     hd = d.head_dim
-    classes = [on_canvas(), fact.single_token()]
-    ([canvas_in, ar_decode], ar_prefill) = all.partition(classes)
+    classes = [on_canvas()]
+    ([canvas_in], ar_in) = all.partition(classes)
 
-    plan_den = ops.attn.plan_prefill(canvas_in, d.q_heads, d.kv_heads, hd, None)
-    plan_dec = ops.attn.plan_decode(ar_decode, d.q_heads, d.kv_heads, hd, None)
-    plan_pre = ops.attn.plan_prefill(ar_prefill, d.q_heads, d.kv_heads, hd, None)
+    plan_den = ops.attn.plan(canvas_in, d.q_heads, d.kv_heads, hd, None)
+    plan_ar = ops.attn.plan(ar_in, d.q_heads, d.kv_heads, hd, None)
     mask = canvas_in.mask()
 
     positions = all.input("positions", dtype.f32, "row", m.rope_axes)
@@ -375,7 +373,7 @@ def trunk(all, den, m):
     y = all.fold_layers(
         m.layers,
         y,
-        lambda l, layer, y: layer(y, l == 0, all, m, positions, rope_dims, classes, plan_den, plan_dec, plan_pre, mask),
+        lambda l, layer, y: layer(y, l == 0, all, m, positions, rope_dims, classes, plan_den, plan_ar, mask),
     )
 
     canvas, text = y.on(on_canvas()), y.on(~on_canvas())

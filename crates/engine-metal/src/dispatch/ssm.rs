@@ -22,29 +22,11 @@ impl Run<'_> {
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
-            }
-            | Ssm::CausalConv1dChunked {
-                bias: Some(_), x, ..
             } if self.rs_buffers(*x) => Err(kernels_metal::Error::Unsupported { op: op.name() }),
-            Ssm::Mamba2 { .. } | Ssm::Mamba2Chunked { .. } if self.rs_seat().is_some() => {
+            Ssm::Mamba2 { .. } if self.rs_seat().is_some() => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::Mamba2 {
-                xbc,
-                dt,
-                z,
-                a_log,
-                dt_bias,
-                d,
-                norm,
-                eps,
-                state,
-                heads,
-                groups,
-                state_dim,
-                y,
-            }
-            | Ssm::Mamba2Chunked {
                 xbc,
                 dt,
                 z,
@@ -69,7 +51,8 @@ impl Run<'_> {
                     groups: *groups,
                 };
                 let (dt, z, y) = (self.tensor(*dt), self.tensor(*z), self.tensor(*y));
-                if matches!(op, Ssm::Mamba2 { .. }) {
+                let snaps = self.rs_snapshots(*state)?;
+                if self.is_step_window() && snaps.is_none() {
                     return ssm::mamba2(
                         self.ctx(),
                         self.tensor(*xbc)?,
@@ -90,19 +73,10 @@ impl Run<'_> {
                     &self.recurrent(*state)?,
                     *state_dim,
                     y?,
-                    self.rs_snapshots(*state)?,
+                    snaps,
                 )
             }
             Ssm::CausalConv1d {
-                x,
-                weight,
-                state,
-                conv_width,
-                dilation,
-                y,
-                ..
-            }
-            | Ssm::CausalConv1dChunked {
                 x,
                 weight,
                 state,
@@ -122,17 +96,6 @@ impl Run<'_> {
                 self.rs_convolve(&seat, &conv, *y).map(|_| ())
             }
             Ssm::GatedDelta {
-                qkv,
-                z: _,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-            }
-            | Ssm::GatedDeltaChunked {
                 qkv,
                 z: _,
                 gates,
@@ -329,36 +292,34 @@ impl Run<'_> {
                 dilation,
                 y,
                 bias,
-            } => ssm::causal_conv1d(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*weight)?,
-                bias.map(|b| self.tensor(b)).transpose()?,
-                &self.recurrent(*state)?,
-                *conv_width,
-                *dilation,
-                self.tensor(*y)?,
-            ),
-            Ssm::CausalConv1dChunked {
-                x,
-                weight,
-                state,
-                conv_width,
-                dilation,
-                y,
-                bias,
-            } => ssm::causal_conv1d_chunked_landing(
-                self.ctx(),
-                self.ragged(*x)?,
-                self.tensor(*weight)?,
-                bias.map(|b| self.tensor(b)).transpose()?,
-                &self.recurrent(*state)?,
-                *conv_width,
-                *dilation,
-                self.tensor(*y)?,
-                self.rs_snapshots(*state)?,
-            ),
-            Ssm::ShortConv { .. } | Ssm::ShortConvChunked { .. } => {
+            } => {
+                let snaps = self.rs_snapshots(*state)?;
+                if self.is_step_window() && snaps.is_none() {
+                    ssm::causal_conv1d(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*weight)?,
+                        bias.map(|b| self.tensor(b)).transpose()?,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        *dilation,
+                        self.tensor(*y)?,
+                    )
+                } else {
+                    ssm::causal_conv1d_chunked_landing(
+                        self.ctx(),
+                        self.ragged(*x)?,
+                        self.tensor(*weight)?,
+                        bias.map(|b| self.tensor(b)).transpose()?,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        *dilation,
+                        self.tensor(*y)?,
+                        snaps,
+                    )
+                }
+            }
+            Ssm::ShortConv { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::DynConv {
@@ -413,57 +374,40 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
-            } => ssm::gated_delta(
-                self.ctx(),
-                self.tuning(),
-                self.tensor(*qkv)?,
-                self.tensor(*z)?,
-                self.tensor(*gates)?,
-                &self.recurrent(*state)?,
-                *k_heads,
-                *v_heads,
-                *k_dim,
-                *v_dim,
-                self.tensor(*y)?,
-            ),
-            Ssm::GatedDeltaChunked {
-                qkv,
-                z,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-            } => ssm::gated_delta_chunked_landing(
-                self.ctx(),
-                self.tuning(),
-                self.ragged(*qkv)?,
-                self.tensor(*z)?,
-                self.tensor(*gates)?,
-                &self.recurrent(*state)?,
-                *k_heads,
-                *v_heads,
-                *k_dim,
-                *v_dim,
-                self.tensor(*y)?,
-                self.rs_snapshots(*state)?,
-            ),
-            Ssm::Kda {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
+            } => {
+                let snaps = self.rs_snapshots(*state)?;
+                if self.is_step_window() && snaps.is_none() {
+                    ssm::gated_delta(
+                        self.ctx(),
+                        self.tuning(),
+                        self.tensor(*qkv)?,
+                        self.tensor(*z)?,
+                        self.tensor(*gates)?,
+                        &self.recurrent(*state)?,
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        self.tensor(*y)?,
+                    )
+                } else {
+                    ssm::gated_delta_chunked_landing(
+                        self.ctx(),
+                        self.tuning(),
+                        self.ragged(*qkv)?,
+                        self.tensor(*z)?,
+                        self.tensor(*gates)?,
+                        &self.recurrent(*state)?,
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        self.tensor(*y)?,
+                        snaps,
+                    )
+                }
             }
-            | Ssm::KdaChunked {
+            Ssm::Kda {
                 mixed,
                 f,
                 b,
@@ -513,46 +457,39 @@ impl Run<'_> {
                 norm_eps,
                 gate_floor,
                 y,
-            } => ssm::kda_step(
-                self.ctx(),
-                self.tensor(*mixed)?,
-                self.tensor(*f)?,
-                self.tensor(*b)?,
-                self.tensor(*dt_bias)?,
-                self.tensor(*a_log)?,
-                &self.recurrent(*state)?,
-                *heads,
-                *head_dim,
-                *norm_eps,
-                *gate_floor,
-                self.tensor(*y)?,
-            ),
-            Ssm::KdaChunked {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            } => ssm::kda_chunked(
-                self.ctx(),
-                self.ragged(*mixed)?,
-                self.tensor(*f)?,
-                self.tensor(*b)?,
-                self.tensor(*dt_bias)?,
-                self.tensor(*a_log)?,
-                &self.recurrent(*state)?,
-                *heads,
-                *head_dim,
-                *norm_eps,
-                *gate_floor,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.is_step_window() {
+                    ssm::kda_step(
+                        self.ctx(),
+                        self.tensor(*mixed)?,
+                        self.tensor(*f)?,
+                        self.tensor(*b)?,
+                        self.tensor(*dt_bias)?,
+                        self.tensor(*a_log)?,
+                        &self.recurrent(*state)?,
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        self.tensor(*y)?,
+                    )
+                } else {
+                    ssm::kda_chunked(
+                        self.ctx(),
+                        self.ragged(*mixed)?,
+                        self.tensor(*f)?,
+                        self.tensor(*b)?,
+                        self.tensor(*dt_bias)?,
+                        self.tensor(*a_log)?,
+                        &self.recurrent(*state)?,
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        self.tensor(*y)?,
+                    )
+                }
+            }
         }
     }
 }

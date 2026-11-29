@@ -306,7 +306,7 @@ impl Run<'_> {
             "fused.lse_sink" => {
                 if let [
                     Node {
-                        op: Operation::Attn(attn @ (Attn::Decode { .. } | Attn::Prefill { .. })),
+                        op: Operation::Attn(attn @ Attn::Paged { .. }),
                         ..
                     },
                     Node {
@@ -328,7 +328,7 @@ impl Run<'_> {
             "fused.pool_attention" => {
                 if (nodes.len() == 34 || nodes.len() == 35)
                     && let Node {
-                        op: Operation::Attn(w @ Attn::Prefill { .. }),
+                        op: Operation::Attn(w @ Attn::Paged { .. }),
                         ..
                     } = &nodes[0]
                     && let Node {

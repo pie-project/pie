@@ -201,8 +201,7 @@ pub fn gcd(mut a: u32, mut b: u32) -> u32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StructKind {
-    AttnDecodePlan,
-    AttnPrefillPlan,
+    AttnPlan,
     MlaPlan,
 }
 

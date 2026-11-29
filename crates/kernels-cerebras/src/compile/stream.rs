@@ -117,7 +117,7 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                 };
                 one_attention(&mut attn, spec).map_err(refuse)?;
             }
-            Operation::Attn(Attn::Prefill {
+            Operation::Attn(Attn::Paged {
                 q,
                 head_dim,
                 kv_heads,
@@ -127,7 +127,7 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
             }) => {
                 if *causal && classes.len() > 1 {
                     return Err(refuse(format!(
-                        "attn.prefill, causal, over {} row classes: the stream's causal mask is \
+                        "attn.paged, causal, over {} row classes: the stream's causal mask is \
                          one request's",
                         classes.len()
                     )));
@@ -139,37 +139,6 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                     sm_scale: *sm_scale,
                     qk_norm: false,
                     causal: *causal,
-                };
-                one_attention(&mut attn, spec).map_err(refuse)?;
-            }
-            // a decode step's attention over its cache: one row a step, causal over the rows
-            // stored before it
-            Operation::Attn(Attn::Decode {
-                q,
-                plan,
-                head_dim,
-                sm_scale,
-                ..
-            }) => {
-                let kv_heads =
-                    match trace
-                        .values
-                        .get(plan.0 as usize)
-                        .map(|d| &d.def)
-                        .and_then(|d| match d {
-                            poem_ir::Def::Op(n) => trace.nodes.get(*n as usize).map(|n| &n.op),
-                            _ => None,
-                        }) {
-                        Some(Operation::Attn(Attn::PlanDecode { kv_heads, .. })) => *kv_heads,
-                        _ => return Err(refuse("attn.decode: its plan is no decode plan".into())),
-                    };
-                let spec = JointSpec {
-                    q_heads: width_of(trace, *q) / (*head_dim).max(1),
-                    kv_heads,
-                    head_dim: *head_dim,
-                    sm_scale: *sm_scale,
-                    qk_norm: false,
-                    causal: true,
                 };
                 one_attention(&mut attn, spec).map_err(refuse)?;
             }

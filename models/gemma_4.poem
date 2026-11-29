@@ -913,7 +913,7 @@ def forward(m, inputs):
         read = ~fact.has(fact.Mask) & ~fact.scores()
         input_r = trunk_inputs.on(read)
         rows_r = input_r.readout_rows()
-        plan_r = plans(m, input_r, ops.attn.plan_decode)
+        plan_r = plans(m, input_r, ops.attn.plan)
         gathered = lambda v: ops.gather.gather_rows(v.on(read), rows_r)
         adapted_r = read & fact.has(fact.Adapter)
         ro = struct(
@@ -948,9 +948,9 @@ def forward(m, inputs):
         reads out."""
         normed = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
         at = w.attn
-        d, _, win = geometry(m, at.reading)
+        d, kv_heads, win = geometry(m, at.reading)
         q = q_only(normed, ro.positions, m, at, d, at.banks.q_proj)
-        a = ops.attn.decode(q, ro.plans[at.reading], inputs.kv(at.kv), win, d, at.sm_scale)
+        a = ops.attn.paged(q, ro.plans[at.reading], inputs.kv(at.kv), win, d, kv_heads, at.sm_scale)
         return normed, a, ro.routes
 
     def layer(l, w, y, readouts = False, all_rows = False):
@@ -1038,7 +1038,7 @@ def eagle_draft(m, inputs, x, logits, root):
     hidden row and the token the trunk chose."""
     a = m.draft
     input_draft = inputs.on(fact.drafts())
-    plan_draft = ops.attn.plan_prefill(input_draft, m.q_heads, m.glob.kv_heads, m.glob.head_dim, None)
+    plan_draft = ops.attn.plan(input_draft, m.q_heads, m.glob.kv_heads, m.glob.head_dim, None)
     dx = x.on(fact.drafts())
     dlogits = logits.on(fact.drafts())
     chosen = ops.sampling.argmax([dlogits])
@@ -1051,7 +1051,7 @@ def eagle_draft(m, inputs, x, logits, root):
     pages = inputs.kv(at.kv)
     q = qkv_unfused(normed, inputs.positions(), inputs, m, at, hd, m.glob.kv_heads, at.banks,
                     at.banks.k_norm, at.banks.k_norm_eps, pages)
-    o = ops.attn.prefill(q, plan_draft, pages, None, hd, m.glob.kv_heads, at.sm_scale)
+    o = ops.attn.paged(q, plan_draft, pages, None, hd, m.glob.kv_heads, at.sm_scale)
     o = a.o_proj(o)
     dy = ops.elemwise.residual_add(rmsnorm(o, a.post_attn_norm, a.norm_eps), dy)
     mlp_in = rmsnorm(dy, a.pre_ffw_norm, a.norm_eps)
@@ -1071,7 +1071,7 @@ def assistant_draft(m, inputs, positions, x, logits, root):
     a = m.assistant
     input_draft = inputs.on(fact.drafts())
     dpos = positions.on(fact.drafts())
-    plan_draft = plans(m, input_draft, ops.attn.plan_prefill)
+    plan_draft = plans(m, input_draft, ops.attn.plan)
     dx = x.on(fact.drafts())
     dlogits = logits.on(fact.drafts())
     token = ops.sampling.argmax([dlogits])
@@ -1083,7 +1083,7 @@ def assistant_draft(m, inputs, positions, x, logits, root):
         pages = inputs.kv(at.kv)
         normed = rmsnorm(y, w.attn_norm, a.norm_eps)
         q = q_only(normed, dpos, m, at, d, at.banks.q_proj)
-        o = ops.attn.prefill(q, plan_draft[at.reading], pages, win, d, kv_heads, at.sm_scale)
+        o = ops.attn.paged(q, plan_draft[at.reading], pages, win, d, kv_heads, at.sm_scale)
         o = w.o_proj(o)
         y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, a.norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, a.norm_eps)

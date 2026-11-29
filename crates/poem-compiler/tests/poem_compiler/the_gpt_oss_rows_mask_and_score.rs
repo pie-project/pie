@@ -31,22 +31,10 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
             let sinks = count(&trace, |op| {
                 matches!(op, Operation::Attn(Attn::Sink { .. }))
             });
-            let decode = count(&trace, |op| {
+            let paged = count(&trace, |op| {
                 matches!(
                     op,
-                    Operation::Attn(Attn::Decode {
-                        mask: Some(_),
-                        selection: None,
-                        bias: None,
-                        lse: Some(_),
-                        ..
-                    })
-                )
-            });
-            let prefill = count(&trace, |op| {
-                matches!(
-                    op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: Some(_),
                         selection: None,
                         bias: None,
@@ -56,10 +44,9 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
                 )
             });
             assert!(
-                prefill > 0 && decode == prefill && sinks == 2 * prefill,
-                "{} on {platform:?}: {decode} decode and {prefill} prefill arm(s) reading \
-                 the masks with their log-sum-exp, against {sinks} sink(s); every layer \
-                 has two sunk arms (decode, prefill), both masked",
+                paged > 0 && sinks == paged,
+                "{} on {platform:?}: {paged} paged arm(s) reading the masks with their \
+                 log-sum-exp, against {sinks} sink(s)",
                 row.name
             );
             let captures = count(&trace, |op| {
@@ -67,8 +54,8 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
             });
             assert_eq!(
                 captures,
-                prefill / 2,
-                "{} on {platform:?}: {captures} score capture(s) for {prefill} layer(s); \
+                paged / 2,
+                "{} on {platform:?}: {captures} score capture(s) for {paged} layer(s); \
                  every full-attention layer (the odd ones) adds its scores to the row",
                 row.name
             );

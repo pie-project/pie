@@ -37,7 +37,7 @@ impl Replay {
             .iter()
             .position(|fact| *fact == Fact::Builtin(Builtin::Encode))?;
         let floored = |attn: &Attn| match attn {
-            Attn::Prefill {
+            Attn::Paged {
                 window,
                 mask: None,
                 selection: None,

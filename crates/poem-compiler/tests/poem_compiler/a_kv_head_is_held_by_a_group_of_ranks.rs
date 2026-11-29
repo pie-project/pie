@@ -14,14 +14,9 @@ fn a_kv_head_is_held_by_a_group_of_ranks() {
 
     let mut plans = 0;
     for node in &trace.nodes {
-        if let Operation::Attn(
-            Attn::PlanPrefill {
-                q_heads, kv_heads, ..
-            }
-            | Attn::PlanDecode {
-                q_heads, kv_heads, ..
-            },
-        ) = &node.op
+        if let Operation::Attn(Attn::Plan {
+            q_heads, kv_heads, ..
+        }) = &node.op
         {
             plans += 1;
             assert_eq!((*q_heads, *kv_heads), (2, 1), "a rank's heads");

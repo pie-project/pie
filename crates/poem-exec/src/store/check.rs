@@ -20,44 +20,13 @@ pub fn no_schedule_straddles_its_readers(trace: &Trace, compiled: &CompiledModel
             continue;
         };
         let consumed = match op {
-            Attn::Decode {
+            Attn::Paged {
                 plan,
                 selection: None,
                 bias: None,
-                lse: None,
                 ..
             }
-            | Attn::Decode {
-                plan,
-                selection: None,
-                bias: None,
-                lse: Some(_),
-                ..
-            }
-            | Attn::Prefill {
-                plan,
-                mask: None,
-                selection: None,
-                bias: None,
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
-                plan,
-                mask: None,
-                selection: None,
-                bias: None,
-                lse: Some(_),
-                ..
-            }
-            | Attn::Decode {
-                plan,
-                selection: None,
-                bias: Some(_),
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
+            | Attn::Paged {
                 plan,
                 mask: None,
                 selection: None,
@@ -65,30 +34,7 @@ pub fn no_schedule_straddles_its_readers(trace: &Trace, compiled: &CompiledModel
                 lse: None,
                 ..
             }
-            | Attn::Prefill {
-                plan,
-                mask: Some(_),
-                selection: None,
-                bias: None,
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
-                plan,
-                mask: Some(_),
-                selection: None,
-                bias: None,
-                lse: Some(_),
-                ..
-            }
-            | Attn::Decode {
-                plan,
-                selection: Some(_),
-                bias: None,
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
+            | Attn::Paged {
                 plan,
                 mask: None,
                 selection: Some(_),

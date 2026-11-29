@@ -61,11 +61,7 @@ fn mask_reader(op: &poem_ir::Operation) -> Option<&poem_ir::Attn> {
     let poem_ir::Operation::Attn(attn) = op else {
         return None;
     };
-    matches!(
-        attn,
-        poem_ir::Attn::Prefill { mask: Some(_), .. } | poem_ir::Attn::Decode { mask: Some(_), .. }
-    )
-    .then_some(attn)
+    matches!(attn, poem_ir::Attn::Paged { mask: Some(_), .. }).then_some(attn)
 }
 
 /// Whether this backend's kernel for `attn` (which reads the masks) applies
@@ -73,11 +69,7 @@ fn mask_reader(op: &poem_ir::Operation) -> Option<&poem_ir::Attn> {
 fn applies_mask(attn: &poem_ir::Attn) -> bool {
     matches!(
         attn,
-        poem_ir::Attn::Prefill {
-            selection: None,
-            bias: None,
-            ..
-        } | poem_ir::Attn::Decode {
+        poem_ir::Attn::Paged {
             selection: None,
             bias: None,
             ..
@@ -168,8 +160,7 @@ pub(crate) fn group_masked_classes(trace: &Trace, compiled: &CompiledModel) -> p
         matches!(
             op,
             poem_ir::Operation::Attn(
-                poem_ir::Attn::Decode { .. }
-                    | poem_ir::Attn::Prefill { .. }
+                poem_ir::Attn::Paged { .. }
                     | poem_ir::Attn::KvAppend { .. }
                     | poem_ir::Attn::MlaKvAppend { .. }
                     | poem_ir::Attn::MlaDecode { .. }
@@ -185,7 +176,7 @@ pub(crate) fn wide_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir::
     classes_running(trace, compiled, |op| {
         matches!(
             op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Prefill { causal: false, .. })
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
         )
     })
 }
@@ -196,7 +187,7 @@ pub(crate) fn one_direction_per_mask(trace: &Trace, compiled: &CompiledModel) ->
     let causal_masked = classes_running(trace, compiled, |op| {
         matches!(
             op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Prefill {
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged {
                 mask: Some(_),
                 causal: true,
                 ..
@@ -333,7 +324,7 @@ pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<b
 #[must_use]
 pub(crate) fn regions_staging(trace: &Trace, compiled: &CompiledModel) -> Vec<bool> {
     let quantized = |attn: &poem_ir::Attn| match attn {
-        poem_ir::Attn::Prefill {
+        poem_ir::Attn::Paged {
             cache,
             mask: None,
             selection: None,
@@ -569,7 +560,7 @@ mod tests {
             .nodes
             .iter_mut()
             .find_map(|node| match &mut node.op {
-                poem_ir::Operation::Attn(poem_ir::Attn::Prefill {
+                poem_ir::Operation::Attn(poem_ir::Attn::Paged {
                     mask: Some(_),
                     causal,
                     ..

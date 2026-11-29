@@ -1732,6 +1732,18 @@ impl<'c> Run<'c> {
         &self.window().indptr_host
     }
 
+    /// Whether every lane in the active window carries at most 1 token
+    /// (single-token decode step regime vs. multi-token chunked regime).
+    pub(crate) fn is_step_window(&self) -> bool {
+        let indptr = self.qo_indptr_host();
+        if indptr.len() >= 2 {
+            indptr.windows(2).all(|w| w[1] - w[0] <= 1)
+        } else {
+            let span = self.window().span();
+            span.rows <= span.lanes
+        }
+    }
+
     pub(crate) fn qo_indptr_absolute(&self) -> Option<Tensor> {
         debug_assert!(
             {
@@ -2820,8 +2832,7 @@ impl<'c> Run<'c> {
             .filter(|(before, lanes)| {
                 *lanes >= span.lanes && before + lanes >= span.lane_offset + span.lanes
             });
-        let kind = self.declared(plan);
-        let rows_ceiling: Option<u32> = (!matches!(kind, StructKind::AttnDecodePlan))
+        let rows_ceiling: Option<u32> = (!self.is_step_window())
             .then_some(carve)
             .flatten()
             .map(|(_, own)| own.min(standing.pad.bucket))
@@ -3031,6 +3042,90 @@ impl<'c> Run<'c> {
                     self.place.run.get(),
                 )
             })
+    }
+
+    pub(crate) fn is_decode_plan(&self, id: ValueId) -> bool {
+        matches!(self.slot(id), StructSlot::Decode(_))
+    }
+
+    /// Whether unified `Attn::Plan` should build a `DecodePlan` vs. a
+    /// `PrefillPlan` for this window, subsuming the retired `grouped_decode.rs`
+    /// wide-GQA rewrite in-place at dispatch time.
+    pub(crate) fn plan_as_decode(
+        &self,
+        plan: ValueId,
+        shape: Shape,
+        window: Option<u32>,
+    ) -> bool {
+        use poem_ir::{Attn, Operation};
+        let mut any_reader = false;
+        let mut all_readout_rows = true;
+        let mut has_lse = false;
+        let mut plain_for_grouped = true;
+        for node in self.nodes {
+            match &node.op {
+                Operation::Attn(Attn::ScoreCapture { plan: p, .. }) if *p == plan => {
+                    return false;
+                }
+                Operation::Attn(Attn::Paged {
+                    q,
+                    plan: p,
+                    causal,
+                    floor,
+                    selection,
+                    bias,
+                    lse,
+                    ..
+                }) if *p == plan => {
+                    if !*causal || floor.is_some() {
+                        return false;
+                    }
+                    any_reader = true;
+                    let q_is_lanes = matches!(
+                        self.values.get(q.0 as usize).map(|v| &v.ty),
+                        Some(Ty::Tensor { shape, .. }) if shape.first() == Some(&Dim::Lanes)
+                    );
+                    all_readout_rows &= q_is_lanes;
+                    if selection.is_some() || bias.is_some() {
+                        plain_for_grouped = false;
+                    }
+                    if lse.is_some() {
+                        has_lse = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !(self.is_step_window() || (any_reader && all_readout_rows)) {
+            return false;
+        }
+        // Wide-GQA grouped prefill gate (replaces retired `grouped_decode.rs`).
+        #[cfg(not(feature = "rocm"))]
+        if plain_for_grouped && shape.num_kv_heads > 0 {
+            let group = shape.num_q_heads / shape.num_kv_heads;
+            let tuning = self.ctx().tuning();
+            let from = tuning.decode_grouped_prefill_from();
+            let unstamped = !kernels_cuda::attn::fa2::DECODE_GROUPS.contains(&group);
+            let wide = (from > 0 && group >= from) || unstamped;
+            if wide {
+                let lse_ok = !has_lse
+                    || (tuning.decode_grouped_prefill_lse()
+                        && (window.is_none() || tuning.decode_grouped_prefill_window()));
+                let left = window.map_or(-1, |w| i32::try_from(w).unwrap_or(i32::MAX) - 1);
+                let clustered = kernels_cuda::attn::decode_gqa::Gate::of(tuning).ranks(
+                    shape.head_dim,
+                    group,
+                    1,
+                    shape.num_kv_heads,
+                    left,
+                    u32::MAX,
+                ) > 0;
+                if lse_ok && !clustered {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn decode_plan(&self, id: ValueId) -> &DecodePlan {

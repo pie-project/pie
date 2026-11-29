@@ -53,8 +53,8 @@ impl ForwardHybrid for Micro {
         );
         let a = if self.stated {
             let masked = inputs.on(fact::has(fact::Mask));
-            let plan = ops::attn::plan_prefill(&masked, HEADS, HEADS, HEAD_DIM, None);
-            ops::attn::prefill(
+            let plan = ops::attn::plan(&masked, HEADS, HEADS, HEAD_DIM, None);
+            ops::attn::paged(
                 &q.on(fact::has(fact::Mask)),
                 &plan,
                 pages,

@@ -215,15 +215,13 @@ impl Body<'_, '_> {
                 // every row's keys and values are stored before any query reads them
                 self.joint(op, kind, outs)
             }
-            // a prefill over its own layer's pages: the step's rows attend each other
-            Operation::Attn(Attn::Prefill {
+            // paged attention over its own layer's cache
+            Operation::Attn(Attn::Paged {
                 q,
                 cache,
-                mask: None,
                 selection: None,
                 bias: None,
                 floor: None,
-                window: None,
                 head_dim,
                 kv_heads,
                 causal,
@@ -233,7 +231,7 @@ impl Body<'_, '_> {
             }) => {
                 if self.r.owner.get(cache).is_some_and(|&l| l != self.layer) {
                     return Err(format!(
-                        "{} reads a cache another layer appends: a stream step holds no cache",
+                        "{} reads a cache another layer appends: no shared cache yet",
                         op.op
                     ));
                 }
@@ -244,39 +242,6 @@ impl Body<'_, '_> {
                         kv_heads: *kv_heads,
                         head_dim: *head_dim,
                         causal: *causal,
-                    },
-                    outs,
-                )
-            }
-            // a decode step's attention over its own layer's cache: the row stored at its
-            // position, then attending every row at or before it; the cache persists
-            Operation::Attn(Attn::Decode {
-                q,
-                plan,
-                cache,
-                selection: None,
-                bias: None,
-                head_dim,
-                selected: None,
-                ..
-            }) => {
-                if self.r.owner.get(cache).is_some_and(|&l| l != self.layer) {
-                    return Err(format!(
-                        "{} reads a cache another layer appends: no shared cache yet",
-                        op.op
-                    ));
-                }
-                let kv_heads = match self.r.maker(*plan) {
-                    Some(Operation::Attn(Attn::PlanDecode { kv_heads, .. })) => *kv_heads,
-                    _ => return Err(format!("{}: its plan is no decode plan", op.op)),
-                };
-                self.joint(
-                    op,
-                    Mixer::Joint {
-                        q_heads: self.r.width(*q) / (*head_dim).max(1),
-                        kv_heads,
-                        head_dim: *head_dim,
-                        causal: true,
                     },
                     outs,
                 )

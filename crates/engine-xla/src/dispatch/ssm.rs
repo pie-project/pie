@@ -51,14 +51,6 @@ impl Run<'_> {
                 state,
                 y,
                 ..
-            }
-            | Ssm::Mamba2Chunked {
-                xbc,
-                dt,
-                z,
-                state,
-                y,
-                ..
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.mamba2_committed";
                 let seat = self.rs_seat().expect("guarded");
@@ -104,64 +96,48 @@ impl Run<'_> {
             } => {
                 let pool = self.recurrent(*state);
                 let y = self.tensor(*y);
-                lower(self.ctx(), |l| {
-                    let xbc = l.read(self.tensor(*xbc))?;
-                    let dt = l.read(self.tensor(*dt))?;
-                    let z = l.read(self.tensor(*z))?;
-                    let m = self.mamba2_banks(l, op)?;
-                    let slab = l.read(pool.state)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) =
-                        ssm::mamba2(l.f(), xbc, dt, z, m, slab, slots, y.landing(), tuning)?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
-            }
-            Ssm::Mamba2Chunked {
-                xbc,
-                dt,
-                z,
-                state,
-                y,
-                ..
-            } => {
-                let pool = self.recurrent(*state);
-                let (xbc, y) = (self.ragged(*xbc), self.tensor(*y));
-                lower(self.ctx(), |l| {
-                    let data = l.read(xbc.data)?;
-                    let dt = l.read(self.tensor(*dt))?;
-                    let z = l.read(self.tensor(*z))?;
-                    let m = self.mamba2_banks(l, op)?;
-                    let slab = l.read(pool.state)?;
-                    let indptr = l.read(xbc.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) = ssm::mamba2_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        dt,
-                        z,
-                        m,
-                        slab,
-                        slots,
-                        y.landing(),
-                        tuning,
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
+                if self.is_step_window() {
+                    lower(self.ctx(), |l| {
+                        let xbc = l.read(self.tensor(*xbc))?;
+                        let dt = l.read(self.tensor(*dt))?;
+                        let z = l.read(self.tensor(*z))?;
+                        let m = self.mamba2_banks(l, op)?;
+                        let slab = l.read(pool.state)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) =
+                            ssm::mamba2(l.f(), xbc, dt, z, m, slab, slots, y.landing(), tuning)?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                } else {
+                    let xbc = self.ragged(*xbc);
+                    lower(self.ctx(), |l| {
+                        let data = l.read(xbc.data)?;
+                        let dt = l.read(self.tensor(*dt))?;
+                        let z = l.read(self.tensor(*z))?;
+                        let m = self.mamba2_banks(l, op)?;
+                        let slab = l.read(pool.state)?;
+                        let indptr = l.read(xbc.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) = ssm::mamba2_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            dt,
+                            z,
+                            m,
+                            slab,
+                            slots,
+                            y.landing(),
+                            tuning,
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                }
             }
             Ssm::CausalConv1d {
-                x,
-                weight,
-                state,
-                bias,
-                conv_width,
-                dilation,
-                y,
-            }
-            | Ssm::CausalConv1dChunked {
                 x,
                 weight,
                 state,
@@ -211,17 +187,6 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
-            }
-            | Ssm::GatedDeltaChunked {
-                qkv,
-                z: _,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.gated_delta_committed";
                 let seat = self.rs_seat().expect("guarded");
@@ -258,19 +223,6 @@ impl Run<'_> {
                 self.rs_land(OP, &seat, ext_y, *y)
             }
             Ssm::Kda {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            }
-            | Ssm::KdaChunked {
                 mixed,
                 f,
                 b,
@@ -333,62 +285,54 @@ impl Run<'_> {
                 y,
             } => {
                 let pool = self.recurrent(*state);
-                conv_bank("ssm.causal_conv1d", &pool)?;
                 let y = self.tensor(*y);
-                lower(self.ctx(), |l| {
-                    let xv = l.read(self.tensor(*x))?;
-                    let w = l.read(self.tensor(*weight))?;
-                    let bias = bias.map(|b| l.read(self.tensor(b))).transpose()?;
-                    let bank = l.read(pool.conv_state)?;
-                    let slots = l.slots(&pool)?;
-                    let (yv, next) = ssm::causal_conv1d(
-                        l.f(),
-                        xv,
-                        w,
-                        bias,
-                        bank,
-                        slots,
-                        *conv_width,
-                        *dilation,
-                        y.landing(),
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.new_conv_state, next)
-                })
-            }
-            Ssm::CausalConv1dChunked {
-                x,
-                weight,
-                state,
-                bias,
-                conv_width,
-                dilation,
-                y,
-            } => {
-                let pool = self.recurrent(*state);
-                conv_bank("ssm.causal_conv1d_chunked", &pool)?;
-                let (x, y) = (self.ragged(*x), self.tensor(*y));
-                lower(self.ctx(), |l| {
-                    let data = l.read(x.data)?;
-                    let w = l.read(self.tensor(*weight))?;
-                    let bias = bias.map(|b| l.read(self.tensor(b))).transpose()?;
-                    let bank = l.read(pool.conv_state)?;
-                    let indptr = l.read(x.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let (yv, next) = ssm::causal_conv1d_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        w,
-                        bias,
-                        bank,
-                        slots,
-                        *conv_width,
-                        *dilation,
-                        y.landing(),
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.new_conv_state, next)
-                })
+                if self.is_step_window() {
+                    conv_bank("ssm.causal_conv1d", &pool)?;
+                    lower(self.ctx(), |l| {
+                        let xv = l.read(self.tensor(*x))?;
+                        let w = l.read(self.tensor(*weight))?;
+                        let bias = bias.map(|b| l.read(self.tensor(b))).transpose()?;
+                        let bank = l.read(pool.conv_state)?;
+                        let slots = l.slots(&pool)?;
+                        let (yv, next) = ssm::causal_conv1d(
+                            l.f(),
+                            xv,
+                            w,
+                            bias,
+                            bank,
+                            slots,
+                            *conv_width,
+                            *dilation,
+                            y.landing(),
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.new_conv_state, next)
+                    })
+                } else {
+                    conv_bank("ssm.causal_conv1d_chunked", &pool)?;
+                    let x = self.ragged(*x);
+                    lower(self.ctx(), |l| {
+                        let data = l.read(x.data)?;
+                        let w = l.read(self.tensor(*weight))?;
+                        let bias = bias.map(|b| l.read(self.tensor(b))).transpose()?;
+                        let bank = l.read(pool.conv_state)?;
+                        let indptr = l.read(x.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let (yv, next) = ssm::causal_conv1d_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            w,
+                            bias,
+                            bank,
+                            slots,
+                            *conv_width,
+                            *dilation,
+                            y.landing(),
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.new_conv_state, next)
+                    })
+                }
             }
             Ssm::GatedDelta {
                 qkv,
@@ -403,65 +347,55 @@ impl Run<'_> {
             } => {
                 let pool = self.recurrent(*state);
                 let y = self.tensor(*y);
-                lower(self.ctx(), |l| {
-                    let qkv = l.read(self.tensor(*qkv))?;
-                    let gates = l.read(self.tensor(*gates))?;
-                    let slab = l.read(pool.state)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) = ssm::gated_delta(
-                        l.f(),
-                        qkv,
-                        gates,
-                        slab,
-                        slots,
-                        *k_heads,
-                        *v_heads,
-                        *k_dim,
-                        *v_dim,
-                        y.landing(),
-                        tuning,
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
-            }
-            Ssm::GatedDeltaChunked {
-                qkv,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-                ..
-            } => {
-                let pool = self.recurrent(*state);
-                let (qkv, y) = (self.ragged(*qkv), self.tensor(*y));
-                lower(self.ctx(), |l| {
-                    let data = l.read(qkv.data)?;
-                    let gates = l.read(self.tensor(*gates))?;
-                    let slab = l.read(pool.state)?;
-                    let indptr = l.read(qkv.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) = ssm::gated_delta_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        gates,
-                        slab,
-                        slots,
-                        *k_heads,
-                        *v_heads,
-                        *k_dim,
-                        *v_dim,
-                        y.landing(),
-                        tuning,
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
+                if self.is_step_window() {
+                    lower(self.ctx(), |l| {
+                        let qkv = l.read(self.tensor(*qkv))?;
+                        let gates = l.read(self.tensor(*gates))?;
+                        let slab = l.read(pool.state)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) = ssm::gated_delta(
+                            l.f(),
+                            qkv,
+                            gates,
+                            slab,
+                            slots,
+                            *k_heads,
+                            *v_heads,
+                            *k_dim,
+                            *v_dim,
+                            y.landing(),
+                            tuning,
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                } else {
+                    let qkv = self.ragged(*qkv);
+                    lower(self.ctx(), |l| {
+                        let data = l.read(qkv.data)?;
+                        let gates = l.read(self.tensor(*gates))?;
+                        let slab = l.read(pool.state)?;
+                        let indptr = l.read(qkv.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) = ssm::gated_delta_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            gates,
+                            slab,
+                            slots,
+                            *k_heads,
+                            *v_heads,
+                            *k_dim,
+                            *v_dim,
+                            y.landing(),
+                            tuning,
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                }
             }
             Ssm::Kda {
                 mixed,
@@ -478,79 +412,67 @@ impl Run<'_> {
             } => {
                 let pool = self.recurrent(*state);
                 let y = self.tensor(*y);
-                lower(self.ctx(), |l| {
-                    let mixed = l.read(self.tensor(*mixed))?;
-                    let forget = l.read(self.tensor(*f))?;
-                    let beta = l.read(self.tensor(*b))?;
-                    let dt_bias = l.read(self.tensor(*dt_bias))?;
-                    let a_log = l.read(self.tensor(*a_log))?;
-                    let slab = l.read(pool.state)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) = ssm::kda_step(
-                        l.f(),
-                        mixed,
-                        forget,
-                        beta,
-                        dt_bias,
-                        a_log,
-                        slab,
-                        slots,
-                        *heads,
-                        *head_dim,
-                        *norm_eps,
-                        *gate_floor,
-                        y.landing(),
-                        tuning,
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
-            }
-            Ssm::KdaChunked {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            } => {
-                let pool = self.recurrent(*state);
-                let (mixed, y) = (self.ragged(*mixed), self.tensor(*y));
-                lower(self.ctx(), |l| {
-                    let data = l.read(mixed.data)?;
-                    let forget = l.read(self.tensor(*f))?;
-                    let beta = l.read(self.tensor(*b))?;
-                    let dt_bias = l.read(self.tensor(*dt_bias))?;
-                    let a_log = l.read(self.tensor(*a_log))?;
-                    let slab = l.read(pool.state)?;
-                    let indptr = l.read(mixed.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let tuning = l.tuning();
-                    let (yv, next) = ssm::kda_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        forget,
-                        beta,
-                        dt_bias,
-                        a_log,
-                        slab,
-                        slots,
-                        *heads,
-                        *head_dim,
-                        *norm_eps,
-                        *gate_floor,
-                        y.landing(),
-                        tuning,
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.state, next)
-                })
+                if self.is_step_window() {
+                    lower(self.ctx(), |l| {
+                        let mixed = l.read(self.tensor(*mixed))?;
+                        let forget = l.read(self.tensor(*f))?;
+                        let beta = l.read(self.tensor(*b))?;
+                        let dt_bias = l.read(self.tensor(*dt_bias))?;
+                        let a_log = l.read(self.tensor(*a_log))?;
+                        let slab = l.read(pool.state)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) = ssm::kda_step(
+                            l.f(),
+                            mixed,
+                            forget,
+                            beta,
+                            dt_bias,
+                            a_log,
+                            slab,
+                            slots,
+                            *heads,
+                            *head_dim,
+                            *norm_eps,
+                            *gate_floor,
+                            y.landing(),
+                            tuning,
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                } else {
+                    let mixed = self.ragged(*mixed);
+                    lower(self.ctx(), |l| {
+                        let data = l.read(mixed.data)?;
+                        let forget = l.read(self.tensor(*f))?;
+                        let beta = l.read(self.tensor(*b))?;
+                        let dt_bias = l.read(self.tensor(*dt_bias))?;
+                        let a_log = l.read(self.tensor(*a_log))?;
+                        let slab = l.read(pool.state)?;
+                        let indptr = l.read(mixed.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let tuning = l.tuning();
+                        let (yv, next) = ssm::kda_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            forget,
+                            beta,
+                            dt_bias,
+                            a_log,
+                            slab,
+                            slots,
+                            *heads,
+                            *head_dim,
+                            *norm_eps,
+                            *gate_floor,
+                            y.landing(),
+                            tuning,
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.state, next)
+                    })
+                }
             }
             Ssm::ShortConv {
                 x,
@@ -560,47 +482,41 @@ impl Run<'_> {
                 y,
             } => {
                 let pool = self.recurrent(*state);
-                conv_bank("ssm.short_conv", &pool)?;
                 let y = self.tensor(*y);
-                lower(self.ctx(), |l| {
-                    let xv = l.read(self.tensor(*x))?;
-                    let w = l.read(self.tensor(*weight))?;
-                    let bank = l.read(pool.conv_state)?;
-                    let slots = l.slots(&pool)?;
-                    let (yv, next) =
-                        ssm::short_conv(l.f(), xv, w, bank, slots, *conv_width, y.landing())?;
-                    l.land(y, yv)?;
-                    l.land(pool.new_conv_state, next)
-                })
-            }
-            Ssm::ShortConvChunked {
-                x,
-                weight,
-                state,
-                conv_width,
-                y,
-            } => {
-                let pool = self.recurrent(*state);
-                conv_bank("ssm.short_conv_chunked", &pool)?;
-                let (x, y) = (self.ragged(*x), self.tensor(*y));
-                lower(self.ctx(), |l| {
-                    let data = l.read(x.data)?;
-                    let w = l.read(self.tensor(*weight))?;
-                    let bank = l.read(pool.conv_state)?;
-                    let indptr = l.read(x.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let (yv, next) = ssm::short_conv_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        w,
-                        bank,
-                        slots,
-                        *conv_width,
-                        y.landing(),
-                    )?;
-                    l.land(y, yv)?;
-                    l.land(pool.new_conv_state, next)
-                })
+                if self.is_step_window() {
+                    conv_bank("ssm.short_conv", &pool)?;
+                    lower(self.ctx(), |l| {
+                        let xv = l.read(self.tensor(*x))?;
+                        let w = l.read(self.tensor(*weight))?;
+                        let bank = l.read(pool.conv_state)?;
+                        let slots = l.slots(&pool)?;
+                        let (yv, next) =
+                            ssm::short_conv(l.f(), xv, w, bank, slots, *conv_width, y.landing())?;
+                        l.land(y, yv)?;
+                        l.land(pool.new_conv_state, next)
+                    })
+                } else {
+                    conv_bank("ssm.short_conv_chunked", &pool)?;
+                    let x = self.ragged(*x);
+                    lower(self.ctx(), |l| {
+                        let data = l.read(x.data)?;
+                        let w = l.read(self.tensor(*weight))?;
+                        let bank = l.read(pool.conv_state)?;
+                        let indptr = l.read(x.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let (yv, next) = ssm::short_conv_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            w,
+                            bank,
+                            slots,
+                            *conv_width,
+                            y.landing(),
+                        )?;
+                        l.land(y, yv)?;
+                        l.land(pool.new_conv_state, next)
+                    })
+                }
             }
             Ssm::DynConv {
                 x,
@@ -636,7 +552,7 @@ impl Run<'_> {
         l: &mut Lower<'_, '_>,
         op: &Ssm,
     ) -> Result<ssm::Mamba2, kernels_xla::Error> {
-        let (Ssm::Mamba2 {
+        let Ssm::Mamba2 {
             a_log,
             dt_bias,
             d,
@@ -646,18 +562,7 @@ impl Run<'_> {
             groups,
             state_dim,
             ..
-        }
-        | Ssm::Mamba2Chunked {
-            a_log,
-            dt_bias,
-            d,
-            norm,
-            eps,
-            heads,
-            groups,
-            state_dim,
-            ..
-        }) = op
+        } = op
         else {
             return Err(kernels_xla::Error::Unsupported { op: op.name() });
         };

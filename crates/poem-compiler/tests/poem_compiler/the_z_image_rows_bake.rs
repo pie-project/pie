@@ -366,7 +366,7 @@ fn the_refiners_attend_within_a_lane_and_the_trunk_within_the_group() {
             .filter(|node| {
                 matches!(
                     &node.op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: None,
                         selection: None,
                         bias: None,

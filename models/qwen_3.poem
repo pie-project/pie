@@ -1175,7 +1175,7 @@ def draft(m, inputs, x, logits, head):
     mtp = m.mtp
     input_draft = inputs.on(fact.drafts())
     dpos = input_draft.positions()
-    plan = ops.attn.plan_prefill(input_draft, m.q_heads, m.kv_heads, m.head_dim, None)
+    plan = ops.attn.plan(input_draft, m.q_heads, m.kv_heads, m.head_dim, None)
     hidden = x.on(fact.drafts())
     chosen = ops.sampling.argmax([logits.on(fact.drafts())])
     e = ops.gather.embed(chosen, m.embed, m.vocab)
@@ -1244,14 +1244,8 @@ def gdn_mixer(x, inputs, g):
     # The gates read each v head's beta and alpha side by side.
     ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
 
-    def run_gdn(chunked, qkv, z, ba):
-        qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel, chunked = chunked)
-        gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
-        gdn = ops.ssm.gated_delta_chunked if chunked else ops.ssm.gated_delta
-        core = gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-        # The gated norm inside the arm: a backend may land the walk's
-        # output narrower for it.
-        return rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
-
-    o = mix_lanes([qkv, z, ba], run_gdn)
+    qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
+    gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+    core = ops.ssm.gated_delta(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
+    o = rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
     return ops.linear.matmul(o, g.out_proj)

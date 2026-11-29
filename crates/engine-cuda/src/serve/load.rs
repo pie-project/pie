@@ -338,18 +338,21 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 | "fused.hc_inject"
         )
     });
+    let rep = poem_compiler::regime::desugar_with_defaults(&mut boot.trace, &pack)?;
+    if rep.expanded_nodes > 0 {
+        tracing::info!(
+            expanded_nodes = rep.expanded_nodes,
+            arm_nodes = rep.arm_nodes_created,
+            merges = rep.merges_created,
+            prepares = rep.prepares.len(),
+            "desugared RegimeSplits to Guard + Def::Merge"
+        );
+    }
     boot.trace = poem_compiler::fuse::cover::annotate_pack(boot.trace.clone(), &pack);
     boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), multi_kernels, &pack);
     #[cfg(not(feature = "rocm"))]
     {
         let tuning = kernels_cuda::tuning::Tuning::of(&chip);
-        boot.trace = crate::grouped_decode::rewrite_with(
-            boot.trace.clone(),
-            tuning.decode_grouped_prefill_from(),
-            tuning.decode_grouped_prefill_lse(),
-            tuning.decode_grouped_prefill_window(),
-            kernels_cuda::attn::decode_gqa::Gate::of(tuning),
-        );
         boot.trace = crate::narrow::gdn_out_bf16(boot.trace.clone(), || tuning.ssm_gdn_out_bf16());
     }
     // A join's independent branches side by side, where the profile forks
@@ -409,6 +412,21 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if !leaf_kernels.is_empty() {
         boot.trace =
             poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), leaf_kernels, &pack);
+    }
+    // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
+    let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
+        &boot.trace,
+        poem_compiler::zero_cliff::ZeroCliffPolicy::default(),
+    )?;
+    if !zc.load_time_evals.is_empty() || !boot.trace.cover_hints.is_empty() {
+        let hints = poem_compiler::zero_cliff::verify_cover_hints(&boot.trace);
+        tracing::info!(
+            load_time_evals = zc.load_time_evals.len(),
+            covered_weight_nodes = zc.covered_weight_nodes,
+            hints_matched = hints.matched,
+            hints_missed = hints.missed.len(),
+            "zero-cliff weight gate & CoverHint verification complete"
+        );
     }
     // The tables the weight cache streams by their rows keep their copy on
     // the pinned host tier: a row not cached is read from it in place. Told
@@ -2157,7 +2175,7 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
         .nodes
         .iter()
         .filter_map(|node| match &node.op {
-            poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDeltaChunked { v_heads, .. }) => {
+            poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { v_heads, .. }) => {
                 Some(*v_heads)
             }
             _ => None,
@@ -2191,7 +2209,11 @@ pub(super) fn activation_rungs(
     tokens.dedup();
     let mut rungs = Vec::new();
     for rung in tokens {
-        let map = poem_compiler::arena_rung(trace, budgets, compiled, rung)?;
+        let map = if rung == 1 {
+            poem_compiler::arena_decode_rung(trace, budgets, compiled, rung)?
+        } else {
+            poem_compiler::arena_rung(trace, budgets, compiled, rung)?
+        };
         if map.bytes < compiled.arena.bytes {
             rungs.push((rung, map));
         }

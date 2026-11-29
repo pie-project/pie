@@ -247,14 +247,14 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 )));
             }
             Operation::Attn(Attn::KvAppend { cache, .. }) => y.owns = Some(*cache),
-            Operation::Attn(Attn::Decode {
+            Operation::Attn(Attn::Paged {
                 plan,
                 cache,
                 window,
                 ..
             }) => {
                 y.reads = Some((*cache, *window));
-                if let Some(Operation::Attn(Attn::PlanDecode {
+                if let Some(Operation::Attn(Attn::Plan {
                     q_heads,
                     kv_heads,
                     head_dim,

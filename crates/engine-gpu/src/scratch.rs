@@ -223,24 +223,17 @@ impl Rooms {
             .nodes
             .iter()
             .filter_map(|node| match &node.op {
-                Operation::Attn(
-                    Attn::Decode {
-                        o,
-                        head_dim,
-                        selection: None,
-                        bias: None,
-                        lse: None,
-                        ..
-                    }
-                    | Attn::Decode {
-                        o,
-                        head_dim,
-                        selection: None,
-                        bias: None,
-                        lse: Some(_),
-                        ..
-                    },
-                ) => of(*o).map(|rect| (rect.width, rect.rows, *head_dim)),
+                Operation::Attn(Attn::Paged {
+                    o,
+                    head_dim,
+                    causal: true,
+                    floor: None,
+                    selection: None,
+                    bias: None,
+                    selected: None,
+                    rel: None,
+                    ..
+                }) => of(*o).map(|rect| (rect.width, rect.rows, *head_dim)),
                 _ => None,
             })
             .filter(|(width, _, head_dim)| *width > 0 && *head_dim > 0 && width % head_dim == 0)
@@ -590,10 +583,12 @@ pub fn windowed_decodes(trace: &Trace) -> Vec<(u32, bool)> {
 fn decodes_where(trace: &Trace, keep: impl Fn(Option<u32>) -> bool) -> Vec<(u32, bool)> {
     let mut out: Vec<(u32, bool)> = Vec::new();
     for node in &trace.nodes {
-        let Operation::Attn(Attn::Decode {
+        let Operation::Attn(Attn::Paged {
             head_dim,
             lse,
             window,
+            causal: true,
+            floor: None,
             selection: None,
             bias: None,
             selected: None,

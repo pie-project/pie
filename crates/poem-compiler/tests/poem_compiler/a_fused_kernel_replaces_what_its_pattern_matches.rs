@@ -394,9 +394,9 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
             let cache = p.cache("kv");
             let plan = p.value(
                 "plan",
-                poem_ir::Ty::Struct(poem_ir::StructKind::AttnPrefillPlan),
+                poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan),
             );
-            let (o, lse) = both(attn::prefill(
+            let (o, lse) = both(attn::paged(
                 &q,
                 &plan,
                 cache,
@@ -458,7 +458,7 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
                 slice[1].op.name(),
                 slice[33].op.name(),
             ),
-            ("attn.prefill", "attn.pool_lse", "attn.sink")
+            ("attn.paged", "attn.pool_lse", "attn.sink")
         );
         assert!(
             matches!(slice[1].op, poem_ir::Operation::Attn(poem_ir::Attn::PoolLse { selection, .. }) if selection.is_some() == selected),
@@ -476,41 +476,15 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
 /// the sink keeps the pair apart.
 #[test]
 fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
-    let sinked = |decode: bool, scores: bool| {
+    let sinked = |window: Option<u32>, scores: bool| {
         trace(move |p| {
             let q = p.rows("q", 512);
             let cache = p.cache("kv");
-            let (o, lse) = if decode {
-                let plan = p.value(
-                    "plan",
-                    poem_ir::Ty::Struct(poem_ir::StructKind::AttnDecodePlan),
-                );
-                both(attn::decode(
-                    &q,
-                    &plan,
-                    cache,
-                    Some(128),
-                    64,
-                    0.125,
-                    true,
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
-                ))
-            } else {
-                let plan = p.value(
-                    "plan",
-                    poem_ir::Ty::Struct(poem_ir::StructKind::AttnPrefillPlan),
-                );
-                both(attn::prefill(
-                    &q, &plan, cache, None, 64, 8, 0.125, true, None, true, None, None, None,
-                    false, None, None, None,
-                ))
-            };
+            let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
+            let (o, lse) = both(attn::paged(
+                &q, &plan, cache, window, 64, 8, 0.125, true, None, true, None, None, None, false,
+                None, None, None,
+            ));
             let out = attn::sink(&o, &lse, &p.weight("sinks", [8]), 64);
             elemwise::silu(&out);
             if scores {
@@ -518,23 +492,16 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
             }
         })
     };
-    for decode in [true, false] {
-        let fused = fuse(sinked(decode, false), &["fused.lse_sink"]);
+    for window in [Some(128), None] {
+        let fused = fuse(sinked(window, false), &["fused.lse_sink"]);
         assert_eq!(ops(&fused), ["fused.lse_sink", "elemwise.act"]);
         let slice = fused.first_cover_nodes();
-        assert_eq!(
-            slice[0].op.name(),
-            if decode {
-                "attn.decode"
-            } else {
-                "attn.prefill"
-            }
-        );
+        assert_eq!(slice[0].op.name(), "attn.paged");
         assert!(matches!(
             slice[1].op,
             poem_ir::Operation::Attn(poem_ir::Attn::Sink { head_dim: 64, .. })
         ));
-        let apart = sinked(decode, true);
+        let apart = sinked(window, true);
         assert_eq!(
             ops(&fuse(apart.clone(), &["fused.lse_sink"])),
             raw_ops(&apart),
@@ -920,9 +887,9 @@ fn deepseeks_attention_lands_its_output_turned_back() {
         let cache = p.cache("kv");
         let plan = p.value(
             "plan",
-            poem_ir::Ty::Struct(poem_ir::StructKind::AttnPrefillPlan),
+            poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan),
         );
-        let (o, lse) = both(attn::prefill(
+        let (o, lse) = both(attn::paged(
             &q,
             &plan,
             cache,

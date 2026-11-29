@@ -145,8 +145,8 @@ fn plan_floats(
         .map(|seat| {
             seat.map(|seat| {
                 Ok(match seat.kind {
-                    StructKind::AttnPrefillPlan => prefill(seat.reading, seat.rows_a_lane)?,
-                    StructKind::AttnDecodePlan => graph_float_bytes(&seat.reading, device.num_sm)
+                    StructKind::AttnPlan => prefill(seat.reading, seat.rows_a_lane)?
+                        .max(graph_float_bytes(&seat.reading, device.num_sm))
                         .max(decode_float_bytes(&seat.reading, budget.max_lanes)),
                     StructKind::MlaPlan => latent_float_bytes(seat.reading.head_dim, device.num_sm),
                 }

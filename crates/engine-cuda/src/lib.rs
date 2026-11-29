@@ -22,8 +22,6 @@ mod error;
 pub mod experts;
 pub mod exports;
 pub mod group;
-#[cfg(not(feature = "rocm"))]
-pub mod grouped_decode;
 pub mod inputs;
 pub(crate) mod landing_ring;
 pub mod lockstep;
@@ -235,7 +233,7 @@ pub fn shifted(op: &poem_ir::Operation) -> bool {
     matches!(reads(op), Reads::Rows | Reads::RowsAndLanes)
 }
 
-pub const PLANNED: [&str; 2] = ["attn.plan_decode", "attn.plan_prefill"];
+pub const PLANNED: [&str; 1] = ["attn.plan"];
 
 #[must_use]
 pub fn lane_shifted(op: &poem_ir::Operation) -> bool {

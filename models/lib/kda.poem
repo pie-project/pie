@@ -63,22 +63,18 @@ def run_kda(x, inputs, k):
     f = ops.linear.matmul(ops.linear.matmul(x, k.f_a), k.f_b)
     b = ops.linear.matmul(x, k.b)
 
-    def run_arm(chunked, qkv, f, b):
-        kda = ops.ssm.kda_chunked if chunked else ops.ssm.kda
-        return kda(
-            ops.ssm.causal_conv1d(qkv, k.conv, conv, k.conv_kernel, chunked = chunked),
-            f,
-            b,
-            k.dt_bias,
-            k.a_log,
-            delta,
-            k.heads,
-            k.head_dim,
-            k.norm_eps,
-            k.gate_floor,
-        )
-
-    core = mix_lanes([qkv, f, b], run_arm)
+    core = ops.ssm.kda(
+        ops.ssm.causal_conv1d(qkv, k.conv, conv, k.conv_kernel),
+        f,
+        b,
+        k.dt_bias,
+        k.a_log,
+        delta,
+        k.heads,
+        k.head_dim,
+        k.norm_eps,
+        k.gate_floor,
+    )
 
     g = x
     for proj in k.gate:

@@ -447,24 +447,20 @@ def mamba(x, inputs, m, k):
     z, rest = ops.gather.split_rows(k.in_proj(x), m.inner)
     xbc, dt = ops.gather.split_rows(rest, m.conv_dim)
 
-    def scan(chunked, xbc, dt, z):
-        return ops.ssm.mamba2(
-            ops.ssm.causal_conv1d(xbc, k.conv, k.conv_state, m.conv_kernel, k.conv_bias, chunked = chunked),
-            dt,
-            z,
-            k.a_log,
-            k.dt_bias,
-            k.d,
-            k.norm,
-            m.eps,
-            k.ssm_state,
-            m.mamba_heads,
-            m.groups,
-            m.state_dim,
-            chunked,
-        )
-
-    o = mix_lanes([xbc, dt, z], scan)
+    o = ops.ssm.mamba2(
+        ops.ssm.causal_conv1d(xbc, k.conv, k.conv_state, m.conv_kernel, k.conv_bias),
+        dt,
+        z,
+        k.a_log,
+        k.dt_bias,
+        k.d,
+        k.norm,
+        m.eps,
+        k.ssm_state,
+        m.mamba_heads,
+        m.groups,
+        m.state_dim,
+    )
     return k.out_proj(o)
 
 def attention(x, inputs, m, a):

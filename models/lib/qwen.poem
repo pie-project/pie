@@ -214,7 +214,7 @@ def draft_attn(x, inputs, plan, a, head_dim, kv_heads, rope, append = True):
     q, k = rope(q, k)
     if append:
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
-    o = ops.attn.prefill(q, plan, pages, None, d, kv_heads, a.sm_scale)
+    o = ops.attn.paged(q, plan, pages, None, d, kv_heads, a.sm_scale)
     return ops.linear.matmul(ops.elemwise.gate_sigmoid_mul(o, gate), a.o_proj)
 
 def norm_of(layout):

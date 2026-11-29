@@ -29,64 +29,53 @@ impl Run<'_> {
             } => {
                 let pool = self.recurrent(*state);
                 let out = self.tensor(*ngram_ids);
-                crate::lower::lower(self.ctx(), |l| {
-                    let ids = l.read(self.tensor(*ids))?;
-                    let slab = l.read(pool.state)?;
-                    let map = l.read_opt(map.map(|m| self.tensor(m)))?;
-                    let slots = l.slots(&pool)?;
-                    let (rows, next) = gather::ngram::ngram_ids(
-                        l.f(),
-                        ids,
-                        slab,
-                        slots,
-                        *eos,
-                        mults,
-                        primes,
-                        offsets,
-                        *heads_per_ngram,
-                        map,
-                        out.landing(),
-                    )?;
-                    l.land(out, rows)?;
-                    l.land(pool.state, next)
-                })
-            }
-            Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
-            } => {
-                let pool = self.recurrent(*state);
-                let ids = self.ragged(*ids);
-                let out = self.tensor(*ngram_ids);
-                crate::lower::lower(self.ctx(), |l| {
-                    let data = l.read(ids.data)?;
-                    let slab = l.read(pool.state)?;
-                    let map = l.read_opt(map.map(|m| self.tensor(m)))?;
-                    let indptr = l.read(ids.indptr)?;
-                    let slots = l.slots(&pool)?;
-                    let (rows, next) = gather::ngram::ngram_ids_chunked(
-                        l.f(),
-                        kernels_xla::tensor::RaggedTensor { data, indptr },
-                        slab,
-                        slots,
-                        *eos,
-                        mults,
-                        primes,
-                        offsets,
-                        *heads_per_ngram,
-                        map,
-                        out.landing(),
-                    )?;
-                    l.land(out, rows)?;
-                    l.land(pool.state, next)
-                })
+                if self.is_step_window() {
+                    crate::lower::lower(self.ctx(), |l| {
+                        let ids = l.read(self.tensor(*ids))?;
+                        let slab = l.read(pool.state)?;
+                        let map = l.read_opt(map.map(|m| self.tensor(m)))?;
+                        let slots = l.slots(&pool)?;
+                        let (rows, next) = gather::ngram::ngram_ids(
+                            l.f(),
+                            ids,
+                            slab,
+                            slots,
+                            *eos,
+                            mults,
+                            primes,
+                            offsets,
+                            *heads_per_ngram,
+                            map,
+                            out.landing(),
+                        )?;
+                        l.land(out, rows)?;
+                        l.land(pool.state, next)
+                    })
+                } else {
+                    let ids = self.ragged(*ids);
+                    crate::lower::lower(self.ctx(), |l| {
+                        let data = l.read(ids.data)?;
+                        let slab = l.read(pool.state)?;
+                        let map = l.read_opt(map.map(|m| self.tensor(m)))?;
+                        let indptr = l.read(ids.indptr)?;
+                        let slots = l.slots(&pool)?;
+                        let (rows, next) = gather::ngram::ngram_ids_chunked(
+                            l.f(),
+                            kernels_xla::tensor::RaggedTensor { data, indptr },
+                            slab,
+                            slots,
+                            *eos,
+                            mults,
+                            primes,
+                            offsets,
+                            *heads_per_ngram,
+                            map,
+                            out.landing(),
+                        )?;
+                        l.land(out, rows)?;
+                        l.land(pool.state, next)
+                    })
+                }
             }
             // A streamed table: each token row's row of the pool, as the
             // host placed it (`crate::store::streamed`).

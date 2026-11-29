@@ -11,7 +11,10 @@ pub fn gdn_out_bf16(mut trace: Trace, on: impl FnOnce() -> bool) -> Trace {
     let walks = trace
         .nodes
         .iter()
-        .any(|node| matches!(node.op, Operation::Ssm(Ssm::GatedDeltaChunked { .. })));
+        .any(|node| {
+            matches!(node.op, Operation::Ssm(Ssm::GatedDelta { .. }))
+                && !poem_compiler::regime::is_step_arm(&trace, node)
+        });
     if !walks || !on() {
         return trace;
     }
@@ -40,7 +43,11 @@ pub fn gdn_out_bf16(mut trace: Trace, on: impl FnOnce() -> bool) -> Trace {
         .nodes
         .iter()
         .filter_map(|node| match &node.op {
-            Operation::Ssm(Ssm::GatedDeltaChunked { y, .. }) => Some(y.0 as usize),
+            Operation::Ssm(Ssm::GatedDelta { y, .. })
+                if !poem_compiler::regime::is_step_arm(&trace, node) =>
+            {
+                Some(y.0 as usize)
+            }
             _ => None,
         })
         .filter(|&y| readers[y] == 1 && normed[y] && !held[y])

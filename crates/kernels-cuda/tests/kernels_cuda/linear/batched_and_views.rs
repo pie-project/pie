@@ -5,7 +5,7 @@
 
 use crate::common::{Gpu, Lcg, from_bf16, to_bf16};
 use dtype::Dtype;
-use kernels_cuda::{attn::mla, gather, tensor::Tensor};
+use kernels_cuda::{attn::mla, gather, linear::moe, tensor::Tensor};
 
 #[test]
 fn batched_matmul_slice_and_transpose_match_host_reference() {
@@ -94,4 +94,63 @@ fn batched_matmul_slice_and_transpose_match_host_reference() {
         }
     }
     let _ = to_bf16(0.0);
+}
+
+#[test]
+fn matmul_indexed_bank_and_weighted_sum_match_host_reference() {
+    let mut gpu = Gpu::open();
+    let mut rng = Lcg::seeded(0x4e35_0005);
+
+    // Multi-slot Def::Bank matmul: T=4 tokens, K=64, N=32, S=6 slots, top_k=2.
+    let (t, k, n, slots, top_k) = (4usize, 64usize, 32usize, 6usize, 2usize);
+    let (x_raw, x_f32) = rng.row(t * k);
+    let (bank_raw, bank_f32) = rng.row(slots * n * k);
+    let routes: Vec<i32> = vec![0, 3, 2, 5, 1, 4, 3, 0];
+    let weights: Vec<f32> = vec![0.6, 0.4, 0.75, 0.25, 0.5, 0.5, 0.8, 0.2];
+
+    let x_t = Tensor::new(gpu.up(&x_raw), t as u32, k as u32, Dtype::Bf16);
+    let bank_t = Tensor::new(gpu.up(&bank_raw), slots as u32, (n * k) as u32, Dtype::Bf16);
+    let routes_t = Tensor::new(gpu.up(&routes), t as u32, top_k as u32, Dtype::I32);
+    let weights_t = Tensor::new(gpu.up(&weights), t as u32, top_k as u32, Dtype::F32);
+
+    let per_slot_ptr = gpu.zeros(t * top_k * n * 2);
+    let mut per_slot_t = Tensor::new(per_slot_ptr, (t * top_k) as u32, n as u32, Dtype::Bf16);
+    let ctx = gpu.ctx();
+    gpu.laid(&ctx, |ctx| {
+        moe::matmul_select(
+            ctx,
+            x_t,
+            bank_t,
+            routes_t,
+            &mut per_slot_t,
+            moe::ExpertTable::RESIDENT,
+        )
+    })
+    .expect("matmul_select fires");
+
+    let y_ptr = gpu.zeros(t * n * 2);
+    let mut y_t = Tensor::new(y_ptr, t as u32, n as u32, Dtype::Bf16);
+    moe::weighted_sum(&ctx, per_slot_t, weights_t, &mut y_t).expect("weighted_sum fires");
+    gpu.sync();
+
+    let got: Vec<u16> = gpu.down(y_ptr, t * n);
+    for ti in 0..t {
+        for ni in 0..n {
+            let mut acc = 0.0f32;
+            for ki_slot in 0..top_k {
+                let s = routes[ti * top_k + ki_slot] as usize;
+                let w = weights[ti * top_k + ki_slot];
+                let mut dot = 0.0f32;
+                for kk in 0..k {
+                    dot += x_f32[ti * k + kk] * bank_f32[(s * n + ni) * k + kk];
+                }
+                acc += w * dot;
+            }
+            let have = from_bf16(got[ti * n + ni]);
+            assert!(
+                (have - acc).abs() <= 0.1 + 0.03 * acc.abs(),
+                "indexed bank [{ti},{ni}]: {have} vs {acc}"
+            );
+        }
+    }
 }

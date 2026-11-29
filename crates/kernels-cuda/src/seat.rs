@@ -32,13 +32,11 @@ const fn entry(name: &'static str, reads: Reads) -> EntryInfo {
 }
 
 pub const ENTRIES: &[EntryInfo] = &[
-    entry("attn.decode", Reads::RowsAndLanes),
+    entry("attn.paged", Reads::RowsAndLanes),
     entry("fused.lse_sink", Reads::RowsAndLanes),
     entry("fused.pool_attention", Reads::Rows),
-    entry("attn.prefill", Reads::RowsAndLanes),
     entry("attn.ragged", Reads::RowsAndLanes),
-    entry("attn.plan_decode", Reads::Nothing),
-    entry("attn.plan_prefill", Reads::Nothing),
+    entry("attn.plan", Reads::Nothing),
     entry("attn.index_layernorm_rope", Reads::Rows),
     entry("attn.index_rope", Reads::Rows),
     entry("attn.index_block_mean", Reads::Rows),
@@ -51,21 +49,15 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("fused.mla_prefill_expanded", Reads::Rows),
     entry("attn.mla_prefill", Reads::Rows),
     entry("attn.mla_split_q_b", Reads::Rows),
-    entry("gather.ngram_ids", Reads::Rows),
+    entry("gather.ngram_ids", Reads::RowsAndLanes),
     entry("attn.pool_lse", Reads::Rows),
     entry("ssm.short_conv", Reads::RowsAndLanes),
     entry("attn.sink", Reads::Rows),
     entry("ssm.causal_conv1d", Reads::RowsAndLanes),
     entry("ssm.gated_delta", Reads::RowsAndLanes),
     entry("ssm.gdn_gates", Reads::Rows),
-    entry("ssm.kda", Reads::Rows),
-    entry("ssm.mamba2", Reads::Rows),
-    entry("gather.ngram_ids_chunked", Reads::RowsAndLanes),
-    entry("ssm.short_conv_chunked", Reads::RowsAndLanes),
-    entry("ssm.causal_conv1d_chunked", Reads::RowsAndLanes),
-    entry("ssm.gated_delta_chunked", Reads::RowsAndLanes),
-    entry("ssm.kda_chunked", Reads::RowsAndLanes),
-    entry("ssm.mamba2_chunked", Reads::RowsAndLanes),
+    entry("ssm.kda", Reads::RowsAndLanes),
+    entry("ssm.mamba2", Reads::RowsAndLanes),
     entry("elemwise.act", Reads::Rows),
     entry("elemwise.binary", Reads::Rows),
     entry("elemwise.add_bias", Reads::Rows),
@@ -154,7 +146,7 @@ mod tests {
     }
 
     fn lookup_reads_the_table() {
-        assert_eq!(reads("ssm.kda_chunked"), Reads::RowsAndLanes);
+        assert_eq!(reads("ssm.kda"), Reads::RowsAndLanes);
         assert_eq!(reads("elemwise.rmsnorm"), Reads::Rows);
         assert_eq!(reads("linear.matmul"), Reads::Nothing);
     }

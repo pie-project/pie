@@ -530,6 +530,17 @@ impl<'c> Run<'c> {
         &self.window().indptr_host
     }
 
+    /// Whether every lane in the active window carries exactly 1 token
+    /// (single-token decode step regime vs. multi-token / ragged chunked regime).
+    pub(crate) fn is_step_window(&self) -> bool {
+        let window = self.window();
+        if window.indptr_host.len() >= 2 {
+            window.indptr_host.windows(2).all(|w| w[1] - w[0] == 1)
+        } else {
+            window.span.rows == window.span.lanes
+        }
+    }
+
     pub(crate) fn cut_rows(&self, handle: Tensor) -> Tensor {
         let span = self.window().span;
         self.slice(handle, span.row_offset, span.rows)
@@ -1027,6 +1038,14 @@ impl<'c> Run<'c> {
         self.structs[at] = Some(built);
     }
 
+    pub(crate) fn slot(&self, id: ValueId) -> Option<&StructSlot> {
+        self.structs[self.struct_at(id)].as_ref()
+    }
+
+    pub(crate) fn is_decode_plan(&self, id: ValueId) -> bool {
+        matches!(self.slot(id), Some(StructSlot::Decode(_)))
+    }
+
     pub(crate) fn decode_plan(&self, id: ValueId) -> &DecodePlan {
         match &self.structs[self.struct_at(id)] {
             Some(StructSlot::Decode(plan)) => plan,
@@ -1042,9 +1061,17 @@ impl<'c> Run<'c> {
         }
     }
 
-    pub(crate) fn prefill_plan(&self, id: ValueId) -> &PrefillPlan {
+    pub(crate) fn prefill_plan(&self, id: ValueId) -> PrefillPlan {
         match &self.structs[self.struct_at(id)] {
-            Some(StructSlot::Prefill(plan)) => plan,
+            Some(StructSlot::Prefill(plan)) => *plan,
+            Some(StructSlot::Decode(d)) => PrefillPlan {
+                kv_len: d.kv_len,
+                positions: d.positions,
+                request_of_token: d.request_of_token,
+                mask: d.mask,
+                mask_enabled: d.mask_enabled,
+                mask_stride: d.mask_stride,
+            },
             Some(_) => panic!(
                 "value {} holds another plan kind, and this op consumes a prefill plan",
                 id.0

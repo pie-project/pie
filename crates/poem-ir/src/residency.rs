@@ -338,13 +338,13 @@ fn width(trace: &Trace, v: ValueId) -> u32 {
     }
 }
 
-/// Whether `ids` are hashed n-gram ids: made by [`Gather::NgramIds`] or
-/// [`Gather::NgramIdsChunked`], or merged from arms that each are.
+/// Whether `ids` are hashed n-gram ids: made by [`Gather::NgramIds`], or
+/// merged from arms that each are.
 fn hashed(trace: &Trace, ids: ValueId) -> bool {
     match &trace.values[ids.0 as usize].def {
         Def::Op(n) => matches!(
             trace.nodes[*n as usize].op,
-            Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. })
+            Operation::Gather(Gather::NgramIds { .. })
         ),
         Def::Merge(arms) => !arms.is_empty() && arms.iter().all(|(arm, _)| hashed(trace, *arm)),
         _ => false,

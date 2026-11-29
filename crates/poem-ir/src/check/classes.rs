@@ -444,10 +444,8 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::PoolKvAppend { .. }
             | Attn::PoolStateWrite { .. } => true,
             Attn::ReplayFloor { .. } => true,
-            Attn::PlanDecode { .. }
-            | Attn::PlanPrefill { .. }
-            | Attn::Decode { .. }
-            | Attn::Prefill { .. }
+            Attn::Plan { .. }
+            | Attn::Paged { .. }
             | Attn::Dense { .. }
             | Attn::Ragged { .. }
             | Attn::Voxel { .. }
@@ -474,8 +472,7 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::WindowSink { .. }
             | Attn::IndexTopk { .. }
             | Attn::IndexBlockMean { .. }
-            | Attn::PoolBoundary { decode: true, .. }
-            | Attn::PoolBoundary { decode: false, .. }
+            | Attn::PoolBoundary { .. }
             | Attn::PoolGather { .. }
             | Attn::PoolLse {
                 selection: None, ..
@@ -490,7 +487,7 @@ fn writes_cache(op: &Operation) -> bool {
             Conv::CacheStore { .. } => true,
             _ => false,
         },
-        Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. }) => true,
+        Operation::Gather(Gather::NgramIds { .. }) => true,
         Operation::Linear(_)
         | Operation::Elemwise(_)
         | Operation::Gather(_)

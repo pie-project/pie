@@ -14,7 +14,7 @@ use crate::compile::stream::place::KvSched;
 use crate::compile::stream::unit::{Joint, Lowering, Side, Step, side_of};
 use crate::kernel::{Column, ColumnAsk, GemmForm, Kernel, LineAlong, R, Source, UnitKernel};
 use crate::tuning;
-use poem_ir::{Attn, Def, Operation};
+use poem_ir::{Attn, Operation};
 
 /// Attention on a K / V column.
 pub struct Attention;
@@ -126,57 +126,13 @@ impl UnitKernel for Attention {
             }) => {
                 appended.push((*cache, r.cols(*k), r.cols(*v)));
             }
-            Operation::Attn(Attn::Prefill {
+            Operation::Attn(Attn::Paged {
                 q,
                 cache,
                 head_dim,
                 kv_heads,
                 sm_scale,
                 causal,
-                o,
-                ..
-            }) => {
-                let Some(&(_, k, v)) = appended.iter().find(|(c, _, _)| c == cache) else {
-                    return Err(refuse(
-                        at,
-                        "attn.prefill reads pages no step of its unit appends".into(),
-                    ));
-                };
-                let q = r.cols(*q);
-                for c in [q, k, v] {
-                    if side_of(sides, c) != Some(Side::Col) {
-                        return Err(refuse(
-                            at,
-                            "attn.prefill reads a q / k / v not at the column roots".into(),
-                        ));
-                    }
-                }
-                **joint = Some(Joint {
-                    q_heads: q.width / head_dim,
-                    kv_heads: *kv_heads,
-                    head_dim: *head_dim,
-                    scale: *sm_scale,
-                    causal: *causal,
-                    window: None,
-                    state: None,
-                    sink: None,
-                    kv_rep: 1,
-                });
-                steps.push(Step::Store { q, k, v });
-                sides.insert(*o, Side::Col);
-                steps.push(Step::Attend {
-                    out: *o,
-                    round: r.round(*o),
-                });
-            }
-            // a decode step's attention over its layer's cache: the row stored with its query
-            // (at its position), then attending every row stored at or before it
-            Operation::Attn(Attn::Decode {
-                q,
-                plan,
-                cache,
-                head_dim,
-                sm_scale,
                 window,
                 o,
                 lse,
@@ -195,7 +151,7 @@ impl UnitKernel for Attention {
                                     if so == o && sl == l)
                             })
                             .ok_or_else(|| {
-                                refuse(at, "attn.decode's log-sum-exp is read by no sink".into())
+                                refuse(at, "attn.paged's log-sum-exp is read by no sink".into())
                             })?;
                         let Operation::Attn(Attn::Sink { sink, .. }) = &trace.nodes[sn as usize].op
                         else {
@@ -208,15 +164,8 @@ impl UnitKernel for Attention {
                 let Some(&(_, k, v)) = appended.iter().find(|(c, _, _)| c == cache) else {
                     return Err(refuse(
                         at,
-                        "attn.decode reads pages no step of its unit appends".into(),
+                        "attn.paged reads pages no step of its unit appends".into(),
                     ));
-                };
-                let kv_heads = match r.def(*plan) {
-                    Some(Def::Op(n)) => match &trace.nodes[*n as usize].op {
-                        Operation::Attn(Attn::PlanDecode { kv_heads, .. }) => *kv_heads,
-                        _ => return Err(refuse(at, "attn.decode's plan is no decode plan".into())),
-                    },
-                    _ => return Err(refuse(at, "attn.decode's plan is no decode plan".into())),
                 };
                 let q = r.cols(*q);
                 for c in [q, k, v] {
@@ -224,8 +173,8 @@ impl UnitKernel for Attention {
                         return Err(refuse(
                             at,
                             format!(
-                                "attn.decode reads a q / k / v not at the column roots (value \
-                             %{} at {:?})",
+                                "attn.paged reads a q / k / v not at the column roots (value \
+                                 %{} at {:?})",
                                 c.base.0,
                                 side_of(sides, c)
                             ),
@@ -234,10 +183,10 @@ impl UnitKernel for Attention {
                 }
                 **joint = Some(Joint {
                     q_heads: q.width / head_dim,
-                    kv_heads,
+                    kv_heads: *kv_heads,
                     head_dim: *head_dim,
                     scale: *sm_scale,
-                    causal: true,
+                    causal: *causal,
                     window: *window,
                     state: None,
                     sink,

@@ -101,9 +101,9 @@ impl Build {
         let last_page_len = self.input(1);
         let kv_len = self.input(1);
         let node = self.trace.nodes.len() as u32;
-        let plan = self.value(Def::Op(node), Ty::Struct(StructKind::AttnDecodePlan));
+        let plan = self.value(Def::Op(node), Ty::Struct(StructKind::AttnPlan));
         self.push(
-            Attn::PlanDecode {
+            Attn::Plan {
                 kv_indptr,
                 kv_indices,
                 last_page_len,
@@ -125,17 +125,20 @@ impl Build {
         let node = self.trace.nodes.len() as u32;
         let o = self.value(Def::Op(node), act(4));
         self.push(
-            Attn::Decode {
+            Attn::Paged {
                 mask: None,
                 q,
                 plan,
                 cache,
                 window: None,
                 head_dim: 4,
+                kv_heads: 1,
+                causal: true,
                 sm_scale: 1.0,
                 o,
                 selection: None,
                 bias: None,
+                floor: None,
                 selected: None,
                 rel: None,
                 lse: None,

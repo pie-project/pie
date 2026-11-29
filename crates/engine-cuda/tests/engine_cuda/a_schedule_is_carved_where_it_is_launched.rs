@@ -58,8 +58,8 @@ impl ForwardHybrid for TokensAndLatents {
             &txt.write_page(KV_ROW),
             &txt.write_offset(KV_ROW),
         );
-        let plan = ops::attn::plan_prefill(&txt, HEADS, HEADS, HEAD_DIM, None);
-        let o = ops::attn::prefill(
+        let plan = ops::attn::plan(&txt, HEADS, HEADS, HEAD_DIM, None);
+        let o = ops::attn::paged(
             &q, &plan, pages, None, HEAD_DIM, HEADS, SM_SCALE, false, None, true, None, None, None,
             false, None, None, None,
         )

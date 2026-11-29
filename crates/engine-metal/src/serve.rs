@@ -824,27 +824,20 @@ impl Classes {
         let masked = classes_running(trace, compiled, |op| {
             matches!(
                 op,
-                Operation::Attn(
-                    poem_ir::Attn::Prefill {
-                        mask: Some(_),
-                        selection: None,
-                        bias: None,
-                        ..
-                    } | poem_ir::Attn::Decode {
-                        mask: Some(_),
-                        selection: None,
-                        bias: None,
-                        selected: None,
-                        rel: None,
-                        ..
-                    }
-                )
+                Operation::Attn(poem_ir::Attn::Paged {
+                    mask: Some(_),
+                    selection: None,
+                    bias: None,
+                    selected: None,
+                    rel: None,
+                    ..
+                })
             )
         });
         let wide = classes_running(trace, compiled, |op| {
             matches!(
                 op,
-                Operation::Attn(poem_ir::Attn::Prefill { causal: false, .. })
+                Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
             )
         });
         // Mask bits are staged per lane with causality baked in, unclipped
@@ -853,7 +846,7 @@ impl Classes {
         let causal_masked = classes_running(trace, compiled, |op| {
             matches!(
                 op,
-                Operation::Attn(poem_ir::Attn::Prefill {
+                Operation::Attn(poem_ir::Attn::Paged {
                     mask: Some(_),
                     causal: true,
                     ..

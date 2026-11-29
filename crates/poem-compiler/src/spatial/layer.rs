@@ -191,7 +191,7 @@ pub fn single_token(trace: &Trace, g: &Guard) -> bool {
 
 /// The ops outside the layers a program carries, from the token embedding on.
 const OUTER: &[&str] = &[
-    "attn.plan_decode",
+    "attn.plan",
     "elemwise.act",
     "elemwise.binary",
     "elemwise.cast",
@@ -598,20 +598,20 @@ impl Body<'_, '_> {
                 };
                 self.matvec(self.r.resolve(*x), op, experts, &outs)
             }
-            Operation::Attn(Attn::Decode {
+            Operation::Attn(Attn::Paged {
                 plan,
                 cache,
                 window,
                 ..
             }) if !self.r.stream => {
-                let Some(Operation::Attn(Attn::PlanDecode {
+                let Some(Operation::Attn(Attn::Plan {
                     q_heads,
                     kv_heads,
                     head_dim,
                     ..
                 })) = self.r.maker(*plan)
                 else {
-                    return Err(format!("{name}: its plan is no decode plan"));
+                    return Err(format!("{name}: its plan is no attention plan"));
                 };
                 let shared_from = match self.r.owner.get(cache) {
                     Some(&o) if o == self.layer => None,
@@ -808,7 +808,7 @@ pub fn lower(
             None if !OUTER.contains(&op) => {
                 return Err(format!("{name}: node {at}: {op} has no spatial lowering"));
             }
-            None if op == "attn.plan_decode" => {}
+            None if op == "attn.plan" => {}
             None => {
                 let (mut ins, mut outs) = (Vec::new(), Vec::new());
                 node.op.inputs(&mut ins);

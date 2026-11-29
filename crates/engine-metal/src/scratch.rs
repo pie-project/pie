@@ -377,20 +377,12 @@ impl Scratch {
         let mut constant_at = 0u64;
         let mut ple: Vec<PleHash> = Vec::new();
         for node in &trace.nodes {
-            let Operation::Gather(
-                Gather::NgramIds {
-                    mults,
-                    primes,
-                    offsets,
-                    ..
-                }
-                | Gather::NgramIdsChunked {
-                    mults,
-                    primes,
-                    offsets,
-                    ..
-                },
-            ) = &node.op
+            let Operation::Gather(Gather::NgramIds {
+                mults,
+                primes,
+                offsets,
+                ..
+            }) = &node.op
             else {
                 continue;
             };
@@ -626,9 +618,8 @@ fn stages_masks(trace: &Trace) -> bool {
         matches!(
             &node.op,
             Operation::Attn(
-                poem_ir::Attn::Prefill { mask: Some(_), .. }
-                    | poem_ir::Attn::Prefill { causal: false, .. }
-                    | poem_ir::Attn::Decode { mask: Some(_), .. }
+                poem_ir::Attn::Paged { mask: Some(_), .. }
+                    | poem_ir::Attn::Paged { causal: false, .. }
             )
         )
     })

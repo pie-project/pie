@@ -273,7 +273,7 @@ def text_layer(l, banks, kv):
         q, k = ops.elemwise.rope(q, positions, a.head_dim, a.theta, turn, k = k)
         pages = arm.kv(s.kv)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.prefill(q, plans[0 if a.window else 1], pages, a.window, a.head_dim, a.kv_heads, 1.0)
+        o = ops.attn.paged(q, plans[0 if a.window else 1], pages, a.window, a.head_dim, a.kv_heads, 1.0)
         y = ops.elemwise.residual_add(rmsnorm(s.o(o), s.post_attn_norm, g.eps), y)
         h = rmsnorm(y, s.pre_ffw_norm, g.eps)
         f = s.down(ops.linear.glu(s.gate(h), gating.geglu_tanh(), up = s.up(h)))
@@ -607,7 +607,7 @@ def text(arm, te):
     alone and all side by side, through each connector's input projection
     (its rows rescaled to its width), the two side by side."""
     g = GEMMA
-    plans = [ops.attn.plan_prefill(arm, g.q_heads, a.kv_heads, a.head_dim, a.window) for a in [g.sliding, g.full]]
+    plans = [ops.attn.plan(arm, g.q_heads, a.kv_heads, a.head_dim, a.window) for a in [g.sliding, g.full]]
     positions = arm.positions()
     y = te.embed(arm.tokens()) * f32(sqrt(g.hidden))
     last = len(te.layers) - 1

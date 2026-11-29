@@ -242,25 +242,6 @@ pub enum Gather {
         #[output(I32)]
         ngram_ids: ValueId,
     },
-    /// [`Gather::NgramIds`] over a prompt's rows.
-    NgramIdsChunked {
-        #[input(I32)]
-        ids: ValueId,
-        /// The window of each lane's last ids the hashes span.
-        #[input(CACHE)]
-        state: ValueId,
-        eos: u32,
-        mults: Vec<u64>,
-        primes: Vec<u64>,
-        offsets: Vec<u64>,
-        heads_per_ngram: u32,
-        /// An i64 table the ids are mapped through before hashing (Engram's
-        /// tokenizer-compressed ids); the window keeps raw ids.
-        #[input]
-        map: Option<ValueId>,
-        #[output(I32)]
-        ngram_ids: ValueId,
-    },
     /// Floor atom: element-wise codebook LUT gather `y[i] = table[indices[i]]`
     /// over a small 1D codebook (`<= 256` entries, e.g. NF4/FP4/ternary).
     CodebookLut {

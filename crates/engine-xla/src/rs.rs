@@ -167,36 +167,21 @@ impl Layout {
 
         for node in &trace.nodes {
             match &node.op {
-                Operation::Ssm(
-                    Ssm::CausalConv1d { x, state, y, .. }
-                    | Ssm::CausalConv1dChunked { x, state, y, .. },
-                ) => {
+                Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::ConvX, *x)?;
                     region(&mut layout, cache, "conv", *y)?;
                 }
-                Operation::Ssm(
-                    Ssm::GatedDelta {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::GatedDeltaChunked {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::GatedDelta {
+                    gates,
+                    state,
+                    k_heads,
+                    v_heads,
+                    k_dim,
+                    v_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     let _ = k_heads;
                     gates_cache.insert(gates.0, cache);
@@ -205,26 +190,15 @@ impl Layout {
                         .work_elems
                         .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
                 }
-                Operation::Ssm(
-                    Ssm::Kda {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::KdaChunked {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::Kda {
+                    f,
+                    b,
+                    state,
+                    heads,
+                    head_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f)?;
                     plane(&mut layout, cache, Role::KdaB, *b)?;
@@ -233,33 +207,20 @@ impl Layout {
                         .work_elems
                         .max(u64::from(*heads) * u64::from(*head_dim) * u64::from(*head_dim));
                 }
-                Operation::Ssm(
-                    Ssm::Mamba2 {
-                        dt, z, state, y, ..
-                    }
-                    | Ssm::Mamba2Chunked {
-                        dt, z, state, y, ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::Mamba2 {
+                    dt, z, state, y, ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::M2Dt, *dt)?;
                     plane(&mut layout, cache, Role::M2Z, *z)?;
                     region(&mut layout, cache, "scan", *y)?;
                 }
-                Operation::Gather(
-                    Gather::NgramIds {
-                        ids,
-                        state,
-                        ngram_ids,
-                        ..
-                    }
-                    | Gather::NgramIdsChunked {
-                        ids,
-                        state,
-                        ngram_ids,
-                        ..
-                    },
-                ) => {
+                Operation::Gather(Gather::NgramIds {
+                    ids,
+                    state,
+                    ngram_ids,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::Ids, *ids)?;
                     region(&mut layout, cache, "ngram", *ngram_ids)?;

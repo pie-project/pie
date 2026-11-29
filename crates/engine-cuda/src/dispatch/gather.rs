@@ -23,29 +23,21 @@ impl Run<'_> {
                 heads_per_ngram,
                 map,
                 ngram_ids,
-            } => kernels_cuda::gather::ngram_ids(
-                self.ctx(),
-                self.tensor(*ids),
-                &self.recurrent(*state),
-                *eos,
-                mults,
-                primes,
-                offsets,
-                *heads_per_ngram,
-                map.map(|id| self.tensor(id)),
-                &mut self.tensor(*ngram_ids),
-            ),
-            Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
             } => {
+                if self.is_step_window() {
+                    return kernels_cuda::gather::ngram_ids(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        &self.recurrent(*state),
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        map.map(|id| self.tensor(id)),
+                        &mut self.tensor(*ngram_ids),
+                    );
+                }
                 let tail = self.recurrent_tail_absolute(*state);
                 kernels_cuda::gather::ngram_ids_chunked(
                     self.ctx(),

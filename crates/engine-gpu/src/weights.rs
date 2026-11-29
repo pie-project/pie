@@ -112,20 +112,12 @@ impl<B: Backend> NgramHashes<B> {
         let mut held: Vec<(Box<[u64]>, u64)> = Vec::new();
         let mut at = 0u64;
         for node in &trace.nodes {
-            let Operation::Gather(
-                Gather::NgramIds {
-                    mults,
-                    primes,
-                    offsets,
-                    ..
-                }
-                | Gather::NgramIdsChunked {
-                    mults,
-                    primes,
-                    offsets,
-                    ..
-                },
-            ) = &node.op
+            let Operation::Gather(Gather::NgramIds {
+                mults,
+                primes,
+                offsets,
+                ..
+            }) = &node.op
             else {
                 continue;
             };

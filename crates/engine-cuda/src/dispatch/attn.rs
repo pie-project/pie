@@ -100,7 +100,7 @@ impl Run<'_> {
                 &mut self.tensor(*o),
                 self.grid_base(*grid, *q),
             ),
-            Attn::PlanDecode {
+            Attn::Plan {
                 kv_indptr,
                 kv_indices: _,
                 last_page_len: _,
@@ -111,178 +111,115 @@ impl Run<'_> {
                 window: _,
                 plan,
             } => {
-                let built = {
-                    let fire = self.bindings();
-                    let seat = self.planning(*kv_indptr, *plan)?;
-                    #[cfg(not(feature = "rocm"))]
-                    let max_grid = fa2::decode_max_grid_size(
-                        seat.shape.head_dim,
-                        seat.shape.num_q_heads,
-                        seat.shape.num_kv_heads,
-                        &fire.device,
-                    );
-                    #[cfg(feature = "rocm")]
-                    let max_grid =
-                        paged::decode_max_grid_size(seat.shape.num_kv_heads, fire.device.num_sm);
-                    plan::plan_decode(
-                        seat.kv_indptr,
-                        seat.kv_len,
-                        seat.shape,
-                        seat.live,
-                        seat.window,
-                        fire.capture,
-                        max_grid,
-                        fire.toggles,
-                        &fire.device,
-                        seat.workspace,
-                    )?
-                };
-                if crate::serve::diag::on().plan_trace.is_some() {
-                    let seat = self.planning(*kv_indptr, *plan)?;
-                    eprintln!(
-                        "[plan-trace] decode capture={} rows={} live={:?} window={:?} grant={:?} info={:?}",
-                        self.bindings().capture,
-                        seat.rows,
-                        seat.live,
-                        seat.window,
-                        seat.workspace,
-                        built.info
-                    );
-                }
-                // The fire's mask offsets and words, where it staged them: a
-                // decode reading the masks finds each request's here.
-                let built = plan::DecodePlan {
-                    mask_indptr: self.mask_indptr(),
-                    mask_origin: self.mask_origin(),
-                    ..built
-                };
-                built.stage(self.ctx())?;
-                self.put(*plan, StructSlot::Decode(built));
-                Ok(())
-            }
-            Attn::PlanPrefill {
-                kv_indptr,
-                kv_indices: _,
-                last_page_len: _,
-                kv_len: _,
-                q_heads: _,
-                kv_heads: _,
-                head_dim: _,
-                window: _,
-                plan,
-            } => {
-                let built = {
-                    let fire = self.bindings();
-                    let seat = self.planning(*kv_indptr, *plan)?;
-                    let spans = self.mask_indptr();
-                    debug_assert_eq!(seat.live.rows, self.total_tokens());
-                    match self.declared(*plan) {
-                        StructKind::AttnPrefillPlan => {
-                            let mut built = plan::plan_prefill(
-                                self.qo_indptr_host(),
-                                seat.kv_indptr,
-                                seat.kv_len,
-                                seat.rows,
-                                seat.shape,
-                                seat.live,
-                                seat.window,
-                                true,
-                                fire.capture,
-                                spans,
-                                &fire.device,
-                                fire.toggles,
-                                seat.workspace,
-                            )?;
-                            built.mask_origin = self.mask_origin();
-                            if let Some(wanted) = crate::serve::diag::on().plan_trace.as_deref()
-                                && (wanted == "all" || wanted == seat.rows.to_string())
-                            {
-                                let ints: Vec<i32> = built
-                                    .int_upload
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .take(96)
-                                    .map(|b| i32::from_le_bytes(*b))
-                                    .collect();
-                                eprintln!(
-                                    "[plan-trace] capture={} rows={} live={:?} window={:?} grant={:?} info={:?} int_bytes={} float_bytes={} ints[..96]={:?}",
-                                    fire.capture,
+                let seat = self.planning(*kv_indptr, *plan)?;
+                let use_decode = self.plan_as_decode(*plan, seat.shape, seat.window);
+                if use_decode {
+                    let built = {
+                        let fire = self.bindings();
+                        #[cfg(not(feature = "rocm"))]
+                        let max_grid = fa2::decode_max_grid_size(
+                            seat.shape.head_dim,
+                            seat.shape.num_q_heads,
+                            seat.shape.num_kv_heads,
+                            &fire.device,
+                        );
+                        #[cfg(feature = "rocm")]
+                        let max_grid = paged::decode_max_grid_size(
+                            seat.shape.num_kv_heads,
+                            fire.device.num_sm,
+                        );
+                        plan::plan_decode(
+                            seat.kv_indptr,
+                            seat.kv_len,
+                            seat.shape,
+                            seat.live,
+                            seat.window,
+                            fire.capture,
+                            max_grid,
+                            fire.toggles,
+                            &fire.device,
+                            seat.workspace,
+                        )?
+                    };
+                    if crate::serve::diag::on().plan_trace.is_some() {
+                        eprintln!(
+                            "[plan-trace] decode capture={} rows={} live={:?} window={:?} grant={:?} info={:?}",
+                            self.bindings().capture,
+                            seat.rows,
+                            seat.live,
+                            seat.window,
+                            seat.workspace,
+                            built.info
+                        );
+                    }
+                    let built = plan::DecodePlan {
+                        mask_indptr: self.mask_indptr(),
+                        mask_origin: self.mask_origin(),
+                        ..built
+                    };
+                    built.stage(self.ctx())?;
+                    self.put(*plan, StructSlot::Decode(built));
+                } else {
+                    let built = {
+                        let fire = self.bindings();
+                        let spans = self.mask_indptr();
+                        debug_assert_eq!(seat.live.rows, self.total_tokens());
+                        match self.declared(*plan) {
+                            StructKind::AttnPlan => {
+                                let mut built = plan::plan_prefill(
+                                    self.qo_indptr_host(),
+                                    seat.kv_indptr,
+                                    seat.kv_len,
                                     seat.rows,
+                                    seat.shape,
                                     seat.live,
                                     seat.window,
+                                    true,
+                                    fire.capture,
+                                    spans,
+                                    &fire.device,
+                                    fire.toggles,
                                     seat.workspace,
-                                    built.info,
-                                    built.int_bytes,
-                                    built.float_bytes,
-                                    ints
-                                );
+                                )?;
+                                built.mask_origin = self.mask_origin();
+                                if let Some(wanted) =
+                                    crate::serve::diag::on().plan_trace.as_deref()
+                                    && (wanted == "all" || wanted == seat.rows.to_string())
+                                {
+                                    let ints: Vec<i32> = built
+                                        .int_upload
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .take(96)
+                                        .map(|b| i32::from_le_bytes(*b))
+                                        .collect();
+                                    eprintln!(
+                                        "[plan-trace] capture={} rows={} live={:?} window={:?} grant={:?} info={:?} int_bytes={} float_bytes={} ints[..96]={:?}",
+                                        fire.capture,
+                                        seat.rows,
+                                        seat.live,
+                                        seat.window,
+                                        seat.workspace,
+                                        built.info,
+                                        built.int_bytes,
+                                        built.float_bytes,
+                                        ints
+                                    );
+                                }
+                                built.stage(self.ctx())?;
+                                StructSlot::Prefill(built)
                             }
-                            built.stage(self.ctx())?;
-                            StructSlot::Prefill(built)
+                            other => panic!(
+                                "`attn.plan` defines a {other:?}, which is no attention plan kind"
+                            ),
                         }
-                        other => panic!(
-                            "`attn.plan_prefill` defines a {other:?}, which is no \
-                             prefill plan kind"
-                        ),
-                    }
-                };
-                self.put(*plan, built);
+                    };
+                    self.put(*plan, built);
+                }
                 Ok(())
             }
-            Attn::Decode {
-                mask,
-                q,
-                plan,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                selection: None,
-                bias: None,
-                selected: None,
-                rel: None,
-                lse: None,
-            } => attn::decode(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.decode_plan(*plan),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-                self.applied_masks(*mask),
-            ),
-            Attn::Decode {
-                // A lane stating a mask never reaches this arm (`exports::masked_classes`).
-                mask: _,
-                q,
-                plan: _,
-                selection: Some(selection),
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                bias: None,
-                selected: Some(poem_ir::Blocks { ratio, per_head }),
-                rel: None,
-                lse: None,
-            } => selected::attention_decode_selected(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.tensor(*selection),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *sm_scale,
-                *ratio,
-                *per_head,
-                &mut self.tensor(*o),
-            ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 selection: Some(selection),
@@ -292,7 +229,6 @@ impl Run<'_> {
                 kv_heads,
                 sm_scale,
                 o,
-                // A lane stating a mask never reaches this arm (`exports::masked_classes`).
                 mask: _,
                 bias: None,
                 floor: None,
@@ -301,11 +237,20 @@ impl Run<'_> {
                 rel: None,
                 lse: None,
             } => {
-                #[cfg(not(feature = "rocm"))]
-                let _ = plan;
-                // On ROCm the rows' causal plan walks them a tile at a time,
-                // the selection masking each row's keys; the per-row walk
-                // takes what the tiled one does not cover.
+                if self.is_decode_plan(*plan) {
+                    return selected::attention_decode_selected(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.tensor(*selection),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        *ratio,
+                        *per_head,
+                        &mut self.tensor(*o),
+                    );
+                }
                 #[cfg(feature = "rocm")]
                 if let StructSlot::Prefill(planned) = self.slot(*plan)
                     && attn::prefill_selected_tiled(
@@ -339,43 +284,7 @@ impl Run<'_> {
                     &mut self.tensor(*o),
                 )
             }
-            Attn::Decode {
-                // A lane stating a mask never reaches this arm (`exports::masked_classes`).
-                mask: _,
-                q,
-                plan,
-                cache,
-                bias: Some(bias),
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                selection: None,
-                selected: None,
-                rel:
-                    Some(poem_ir::Relative {
-                        extent,
-                        log_floor,
-                        log_alpha,
-                    }),
-                lse: None,
-            } => attn::decode_rel(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.decode_plan(*plan),
-                &self.pool_absolute(*cache),
-                attn::RelBias {
-                    bias: self.tensor(*bias),
-                    extent: *extent,
-                    log_floor: *log_floor,
-                    log_alpha: *log_alpha,
-                },
-                *window,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-            ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -385,7 +294,6 @@ impl Run<'_> {
                 kv_heads,
                 sm_scale,
                 o,
-                // A lane stating a mask never reaches this arm (`exports::masked_classes`).
                 mask: _,
                 selection: None,
                 floor: None,
@@ -398,193 +306,109 @@ impl Run<'_> {
                         log_alpha,
                     }),
                 lse: None,
-            } => attn::prefill_rel(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.prefill_plan(*plan),
-                &self.pool_absolute(*cache),
-                attn::RelBias {
+            } => {
+                let rel = attn::RelBias {
                     bias: self.tensor(*bias),
                     extent: *extent,
                     log_floor: *log_floor,
                     log_alpha: *log_alpha,
-                },
-                *window,
-                *head_dim,
-                *kv_heads,
-                *sm_scale,
-                &mut self.tensor(*o),
-            ),
-            Attn::Prefill {
+                };
+                if self.is_decode_plan(*plan) {
+                    attn::decode_rel(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.decode_plan(*plan),
+                        &self.pool_absolute(*cache),
+                        rel,
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    )
+                } else {
+                    attn::prefill_rel(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        &self.pool_absolute(*cache),
+                        rel,
+                        *window,
+                        *head_dim,
+                        *kv_heads,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    )
+                }
+            }
+            Attn::Paged {
                 q,
                 plan,
                 cache,
+                mask,
                 window,
                 head_dim,
                 kv_heads,
                 sm_scale,
                 o,
-                mask: None,
-                selection: None,
-                bias: None,
-                floor: None,
-                causal: true,
-                selected: None,
-                rel: None,
                 lse: None,
-            } => attn::prefill(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.prefill_plan(*plan),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *kv_heads,
-                *sm_scale,
-                &mut self.tensor(*o),
-            ),
-            // `causal: false` marks a wide class: its staged mask bits are unclipped.
-            Attn::Prefill {
-                kv_heads,
-                causal: _,
-                q,
-                plan,
-                mask: Some(mask),
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
+                causal,
                 selection: None,
                 bias: None,
                 floor: None,
                 selected: None,
                 rel: None,
-                lse: None,
-            } => match self.applied_masks(Some(*mask)) {
-                Some(bits) => attn::masked(
-                    self.ctx(),
-                    self.ragged_q(*q),
-                    self.prefill_plan(*plan),
-                    bits,
-                    &self.pool_absolute(*cache),
-                    *window,
-                    *head_dim,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                ),
-                None => attn::prefill(
-                    self.ctx(),
-                    self.ragged_q(*q),
-                    self.prefill_plan(*plan),
-                    &self.pool_absolute(*cache),
-                    *window,
-                    *head_dim,
-                    *kv_heads,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                ),
-            },
-            Attn::Prefill {
-                kv_heads,
-                causal: _,
-                q,
-                plan,
-                mask: Some(mask),
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                lse: Some(lse),
-                selection: None,
-                bias: None,
-                floor: None,
-                selected: None,
-                rel: None,
-            } => match self.applied_masks(Some(*mask)) {
-                Some(bits) => attn::masked_lse(
-                    self.ctx(),
-                    self.ragged_q(*q),
-                    self.prefill_plan(*plan),
-                    bits,
-                    &self.pool_absolute(*cache),
-                    *window,
-                    *head_dim,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                    &mut self.tensor(*lse),
-                ),
-                None => attn::prefill_lse(
-                    self.ctx(),
-                    self.ragged_q(*q),
-                    self.prefill_plan(*plan),
-                    &self.pool_absolute(*cache),
-                    *window,
-                    *head_dim,
-                    *kv_heads,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                    &mut self.tensor(*lse),
-                ),
-            },
-            Attn::Prefill {
-                kv_heads: _,
-                causal: false,
-                q,
-                plan,
-                mask: None,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                selection: None,
-                bias: None,
-                floor: None,
-                selected: None,
-                rel: None,
-                lse: None,
-            } => attn::masked(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.prefill_plan(*plan),
-                self.mask_bits(),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-            ),
-            Attn::Prefill {
-                kv_heads: _,
-                causal: false,
-                q,
-                plan,
-                mask: None,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                lse: Some(lse),
-                selection: None,
-                bias: None,
-                floor: None,
-                selected: None,
-                rel: None,
-            } => attn::masked_lse(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.prefill_plan(*plan),
-                self.mask_bits(),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-                &mut self.tensor(*lse),
-            ),
+            } => {
+                if self.is_decode_plan(*plan) {
+                    return attn::decode(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.decode_plan(*plan),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        self.applied_masks(*mask),
+                    );
+                }
+                if !*causal && mask.is_none() {
+                    return attn::masked(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        self.mask_bits(),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    );
+                }
+                match self.applied_masks(*mask) {
+                    Some(bits) => attn::masked(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        bits,
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    ),
+                    None => attn::prefill(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *kv_heads,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    ),
+                }
+            }
             Attn::Dense {
                 q,
                 k,
@@ -603,36 +427,11 @@ impl Run<'_> {
                 *sm_scale,
                 &mut self.tensor(*o),
             ),
-            Attn::Decode {
+            Attn::Paged {
+                q,
+                plan,
+                cache,
                 mask,
-                q,
-                plan,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                lse: Some(lse),
-                selection: None,
-                bias: None,
-                selected: None,
-                rel: None,
-            } => attn::decode_lse(
-                self.ctx(),
-                self.ragged_q(*q),
-                self.decode_plan(*plan),
-                &self.pool_absolute(*cache),
-                *window,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-                &mut self.tensor(*lse),
-                self.applied_masks(*mask),
-            ),
-            Attn::Prefill {
-                q,
-                plan,
-                cache,
                 window,
                 head_dim,
                 kv_heads,
@@ -640,18 +439,57 @@ impl Run<'_> {
                 o,
                 lse: Some(lse),
                 floor,
-                mask: None,
+                causal,
                 selection: None,
                 bias: None,
-                causal: true,
                 selected: None,
                 rel: None,
             } => {
-                // A floor stays 0 unless the profile turns bounded replay on;
-                // then only the fused kernels read it.
+                if self.is_decode_plan(*plan) {
+                    return attn::decode_lse(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.decode_plan(*plan),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        &mut self.tensor(*lse),
+                        self.applied_masks(*mask),
+                    );
+                }
+                if !*causal && mask.is_none() {
+                    return attn::masked_lse(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        self.mask_bits(),
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        &mut self.tensor(*lse),
+                    );
+                }
+                if let Some(bits) = self.applied_masks(*mask) {
+                    return attn::masked_lse(
+                        self.ctx(),
+                        self.ragged_q(*q),
+                        self.prefill_plan(*plan),
+                        bits,
+                        &self.pool_absolute(*cache),
+                        *window,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        &mut self.tensor(*lse),
+                    );
+                }
                 if floor.is_some() && self.ctx().tuning().compressed_replay() {
                     return Err(kernels_cuda::Error::Backend {
-                        op: "attn.prefill",
+                        op: "attn.paged",
                         detail: "the window is held above a replay floor, which only the fused \
                                  `fused.pool_attention` reads"
                             .to_string(),
@@ -659,7 +497,7 @@ impl Run<'_> {
                 }
                 if attn::compressed::decode::ds_rows(&self.pool(*cache)) {
                     return Err(kernels_cuda::Error::Backend {
-                        op: "attn.prefill",
+                        op: "attn.paged",
                         detail: "the cache holds DeepSeek's quantized rows, which only the fused \
                                  `fused.pool_attention` and `fused.lse_sink` read"
                             .to_string(),
@@ -1133,33 +971,29 @@ impl Run<'_> {
                 boundary_pos,
                 boundary_req,
                 boundary_rope,
-                decode: true,
-            } => pool::boundary_decode(
-                self.ctx(),
-                self.tensor(*positions),
-                self.tensor(*row_valid),
-                *ratio,
-                &mut self.tensor(*boundary_pos),
-                &mut self.tensor(*boundary_req),
-                &mut self.tensor(*boundary_rope),
-            ),
-            Attn::PoolBoundary {
-                positions,
-                row_valid,
-                ratio,
-                boundary_pos,
-                boundary_req,
-                boundary_rope,
-                decode: false,
-            } => pool::boundary_prefill(
-                self.ctx(),
-                self.ragged(*positions),
-                self.tensor(*row_valid),
-                *ratio,
-                &mut self.tensor(*boundary_pos),
-                &mut self.tensor(*boundary_req),
-                &mut self.tensor(*boundary_rope),
-            ),
+            } => {
+                if self.is_step_window() {
+                    pool::boundary_decode(
+                        self.ctx(),
+                        self.tensor(*positions),
+                        self.tensor(*row_valid),
+                        *ratio,
+                        &mut self.tensor(*boundary_pos),
+                        &mut self.tensor(*boundary_req),
+                        &mut self.tensor(*boundary_rope),
+                    )
+                } else {
+                    pool::boundary_prefill(
+                        self.ctx(),
+                        self.ragged(*positions),
+                        self.tensor(*row_valid),
+                        *ratio,
+                        &mut self.tensor(*boundary_pos),
+                        &mut self.tensor(*boundary_req),
+                        &mut self.tensor(*boundary_rope),
+                    )
+                }
+            }
             Attn::PoolGather {
                 boundary_pos,
                 boundary_req,
@@ -1378,8 +1212,7 @@ impl Run<'_> {
             }
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Decode { .. }
-            | Attn::Prefill { .. }
+            Attn::Paged { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }

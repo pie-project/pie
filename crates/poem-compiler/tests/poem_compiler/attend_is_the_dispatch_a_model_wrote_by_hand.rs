@@ -9,11 +9,7 @@ use poem_ir::{Dtype, Platform, canon};
 /// front, its kinds of lane told apart by hand.
 const BY_HAND: &str = r#"
 def forward(m, inputs):
-    ([input_d], input_p) = inputs.partition([fact.single_token()])
-    plans = struct(
-        d = ops.attn.plan_decode(input_d, m.q_heads, m.kv_heads, m.head_dim, None),
-        p = ops.attn.plan_prefill(input_p, m.q_heads, m.kv_heads, m.head_dim, None),
-    )
+    plan = ops.attn.plan(inputs, m.q_heads, m.kv_heads, m.head_dim, None)
     mask = inputs.mask()
     positions = inputs.positions()
     scaling = rope_scaling({
@@ -28,7 +24,7 @@ def forward(m, inputs):
 
     def block(l, w, y):
         x = ops.elemwise.rmsnorm(y, w.attn_norm, m.eps)
-        o = attention_by_hand(x, inputs, m, plans, mask, positions, scaling, w)
+        o = attention_by_hand(x, inputs, m, plan, mask, positions, scaling, w)
         adapted = fact.has(fact.Adapter)
         o = ops.linear.lora_correct(x.on(adapted), w.lora_a, w.lora_b, routes, o.on(adapted))
         y = ops.elemwise.residual_add(o, y)
@@ -43,16 +39,14 @@ def forward(m, inputs):
     draft_self(logits)
     output("logits", logits)
 
-def attention_by_hand(x, inputs, m, plans, mask, positions, scaling, w):
+def attention_by_hand(x, inputs, m, plan, mask, positions, scaling, w):
     pages = inputs.kv(w.kv)
     d = m.head_dim
     q, k, v = ops.linear.matmul(x, w.q), ops.linear.matmul(x, w.k), ops.linear.matmul(x, w.v)
     q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k, scaling = scaling)
     ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
 
-    o = branch(q, [
-        (fact.single_token(), lambda q: ops.attn.decode(q, plans.d, pages, None, d, m.sm_scale, mask = mask)),
-    ], otherwise = lambda q: ops.attn.prefill(q, plans.p, pages, None, d, m.kv_heads, m.sm_scale, mask = mask))
+    o = ops.attn.paged(q, plan, pages, None, d, m.kv_heads, m.sm_scale, mask = mask)
     ops.attn.capture_scores(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, observe = 32)
     return ops.linear.matmul(o, w.o)
 "#;

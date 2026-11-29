@@ -25,17 +25,6 @@ impl Run<'_> {
                 heads_per_ngram,
                 map,
                 ngram_ids,
-            }
-            | Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
             } if self.rs_seat().is_some() => {
                 const OP: &str = "gather.ngram_ids_committed";
                 let seat = self.rs_seat().expect("guarded");
@@ -73,47 +62,35 @@ impl Run<'_> {
                 let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
                     return Err(kernels_metal::Error::Unsupported { op: op.name() });
                 };
-                gather::ngram::ngram_ids(
-                    self.ctx(),
-                    self.tensor(*ids)?,
-                    &self.recurrent(*state)?,
-                    hash,
-                    *eos,
-                    mults,
-                    primes,
-                    offsets,
-                    *heads_per_ngram,
-                    map.map(|id| self.tensor(id)).transpose()?,
-                    self.tensor(*ngram_ids)?,
-                )
-            }
-            Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
-            } => {
-                let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(kernels_metal::Error::Unsupported { op: op.name() });
-                };
-                gather::ngram::ngram_ids_chunked(
-                    self.ctx(),
-                    self.ragged(*ids)?,
-                    &self.recurrent(*state)?,
-                    hash,
-                    *eos,
-                    mults,
-                    primes,
-                    offsets,
-                    *heads_per_ngram,
-                    map.map(|id| self.tensor(id)).transpose()?,
-                    self.tensor(*ngram_ids)?,
-                )
+                if self.is_step_window() {
+                    gather::ngram::ngram_ids(
+                        self.ctx(),
+                        self.tensor(*ids)?,
+                        &self.recurrent(*state)?,
+                        hash,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        map.map(|id| self.tensor(id)).transpose()?,
+                        self.tensor(*ngram_ids)?,
+                    )
+                } else {
+                    gather::ngram::ngram_ids_chunked(
+                        self.ctx(),
+                        self.ragged(*ids)?,
+                        &self.recurrent(*state)?,
+                        hash,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        map.map(|id| self.tensor(id)).transpose()?,
+                        self.tensor(*ngram_ids)?,
+                    )
+                }
             }
             Gather::Embed {
                 ids,

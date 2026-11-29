@@ -836,13 +836,6 @@ impl Run<'_> {
                 state,
                 conv_width,
                 y,
-            }
-            | Ssm::ShortConvChunked {
-                x,
-                weight,
-                state,
-                conv_width,
-                y,
             } => {
                 let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
                     return Err("a short conv over no state".into());
@@ -882,7 +875,7 @@ impl Run<'_> {
 
     fn attn(&mut self, op: &Attn) -> Result<(), String> {
         match *op {
-            Attn::PlanPrefill { plan, .. } | Attn::PlanDecode { plan, .. } => {
+            Attn::Plan { plan, .. } => {
                 self.vals[plan.0 as usize] = Some(Held::Opaque);
                 Ok(())
             }
@@ -913,7 +906,7 @@ impl Run<'_> {
             }
             // A step's lane states no attention mask (`step` takes none): the
             // fire's masks, where an arm reads them, are every lane's "none".
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 cache,
                 mask: _,
@@ -923,21 +916,6 @@ impl Run<'_> {
                 window: None,
                 head_dim,
                 causal: true,
-                sm_scale,
-                selected: None,
-                rel: None,
-                o,
-                lse,
-                ..
-            }
-            | Attn::Decode {
-                q,
-                cache,
-                mask: _,
-                selection: None,
-                bias: None,
-                window: None,
-                head_dim,
                 sm_scale,
                 selected: None,
                 rel: None,
@@ -966,7 +944,7 @@ impl Run<'_> {
                 scores,
             ),
             Attn::ScorePages { keys, pages } => self.score_pages(keys, pages),
-            Attn::Prefill { mask: Some(_), .. } => {
+            Attn::Paged { mask: Some(_), .. } => {
                 Err("a custom mask, which this forward does not read".into())
             }
             _ => self.attn_more(op),

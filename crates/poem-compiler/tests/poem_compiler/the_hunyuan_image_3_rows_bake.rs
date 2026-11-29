@@ -207,10 +207,10 @@ fn the_canvas_reads_a_bidirectional_masked_attention_over_the_frozen_prefix() {
     for deployment in ROWS {
         let plan = trace(deployment, Platform::Cuda);
         let d = dims(deployment);
-        let (mut masked, mut prefill, mut decode, mut appends) = (0usize, 0usize, 0usize, 0usize);
+        let (mut masked, mut causal_ar, mut appends) = (0usize, 0usize, 0usize);
         for node in &plan.nodes {
             match &node.op {
-                Operation::Attn(Attn::Prefill {
+                Operation::Attn(Attn::Paged {
                     causal,
                     head_dim,
                     sm_scale,
@@ -228,27 +228,20 @@ fn the_canvas_reads_a_bidirectional_masked_attention_over_the_frozen_prefix() {
                     assert_eq!(*head_dim, d.head_dim);
                     assert!((sm_scale - d.sm_scale()).abs() < 1e-7);
                 }
-                Operation::Attn(Attn::Prefill {
+                Operation::Attn(Attn::Paged {
                     mask: None,
                     selection: None,
                     bias: None,
                     lse: None,
                     ..
-                }) => prefill += 1,
-                Operation::Attn(Attn::Decode {
-                    selection: None,
-                    bias: None,
-                    lse: None,
-                    ..
-                }) => decode += 1,
+                }) => causal_ar += 1,
                 Operation::Attn(Attn::KvAppend { .. }) => appends += 1,
                 _ => {}
             }
         }
         let layers = d.layers as usize;
         assert_eq!(masked, layers, "{deployment}: one masked read a layer");
-        assert_eq!(prefill, layers, "{deployment}: one causal prefill a layer");
-        assert_eq!(decode, layers, "{deployment}: one AR decode a layer");
+        assert_eq!(causal_ar, layers, "{deployment}: one causal AR paged arm a layer");
         assert_eq!(
             appends, layers,
             "{deployment}: one kv append a layer, arm-blind"

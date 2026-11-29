@@ -95,10 +95,10 @@ impl Run<'_> {
                 self.tensor(*o)?,
                 self.grid_base(*grid, *q)?,
             ),
-            Attn::PlanDecode {
+            Attn::Plan {
                 kv_indptr: _,
                 kv_indices: _,
-                last_page_len: _,
+                last_page_len,
                 kv_len,
                 q_heads: _,
                 kv_heads: _,
@@ -107,76 +107,56 @@ impl Run<'_> {
                 plan,
             } => {
                 match self.declared(*plan)? {
-                    StructKind::AttnDecodePlan => {}
+                    StructKind::AttnPlan => {}
                     other => {
                         return Err(kernels_metal::Error::Backend {
-                            op: "attn.plan_decode",
-                            detail: format!("it defines a {other:?}, which is no decode plan kind"),
+                            op: "attn.plan",
+                            detail: format!("it defines a {other:?}, which is no attn plan kind"),
                         });
                     }
                 }
-                let kv_len = self.tensor(*kv_len)?;
                 let fire = self.bindings();
                 let (positions, t) = (fire.positions, fire.tables);
-                let built = attn::plan_decode(
-                    self.ctx(),
-                    kv_len,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(t.request_of_token)?,
-                    self.cut_rows(t.mask)?,
-                    self.cut_rows(t.mask_enabled)?,
-                    t.mask_stride,
-                )?;
-                self.put(*plan, StructSlot::Decode(built));
-                Ok(())
-            }
-            Attn::PlanPrefill {
-                kv_indptr: _,
-                kv_indices: _,
-                last_page_len,
-                kv_len: _,
-                q_heads: _,
-                kv_heads: _,
-                head_dim: _,
-                window: _,
-                plan,
-            } => {
-                match self.declared(*plan)? {
-                    StructKind::AttnPrefillPlan => {}
-                    other => {
-                        return Err(kernels_metal::Error::Backend {
-                            op: "attn.plan_prefill",
-                            detail: format!(
-                                "it defines a {other:?}, which is no prefill plan kind"
-                            ),
-                        });
-                    }
+                if self.is_step_window() && !self.plan_needs_prefill(*plan) {
+                    let kv_len = self.tensor(*kv_len)?;
+                    let built = attn::plan_decode(
+                        self.ctx(),
+                        kv_len,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(t.request_of_token)?,
+                        self.cut_rows(t.mask)?,
+                        self.cut_rows(t.mask_enabled)?,
+                        t.mask_stride,
+                    )?;
+                    self.put(*plan, StructSlot::Decode(built));
+                } else {
+                    let last_page_len = self.tensor(*last_page_len)?;
+                    let built = attn::plan_prefill(
+                        self.ctx(),
+                        last_page_len,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(t.request_of_token)?,
+                        self.cut_rows(t.mask)?,
+                        self.cut_rows(t.mask_enabled)?,
+                        t.mask_stride,
+                    )?;
+                    self.put(*plan, StructSlot::Prefill(built));
                 }
-                let last_page_len = self.tensor(*last_page_len)?;
-                let fire = self.bindings();
-                let (positions, t) = (fire.positions, fire.tables);
-                let built = attn::plan_prefill(
-                    self.ctx(),
-                    last_page_len,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(t.request_of_token)?,
-                    self.cut_rows(t.mask)?,
-                    self.cut_rows(t.mask_enabled)?,
-                    t.mask_stride,
-                )?;
-                self.put(*plan, StructSlot::Prefill(built));
                 Ok(())
             }
-            Attn::Decode {
+            Attn::Paged {
                 // The fire's masks, as its decode plan binds them
-                // (`attn.plan_decode`): each row's word, a lane stating none
-                // reading every key.
+                // (`attn.plan`): each row's word, a lane stating none reading
+                // every key.
                 mask: _,
                 q,
                 plan,
                 cache,
                 window,
                 head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
                 sm_scale,
                 o,
                 selection: None,
@@ -184,7 +164,7 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } => attn::arbiter::decode_with_scratch(
+            } if self.is_decode_plan(*plan) => attn::arbiter::decode_with_scratch(
                 self.ctx(),
                 self.tuning(),
                 self.tensor(*q)?,
@@ -201,7 +181,7 @@ impl Run<'_> {
                 self.requests()?,
                 &|rows, width| self.partials_for(rows, width),
             ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -248,7 +228,7 @@ impl Run<'_> {
             Attn::KvEnds { .. } | Attn::WindowSink { .. } => {
                 Err(kernels_metal::Error::Unsupported { op: op.name() })
             }
-            Attn::Decode {
+            Attn::Paged {
                 // A selection's arm reads no per-lane mask: a lane stating
                 // one on a class reading it in no other arm is refused
                 // (`Fault::MaskUnread`).
@@ -259,13 +239,16 @@ impl Run<'_> {
                 cache,
                 window,
                 head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
                 sm_scale,
                 o,
                 bias: None,
                 selected: Some(poem_ir::Blocks { ratio, per_head }),
                 rel: None,
                 lse: None,
-            } => attn::decode_selected(
+            } if self.is_decode_plan(*plan) => attn::decode_selected(
                 self.ctx(),
                 self.tensor(*q)?,
                 self.decode_plan(*plan)?,
@@ -278,7 +261,7 @@ impl Run<'_> {
                 *per_head,
                 self.tensor(*o)?,
             ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 selection: Some(selection),
@@ -330,7 +313,7 @@ impl Run<'_> {
                 *sm_scale,
                 self.tensor(*o)?,
             ),
-            Attn::Prefill {
+            Attn::Paged {
                 kv_heads: _,
                 causal,
                 q,
@@ -364,7 +347,39 @@ impl Run<'_> {
                 self.tuning(),
                 &|rows, width| self.partials_for(rows, width),
             ),
-            Attn::Prefill {
+            Attn::Paged {
+                // The fire's masks, as its decode plan binds them
+                // (`attn.plan`): each row's word, a lane stating none reading
+                // every key.
+                mask: _,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
+                sm_scale,
+                o,
+                lse: Some(lse),
+                selection: None,
+                bias: None,
+                selected: None,
+                rel: None,
+            } if self.is_decode_plan(*plan) => attn::decode_lse(
+                self.ctx(),
+                self.tuning(),
+                self.tensor(*q)?,
+                self.decode_plan(*plan)?,
+                self.pool(*cache)?,
+                *window,
+                *head_dim,
+                *sm_scale,
+                self.tensor(*o)?,
+                self.tensor(*lse)?,
+            ),
+            Attn::Paged {
                 kv_heads: _,
                 causal,
                 q,
@@ -398,36 +413,7 @@ impl Run<'_> {
                 self.requests()?,
                 self.tuning(),
             ),
-            Attn::Decode {
-                // The fire's masks, as its decode plan binds them
-                // (`attn.plan_decode`): each row's word, a lane stating none
-                // reading every key.
-                mask: _,
-                q,
-                plan,
-                cache,
-                window,
-                head_dim,
-                sm_scale,
-                o,
-                lse: Some(lse),
-                selection: None,
-                bias: None,
-                selected: None,
-                rel: None,
-            } => attn::decode_lse(
-                self.ctx(),
-                self.tuning(),
-                self.tensor(*q)?,
-                self.decode_plan(*plan)?,
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.tensor(*lse)?,
-            ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -731,14 +717,7 @@ impl Run<'_> {
                 )
             }
 
-            Attn::Decode {
-                selection: None,
-                bias: Some(_),
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
-                mask: None,
+            Attn::Paged {
                 selection: None,
                 bias: Some(_),
                 lse: None,
@@ -918,35 +897,31 @@ impl Run<'_> {
                 boundary_pos,
                 boundary_req,
                 boundary_rope,
-                decode: true,
-            } => attn::pool::boundary_decode(
-                self.ctx(),
-                self.tensor(*positions)?,
-                self.cut_rows(self.bindings().tables.request_of_token)?,
-                self.tensor(*row_valid)?,
-                *ratio,
-                self.tensor(*boundary_pos)?,
-                self.tensor(*boundary_req)?,
-                self.tensor(*boundary_rope)?,
-            ),
-            Attn::PoolBoundary {
-                positions,
-                row_valid,
-                ratio,
-                boundary_pos,
-                boundary_req,
-                boundary_rope,
-                decode: false,
-            } => attn::pool::boundary_prefill(
-                self.ctx(),
-                self.ragged(*positions)?,
-                self.cut_rows(self.bindings().tables.request_of_token)?,
-                self.tensor(*row_valid)?,
-                *ratio,
-                self.tensor(*boundary_pos)?,
-                self.tensor(*boundary_req)?,
-                self.tensor(*boundary_rope)?,
-            ),
+            } => {
+                if self.is_step_window() {
+                    attn::pool::boundary_decode(
+                        self.ctx(),
+                        self.tensor(*positions)?,
+                        self.cut_rows(self.bindings().tables.request_of_token)?,
+                        self.tensor(*row_valid)?,
+                        *ratio,
+                        self.tensor(*boundary_pos)?,
+                        self.tensor(*boundary_req)?,
+                        self.tensor(*boundary_rope)?,
+                    )
+                } else {
+                    attn::pool::boundary_prefill(
+                        self.ctx(),
+                        self.ragged(*positions)?,
+                        self.cut_rows(self.bindings().tables.request_of_token)?,
+                        self.tensor(*row_valid)?,
+                        *ratio,
+                        self.tensor(*boundary_pos)?,
+                        self.tensor(*boundary_req)?,
+                        self.tensor(*boundary_rope)?,
+                    )
+                }
+            }
             Attn::PoolGather {
                 boundary_pos,
                 boundary_req,
@@ -1071,8 +1046,7 @@ impl Run<'_> {
             ),
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Decode { .. }
-            | Attn::Prefill { .. }
+            Attn::Paged { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }

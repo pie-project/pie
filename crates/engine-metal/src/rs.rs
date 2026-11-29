@@ -106,27 +106,18 @@ pub fn compact(trace: &Trace) -> bool {
         }
         any = true;
         match &node.op {
-            Operation::Ssm(
-                Ssm::CausalConv1d {
-                    x,
-                    bias: None,
-                    conv_width,
-                    dilation,
-                    ..
-                }
-                | Ssm::CausalConv1dChunked {
-                    x,
-                    bias: None,
-                    conv_width,
-                    dilation,
-                    ..
-                },
-            ) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
+            Operation::Ssm(Ssm::CausalConv1d {
+                x,
+                bias: None,
+                conv_width,
+                dilation,
+                ..
+            }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
-            Operation::Ssm(
-                Ssm::GatedDelta { k_dim, v_dim, .. } | Ssm::GatedDeltaChunked { k_dim, v_dim, .. },
-            ) => kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim),
+            Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
+                kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim)
+            }
             _ => false,
         }
     });
@@ -158,12 +149,7 @@ pub fn snapshots(trace: &Trace) -> u32 {
         any = true;
         matches!(
             &node.op,
-            Operation::Ssm(
-                Ssm::CausalConv1d { .. }
-                    | Ssm::CausalConv1dChunked { .. }
-                    | Ssm::GatedDelta { .. }
-                    | Ssm::GatedDeltaChunked { .. },
-            )
+            Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. })
         )
     });
     if lands && any {
@@ -293,36 +279,23 @@ impl Layout {
                 .collect();
         for node in &trace.nodes {
             match &node.op {
-                Operation::Ssm(
-                    Ssm::CausalConv1d { x, state, y, .. }
-                    | Ssm::CausalConv1dChunked { x, state, y, .. },
-                ) if deferred.contains(&y.0) => {
+                Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. })
+                    if deferred.contains(&y.0) =>
+                {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::ConvX, *x, None)?;
                     region(&mut layout, cache, "conv", *y)?;
                 }
-                Operation::Ssm(
-                    Ssm::GatedDelta {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::GatedDeltaChunked {
-                        gates,
-                        state,
-                        k_heads,
-                        v_heads,
-                        k_dim,
-                        v_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::GatedDelta {
+                    gates,
+                    state,
+                    k_heads,
+                    v_heads,
+                    k_dim,
+                    v_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     let _ = k_heads;
                     gates_cache.insert(gates.0, cache);
@@ -331,26 +304,15 @@ impl Layout {
                         .work_elems
                         .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
                 }
-                Operation::Ssm(
-                    Ssm::Kda {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    }
-                    | Ssm::KdaChunked {
-                        f,
-                        b,
-                        state,
-                        heads,
-                        head_dim,
-                        y,
-                        ..
-                    },
-                ) => {
+                Operation::Ssm(Ssm::Kda {
+                    f,
+                    b,
+                    state,
+                    heads,
+                    head_dim,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::KdaF, *f, None)?;
                     plane(&mut layout, cache, Role::KdaB, *b, None)?;
@@ -359,20 +321,12 @@ impl Layout {
                         .work_elems
                         .max(u64::from(*heads) * u64::from(*head_dim) * u64::from(*head_dim));
                 }
-                Operation::Gather(
-                    Gather::NgramIds {
-                        ids,
-                        state,
-                        ngram_ids,
-                        ..
-                    }
-                    | Gather::NgramIdsChunked {
-                        ids,
-                        state,
-                        ngram_ids,
-                        ..
-                    },
-                ) => {
+                Operation::Gather(Gather::NgramIds {
+                    ids,
+                    state,
+                    ngram_ids,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::Ids, *ids, None)?;
                     region(&mut layout, cache, "ngram", *ngram_ids)?;
@@ -413,7 +367,7 @@ impl Layout {
                 })
                 .collect();
             for node in &trace.nodes {
-                let Operation::Ssm(Ssm::GatedDeltaChunked {
+                let Operation::Ssm(Ssm::GatedDelta {
                     qkv,
                     gates,
                     state,
@@ -427,7 +381,10 @@ impl Layout {
                 else {
                     continue;
                 };
-                if !deferred.contains(&qkv.0) || !gated.contains(&gates.0) {
+                if poem_compiler::regime::is_step_arm(trace, node)
+                    || !deferred.contains(&qkv.0)
+                    || !gated.contains(&gates.0)
+                {
                     continue;
                 }
                 let cache = cache_of(trace, *state)?;
@@ -459,8 +416,8 @@ impl Layout {
                     )),
                 )?;
             }
-            // The decode form (`GatedDelta`) of a layer reads the planes its
-            // prompt form lays, by its own values: the same state's.
+            // The decode arm of a layer reads the planes its prompt arm lays,
+            // by its own values: the same state's.
             let of = |layout: &Layout, cache: u32, role: Role| {
                 layout
                     .planes
@@ -478,6 +435,9 @@ impl Layout {
                 else {
                     continue;
                 };
+                if !poem_compiler::regime::is_step_arm(trace, node) {
+                    continue;
+                }
                 let cache = cache_of(trace, *state)?;
                 if let (Some(keys), Some(u), Some(scalars)) = (
                     of(&layout, cache, Role::Keys),

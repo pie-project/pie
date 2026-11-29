@@ -467,36 +467,6 @@ pub fn ngram_ids(
     ngram_ids
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn ngram_ids_chunked(
-    ids: &Value,
-    state: ValueId,
-    eos: u32,
-    mults: &[u64],
-    primes: &[u64],
-    offsets: &[u64],
-    heads_per_ngram: u32,
-    map: Option<&Weight>,
-) -> Value {
-    let r = ids.rec();
-    let ngram_ids = r.fresh(tensor(ids.rows(), primes.len() as u64, Dtype::I32));
-    r.push(
-        Gather::NgramIdsChunked {
-            ids: ids.id(),
-            state,
-            eos,
-            mults: mults.to_vec(),
-            primes: primes.to_vec(),
-            offsets: offsets.to_vec(),
-            heads_per_ngram,
-            map: map.map(|w| r.weight(w)),
-            ngram_ids: ngram_ids.id(),
-        },
-        &[ids],
-    );
-    ngram_ids
-}
-
 /// Zero-copy Rank-N reshape of trailing static dimensions (`[rows, d1, ..., dk]`).
 /// Shares `x`'s `ValueId` with 0 IR nodes, 0 Arena bytes, and 0 kernel launches.
 #[must_use]

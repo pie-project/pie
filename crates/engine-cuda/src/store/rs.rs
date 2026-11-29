@@ -270,9 +270,7 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
     for (at, node) in trace.nodes.iter().enumerate() {
         let total = match &node.op {
             // A lone conv runs extended over its own rows when a lane replays.
-            Operation::Ssm(
-                Ssm::CausalConv1dChunked { x, y, .. } | Ssm::CausalConv1d { x, y, .. },
-            ) if lone.contains(&at) => {
+            Operation::Ssm(Ssm::CausalConv1d { x, y, .. }) if lone.contains(&at) => {
                 widest_lone = widest_lone.max(row_bytes(*x)? + row_bytes(*y)?);
                 continue;
             }
@@ -280,19 +278,13 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
             // widths; its decode step reads its carried rows itself
             // (`dispatch::ssm`), its conv's carried outputs a plane of the
             // run.
-            Operation::Ssm(
-                Ssm::GatedDeltaChunked {
-                    qkv, z, gates, y, ..
-                }
-                | Ssm::GatedDelta {
-                    qkv, z, gates, y, ..
-                },
-            ) => {
+            Operation::Ssm(Ssm::GatedDelta {
+                qkv, z, gates, y, ..
+            }) => {
                 let mut total =
                     row_bytes(*qkv)? + row_bytes(*z)? + row_bytes(*gates)? + row_bytes(*y)?;
-                if let Some(Operation::Ssm(
-                    Ssm::CausalConv1dChunked { x, .. } | Ssm::CausalConv1d { x, .. },
-                )) = defined.get(&qkv.0).map(|n| &trace.nodes[*n].op)
+                if let Some(Operation::Ssm(Ssm::CausalConv1d { x, .. })) =
+                    defined.get(&qkv.0).map(|n| &trace.nodes[*n].op)
                 {
                     total += row_bytes(*x)?;
                 }
@@ -301,27 +293,23 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
                 }
                 total
             }
-            Operation::Ssm(
-                Ssm::KdaChunked { mixed, f, b, y, .. } | Ssm::Kda { mixed, f, b, y, .. },
-            ) => {
+            Operation::Ssm(Ssm::Kda {
+                mixed, f, b, y, ..
+            }) => {
                 let mut total =
                     row_bytes(*mixed)? + row_bytes(*f)? + row_bytes(*b)? + row_bytes(*y)?;
-                if let Some(Operation::Ssm(
-                    Ssm::CausalConv1dChunked { x, .. } | Ssm::CausalConv1d { x, .. },
-                )) = defined.get(&mixed.0).map(|n| &trace.nodes[*n].op)
+                if let Some(Operation::Ssm(Ssm::CausalConv1d { x, .. })) =
+                    defined.get(&mixed.0).map(|n| &trace.nodes[*n].op)
                 {
                     total += row_bytes(*x)?;
                 }
                 total
             }
-            Operation::Ssm(
-                Ssm::Mamba2Chunked { xbc, dt, z, y, .. } | Ssm::Mamba2 { xbc, dt, z, y, .. },
-            ) => {
+            Operation::Ssm(Ssm::Mamba2 { xbc, dt, z, y, .. }) => {
                 let mut total =
                     row_bytes(*xbc)? + row_bytes(*dt)? + row_bytes(*z)? + row_bytes(*y)?;
-                if let Some(Operation::Ssm(
-                    Ssm::CausalConv1dChunked { x, .. } | Ssm::CausalConv1d { x, .. },
-                )) = defined.get(&xbc.0).map(|n| &trace.nodes[*n].op)
+                if let Some(Operation::Ssm(Ssm::CausalConv1d { x, .. })) =
+                    defined.get(&xbc.0).map(|n| &trace.nodes[*n].op)
                 {
                     total += row_bytes(*x)?;
                 }
@@ -421,27 +409,8 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 }
                 continue;
             }
-            let (reads, chunked) = match &node.op {
-                Operation::Ssm(Ssm::GatedDeltaChunked {
-                    qkv,
-                    gates,
-                    y,
-                    k_heads,
-                    k_dim,
-                    v_heads,
-                    v_dim,
-                    ..
-                }) => (
-                    Reads::GatedDelta {
-                        qkv: *qkv,
-                        gates: *gates,
-                        y: *y,
-                        keys: u64::from(k_heads * k_dim),
-                        values: u64::from(v_heads * v_dim),
-                        key_head: *k_dim,
-                    },
-                    true,
-                ),
+            let chunked = !poem_compiler::regime::is_step_arm(trace, node);
+            let reads = match &node.op {
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
                     gates,
@@ -451,85 +420,59 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     v_heads,
                     v_dim,
                     ..
-                }) => (
-                    Reads::GatedDelta {
-                        qkv: *qkv,
-                        gates: *gates,
-                        y: *y,
-                        keys: u64::from(k_heads * k_dim),
-                        values: u64::from(v_heads * v_dim),
-                        key_head: *k_dim,
-                    },
-                    false,
-                ),
-                Operation::Ssm(
-                    Ssm::KdaChunked {
-                        mixed,
-                        f,
-                        b,
-                        y,
-                        heads,
-                        head_dim,
-                        ..
-                    }
-                    | Ssm::Kda {
-                        mixed,
-                        f,
-                        b,
-                        y,
-                        heads,
-                        head_dim,
-                        ..
-                    },
-                ) => (
-                    Reads::Kda {
-                        mixed: *mixed,
-                        f: *f,
-                        b: *b,
-                        y: *y,
-                        width: u64::from(heads * head_dim),
-                    },
-                    matches!(node.op, Operation::Ssm(Ssm::KdaChunked { .. })),
-                ),
-                Operation::Ssm(
-                    Ssm::Mamba2Chunked {
-                        xbc,
-                        dt,
-                        groups,
-                        state_dim,
-                        ..
-                    }
-                    | Ssm::Mamba2 {
-                        xbc,
-                        dt,
-                        groups,
-                        state_dim,
-                        ..
-                    },
-                ) => {
+                }) => Reads::GatedDelta {
+                    qkv: *qkv,
+                    gates: *gates,
+                    y: *y,
+                    keys: u64::from(k_heads * k_dim),
+                    values: u64::from(v_heads * v_dim),
+                    key_head: *k_dim,
+                },
+                Operation::Ssm(Ssm::Kda {
+                    mixed,
+                    f,
+                    b,
+                    y,
+                    heads,
+                    head_dim,
+                    ..
+                }) => Reads::Kda {
+                    mixed: *mixed,
+                    f: *f,
+                    b: *b,
+                    y: *y,
+                    width: u64::from(heads * head_dim),
+                },
+                Operation::Ssm(Ssm::Mamba2 {
+                    xbc,
+                    dt,
+                    groups,
+                    state_dim,
+                    ..
+                }) => {
                     let xb = width_of(trace, *xbc)
                         .ok_or_else(|| unsized_plane("a Mamba-2 layer's `xbc`", *xbc))?
                         .saturating_sub(u64::from(groups * state_dim));
-                    (
-                        Reads::Mamba2 {
-                            xbc: *xbc,
-                            dt: *dt,
-                            xb,
-                        },
-                        matches!(node.op, Operation::Ssm(Ssm::Mamba2Chunked { .. })),
-                    )
+                    Reads::Mamba2 {
+                        xbc: *xbc,
+                        dt: *dt,
+                        xb,
+                    }
                 }
                 _ => continue,
             };
-            let written = |id: ValueId| defined.get(&id.0).map(|n| (*n, &trace.nodes[*n].op));
+            let written = |id: ValueId| defined.get(&id.0).map(|n| (*n, &trace.nodes[*n]));
             let conv = match reads {
                 Reads::GatedDelta { qkv, .. }
                 | Reads::Kda { mixed: qkv, .. }
                 | Reads::Mamba2 { xbc: qkv, .. } => written(qkv),
             }
-            .and_then(|(n, op)| match op {
-                Operation::Ssm(Ssm::CausalConv1dChunked { x, .. }) if chunked => Some((n, *x)),
-                Operation::Ssm(Ssm::CausalConv1d { x, .. }) if !chunked => Some((n, *x)),
+            .and_then(|(n, cnode)| match &cnode.op {
+                Operation::Ssm(Ssm::CausalConv1d { x, .. })
+                    if (!poem_compiler::regime::is_step_arm(trace, cnode)) == chunked =>
+                {
+                    Some((n, *x))
+                }
                 _ => None,
             });
             // The planes read beside the conv's rows, each with the node that
@@ -909,16 +852,10 @@ fn lands_snapshots(op: &Operation, _gdn_lands: &impl Fn(u32) -> bool) -> bool {
         op,
         Operation::Ssm(
             Ssm::CausalConv1d { .. }
-                | Ssm::CausalConv1dChunked { .. }
                 | Ssm::ShortConv { .. }
-                | Ssm::ShortConvChunked { .. }
                 | Ssm::GatedDelta { .. }
-                | Ssm::GatedDeltaChunked { .. }
                 | Ssm::Kda { .. }
-                | Ssm::KdaChunked { .. }
-        ) | Operation::Gather(
-            poem_ir::Gather::NgramIds { .. } | poem_ir::Gather::NgramIdsChunked { .. }
-        )
+        ) | Operation::Gather(poem_ir::Gather::NgramIds { .. })
     )
 }
 
@@ -927,15 +864,14 @@ fn lands_snapshots(op: &Operation, _gdn_lands: &impl Fn(u32) -> bool) -> bool {
 #[cfg(not(feature = "rocm"))]
 fn lands_snapshots(op: &Operation, gdn_lands: &impl Fn(u32) -> bool) -> bool {
     match op {
-        Operation::Ssm(Ssm::CausalConv1dChunked {
+        Operation::Ssm(Ssm::CausalConv1d {
             conv_width,
             dilation,
             ..
         }) => conv_width.saturating_sub(1).saturating_mul(*dilation) <= 32,
-        Operation::Ssm(Ssm::GatedDeltaChunked { k_dim, v_dim, .. }) => {
+        Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
             *k_dim == 128 && *v_dim == 128 && gdn_lands(*k_dim)
         }
-        Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. }) => true,
         _ => false,
     }
 }
@@ -1139,7 +1075,7 @@ mod tests {
     }
 
     fn kda_chunked(mixed: u32) -> Operation {
-        Operation::Ssm(Ssm::KdaChunked {
+        Operation::Ssm(Ssm::Kda {
             mixed: ValueId(mixed),
             f: ValueId(4),
             b: ValueId(5),
@@ -1191,7 +1127,7 @@ mod tests {
         let trace = plan(
             kda_values(),
             vec![
-                Operation::Ssm(Ssm::CausalConv1dChunked {
+                Operation::Ssm(Ssm::CausalConv1d {
                     x: ValueId(0),
                     weight: ValueId(1),
                     bias: None,
@@ -1245,7 +1181,7 @@ mod tests {
         });
         values.push(row(2 * wide, Dtype::Bf16));
         let conv = |x: u32, state: u32, y: u32| {
-            Operation::Ssm(Ssm::CausalConv1dChunked {
+            Operation::Ssm(Ssm::CausalConv1d {
                 x: ValueId(x),
                 weight: ValueId(1),
                 bias: None,

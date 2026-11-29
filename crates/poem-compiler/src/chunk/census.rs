@@ -349,24 +349,12 @@ fn readers(trace: &Trace) -> Vec<Read> {
 /// The atom contract of an op kind over the state rows it reads.
 fn contract_of(op: &Operation) -> Option<Contract> {
     Some(match op {
-        Operation::Ssm(
-            Ssm::GatedDelta { .. }
-            | Ssm::GatedDeltaChunked { .. }
-            | Ssm::Kda { .. }
-            | Ssm::KdaChunked { .. }
-            | Ssm::Mamba2 { .. }
-            | Ssm::Mamba2Chunked { .. },
-        ) => Contract::Heads,
-        Operation::Ssm(
-            Ssm::CausalConv1d { .. }
-            | Ssm::CausalConv1dChunked { .. }
-            | Ssm::ShortConv { .. }
-            | Ssm::ShortConvChunked { .. },
-        ) => Contract::Channels,
-        Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) => Contract::Frames,
-        Operation::Gather(Gather::NgramIds { .. } | Gather::NgramIdsChunked { .. }) => {
-            Contract::Whole
+        Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. }) => {
+            Contract::Heads
         }
+        Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::ShortConv { .. }) => Contract::Channels,
+        Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) => Contract::Frames,
+        Operation::Gather(Gather::NgramIds { .. }) => Contract::Whole,
         Operation::Attn(Attn::ReplayFloor { .. }) => Contract::Whole,
         Operation::Attn(_) => Contract::Tokens,
         _ => Contract::Whole,
@@ -375,12 +363,7 @@ fn contract_of(op: &Operation) -> Option<Contract> {
 
 fn conv_input(op: &Operation) -> Option<ValueId> {
     match op {
-        Operation::Ssm(
-            Ssm::CausalConv1d { x, .. }
-            | Ssm::CausalConv1dChunked { x, .. }
-            | Ssm::ShortConv { x, .. }
-            | Ssm::ShortConvChunked { x, .. },
-        ) => Some(*x),
+        Operation::Ssm(Ssm::CausalConv1d { x, .. } | Ssm::ShortConv { x, .. }) => Some(*x),
         _ => None,
     }
 }
@@ -492,7 +475,7 @@ fn rs_rows(
             // (`crate::rs::gdn_scalars_bytes`), keyed by the gate prep's
             // output: the `[b | a]` plane stays for a reader that recomputes
             // them.
-            Operation::Ssm(Ssm::GatedDeltaChunked {
+            Operation::Ssm(Ssm::GatedDelta {
                 qkv,
                 gates,
                 state,
@@ -502,7 +485,7 @@ fn rs_rows(
                 v_heads,
                 v_dim,
                 ..
-            }) => {
+            }) if !crate::regime::is_step_arm(trace, node) => {
                 let ba = poem_ir::gdn_gates_of(trace, *gates).map(|(_, m)| m.ba);
                 if let Some((x, ba)) = conv_x(*qkv).zip(ba) {
                     let mut planes = vec![(x, None), (ba, None)];
@@ -519,7 +502,7 @@ fn rs_rows(
             // With `rs_corrected` a KDA row keeps its keys (the conv
             // output's key plane, bf16) and its corrected values (f32), as
             // a gated-delta row does.
-            Operation::Ssm(Ssm::KdaChunked {
+            Operation::Ssm(Ssm::Kda {
                 mixed,
                 f,
                 b,
@@ -528,7 +511,7 @@ fn rs_rows(
                 heads,
                 head_dim,
                 ..
-            }) => {
+            }) if !crate::regime::is_step_arm(trace, node) => {
                 if let Some(x) = conv_x(*mixed) {
                     let mut planes = vec![(x, None), (*f, None), (*b, None)];
                     if rs_corrected {
@@ -543,14 +526,14 @@ fn rs_rows(
             // its gate `z` reads only the rows a fire lands. With
             // `rs_corrected` a row keeps its convolved `x | B` (the conv
             // output but its `C`), which its decode step reads it by.
-            Operation::Ssm(Ssm::Mamba2Chunked {
+            Operation::Ssm(Ssm::Mamba2 {
                 xbc,
                 dt,
                 state,
                 groups,
                 state_dim,
                 ..
-            }) => {
+            }) if !crate::regime::is_step_arm(trace, node) => {
                 if let Some(x) = conv_x(*xbc) {
                     let mut planes = vec![(x, None), (*dt, None)];
                     if rs_corrected {
@@ -561,9 +544,7 @@ fn rs_rows(
                     recurrences.push((planes, *state, node.layer));
                 }
             }
-            Operation::Gather(
-                Gather::NgramIds { ids, state, .. } | Gather::NgramIdsChunked { ids, state, .. },
-            ) => {
+            Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
                 if let Some(row) = cache(*state)
                     && !windows.iter().any(|(seen, ..)| *seen == row)
                 {

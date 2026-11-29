@@ -695,14 +695,9 @@ impl Plan {
                 gathered.insert(at, ids.0);
             }
 
-            if let Operation::Gather(
-                poem_ir::Gather::NgramIds {
-                    heads_per_ngram, ..
-                }
-                | poem_ir::Gather::NgramIdsChunked {
-                    heads_per_ngram, ..
-                },
-            ) = &node.op
+            if let Operation::Gather(poem_ir::Gather::NgramIds {
+                heads_per_ngram, ..
+            }) = &node.op
             {
                 rows_per_token = rows_per_token.max(*heads_per_ngram);
             }

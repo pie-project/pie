@@ -13,7 +13,7 @@ fn the_full_row_emits_the_gather_the_planner_keys_on() {
     for node in &trace.nodes {
         match &node.op {
             Operation::Gather(
-                Gather::NgramIds { primes, .. } | Gather::NgramIdsChunked { primes, .. },
+                Gather::NgramIds { primes, .. },
             ) => heads.push(primes.len()),
             Operation::Gather(Gather::Embed {
                 table,

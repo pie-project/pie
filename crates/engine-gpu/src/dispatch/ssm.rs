@@ -283,11 +283,7 @@ impl<B: Backend> Run<'_, B> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
-            Ssm::Mamba2 { .. }
-            | Ssm::Mamba2Chunked { .. }
-            | Ssm::DynConv { .. }
-            | Ssm::ShortConv { .. }
-            | Ssm::ShortConvChunked { .. } => {
+            Ssm::Mamba2 { .. } | Ssm::DynConv { .. } | Ssm::ShortConv { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
             Ssm::CausalConv1d {
@@ -298,9 +294,10 @@ impl<B: Backend> Run<'_, B> {
                 dilation,
                 y,
                 ..
-            } if self
-                .rs_carrying()
-                .is_some_and(|seat| seat.layout.out_of.contains_key(&y.0)) =>
+            } if self.is_step_window()
+                && self
+                    .rs_carrying()
+                    .is_some_and(|seat| seat.layout.out_of.contains_key(&y.0)) =>
             {
                 // A decode conv the rs buffer covers, in a window that
                 // carries: the own row's window from the committed history
@@ -339,10 +336,8 @@ impl<B: Backend> Run<'_, B> {
                     self.row_span(),
                 )
             }
-            Ssm::CausalConv1dChunked { .. }
-            | Ssm::GatedDeltaChunked { .. }
-            | Ssm::KdaChunked { .. }
-                if self.rs_carrying().is_some() =>
+            Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. }
+                if self.rs_carrying().is_some() && !self.is_step_window() =>
             {
                 Err(kernels_slang::Error::Backend {
                     op: op.name(),
@@ -352,15 +347,6 @@ impl<B: Backend> Run<'_, B> {
                 })
             }
             Ssm::CausalConv1d {
-                x,
-                weight,
-                state,
-                conv_width,
-                dilation,
-                y,
-                ..
-            }
-            | Ssm::CausalConv1dChunked {
                 x,
                 weight,
                 state,
@@ -456,17 +442,6 @@ impl<B: Backend> Run<'_, B> {
                 v_dim,
                 y,
                 ..
-            }
-            | Ssm::GatedDeltaChunked {
-                qkv,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-                ..
             } if self.rs_extending().is_some() => {
                 const OP: &str = "ssm.gated_delta_committed";
                 let seat = self.rs_extending().expect("guarded");
@@ -498,19 +473,6 @@ impl<B: Backend> Run<'_, B> {
                 self.rs_land(OP, &seat, ext_y, *y)
             }
             Ssm::Kda {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            }
-            | Ssm::KdaChunked {
                 mixed,
                 f,
                 b,
@@ -563,35 +525,32 @@ impl<B: Backend> Run<'_, B> {
                 dilation,
                 y,
                 ..
-            } => conv1d::conv1d(
-                ctx,
-                self.attended(*x),
-                self.slang_of(*weight),
-                &self.state_pool(*state),
-                *conv_width,
-                *dilation,
-                self.attended(*y),
-                self.row_span(),
-            ),
-            Ssm::CausalConv1dChunked {
-                x,
-                weight,
-                state,
-                conv_width,
-                dilation,
-                y,
-                ..
-            } => conv1d::conv1d_chunked(
-                ctx,
-                self.attended(*x),
-                self.csr(),
-                self.slang_of(*weight),
-                &self.state_pool(*state),
-                *conv_width,
-                *dilation,
-                self.attended(*y),
-                self.row0(),
-            ),
+            } => {
+                if self.is_step_window() {
+                    conv1d::conv1d(
+                        ctx,
+                        self.attended(*x),
+                        self.slang_of(*weight),
+                        &self.state_pool(*state),
+                        *conv_width,
+                        *dilation,
+                        self.attended(*y),
+                        self.row_span(),
+                    )
+                } else {
+                    conv1d::conv1d_chunked(
+                        ctx,
+                        self.attended(*x),
+                        self.csr(),
+                        self.slang_of(*weight),
+                        &self.state_pool(*state),
+                        *conv_width,
+                        *dilation,
+                        self.attended(*y),
+                        self.row0(),
+                    )
+                }
+            }
             Ssm::GatedDelta {
                 qkv,
                 gates,
@@ -602,43 +561,38 @@ impl<B: Backend> Run<'_, B> {
                 v_dim,
                 y,
                 ..
-            } => gdn_recurrent::gated_delta(
-                ctx,
-                self.tuning().recurrent(),
-                self.attended(*qkv),
-                self.attended(*gates),
-                &self.state_pool(*state),
-                *k_heads,
-                *v_heads,
-                *k_dim,
-                *v_dim,
-                self.attended(*y),
-                self.row_span(),
-            ),
-            Ssm::GatedDeltaChunked {
-                qkv,
-                gates,
-                state,
-                k_heads,
-                v_heads,
-                k_dim,
-                v_dim,
-                y,
-                ..
-            } => gdn_recurrent::gated_delta_chunked(
-                ctx,
-                self.tuning().recurrent(),
-                self.attended(*qkv),
-                self.csr(),
-                self.attended(*gates),
-                &self.state_pool(*state),
-                *k_heads,
-                *v_heads,
-                *k_dim,
-                *v_dim,
-                self.attended(*y),
-                self.row_span(),
-            ),
+            } => {
+                if self.is_step_window() {
+                    gdn_recurrent::gated_delta(
+                        ctx,
+                        self.tuning().recurrent(),
+                        self.attended(*qkv),
+                        self.attended(*gates),
+                        &self.state_pool(*state),
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        self.attended(*y),
+                        self.row_span(),
+                    )
+                } else {
+                    gdn_recurrent::gated_delta_chunked(
+                        ctx,
+                        self.tuning().recurrent(),
+                        self.attended(*qkv),
+                        self.csr(),
+                        self.attended(*gates),
+                        &self.state_pool(*state),
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        self.attended(*y),
+                        self.row_span(),
+                    )
+                }
+            }
             Ssm::Kda {
                 mixed,
                 f,
@@ -662,47 +616,26 @@ impl<B: Backend> Run<'_, B> {
                     *norm_eps,
                     *gate_floor,
                 );
-                kda::kda(
-                    ctx,
-                    self.tuning().recurrent().tier,
-                    self.slang_of(*mixed),
-                    &gates,
-                    &self.state_pool(*state),
-                    self.slang_of(*y),
-                )
-            }
-            Ssm::KdaChunked {
-                mixed,
-                f,
-                b,
-                dt_bias,
-                a_log,
-                state,
-                heads,
-                head_dim,
-                norm_eps,
-                gate_floor,
-                y,
-            } => {
-                let gates = self.kda_gates(
-                    self.slang_of(*f),
-                    self.slang_of(*b),
-                    *dt_bias,
-                    *a_log,
-                    *heads,
-                    *head_dim,
-                    *norm_eps,
-                    *gate_floor,
-                );
-                kda::kda_chunked(
-                    ctx,
-                    self.tuning().recurrent().tier,
-                    self.slang_of(*mixed),
-                    self.csr(),
-                    &gates,
-                    &self.state_pool(*state),
-                    self.slang_of(*y),
-                )
+                if self.is_step_window() {
+                    kda::kda(
+                        ctx,
+                        self.tuning().recurrent().tier,
+                        self.slang_of(*mixed),
+                        &gates,
+                        &self.state_pool(*state),
+                        self.slang_of(*y),
+                    )
+                } else {
+                    kda::kda_chunked(
+                        ctx,
+                        self.tuning().recurrent().tier,
+                        self.slang_of(*mixed),
+                        self.csr(),
+                        &gates,
+                        &self.state_pool(*state),
+                        self.slang_of(*y),
+                    )
+                }
             }
         }
     }

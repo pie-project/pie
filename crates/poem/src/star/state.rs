@@ -461,12 +461,7 @@ fn feeds_heads(trace: &Trace) -> impl Fn(ValueId) -> bool + '_ {
                     Ok(n) => match &trace.nodes[n].op {
                         Operation::Attn(_)
                         | Operation::Ssm(
-                            Ssm::GatedDelta { .. }
-                            | Ssm::GatedDeltaChunked { .. }
-                            | Ssm::Kda { .. }
-                            | Ssm::KdaChunked { .. }
-                            | Ssm::Mamba2 { .. }
-                            | Ssm::Mamba2Chunked { .. },
+                            Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. },
                         ) => return true,
                         Operation::Linear(_) => {}
                         op => {
@@ -528,20 +523,12 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
     let feeds_heads = feeds_heads(trace);
     for node in &trace.nodes {
         match &node.op {
-            Operation::Attn(
-                Attn::Decode {
-                    cache,
-                    window,
-                    head_dim,
-                    ..
-                }
-                | Attn::Prefill {
-                    cache,
-                    window,
-                    head_dim,
-                    ..
-                },
-            ) => {
+            Operation::Attn(Attn::Paged {
+                cache,
+                window,
+                head_dim,
+                ..
+            }) => {
                 if let Some(i) = row(*cache) {
                     out[i].window(&name(i), *window)?;
                     out[i].head_dim(&name(i), *head_dim)?;
@@ -634,12 +621,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             }
             // a conv's state holds its taps by channel: where the channels
             // feed heads, the ranks cut them, its last axis
-            Operation::Ssm(
-                Ssm::CausalConv1d { state, y, .. }
-                | Ssm::CausalConv1dChunked { state, y, .. }
-                | Ssm::ShortConv { state, y, .. }
-                | Ssm::ShortConvChunked { state, y, .. },
-            ) => {
+            Operation::Ssm(Ssm::CausalConv1d { state, y, .. } | Ssm::ShortConv { state, y, .. }) => {
                 if let Some(i) = row(*state)
                     && feeds_heads(*y)
                 {
@@ -650,11 +632,8 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             // heads, its first axis
             Operation::Ssm(
                 Ssm::GatedDelta { state, .. }
-                | Ssm::GatedDeltaChunked { state, .. }
                 | Ssm::Kda { state, .. }
-                | Ssm::KdaChunked { state, .. }
-                | Ssm::Mamba2 { state, .. }
-                | Ssm::Mamba2Chunked { state, .. },
+                | Ssm::Mamba2 { state, .. },
             ) => {
                 if let Some(i) = row(*state) {
                     out[i].split(&name(i), Ok(0))?;

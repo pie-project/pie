@@ -9,7 +9,10 @@ use crate::value::ValueId;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "attn")]
 pub enum Attn {
-    PlanDecode {
+    /// Unified paged attention plan (`StructKind::AttnPlan`). Backend
+    /// `RegimeSplit` / dispatch chooses single-token decode vs. multi-token
+    /// prefill or grouped-GQA prefill execution (Poem v3.5 N4).
+    Plan {
         #[input(I32)]
         kv_indptr: ValueId,
         #[input(I32)]
@@ -25,62 +28,13 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
-    PlanPrefill {
-        #[input(I32)]
-        kv_indptr: ValueId,
-        #[input(I32)]
-        kv_indices: ValueId,
-        #[input(I32)]
-        last_page_len: ValueId,
-        #[input(I32)]
-        kv_len: ValueId,
-        q_heads: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        window: Option<u32>,
-        #[output]
-        plan: ValueId,
-    },
-    /// Each row's query against its lane's paged keys, as one token's. A
-    /// selection (`selection`, its run of blocks as `selected` lays them out)
-    /// reads only those blocks; a relative bias (`bias`, as `rel` scales it)
-    /// adds each key's learned offset; `lse` writes the rows' log-sum-exp.
-    /// `mask` is the fire's [`crate::RuntimeInput::Mask`]: per-lane data,
-    /// each lane's mask or its word stating none, read as
-    /// [`Attn::Prefill`]'s is.
-    Decode {
+    /// Unified paged attention over a request's KV cache (`causal`, optional
+    /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, `window`,
+    /// and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
+    Paged {
         #[input]
         q: ValueId,
-        #[input(DECODE_PLAN)]
-        plan: ValueId,
-        #[input(CACHE)]
-        cache: ValueId,
-        #[input]
-        mask: Option<ValueId>,
-        #[input(I32)]
-        selection: Option<ValueId>,
-        #[input(F32)]
-        bias: Option<ValueId>,
-        window: Option<u32>,
-        head_dim: u32,
-        sm_scale: f32,
-        selected: Option<Blocks>,
-        rel: Option<Relative>,
-        #[output]
-        o: ValueId,
-        #[output(F32)]
-        lse: Option<ValueId>,
-    },
-    /// Each row's query against its lane's paged keys, causal where `causal`, masked by `mask`
-    /// (the fire's [`crate::RuntimeInput::Mask`], per-lane data: a lane stating no mask reads
-    /// every key its bounds give, in the same body as a lane stating one). A
-    /// selection, a relative bias and `lse` as [`Attn::Decode`]'s; `floor`,
-    /// each row's least window position (i32 a row, from
-    /// `attn.replay_floor`), below which the window reads no key.
-    Prefill {
-        #[input]
-        q: ValueId,
-        #[input(PREFILL_PLAN)]
+        #[input(ATTN_PLAN)]
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
@@ -182,7 +136,7 @@ pub enum Attn {
     ScoreCapture {
         #[input]
         q: ValueId,
-        #[input(PREFILL_PLAN)]
+        #[input(ATTN_PLAN)]
         plan: ValueId,
         #[input(CACHE)]
         cache: ValueId,
@@ -381,14 +335,13 @@ pub enum Attn {
         entries: ValueId,
     },
     /// Where the rows close entries of a pool compressing `ratio` positions
-    /// each, for one token's rows (`decode`) or a prompt's.
+    /// each.
     PoolBoundary {
         #[input(I32)]
         positions: ValueId,
         #[input(U8)]
         row_valid: ValueId,
         ratio: u32,
-        decode: bool,
         #[output(I32)]
         boundary_pos: ValueId,
         #[output(I32)]

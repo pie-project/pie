@@ -24,7 +24,7 @@ fn every_attention_reads_its_plan_at_one_reading_minimax() {
             continue;
         };
         let cache = match attn {
-            Attn::Prefill { cache, .. } | Attn::Decode { cache, .. } => *cache,
+            Attn::Paged { cache, .. } => *cache,
             _ => continue,
         };
         if row_of(&trace, cache).is_none() {

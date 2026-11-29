@@ -1269,7 +1269,7 @@ def forward(m, inputs):
     trunk = inputs.on(~switch_is("block_draft", "on")) if ds != None else inputs
     positions = inputs.positions()
     kvh = kv_heads(m)
-    plan = ops.attn.plan_prefill(trunk, m.heads, kvh, m.head_dim, m.window)
+    plan = ops.attn.plan(trunk, m.heads, kvh, m.head_dim, m.window)
     ids = inputs.tokens()
     if ds != None:
         ids = ids.on(~switch_is("block_draft", "on"))
@@ -1281,7 +1281,7 @@ def forward(m, inputs):
         floor = replay_floor(m, positions.on(~switch_is("block_draft", "on")) if ds != None else positions)
         # The decoder's rows are its own classes': a plan of their own.
         replayed = trunk.on(~fact.encode())
-        replay_plan = ops.attn.plan_prefill(replayed, m.heads, kvh, m.head_dim, m.window)
+        replay_plan = ops.attn.plan(replayed, m.heads, kvh, m.head_dim, m.window)
     rows = struct(inputs = inputs, plan = plan, positions = positions, ids = ids, adapters = adapters,
                   kv_heads = kvh, floor = floor, replay_plan = replay_plan)
 
@@ -1394,7 +1394,7 @@ def draft(m, rows, streams, logits):
     mtp = m.mtp
     inputs = rows.inputs
     drafted = inputs.on(fact.drafts())
-    plan = ops.attn.plan_prefill(drafted, m.heads, rows.kv_heads, m.head_dim, m.window)
+    plan = ops.attn.plan(drafted, m.heads, rows.kv_heads, m.head_dim, m.window)
     hidden = ops.gather.gather_rows(streams, inputs.readout_rows()).on(fact.drafts())
     positions = rows.positions.on(fact.drafts())
     token = ops.sampling.argmax([logits.on(fact.drafts())])
@@ -1516,7 +1516,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
             fail("a CSA2 Reuse Mode layer follows a layer that ranked")
         # The window's attention runs beside the pool's, where a backend
         # may land the two, their merge and the sinks as one.
-        o, lse = ops.attn.prefill(
+        o, lse = ops.attn.paged(
             q,
             plan,
             pages,
@@ -1551,7 +1551,7 @@ def layer_fwd(w, m, rows, streams, trail, following = None, narrow = False, repl
     else:
         if floor != None:
             fail("a replaying layer pools")
-        o, lse = ops.attn.prefill(
+        o, lse = ops.attn.paged(
             q,
             plan,
             pages,
@@ -1644,11 +1644,8 @@ def premix(streams, prev, m):
 def run_engram(streams, ids, inputs, m, e):
     hy = m.hyper
     state = inputs.state(e.ids_state)
-    grams = mix_lanes(
-        ids,
-        lambda chunked, i: (ops.gather.ngram_ids_chunked if chunked else ops.gather.ngram_ids)(
-            i, state, e.pad, e.mults, e.primes, e.offsets, e.heads_per_ngram, m.token_map
-        ),
+    grams = ops.gather.ngram_ids(
+        ids, state, e.pad, e.mults, e.primes, e.offsets, e.heads_per_ngram, m.token_map
     )
     rows = 0
     for p in e.primes:

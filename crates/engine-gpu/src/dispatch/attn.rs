@@ -397,7 +397,7 @@ impl<B: Backend> Run<'_, B> {
                     self.grid_base(*grid, *q),
                 )
             }
-            Attn::PlanDecode {
+            Attn::Plan {
                 kv_indptr: _,
                 kv_indices: _,
                 last_page_len: _,
@@ -409,16 +409,16 @@ impl<B: Backend> Run<'_, B> {
                 plan,
             } => {
                 match self.declared(*plan) {
-                    StructKind::AttnDecodePlan => {}
+                    StructKind::AttnPlan => {}
                     other => panic!(
-                        "`attn.plan_decode` defines a {other:?}, which is no \
-                         decode plan kind"
+                        "`attn.plan` defines a {other:?}, which is no \
+                         attn plan kind"
                     ),
                 }
                 let fire = self.bindings();
                 let (positions, t) = (fire.positions, fire.tables);
                 let built = sdpa::Tables::plan(
-                    "attn.plan_decode",
+                    "attn.plan",
                     sdpa::Tables {
                         positions: self.attended_rows(positions),
                         request_of_token: self.attended_rows(t.request_of_token),
@@ -429,52 +429,24 @@ impl<B: Backend> Run<'_, B> {
                         rows: self.window_rows(),
                     },
                 )?;
-                self.put(*plan, StructSlot::Decode(built));
+                let slot = if self.is_step_window() && !self.plan_needs_prefill(*plan) {
+                    StructSlot::Decode(built)
+                } else {
+                    StructSlot::Prefill(built)
+                };
+                self.put(*plan, slot);
                 Ok(())
             }
-
-            Attn::PlanPrefill {
-                kv_indptr: _,
-                kv_indices: _,
-                last_page_len: _,
-                kv_len: _,
-                q_heads: _,
-                kv_heads: _,
-                head_dim: _,
-                window: _,
-                plan,
-            } => {
-                match self.declared(*plan) {
-                    StructKind::AttnPrefillPlan => {}
-                    other => panic!(
-                        "`attn.plan_prefill` defines a {other:?}, which is no \
-                         prefill plan kind"
-                    ),
-                }
-                let fire = self.bindings();
-                let (positions, t) = (fire.positions, fire.tables);
-                let built = sdpa::Tables::plan(
-                    "attn.plan_prefill",
-                    sdpa::Tables {
-                        positions: self.attended_rows(positions),
-                        request_of_token: self.attended_rows(t.request_of_token),
-                        mask: t.mask,
-                        mask_words: self.attended_rows(t.mask_words),
-                        row0: self.row0(),
-                        table0: self.row0(),
-                        rows: self.window_rows(),
-                    },
-                )?;
-                self.put(*plan, StructSlot::Prefill(built));
-                Ok(())
-            }
-            Attn::Decode {
+            Attn::Paged {
                 mask,
                 q,
                 plan,
                 cache,
                 window,
                 head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
                 sm_scale,
                 o,
                 selection: None,
@@ -482,11 +454,11 @@ impl<B: Backend> Run<'_, B> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } => self.decode_attention(
+            } if self.is_decode_plan(*plan) => self.decode_attention(
                 *q, *plan, *mask, *cache, *window, *head_dim, *sm_scale, *o, None,
             ),
 
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -519,14 +491,7 @@ impl<B: Backend> Run<'_, B> {
                 None,
             ),
 
-            Attn::Decode {
-                selection: Some(_),
-                bias: None,
-                selected: Some(poem_ir::Blocks { per_head: true, .. }),
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
+            Attn::Paged {
                 selection: Some(_),
                 bias: None,
                 selected: Some(poem_ir::Blocks { per_head: true, .. }),
@@ -545,7 +510,7 @@ impl<B: Backend> Run<'_, B> {
             Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Attn::Decode {
+            Attn::Paged {
                 mask,
                 q,
                 plan,
@@ -553,6 +518,9 @@ impl<B: Backend> Run<'_, B> {
                 cache,
                 window,
                 head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
                 sm_scale,
                 o,
                 bias: None,
@@ -563,10 +531,10 @@ impl<B: Backend> Run<'_, B> {
                     }),
                 rel: None,
                 lse: None,
-            } => self.selected_attention(
-                "attn.decode",
+            } if self.is_decode_plan(*plan) => self.selected_attention(
+                "attn.paged",
                 self.attended(*q),
-                &self.tables_over(*q, self.decode_tables("attn.decode", *plan, *mask)?),
+                &self.tables_over(*q, self.decode_tables("attn.paged", *plan, *mask)?),
                 *selection,
                 *cache,
                 *window,
@@ -575,7 +543,7 @@ impl<B: Backend> Run<'_, B> {
                 *ratio,
                 *o,
             ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 selection: Some(selection),
@@ -598,7 +566,7 @@ impl<B: Backend> Run<'_, B> {
                 rel: None,
                 lse: None,
             } => {
-                const OP: &str = "attn.prefill";
+                const OP: &str = "attn.paged";
                 Self::kv_heads_agree(OP, self.pool(*cache), *kv_heads)?;
                 let mask = mask.map(|mask| self.tensor(mask));
                 Self::mask_is_bytes(OP, mask)?;
@@ -691,41 +659,29 @@ impl<B: Backend> Run<'_, B> {
                     self.uncut(*o),
                 )
             }
-            Attn::Prefill {
+            Attn::Paged {
                 causal: false,
                 mask: Some(_),
                 selection: None,
                 bias: None,
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
-                causal: false,
-                mask: Some(_),
-                selection: None,
-                bias: None,
-                lse: Some(_),
                 ..
             } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Attn::Decode {
-                selection: None,
-                bias: Some(_),
-                lse: None,
-                ..
-            }
-            | Attn::Prefill {
+            Attn::Paged {
                 selection: None,
                 bias: Some(_),
                 lse: None,
                 ..
             } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
-            Attn::Decode {
+            Attn::Paged {
                 mask,
                 q,
                 plan,
                 cache,
                 window,
                 head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
                 sm_scale,
                 o,
                 lse: Some(lse),
@@ -733,7 +689,7 @@ impl<B: Backend> Run<'_, B> {
                 bias: None,
                 selected: None,
                 rel: None,
-            } => self.decode_attention(
+            } if self.is_decode_plan(*plan) => self.decode_attention(
                 *q,
                 *plan,
                 *mask,
@@ -744,7 +700,7 @@ impl<B: Backend> Run<'_, B> {
                 *o,
                 Some(*lse),
             ),
-            Attn::Prefill {
+            Attn::Paged {
                 q,
                 plan,
                 cache,
@@ -1142,35 +1098,31 @@ impl<B: Backend> Run<'_, B> {
                 boundary_pos,
                 boundary_req,
                 boundary_rope,
-                decode: true,
-            } => kernels_slang::attn::pool::boundary_decode(
-                self.ctx,
-                self.tensor(*positions),
-                self.cut_rows(self.bindings().tables.request_of_token),
-                self.tensor(*row_valid),
-                *ratio,
-                self.tensor(*boundary_pos),
-                self.tensor(*boundary_req),
-                self.tensor(*boundary_rope),
-            ),
-            Attn::PoolBoundary {
-                positions,
-                row_valid,
-                ratio,
-                boundary_pos,
-                boundary_req,
-                boundary_rope,
-                decode: false,
-            } => kernels_slang::attn::pool::boundary_prefill(
-                self.ctx,
-                self.ragged(*positions),
-                self.cut_rows(self.bindings().tables.request_of_token),
-                self.tensor(*row_valid),
-                *ratio,
-                self.tensor(*boundary_pos),
-                self.tensor(*boundary_req),
-                self.tensor(*boundary_rope),
-            ),
+            } => {
+                if self.is_step_window() {
+                    kernels_slang::attn::pool::boundary_decode(
+                        self.ctx,
+                        self.tensor(*positions),
+                        self.cut_rows(self.bindings().tables.request_of_token),
+                        self.tensor(*row_valid),
+                        *ratio,
+                        self.tensor(*boundary_pos),
+                        self.tensor(*boundary_req),
+                        self.tensor(*boundary_rope),
+                    )
+                } else {
+                    kernels_slang::attn::pool::boundary_prefill(
+                        self.ctx,
+                        self.ragged(*positions),
+                        self.cut_rows(self.bindings().tables.request_of_token),
+                        self.tensor(*row_valid),
+                        *ratio,
+                        self.tensor(*boundary_pos),
+                        self.tensor(*boundary_req),
+                        self.tensor(*boundary_rope),
+                    )
+                }
+            }
 
             Attn::PoolGather {
                 boundary_pos,
@@ -1297,8 +1249,7 @@ impl<B: Backend> Run<'_, B> {
             ),
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Decode { .. }
-            | Attn::Prefill { .. }
+            Attn::Paged { .. }
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }

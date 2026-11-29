@@ -33,7 +33,7 @@ pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition", "walk
 pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
-        name: "plan_decode",
+        name: "plan",
         params: &["inputs", "q_heads", "kv_heads", "head_dim", "window"],
         call: |a, heap| {
             let inputs: Input = a.next()?;
@@ -43,90 +43,15 @@ pub(crate) static OPS: &[Op] = &[
             let window: Option<u32> = a.next()?;
             result(
                 heap,
-                dsl("attn.plan_decode", || {
-                    ops::attn::plan_decode(&inputs, q_heads, kv_heads, head_dim, window)
+                dsl("attn.plan", || {
+                    ops::attn::plan(&inputs, q_heads, kv_heads, head_dim, window)
                 })?,
             )
         },
     },
     Op {
         module: "attn",
-        name: "plan_prefill",
-        params: &["inputs", "q_heads", "kv_heads", "head_dim", "window"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let q_heads: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            result(
-                heap,
-                dsl("attn.plan_prefill", || {
-                    ops::attn::plan_prefill(&inputs, q_heads, kv_heads, head_dim, window)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "decode",
-        params: &[
-            "q",
-            "plan",
-            "pages",
-            "window",
-            "head_dim",
-            "sm_scale",
-            "lse",
-            "selection",
-            "ratio",
-            "per_head",
-            "bias",
-            "extent",
-            "log_scaling",
-            "mask",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let plan: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let lse: Option<bool> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let ratio: Option<u32> = a.next()?;
-            let per_head: Option<bool> = a.next()?;
-            let bias: Option<Value> = a.next()?;
-            let extent: Option<u32> = a.next()?;
-            let log_scaling: Option<(u32, f32)> = a.next()?;
-            let mask: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("attn.decode", || {
-                    ops::attn::decode(
-                        &q,
-                        &plan,
-                        pages,
-                        window,
-                        head_dim,
-                        sm_scale,
-                        lse.unwrap_or(false),
-                        selection.as_ref(),
-                        ratio,
-                        per_head.unwrap_or(false),
-                        bias.as_ref(),
-                        extent,
-                        log_scaling,
-                        mask.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "prefill",
+        name: "paged",
         params: &[
             "q",
             "plan",
@@ -166,8 +91,8 @@ pub(crate) static OPS: &[Op] = &[
             let log_scaling: Option<(u32, f32)> = a.next()?;
             result(
                 heap,
-                dsl("attn.prefill", || {
-                    ops::attn::prefill(
+                dsl("attn.paged", || {
+                    ops::attn::paged(
                         &q,
                         &plan,
                         pages,
@@ -693,16 +618,15 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "attn",
         name: "pool_boundary",
-        params: &["positions", "row_valid", "ratio", "decode"],
+        params: &["positions", "row_valid", "ratio"],
         call: |a, heap| {
             let positions: Value = a.next()?;
             let row_valid: Value = a.next()?;
             let ratio: u32 = a.next()?;
-            let decode: bool = a.next()?;
             result(
                 heap,
                 dsl("attn.pool_boundary", || {
-                    ops::attn::pool_boundary(&positions, &row_valid, ratio, decode)
+                    ops::attn::pool_boundary(&positions, &row_valid, ratio)
                 })?,
             )
         },
@@ -2902,45 +2826,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "ngram_ids_chunked",
-        params: &[
-            "ids",
-            "state",
-            "eos",
-            "mults",
-            "primes",
-            "offsets",
-            "heads_per_ngram",
-            "map",
-        ],
-        call: |a, heap| {
-            let ids: Value = a.next()?;
-            let state: ValueId = a.next()?;
-            let eos: u32 = a.next()?;
-            let mults: Vec<u64> = a.next()?;
-            let primes: Vec<u64> = a.next()?;
-            let offsets: Vec<u64> = a.next()?;
-            let heads_per_ngram: u32 = a.next()?;
-            let map: Option<Weight> = a.next()?;
-            result(
-                heap,
-                dsl("gather.ngram_ids_chunked", || {
-                    ops::gather::ngram_ids_chunked(
-                        &ids,
-                        state,
-                        eos,
-                        &mults,
-                        &primes,
-                        &offsets,
-                        heads_per_ngram,
-                        map.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
         name: "codebook_lut",
         params: &["indices", "table"],
         call: |a, heap| {
@@ -3324,23 +3209,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
-        name: "short_conv_chunked",
-        params: &["x", "weight", "state", "conv_width"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let conv_width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.short_conv_chunked", || {
-                    ops::ssm::short_conv_chunked(&x, &weight, state, conv_width)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
         name: "dyn_conv",
         params: &["x", "coeff", "base", "side", "taps", "group"],
         call: |a, heap| {
@@ -3399,31 +3267,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
-        name: "gated_delta_chunked",
-        params: &[
-            "qkv", "z", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
-        ],
-        call: |a, heap| {
-            let qkv: Value = a.next()?;
-            let z: Value = a.next()?;
-            let gates: Value = a.next()?;
-            let state: ValueId = a.next()?;
-            let k_heads: u32 = a.next()?;
-            let v_heads: u32 = a.next()?;
-            let k_dim: u32 = a.next()?;
-            let v_dim: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.gated_delta_chunked", || {
-                    ops::ssm::gated_delta_chunked(
-                        &qkv, &z, &gates, state, k_heads, v_heads, k_dim, v_dim,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
         name: "kda",
         params: &[
             "mixed",
@@ -3461,43 +3304,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
-        name: "kda_chunked",
-        params: &[
-            "mixed",
-            "f",
-            "b",
-            "dt_bias",
-            "a_log",
-            "state",
-            "heads",
-            "head_dim",
-            "norm_eps",
-            "gate_floor",
-        ],
-        call: |a, heap| {
-            let mixed: Value = a.next()?;
-            let f: Value = a.next()?;
-            let b: Value = a.next()?;
-            let dt_bias: Weight = a.next()?;
-            let a_log: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let heads: u32 = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let norm_eps: f32 = a.next()?;
-            let gate_floor: f32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.kda_chunked", || {
-                    ops::ssm::kda_chunked(
-                        &mixed, &f, &b, &dt_bias, &a_log, state, heads, head_dim, norm_eps,
-                        gate_floor,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
         name: "mamba2",
         params: &[
             "xbc",
@@ -3512,7 +3318,6 @@ pub(crate) static OPS: &[Op] = &[
             "heads",
             "groups",
             "state_dim",
-            "chunked",
         ],
         call: |a, heap| {
             let xbc: Value = a.next()?;
@@ -3527,13 +3332,12 @@ pub(crate) static OPS: &[Op] = &[
             let heads: u32 = a.next()?;
             let groups: u32 = a.next()?;
             let state_dim: u32 = a.next()?;
-            let chunked: bool = a.next()?;
             result(
                 heap,
                 dsl("ssm.mamba2", || {
                     ops::ssm::mamba2(
                         &xbc, &dt, &z, &a_log, &dt_bias, &d, &norm, eps, state, heads, groups,
-                        state_dim, chunked,
+                        state_dim,
                     )
                 })?,
             )

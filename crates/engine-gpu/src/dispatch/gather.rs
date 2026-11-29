@@ -24,17 +24,6 @@ impl<B: Backend> Run<'_, B> {
                 heads_per_ngram,
                 map,
                 ngram_ids,
-            }
-            | Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
             } if self
                 .rs_seat()
                 .is_some_and(|seat| seat.layout.in_of.contains_key(&ids.0)) =>
@@ -96,72 +85,46 @@ impl<B: Backend> Run<'_, B> {
                     return Err(kernels_slang::Error::Unsupported { op: op.name() });
                 };
                 let pool = self.recurrent(*state);
-                kernels_slang::gather::ngram::ngram_ids(
-                    self.ctx,
-                    self.tensor(*ids),
-                    &kernels_slang::ssm::StatePool {
-                        bank: pool.state,
-                        slots: pool.slots,
-                        pool: pool.pool,
-                        origin: pool.origin,
-                        slot_stride: pool.slot_stride,
-                        pieces: pool.pieces,
-                        piece_first: pool.piece_first,
-                        piece_atoms: pool.piece_atoms,
-                        snapshots: None,
-                    },
-                    hash,
-                    *eos,
-                    mults,
-                    primes,
-                    offsets,
-                    *heads_per_ngram,
-                    self.tensor(*ngram_ids),
-                )
-            }
-            Gather::NgramIdsChunked {
-                ids,
-                state,
-                eos,
-                mults,
-                primes,
-                offsets,
-                heads_per_ngram,
-                map,
-                ngram_ids,
-            } => {
-                if map.is_some() {
-                    // Engram's id map is not carried by this backend's hasher yet.
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
-                }
-                let Some(hash) = self.ple_hash(mults, primes, offsets) else {
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                let state_pool = kernels_slang::ssm::StatePool {
+                    bank: pool.state,
+                    slots: pool.slots,
+                    pool: pool.pool,
+                    origin: pool.origin,
+                    slot_stride: pool.slot_stride,
+                    pieces: pool.pieces,
+                    piece_first: pool.piece_first,
+                    piece_atoms: pool.piece_atoms,
+                    snapshots: None,
                 };
-                let ids = self.ragged(*ids);
-                let pool = self.recurrent(*state);
-                kernels_slang::gather::ngram::ngram_ids_chunked(
-                    self.ctx,
-                    ids.data,
-                    ids.indptr,
-                    &kernels_slang::ssm::StatePool {
-                        bank: pool.state,
-                        slots: pool.slots,
-                        pool: pool.pool,
-                        origin: pool.origin,
-                        slot_stride: pool.slot_stride,
-                        pieces: pool.pieces,
-                        piece_first: pool.piece_first,
-                        piece_atoms: pool.piece_atoms,
-                        snapshots: None,
-                    },
-                    hash,
-                    *eos,
-                    mults,
-                    primes,
-                    offsets,
-                    *heads_per_ngram,
-                    self.tensor(*ngram_ids),
-                )
+                if self.is_step_window() {
+                    kernels_slang::gather::ngram::ngram_ids(
+                        self.ctx,
+                        self.tensor(*ids),
+                        &state_pool,
+                        hash,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        self.tensor(*ngram_ids),
+                    )
+                } else {
+                    let ids = self.ragged(*ids);
+                    kernels_slang::gather::ngram::ngram_ids_chunked(
+                        self.ctx,
+                        ids.data,
+                        ids.indptr,
+                        &state_pool,
+                        hash,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        self.tensor(*ngram_ids),
+                    )
+                }
             }
             Gather::Embed {
                 ids,

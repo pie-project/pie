@@ -727,7 +727,7 @@ def forward(m, inputs):
     mtp = m.mtp
     if mtp != None:
         input_mtp = inputs.on(fact.drafts())
-        plan_mtp = ops.attn.plan_prefill(input_mtp, m.q_heads, m.kv_heads, m.head_dim, None)
+        plan_mtp = ops.attn.plan(input_mtp, m.q_heads, m.kv_heads, m.head_dim, None)
         dy = y.on(fact.drafts())
         dpos = positions(inputs, m.tower != None).on(fact.drafts())
         dlogits = logits.on(fact.drafts())
@@ -777,11 +777,8 @@ def run_ple(y, ids, inputs, m, p):
     ids_state = inputs.state(p.ids_state)
     conv_state = inputs.state(p.conv_state)
 
-    grams = mix_lanes(
-        ids,
-        lambda chunked, i: (ops.gather.ngram_ids_chunked if chunked else ops.gather.ngram_ids)(
-            i, ids_state, p.eos, p.mults, p.primes, p.offsets, p.heads_per_ngram, None
-        ),
+    grams = ops.gather.ngram_ids(
+        ids, ids_state, p.eos, p.mults, p.primes, p.offsets, p.heads_per_ngram, None
     )
     e = ops.gather.embed_concat(grams, p.table, p.padded_vocab)
 
@@ -791,11 +788,8 @@ def run_ple(y, ids, inputs, m, p):
     gated = ops.elemwise.ple_gate(key, query, value, m.streams)
 
     normed = rmsnorm_grouped_plus_one(gated, p.norm_conv, m.hidden, p.eps)
-    conv = mix_lanes(
-        normed,
-        lambda chunked, x: ops.ssm.causal_conv1d_dilated(
-            x, p.conv, conv_state, p.conv_kernel, p.dilation, chunked = chunked
-        ),
+    conv = ops.ssm.causal_conv1d_dilated(
+        normed, p.conv, conv_state, p.conv_kernel, p.dilation
     )
     return ops.elemwise.residual_add(conv, gated)
 
@@ -848,12 +842,8 @@ def gdn_mixer(x, inputs, g):
     z = g.in_z(x)
     # The gates read each v head's beta and alpha side by side.
     ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
-    def run_gdn(chunked, qkv, z, ba):
-        qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel, chunked = chunked)
-        gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
-        gdn = ops.ssm.gated_delta_chunked if chunked else ops.ssm.gated_delta
-        return gdn(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-
-    o = mix_lanes([qkv, z, ba], run_gdn)
+    qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
+    gates = ops.ssm.gdn_gates(ba, g.dt_bias, g.a_log)
+    o = ops.ssm.gated_delta(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
     o = rmsnorm_gated(o, z, g.norm, g.v_dim, g.norm_eps, "sigmoid")
     return g.out_proj(o)

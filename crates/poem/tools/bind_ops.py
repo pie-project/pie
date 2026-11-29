@@ -100,8 +100,6 @@ BY_HAND = {
     "inputs::route_hints",
     "linear::einsum",
     "ssm::causal_conv1d",
-    "ssm::causal_conv1d_chunked",
-    "ssm::causal_conv1d_chunked_dilated",
     "ssm::causal_conv1d_dilated",
 }
 

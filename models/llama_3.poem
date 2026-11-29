@@ -209,7 +209,7 @@ def draft_self(logits):
 def draft(m, inputs, fused, logits, scaling):
     mtp = m.mtp
     input_mtp = inputs.on(fact.drafts())
-    plan_mtp = ops.attn.plan_prefill(input_mtp, m.q_heads, m.kv_heads, m.head_dim, None)
+    plan_mtp = ops.attn.plan(input_mtp, m.q_heads, m.kv_heads, m.head_dim, None)
     dpos = inputs.positions().on(fact.drafts())
     token = ops.sampling.argmax([logits.on(fact.drafts())])
     e = rmsnorm(mtp.embed(token), mtp.input_norm, m.eps)
@@ -219,7 +219,7 @@ def draft(m, inputs, fused, logits, scaling):
     v = ops.elemwise.residual_add(mtp.v_embed(e), mtp.v_hidden(h))
     q, k = ops.elemwise.rope(q, dpos, m.head_dim, 10000.0, rotary.full(), k = k)
     ops.attn.kv_append(k, v, mtp.kv)
-    o = ops.attn.prefill(q, plan_mtp, mtp.kv, None, m.head_dim, m.kv_heads, m.sm_scale)
+    o = ops.attn.paged(q, plan_mtp, mtp.kv, None, m.head_dim, m.kv_heads, m.sm_scale)
     r1 = ops.elemwise.residual_add(mtp.o(o), fused)
     r2 = ops.elemwise.residual_add(swiglu(rmsnorm(r1, mtp.mlp_norm, m.eps), mtp), r1)
     normed = rmsnorm(r2, mtp.norm, m.eps)

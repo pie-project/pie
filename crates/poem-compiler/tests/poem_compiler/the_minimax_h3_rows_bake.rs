@@ -231,7 +231,7 @@ fn one_joint_read_per_block_and_one_lane_read_per_refiner() {
             .filter(|node| {
                 matches!(
                     &node.op,
-                    Operation::Attn(Attn::Prefill {
+                    Operation::Attn(Attn::Paged {
                         mask: None,
                         selection: None,
                         bias: None,
