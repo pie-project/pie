@@ -63,7 +63,7 @@ impl DeviceBoot {
 struct PendingStep {
     readout: Vec<Readout>,
     landed: Landed,
-    rows: Option<Vec<(String, u32, u32, Vec<f32>)>>,
+    rows: Option<Vec<crate::serve::LaneRows>>,
 }
 
 pub struct Metal {
@@ -1842,14 +1842,15 @@ impl Metal {
 }
 
 fn readouts_of(step: &PendingStep) -> Vec<LaneReadout> {
-    let rows: &[(String, u32, u32, Vec<f32>)] = step.rows.as_deref().unwrap_or(&[]);
+    let rows: &[crate::serve::LaneRows] = step.rows.as_deref().unwrap_or(&[]);
     step.readout
         .iter()
         .enumerate()
         .map(|(lane, policy)| match policy {
             Readout::None => LaneReadout::default(),
             Readout::Last | Readout::Rows(_) => {
-                let (output, row_count, width, values) = rows.get(lane).cloned().unwrap_or_default();
+                let (output, row_count, width, values) =
+                    rows.get(lane).cloned().unwrap_or_default();
                 LaneReadout {
                     rows: row_count,
                     width,
@@ -2123,11 +2124,7 @@ mod placement {
     #[test]
     fn readouts_of_returns_multi_row_readout_rows() {
         let step = PendingStep {
-            readout: vec![
-                Readout::None,
-                Readout::Last,
-                Readout::Rows(vec![0, 2, 4]),
-            ],
+            readout: vec![Readout::None, Readout::Last, Readout::Rows(vec![0, 2, 4])],
             landed: Landed {
                 seq: 1,
                 lanes: 3,

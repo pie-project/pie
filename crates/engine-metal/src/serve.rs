@@ -303,6 +303,16 @@ pub struct Attached {
     pub adapter_only: bool,
 }
 
+/// A lane's read-back rows: its output's name, row count, row width and the
+/// rows' values, flattened.
+pub type LaneRows = (String, u32, u32, Vec<f32>);
+/// A lane's read-back seat: output name, first readout slot, row count, row
+/// width and element bytes.
+type Readback = (String, u32, u32, u32, u64);
+/// Where a lane's read-back rows sit in the arena: output name, plane offset,
+/// row indices, row width and element bytes.
+type ReadbackRows = (String, u64, Vec<u32>, u32, u64);
+
 pub struct Shell {
     /// How this load's lanes name their slots ([`Addressing`]).
     addressing: Addressing,
@@ -391,7 +401,7 @@ pub struct Shell {
     /// fold, after its forward, has read them, while the next fire stages.
     own_arms: u32,
     own_arm: u32,
-    landed: BTreeMap<u64, Vec<(String, u32, u32, Vec<f32>)>>,
+    landed: BTreeMap<u64, Vec<LaneRows>>,
     /// Steps let go before they landed ([`Shell::forget`]): their rows are
     /// dropped as they land rather than held.
     forgotten: std::collections::BTreeSet<u64>,
@@ -2594,7 +2604,7 @@ impl Shell {
         &self,
         p: &Prepared<'_>,
         row: &poem_exec::fire::LaneRow,
-    ) -> Result<Option<(String, u64, Vec<u32>, u32, u64)>> {
+    ) -> Result<Option<ReadbackRows>> {
         let Some(out) = self.readback(row.class as usize) else {
             return Ok(None);
         };
@@ -2618,13 +2628,7 @@ impl Shell {
         } else {
             vec![row.row_offset + row.rows - 1]
         };
-        Ok(Some((
-            out.decl.name.clone(),
-            offset,
-            rows,
-            width,
-            element,
-        )))
+        Ok(Some((out.decl.name.clone(), offset, rows, width, element)))
     }
 
     #[must_use]
@@ -2769,7 +2773,7 @@ impl Shell {
     }
 
     /// Each lane's read-back rows: `(output_name, row_count, width, flattened_f32s)`.
-    pub fn rows_of(&mut self, landed: &Landed) -> Result<Vec<(String, u32, u32, Vec<f32>)>> {
+    pub fn rows_of(&mut self, landed: &Landed) -> Result<Vec<LaneRows>> {
         self.harvest_through(landed.seq)?;
         self.landed
             .remove(&landed.seq)
@@ -2918,7 +2922,7 @@ pub struct Enqueued<'a> {
     /// Each attached instance and the step's lanes it is attached at.
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
     /// Each lane's read-back rows: `(output_name, slot_start, row_count, width, element_bytes)`.
-    readbacks: Vec<Option<(String, u32, u32, u32, u64)>>,
+    readbacks: Vec<Option<Readback>>,
     /// What the harvest tells the completion sink, where the engine settles
     /// inside submit.
     told: Option<Told>,
@@ -2966,7 +2970,7 @@ struct Flight {
     pending: Pending,
     /// Each attached instance and the step's lanes it is attached at.
     attached: Vec<(engine::InstanceId, std::ops::Range<u32>)>,
-    readbacks: Vec<Option<(String, u32, u32, u32, u64)>>,
+    readbacks: Vec<Option<Readback>>,
     told: Option<Told>,
     beam_check: Option<(crate::inputs::FaultReader, Vec<(usize, engine::InstanceId)>)>,
 }
