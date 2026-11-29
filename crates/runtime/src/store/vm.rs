@@ -141,6 +141,17 @@ impl VmTracker {
         self.unpin_preserve_ops.load(Ordering::Relaxed)
     }
 
+    fn remove_idle_kv(&self, s: &mut VmState, kind: PageKind, ids: &[u32]) {
+        if kind == PageKind::Kv {
+            for &id in ids {
+                s.idle_unpinned_kv.remove(&id);
+            }
+            if s.idle_unpinned_kv.is_empty() {
+                self.has_idle_unpinned.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub fn note_alloc(&self, kind: VmKind, ids: &[u32]) {
         if ids.is_empty() {
             return;
@@ -148,33 +159,15 @@ impl VmTracker {
         let mut s = self.state.lock().unwrap();
         match kind {
             VmKind::Page(pk) => {
-                if pk == PageKind::Kv {
-                    for &id in ids {
-                        s.idle_unpinned_kv.remove(&id);
+                self.remove_idle_kv(&mut s, pk, ids);
+                match s.ops.last_mut() {
+                    Some(ShardMutation::AllocPages { kind, pages }) if *kind == pk => {
+                        pages.extend_from_slice(ids);
                     }
-                    if s.idle_unpinned_kv.is_empty() {
-                        self.has_idle_unpinned.store(false, Ordering::Release);
-                    }
-                }
-                if let Some(ShardMutation::AllocPages {
-                    kind: last_kind,
-                    pages,
-                }) = s.ops.last_mut()
-                    && *last_kind == pk
-                {
-                    pages.extend_from_slice(ids);
-                } else {
-                    s.ops.push(ShardMutation::AllocPages {
-                        kind: pk,
-                        pages: ids.to_vec(),
-                    });
+                    _ => s.ops.push(ShardMutation::AllocPages { kind: pk, pages: ids.to_vec() }),
                 }
             }
-            VmKind::Record => {
-                for &id in ids {
-                    s.ops.push(ShardMutation::AllocRecord(id));
-                }
-            }
+            VmKind::Record => s.ops.extend(ids.iter().copied().map(ShardMutation::AllocRecord)),
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -186,35 +179,18 @@ impl VmTracker {
         let mut s = self.state.lock().unwrap();
         match kind {
             VmKind::Page(pk) => {
-                if pk == PageKind::Kv {
-                    for &id in ids {
-                        s.idle_unpinned_kv.remove(&id);
+                self.remove_idle_kv(&mut s, pk, ids);
+                match s.ops.last_mut() {
+                    Some(ShardMutation::FreePages { kind, pages }) if *kind == pk => {
+                        pages.extend_from_slice(ids);
                     }
-                    if s.idle_unpinned_kv.is_empty() {
-                        self.has_idle_unpinned.store(false, Ordering::Release);
-                    }
-                }
-                if let Some(ShardMutation::FreePages {
-                    kind: last_kind,
-                    pages,
-                }) = s.ops.last_mut()
-                    && *last_kind == pk
-                {
-                    pages.extend_from_slice(ids);
-                } else {
-                    s.ops.push(ShardMutation::FreePages {
-                        kind: pk,
-                        pages: ids.to_vec(),
-                    });
+                    _ => s.ops.push(ShardMutation::FreePages { kind: pk, pages: ids.to_vec() }),
                 }
             }
-            VmKind::Record => {
-                if let Some(ShardMutation::FreeRecords(recs)) = s.ops.last_mut() {
-                    recs.extend_from_slice(ids);
-                } else {
-                    s.ops.push(ShardMutation::FreeRecords(ids.to_vec()));
-                }
-            }
+            VmKind::Record => match s.ops.last_mut() {
+                Some(ShardMutation::FreeRecords(recs)) => recs.extend_from_slice(ids),
+                _ => s.ops.push(ShardMutation::FreeRecords(ids.to_vec())),
+            },
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -224,43 +200,34 @@ impl VmTracker {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        let mut newly_unpinned = Vec::new();
-        for &id in ids {
-            if kind == PageKind::Kv {
-                // `Preserve` must always emit even if previously tracked, so swap-out runs.
-                let inserted = s.idle_unpinned_kv.insert(id);
-                if !inserted && mode == UnpinMode::Droppable {
-                    continue;
-                }
-            }
-            newly_unpinned.push(id);
+        let newly_unpinned: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                kind != PageKind::Kv
+                    || s.idle_unpinned_kv.insert(id)
+                    || mode != UnpinMode::Droppable
+            })
+            .collect();
+        if newly_unpinned.is_empty() {
+            return;
         }
-        if !newly_unpinned.is_empty() {
-            if mode == UnpinMode::Preserve {
-                self.unpin_preserve_ops
-                    .fetch_add(newly_unpinned.len() as u64, Ordering::Relaxed);
-            }
-            if let Some(ShardMutation::UnpinPages {
-                kind: last_kind,
-                pages,
-                mode: last_mode,
-            }) = s.ops.last_mut()
-                && *last_kind == kind
-                && *last_mode == mode
+        if mode == UnpinMode::Preserve {
+            self.unpin_preserve_ops
+                .fetch_add(newly_unpinned.len() as u64, Ordering::Relaxed);
+        }
+        match s.ops.last_mut() {
+            Some(ShardMutation::UnpinPages { kind: k, pages, mode: m })
+                if *k == kind && *m == mode =>
             {
                 pages.extend(newly_unpinned);
-            } else {
-                s.ops.push(ShardMutation::UnpinPages {
-                    kind,
-                    pages: newly_unpinned,
-                    mode,
-                });
             }
-            if kind == PageKind::Kv {
-                self.has_idle_unpinned.store(true, Ordering::Release);
-            }
-            self.has_pending.store(true, Ordering::Release);
+            _ => s.ops.push(ShardMutation::UnpinPages { kind, pages: newly_unpinned, mode }),
         }
+        if kind == PageKind::Kv {
+            self.has_idle_unpinned.store(true, Ordering::Release);
+        }
+        self.has_pending.store(true, Ordering::Release);
     }
 
     pub fn note_unpin_records(&self, records: &[u32], mode: UnpinMode) {
@@ -268,18 +235,11 @@ impl VmTracker {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        if let Some(ShardMutation::UnpinRecords {
-            records: last_recs,
-            mode: last_mode,
-        }) = s.ops.last_mut()
-            && *last_mode == mode
-        {
-            last_recs.extend_from_slice(records);
-        } else {
-            s.ops.push(ShardMutation::UnpinRecords {
-                records: records.to_vec(),
-                mode,
-            });
+        match s.ops.last_mut() {
+            Some(ShardMutation::UnpinRecords { records: r, mode: m }) if *m == mode => {
+                r.extend_from_slice(records);
+            }
+            _ => s.ops.push(ShardMutation::UnpinRecords { records: records.to_vec(), mode }),
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -290,14 +250,7 @@ impl VmTracker {
         }
         let handler = {
             let mut s = self.state.lock().unwrap();
-            if kind == PageKind::Kv {
-                for &id in &pages {
-                    s.idle_unpinned_kv.remove(&id);
-                }
-                if s.idle_unpinned_kv.is_empty() {
-                    self.has_idle_unpinned.store(false, Ordering::Release);
-                }
-            }
+            self.remove_idle_kv(&mut s, kind, &pages);
             s.eviction_handler.clone()
         };
         if let Some(cb) = handler {

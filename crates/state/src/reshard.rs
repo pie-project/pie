@@ -161,29 +161,19 @@ fn validate_shard_set(side: &str, shards: &[ShardLayout]) -> Result<u32, Reshard
 }
 
 fn check_layer_compat(src: &LayerLayout, dst: &LayerLayout) -> Result<(), ReshardError> {
-    if src.kind != dst.kind {
-        return Err(ReshardError::IncompatibleLayer {
-            layer: dst.layer,
-            reason: format!("kind {:?} vs {:?}", src.kind, dst.kind),
-        });
-    }
-    if src.planes != dst.planes {
-        return Err(ReshardError::IncompatibleLayer {
-            layer: dst.layer,
-            reason: format!("planes {} vs {}", src.planes, dst.planes),
-        });
-    }
-    if src.head_dim != dst.head_dim {
-        return Err(ReshardError::IncompatibleLayer {
-            layer: dst.layer,
-            reason: format!("head_dim {} vs {}", src.head_dim, dst.head_dim),
-        });
-    }
-    if src.encoding != dst.encoding {
-        return Err(ReshardError::IncompatibleLayer {
-            layer: dst.layer,
-            reason: format!("encoding {:?} vs {:?}", src.encoding, dst.encoding),
-        });
+    let mismatch = if src.kind != dst.kind {
+        Some(format!("kind {:?} vs {:?}", src.kind, dst.kind))
+    } else if src.planes != dst.planes {
+        Some(format!("planes {} vs {}", src.planes, dst.planes))
+    } else if src.head_dim != dst.head_dim {
+        Some(format!("head_dim {} vs {}", src.head_dim, dst.head_dim))
+    } else if src.encoding != dst.encoding {
+        Some(format!("encoding {:?} vs {:?}", src.encoding, dst.encoding))
+    } else {
+        None
+    };
+    if let Some(reason) = mismatch {
+        return Err(ReshardError::IncompatibleLayer { layer: dst.layer, reason });
     }
     Ok(())
 }

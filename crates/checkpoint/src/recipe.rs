@@ -92,6 +92,32 @@ impl SlicePlan {
         Ok(cursor)
     }
 
+    fn copy_range(
+        source_bytes: &[u8],
+        dst: &mut [u8],
+        cursor: &mut usize,
+        start: usize,
+        len: usize,
+        label: &str,
+    ) -> Result<(), Error> {
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| Error::Checkpoint(format!("{label} end overflow")))?;
+        let src = source_bytes.get(start..end).ok_or_else(|| {
+            Error::Checkpoint(format!(
+                "{label} ({start}..{end}) out of bounds for {} bytes",
+                source_bytes.len()
+            ))
+        })?;
+        dst[*cursor..*cursor + len].copy_from_slice(src);
+        *cursor += len;
+        Ok(())
+    }
+
+    fn to_usize(v: u64, what: &str) -> Result<usize, Error> {
+        usize::try_from(v).map_err(|_| Error::Checkpoint(format!("{what} overflow")))
+    }
+
     fn copy_inner(
         &self,
         source_bytes: &[u8],
@@ -99,56 +125,31 @@ impl SlicePlan {
         cursor: &mut usize,
     ) -> Result<(), Error> {
         match self {
-            SlicePlan::Contiguous {
-                file_offset,
-                byte_len,
-            } => {
-                let start = usize::try_from(*file_offset)
-                    .map_err(|_| Error::Checkpoint("file_offset overflow".into()))?;
-                let len = usize::try_from(*byte_len)
-                    .map_err(|_| Error::Checkpoint("byte_len overflow".into()))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| Error::Checkpoint("slice end overflow".into()))?;
-                let src = source_bytes.get(start..end).ok_or_else(|| {
-                    Error::Checkpoint(format!(
-                        "contiguous slice {start}..{end} out of bounds for {} bytes",
-                        source_bytes.len()
-                    ))
-                })?;
-                dst[*cursor..*cursor + len].copy_from_slice(src);
-                *cursor += len;
-                Ok(())
-            }
+            SlicePlan::Contiguous { file_offset, byte_len } => Self::copy_range(
+                source_bytes,
+                dst,
+                cursor,
+                Self::to_usize(*file_offset, "file_offset")?,
+                Self::to_usize(*byte_len, "byte_len")?,
+                "contiguous slice",
+            ),
             SlicePlan::Strided2D {
                 file_offset,
                 outer_count,
                 row_bytes,
                 row_stride_bytes,
             } => {
-                let base = usize::try_from(*file_offset)
-                    .map_err(|_| Error::Checkpoint("file_offset overflow".into()))?;
-                let rows = usize::try_from(*outer_count)
-                    .map_err(|_| Error::Checkpoint("outer_count overflow".into()))?;
-                let rlen = usize::try_from(*row_bytes)
-                    .map_err(|_| Error::Checkpoint("row_bytes overflow".into()))?;
-                let stride = usize::try_from(*row_stride_bytes)
-                    .map_err(|_| Error::Checkpoint("row_stride_bytes overflow".into()))?;
+                let (base, rows, rlen, stride) = (
+                    Self::to_usize(*file_offset, "file_offset")?,
+                    Self::to_usize(*outer_count, "outer_count")?,
+                    Self::to_usize(*row_bytes, "row_bytes")?,
+                    Self::to_usize(*row_stride_bytes, "row_stride_bytes")?,
+                );
                 for r in 0..rows {
                     let start = base
                         .checked_add(r.saturating_mul(stride))
                         .ok_or_else(|| Error::Checkpoint("strided start overflow".into()))?;
-                    let end = start
-                        .checked_add(rlen)
-                        .ok_or_else(|| Error::Checkpoint("strided end overflow".into()))?;
-                    let src = source_bytes.get(start..end).ok_or_else(|| {
-                        Error::Checkpoint(format!(
-                            "strided slice row {r} ({start}..{end}) out of bounds for {} bytes",
-                            source_bytes.len()
-                        ))
-                    })?;
-                    dst[*cursor..*cursor + rlen].copy_from_slice(src);
-                    *cursor += rlen;
+                    Self::copy_range(source_bytes, dst, cursor, start, rlen, "strided slice")?;
                 }
                 Ok(())
             }
@@ -157,33 +158,18 @@ impl SlicePlan {
                 row_stride_bytes,
                 segments,
             } => {
-                let rows = usize::try_from(*outer_count)
-                    .map_err(|_| Error::Checkpoint("outer_count overflow".into()))?;
-                let stride = usize::try_from(*row_stride_bytes)
-                    .map_err(|_| Error::Checkpoint("row_stride_bytes overflow".into()))?;
+                let rows = Self::to_usize(*outer_count, "outer_count")?;
+                let stride = Self::to_usize(*row_stride_bytes, "row_stride_bytes")?;
                 for r in 0..rows {
                     let row_base = r
                         .checked_mul(stride)
                         .ok_or_else(|| Error::Checkpoint("strided segment row overflow".into()))?;
                     for &(seg_off, seg_len) in segments {
-                        let base = usize::try_from(seg_off)
-                            .map_err(|_| Error::Checkpoint("segment offset overflow".into()))?;
-                        let rlen = usize::try_from(seg_len)
-                            .map_err(|_| Error::Checkpoint("segment len overflow".into()))?;
-                        let start = base.checked_add(row_base).ok_or_else(|| {
-                            Error::Checkpoint("strided segment start overflow".into())
-                        })?;
-                        let end = start.checked_add(rlen).ok_or_else(|| {
-                            Error::Checkpoint("strided segment end overflow".into())
-                        })?;
-                        let src = source_bytes.get(start..end).ok_or_else(|| {
-                            Error::Checkpoint(format!(
-                                "strided segment row {r} ({start}..{end}) out of bounds for {} bytes",
-                                source_bytes.len()
-                            ))
-                        })?;
-                        dst[*cursor..*cursor + rlen].copy_from_slice(src);
-                        *cursor += rlen;
+                        let start = Self::to_usize(seg_off, "segment offset")?
+                            .checked_add(row_base)
+                            .ok_or_else(|| Error::Checkpoint("strided segment start overflow".into()))?;
+                        let rlen = Self::to_usize(seg_len, "segment len")?;
+                        Self::copy_range(source_bytes, dst, cursor, start, rlen, "strided segment")?;
                     }
                 }
                 Ok(())

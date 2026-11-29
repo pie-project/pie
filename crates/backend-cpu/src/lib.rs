@@ -89,63 +89,30 @@ fn f16_to_f32(bits: u16) -> f32 {
 
 /// Decodes raw little-endian tensor bytes from a `.zt` file into dense `Vec<f32>`.
 fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Result<Vec<f32>> {
+    fn decode<const N: usize>(
+        tag: &str,
+        bytes: &[u8],
+        expected: usize,
+        f: impl Fn([u8; N]) -> f32,
+    ) -> Result<Vec<f32>> {
+        let need = expected * N;
+        if bytes.len() < need {
+            return Err(Error::Load(format!(
+                "ztensor {tag} plane short: {} bytes for {expected} elements",
+                bytes.len()
+            )));
+        }
+        Ok(bytes[..need].as_chunks::<N>().0.iter().copied().map(f).collect())
+    }
     match leaf {
-        ztensor::Leaf::F32 => {
-            if bytes.len() < expected * 4 {
-                return Err(Error::Load(format!(
-                    "ztensor F32 plane short: {} bytes for {expected} elements",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes[..expected * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect())
-        }
-        ztensor::Leaf::BF16 => {
-            if bytes.len() < expected * 2 {
-                return Err(Error::Load(format!(
-                    "ztensor BF16 plane short: {} bytes for {expected} elements",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes[..expected * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
-                .collect())
-        }
+        ztensor::Leaf::F32 => decode::<4>("F32", bytes, expected, f32::from_le_bytes),
+        ztensor::Leaf::BF16 => decode::<2>("BF16", bytes, expected, |c| {
+            f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)
+        }),
         ztensor::Leaf::F16 => {
-            if bytes.len() < expected * 2 {
-                return Err(Error::Load(format!(
-                    "ztensor F16 plane short: {} bytes for {expected} elements",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes[..expected * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                .collect())
+            decode::<2>("F16", bytes, expected, |c| f16_to_f32(u16::from_le_bytes(c)))
         }
-        ztensor::Leaf::F64 => {
-            if bytes.len() < expected * 8 {
-                return Err(Error::Load(format!(
-                    "ztensor F64 plane short: {} bytes for {expected} elements",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes[..expected * 8]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&c| f64::from_le_bytes(c) as f32)
-                .collect())
-        }
+        ztensor::Leaf::F64 => decode::<8>("F64", bytes, expected, |c| f64::from_le_bytes(c) as f32),
         other => Err(Error::Load(format!(
             "cpu backend does not yet decode ztensor leaf {other:?}"
         ))),
@@ -559,41 +526,18 @@ fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Optio
 
 fn output_to_le_bytes(out: &engine_cpu::forward::Output) -> Vec<u8> {
     match &out.values {
-        Values::F32(v) => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
-        }
-        Values::I32(v) => {
-            let mut bytes = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            bytes
-        }
+        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        Values::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
     }
 }
 
 fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
-    let width = out.width;
-    let last_start = out.rows.saturating_sub(1).saturating_mul(width);
+    let w = out.width;
+    let s = out.rows.saturating_sub(1).saturating_mul(w);
+    let slice = |len: usize| if w > 0 && s + w <= len { s..s + w } else { 0..len };
     match &out.values {
-        Values::F32(v) => {
-            if last_start + width <= v.len() && width > 0 {
-                EtaValue::F32(v[last_start..last_start + width].to_vec())
-            } else {
-                EtaValue::F32(v.clone())
-            }
-        }
-        Values::I32(v) => {
-            if last_start + width <= v.len() && width > 0 {
-                EtaValue::I32(v[last_start..last_start + width].to_vec())
-            } else {
-                EtaValue::I32(v.clone())
-            }
-        }
+        Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
+        Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
     }
 }
 
@@ -857,12 +801,12 @@ impl CpuBackend {
     fn apply_inner(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
         let mut results = Vec::with_capacity(mutations.len());
         for m in mutations {
-            match m {
+            let res = match m {
                 ShardMutation::AllocPages { kind, pages } => {
                     for p in pages {
                         self.pages.insert((kind, p), PageState::Pinned);
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::UnpinPages { kind, pages, mode } => {
                     for p in pages {
@@ -871,22 +815,16 @@ impl CpuBackend {
                         }
                     }
                     self.reclaim_droppable_if_over_budget();
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::PinPages { kind, pages } => {
-                    for &p in &pages {
-                        if !self.pages.contains_key(&(kind, p)) {
-                            return Err(Error::Exhausted {
-                                resource: "kv_pages",
-                                wanted: 1,
-                                available: 0,
-                            });
-                        }
+                    if pages.iter().any(|&p| !self.pages.contains_key(&(kind, p))) {
+                        return Err(Error::Exhausted { resource: "kv_pages", wanted: 1, available: 0 });
                     }
                     for p in pages {
                         self.pages.insert((kind, p), PageState::Pinned);
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::FreePages { kind, pages } => {
                     for p in pages {
@@ -895,18 +833,18 @@ impl CpuBackend {
                             self.kv_page_store.remove(&p);
                         }
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::AllocRecord(id) => {
                     self.records.insert(id, PageState::Pinned);
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::ForkRecord { src, dst } => {
                     if !self.records.contains_key(&src) {
                         return Err(Error::Invalid(format!("unknown source record {src}")));
                     }
                     self.records.insert(dst, PageState::Pinned);
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::UnpinRecords { records, mode } => {
                     for id in records {
@@ -914,137 +852,98 @@ impl CpuBackend {
                             *state = PageState::Unpinned(mode);
                         }
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::PinRecords(records) => {
-                    for &id in &records {
-                        if !self.records.contains_key(&id) {
-                            return Err(Error::Exhausted {
-                                resource: "state_slots",
-                                wanted: 1,
-                                available: 0,
-                            });
-                        }
+                    if records.iter().any(|id| !self.records.contains_key(id)) {
+                        return Err(Error::Exhausted { resource: "state_slots", wanted: 1, available: 0 });
                     }
                     for id in records {
                         self.records.insert(id, PageState::Pinned);
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::FreeRecords(records) => {
                     for id in records {
                         self.records.remove(&id);
                     }
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::EnsureFireTokens(min_tokens) => {
                     self.max_fire_tokens = self.max_fire_tokens.max(min_tokens);
-                    results.push(ApplyResult::U32(self.max_fire_tokens));
+                    ApplyResult::U32(self.max_fire_tokens)
                 }
-                ShardMutation::UpdateBudget {
-                    device_bytes,
-                    yield_ratio,
-                } => {
+                ShardMutation::UpdateBudget { device_bytes, yield_ratio } => {
                     if let Some(bytes) = device_bytes {
-                        // Treat each simulated page as 4 KiB for deterministic budget tests.
                         self.target_capacity_pages =
                             u32::try_from((bytes / 4096).max(1)).unwrap_or(u32::MAX);
                     }
                     self.reclaim_droppable_if_over_budget();
                     let pinned = self.pinned_page_count();
-                    let ev = ShardEvent::CapacityChanged {
+                    self.emit(ShardEvent::CapacityChanged {
                         target_capacity_pages: self.target_capacity_pages,
                         pinned_pages: pinned,
                         max_fire_tokens: self.max_fire_tokens,
                         pressure: yield_ratio.clamp(0.0, 1.0),
                         host_room: None,
-                    };
-                    self.emit(ev);
-                    results.push(ApplyResult::Unit);
+                    });
+                    ApplyResult::Unit
                 }
-                // Host-interpreted Eta Programs & Channels (Stage P-1 Rank 0 only).
                 ShardMutation::RegisterProgram(reg) if self.owns_eta => {
-                    let id = self.guest.register(&reg)?;
-                    results.push(ApplyResult::ProgramId(id));
+                    ApplyResult::ProgramId(self.guest.register(&reg)?)
                 }
                 ShardMutation::PrewarmPrograms(regs) if self.owns_eta => {
                     self.guest.prewarm(&regs)?;
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::CloseProgram(id) if self.owns_eta => {
                     self.guest.close_program(id)?;
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
                 ShardMutation::ProgramFacts(id) if self.owns_eta => {
-                    let facts = self.guest.program_facts(id)?;
-                    results.push(ApplyResult::ProgramFacts(facts));
+                    ApplyResult::ProgramFacts(self.guest.program_facts(id)?)
                 }
-                ShardMutation::AdapterKey(_) if self.owns_eta => {
-                    results.push(ApplyResult::OptU128(None));
-                }
+                ShardMutation::AdapterKey(_) if self.owns_eta => ApplyResult::OptU128(None),
                 ShardMutation::FireFacts { .. } if self.owns_eta => {
-                    results.push(ApplyResult::FireFacts(FireFacts::default()));
+                    ApplyResult::FireFacts(FireFacts::default())
                 }
                 ShardMutation::GuestState { .. } if self.owns_eta => {
-                    results.push(ApplyResult::GuestState(GuestState::default()));
+                    ApplyResult::GuestState(GuestState::default())
                 }
-                ShardMutation::StandingAfter(_) if self.owns_eta => {
-                    results.push(ApplyResult::U64(0));
-                }
-                ShardMutation::RebindSlots(_) if self.owns_eta => {
-                    results.push(ApplyResult::Unit);
-                }
-                ShardMutation::BindInstance(binding) if self.owns_eta => {
-                    let bound = self.guest.bind(&binding)?;
-                    results.push(ApplyResult::BoundInstance(bound));
+                ShardMutation::StandingAfter(_) if self.owns_eta => ApplyResult::U64(0),
+                ShardMutation::RebindSlots(_) if self.owns_eta => ApplyResult::Unit,
+                ShardMutation::BindInstance(b) if self.owns_eta => {
+                    ApplyResult::BoundInstance(self.guest.bind(&b)?)
                 }
                 ShardMutation::CloseInstance(id) if self.owns_eta => {
-                    let freed = self.guest.close_instance(id)?;
-                    results.push(ApplyResult::U64(freed));
+                    ApplyResult::U64(self.guest.close_instance(id)?)
                 }
-                ShardMutation::ChannelHolds(_) if self.owns_eta => {
-                    results.push(ApplyResult::Bool(true));
-                }
-                ShardMutation::RingFacts(_) if self.owns_eta => {
-                    results.push(ApplyResult::RingFacts(None));
-                }
+                ShardMutation::ChannelHolds(_) if self.owns_eta => ApplyResult::Bool(true),
+                ShardMutation::RingFacts(_) if self.owns_eta => ApplyResult::RingFacts(None),
                 ShardMutation::OpenChannel(reg) if self.owns_eta => {
-                    let ch = self.guest.open_channel(&reg)?;
-                    results.push(ApplyResult::RegisteredChannel(ch));
+                    ApplyResult::RegisteredChannel(self.guest.open_channel(&reg)?)
                 }
                 ShardMutation::CloseChannel(id) if self.owns_eta => {
                     self.guest.close_channel(id)?;
-                    results.push(ApplyResult::Unit);
+                    ApplyResult::Unit
                 }
-                ShardMutation::PublishChannel {
-                    instance,
-                    channel,
-                    cell,
-                } if self.owns_eta => {
-                    let ok = self.guest.publish(instance, channel, &cell)?;
-                    results.push(ApplyResult::Bool(ok));
+                ShardMutation::PublishChannel { instance, channel, cell } if self.owns_eta => {
+                    ApplyResult::Bool(self.guest.publish(instance, channel, &cell)?)
                 }
                 ShardMutation::TakeChannel { instance, channel } if self.owns_eta => {
-                    let bytes = self.guest.take(instance, channel)?;
-                    results.push(ApplyResult::OptBytes(bytes));
+                    ApplyResult::OptBytes(self.guest.take(instance, channel)?)
                 }
                 ShardMutation::SettleFrame(_)
                 | ShardMutation::ExpectFire(_)
-                | ShardMutation::PublishLanded => {
-                    results.push(ApplyResult::Unit);
-                }
+                | ShardMutation::PublishLanded => ApplyResult::Unit,
                 ShardMutation::ResolveStepControl { step, mut control } if self.owns_eta => {
                     self.resolve_step_control(&step, &mut control, true)?;
-                    results.push(ApplyResult::StepControl(Box::new(control)));
+                    ApplyResult::StepControl(Box::new(control))
                 }
                 ShardMutation::ResolveStepControl { control, .. } => {
-                    results.push(ApplyResult::StepControl(Box::new(control)));
+                    ApplyResult::StepControl(Box::new(control))
                 }
-                ShardMutation::ExportKvToPool {
-                    pool_addr,
-                    logical_keys,
-                    pages,
-                } => {
+                ShardMutation::ExportKvToPool { pool_addr, logical_keys, pages } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let layout = self.shard_layout.clone().ok_or_else(|| {
@@ -1074,16 +973,13 @@ impl CpuBackend {
                             data.extend_from_slice(bytes);
                         }
                         let transferred = transport::reshard::push_shard_to_pool_sync(
-                            &pool_addr,
-                            &layout,
-                            &logical_keys,
-                            data,
+                            &pool_addr, &layout, &logical_keys, data,
                         )
                         .map_err(Error::Device)?;
-                        results.push(ApplyResult::KvExported {
+                        ApplyResult::KvExported {
                             bytes_transferred: transferred,
                             layout: Box::new(layout),
-                        });
+                        }
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -1100,9 +996,7 @@ impl CpuBackend {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let layout = self.shard_layout.clone().ok_or_else(|| {
-                            Error::Invalid(
-                                "ImportKvFromPool before Open (missing shard_layout)".into(),
-                            )
+                            Error::Invalid("ImportKvFromPool before Open (missing shard_layout)".into())
                         })?;
                         if logical_keys.len() != local_pages.len() {
                             return Err(Error::Invalid(format!(
@@ -1114,10 +1008,7 @@ impl CpuBackend {
                         let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
                         let (buf, transferred) =
                             transport::reshard::fetch_resharded_from_pool_sync(
-                                &pool_addr,
-                                &src_layouts,
-                                &layout,
-                                &logical_keys,
+                                &pool_addr, &src_layouts, &layout, &logical_keys,
                             )
                             .map_err(Error::Device)?;
                         if buf.len() != page_bytes * local_pages.len() {
@@ -1128,12 +1019,12 @@ impl CpuBackend {
                             )));
                         }
                         for (idx, &page_id) in local_pages.iter().enumerate() {
-                            let slice = buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec();
-                            self.kv_page_store.insert(page_id, slice);
+                            self.kv_page_store.insert(
+                                page_id,
+                                buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec(),
+                            );
                         }
-                        results.push(ApplyResult::KvImported {
-                            bytes_transferred: transferred,
-                        });
+                        ApplyResult::KvImported { bytes_transferred: transferred }
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -1141,10 +1032,9 @@ impl CpuBackend {
                         return Err(Error::unsupported("cpu", "import_kv_from_pool"));
                     }
                 }
-                _ => {
-                    return Err(Error::unsupported("cpu", "apply_mutation"));
-                }
-            }
+                _ => return Err(Error::unsupported("cpu", "apply_mutation")),
+            };
+            results.push(res);
         }
         Ok(ApplyAck { results })
     }

@@ -321,12 +321,6 @@ impl CohortScheduler {
         }
     }
 
-    pub(crate) fn preload_free_slots(&mut self, slots: usize) {
-        for c in &mut self.cohorts {
-            c.preload_free_slots(slots);
-        }
-    }
-
     #[must_use]
     pub(crate) fn single_slot(&self) -> bool {
         self.cohorts[0].single_slot()
@@ -338,38 +332,30 @@ impl CohortScheduler {
     }
 
     #[must_use]
+    pub(crate) fn is_joining(&self) -> bool {
+        self.cohorts.iter().any(FramePolicy::is_joining)
+    }
+
+    #[must_use]
+    pub(crate) fn has_queued_frames(&self) -> bool {
+        self.cohorts.iter().any(FramePolicy::has_queued_frames)
+    }
+
+    #[must_use]
     pub(crate) fn queued_widest(&self) -> usize {
-        self.cohorts
-            .iter()
-            .map(FramePolicy::queued_widest)
-            .max()
-            .unwrap_or(0)
+        self.cohorts.iter().map(FramePolicy::queued_widest).max().unwrap_or(0)
     }
 
     #[must_use]
     pub(crate) fn sealed_widest(&self) -> usize {
-        self.cohorts
-            .iter()
-            .map(FramePolicy::sealed_widest)
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn cap_fires(&mut self, rows: usize) {
-        for c in &mut self.cohorts {
-            c.cap_fires(rows);
-        }
+        self.cohorts.iter().map(FramePolicy::sealed_widest).max().unwrap_or(0)
     }
 
     pub(crate) fn refuse_held(&mut self, owner: ProcessId) -> Vec<u64> {
         if self.wave_depth <= 1 {
             return self.cohorts[0].refuse_held(owner);
         }
-        let mut fires = Vec::new();
-        for c in &mut self.cohorts {
-            fires.extend(c.refuse_held(owner));
-        }
-        fires
+        self.cohorts.iter_mut().flat_map(|c| c.refuse_held(owner)).collect()
     }
 
     #[must_use]
@@ -382,16 +368,6 @@ impl CohortScheduler {
             .map(FramePolicy::cut_owed_by)
             .max_by_key(|&(rows, _)| rows)
             .unwrap_or((0, None))
-    }
-
-    #[must_use]
-    pub(crate) fn is_joining(&self) -> bool {
-        self.cohorts.iter().any(FramePolicy::is_joining)
-    }
-
-    #[must_use]
-    pub(crate) fn has_queued_frames(&self) -> bool {
-        self.cohorts.iter().any(FramePolicy::has_queued_frames)
     }
 
     #[must_use]
@@ -416,48 +392,6 @@ impl CohortScheduler {
         self.cohorts[idx].record_rider_wave();
     }
 
-    pub(crate) fn on_execution_slot_released(&mut self, pid: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_execution_slot_released(pid);
-        }
-    }
-
-    pub(crate) fn on_execution_slot_consumed(&mut self, pid: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_execution_slot_consumed(pid);
-        }
-    }
-
-    pub(crate) fn on_admission_queued(&mut self, pid: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_admission_queued(pid);
-        }
-    }
-
-    pub(crate) fn on_admission_dequeued(&mut self, pid: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_admission_dequeued(pid);
-        }
-    }
-
-    pub(crate) fn on_slotted_terminate(&mut self, pid: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_slotted_terminate(pid);
-        }
-    }
-
-    pub(crate) fn on_process_suspend(&mut self, owner: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_process_suspend(owner);
-        }
-    }
-
-    pub(crate) fn on_process_resume(&mut self, owner: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_process_resume(owner);
-        }
-    }
-
     pub(crate) fn on_process_leave(&mut self, owner: ProcessId) {
         for c in &mut self.cohorts {
             c.on_process_leave(owner);
@@ -479,59 +413,10 @@ impl CohortScheduler {
         self.rebalance_idle_lanes();
     }
 
-    pub(crate) fn on_owner_waits(&mut self, owner: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_owner_waits(owner);
-        }
-    }
-
-    pub(crate) fn on_owner_unblocked(&mut self, owner: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_owner_unblocked(owner);
-        }
-    }
-
-    pub(crate) fn on_owner_away(&mut self, owner: ProcessId) {
-        for c in &mut self.cohorts {
-            c.on_owner_away(owner);
-        }
-    }
-
-    pub(crate) fn on_bind_enqueued(&mut self, pid: Option<ProcessId>) {
-        for c in &mut self.cohorts {
-            c.on_bind_enqueued(pid);
-        }
-    }
-
-    pub(crate) fn on_bind_completed(&mut self, pid: Option<ProcessId>) {
-        for c in &mut self.cohorts {
-            c.on_bind_completed(pid);
-        }
-    }
-
     pub(crate) fn on_lane_open(&mut self, lane: ProcessId, owner: ProcessId) {
         self.lane_owner.insert(lane, owner);
-        let idx = if self.wave_depth <= 1 {
-            0
-        } else {
-            self.admit_lane(lane).0 as usize
-        };
+        let idx = if self.wave_depth <= 1 { 0 } else { self.admit_lane(lane).0 as usize };
         self.cohorts[idx].on_lane_open(lane, owner);
-    }
-
-    pub(crate) fn on_lane_park(&mut self, lane: ProcessId, seq: u64) {
-        let idx = self.cohort_index_for_lane(lane);
-        self.cohorts[idx].on_lane_park(lane, seq);
-    }
-
-    pub(crate) fn on_lane_waits(&mut self, lane: ProcessId, completion: WorkItemCompletion) {
-        let idx = self.cohort_index_for_lane(lane);
-        self.cohorts[idx].on_lane_waits(lane, completion);
-    }
-
-    pub(crate) fn on_frame_truncated(&mut self, lane: ProcessId, seq: u64, submitted: u32) {
-        let idx = self.cohort_index_for_lane(lane);
-        self.cohorts[idx].on_frame_truncated(lane, seq, submitted);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -549,23 +434,10 @@ impl CohortScheduler {
         if let Some(o) = owner {
             self.lane_owner.insert(stamp.lane, o);
         }
-        let idx = if self.wave_depth <= 1 {
-            0
-        } else {
-            self.admit_lane(stamp.lane).0 as usize
-        };
+        let idx = if self.wave_depth <= 1 { 0 } else { self.admit_lane(stamp.lane).0 as usize };
         self.cohorts[idx].on_fire_reading(
             stamp, owner, fire_id, tokens, rows, readouts, rung_rows, program,
         );
-    }
-
-    pub(crate) fn on_fire_rejected_at_admission(
-        &mut self,
-        stamp: FrameStamp,
-        owner: Option<ProcessId>,
-    ) {
-        let idx = self.cohort_index_for_lane(stamp.lane);
-        self.cohorts[idx].on_fire_rejected_at_admission(stamp, owner);
     }
 
     pub(crate) fn on_lane_leave(
@@ -581,9 +453,66 @@ impl CohortScheduler {
         }
     }
 
+    pub(crate) fn on_fire_rejected_at_admission(
+        &mut self,
+        stamp: FrameStamp,
+        owner: Option<ProcessId>,
+    ) {
+        let idx = self.cohort_index_for_lane(stamp.lane);
+        self.cohorts[idx].on_fire_rejected_at_admission(stamp, owner);
+    }
+
     pub(crate) fn admit_post(&mut self, pipeline: ProcessId, fire: u64) -> Result<(), u64> {
         let idx = self.cohort_index_for_lane(pipeline);
         self.cohorts[idx].admit_post(pipeline, fire)
+    }
+}
+
+macro_rules! forward_all {
+    ($( $name:ident ( $arg:ident : $ty:ty ) ),* $(,)?) => {
+        impl CohortScheduler {
+            $(
+                pub(crate) fn $name(&mut self, $arg: $ty) {
+                    for c in &mut self.cohorts {
+                        c.$name($arg);
+                    }
+                }
+            )*
+        }
+    };
+}
+
+forward_all!(
+    preload_free_slots(slots: usize),
+    cap_fires(rows: usize),
+    on_execution_slot_released(pid: ProcessId),
+    on_execution_slot_consumed(pid: ProcessId),
+    on_admission_queued(pid: ProcessId),
+    on_admission_dequeued(pid: ProcessId),
+    on_slotted_terminate(pid: ProcessId),
+    on_process_suspend(owner: ProcessId),
+    on_process_resume(owner: ProcessId),
+    on_owner_waits(owner: ProcessId),
+    on_owner_unblocked(owner: ProcessId),
+    on_owner_away(owner: ProcessId),
+    on_bind_enqueued(pid: Option<ProcessId>),
+    on_bind_completed(pid: Option<ProcessId>),
+);
+
+impl CohortScheduler {
+    pub(crate) fn on_lane_park(&mut self, lane: ProcessId, seq: u64) {
+        let idx = self.cohort_index_for_lane(lane);
+        self.cohorts[idx].on_lane_park(lane, seq);
+    }
+
+    pub(crate) fn on_lane_waits(&mut self, lane: ProcessId, completion: WorkItemCompletion) {
+        let idx = self.cohort_index_for_lane(lane);
+        self.cohorts[idx].on_lane_waits(lane, completion);
+    }
+
+    pub(crate) fn on_frame_truncated(&mut self, lane: ProcessId, seq: u64, submitted: u32) {
+        let idx = self.cohort_index_for_lane(lane);
+        self.cohorts[idx].on_frame_truncated(lane, seq, submitted);
     }
 
     /// Plans the next cohort wave dispatch across `0..W`.

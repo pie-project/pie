@@ -917,58 +917,40 @@ impl<'a> StageBuilder<'a> {
         }
     }
 
+    fn push_value(&mut self, orig: ValueId, def: Def, ty: Ty) -> ValueId {
+        let id = ValueId(self.new_values.len() as u32);
+        self.new_values.push(ValueDecl { def, ty });
+        self.val_map.insert(orig, id);
+        id
+    }
+
     /// Imports a value from `whole` into this stage, rematerializing cross-stage
-    /// `Ty::Struct` plan ops directly in topological dependency order (zero
-    /// `Def::Op(u32::MAX)` placeholders).
+    /// `Ty::Struct` plan ops directly in topological dependency order.
     fn import_value(&mut self, v: ValueId) -> Result<ValueId, String> {
         if let Some(&mapped) = self.val_map.get(&v) {
             return Ok(mapped);
         }
         let decl = &self.whole.values[v.0 as usize];
-        match &decl.def {
-            Def::Input(ri) => {
-                let new_ri = match *ri {
-                    poem_ir::RuntimeInput::Guest {
-                        id,
-                        axis,
-                        width,
-                        dtype,
-                    } => {
-                        let mapped_id = *self.guest_input_map.entry(id).or_insert_with(|| {
-                            let next = self.new_inputs.len() as u32;
-                            self.new_inputs.push(self.whole.inputs[id as usize].clone());
-                            next
-                        });
-                        poem_ir::RuntimeInput::Guest {
-                            id: mapped_id,
-                            axis,
-                            width,
-                            dtype,
-                        }
-                    }
-                    other => other,
-                };
-                let id = ValueId(self.new_values.len() as u32);
-                self.new_values.push(ValueDecl {
-                    def: Def::Input(new_ri),
-                    ty: decl.ty.clone(),
-                });
-                self.val_map.insert(v, id);
-                Ok(id)
-            }
+        let ty = decl.ty.clone();
+        let def = match &decl.def {
+            Def::Input(ri) => Def::Input(match *ri {
+                poem_ir::RuntimeInput::Guest { id, axis, width, dtype } => {
+                    let mapped_id = *self.guest_input_map.entry(id).or_insert_with(|| {
+                        let next = self.new_inputs.len() as u32;
+                        self.new_inputs.push(self.whole.inputs[id as usize].clone());
+                        next
+                    });
+                    poem_ir::RuntimeInput::Guest { id: mapped_id, axis, width, dtype }
+                }
+                other => other,
+            }),
             Def::Weight(p) => {
                 let mapped_p = *self.param_map.entry(*p).or_insert_with(|| {
                     let next = self.new_params.len() as u32;
                     self.new_params.push(self.whole.params[*p as usize].clone());
                     next
                 });
-                let id = ValueId(self.new_values.len() as u32);
-                self.new_values.push(ValueDecl {
-                    def: Def::Weight(mapped_p),
-                    ty: decl.ty.clone(),
-                });
-                self.val_map.insert(v, id);
-                Ok(id)
+                Def::Weight(mapped_p)
             }
             Def::Cache(c) => {
                 let mapped_c = *self.cache_map.entry(*c).or_insert_with(|| {
@@ -976,27 +958,14 @@ impl<'a> StageBuilder<'a> {
                     self.new_caches.push(self.whole.caches[*c as usize].clone());
                     next
                 });
-                let id = ValueId(self.new_values.len() as u32);
-                self.new_values.push(ValueDecl {
-                    def: Def::Cache(mapped_c),
-                    ty: decl.ty.clone(),
-                });
-                self.val_map.insert(v, id);
-                Ok(id)
+                Def::Cache(mapped_c)
             }
             Def::Merge(arms) => {
                 let mut mapped_arms = Vec::with_capacity(arms.len());
                 for (arm, g) in arms {
-                    let m = self.import_value(*arm)?;
-                    mapped_arms.push((m, g.clone()));
+                    mapped_arms.push((self.import_value(*arm)?, g.clone()));
                 }
-                let id = ValueId(self.new_values.len() as u32);
-                self.new_values.push(ValueDecl {
-                    def: Def::Merge(mapped_arms),
-                    ty: decl.ty.clone(),
-                });
-                self.val_map.insert(v, id);
-                Ok(id)
+                Def::Merge(mapped_arms)
             }
             Def::Op(n) => {
                 let node_idx = *n as usize;
@@ -1004,20 +973,20 @@ impl<'a> StageBuilder<'a> {
                     && self.val_stage[v.0 as usize] != Some(self.stage)
                 {
                     self.emit_cloned_struct_node(node_idx)?;
-                    self.val_map.get(&v).copied().ok_or_else(|| {
+                    return self.val_map.get(&v).copied().ok_or_else(|| {
                         format!(
                             "stage {}: cloned struct node {node_idx} did not produce value {v:?}",
                             self.stage
                         )
-                    })
-                } else {
-                    Err(format!(
-                        "stage {}: unmapped op value {v:?} (owner stage {:?}, node {node_idx})",
-                        self.stage, self.val_stage[v.0 as usize]
-                    ))
+                    });
                 }
+                return Err(format!(
+                    "stage {}: unmapped op value {v:?} (owner stage {:?}, node {node_idx})",
+                    self.stage, self.val_stage[v.0 as usize]
+                ));
             }
-        }
+        };
+        Ok(self.push_value(v, def, ty))
     }
 
     fn emit_cloned_struct_node(&mut self, node_idx: usize) -> Result<(), String> {
