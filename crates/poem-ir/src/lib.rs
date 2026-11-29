@@ -41,9 +41,9 @@ pub use ops::{
 pub use poem_ir_macros::Op;
 pub use request::Request;
 pub use trace::{
-    BlockDrafter, CacheRow, ExpertSlots, GuestInput, InputDecl, KvRows, LaneClass, LaneClasses,
-    Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement, ParamSource, Platform, RowCount,
-    Shard, Trace,
+    BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl, KvRows, LaneClass,
+    LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement, ParamSource,
+    Platform, RowCount, Shard, Trace,
 };
 pub use value::{
     BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis, PerAxis, RowAxis,

@@ -352,9 +352,26 @@ pub fn eval(region: &Region, args: &[Arg]) -> Result<Vec<Vec<f32>>, InterpError>
                             .mul_add(at(&vals, b, e).f(), at(&vals, c, e).f()),
                     ),
                     Op::Column => V::U(u32::try_from(e).unwrap_or(u32::MAX)),
-                    Op::Peer(src, idx) => {
+                    Op::Peer(src, idx) | Op::CodebookLut { table: src, index: idx } => {
                         let c = at(&vals, idx, e).u() as usize;
                         at(&vals, src, if c < width { c } else { 0 })
+                    }
+                    Op::BitUnpack {
+                        word,
+                        lane,
+                        bits,
+                        signed,
+                    } => {
+                        let w = at(&vals, word, e).u();
+                        let l = at(&vals, lane, e).u();
+                        V::F(bit_unpack_f32(w, l, bits, signed))
+                    }
+                    Op::MinifloatCast { value, fmt, to_f32 } => {
+                        if to_f32 {
+                            V::F(crate::minifloat::decode(fmt, at(&vals, value, e).u()))
+                        } else {
+                            V::U(crate::minifloat::encode(fmt, at(&vals, value, e).f()))
+                        }
                     }
                     Op::Reduce(..) | Op::ReduceHeads(..) => unreachable!("taken above"),
                 })
@@ -637,7 +654,37 @@ fn apply(expr: &Expr, o: impl Fn(Operand) -> V) -> V {
         }
         Expr::Cast { value, to, .. } => cast(o(value), to),
         Expr::Fma(a, b, c) => V::F(o(a).f().mul_add(o(b).f(), o(c).f())),
+        Expr::BitUnpack {
+            word,
+            lane,
+            bits,
+            signed,
+        } => V::F(bit_unpack_f32(o(word).u(), o(lane).u(), bits, signed)),
+        Expr::MinifloatCast { value, fmt, to_f32 } => {
+            if to_f32 {
+                V::F(crate::minifloat::decode(fmt, o(value).u()))
+            } else {
+                V::U(crate::minifloat::encode(fmt, o(value).f()))
+            }
+        }
         Expr::Column | Expr::Peer(_) => unreachable!("taken by the caller"),
+    }
+}
+
+fn bit_unpack_f32(word: u32, lane: u32, bits: u8, signed: bool) -> f32 {
+    let shift = lane.wrapping_mul(u32::from(bits)) & 31;
+    let mask = (1u32 << bits) - 1;
+    let raw = (word >> shift) & mask;
+    if signed {
+        let sign_bit = 1u32 << (bits - 1);
+        if (raw & sign_bit) != 0 {
+            let ext = raw | !mask;
+            (ext as i32) as f32
+        } else {
+            raw as f32
+        }
+    } else {
+        raw as f32
     }
 }
 

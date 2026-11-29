@@ -199,6 +199,11 @@ pub fn emit_region(
                 let from = types[a as usize].1;
                 cast_ir(f, x, from, to)?
             }
+            Op::BitUnpack { .. } | Op::MinifloatCast { .. } => {
+                return Err(Error::Unsupported {
+                    op: "synth.floor_atom",
+                });
+            }
             Op::Reduce(r, a) => {
                 let x = vals[a as usize];
                 let red = f.reduce(x, &[1], fold_of(r))?;
@@ -210,7 +215,7 @@ pub fn emit_region(
                 let shaped = f.reshape(x, &[rows, heads, i64::from(head_size)])?;
                 f.reduce(shaped, &[2], fold_of(r))?
             }
-            Op::Peer(src, at_col) => {
+            Op::Peer(src, at_col) | Op::CodebookLut { table: src, index: at_col } => {
                 let table = vals[src as usize];
                 let col_idx = f.convert(vals[at_col as usize], Elem::I32);
                 let row_idx = f.iota(Elem::I32, &[rows, width], 0);

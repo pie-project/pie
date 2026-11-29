@@ -30,6 +30,7 @@ pub mod anchor;
 pub mod build;
 pub mod interp;
 pub mod kernel;
+pub mod minifloat;
 pub mod region;
 pub mod schedule;
 pub mod skeleton;
@@ -41,6 +42,7 @@ pub use anchor::{
 pub use kernel::{
     Expr, HeadAssign, Kernel, Loop, Operand, Partial, Phase, RowAssign, Table, Total, Uniform,
 };
+pub use minifloat::MinifloatFmt;
 pub use region::{
     Binary, Elem, Literal, Op, Reduce, Region, RegionError, Shape, ShapeStem, SpecScalar, Unary,
     ValueId,

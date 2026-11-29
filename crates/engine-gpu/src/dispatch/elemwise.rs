@@ -89,7 +89,8 @@ impl<B: Backend> Run<'_, B> {
             | Elemwise::Fill { .. }
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
-            | Elemwise::Peer { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            | Elemwise::Peer { .. }
+            | Elemwise::BitUnpack { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
             Elemwise::Act {
                 x,
                 x_out: _,

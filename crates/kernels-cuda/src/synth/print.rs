@@ -116,10 +116,17 @@ fn first_reads(kernel: &Kernel) -> Vec<Option<usize>> {
 fn operands(e: &Expr) -> Vec<Operand> {
     match *e {
         Expr::Literal(_) | Expr::Spec(..) | Expr::Column => Vec::new(),
-        Expr::Copy(a) | Expr::Unary(_, a) | Expr::Cast { value: a, .. } | Expr::Peer(a) => {
+        Expr::Copy(a)
+        | Expr::Unary(_, a)
+        | Expr::Cast { value: a, .. }
+        | Expr::Peer(a)
+        | Expr::MinifloatCast { value: a, .. } => {
             vec![a]
         }
-        Expr::Binary(_, a, b) => vec![a, b],
+        Expr::Binary(_, a, b)
+        | Expr::BitUnpack {
+            word: a, lane: b, ..
+        } => vec![a, b],
         Expr::Select(a, b, c) | Expr::Fma(a, b, c) => vec![a, b, c],
     }
 }
@@ -864,6 +871,44 @@ fn expr(e: &Expr, at: At, elem: Elem) -> String {
         Expr::Column if at == At::Column => "c".into(),
         Expr::Column => "f.col(e)".into(),
         Expr::Peer(c) => format!("f.peer({})", o(c)),
+        Expr::BitUnpack {
+            word,
+            lane,
+            bits,
+            signed,
+        } => {
+            let (w, l) = (o(word), o(lane));
+            let mask = (1u32 << bits) - 1;
+            if signed {
+                let sh = 32 - u32::from(bits);
+                format!(
+                    "float(int(((({w}) >> ((({l}) * {bits}u) & 31u)) & {mask}u) << {sh}u) >> {sh}u)"
+                )
+            } else {
+                format!("float(((({w}) >> ((({l}) * {bits}u) & 31u)) & {mask}u))")
+            }
+        }
+        Expr::MinifloatCast { value, fmt, to_f32 } => {
+            let v = o(value);
+            match (fmt, to_f32) {
+                (kernels_ir::MinifloatFmt::E8m0, true) => {
+                    format!("((({v}) & 0xFFu) == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((({v}) & 0xFFu) << 23u))")
+                }
+                (kernels_ir::MinifloatFmt::E8m0, false) => {
+                    format!("((__float_as_uint({v}) >> 23u) & 0xFFu)")
+                }
+                (kernels_ir::MinifloatFmt::E2m1, true) => {
+                    format!("((((({v}) & 8u) != 0u) ? -1.0f : 1.0f) * (((({v}) & 7u) == 0u) ? 0.0f : (((({v}) & 7u) == 1u) ? 0.5f : (((({v}) & 7u) == 2u) ? 1.0f : (((({v}) & 7u) == 3u) ? 1.5f : (((({v}) & 7u) == 4u) ? 2.0f : (((({v}) & 7u) == 5u) ? 3.0f : (((({v}) & 7u) == 6u) ? 4.0f : 6.0f))))))))")
+                }
+                (kernels_ir::MinifloatFmt::E4m3, true) => {
+                    format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 3u) & 0xFu) == 0u) ? (float(({v}) & 7u) * 0.001953125f) : ((1.0f + float(({v}) & 7u) * 0.125f) * __uint_as_float(((((({v}) >> 3u) & 0xFu) + 120u) << 23u)))))")
+                }
+                (kernels_ir::MinifloatFmt::E5m2, true) => {
+                    format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 2u) & 0x1Fu) == 0u) ? (float(({v}) & 3u) * 0.000015258789f) : ((1.0f + float(({v}) & 3u) * 0.25f) * __uint_as_float(((((({v}) >> 2u) & 0x1Fu) + 112u) << 23u)))))")
+                }
+                (_, false) => format!("__float_as_uint({v})"),
+            }
+        }
         Expr::Fma(a, b, c) => format!("fmaf({}, {}, {})", o(a), o(b), o(c)),
         Expr::Copy(a) => o(a),
         Expr::Unary(u, a) if int => {

@@ -549,7 +549,8 @@ impl Run<'_> {
             | Elemwise::Fill { .. }
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
-            | Elemwise::Peer { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            | Elemwise::Peer { .. }
+            | Elemwise::BitUnpack { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,

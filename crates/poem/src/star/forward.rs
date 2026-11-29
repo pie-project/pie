@@ -535,6 +535,39 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
             .collect::<anyhow::Result<_>>()?;
         dsl("merge", || Value::merge(arms)).map(hold)
     }
+
+    /// Tag every IR node emitted while calling `body()` with a Stage-0
+    /// provenance [`poem_ir::CoverHint`] for O(1) `.piepack` Cover anchoring
+    /// and pinpoint miss diagnostics.
+    fn cover_hint<'v>(
+        #[starlark(require = pos)] role: &str,
+        #[starlark(require = pos)] body: Star<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Star<'v>> {
+        crate::star::module::require_forward("cover_hint")?;
+        let start = with(|t| {
+            t.inputs
+                .first()
+                .map(|i| i.recorder().node_len())
+                .or_else(|| t.values.first().map(|v| v.rec().node_len()))
+                .unwrap_or(0)
+        });
+        let out = eval
+            .eval_function(body, &[], &[])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        with(|t| {
+            if let Some(rec) = t
+                .inputs
+                .first()
+                .map(|i| i.recorder().clone())
+                .or_else(|| t.values.first().map(|v| v.rec().clone()))
+            {
+                let end = rec.node_len();
+                rec.push_cover_hint(role, start..end);
+            }
+        });
+        Ok(out)
+    }
 }
 
 /// The `ops` namespace: the DSL's ops a forward writes.

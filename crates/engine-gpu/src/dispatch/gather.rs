@@ -467,7 +467,7 @@ impl<B: Backend> Run<'_, B> {
                 *width,
                 self.tensor(*y),
             ),
-            Gather::Slice { .. } | Gather::Transpose { .. } => {
+            Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

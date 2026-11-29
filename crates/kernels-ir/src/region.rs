@@ -186,6 +186,26 @@ pub enum Op {
     /// The row `src` at the column `at` names (u32), for each element: a
     /// gather within the row (a rotation's mate).
     Peer(ValueId, ValueId),
+    /// Floor atom: unpack `bits` (`1`, `2`, `4`, or `8`) at `lane` (u32) from
+    /// packed `word` (u32), sign-extending when `signed`, returning `F32`.
+    BitUnpack {
+        word: ValueId,
+        lane: ValueId,
+        bits: u8,
+        signed: bool,
+    },
+    /// Floor atom: codebook LUT gather `table[index]` (row `table`, u32 `index`).
+    CodebookLut {
+        table: ValueId,
+        index: ValueId,
+    },
+    /// Floor atom: IEEE/OCP minifloat decode (`to_f32`: u32 bits -> f32) or
+    /// encode (`!to_f32`: f32 -> u32 bits) for `e4m3`, `e5m2`, `e2m1`, `ue8m0`.
+    MinifloatCast {
+        value: ValueId,
+        fmt: crate::MinifloatFmt,
+        to_f32: bool,
+    },
 }
 
 impl Op {
@@ -198,8 +218,16 @@ impl Op {
             | Op::Cast(a, _)
             | Op::Broadcast(a)
             | Op::Reduce(_, a)
-            | Op::ReduceHeads(_, a, _) => vec![a],
-            Op::Binary(_, a, b) | Op::Peer(a, b) => vec![a, b],
+            | Op::ReduceHeads(_, a, _)
+            | Op::MinifloatCast { value: a, .. } => vec![a],
+            Op::Binary(_, a, b)
+            | Op::Peer(a, b)
+            | Op::BitUnpack {
+                word: a, lane: b, ..
+            }
+            | Op::CodebookLut {
+                table: a, index: b, ..
+            } => vec![a, b],
             Op::Select(c, a, b) | Op::Fma(c, a, b) => vec![c, a, b],
         }
     }
@@ -381,6 +409,44 @@ impl Region {
                         return Err(mistyped);
                     }
                     (Shape::Row, es)
+                }
+                Op::BitUnpack {
+                    word,
+                    lane,
+                    bits,
+                    ..
+                } => {
+                    let ((sw, ew), (sl, el)) = (get(word)?, get(lane)?);
+                    if ew != Elem::U32
+                        || el != Elem::U32
+                        || !matches!(bits, 1 | 2 | 4 | 8)
+                        || (sw != sl && sw != Shape::Scalar && sl != Shape::Scalar)
+                    {
+                        return Err(mistyped);
+                    }
+                    let shape = if sw == Shape::Row || sl == Shape::Row {
+                        Shape::Row
+                    } else if matches!(sw, Shape::Head(_)) {
+                        sw
+                    } else {
+                        sl
+                    };
+                    (shape, Elem::F32)
+                }
+                Op::CodebookLut { table, index } => {
+                    let ((st, et), (si, ei)) = (get(table)?, get(index)?);
+                    if st != Shape::Row || si != Shape::Row || ei != Elem::U32 {
+                        return Err(mistyped);
+                    }
+                    (Shape::Row, et)
+                }
+                Op::MinifloatCast { value, to_f32, .. } => {
+                    let (sv, ev) = get(value)?;
+                    let expected = if to_f32 { Elem::U32 } else { Elem::F32 };
+                    if ev != expected {
+                        return Err(mistyped);
+                    }
+                    (sv, if to_f32 { Elem::F32 } else { Elem::U32 })
                 }
             };
             types.push(ty);

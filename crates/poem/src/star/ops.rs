@@ -2543,6 +2543,22 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
+        name: "bit_unpack",
+        params: &["x", "bits", "signed"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let bits: u32 = a.next()?;
+            let signed: bool = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.bit_unpack", || {
+                    ops::elemwise::bit_unpack(&x, bits, signed)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
         name: "rope_axes",
         params: &[
             "x",
@@ -2919,6 +2935,21 @@ pub(crate) static OPS: &[Op] = &[
                         heads_per_ngram,
                         map.as_ref(),
                     )
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "codebook_lut",
+        params: &["indices", "table"],
+        call: |a, heap| {
+            let indices: Value = a.next()?;
+            let table: Weight = a.next()?;
+            result(
+                heap,
+                dsl("gather.codebook_lut", || {
+                    ops::gather::codebook_lut(&indices, &table)
                 })?,
             )
         },

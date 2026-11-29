@@ -1,0 +1,15 @@
+# Stage-0 Quantization Scheme: NVIDIA NVFP4 (OCP E2M1 4-bit weights, E4M3 group-16
+# scales, per-tensor global scale, optional FP4 activation quantization).
+
+def nvfp4_linear(in_dim, out_dim, act_fp4 = False):
+    """NVFP4 linear projection (`module(s, forward)`) with provenance `cover_hint`."""
+    dt = dtype.nvfp4a4 if act_fp4 else dtype.nvfp4
+    s = weight([out_dim, in_dim], dt)
+    def forward(s, x):
+        return cover_hint("nvfp4.linear", lambda: ops.linear.matmul(x, s))
+    return module(s, forward)
+
+def nvfp4_expert_bank(experts, out_dim, in_dim, act_fp4 = True):
+    """NVFP4 routed MoE expert bank."""
+    dt = dtype.nvfp4a4 if act_fp4 else dtype.nvfp4
+    return weight([experts, out_dim, in_dim], dt)

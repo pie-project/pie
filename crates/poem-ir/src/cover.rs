@@ -716,6 +716,7 @@ mod tests {
             facts: Default::default(),
             inputs: vec![],
             covers: vec![],
+            cover_hints: Vec::new(),
         }
     }
 

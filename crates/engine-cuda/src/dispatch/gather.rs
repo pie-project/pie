@@ -452,6 +452,7 @@ impl Run<'_> {
                 perm,
                 &mut self.tensor(*y),
             ),
+            Gather::CodebookLut { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 }

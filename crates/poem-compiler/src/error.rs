@@ -99,6 +99,16 @@ pub enum Error {
         op: &'static str,
         bytes_per_row: u64,
     },
+    #[error(
+        "zero-cliff weight materialization rejected at node {node}: weight-only subgraph over \
+         {weights:?} ({estimated_bytes} B) is neither claimed by a `.piepack` Cover nor \
+         load-time constant-evaluated (pass `--allow-weight-expand` if HBM permits)"
+    )]
+    UncoveredWeightMaterialization {
+        node: u32,
+        weights: Vec<String>,
+        estimated_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

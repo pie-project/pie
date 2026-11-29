@@ -522,6 +522,7 @@ impl Run<'_> {
                 let v = l.f().convert(i, Elem::F32);
                 l.land(o_y, v)
             }),
+            Elemwise::BitUnpack { .. } => Err(kernels_xla::Error::Unsupported { op: op.name() }),
             Elemwise::Peer { x, at, y } => crate::lower::lower(self.ctx(), |l| {
                 use kernels_xla::hlo::{Elem, GatherDims};
                 let x_v = l.read(self.tensor(*x))?.val;

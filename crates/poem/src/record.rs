@@ -71,6 +71,7 @@ impl Recorder {
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 covers: Vec::new(),
+                cover_hints: Vec::new(),
             })),
             at: Rc::new(Cell::new(None)),
             once: Rc::default(),
@@ -125,6 +126,32 @@ impl Recorder {
             key.to_string(),
             (value.id, value.over.clone(), value.ty.clone()),
         );
+    }
+
+    /// Number of IR nodes recorded so far.
+    #[must_use]
+    pub fn node_len(&self) -> u32 {
+        self.inner.borrow().nodes.len() as u32
+    }
+
+    /// Record a Stage-0 provenance [`poem_ir::CoverHint`] tagging `nodes` with
+    /// an expected `.piepack` Cover role.
+    pub fn push_cover_hint(&self, role: impl Into<String>, nodes: std::ops::Range<u32>) {
+        if nodes.start < nodes.end {
+            self.inner.borrow_mut().cover_hints.push(poem_ir::CoverHint {
+                role: role.into(),
+                nodes,
+            });
+        }
+    }
+
+    /// Run `f` and attach a [`poem_ir::CoverHint`] over all nodes recorded by `f`.
+    pub fn with_cover_hint<R>(&self, role: impl Into<String>, f: impl FnOnce() -> R) -> R {
+        let start = self.node_len();
+        let out = f();
+        let end = self.node_len();
+        self.push_cover_hint(role, start..end);
+        out
     }
 
     /// The platform this trace is recorded for.

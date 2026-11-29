@@ -153,7 +153,7 @@ pub fn schedule(region: &Region) -> Result<Kernel, Unscheduled> {
                 },
                 phase,
             ),
-            (Op::Peer(src, _), _) => {
+            (Op::Peer(src, _) | Op::CodebookLut { table: src, .. }, _) => {
                 // the row shared in its own phase, read back one on
                 let shared = phase_of(&values, *src);
                 steps.push((shared, Step::Share { src: *src }));
@@ -318,7 +318,9 @@ pub fn schedule(region: &Region) -> Result<Kernel, Unscheduled> {
                 }
                 shared_at.push(*phase);
             }
-            Step::Row { op, .. } if matches!(region.ops[*op], Op::Peer(..)) => {
+            Step::Row { op, .. }
+                if matches!(region.ops[*op], Op::Peer(..) | Op::CodebookLut { .. }) =>
+            {
                 last_peer = Some(last_peer.map_or(*phase, |p| p.max(*phase)));
             }
             _ => {}
@@ -357,7 +359,23 @@ pub fn schedule(region: &Region) -> Result<Kernel, Unscheduled> {
                 to: types[out as usize].1,
             },
             Op::Column => Expr::Column,
-            Op::Peer(_, idx) => Expr::Peer(operand(idx)),
+            Op::Peer(_, idx) | Op::CodebookLut { index: idx, .. } => Expr::Peer(operand(idx)),
+            Op::BitUnpack {
+                word,
+                lane,
+                bits,
+                signed,
+            } => Expr::BitUnpack {
+                word: operand(word),
+                lane: operand(lane),
+                bits,
+                signed,
+            },
+            Op::MinifloatCast { value, fmt, to_f32 } => Expr::MinifloatCast {
+                value: operand(value),
+                fmt,
+                to_f32,
+            },
             Op::Reduce(..) | Op::ReduceHeads(..) => unreachable!("a reduction is no expression"),
         }
     };

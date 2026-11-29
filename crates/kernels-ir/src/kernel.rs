@@ -67,6 +67,19 @@ pub enum Expr {
     Column,
     /// The row a pass shared, at the column the operand names.
     Peer(Operand),
+    /// Floor atom: unpack `bits` at `lane` from `word` into `f32`.
+    BitUnpack {
+        word: Operand,
+        lane: Operand,
+        bits: u8,
+        signed: bool,
+    },
+    /// Floor atom: IEEE/OCP minifloat decode (`to_f32`) or encode (`!to_f32`).
+    MinifloatCast {
+        value: Operand,
+        fmt: crate::MinifloatFmt,
+        to_f32: bool,
+    },
 }
 
 /// A value one a head, computed before its phase's pass a vector at a time.

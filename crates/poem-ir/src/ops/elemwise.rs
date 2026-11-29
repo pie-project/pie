@@ -184,6 +184,17 @@ pub enum Elemwise {
         #[output]
         y: ValueId,
     },
+    /// Floor atom: unpack `bits`-wide packed lanes (`1`, `2`, `4`, or `8`) from
+    /// each `U8`/`U32` word of `x` into `y` (`I32` or `F32`), sign-extending
+    /// when `signed` is true.
+    BitUnpack {
+        #[input]
+        x: ValueId,
+        bits: u8,
+        signed: bool,
+        #[output]
+        y: ValueId,
+    },
 }
 
 /// Decodes the 3-node pure-math `add_bias` expansion (`Cast(out -> xf)`,

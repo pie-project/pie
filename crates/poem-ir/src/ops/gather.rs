@@ -261,6 +261,16 @@ pub enum Gather {
         #[output(I32)]
         ngram_ids: ValueId,
     },
+    /// Floor atom: element-wise codebook LUT gather `y[i] = table[indices[i]]`
+    /// over a small 1D codebook (`<= 256` entries, e.g. NF4/FP4/ternary).
+    CodebookLut {
+        #[input]
+        indices: ValueId,
+        #[input]
+        table: ValueId,
+        #[output]
+        y: ValueId,
+    },
 }
 
 /// How a patch row's columns are laid out: channel-major over the pixels,

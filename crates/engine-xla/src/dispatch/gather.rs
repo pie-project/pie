@@ -522,7 +522,7 @@ impl Run<'_> {
                 let v = gather::select(l.f(), table_v, *layer, *width, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::Slice { .. } | Gather::Transpose { .. } => {
+            Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(kernels_xla::Error::Unsupported { op: op.name() })
             }
         }

@@ -1,0 +1,18 @@
+# Stage-0 Quantization Scheme: Blockwise FP8 (128x128 E4M3 weights + f32 block scales).
+#
+# Expresses block-FP8 projections strictly in Stage-0 `.poem` via `module(s, forward)`
+# and provenance `cover_hint("fp8_block128.linear", ...)` so `.piepack` anchors the
+# fused FP8 GEMM kernel in O(1) without any quantization flags in model files.
+
+def fp8_linear(in_dim, out_dim, act_quant = True):
+    """Blockwise 128x128 FP8 linear projection (`module(s, forward)`)."""
+    dt = dtype.e4m3tile128a8 if act_quant else dtype.e4m3tile128
+    s = weight([out_dim, in_dim], dt)
+    def forward(s, x):
+        return cover_hint("fp8_block128.linear", lambda: ops.linear.matmul(x, s))
+    return module(s, forward)
+
+def fp8_expert_bank(experts, out_dim, in_dim, act_quant = True):
+    """Blockwise 128x128 FP8 routed MoE expert bank."""
+    dt = dtype.e4m3tile128a8 if act_quant else dtype.e4m3tile128
+    return weight([experts, out_dim, in_dim], dt)

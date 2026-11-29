@@ -1208,6 +1208,18 @@ impl Run<'_> {
                 let rows = a.rows;
                 return self.put(*y, rows, out);
             }
+            Gather::CodebookLut { indices, table, y } => {
+                let idx = self.floats(*indices)?;
+                let lut = self.floats(*table)?;
+                let n = lut.v.len();
+                let out: Vec<f32> = idx
+                    .v
+                    .iter()
+                    .map(|&v| lut.v[(v as usize).min(n.saturating_sub(1))])
+                    .collect();
+                let rows = idx.rows;
+                return self.put(*y, rows, out);
+            }
             _ => {}
         }
         match *op {
@@ -1753,6 +1765,7 @@ mod tests {
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             covers: Vec::new(),
+            cover_hints: Vec::new(),
         };
         let w = 8u64;
         trace.params.push(Param {

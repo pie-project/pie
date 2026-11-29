@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod chunk;
 pub mod compiled;
 pub mod costs;
+pub mod cse;
 pub mod error;
 pub mod expert;
 pub mod fuse;
@@ -23,6 +24,7 @@ pub mod temporal;
 pub mod tile;
 mod tree;
 pub mod unit;
+pub mod zero_cliff;
 
 #[cfg(test)]
 mod fixture;

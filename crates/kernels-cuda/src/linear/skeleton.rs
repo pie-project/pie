@@ -1071,6 +1071,39 @@ fn shifted(region: &Region, from: u32, width: u32, results: Vec<u32>) -> Region 
             Op::Reduce(r, a) => push(&mut ops, Op::Reduce(r, m(a))),
             Op::ReduceHeads(r, a, size) => push(&mut ops, Op::ReduceHeads(r, m(a), size)),
             Op::Fma(x, y, z) => push(&mut ops, Op::Fma(m(x), m(y), m(z))),
+            Op::BitUnpack {
+                word,
+                lane,
+                bits,
+                signed,
+            } => push(
+                &mut ops,
+                Op::BitUnpack {
+                    word: m(word),
+                    lane: m(lane),
+                    bits,
+                    signed,
+                },
+            ),
+            Op::CodebookLut { table, index } => {
+                let k = push(&mut ops, Op::Const(Literal::U32(from)));
+                let local = push(&mut ops, Op::Binary(Binary::Sub, m(index), k));
+                push(
+                    &mut ops,
+                    Op::CodebookLut {
+                        table: m(table),
+                        index: local,
+                    },
+                )
+            }
+            Op::MinifloatCast { value, fmt, to_f32 } => push(
+                &mut ops,
+                Op::MinifloatCast {
+                    value: m(value),
+                    fmt,
+                    to_f32,
+                },
+            ),
         };
         of.push(id);
     }

@@ -108,7 +108,7 @@ pub fn mates(region: &Region) -> Vec<Vec<u32>> {
         .ops
         .iter()
         .filter_map(|o| match *o {
-            Op::Peer(_, at) => Some(at),
+            Op::Peer(_, at) | Op::CodebookLut { index: at, .. } => Some(at),
             _ => None,
         })
         .collect();
@@ -374,7 +374,7 @@ impl Printer<'_> {
             .ops
             .iter()
             .filter_map(|o| match *o {
-                Op::Peer(_, at) => Some(at),
+                Op::Peer(_, at) | Op::CodebookLut { index: at, .. } => Some(at),
                 _ => None,
             })
             .collect();
@@ -897,6 +897,9 @@ impl Printer<'_> {
                     );
                     self.bufs_free.push(t);
                 }
+            }
+            Op::BitUnpack { .. } | Op::CodebookLut { .. } | Op::MinifloatCast { .. } => {
+                return refuse(format!("op {k}: floor atom requires host/cover lowering on WSE"));
             }
             Op::Peer(src, at) => {
                 if !self.statics[at as usize] {

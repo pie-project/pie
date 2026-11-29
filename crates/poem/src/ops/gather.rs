@@ -591,3 +591,27 @@ pub fn transpose(x: &Value, perm: &[u8]) -> Value {
     );
     y
 }
+
+/// Floor atom: element-wise codebook LUT lookup `y[i] = table[indices[i]]`
+/// over a 1D codebook `table` (`<= 256` entries, e.g., NF4/FP4/ternary).
+pub fn codebook_lut(indices: &Value, table: &Weight) -> Value {
+    assert!(
+        table.shape.len() == 1 && table.shape[0] <= 256,
+        "`gather.codebook_lut` expects 1D codebook of <= 256 entries, got {:?}",
+        table.shape
+    );
+    let r = indices.rec();
+    let y = r.fresh(poem_ir::Ty::Tensor {
+        shape: indices.shape().to_vec(),
+        dtype: table.compute_dtype(),
+    });
+    r.push(
+        Gather::CodebookLut {
+            indices: indices.id(),
+            table: r.weight(table),
+            y: y.id(),
+        },
+        &[indices],
+    );
+    y
+}

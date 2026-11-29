@@ -1442,6 +1442,33 @@ pub fn peer(x: &Value, at: &Value) -> Value {
     y
 }
 
+/// Floor atom: unpack `bits`-wide packed lanes (`1`, `2`, `4`, or `8`) from
+/// each `U8`/`U32` word of `x` into `F32` lanes (sign-extended when `signed`).
+pub fn bit_unpack(x: &Value, bits: u32, signed: bool) -> Value {
+    assert!(
+        matches!(bits, 1 | 2 | 4 | 8),
+        "`elemwise.bit_unpack` supports 1, 2, 4, or 8 bits, got {bits}"
+    );
+    let word_bits: u64 = match x.dtype() {
+        Dtype::U8 => 8,
+        Dtype::U32 => 32,
+        other => panic!("`elemwise.bit_unpack` expects U8 or U32 packed words, got {other:?}"),
+    };
+    let lanes = word_bits / u64::from(bits);
+    let r = x.rec();
+    let y = r.fresh(tensor(x.rows(), x.width() * lanes, Dtype::F32));
+    r.push(
+        Elemwise::BitUnpack {
+            x: x.id(),
+            bits: bits as u8,
+            signed,
+            y: y.id(),
+        },
+        &[x],
+    );
+    y
+}
+
 pub fn rope_axes(
     x: &Value,
     positions: &Value,

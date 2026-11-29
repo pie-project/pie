@@ -862,6 +862,34 @@ impl Run<'_> {
                 let rows = xs.rows;
                 self.put(y, rows, out)
             }
+            Elemwise::BitUnpack { x, bits, signed, y } => {
+                let src = self.floats(x)?;
+                let word_bits = match &self.trace.values[x.0 as usize].ty {
+                    poem_ir::Ty::Tensor {
+                        dtype: poem_ir::Dtype::U8,
+                        ..
+                    } => 8u32,
+                    _ => 32u32,
+                };
+                let lanes = (word_bits / u32::from(bits)) as usize;
+                let mask = (1u32 << bits) - 1;
+                let sign_bit = 1u32 << (bits - 1);
+                let mut out = Vec::with_capacity(src.v.len() * lanes);
+                for &v in src.v {
+                    let word = v.to_bits();
+                    for l in 0..lanes {
+                        let raw = (word >> (l as u32 * u32::from(bits))) & mask;
+                        let val = if signed && (raw & sign_bit) != 0 {
+                            ((raw | !mask) as i32) as f32
+                        } else {
+                            raw as f32
+                        };
+                        out.push(val);
+                    }
+                }
+                let rows = src.rows;
+                self.put(y, rows, out)
+            }
             Elemwise::Act {
                 s,
                 x,
