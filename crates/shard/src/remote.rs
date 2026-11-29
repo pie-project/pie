@@ -33,15 +33,19 @@ use crate::dispatch::{dispatch_async_fire, dispatch_sync, dispatch_sync_fire, en
 pub const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 const TAG_SYNC_REQ: u8 = 0x01;
 const TAG_SYNC_FIRE: u8 = 0x02;
 const TAG_ASYNC_FIRE: u8 = 0x03;
 const TAG_SHUTDOWN: u8 = 0x04;
+const TAG_PING: u8 = 0x05;
 const TAG_SYNC_RESP: u8 = 0x81;
 const TAG_FIRE_RESP: u8 = 0x82;
 const TAG_EVENT: u8 = 0x83;
+const TAG_PONG: u8 = 0x85;
 
 fn shared_remote_runtime() -> Result<&'static tokio::runtime::Handle> {
     static RT: OnceLock<std::result::Result<tokio::runtime::Handle, String>> = OnceLock::new();
@@ -312,8 +316,8 @@ impl RemoteClient {
         let (sink, events, disconnected) = (
             Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)),
         );
-        let (sink_io, events_io, disc_io, addr_io) = (
-            Arc::clone(&sink), Arc::clone(&events), Arc::clone(&disconnected), addr_owned.clone(),
+        let (sink_io, events_io, disc_io, addr_io, out_tx_hb) = (
+            Arc::clone(&sink), Arc::clone(&events), Arc::clone(&disconnected), addr_owned.clone(), out_tx.clone(),
         );
 
         let io_task = rt.spawn(async move {
@@ -331,34 +335,86 @@ impl RemoteClient {
                     }
                 }
             });
+            // Dedicated reader task so `read_tagged_frame` is never cancelled mid-frame by `tokio::select!`.
+            let (in_tx, mut in_rx) = tokio_mpsc::unbounded_channel::<io::Result<(u8, Vec<u8>)>>();
+            let read_task = tokio::spawn(async move {
+                loop {
+                    let res = read_tagged_frame(&mut rd).await;
+                    let is_err = res.is_err();
+                    if in_tx.send(res).is_err() || is_err { break; }
+                }
+            });
+            let mut hb_tick = tokio::time::interval(Duration::from_secs(1));
+            hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_rx = tokio::time::Instant::now();
+            let mut ping_sent: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown_rx => break,
-                    frame = read_tagged_frame(&mut rd) => match frame {
-                        Ok((TAG_SYNC_RESP, p)) => { let _ = reply_tx.send(ClientInReply::Sync(p)); }
-                        Ok((TAG_FIRE_RESP, p)) => { let _ = reply_tx.send(ClientInReply::Fire(p)); }
-                        Ok((TAG_EVENT, p)) => match rmp_serde::from_slice::<ShardEvent>(&p) {
-                            Ok(ev) => push_client_event(&sink_io, &events_io, ev),
-                            Err(e) => {
-                                let r = format!("remote shard {addr_io} malformed ShardEvent: {e}");
-                                tracing::warn!("{r}");
-                                push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                    frame = in_rx.recv() => match frame {
+                        Some(Ok((TAG_PONG, _))) => {
+                            last_rx = tokio::time::Instant::now();
+                            ping_sent = None;
+                        }
+                        Some(Ok((TAG_SYNC_RESP, p))) => {
+                            last_rx = tokio::time::Instant::now();
+                            ping_sent = None;
+                            let _ = reply_tx.send(ClientInReply::Sync(p));
+                        }
+                        Some(Ok((TAG_FIRE_RESP, p))) => {
+                            last_rx = tokio::time::Instant::now();
+                            ping_sent = None;
+                            let _ = reply_tx.send(ClientInReply::Fire(p));
+                        }
+                        Some(Ok((TAG_EVENT, p))) => {
+                            last_rx = tokio::time::Instant::now();
+                            ping_sent = None;
+                            match rmp_serde::from_slice::<ShardEvent>(&p) {
+                                Ok(ev) => push_client_event(&sink_io, &events_io, ev),
+                                Err(e) => {
+                                    let r = format!("remote shard {addr_io} malformed ShardEvent: {e}");
+                                    tracing::warn!("{r}");
+                                    push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                                }
                             }
-                        },
+                        }
                         other => {
                             let r = match other {
-                                Ok((t, _)) => format!("remote shard {addr_io} unknown tag {t:#04x}"),
-                                Err(e) => format!("remote shard {addr_io} disconnected: {e}"),
+                                Some(Ok((t, _))) => format!("remote shard {addr_io} unknown tag {t:#04x}"),
+                                Some(Err(e)) => format!("remote shard {addr_io} disconnected: {e}"),
+                                None => format!("remote shard {addr_io} disconnected: reader exited"),
                             };
                             disc_io.store(true, Ordering::Release);
                             let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
                             push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
                             break;
                         }
+                    },
+                    _ = hb_tick.tick() => {
+                        if let Some(sent) = ping_sent {
+                            if sent.elapsed() >= HEARTBEAT_TIMEOUT {
+                                let r = format!("remote shard {addr_io} heartbeat timed out (wedged peer)");
+                                tracing::warn!("{r}");
+                                disc_io.store(true, Ordering::Release);
+                                let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
+                                push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                                break;
+                            }
+                        } else if last_rx.elapsed() >= HEARTBEAT_INTERVAL {
+                            if out_tx_hb.send(ClientOutMsg::Frame { tag: TAG_PING, payload: Vec::new() }).is_err() {
+                                let r = format!("remote shard {addr_io} heartbeat write failed");
+                                disc_io.store(true, Ordering::Release);
+                                let _ = reply_tx.send(ClientInReply::Disconnected(r.clone()));
+                                push_client_event(&sink_io, &events_io, ShardEvent::Fault(r));
+                                break;
+                            }
+                            ping_sent = Some(tokio::time::Instant::now());
+                        }
                     }
                 }
             }
+            read_task.abort();
             if tokio::time::timeout(Duration::from_millis(150), &mut write_task).await.is_err() { write_task.abort(); }
             let _ = done_tx.send(());
         });
@@ -603,6 +659,10 @@ async fn handle_connection(
             TAG_SYNC_REQ => ServerWorkerReq::Sync(payload),
             TAG_SYNC_FIRE => ServerWorkerReq::SyncFire(payload),
             TAG_ASYNC_FIRE => ServerWorkerReq::AsyncFire(payload),
+            TAG_PING => {
+                if out_tx.send((TAG_PONG, Vec::new())).is_err() { break; }
+                continue;
+            }
             TAG_SHUTDOWN => { clean_shutdown = true; let _ = req_tx.send(ServerWorkerReq::Close); break; }
             other => { tracing::warn!(%peer_addr, tag = other, "unknown frame tag"); break; }
         };

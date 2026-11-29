@@ -152,6 +152,7 @@ struct GroupEvents {
     capacity_sink: Option<CapacitySink>,
     tap_sink: Option<TapSink>,
     split_steps: VecDeque<(FrameId, u32)>,
+    in_flight_steps: Vec<(engine::StepDone, u32)>,
 }
 
 impl GroupEvents {
@@ -161,6 +162,7 @@ impl GroupEvents {
             evictions: Vec::new(), faults: Vec::new(), tapped: Vec::new(),
             eviction_sink: None, completion_sink: None, capacity_sink: None, tap_sink: None,
             split_steps: VecDeque::new(),
+            in_flight_steps: Vec::new(),
         }))
     }
 }
@@ -168,6 +170,7 @@ impl GroupEvents {
 enum PendingCallback {
     Evict(EvictionSink, PageKind, Vec<u32>),
     Complete(CompletionSink, engine::StepDone, engine::StepOutcome),
+    FaultComplete(CompletionSink, Vec<(engine::StepDone, u32)>, String),
     Capacity(CapacitySink, CapacityUpdate),
     Tap(TapSink, Tapped),
 }
@@ -263,12 +266,19 @@ impl ShardGroup {
                         }
                         ShardEvent::Fault(reason) => {
                             g.faults.push(ShardFaultRecord { shard_id, pp_stage, tp_rank, reason: reason.clone() });
-                            None
+                            let lost = std::mem::take(&mut g.in_flight_steps);
+                            if lost.is_empty() {
+                                None
+                            } else {
+                                let msg = format!("shard {shard_id} (pp={pp_stage} tp={tp_rank}) faulted: {reason}");
+                                g.completion_sink.clone().map(|s| PendingCallback::FaultComplete(s, lost, msg))
+                            }
                         }
                         ShardEvent::StepSettled { done, outcome, .. } if owns_eta => {
                             let adjusted = if g.split_steps.front().is_some_and(|(fid, _)| *fid == done.frame) {
                                 engine::StepDone { frame: done.frame, step: g.split_steps.pop_front().unwrap().1 }
                             } else { *done };
+                            g.in_flight_steps.retain(|(d, _)| *d != adjusted);
                             g.completion_sink.clone().map(|s| PendingCallback::Complete(s, adjusted, outcome.clone()))
                         }
                         _ => None,
@@ -277,6 +287,11 @@ impl ShardGroup {
                 match cb {
                     Some(PendingCallback::Evict(s, k, p)) => s(k, p),
                     Some(PendingCallback::Complete(s, d, o)) => s(d, o),
+                    Some(PendingCallback::FaultComplete(s, lost, msg)) => {
+                        for (done, lanes) in lost {
+                            s(done, engine::StepOutcome::lost(lanes, msg.clone()));
+                        }
+                    }
                     Some(PendingCallback::Capacity(s, a)) => s(a),
                     Some(PendingCallback::Tap(s, t)) => s(t),
                     None => {}
@@ -481,6 +496,15 @@ impl ShardGroup {
 
     fn fire_wave_single(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
         let (wave_slot, eta_id) = (packet.wave_slot, self.spec.eta_owner().shard_id);
+        {
+            let g = self.events.lock().unwrap();
+            if let Some(f) = g.faults.first() {
+                return Err(Error::Disconnected(format!(
+                    "ShardGroup poisoned by shard {} fault: {}",
+                    f.shard_id, f.reason
+                )));
+            }
+        }
         if self.shards.len() > 1 {
             let (mut idxs, mut ops) = (Vec::new(), Vec::new());
             for (idx, sp) in packet.steps.iter().enumerate() {
@@ -514,6 +538,17 @@ impl ShardGroup {
             }
             per_shard_packets.push((shard_id, pkt));
         }
+
+        let tracked_steps: Vec<(engine::StepDone, u32)> = {
+            let mut g = self.events.lock().unwrap();
+            let split_step = g.split_steps.back().filter(|(fid, _)| *fid == packet.frame_id).map(|(_, s)| *s);
+            let entries: Vec<(engine::StepDone, u32)> = packet.steps.iter().enumerate().map(|(idx, sp)| {
+                let step = if packet.steps.len() == 1 { split_step.unwrap_or(idx as u32) } else { idx as u32 };
+                (engine::StepDone { frame: packet.frame_id, step }, u32::try_from(sp.step.lanes.len()).unwrap_or(u32::MAX))
+            }).collect();
+            g.in_flight_steps.extend(entries.iter().copied());
+            entries
+        };
 
         #[cfg(not(target_arch = "wasm32"))]
         let outcomes: Vec<(u32, Result<FrameAck>)> = {
@@ -552,8 +587,29 @@ impl ShardGroup {
                 }
             }
         }
-        if let Some(err) = first_err { return Err(err); }
+        if let Some(err) = first_err {
+            let (sink, prior_lost) = {
+                let mut g = self.events.lock().unwrap();
+                // Remove steps from the current failing submission (caller receives Err(err)),
+                // and settle any *earlier* in-flight frames as lost so callers never hang.
+                g.in_flight_steps.retain(|(d, _)| !tracked_steps.iter().any(|(td, _)| td == d));
+                (g.completion_sink.clone(), std::mem::take(&mut g.in_flight_steps))
+            };
+            if let Some(cb) = sink {
+                let msg = format!("ShardGroup fire failed: {err}");
+                for (done, lanes) in prior_lost {
+                    cb(done, engine::StepOutcome::lost(lanes, msg.clone()));
+                }
+            }
+            return Err(err);
+        }
         let tail_ack = shard_acks.get(&eta_id).cloned().ok_or_else(|| Error::Device(format!("missing FrameAck from Eta owner shard {eta_id}")))?;
+        if tail_ack.steps.len() < tracked_steps.len() {
+            let mut g = self.events.lock().unwrap();
+            for (d, _) in &tracked_steps[tail_ack.steps.len()..] {
+                g.in_flight_steps.retain(|(cur, _)| cur != d);
+            }
+        }
         Ok(WaveResult { cohort, wave_slot, tail_ack, shard_acks })
     }
 }
@@ -901,5 +957,100 @@ mod tests {
         clamp_stated_steps(&mut caps);
         let clamped = engine::StepFacts::of(&caps.chunks, 64, 1, 320, engine::Attachments::served(false, false, false));
         caps.steps.agrees(&engine::StepRules::runtime(), &clamped).expect("clamped steps agree");
+    }
+
+    #[test]
+    fn fault_on_eta_shard_settles_inflight_steps_as_lost() {
+        struct AsyncSilentBackend {
+            sink: Option<engine::wire::EventSink>,
+        }
+        impl engine::wire::Backend for AsyncSilentBackend {
+            fn kind(&self) -> &str { "cpu" }
+            fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+                let mut caps = crate::tests::test_caps();
+                caps.frames_in_flight = 2;
+                Ok(ShardFacts {
+                    kind: "cpu".into(), page_size: 16,
+                    loaded: engine::load::Loaded { caps, facts: engine::load::LoadFacts::default() },
+                    device_facts: None, readout_facts: engine::program::ReadoutFacts::default(),
+                    fire_ceiling: None, tap_groups: None, cover_fingerprint: None, committed_covers: Vec::new(),
+                    skips_measuring: true, measured_at_load: Vec::new(), asynchronous: true, disk_kv_tier: false,
+                    supports_programs: false, supports_channels: false, supports_peers: false,
+                    supports_taps: false, supports_tiers: false, supports_vm_memory: false, shard_layout: None,
+                })
+            }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                Ok(engine::wire::ApplyAck { results: vec![ApplyResult::Unit; m.len()] })
+            }
+            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+                // Intentionally never emits StepSettled to simulate a peer killed mid-step.
+                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new() })
+            }
+            fn set_event_sink(&mut self, sink: engine::wire::EventSink) { self.sink = Some(sink); }
+        }
+
+        let plan = ShardGroupPlan {
+            replica_id: 0, mesh: MeshDims { dp: 1, ep: 1, pp: 2, tp: 1 }, wave_depth: 2, comm: comm::CommConfig::default(),
+            stages: vec![
+                StageAssignment { pp_stage: 0, tp_size: 1, layer_start: 0, layer_end: 1, shard_ids: vec![0], backend_kind: "cpu".into() },
+                StageAssignment { pp_stage: 1, tp_size: 1, layer_start: 1, layer_end: 2, shard_ids: vec![1], backend_kind: "cpu".into() },
+            ],
+        };
+        let sink_slot: Arc<Mutex<Option<engine::wire::EventSink>>> = Arc::new(Mutex::new(None));
+        struct TriggerBackend(Arc<Mutex<Option<engine::wire::EventSink>>>);
+        impl engine::wire::Backend for TriggerBackend {
+            fn kind(&self) -> &str { "cpu" }
+            fn open(&mut self, p: ShardLoadPlan) -> Result<ShardFacts> { AsyncSilentBackend { sink: None }.open(p) }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                Ok(engine::wire::ApplyAck { results: vec![ApplyResult::Unit; m.len()] })
+            }
+            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new() })
+            }
+            fn set_event_sink(&mut self, sink: engine::wire::EventSink) { *self.0.lock().unwrap() = Some(sink); }
+        }
+
+        let mk_lp = |s| ShardLoadPlan {
+            handshake: engine::wire::ShardHandshake::default(),
+            coord: ShardCoord { pp_stage: s, pp_size: 2, ..ShardCoord::default() },
+            request: LoadRequest {
+                trace: poem_ir::Trace { name: "t".into(), platform: poem_ir::Platform::Cuda, params: vec![], caches: vec![], values: vec![], nodes: vec![], outputs: vec![], drafter: None, facts: poem_ir::Facts::default(), inputs: vec![] },
+                checkpoint: engine::load::Checkpoint::None, budgets: engine::load::Budgets::default(),
+                residency: engine::load::Residency::default(), ordinal: 0, frames_in_flight: 2, steps: engine::StepRules::default(),
+            },
+            comm: comm::CommConfig::default(), global_analysis: None,
+        };
+        let mut group = ShardGroup::open(
+            &plan,
+            BTreeMap::from([(0, mk_lp(0)), (1, mk_lp(1))]),
+            BTreeMap::from([
+                (0, Shard::local(Box::new(AsyncSilentBackend { sink: None }))),
+                (1, Shard::local(Box::new(TriggerBackend(Arc::clone(&sink_slot))))),
+            ]),
+        ).unwrap();
+
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let settled_cb = Arc::clone(&settled);
+        group.on_completion(Arc::new(move |done, outcome| {
+            settled_cb.lock().unwrap().push((done, outcome));
+        }));
+
+        let step = Step { lanes: vec![engine::fire::Lane::default(), engine::fire::Lane::default()], ..Step::default() };
+        let pkt = FramePacket {
+            frame_id: FrameId(7), wave_slot: WaveSlot(0),
+            steps: vec![StepPacket { control: ControlPlan::Inline(StepControl::from_step(&step, 16)), step, inbound_cells: vec![] }],
+        };
+        group.fire_wave(CohortId(0), pkt).unwrap();
+        assert!(settled.lock().unwrap().is_empty());
+
+        // Simulate Stage 1 (Eta owner) dying mid-step.
+        let trigger = sink_slot.lock().unwrap().clone().expect("stage 1 event sink");
+        trigger(ShardEvent::Fault("peer SIGKILL".into()));
+
+        let got = settled.lock().unwrap();
+        assert_eq!(got.len(), 1, "in-flight step must settle immediately on shard fault");
+        assert_eq!(got[0].0, engine::StepDone { frame: FrameId(7), step: 0 });
+        assert_eq!(got[0].1.faulted.len(), 2, "both lanes marked lost");
+        assert!(got[0].1.faulted[0].reason.contains("peer SIGKILL"));
     }
 }
