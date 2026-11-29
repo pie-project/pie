@@ -317,11 +317,15 @@ const pass_id: local_task_id = @get_local_task_id(8);
 task pass_task() void {
   var i: u32 = 0;
   if (MIXK == 1 and SH == 1) { kv.launch(n_steps); } //+seats
-  while (i < n_steps) : (i += 1) {
+  // (RCW 26, flags bit 0: then the last laps' embeddings on, CX's xs) //+seats
+  const ek: u32 = if (RCW == 26) (if ((pe.rcfg[pe.RQ + 25] & 1) != 0) @as(u32, SEATS) else 0) else 0; //+seats
+  while (i < n_steps) : (i += 1) { //-seats
+  while (i < n_steps + ek) : (i += 1) { //+seats
     var l: u16 = 0;
     // (RCW 26, flags bit 0: the pass-start relay is the token loop's embedding: none before step 1)
     if (RCW < 26 or i > 0 or (pe.rcfg[pe.RQ + 25] & 1) == 0) { pe.relay(18, if (MIXK == 1) 0 else 1); } //-seats
     if (RCW < 26 or i >= SEATS or (pe.rcfg[pe.RQ + 25] & 1) == 0) { pe.relay_in(18); }   // (no embedding before a seat's lap 1) //+seats
+    if (RCW == 26 and i >= n_steps) { continue; } //+seats
     if (MIXK == 1 and SH == 1) { kv.pass_start(pos0 + i, i); }
     stamp(0);
     const nl: u16 = if ((DIAG & 2) != 0) 1 else K;
