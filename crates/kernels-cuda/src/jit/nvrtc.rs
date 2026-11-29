@@ -406,6 +406,7 @@ mod tests {
                 "elemwise/skeleton.cu",
                 &[
                     "::pie::elemwise::row_skeleton<::pie::elemwise::ResidualAddRmsnorm<false>, 256, 256, 4, 3, 2>",
+                    "::pie::elemwise::universal_row_skeleton<::pie::elemwise::UniversalIdentity, 256, 1, 1, 0u, 0ull, false, 0ull>",
                 ],
             ),
             (

@@ -9,7 +9,7 @@ use poem_loop::anchor::{Given, eval};
 use poem_loop::skeleton::round_bf16;
 use poem_loop::{Anchored, Input, Layout};
 use poem::ops::{attn, elemwise, linear};
-use poem::pattern::{Pattern, template};
+use poem::pattern::{Pattern, concrete_trace};
 use poem_compiler::fuse::anchor::{Anchor, anchors};
 use poem_compiler::fuse::cover::annotate_anchors;
 use poem_ir::{Binding, Dtype, GluAct, Trace};
@@ -18,7 +18,7 @@ const K: u64 = 32;
 const N: u64 = 16;
 
 fn trace(build: impl FnOnce(&Pattern)) -> Trace {
-    template(build).trace
+    concrete_trace(build)
 }
 
 /// Every anchor poem-loop verifies.

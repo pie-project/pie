@@ -6,7 +6,7 @@
 use poem_loop::interp::{Arg, eval};
 use poem_loop::{Shape, schedule};
 use poem::ops::{elemwise, linear};
-use poem::pattern::{Pattern, template};
+use poem::pattern::{Pattern, concrete_trace};
 use poem_compiler::DeviceProfile;
 use poem_compiler::fuse::chain::{Chain, Serves, chains};
 use poem_compiler::fuse::cover::annotate_chains;
@@ -23,7 +23,7 @@ const SERVES: Serves<'static> = &|_, _, _| true;
 const EPS: f32 = 1e-6;
 
 fn trace(build: impl FnOnce(&Pattern)) -> Trace {
-    template(build).trace
+    concrete_trace(build)
 }
 
 /// `h = y + x`, then `rmsnorm(h) * w`: the pilot's residual norm, written

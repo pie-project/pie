@@ -389,3 +389,15 @@ pub fn template(build: impl FnOnce(&Pattern)) -> Template {
     build(&p);
     p.finish()
 }
+
+/// Records a concrete (non-pattern) [`Trace`] using the [`Pattern`] fixture
+/// helper API so width-derived constants (e.g. `1.0 / width` in `rmsnorm`)
+/// keep their concrete float values rather than `Attr::ANY_F32` wildcards.
+pub fn concrete_trace(build: impl FnOnce(&Pattern)) -> Trace {
+    let p = Pattern {
+        rec: Recorder::new("concrete", poem_ir::Platform::Cuda, Vec::new()),
+        parts: RefCell::new(Parts::default()),
+    };
+    build(&p);
+    p.finish().trace
+}

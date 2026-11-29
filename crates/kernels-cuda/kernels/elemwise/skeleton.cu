@@ -32,4 +32,13 @@ struct ResidualAddRmsnorm {
     }
 };
 
+// Minimal body for NVRTC lowering verification of `universal_row_skeleton`.
+struct UniversalIdentity {
+    template <class F>
+    __device__ __forceinline__ void operator()(F& f) const {
+        f.st(0, 0, f.ld(0, 0));
+        f.template flush<0>();
+    }
+};
+
 }
