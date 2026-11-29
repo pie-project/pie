@@ -479,3 +479,274 @@ pub fn assert_live_tallies(
     }
     tally_lines
 }
+
+pub fn test_budgets(max_lanes: u32, max_tokens: u32, max_context: u32, page_size: u32) -> engine::load::Budgets {
+    engine::load::Budgets {
+        max_lanes,
+        max_tokens,
+        buckets: Vec::new(),
+        max_adapters: 0,
+        page_size,
+        max_context,
+        context_declared: false,
+        slots: 0,
+        max_patches: None,
+        max_images: None,
+        max_voxels: None,
+        max_clips: None,
+    }
+}
+
+pub fn test_residency(dev_gib: u64, dev_kv_mib: u64, drop_host_kv: bool) -> engine::load::Residency {
+    engine::load::Residency {
+        device: engine::load::Allowance {
+            budget: Some(dev_gib << 30),
+        },
+        device_kv_budget: Some(dev_kv_mib << 20),
+        host_kv_budget: if drop_host_kv { None } else { engine::load::Residency::default().host_kv_budget },
+        disk_kv_budget: Some(0),
+        ..Default::default()
+    }
+}
+
+pub fn build_load_req(
+    ckpt: &Path,
+    platform: poem::Platform,
+    budgets: engine::load::Budgets,
+    residency: engine::load::Residency,
+    tp: Option<u32>,
+    frames_in_flight: u8,
+) -> engine::load::LoadRequest {
+    let overrides = runtime::engine::load::Overrides {
+        tp,
+        ..Default::default()
+    };
+    runtime::engine::load::request(&overrides, ckpt, platform, budgets, residency, 0, frames_in_flight)
+        .expect("build LoadRequest")
+}
+
+pub fn single_token_word(loaded: &engine::load::Loaded) -> u64 {
+    loaded
+        .caps
+        .facts
+        .table
+        .iter()
+        .position(|f| format!("{f:?}") == "Builtin(SingleToken)")
+        .map_or(0, |bit| 1u64 << bit)
+}
+
+pub fn kv_shape_id(loaded: &engine::load::Loaded) -> engine::chunk::ShapeId {
+    loaded
+        .caps
+        .chunks
+        .shapes
+        .iter()
+        .find(|s| s.role == engine::chunk::SlotRole::State)
+        .expect("state shape in loaded caps")
+        .id
+}
+
+pub fn make_recorded_step(
+    kv_shape: engine::chunk::ShapeId,
+    tokens: &[u32],
+    pos_start: u32,
+    pages: &[u32],
+    word: u64,
+    stated: &engine::StatedSteps,
+) -> engine::fire::Step {
+    let n = tokens.len() as u32;
+    let lane = engine::fire::Lane {
+        slot: 0,
+        word,
+        tokens: tokens.to_vec(),
+        positions: (pos_start..pos_start + n).collect(),
+        kv: engine::fire::KvDelta {
+            held: pos_start,
+            folded: pos_start,
+            write_end: pos_start + n,
+            readable: pos_start,
+            set: 0,
+        },
+        readout: engine::fire::Readout::Last,
+        tables: vec![(kv_shape, pages.to_vec())],
+        ..engine::fire::Lane::default()
+    };
+    let mut step = engine::fire::Step {
+        lanes: vec![lane],
+        ..engine::fire::Step::default()
+    };
+    let comp = engine::StepComposition::of(&step.lanes);
+    let shape = stated
+        .shapes
+        .fire_shape(&comp)
+        .unwrap_or_else(|e| panic!("no recorded rung for {comp}: {e}"));
+    assert!(!stated.eager.contains(&shape.id), "step {comp} matched eager rung {}", shape.id);
+    step.shape = Some(shape);
+    step
+}
+
+pub fn submit_recorded_step(
+    eng: &mut dyn engine::Engine,
+    step: engine::fire::Step,
+) -> Vec<f32> {
+    let mut ticket = eng
+        .submit(&engine::fire::FrameSubmission { steps: vec![step] })
+        .expect("submit step");
+    eng.settle_frame(&mut ticket).expect("settle step");
+    ticket.steps[0].readouts[0].values.clone()
+}
+
+pub fn run_teacher_forced(
+    eng: &mut dyn engine::Engine,
+    loaded: &engine::load::Loaded,
+    prompt: &[u32],
+    decode_steps: usize,
+    page_size: u32,
+    teacher_tokens: Option<&[u32]>,
+) -> (Vec<u32>, Vec<Vec<f32>>) {
+    let stated = loaded.caps.steps.clone();
+    let decode_word = single_token_word(loaded);
+    let kv_shape = kv_shape_id(loaded);
+    let num_pages = ((prompt.len() + decode_steps) as u32).div_ceil(page_size);
+    let pages: Vec<u32> = (0..num_pages).collect();
+    eng.vm_memory()
+        .unwrap()
+        .alloc_pages(engine::wire::PageKind::Kv, &pages)
+        .unwrap();
+
+    let mut generated = Vec::with_capacity(decode_steps);
+    let mut out = Vec::with_capacity(decode_steps + 1);
+    let prefill_pages = (prompt.len() as u32).div_ceil(page_size) as usize;
+    let l0 = submit_recorded_step(
+        eng,
+        make_recorded_step(kv_shape, prompt, 0, &pages[..prefill_pages], 0, &stated),
+    );
+    let mut next_tok = argmax(&l0);
+    generated.push(next_tok);
+    out.push(l0);
+
+    for step_idx in 0..decode_steps {
+        let tok = teacher_tokens.map_or(next_tok, |ts| ts[step_idx]);
+        let pos = (prompt.len() + step_idx) as u32;
+        let used = (pos + 1).div_ceil(page_size) as usize;
+        let l = submit_recorded_step(
+            eng,
+            make_recorded_step(kv_shape, &[tok], pos, &pages[..used], decode_word, &stated),
+        );
+        if step_idx + 1 < decode_steps {
+            next_tok = argmax(&l);
+            generated.push(next_tok);
+        }
+        out.push(l);
+    }
+    (generated, out)
+}
+
+pub fn bind_tcp_coord(
+    bind_addr: SocketAddr,
+    comm_id: engine::wire::CommId,
+    world_size: u32,
+    token: Option<&str>,
+) -> (comm::HostCoordinator, String) {
+    let mut policy = comm::HandshakePolicy::open_loopback(comm_id, world_size);
+    if let Some(tok) = token {
+        policy = policy.with_shared_secret("shard-auth", tok);
+    }
+    let coord = comm::HostCoordinator::bind_tcp(bind_addr, policy, None)
+        .unwrap_or_else(|e| panic!("bind HostCoordinator {comm_id:?} on {bind_addr}: {e}"));
+    let addr = comm::format_transport_addr(coord.addr());
+    (coord, addr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comm_channel(
+    id: engine::wire::CommId,
+    kind: comm::CommGroupKind,
+    transport: comm::CommTransportKind,
+    world_size: u32,
+    local_rank: u32,
+    peer_rank: u32,
+    address: &str,
+    with_auth: bool,
+) -> comm::CommChannelConfig {
+    comm::CommChannelConfig {
+        id,
+        kind,
+        transport,
+        world_size,
+        local_rank,
+        peers: vec![comm::PeerEndpoint {
+            rank: peer_rank,
+            node_id: "coord".into(),
+            address: address.to_string(),
+            device_ordinal: None,
+        }],
+        auth: if with_auth {
+            comm::CommAuth::SharedSecret {
+                token_id: "shard-auth".into(),
+            }
+        } else {
+            comm::CommAuth::None
+        },
+    }
+}
+
+pub type PerShardLive = std::collections::BTreeMap<u32, (String, Vec<(String, u64)>)>;
+
+pub fn assert_per_shard_live(
+    per: &PerShardLive,
+    label: &str,
+    min_fires: u64,
+    require_zero_host_syncs: bool,
+) {
+    for (sid, (kind, tallies)) in per {
+        let get = |k: &str| tallies.iter().find(|(n, _)| n == k).map_or(0, |(_, v)| *v);
+        eprintln!(
+            "{label} shard={sid} ({kind}): unrecorded={} eager={} compiled={} built_in_fire={} host_syncs={} fires_folds={}",
+            get("unrecorded"), get("eager"), get("compiled"), get("built_in_fire"), get("host_syncs"), get("fires_folds"),
+        );
+        assert_eq!(get("unrecorded"), 0, "{label} shard={sid} unrecorded");
+        assert_eq!(get("eager"), 0, "{label} shard={sid} eager");
+        assert_eq!(get("compiled"), 0, "{label} shard={sid} compiled");
+        assert_eq!(get("built_in_fire"), 0, "{label} shard={sid} built_in_fire");
+        if require_zero_host_syncs {
+            assert_eq!(get("host_syncs"), 0, "{label} shard={sid} host_syncs");
+        }
+        assert!(get("fires_folds") >= min_fires, "{label} shard={sid} fires_folds={} < {min_fires}", get("fires_folds"));
+    }
+}
+
+pub fn spawn_serve(
+    home: &Path,
+    args: &[&str],
+    marker: &str,
+    label: &str,
+    timeout: Duration,
+) -> ProcessGuard {
+    std::fs::create_dir_all(home).expect("mkdir home");
+    let mut cmd = Command::new(pie_bin());
+    cmd.arg("serve").args(args).env("PIE_HOME", home);
+    ProcessGuard::spawn_and_wait(&mut cmd, marker, label, timeout)
+}
+
+pub fn start_tcp_pool(cap_bytes: usize) -> (SocketAddr, mpsc::Sender<()>) {
+    let pool_addr = free_loopback_addr();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = Arc::new(pool::Pool::new(cap_bytes));
+            let listener = tokio::net::TcpListener::bind(pool_addr).await.unwrap();
+            let task = tokio::spawn(transport::tcp::serve(listener, store));
+            let _ = ready_tx.send(());
+            let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
+            task.abort();
+        });
+    });
+    ready_rx.recv_timeout(Duration::from_secs(10)).expect("pool ready");
+    (pool_addr, stop_tx)
+}
