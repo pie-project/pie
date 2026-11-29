@@ -15,6 +15,15 @@ pub(super) enum Form {
     DryAlone,
 }
 
+struct HostP2pSlot {
+    comm: poem_ir::CommId,
+    tag: u32,
+    buf: u32,
+    nbytes: usize,
+    width: u32,
+    dtype: Dtype,
+}
+
 impl Shell {
     /// A windowed lane's window table for this fire (/// `store::windowed`): its ring's pages below the buffer's base, its
     /// window-buffer slots from it, and the fire's own rows past them: in
@@ -2296,31 +2305,30 @@ impl Shell {
         Ok(())
     }
 
-    /// Executes incoming host-bridged `Collective::Recv` transfers and blits them
-    /// into the fire's activation arena at the start of `frame`.
-    pub(super) fn encode_host_comm_pre(&self, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
-        let Some(hc) = self.host_comm.as_deref() else {
-            return Ok(());
+    fn collect_host_p2p(&self, p: &Prepared<'_>, want_recv: bool) -> Result<Vec<HostP2pSlot>> {
+        let op_name = if want_recv {
+            "Collective::Recv"
+        } else {
+            "Collective::Send"
         };
         let live_rows: u32 = p
             .lanes
             .iter()
             .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
             .sum();
-        let mut recvs: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut total_bytes: u64 = 0;
+        let mut out = Vec::new();
         for (node_idx, node) in self.trace.nodes.iter().enumerate() {
-            let poem_ir::Operation::Collective(poem_ir::Collective::Recv {
-                y,
-                comm,
-                tag,
-                ..
-            }) = &node.op
-            else {
-                continue;
+            let (val_id, comm, tag) = match &node.op {
+                poem_ir::Operation::Collective(poem_ir::Collective::Recv {
+                    y, comm, tag, ..
+                }) if want_recv => (*y, *comm, *tag),
+                poem_ir::Operation::Collective(poem_ir::Collective::Send {
+                    x, comm, tag, ..
+                }) if !want_recv => (*x, *comm, *tag),
+                _ => continue,
             };
             if matches!(
-                self.trace.values.get(y.0 as usize).map(|d| &d.ty),
+                self.trace.values.get(val_id.0 as usize).map(|d| &d.ty),
                 Some(poem_ir::Ty::Tensor { shape, .. })
                     if shape.first() == Some(&poem_ir::Dim::Capturing)
             ) {
@@ -2340,44 +2348,62 @@ impl Shell {
             if !active {
                 continue;
             }
-            let Some(slot) = p.slots.0.get(y.0 as usize).copied().flatten() else {
+            let Some(slot) = p.slots.0.get(val_id.0 as usize).copied().flatten() else {
                 return Err(Fault::Unbound {
-                    what: format!("value {} for Collective::Recv has no arena slot", y.0),
+                    what: format!("value {} for {op_name} has no arena slot", val_id.0),
                 });
             };
-            let elem_bytes: usize = match slot.dtype {
-                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
-                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
-                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
-                other => {
-                    return Err(Fault::Unbound {
-                        what: format!("unsupported dtype {other:?} for Collective::Recv"),
-                    });
+            let elem_bytes = poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| {
+                Fault::Unbound {
+                    what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
                 }
-            };
-            let expected = (live_rows as usize)
+            })? as usize;
+            let nbytes = (live_rows as usize)
                 .saturating_mul(slot.width as usize)
                 .saturating_mul(elem_bytes);
+            out.push(HostP2pSlot {
+                comm,
+                tag,
+                buf: slot.buf,
+                nbytes,
+                width: slot.width,
+                dtype: slot.dtype,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Executes incoming host-bridged `Collective::Recv` transfers and blits them
+    /// into the fire's activation arena at the start of `frame`.
+    pub(super) fn encode_host_comm_pre(&self, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        let mut recvs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for s in self.collect_host_p2p(p, true)? {
             let raw = hc
-                .recv_bytes(*comm, *tag)
+                .recv_bytes(s.comm, s.tag)
                 .map_err(|e| Fault::Device {
                     call: "collective.recv",
                     why: e.to_string(),
                 })?;
-            if raw.len() != expected {
+            if raw.len() != s.nbytes {
                 return Err(Fault::Device {
                     call: "collective.recv",
                     why: format!(
-                        "P2P recv byte size mismatch on {comm:?}: expected {expected} \
-                         ({live_rows}x{} {:?}), got {}",
-                        slot.width,
-                        slot.dtype,
+                        "P2P recv byte size mismatch on {:?}: expected {} \
+                         (width={} {:?}), got {}",
+                        s.comm,
+                        s.nbytes,
+                        s.width,
+                        s.dtype,
                         raw.len()
                     ),
                 });
             }
             total_bytes = total_bytes.saturating_add(raw.len() as u64);
-            recvs.push((slot.buf, raw));
+            recvs.push((s.buf, raw));
         }
         if recvs.is_empty() {
             return Ok(());
@@ -2418,68 +2444,11 @@ impl Shell {
         if self.host_comm.is_none() {
             return Ok(Vec::new());
         }
-        let live_rows: u32 = p
-            .lanes
-            .iter()
-            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
-            .sum();
-        let mut sends: Vec<(poem_ir::CommId, u32, u32, usize)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
-            let poem_ir::Operation::Collective(poem_ir::Collective::Send {
-                x,
-                comm,
-                tag,
-                ..
-            }) = &node.op
-            else {
-                continue;
-            };
-            if matches!(
-                self.trace.values.get(x.0 as usize).map(|d| &d.ty),
-                Some(poem_ir::Ty::Tensor { shape, .. })
-                    if shape.first() == Some(&poem_ir::Dim::Capturing)
-            ) {
-                continue;
-            }
-            let active = self
-                .compiled
-                .classes
-                .node_mask
-                .get(node_idx)
-                .is_none_or(|mask| {
-                    p.descriptor
-                        .classes
-                        .present_in_order()
-                        .any(|c| mask.contains(c as usize))
-                });
-            if !active {
-                continue;
-            }
-            let Some(slot) = p.slots.0.get(x.0 as usize).copied().flatten() else {
-                return Err(Fault::Unbound {
-                    what: format!("value {} for Collective::Send has no arena slot", x.0),
-                });
-            };
-            let elem_bytes: usize = match slot.dtype {
-                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
-                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
-                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
-                other => {
-                    return Err(Fault::Unbound {
-                        what: format!("unsupported dtype {other:?} for Collective::Send"),
-                    });
-                }
-            };
-            let nbytes = (live_rows as usize)
-                .saturating_mul(slot.width as usize)
-                .saturating_mul(elem_bytes);
-            total_bytes = total_bytes.saturating_add(nbytes as u64);
-            sends.push((*comm, *tag, slot.buf, nbytes));
-        }
+        let sends = self.collect_host_p2p(p, false)?;
         if sends.is_empty() {
             return Ok(Vec::new());
         }
+        let total_bytes: u64 = sends.iter().map(|s| s.nbytes as u64).sum();
         self.ensure_comm_staging(&self.comm_send_staging, total_bytes)?;
         let staging_guard = self.comm_send_staging.borrow();
         let staging = staging_guard
@@ -2487,19 +2456,19 @@ impl Shell {
             .expect("ensure_comm_staging allocated buffer");
         let mut out = Vec::with_capacity(sends.len());
         let mut off: u64 = 0;
-        for (comm, tag, handle, nbytes) in sends {
-            let binding = self.handles.get(handle).ok_or_else(|| Fault::Unbound {
-                what: format!("unbound tensor handle {handle} for Collective::Send"),
+        for s in sends {
+            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Send", s.buf),
             })?;
             frame.copy(
                 binding.slab(),
                 binding.offset(),
                 staging.slab(),
                 off,
-                nbytes as u64,
+                s.nbytes as u64,
             )?;
-            out.push((comm, tag, off, nbytes));
-            off = off.saturating_add(nbytes as u64);
+            out.push((s.comm, s.tag, off, s.nbytes));
+            off = off.saturating_add(s.nbytes as u64);
         }
         Ok(out)
     }

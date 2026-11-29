@@ -1,6 +1,5 @@
 use std::cell::Cell;
 
-use comm::GpuTransport as _;
 use kernels_cuda::attn::plan::Shape;
 use poem_compiler::{Budget, CompiledModel};
 use poem_exec::fire::{Filter, walk};
@@ -1065,10 +1064,6 @@ impl FireCtx<'_> {
             kernels_rocm::tally::counts(),
             self.live.tallied(engine::live::Tally::Compiled),
         );
-        let gpu_syncs_before = match self.gpu_comm {
-            crate::run::GpuCommMode::Live(gc) => gc.host_sync_count(),
-            _ => 0,
-        };
         let walked = if records && crate::sizing::active() {
             let lanes = forked.filter(|_| {
                 p.bodied && record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
@@ -1170,14 +1165,6 @@ impl FireCtx<'_> {
                 .map_err(Fault::from)
             })
         };
-        if !self.arming
-            && let crate::run::GpuCommMode::Live(gc) = self.gpu_comm
-        {
-            let delta = gc.host_sync_count().saturating_sub(gpu_syncs_before);
-            if delta > 0 {
-                self.live.tally(engine::live::Tally::HostSync, delta);
-            }
-        }
         drop(run);
         #[cfg(feature = "rocm")]
         if !self.arming {

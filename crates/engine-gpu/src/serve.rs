@@ -28,6 +28,16 @@ use crate::settle::{Airborne, Arms, Done};
 use crate::store::Pools;
 use crate::store::frozen::{DeviceFold, LaneFold, counted_on_device, merged};
 use crate::store::kv::{self, Paging, Seat};
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HostP2pSlot {
+    comm: poem_ir::CommId,
+    tag: u32,
+    buf: u32,
+    nbytes: usize,
+    width: u32,
+    dtype: Dtype,
+}
 use crate::weights::Weights;
 use crate::window::Windows;
 
@@ -5574,11 +5584,25 @@ impl<B: Serve> Shell<B> {
 
     /// Installs the host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
     ///
-    /// Recorded bodies remain enabled (`B::RECORDS`): dry arming/fill passes
-    /// no-op collectives, while live replays execute leading `Recv` / trailing
-    /// `Send` transfers around the pre-recorded command buffer.
+    /// Recorded bodies remain enabled for boundary PP `Send`/`Recv` (`B::RECORDS`).
+    /// If the trace contains mid-graph collectives (`AllReduce`/`AllGather`/
+    /// `ReduceScatter`) routed over `HostBridge`, recorded replay cannot run them
+    /// in-band so `walk_only` is enabled to prevent silent drops.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        if let Some(hc) = host_comm.as_deref() {
+            let needs_inband_walk = self.trace.nodes.iter().any(|n| match &n.op {
+                poem_ir::Operation::Collective(
+                    poem_ir::Collective::AllReduce { comm, .. }
+                    | poem_ir::Collective::AllGather { comm, .. }
+                    | poem_ir::Collective::ReduceScatter { comm, .. },
+                ) => hc.has_channel(*comm),
+                _ => false,
+            });
+            if needs_inband_walk {
+                self.walk_only = true;
+            }
+        }
         self.host_comm = host_comm;
     }
 
@@ -5597,34 +5621,36 @@ impl<B: Serve> Shell<B> {
             })
     }
 
-    /// Executes incoming host-bridged `Collective::Recv` transfers into the
-    /// fire's arena buffer bindings ahead of replaying a recorded body.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn run_host_comm_pre(&self, p: &Prepared<'_, B>) -> Result<()> {
-        let Some(hc) = self.host_comm.as_deref() else {
-            return Ok(());
+    fn collect_host_p2p(
+        &self,
+        p: &Prepared<'_, B>,
+        want_recv: bool,
+    ) -> Result<Vec<HostP2pSlot>> {
+        let op_name = if want_recv {
+            "Collective::Recv"
+        } else {
+            "Collective::Send"
         };
-        if self.arming {
-            return Ok(());
-        }
         let live_rows: u32 = p
             .lanes
             .iter()
             .filter(|seated| !seated.pad)
             .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
             .sum();
+        let mut out = Vec::new();
         for (node_idx, node) in self.trace.nodes.iter().enumerate() {
-            let poem_ir::Operation::Collective(poem_ir::Collective::Recv {
-                y,
-                comm,
-                tag,
-                ..
-            }) = &node.op
-            else {
-                continue;
+            let (val_id, comm, tag) = match &node.op {
+                poem_ir::Operation::Collective(poem_ir::Collective::Recv {
+                    y, comm, tag, ..
+                }) if want_recv => (*y, *comm, *tag),
+                poem_ir::Operation::Collective(poem_ir::Collective::Send {
+                    x, comm, tag, ..
+                }) if !want_recv => (*x, *comm, *tag),
+                _ => continue,
             };
             if matches!(
-                self.trace.values.get(y.0 as usize).map(|d| &d.ty),
+                self.trace.values.get(val_id.0 as usize).map(|d| &d.ty),
                 Some(poem_ir::Ty::Tensor { shape, .. })
                     if shape.first() == Some(&poem_ir::Dim::Capturing)
             ) {
@@ -5644,43 +5670,63 @@ impl<B: Serve> Shell<B> {
             if !active {
                 continue;
             }
-            let Some(slot) = p.slots.0.get(y.0 as usize).copied().flatten() else {
+            let Some(slot) = p.slots.0.get(val_id.0 as usize).copied().flatten() else {
                 return Err(Fault::Unbound {
-                    what: format!("value {} for Collective::Recv has no arena slot", y.0),
+                    what: format!("value {} for {op_name} has no arena slot", val_id.0),
                 });
             };
-            let elem_bytes: usize = match slot.dtype {
-                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
-                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
-                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
-                other => {
-                    return Err(Fault::Unbound {
-                        what: format!("unsupported dtype {other:?} for Collective::Recv"),
-                    });
+            let elem_bytes = poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| {
+                Fault::Unbound {
+                    what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
                 }
-            };
-            let expected = (live_rows as usize)
+            })? as usize;
+            let nbytes = (live_rows as usize)
                 .saturating_mul(slot.width as usize)
                 .saturating_mul(elem_bytes);
+            out.push(HostP2pSlot {
+                comm,
+                tag,
+                buf: slot.buf,
+                nbytes,
+                width: slot.width,
+                dtype: slot.dtype,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Executes incoming host-bridged `Collective::Recv` transfers into the
+    /// fire's arena buffer bindings ahead of replaying a recorded body.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_host_comm_pre(&self, p: &Prepared<'_, B>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        if self.arming {
+            return Ok(());
+        }
+        for s in self.collect_host_p2p(p, true)? {
             let raw = hc
-                .recv_bytes(*comm, *tag)
+                .recv_bytes(s.comm, s.tag)
                 .map_err(|e| Fault::Device {
                     call: "collective.recv",
                     why: e.to_string(),
                 })?;
-            if raw.len() != expected {
+            if raw.len() != s.nbytes {
                 return Err(Fault::Device {
                     call: "collective.recv",
                     why: format!(
-                        "P2P recv byte size mismatch on {comm:?}: expected {expected} ({live_rows}x{} {:?}), got {}",
-                        slot.width,
-                        slot.dtype,
+                        "P2P recv byte size mismatch on {:?}: expected {} (width={} {:?}), got {}",
+                        s.comm,
+                        s.nbytes,
+                        s.width,
+                        s.dtype,
                         raw.len()
                     ),
                 });
             }
-            let binding = self.handles.get(slot.buf).ok_or_else(|| Fault::Unbound {
-                what: format!("unbound tensor handle {} for Collective::Recv", slot.buf),
+            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Recv", s.buf),
             })?;
             binding.buffer().write_shared(binding.offset(), &raw)?;
         }
@@ -5697,67 +5743,13 @@ impl<B: Serve> Shell<B> {
         if self.arming {
             return Ok(());
         }
-        let live_rows: u32 = p
-            .lanes
-            .iter()
-            .filter(|seated| !seated.pad)
-            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
-            .sum();
-        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
-            let poem_ir::Operation::Collective(poem_ir::Collective::Send {
-                x,
-                comm,
-                tag,
-                ..
-            }) = &node.op
-            else {
-                continue;
-            };
-            if matches!(
-                self.trace.values.get(x.0 as usize).map(|d| &d.ty),
-                Some(poem_ir::Ty::Tensor { shape, .. })
-                    if shape.first() == Some(&poem_ir::Dim::Capturing)
-            ) {
-                continue;
-            }
-            let active = self
-                .compiled
-                .classes
-                .node_mask
-                .get(node_idx)
-                .is_none_or(|mask| {
-                    p.descriptor
-                        .classes
-                        .present_in_order()
-                        .any(|c| mask.contains(c as usize))
-                });
-            if !active {
-                continue;
-            }
-            let Some(slot) = p.slots.0.get(x.0 as usize).copied().flatten() else {
-                return Err(Fault::Unbound {
-                    what: format!("value {} for Collective::Send has no arena slot", x.0),
-                });
-            };
-            let elem_bytes: usize = match slot.dtype {
-                Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
-                Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => 2,
-                Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 => 1,
-                other => {
-                    return Err(Fault::Unbound {
-                        what: format!("unsupported dtype {other:?} for Collective::Send"),
-                    });
-                }
-            };
-            let nbytes = (live_rows as usize)
-                .saturating_mul(slot.width as usize)
-                .saturating_mul(elem_bytes);
-            let binding = self.handles.get(slot.buf).ok_or_else(|| Fault::Unbound {
-                what: format!("unbound tensor handle {} for Collective::Send", slot.buf),
+        for s in self.collect_host_p2p(p, false)? {
+            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Send", s.buf),
             })?;
-            let mut raw = vec![0u8; nbytes];
+            let mut raw = vec![0u8; s.nbytes];
             binding.buffer().read(binding.offset(), &mut raw)?;
-            hc.send_bytes(*comm, *tag, &raw)
+            hc.send_bytes(s.comm, s.tag, &raw)
                 .map_err(|e| Fault::Device {
                     call: "collective.send",
                     why: e.to_string(),

@@ -25,17 +25,12 @@ fn backend_err(op: &'static str, detail: impl ToString) -> kernels_slang::Error 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn tensor_bytes(t: kernels_slang::Tensor) -> Result<usize, kernels_slang::Error> {
-    let elem = match t.dtype {
-        poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 4usize,
-        poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::I16 | poem_ir::Dtype::U16 => 2,
-        poem_ir::Dtype::U8 | poem_ir::Dtype::I8 | poem_ir::Dtype::E4m3 | poem_ir::Dtype::E5m2 => 1,
-        other => {
-            return Err(backend_err(
-                "collective",
-                format!("unsupported dtype {other:?} for host-bridged collective"),
-            ));
-        }
-    };
+    let elem = poem_compiler::arena::elem_bytes(t.dtype).ok_or_else(|| {
+        backend_err(
+            "collective",
+            format!("unsupported dtype {:?} for host-bridged collective", t.dtype),
+        )
+    })? as usize;
     (t.rows as usize)
         .checked_mul(t.width as usize)
         .and_then(|n| n.checked_mul(elem))
@@ -133,10 +128,33 @@ impl<B: GpuApi> Run<'_, B> {
                         let src = t(*x);
                         let dst = t(*y);
                         let send = self.read_tensor_bytes("collective.all_gather", src)?;
-                        let mut recv = vec![0u8; tensor_bytes(dst)?];
-                        hc.all_gather_bytes(*comm, &send, &mut recv)
+                        let mut gathered = vec![0u8; tensor_bytes(dst)?];
+                        hc.all_gather_bytes(*comm, &send, &mut gathered)
                             .map_err(|e| backend_err("collective.all_gather", e))?;
-                        return self.write_tensor_bytes("collective.all_gather", dst, &recv);
+                        let rows = src.rows as usize;
+                        let world = if !send.is_empty() {
+                            gathered.len() / send.len()
+                        } else {
+                            1
+                        };
+                        if rows > 1 && world > 1 {
+                            let row_bytes = send.len() / rows;
+                            let mut transposed = vec![0u8; gathered.len()];
+                            for r in 0..rows {
+                                for w in 0..world {
+                                    let s = w * send.len() + r * row_bytes;
+                                    let d = (r * world + w) * row_bytes;
+                                    transposed[d..d + row_bytes]
+                                        .copy_from_slice(&gathered[s..s + row_bytes]);
+                                }
+                            }
+                            return self.write_tensor_bytes(
+                                "collective.all_gather",
+                                dst,
+                                &transposed,
+                            );
+                        }
+                        return self.write_tensor_bytes("collective.all_gather", dst, &gathered);
                     }
                     _ => {}
                 }

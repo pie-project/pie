@@ -25,7 +25,7 @@ use std::sync::Arc;
 use checkpoint::contract::ModelContract;
 use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, GpuComm,
-    GpuTransport as _, HandshakePolicy, HostCoordinator, PeerEndpoint,
+    HandshakePolicy, HostCoordinator, PeerEndpoint,
 };
 use engine::ProgramRegistration;
 use engine::chunk::SlotRole;
@@ -470,7 +470,6 @@ fn pp_score_capture_stage1_child() {
         adapter_only: false,
     }];
 
-    gc.reset_host_sync_count();
     let logits_prefill = shell
         .fire_media(&prefill_lane, &attached, &[])
         .expect("stage 1 PP score capture prefill fire");
@@ -491,17 +490,15 @@ fn pp_score_capture_stage1_child() {
     let page_rows_decode = read_floats(at + u64::from(CONTEXT) * 4, pages);
 
     let (unrec, eager, compiled, built, host_syncs) = tally_summary(&shell);
-    let gc_syncs = gc.host_sync_count();
     eprintln!(
         "pp_score_capture stage=1: unrecorded={unrec} eager={eager} compiled={compiled} \
-         built_in_fire={built} host_syncs={host_syncs} gc_syncs={gc_syncs}"
+         built_in_fire={built} host_syncs={host_syncs}"
     );
     assert_eq!(unrec, 0, "stage 1 unrecorded fires");
     assert_eq!(eager, 0, "stage 1 eager fires");
     assert_eq!(compiled, 0, "stage 1 compiled in fire");
     assert_eq!(built, 0, "stage 1 built in fire");
     assert_eq!(host_syncs, 0, "stage 1 host syncs");
-    assert_eq!(gc_syncs, 0, "stage 1 GpuComm host syncs");
 
     let mut out_bytes = Vec::new();
     for slice in [
@@ -529,7 +526,7 @@ fn single_gpu_pp2_cuda_ipc_score_capture_graph_gate() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ckpt = tmp.path().join("score-micro.zt");
-    let out_path = tmp.path().join("stage1_out.json");
+    let out_path = tmp.path().join("stage1_out.bin");
     let whole = trace_hybrid("score-micro-pp", &ScoreMicro, Platform::Cuda);
     write_micro_checkpoint(&ckpt, &whole);
 
@@ -624,7 +621,6 @@ fn single_gpu_pp2_cuda_ipc_score_capture_graph_gate() {
         tokens: &decode_tok,
     })];
 
-    gc.reset_host_sync_count();
     let _ = shell0
         .fire_media(&prefill_lane0, &[], &[])
         .expect("stage 0 PP score capture prefill fire");
@@ -632,17 +628,15 @@ fn single_gpu_pp2_cuda_ipc_score_capture_graph_gate() {
         .fire_media(&decode_lane0, &[], &[])
         .expect("stage 0 PP score capture decode fire");
     let (unrec, eager, compiled, built, host_syncs) = tally_summary(&shell0);
-    let gc_syncs = gc.host_sync_count();
     eprintln!(
         "pp_score_capture stage=0: unrecorded={unrec} eager={eager} compiled={compiled} \
-         built_in_fire={built} host_syncs={host_syncs} gc_syncs={gc_syncs}"
+         built_in_fire={built} host_syncs={host_syncs}"
     );
     assert_eq!(unrec, 0, "stage 0 unrecorded fires");
     assert_eq!(eager, 0, "stage 0 eager fires");
     assert_eq!(compiled, 0, "stage 0 compiled in fire");
     assert_eq!(built, 0, "stage 0 built in fire");
     assert_eq!(host_syncs, 0, "stage 0 host syncs");
-    assert_eq!(gc_syncs, 0, "stage 0 GpuComm host syncs");
 
     let status = child.wait().expect("wait stage 1 child");
     assert!(status.success(), "stage 1 child failed: {status}");

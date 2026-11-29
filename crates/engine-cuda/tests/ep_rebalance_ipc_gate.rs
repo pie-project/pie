@@ -24,8 +24,8 @@ use std::sync::Arc;
 use checkpoint::contract::ModelContract;
 use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, ExpertMove,
-    GpuComm, GpuExpertExchanger, GpuTransport as _, HandshakePolicy, HostCoordinator,
-    PeerEndpoint, RebalancePlan, SPARE_SLOT,
+    GpuComm, GpuExpertExchanger, HandshakePolicy, HostCoordinator, PeerEndpoint, RebalancePlan,
+    SPARE_SLOT,
 };
 use engine::placement::{Placement, SPARE};
 use engine_cuda::device::Buffer;
@@ -329,13 +329,16 @@ fn run_rank(
         spare.ptr(),
         spare.bytes(),
     );
-    gpu_comm.reset_host_sync_count();
+    let host_syncs_before = shell.live().tallied(engine::live::Tally::HostSync);
     shell
         .ep_mut()
         .expect("shell holds EpRank")
         .apply_rebalance_over_comm(&exchanger, &plan, &new_tables, stream)
         .expect("apply_rebalance_over_comm");
-    let rebal_host_syncs = gpu_comm.host_sync_count();
+    let rebal_host_syncs = shell
+        .live()
+        .tallied(engine::live::Tally::HostSync)
+        .saturating_sub(host_syncs_before);
 
     // 3. Forward AFTER rebalance on a fresh KV slot with the exact same prompt.
     shell.at_bucket(bucket);

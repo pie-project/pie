@@ -564,17 +564,12 @@ fn fence(
 
 /// Byte size of a dense CUDA activation tensor (`rows * width * elem_bytes`).
 fn tensor_bytes(t: Tensor) -> Result<usize, Error> {
-    let elem = match t.dtype {
-        poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 4usize,
-        poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::I16 | poem_ir::Dtype::U16 => 2,
-        poem_ir::Dtype::U8 | poem_ir::Dtype::I8 | poem_ir::Dtype::E4m3 | poem_ir::Dtype::E5m2 => 1,
-        other => {
-            return Err(backend(
-                "collective",
-                format!("unsupported tensor dtype {other:?} for host-bridged collective"),
-            ));
-        }
-    };
+    let elem = poem_compiler::arena::elem_bytes(t.dtype).ok_or_else(|| {
+        backend(
+            "collective",
+            format!("unsupported tensor dtype {:?} for collective", t.dtype),
+        )
+    })? as usize;
     (t.rows as usize)
         .checked_mul(t.width as usize)
         .and_then(|n| n.checked_mul(elem))

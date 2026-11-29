@@ -1,9 +1,8 @@
 //! `crates/comm`: Collective, P2P, host-collective, stage-scoped EP rendezvous,
+//! GPU-to-GPU (`CudaIpc` / `Nccl`, gated behind the optional `cuda` feature),
 //! and MoE rebalance contracts (Rev 7 §2.3, §3.4).
 //!
-//! Strictly acyclic leaf crate: depends only on `pie-poem-ir`, `serde`,
-//! and `thiserror`. Zero GPU SDK dependencies, `#![deny(unsafe_code)]`, and
-//! 100% `wasm32-unknown-unknown`-clean.
+//! Strictly acyclic leaf crate: `wasm32-unknown-unknown`-clean by default.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -31,8 +30,7 @@ pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verif
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{HostClient, HostCoordinator, TransportAddr};
 pub use rebalance::{
-    ExpertExchanger, ExpertLoadSnapshot, ExpertMove, ExpertPlane, GpuExpertExchanger,
-    RebalancePlan, SPARE_SLOT,
+    ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
 };
 pub use rendezvous::{
     EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous,
@@ -208,14 +206,6 @@ pub enum ReduceOp {
     Sum,
     Max,
     Min,
-}
-
-/// Value-only descriptor of a typed tensor slice exchanged over [`CollectiveBackend`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TensorSliceDesc {
-    pub bytes: u64,
-    pub elements: u64,
-    pub dtype_bits: u32,
 }
 
 /// Device/shard-side collective and point-to-point backend contract keyed by [`CommId`].

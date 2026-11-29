@@ -1,4 +1,4 @@
-//! Cross-process MoE expert load reporting and rebalance exchange contracts (Rev 7 §3.4).
+//! Cross-process MoE expert rebalance exchange contracts (Rev 7 §3.4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -12,17 +12,6 @@ use crate::{CommError, CommResult};
 /// Sentinel slot index addressing the per-rank device spare buffer used to
 /// break cycle swaps (matches `engine::placement::SPARE`).
 pub const SPARE_SLOT: u32 = u32::MAX;
-
-/// Per-rank MoE routing load snapshot for one stage and layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpertLoadSnapshot {
-    pub comm: CommId,
-    pub stage: u32,
-    pub layer: u32,
-    pub rank: u32,
-    /// Number of routed tokens observed per local physical expert slot.
-    pub slot_counts: Vec<u64>,
-}
 
 /// One logical expert weight transfer between two EP ranks within a stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,14 +50,6 @@ pub struct ExpertPlane {
 
 /// Cross-process GPU MoE expert slot exchanger backed by [`GpuComm`]
 /// (`CudaIpc` same-node D2D or `Nccl` multi-GPU send/recv).
-///
-/// Every EP rank invokes [`ExpertExchanger::exchange`] with the exact same
-/// ordered [`RebalancePlan`]. Supports both:
-/// - Cycle-broken move sequences using [`SPARE_SLOT`] (directly emitted by
-///   `engine::placement::Placement::moves`), and
-/// - Simultaneous swap plans where a `(layer, rank, slot)` appears as both a
-///   source and a destination (automatically staged through `spare_ptr` before
-///   P2P exchange so no source slot is overwritten prior to sending).
 #[derive(Debug)]
 pub struct GpuExpertExchanger {
     comm: Arc<GpuComm>,
@@ -80,11 +61,6 @@ pub struct GpuExpertExchanger {
 }
 
 impl GpuExpertExchanger {
-    /// Creates a GPU expert exchanger for `rank` on `stream`.
-    ///
-    /// `layers` maps each MoE layer index to its local routed weight planes (in
-    /// identical order across all EP ranks). `spare_ptr` / `spare_bytes` is a
-    /// local device scratch buffer used for cycle-breaking swaps.
     #[must_use]
     pub fn new(
         comm: Arc<GpuComm>,
@@ -104,7 +80,6 @@ impl GpuExpertExchanger {
         }
     }
 
-    /// Maximum single-expert total byte footprint across all registered layers.
     #[must_use]
     pub fn max_expert_bytes(&self) -> usize {
         self.layers
@@ -142,9 +117,6 @@ impl ExpertExchanger for GpuExpertExchanger {
             return Ok(());
         }
 
-        // Group moves by MoE layer while preserving each layer's relative order so
-        // layers using explicit `SPARE_SLOT` sequences and layers using direct
-        // simultaneous swaps can coexist safely in one `RebalancePlan`.
         let mut by_layer: BTreeMap<u32, Vec<&ExpertMove>> = BTreeMap::new();
         for m in &plan.moves {
             by_layer.entry(m.layer).or_default().push(m);
@@ -192,16 +164,23 @@ impl ExpertExchanger for GpuExpertExchanger {
                         offset += plane.slot_bytes;
                     }
                 }
-                self.comm
-                    .exchange_expert_slots(plan.comm, &gpu_moves, self.stream)?;
+                // Explicit `SPARE_SLOT` cycle-breaking sequences must run sequentially
+                // (`batched = false`) so NCCL never overlaps dependent hops or launches
+                // local D2D copies before deferred P2P receives into `SPARE_SLOT`.
+                self.comm.exchange_expert_slots(
+                    plan.comm,
+                    &gpu_moves,
+                    !uses_explicit_spare,
+                    self.stream,
+                )?;
                 continue;
             }
 
-            // Simultaneous swap path: stage this rank's outgoing slots into `spare_ptr`
-            // before running the cross-rank P2P sends/recvs.
+            // Simultaneous swap path: stage outgoing slots into `spare_ptr` via local
+            // D2D copies outside NCCL groups before running the batched P2P exchange.
             let expert_bytes: usize = planes.iter().map(|p| p.slot_bytes as usize).sum();
             let mut staged_slots: BTreeMap<u32, u64> = BTreeMap::new();
-            let mut stage_copies: Vec<(u32, u32, DevicePtr, DevicePtr, usize)> = Vec::new();
+            let mut stage_copies: Vec<(DevicePtr, DevicePtr, usize)> = Vec::new();
             for m in &moves {
                 if m.src_rank != self.rank || staged_slots.contains_key(&m.src_slot) {
                     continue;
@@ -219,20 +198,13 @@ impl ExpertExchanger for GpuExpertExchanger {
                     let src_ptr =
                         self.resolve_plane_ptr(planes, m.src_slot, plane_idx, plane_off)?;
                     let dst_ptr = self.spare_ptr + base_off + plane_off;
-                    stage_copies.push((
-                        self.rank,
-                        self.rank,
-                        src_ptr,
-                        dst_ptr,
-                        plane.slot_bytes as usize,
-                    ));
+                    stage_copies.push((src_ptr, dst_ptr, plane.slot_bytes as usize));
                     plane_off += plane.slot_bytes;
                 }
                 staged_slots.insert(m.src_slot, base_off);
             }
             if !stage_copies.is_empty() {
-                self.comm
-                    .exchange_expert_slots(plan.comm, &stage_copies, self.stream)?;
+                self.comm.copy_d2d_batch(&stage_copies, self.stream)?;
             }
             let mut p2p_moves: Vec<(u32, u32, DevicePtr, DevicePtr, usize)> = Vec::new();
             for m in &moves {
@@ -260,7 +232,7 @@ impl ExpertExchanger for GpuExpertExchanger {
                 }
             }
             self.comm
-                .exchange_expert_slots(plan.comm, &p2p_moves, self.stream)?;
+                .exchange_expert_slots(plan.comm, &p2p_moves, true, self.stream)?;
         }
         Ok(())
     }
