@@ -1471,6 +1471,19 @@ impl Pools {
         }
     }
 
+    /// The first fixed slot ref, which stays with the record if its chunk moves.
+    pub(crate) fn record_key(&self, refs: Option<&[u32]>, seat: u32) -> Result<Option<u32>> {
+        if !self.has_state() {
+            return Ok(None);
+        }
+        match refs {
+            Some(refs) => Ok(refs.first().copied().filter(|&slot| slot != 0)),
+            None => Ok(Some(
+                self.shape(FIXED)?.seat_ref(seat * self.layout.pieces)?,
+            )),
+        }
+    }
+
     #[must_use]
     pub fn state_slot_bytes(&self) -> u64 {
         self.rows
@@ -2078,14 +2091,6 @@ impl Pools {
     /// A kv page's bytes, as the slot file holds one: a list slot.
     pub fn page_bytes(&self) -> Result<u64> {
         Ok(self.layout.list.map_or(0, |list| list.slot_bytes))
-    }
-
-    /// Copies whole fixed slots (slot refs) `(src, dst)`.
-    pub fn copy_state(&mut self, frame: &mut Frame, moves: &[(u32, u32)]) -> Result<()> {
-        if moves.is_empty() || !self.has_state() {
-            return Ok(());
-        }
-        self.copy_whole(frame, FIXED, moves)
     }
 
     /// Copies whole slots of shape `id` (slot refs) `(src, dst)` on the

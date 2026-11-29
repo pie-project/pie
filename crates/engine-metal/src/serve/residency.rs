@@ -228,6 +228,27 @@ impl Shell {
         Ok(())
     }
 
+    /// Fixed slots carry the source record's unreported fold with their bytes.
+    pub(super) fn copy_fixed_slots(
+        &mut self,
+        frame: &mut Frame,
+        moves: &[(u32, u32)],
+    ) -> Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.pools
+            .copy_shape(frame, crate::store::layout::FIXED, moves)?;
+        // Follow the blits' move order: a later source can be an earlier destination.
+        for &(src, dst) in moves {
+            match self.frozen_ahead.get(&src).copied() {
+                Some(at) => self.frozen_ahead.insert(dst, at),
+                None => self.frozen_ahead.remove(&dst),
+            };
+        }
+        Ok(())
+    }
+
     /// Whole-slot copies a fire states (`Lane::slot_copies`), each
     /// `[src, dst]` of its shape: they land before any lane of the fire
     /// reads or writes.
@@ -240,18 +261,17 @@ impl Shell {
         }
         self.drain()?;
         let mut frame = self.device.frame()?;
+        let mut fixed_moves = Vec::new();
         for (shape, pairs) in copies {
+            let moves = pairs.iter().map(|&[src, dst]| (src, dst));
             if *shape == crate::store::layout::FIXED {
-                for &[src, dst] in pairs {
-                    match self.frozen_ahead.get(&src).copied() {
-                        Some(at) => self.frozen_ahead.insert(dst, at),
-                        None => self.frozen_ahead.remove(&dst),
-                    };
-                }
+                fixed_moves.extend(moves);
+            } else {
+                self.pools
+                    .copy_shape(&mut frame, *shape, &moves.collect::<Vec<_>>())?;
             }
-            let moves: Vec<(u32, u32)> = pairs.iter().map(|&[src, dst]| (src, dst)).collect();
-            self.pools.copy_shape(&mut frame, *shape, &moves)?;
         }
+        self.copy_fixed_slots(&mut frame, &fixed_moves)?;
         self.grafted = Some(frame.commit_async(None)?);
         Ok(())
     }
@@ -272,18 +292,24 @@ impl Shell {
             return Ok(None);
         }
         self.drain()?;
-        // Every fold has landed and been told once drained: a record moved
-        // between tiers carries no length ahead of the runtime's, and the
-        // slot it lands in starts from what its verb states, never from
-        // a count its last occupant left.
-        if copy.shape == crate::store::layout::FIXED && copy.src != copy.dst {
-            for &(src, dst) in &copy.slots {
-                self.frozen_ahead.remove(&src);
-                self.frozen_ahead.remove(&dst);
+        let mut frame = self.device.frame()?;
+        let device = engine::MemoryDomain::Device {
+            ordinal: 0,
+            reach: engine::DeviceReach::HostShared,
+        };
+        let fixed = crate::store::layout::FIXED;
+        if copy.shape == fixed && copy.src == device && copy.dst == device && copy.runs.is_empty() {
+            self.copy_fixed_slots(&mut frame, &copy.slots)?;
+        } else {
+            self.pools.copy_slots(&mut frame, copy)?;
+            // A record brought back from disk carries the boundary the
+            // runtime already settled before parking it.
+            if copy.shape == fixed && copy.dst == device && copy.src != device {
+                for &(_, dst) in &copy.slots {
+                    self.frozen_ahead.remove(&dst);
+                }
             }
         }
-        let mut frame = self.device.frame()?;
-        self.pools.copy_slots(&mut frame, copy)?;
         Ok(Some(frame))
     }
 
