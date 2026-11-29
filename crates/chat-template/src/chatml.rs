@@ -170,10 +170,10 @@ impl ChatMLInstruct {
     /// answer alone.
     fn replay_body<'a>(config: &ChatML, msg: &'a str) -> Cow<'a, str> {
         if !config.thinking {
-            return Cow::Borrowed(msg);
+            return Cow::Borrowed(msg.trim());
         }
         if !config.preserve_thinking {
-            return Cow::Borrowed(Self::without_thinking(msg));
+            return Cow::Borrowed(Self::without_thinking(msg).trim());
         }
         let (reasoning, answer) = Self::split_reasoning(msg);
         Cow::Owned(format!(
@@ -285,7 +285,7 @@ impl Instruct for ChatMLInstruct {
     }
 
     fn assistant(&self, msg: &str) -> Vec<u32> {
-        self.turn(
+        self.verbatim(
             &self.assistant_prefix,
             &Self::replay_body(&self.config, msg),
         )
