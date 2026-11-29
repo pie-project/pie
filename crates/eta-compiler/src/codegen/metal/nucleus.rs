@@ -279,6 +279,21 @@ const BODY: &str = r#"
 }
 "#;
 
+/// What [`emit_grouped_nucleus`]'s kernel takes of a lane's temporary
+/// area: the whole-value workspace its radix ladder sorts a row in. `None`
+/// for any other region.
+#[must_use]
+pub fn grouped_nucleus_temporary_need(
+    plan: &crate::codegen::launch::LaunchStagePlan,
+    region: usize,
+) -> Option<crate::codegen::temporary::TemporaryNeed> {
+    (plan.fused.get(region)?.kind == crate::plan::RegionKind::Library(LibraryOp::NucleusSample))
+        .then_some(crate::codegen::temporary::TemporaryNeed {
+            above_whole: true,
+            ..Default::default()
+        })
+}
+
 pub fn emit_grouped_nucleus(
     function_name: &str,
     stage: &CompiledStage,

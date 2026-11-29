@@ -1,5 +1,5 @@
 use super::extent::ValueDesc;
-pub use eta_compiler::codegen::temporary::TemporaryNeed;
+pub use eta_compiler::codegen::temporary::{TemporaryNeed, ValueTemporary};
 
 mod lifetime;
 
@@ -117,7 +117,7 @@ pub fn layout(descriptors: &[ValueDesc]) -> Result<Layout, TooLarge> {
     })
 }
 
-/// The temporaries a launch that sorts or reduces a whole value takes:
+/// The temporaries a launch that runs a whole-value sort ladder takes:
 /// [`TEMPORARIES_PER_ELEMENT`] words an element of the widest of
 /// `descriptors`. `None` past a `u64`.
 #[must_use]
@@ -130,33 +130,45 @@ pub fn whole_value_temporaries(descriptors: &[ValueDesc]) -> Option<u64> {
         .and_then(|bytes| bytes.checked_mul(TEMPORARIES_PER_ELEMENT))
 }
 
-/// A stage's temporary area: the widest of the whole-value rule
-/// ([`whole_value_temporaries`]) and what each region's emitter publishes
-/// it takes (`needs`, [`TemporaryNeed`]), evaluated against `descriptors`.
-/// An emitter that publishes none passes none. Refused by name where a
-/// need names a value the stage does not hold, or the bytes pass a `u64`.
+/// The maximum of the individual workspaces that the emitters publish.
+/// Refused by name where a need names a value the stage does not hold, or
+/// the bytes pass a `u64`.
 pub fn stage_temporaries(
     descriptors: &[ValueDesc],
     needs: &[TemporaryNeed],
 ) -> Result<u64, TemporaryRefused> {
-    let whole = whole_value_temporaries(descriptors).ok_or(TemporaryRefused::Overflow)?;
-    needs.iter().try_fold(whole, |widest, need| {
-        let rows = match need.per_row {
-            Some((value, bytes)) => u64::from(
-                descriptors
+    use eta_compiler::codegen::launch::reduction_chunks;
+
+    needs.iter().try_fold(0, |widest, need| {
+        let bytes = match need.value {
+            Some((value, kind)) => {
+                let desc = descriptors
                     .get(value as usize)
-                    .ok_or(TemporaryRefused::NoValue { value })?
-                    .rows,
-            )
-            .checked_mul(bytes)
-            .ok_or(TemporaryRefused::Overflow)?,
+                    .ok_or(TemporaryRefused::NoValue { value })?;
+                let rows = u64::from(desc.rows);
+                let last = u64::from(desc.last);
+                match kind {
+                    ValueTemporary::Rows(bytes) => rows.checked_mul(bytes),
+                    ValueTemporary::Last(bytes) => last.checked_mul(bytes),
+                    ValueTemporary::RowReduction => (8 * reduction_chunks(last)).checked_mul(rows),
+                    ValueTemporary::SplitReduction(planes) => {
+                        let pitch = 4 * reduction_chunks(u64::from(desc.len));
+                        pitch.next_multiple_of(16).checked_mul(planes)
+                    }
+                }
+                .ok_or(TemporaryRefused::Overflow)?
+            }
             None => 0,
         };
-        let below = if need.above_whole { whole } else { 0 };
+        let whole = if need.above_whole {
+            whole_value_temporaries(descriptors).ok_or(TemporaryRefused::Overflow)?
+        } else {
+            0
+        };
         let bytes = need
             .fixed
-            .checked_add(rows)
-            .and_then(|bytes| bytes.checked_add(below))
+            .checked_add(bytes)
+            .and_then(|bytes| bytes.checked_add(whole))
             .ok_or(TemporaryRefused::Overflow)?;
         Ok(widest.max(bytes))
     })
@@ -446,25 +458,16 @@ mod tests {
         }
     }
 
-    /// The stage's temporary area is the widest of the whole-value rule and
-    /// what each region's emitter publishes: a short vector's select keeps
-    /// its fixed state below the rule's bytes, a top-k takes so much a row
-    /// of its input, an emitter that publishes none takes the rule alone,
-    /// and a need naming a value the stage lacks, or past a u64, is refused
-    /// by name.
+    /// Only an emitter that asks for the whole-value workspace gets it.
     #[test]
     fn a_stage_s_temporaries_take_the_widest_published_need() {
         let short = [desc(16)];
         let whole = whole_value_temporaries(&short).unwrap();
         assert_eq!(whole, 16 * 16);
-        assert_eq!(
-            stage_temporaries(&short, &[]),
-            Ok(whole),
-            "none published: the rule"
-        );
+        assert_eq!(stage_temporaries(&short, &[]), Ok(0));
         let select = TemporaryNeed {
             fixed: 51_200,
-            per_row: None,
+            value: None,
             above_whole: true,
         };
         assert_eq!(stage_temporaries(&short, &[select]), Ok(51_200 + whole));
@@ -472,7 +475,7 @@ mod tests {
         rows.rows = 4;
         let topk = TemporaryNeed {
             fixed: 15,
-            per_row: Some((0, 14_360)),
+            value: Some((0, ValueTemporary::Rows(14_360))),
             above_whole: false,
         };
         assert_eq!(stage_temporaries(&[rows], &[topk]), Ok(15 + 4 * 14_360));
@@ -481,14 +484,14 @@ mod tests {
             Ok((51_200 + whole).max(15 + 14_360)),
             "the widest region's"
         );
-        // A wide value's rule covers a small need.
         let wide = [desc(1 << 20)];
+        assert_eq!(stage_temporaries(&wide, &[topk]), Ok(15 + 14_360));
         assert_eq!(
-            stage_temporaries(&wide, &[topk]),
-            Ok(whole_value_temporaries(&wide).unwrap())
+            stage_temporaries(&wide, &[select, topk]),
+            Ok(51_200 + whole_value_temporaries(&wide).unwrap()),
         );
         let stray = TemporaryNeed {
-            per_row: Some((3, 8)),
+            value: Some((3, ValueTemporary::Rows(8))),
             ..TemporaryNeed::default()
         };
         assert_eq!(
@@ -504,6 +507,22 @@ mod tests {
             stage_temporaries(&short, &[past]),
             Err(TemporaryRefused::Overflow)
         );
+    }
+
+    #[test]
+    fn reduction_workspaces_use_their_input_and_plane_layout() {
+        let mut input = desc(2 * 65);
+        input.rows = 2;
+        input.last = 65;
+        let row = TemporaryNeed::for_value(0, ValueTemporary::RowReduction);
+        let split = TemporaryNeed {
+            fixed: 64,
+            ..TemporaryNeed::for_value(0, ValueTemporary::SplitReduction(3))
+        };
+        let plain = TemporaryNeed::for_value(0, ValueTemporary::Last(8));
+        assert_eq!(stage_temporaries(&[input], &[row]), Ok(2 * 3 * 8));
+        assert_eq!(stage_temporaries(&[input], &[row, split]), Ok(64 + 3 * 32));
+        assert_eq!(stage_temporaries(&[input], &[plain]), Ok(65 * 8));
     }
 
     fn life(def: u32, last: u32) -> Lifetime {

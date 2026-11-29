@@ -64,6 +64,24 @@ pub(super) fn emit_intrinsic_table(source: &mut String, stage: &CompiledStage) {
 
 pub const METAL_M3_REGION_THREADS: u32 = 512;
 
+/// `m1_reduce_*_part` keeps at most two word planes for one input row at a
+/// time. The plain argmax and select use registers or threadgroup memory.
+pub fn fused_temporary_needs(
+    plan: &crate::codegen::launch::LaunchStagePlan,
+    region: usize,
+) -> impl Iterator<Item = crate::codegen::temporary::TemporaryNeed> + '_ {
+    use crate::codegen::temporary::{TemporaryNeed, ValueTemporary};
+
+    plan.fused
+        .get(region)
+        .into_iter()
+        .flat_map(|region| &region.nodes)
+        .filter_map(|&node| plan.ops.get(node as usize))
+        .filter(|op| super::streamed::is_plane_reduce(op.tag))
+        .filter_map(|op| op.args.first())
+        .map(|&input| TemporaryNeed::for_value(input, ValueTemporary::Last(8)))
+}
+
 const BARRIER: &str =
     "  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n";
 
