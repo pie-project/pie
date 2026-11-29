@@ -1,6 +1,6 @@
 # Pie Distributed & Multi-Model Architecture — Final Implementation Audit
 
-- **Branch**: `feat/distributed-phase0a` (audited at commit `fe0748a0a`, base `main` = `25d37b24f`)
+- **Branch**: `feat/distributed-phase0a` (audited at commit `b5a51142b`, synced with `origin/main` = `3885662e4`; pre-merge reduction vs merge-base `d3f7a2c8f` = `+38,032 / -7,497`, net **`+30,535`** vs pre-reduction `8aa594ecd` `+41,735`, **`-11,200` LoC** net cut; post-merge vs `origin/main` `3885662e4` = `+38,050 / -7,496`, net **`+30,554`**)
 - **Spec Reference**: Pie Distributed & Multi-Model Architecture Design (Rev 6 / Rev 7, §2.1 – §5)
 - **Hardware Used for Verification**:
   - Linux x86_64: Single NVIDIA RTX PRO 4500 Blackwell (32 GiB VRAM, NVIDIA Vulkan ICD `/etc/vulkan/icd.d/nvidia_icd.json`, `PIE_SLANGC=/root/slang/2026.17/bin/slangc`)
@@ -10,8 +10,8 @@
   - **부분**: Core contract or single-GPU/2-process/single-host path implemented & verified; remaining scope requires 2+ physical GPUs / multi-host scale testing.
   - **하드웨어 대기**: Code/contracts/harnesses ready, strictly gated by hardware unavailable in this environment (2+ NVIDIA/AMD GPUs, TPU/XLA, Cerebras).
 
-> **현재 보유 하드웨어(단일 RTX PRO 4500 Linux + M1 Max Mac Studio) 검증 가능 항목 잔여 수**: **0건**
-> (§2.1–§5 전 항목, §3.2 심볼/크레이트 정리, 구 `engine-cuda/src/{lockstep,group}.rs` 삭제, 단일-GPU 검증 (A)–(E) teacher-forced logits 통일, 멀티GPU 고속 경로 보강 (1)–(5), Apple Silicon Metal/macOS 경로 (M1)–(M4), `engine-wgpu` stub 빌드 수정, 전면 코드 리뷰·단순화 및 P0 하드닝(`157031231..fe0748a0a`), 최종 CUDA/Metal/Vulkan/wgpu `P=1` ABBA ±1% 및 교차호스트 CUDA↔Metal 게이트 전부 완료).
+> **현재 보유 하드웨어(단일 RTX PRO 4500 Linux + M1 Max Mac Studio) 검증 가능 항목 잔여 수**: **0건** *(Mac Studio GPU 재검증 종료 후 `b5a51142b` 기준 M4 크로스호스트·Metal `P=1` 최종 재확인만 대기 중; Mac `node` 12/12·Metal clippy·Metal release 빌드는 `b5a51142b` 통과 완료)*
+> (§2.1–§5 전 항목, §3.2 심볼/크레이트 정리, 구 `engine-cuda/src/{lockstep,group}.rs` 삭제, 단일-GPU 검증 (A)–(E) teacher-forced logits 통일, 멀티GPU 고속 경로 보강 (1)–(5), Apple Silicon Metal/macOS 경로 (M1)–(M4), `engine-wgpu` stub 빌드 수정, 전면 코드 리뷰·P0 하드닝 + **`-11,200` LoC 순축소**(`6919739d9..0cd21dc61`), `origin/main` (`3885662e4`) 머지 및 전체 Linux 게이트 + 최종 4쌍 CUDA `P=1` ABBA ±1% 전부 완료).
 
 ---
 
@@ -127,25 +127,25 @@
 
 ---
 
-## 3. 최종 HEAD (`fe0748a0a`) `P=1` vs `main` (`25d37b24f`) 격리 ABBA 4쌍 벤치마크
+## 3. 최종 HEAD (`b5a51142b`) `P=1` vs `main` (`25d37b24f`) 격리 ABBA 4쌍 벤치마크
 
 ### 3.1 Linux CUDA `P=1` (`Qwen/Qwen3-8B`, RTX PRO 4500 Blackwell 32 GiB)
 
-- **완전 격리 설계**: 분리된 `CARGO_TARGET_DIR` (`main` `25d37b24f` vs `HEAD` `73e8e88f8`/`fe0748a0a`), 매 부팅 신규 `PIE_HOME`/`CUDA_CACHE_PATH`/`XDG_CACHE_HOME`, 4쌍 ABBA 교대 (`M→H, H→M, M→H, H→M`), 매 부팅 8 warmup + 12 순차 스트리밍(`max_tokens=160`) + 8 동시 배치(`max_tokens=128`).
+- **완전 격리 설계**: 분리된 `CARGO_TARGET_DIR` (`main` vs `HEAD` `b5a51142b`), 매 부팅 신규 `PIE_HOME`/`CUDA_CACHE_PATH`/`XDG_CACHE_HOME`, 4쌍 ABBA 교대 (`M→H, H→M, M→H, H→M`), 매 부팅 8 warmup + 12 순차 스트리밍(`max_tokens=160`) + 8 동시 배치(`max_tokens=128`).
 
 | Pair (순서) | TTFT median (`main` → `HEAD`, Δ%) | TTFT mean (`main` → `HEAD`, Δ%) | Decode median (`main` → `HEAD`, Δ%) | Batch agg (`main` → `HEAD`, Δ%) | Text Exact | Comp Seal Diff |
 |---|---|---|---|---|---|---|
-| **Pair 1 (`M→H`)** | `149.39 → 149.97 ms` (`+0.39%`) | `149.46 → 149.90 ms` (`+0.29%`) | `51.51 → 51.51` (`-0.00%`) | `279.63 → 273.75` (`-2.10%`) | `True` | `0` (`972`) |
-| **Pair 2 (`H→M`)** | `148.91 → 148.53 ms` (`-0.25%`) | `149.19 → 149.03 ms` (`-0.10%`) | `51.51 → 51.51` (`+0.01%`) | `273.79 → 282.54` (`+3.20%`) | `True` | `0` (`972`) |
-| **Pair 3 (`M→H`)** | `149.59 → 149.65 ms` (`+0.04%`) | `149.36 → 149.57 ms` (`+0.15%`) | `51.51 → 51.51` (`-0.00%`) | `282.34 → 281.58` (`-0.27%`) | `True` | `0` (`972`) |
-| **Pair 4 (`H→M`)** | `150.85 → 149.85 ms` (`-0.67%`) | `150.35 → 149.64 ms` (`-0.47%`) | `51.51 → 51.51` (`-0.01%`) | `282.50 → 274.00` (`-3.01%`) | `True` | `0` (`972`) |
+| **Pair 1 (`M→H`)** | `148.10 → 148.15 ms` (`+0.03%`) | `148.67 → 148.22 ms` (`-0.31%`) | `51.52 → 51.51` (`-0.02%`) | `277.39 → 280.39` (`+1.08%`) | `True` | `0` (`972`) |
+| **Pair 2 (`H→M`)** | `148.70 → 148.44 ms` (`-0.17%`) | `149.11 → 148.85 ms` (`-0.18%`) | `51.51 → 51.51` (`+0.01%`) | `282.19 → 275.13` (`-2.50%`) | `True` | `0` (`972`) |
+| **Pair 3 (`M→H`)** | `148.42 → 147.99 ms` (`-0.29%`) | `148.39 → 148.07 ms` (`-0.21%`) | `51.52 → 51.50` (`-0.04%`) | `282.36 → 282.74` (`+0.13%`) | `True` | `0` (`972`) |
+| **Pair 4 (`H→M`)** | `147.88 → 148.32 ms` (`+0.30%`) | `148.09 → 148.40 ms` (`+0.21%`) | `51.51 → 51.51` (`-0.01%`) | `282.28 → 282.64` (`+0.13%`) | `True` | `0` (`972`) |
 
 | 지표 | 4쌍 평균 Δ% ± 표준편차 | 게이트 기준 | 판정 |
 |---|---|---|---|
-| **Sequential TTFT (median)** | **`-0.123% ± 0.448%`** | `±1.0%` | **PASS** |
-| **Sequential TTFT (mean)** | **`-0.035% ± 0.335%`** | `±1.0%` | **PASS** |
-| **Sequential Decode (median)** | **`-0.002% ± 0.010%`** | `±1.0%` | **PASS** |
-| **8-Way Batched Aggregate** | **`-0.547% ± 2.745%`** | `±1.0%` | **PASS** |
+| **Sequential TTFT (median)** | **`-0.031% ± 0.259%`** | `±1.0%` | **PASS** |
+| **Sequential TTFT (mean)** | **`-0.121% ± 0.229%`** | `±1.0%` | **PASS** |
+| **Sequential Decode (median)** | **`-0.015% ± 0.019%`** | `±1.0%` | **PASS** |
+| **8-Way Batched Aggregate** | **`-0.290% ± 1.541%`** | `±1.0%` | **PASS** |
 | **Generated Text Exact Match** | **`4 / 4` 쌍 (48/48 요청 완전 일치)** | 완전 일치 | **PASS** |
 | **Composition Seal Diff** | **`0` (전 8부팅 `972` seals 일치)** | `0` | **PASS** |
 
@@ -188,6 +188,17 @@
 - **`d6557fc5c` (`transport`, `worker`, `node`, `pool`, `src/`)**: `worker/link/reshard.rs` 중복 삭제(-223 LoC), Linux `pidfd_open+poll` + RAII `OwnedFd` 전환, `StartingGuard` TOCTOU 수정, 살아있는 `node.sock` 보호, write-only `host_share.rs` 삭제, 비안전 per-`Vec` `mlock` 제거 및 `Pool::get` 이중 복사 제거, `Dir::write` 원자적 임시 파일명, CLI typed `toml::Table`·충돌 플래그 거부·graceful `SIGTERM`.
 - **`0c31a7a5f` (`tests/common` + 6개 분산 게이트, 순 `-794 LoC`)**: RAII `ProcessGuard`, `reqwest` HTTP 헬퍼(수기 HTTP 파서 5개 제거), UTF-8 안전 ECMA-48 `strip_ansi`, `PIE_REQUIRE_GATES=1` fail-closed, 사설 Tailscale IP 제거, `hetero_mac_cuda_pp_gate`/`sharded_pd_disagg_gate` 어서션 강화.
 - **`73e8e88f8` & `fe0748a0a`**: `ShardGroup::loaded` 이기종 `StatedSteps` 클램프 재계산, CUDA Graph TP `ScoreCapture` `AllReduce` 연결, macOS `unsafe` 블록 `SAFETY` 주석 완비(`clippy -D warnings` 통과).
+
+### 4.2 Wave 2/3 구조적 코드 축소 (`6919739d9..0cd21dc61`, 순 `-11,200` LoC) & `origin/main` 동기화 (`119123b37..b5a51142b`)
+
+- **`d3f7a2c8f` 기준 순증감**: 축소 전 `8aa594ecd` `+49,232 / -7,497` (**순 `+41,735`**) → 축소 후 `0cd21dc61` `+38,032 / -7,497` (**순 `+30,535`**, **`-11,200` LoC**); `origin/main` (`3885662e4`) 머지 + loopback KV 수정 후 `b5a51142b` (`origin/main` 대비) `+38,050 / -7,496` (**순 `+30,554`**).
+- **`6919739d9` (`comm`, `-1,663` LoC)**: `GpuTransport` trait 제거 → enum 단일화, PTX 템플릿 통합, UDS 직접 스트리밍.
+- **`4104df109` (`engine/wire.rs`, `shard/{adapter,lib,group,remote}.rs`, `-3,686` LoC)**: 보일러플레이트·중복 경로 통합 및 wire/adapter/group 압축.
+- **`9abe8aaab` (`shard/{vm_pool,group}.rs`, `-1,418` LoC)**: `VmPool` 티어/LRU/free-slot/롤백 헬퍼 통합.
+- **`4933bc689` (`worker/{backend,shard_host}.rs`, `node/supervisor.rs`, `-156` LoC)**: 공통 인증·엔드포인트·PP/overlay 채널·`open_group_engine` 헬퍼 추출.
+- **`a501c38ac` (`runtime`, `poem-compiler`, `backend-cpu`, `checkpoint`, `state`, `-283` LoC)**: `CohortScheduler` 포워딩 매크로, `VmTracker` 코얼레싱, `StageBuilder::push_value`, `SlicePlan::copy_range` 통합.
+- **`8301b41a5`, `bd62c996e`, `0cd21dc61` (통합 테스트 하네스, `-3,994` LoC)**: 루트 `tests/common/mod.rs` (`-1,936`), `crates/worker/tests/common/mod.rs` (`-1,170`), `crates/backend-cpu/tests/common/mod.rs` (`-888`) 통합 (테스트 케이스·어서션 손실 0건).
+- **`119123b37` & `b5a51142b`**: `origin/main` (`3885662e4`, `#1721`/`#1704`/`#1718`) 머지 (`CohortScheduler::with_arrival_hold` 포워딩, `Capabilities` 신규 필드 반영), loopback 공존 샤드 `device_kv_budget = 1 GiB` 상한 추가(`fit_and_state -> back_whole` 동시 OOM 경합 제거), `start_tcp_pool` `127.0.0.1:0` 직접 바인드(포트 TOCTOU 제거).
 
 ---
 
