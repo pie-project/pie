@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::{
-    ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId,
-    SlotCopy, SlotKind, SlotRole,
+    ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, ResidentWeight, SegmentFacts,
+    ShapeId, SlotCopy, SlotKind, SlotRole, WeightAtom, WeightResidency,
 };
 use engine::error::{Error, Result};
 use engine::fire::{LaneRecord, Step};
@@ -297,6 +297,126 @@ impl VmPool {
         self.guest_instances.clear();
         self.guest_pairs.clear();
         self.initialized = true;
+    }
+
+    /// Reserves physical pool chunks for streamable/MAPPED weight shapes
+    /// (`ChunkFacts::weights`, e.g. MoE routed experts or PLE tables) and
+    /// delivers the initial [`WeightResidency`] to [`Engine::weights`] before
+    /// the first fire, updating `held_bytes` and `budget_chunks` from the
+    /// engine's post-arming answer.
+    pub fn boot_weights(&mut self, engine: &mut dyn Engine) -> Result<()> {
+        if !self.initialized || self.facts.weights.is_empty() {
+            return Ok(());
+        }
+        let weights = self.facts.weights.clone();
+        let chunks_all: u32 = weights
+            .iter()
+            .map(|w| w.count.div_ceil(w.slots_per_chunk.max(1)))
+            .fold(0u32, u32::saturating_add);
+        let chunks_floor: u32 = weights
+            .iter()
+            .map(|w| w.floor_slots.div_ceil(w.slots_per_chunk.max(1)))
+            .fold(0u32, u32::saturating_add);
+
+        let avail = self.state_chunks_capacity();
+        // Keep at least 1 chunk of state headroom when choosing held vs streaming.
+        let held = chunks_all > 0 && chunks_all.saturating_add(1) <= avail;
+        if !held && chunks_floor > avail {
+            return Err(Error::Impossible(format!(
+                "VmPool cannot seat weight staging floor: needs {chunks_floor} chunks, has {avail}"
+            )));
+        }
+
+        let mut residency = WeightResidency {
+            held,
+            ..WeightResidency::default()
+        };
+
+        for w in &weights {
+            let spc = w.slots_per_chunk.max(1);
+            if held {
+                if let Some(seated_first) = w.seated {
+                    if w.count > 0 {
+                        let first_c = seated_first / spc;
+                        let last_c = (seated_first + w.count - 1) / spc;
+                        while self.committed_phys_limit() <= last_c {
+                            if !self.try_commit_more_segments(engine)? {
+                                break;
+                            }
+                        }
+                        for c in first_c..=last_c {
+                            self.free_logical.remove(&c);
+                            self.reserved_chunks.insert(c);
+                        }
+                        for atom in 0..w.count {
+                            residency.resident.push(ResidentWeight {
+                                atom: WeightAtom { shape: w.id, atom },
+                                slot: seated_first + atom,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let need_chunks = w.count.div_ceil(spc);
+                let mut atom = 0u32;
+                for _ in 0..need_chunks {
+                    let logical = self.claim_weight_chunk(engine)?;
+                    for idx in 0..spc {
+                        if atom >= w.count {
+                            break;
+                        }
+                        residency.resident.push(ResidentWeight {
+                            atom: WeightAtom { shape: w.id, atom },
+                            slot: logical.saturating_mul(spc).saturating_add(idx),
+                        });
+                        atom += 1;
+                    }
+                }
+            } else {
+                let need_chunks = w.floor_slots.div_ceil(spc);
+                let mut staging = Vec::with_capacity(w.floor_slots as usize);
+                for _ in 0..need_chunks {
+                    let logical = self.claim_weight_chunk(engine)?;
+                    for idx in 0..spc {
+                        if staging.len() >= w.floor_slots as usize {
+                            break;
+                        }
+                        staging.push(logical.saturating_mul(spc).saturating_add(idx));
+                    }
+                }
+                residency.staging.push((w.id, staging));
+            }
+        }
+
+        let kind = engine.kind();
+        let wc = engine
+            .weights()
+            .ok_or_else(|| Error::unsupported(kind, "weights"))?;
+        let new_held_bytes = wc.set_residency(&residency)?;
+        self.facts.held_bytes = new_held_bytes;
+        let held_chunks = if self.facts.chunk_bytes > 0 {
+            u32::try_from(new_held_bytes.div_ceil(self.facts.chunk_bytes)).unwrap_or(0)
+        } else {
+            0
+        };
+        self.budget_chunks = self.facts.total_chunks.saturating_sub(held_chunks);
+        Ok(())
+    }
+
+    fn claim_weight_chunk(&mut self, engine: &mut dyn Engine) -> Result<u32> {
+        loop {
+            if let Some(logical) = self.take_free_logical_below(self.committed_phys_limit()) {
+                self.reserved_chunks.insert(logical);
+                return Ok(logical);
+            }
+            if !self.try_commit_more_segments(engine)? {
+                return Err(Error::Exhausted {
+                    resource: "weight_chunks",
+                    wanted: 1,
+                    available: 0,
+                });
+            }
+        }
     }
 
     #[must_use]
@@ -1276,17 +1396,17 @@ impl VmPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::chunk::{ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape};
+    use engine::chunk::{ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape, WeightKind, WeightShape, WeightUses};
     use engine::fire::{FrameSubmission, FrameTicket, Lane};
     use engine::load::{LoadRequest, Loaded};
     use engine::program::ReadoutFacts;
     use engine::transfer::{DeviceReach, KvCopy, StateCopy};
-    use engine::{Pool, Tiers};
+    use engine::{Pool, Tiers, WeightCache};
 
     fn dev_domain() -> MemoryDomain { MemoryDomain::Device { ordinal: 0, reach: DeviceReach::Private } }
 
-    struct MockPoolEngine { table: ChunkTable, fail_copy: bool, rungs: Vec<(u32, u32)> }
-    impl MockPoolEngine { fn new(n: u32) -> Self { Self { table: ChunkTable::identity(n), fail_copy: false, rungs: Vec::new() } } }
+    struct MockPoolEngine { table: ChunkTable, fail_copy: bool, rungs: Vec<(u32, u32)>, residencies: Vec<WeightResidency> }
+    impl MockPoolEngine { fn new(n: u32) -> Self { Self { table: ChunkTable::identity(n), fail_copy: false, rungs: Vec::new(), residencies: Vec::new() } } }
 
     impl Engine for MockPoolEngine {
         fn kind(&self) -> &'static str { "mock" }
@@ -1299,6 +1419,14 @@ mod tests {
         fn settle_frame(&mut self, _: &mut FrameTicket) -> Result<()> { Ok(()) }
         fn pool(&mut self) -> Option<&mut dyn Pool> { Some(self) }
         fn tiers(&mut self) -> Option<&mut dyn Tiers> { Some(self) }
+        fn weights(&mut self) -> Option<&mut dyn WeightCache> { Some(self) }
+    }
+    impl WeightCache for MockPoolEngine {
+        fn set_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
+            self.residencies.push(residency.clone());
+            Ok(0)
+        }
+        fn uses(&mut self) -> Result<WeightUses> { Ok(WeightUses::default()) }
     }
     impl Pool for MockPoolEngine {
         fn commit(&mut self, _: u32) -> Result<()> { Ok(()) }
@@ -1484,5 +1612,47 @@ mod tests {
         assert_eq!(lane.rs_snapshots[0].fixed, rec_8);
         assert_eq!(lane.rs_snapshots[0].pieces, rec_8[0].1);
         assert_eq!(lane.rs_snapshots[0].slot, rec_8[0].1[0]);
+    }
+
+    #[test]
+    fn boot_weights_reserves_chunks_and_notifies_engine_residency() {
+        let mk = |id, kind, role| SlotShape { id: ShapeId(id), kind, slot_bytes: 512, slots_per_chunk: 2, sets_per_working_set: 1, rows: Vec::new(), pinned: None, role };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 10,
+            segment_chunks: 10,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+            shapes: vec![mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::State)],
+            weights: vec![WeightShape {
+                id: ShapeId(10),
+                kind: WeightKind::Expert,
+                slot_bytes: 512,
+                slots_per_chunk: 2,
+                count: 5,
+                floor_slots: 2,
+                name: "moe.experts".into(),
+                seated: None,
+            }],
+            held_bytes: 2048,
+            ..ChunkFacts::default()
+        };
+        let mut eng = MockPoolEngine::new(10);
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        pool.boot_weights(&mut eng).unwrap();
+        assert_eq!(eng.residencies.len(), 1);
+        let res = &eng.residencies[0];
+        assert!(res.held && res.staging.is_empty());
+        assert_eq!(res.resident.len(), 5);
+        // 5 atoms @ 2 slots/chunk = 3 chunks reserved, plus chunk 0 => 4 reserved chunks;
+        // set_residency returned 0 held_bytes, so 6 state chunks remain for KV.
+        assert_eq!(pool.state_chunks_capacity(), 6);
+        let weight_chunks: BTreeSet<u32> = res.resident.iter().map(|r| r.slot / 2).collect();
+        assert_eq!(weight_chunks.len(), 3);
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2], &mut ev).unwrap();
+        let kv_chunk = pool.resolve_pinned_page(PageKind::Kv, 1).unwrap() / 2;
+        assert!(!weight_chunks.contains(&kv_chunk), "KV page must never overlap reserved weight chunk");
     }
 }

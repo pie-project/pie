@@ -447,6 +447,7 @@ impl Backend for EngineBackendAdapter {
                 if span_on_demand && span_chunks > 0 { let _ = pool.commit_span(span_chunks.div_ceil(seg_chunks)); }
                 if widest_tokens > first_tokens { pool.set_rung(first_tokens, widest_tokens)?; }
             }
+            self.vm_pool.boot_weights(&mut *self.inner)?;
             loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
         }
         let vm_active = self.vm_pool.is_initialized();
