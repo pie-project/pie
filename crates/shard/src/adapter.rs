@@ -217,6 +217,12 @@ impl EngineBackendAdapter {
             let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
             taps.subscribe(Arc::new(move |t| push_event(&sink, &events, ShardEvent::Tapped(t))));
         }
+        if let Some(tiers) = self.inner.tiers() {
+            let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
+            tiers.on_landed(Arc::new(move |token, landing| {
+                push_event(&sink, &events, ShardEvent::CopyLanded { token, landing });
+            }));
+        }
     }
 
     fn take_pending_ticket(&mut self, frame_id: FrameId) -> Option<FrameTicket> {
@@ -268,7 +274,10 @@ impl EngineBackendAdapter {
                 self.vm_pool.release_instance(id);
                 Ok(ApplyResult::U64(freed))
             }
-            ShardMutation::BeamList { instance, beam } => Ok(ApplyResult::U32Vec(sub!(programs, "beam_list").beam_list(instance, beam)?)),
+            ShardMutation::BeamList { instance, beam } => {
+                let phys = sub!(programs, "beam_list").beam_list(instance, beam)?;
+                Ok(ApplyResult::U32Vec(self.vm_pool.reverse_translate_kv_pages(phys)))
+            }
             ShardMutation::RegisterAdapter(reg) => { sub!(programs, "register_adapter").adapter(&reg)?; Ok(ApplyResult::Unit) }
             ShardMutation::ChannelHolds(reg) => Ok(ApplyResult::Bool(self.inner.channels_ref().is_some_and(|c| c.holds(&reg)))),
             ShardMutation::RingFacts(reg) => Ok(ApplyResult::RingFacts(if self.vm_pool.is_initialized() {
@@ -319,6 +328,30 @@ impl EngineBackendAdapter {
                 }
                 #[cfg(target_arch = "wasm32")]
                 { let _ = (pool_addr, src_layouts, logical_keys, local_pages); Err(Error::unsupported(kind, "import_kv_from_pool")) }
+            }
+            ShardMutation::CopyKv(mut copy) => {
+                self.vm_pool.translate_kv_copy(&mut copy)?;
+                sub!(tiers, "copy_kv").copy_kv(&copy)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::CopyState(mut copy) => {
+                self.vm_pool.translate_state_copy(&mut copy)?;
+                sub!(tiers, "copy_state").copy_state(&copy)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::CopySlots { mut copy, token } => {
+                self.vm_pool.translate_slot_copy(&mut copy)?;
+                let landed = if let Some(tok) = token {
+                    sub!(tiers, "copy_slots").copy_landing(&copy, tok)?
+                } else {
+                    sub!(tiers, "copy_slots").copy(&copy)?;
+                    true
+                };
+                Ok(ApplyResult::Bool(landed))
+            }
+            ShardMutation::SettleCopies => {
+                sub!(tiers, "settle_copies").settle()?;
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::ExpectFire(step) => { if let Some(c) = self.inner.completion() { c.expect_fire(&step); } Ok(ApplyResult::Unit) }
             ShardMutation::PublishLanded => { if let Some(c) = self.inner.completion() { c.publish_landed()?; } Ok(ApplyResult::Unit) }
@@ -473,6 +506,7 @@ impl Backend for EngineBackendAdapter {
             supports_channels: self.inner.channels_ref().is_some(),
             supports_peers: self.inner.peers().is_some(),
             supports_taps: self.inner.taps().is_some(),
+            supports_tiers: self.inner.tiers().is_some(),
             supports_vm_memory: vm_active,
             shard_layout,
         })

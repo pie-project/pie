@@ -2053,8 +2053,10 @@ impl Lane {
                 ..
             } => {
                 let operation = plan.label();
-                let submitted = backend(engine)
-                    .and_then(|engine| copy_settled_on_landing(engine, broker, plan));
+                let submitted = backend(engine).and_then(|engine| {
+                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
+                    copy_settled_on_landing(engine, broker, plan)
+                });
                 match submitted {
                     Ok(completion) => LaneCommit::AsyncControl {
                         result: Ok(completion),
@@ -2282,9 +2284,10 @@ impl Lane {
                 }
             }
             QueuedItem::CopyTracked { plan, completion } => {
-                match backend(engine)
-                    .and_then(|engine| copy_settled_on_landing(engine, broker, plan))
-                {
+                match backend(engine).and_then(|engine| {
+                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
+                    copy_settled_on_landing(engine, broker, plan)
+                }) {
                     Ok(native_completion) => LaneCommit::AsyncControl {
                         result: Ok(native_completion),
                     },

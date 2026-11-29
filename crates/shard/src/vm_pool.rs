@@ -1300,13 +1300,107 @@ impl VmPool {
 
     // --- Logical -> Physical Translation ---
 
-    pub fn translate_kv_page(&self, logical: u32) -> Result<u32> {
+    pub fn translate_page(&self, kind: PageKind, logical: u32) -> Result<u32> {
         if !self.is_initialized() { return Ok(logical); }
-        match self.pages.get(&(PageKind::Kv, logical)) {
+        match self.pages.get(&(kind, logical)) {
             Some(PageState::Pinned { device_slot } | PageState::UnpinnedResident { device_slot, .. }) => Ok(*device_slot),
-            Some(PageState::Swapped { .. }) => Err(Error::Invalid(format!("KV data-plane referenced swapped page {logical}"))),
-            None => Err(Error::Invalid(format!("KV data-plane referenced unallocated page {logical}"))),
+            Some(PageState::Swapped { .. }) => Err(Error::Invalid(format!("{kind:?} data-plane referenced swapped page {logical}"))),
+            None => Err(Error::Invalid(format!("{kind:?} data-plane referenced unallocated page {logical}"))),
         }
+    }
+
+    pub fn translate_kv_page(&self, logical: u32) -> Result<u32> {
+        self.translate_page(PageKind::Kv, logical)
+    }
+
+    pub fn translate_kv_copy(&self, copy: &mut engine::KvCopy) -> Result<()> {
+        if !self.is_initialized() { return Ok(()); }
+        let src_dev = matches!(copy.src, MemoryDomain::Device { .. });
+        let dst_dev = matches!(copy.dst, MemoryDomain::Device { .. });
+        if src_dev {
+            for p in &mut copy.src_page_ids { *p = self.translate_kv_page(*p)?; }
+        }
+        if dst_dev {
+            for p in &mut copy.dst_page_ids { *p = self.translate_kv_page(*p)?; }
+        }
+        for m in &mut copy.moves {
+            if src_dev { m.src_page_id = self.translate_kv_page(m.src_page_id)?; }
+            if dst_dev { m.dst_page_id = self.translate_kv_page(m.dst_page_id)?; }
+        }
+        for (s, d) in &mut copy.windowed {
+            if src_dev { *s = self.translate_page(PageKind::WindowBuffer, *s)?; }
+            if dst_dev { *d = self.translate_page(PageKind::WindowBuffer, *d)?; }
+        }
+        Ok(())
+    }
+
+    pub fn translate_state_copy(&self, copy: &mut engine::StateCopy) -> Result<()> {
+        if !self.is_initialized() { return Ok(()); }
+        let buf_kind = if self.rs_buf_shape.is_some() {
+            Some(PageKind::RsBuffer)
+        } else if self.win_buf_shape.is_some() {
+            Some(PageKind::WindowBuffer)
+        } else {
+            None
+        };
+        if let Some(kind) = buf_kind {
+            for m in &mut copy.pages {
+                m.src_slot_id = self.translate_page(kind, m.src_slot_id)?;
+                m.dst_slot_id = self.translate_page(kind, m.dst_slot_id)?;
+            }
+        }
+        if !self.record_shapes.is_empty() {
+            for m in &mut copy.moves {
+                m.src_slot_id = self.resolve_pinned_record(m.src_slot_id)?
+                    .first()
+                    .and_then(|(_, refs)| refs.first().copied())
+                    .ok_or_else(|| Error::Invalid(format!("StateCopy src record {} has no physical slot", m.src_slot_id)))?;
+                m.dst_slot_id = self.resolve_pinned_record(m.dst_slot_id)?
+                    .first()
+                    .and_then(|(_, refs)| refs.first().copied())
+                    .ok_or_else(|| Error::Invalid(format!("StateCopy dst record {} has no physical slot", m.dst_slot_id)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn translate_slot_copy(&self, copy: &mut SlotCopy) -> Result<()> {
+        if !self.is_initialized() { return Ok(()); }
+        let kind = if Some(copy.shape) == self.kv_shape.map(|s| s.id) {
+            Some(PageKind::Kv)
+        } else if Some(copy.shape) == self.rs_buf_shape.map(|s| s.id) {
+            Some(PageKind::RsBuffer)
+        } else if Some(copy.shape) == self.win_buf_shape.map(|s| s.id) {
+            Some(PageKind::WindowBuffer)
+        } else {
+            None
+        };
+        let Some(kind) = kind else { return Ok(()); };
+        let src_dev = matches!(copy.src, MemoryDomain::Device { .. });
+        let dst_dev = matches!(copy.dst, MemoryDomain::Device { .. });
+        for (s, d) in &mut copy.slots {
+            if src_dev { *s = self.translate_page(kind, *s)?; }
+            if dst_dev { *d = self.translate_page(kind, *d)?; }
+        }
+        for r in &mut copy.runs {
+            if src_dev { r.src = self.translate_page(kind, r.src)?; }
+            if dst_dev { r.dst = self.translate_page(kind, r.dst)?; }
+        }
+        Ok(())
+    }
+
+    pub fn reverse_translate_kv_pages(&self, phys: Vec<u32>) -> Vec<u32> {
+        if !self.is_initialized() || phys.is_empty() { return phys; }
+        let phys_to_logical: HashMap<u32, u32> = self.pages.iter()
+            .filter_map(|(&(kind, lid), state)| {
+                if kind != PageKind::Kv { return None; }
+                match *state {
+                    PageState::Pinned { device_slot } | PageState::UnpinnedResident { device_slot, .. } => Some((device_slot, lid)),
+                    PageState::Swapped { .. } => None,
+                }
+            })
+            .collect();
+        phys.into_iter().map(|p| phys_to_logical.get(&p).copied().unwrap_or(p)).collect()
     }
 
     pub fn translate_step(&self, step: &mut Step) -> Result<()> {
@@ -1654,5 +1748,51 @@ mod tests {
         pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2], &mut ev).unwrap();
         let kv_chunk = pool.resolve_pinned_page(PageKind::Kv, 1).unwrap() / 2;
         assert!(!weight_chunks.contains(&kv_chunk), "KV page must never overlap reserved weight chunk");
+    }
+
+    #[test]
+    fn translate_kv_copy_and_reverse_translate_beam_list_handle_non_identity_pages() {
+        let mk = |id, kind, role| SlotShape { id: ShapeId(id), kind, slot_bytes: 512, slots_per_chunk: 2, sets_per_working_set: 1, rows: Vec::new(), pinned: None, role };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 6,
+            segment_chunks: 6,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+            shapes: vec![mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::State)],
+            ..ChunkFacts::default()
+        };
+        let mut eng = MockPoolEngine::new(6);
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        let mut ev = Vec::new();
+        // Logical IDs 100 and 200 map to physical slots 2 and 3 (non-identity).
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[100, 200], &mut ev).unwrap();
+        let p100 = pool.translate_kv_page(100).unwrap();
+        let p200 = pool.translate_kv_page(200).unwrap();
+        assert_ne!(p100, 100);
+        assert_ne!(p200, 200);
+
+        let mut kv_copy = engine::KvCopy {
+            src: dev_domain(),
+            dst: dev_domain(),
+            src_page_ids: vec![100],
+            dst_page_ids: vec![200],
+            moves: vec![engine::transfer::KvMove {
+                src_page_id: 100,
+                src_token_offset: 0,
+                dst_page_id: 200,
+                dst_token_offset: 0,
+            }],
+            windowed: Vec::new(),
+        };
+        pool.translate_kv_copy(&mut kv_copy).unwrap();
+        assert_eq!(kv_copy.src_page_ids, vec![p100]);
+        assert_eq!(kv_copy.dst_page_ids, vec![p200]);
+        assert_eq!(kv_copy.moves[0].src_page_id, p100);
+        assert_eq!(kv_copy.moves[0].dst_page_id, p200);
+
+        let rev = pool.reverse_translate_kv_pages(vec![p200, p100, 9999]);
+        assert_eq!(rev, vec![200, 100, 9999]);
     }
 }

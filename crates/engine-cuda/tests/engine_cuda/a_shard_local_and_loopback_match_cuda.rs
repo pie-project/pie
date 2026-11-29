@@ -276,3 +276,171 @@ fn a_shard_local_and_loopback_match_cuda() {
         "[phase0a-cuda-gate] {DECODE_STEPS} decode steps: direct={direct_dt:?}, local={local_dt:?}, loopback={loop_dt:?}"
     );
 }
+
+struct MicroLora;
+
+impl ForwardHybrid for MicroLora {
+    fn states(&self) -> StateRows {
+        let mut spec = StateRows::new();
+        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+        spec.kv(KV_ROW, Dtype::Bf16, [plane, plane], HEAD_DIM);
+        spec
+    }
+
+    fn forward(&self, inputs: Input) {
+        let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::Bf16);
+        let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+        let table = w("embed", u64::from(VOCAB), WIDTH);
+        let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+        let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
+        let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
+        let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
+        ops::attn::kv_append(
+            &k,
+            Some(&v),
+            inputs.kv(KV_ROW),
+            &inputs.write_page(KV_ROW),
+            &inputs.write_offset(KV_ROW),
+        );
+        let a = ops::attn::attend(
+            &q, &inputs, KV_ROW, HEADS, HEADS, HEAD_DIM, SM_SCALE, None, None, None, false, None,
+            None, false, false,
+        );
+        let o = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+        let bank_a = Weight::sym("layer.0.lora_a", [4, 16, WIDTH], Dtype::Bf16).registered();
+        let bank_b = Weight::sym("layer.0.lora_b", [4, WIDTH, 16], Dtype::Bf16).registered();
+        let adapted = poem::fact::has(poem_ir::Builtin::Adapted);
+        let o = ops::linear::lora_correct(
+            &x.on(adapted.clone()),
+            &bank_a,
+            &bank_b,
+            &inputs.adapter_routes(),
+            &o.on(adapted),
+        );
+        let y = ops::elemwise::residual_add(&o, &x);
+        let logits = ops::linear::lm_head(&y, &table);
+        poem::output("logits", &logits, None);
+    }
+}
+
+fn bf16_ramp(count: usize, seed: u32) -> Vec<u8> {
+    (0..count)
+        .flat_map(|i| {
+            let v = (((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed)) >> 8) as f32
+                / (1u32 << 24) as f32;
+            let f = (v * 2.0 - 1.0) * 0.5;
+            ((f.to_bits() >> 16) as u16).to_le_bytes()
+        })
+        .collect()
+}
+
+fn run_lora_engine(
+    engine: &mut dyn Engine,
+    trace: poem::Trace,
+    checkpoint: std::path::PathBuf,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut req = load_request(trace.clone(), checkpoint);
+    req.budgets.max_adapters = 4;
+    let loaded = engine.load(req).expect("cuda lora model loads");
+    assert!(loaded.caps.has_lora, "trace must expose LoRA banks");
+    let kv_shape = loaded
+        .caps
+        .chunks
+        .shapes
+        .iter()
+        .find(|s| s.role == SlotRole::State && matches!(s.kind, SlotKind::List { .. }))
+        .expect("kv shape");
+    let first_slot = kv_shape.slots_per_chunk;
+    let pages: Vec<u32> = (first_slot..first_slot + 4).collect();
+    let kv_id = kv_shape.id;
+    if let Some(vm) = engine.vm_memory() {
+        vm.alloc_pages(engine::wire::PageKind::Kv, &pages).expect("alloc kv");
+    } else if let Some(pool) = engine.pool() {
+        pool.commit(loaded.caps.chunks.segments.committed.max(1)).expect("commit");
+    }
+    let reg = engine::adapter::AdapterRegistration {
+        id: 0,
+        planes: vec![
+            engine::adapter::AdapterPlane {
+                bank: "layer.0.lora_a".into(),
+                bytes: bf16_ramp((16 * WIDTH) as usize, 7),
+            },
+            engine::adapter::AdapterPlane {
+                bank: "layer.0.lora_b".into(),
+                bytes: bf16_ramp((WIDTH * 16) as usize, 13),
+            },
+        ],
+    };
+    engine
+        .programs()
+        .expect("programs")
+        .adapter(&reg)
+        .expect("register LoRA adapter");
+
+    let tokens: Vec<u32> = (0..12u32).map(|i| (i * 5 + 3) % VOCAB).collect();
+    let positions: Vec<u32> = (0..tokens.len() as u32).collect();
+    let plain_word = trace.facts.word(&poem::Request::new(tokens.len() as u32, false).adapted(false));
+    let adapted_word = trace.facts.word(&poem::Request::new(tokens.len() as u32, false).adapted(true));
+    let mk_lane = |slot: u32, p: &[u32], adapter: Option<u32>, word: u64| Lane {
+        slot,
+        word,
+        tokens: tokens.clone(),
+        positions: positions.clone(),
+        tables: vec![(kv_id, p.to_vec())],
+        kv: KvDelta { held: 0, folded: 0, write_end: tokens.len() as u32, readable: 0, set: u64::from(slot) },
+        readout: Readout::Last,
+        adapter,
+        ..Lane::default()
+    };
+    let step = Step {
+        lanes: vec![
+            mk_lane(0, &pages[0..2], None, plain_word),
+            mk_lane(1, &pages[2..4], Some(0), adapted_word),
+        ],
+        ..Step::default()
+    };
+    let mut ticket = engine.submit(&FrameSubmission::of(step)).expect("submit lora step");
+    engine.settle_frame(&mut ticket).expect("settle lora step");
+    let plain = ticket.steps[0].readouts[0].values.clone();
+    let adapted = ticket.steps[0].readouts[1].values.clone();
+    (plain, adapted)
+}
+
+#[test]
+fn a_lora_adapter_matches_direct_cuda_through_shard_local() {
+    let trace = poem::trace_hybrid(crate::common_encoder::NAME, &MicroLora, Platform::Cuda);
+    let weights = Weights::random(&trace, 4111);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = weights.write(dir.path());
+    let Ok(mut direct) = try_open_cuda(dir.path()) else {
+        return;
+    };
+
+    let (direct_plain, direct_adapted) = run_lora_engine(&mut direct, trace.clone(), path.clone());
+    drop(direct);
+
+    let max_diff = direct_plain
+        .iter()
+        .zip(&direct_adapted)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff > 1e-3, "LoRA adapter must actually alter logits (max_diff={max_diff})");
+
+    let mut local = Shard::local(Box::new(EngineBackendAdapter::new(
+        try_open_cuda(dir.path()).expect("open cuda for local shard"),
+    )));
+    let (local_plain, local_adapted) = run_lora_engine(&mut local, trace.clone(), path.clone());
+    drop(local);
+
+    let mut loopback = Shard::loopback(Box::new(EngineBackendAdapter::new(
+        try_open_cuda(dir.path()).expect("open cuda for loopback shard"),
+    )));
+    let (loop_plain, loop_adapted) = run_lora_engine(&mut loopback, trace, path);
+    drop(loopback);
+
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+    assert_eq!(bits(&local_plain), bits(&direct_plain), "Shard::local plain logits match direct CUDA");
+    assert_eq!(bits(&local_adapted), bits(&direct_adapted), "Shard::local LoRA-adapted logits match direct CUDA bitwise");
+    assert_eq!(bits(&loop_plain), bits(&direct_plain), "Shard::loopback plain logits match direct CUDA");
+    assert_eq!(bits(&loop_adapted), bits(&direct_adapted), "Shard::loopback LoRA-adapted logits match direct CUDA bitwise");
+}

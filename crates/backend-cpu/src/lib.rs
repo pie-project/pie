@@ -820,6 +820,7 @@ impl Backend for CpuBackend {
             supports_channels: owns_eta,
             supports_peers: true,
             supports_taps: true,
+            supports_tiers: false,
             supports_vm_memory: true,
             shard_layout,
         })
