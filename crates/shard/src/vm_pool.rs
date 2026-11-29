@@ -2153,8 +2153,14 @@ impl VmPool {
             && let Some(meta) = self.channel_shape
         {
             for ring in &pfacts.rings {
-                // Skip rings already covered by an externally registered channel.
-                if (ring.channel as usize) < binding.channels.len() {
+                // Skip rings already covered by an externally registered shared channel
+                // (mirroring `runtime::store::roles::bind::take_instance`); own rings
+                // still carry a `ChannelId` in `binding.channels` and must be allocated.
+                let covered = binding
+                    .channels
+                    .get(ring.channel as usize)
+                    .is_some_and(|id| self.guest_channels.contains_key(id));
+                if covered {
                     continue;
                 }
                 let slots = self.alloc_footprint(engine, meta, ring.footprint, events)?;
