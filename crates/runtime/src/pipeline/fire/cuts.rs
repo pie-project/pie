@@ -126,6 +126,9 @@ pub(crate) fn rows_of_lanes(
         .filter_map(|(lane, &rows)| {
             let (from, to) = rows?;
             let mut lane = lane.clone();
+            // (the pass's rows past the piece run past it too)
+            let past = u32::try_from(lane.tokens.len()).unwrap_or(u32::MAX) - to;
+            lane.rows_left = lane.rows_left.map(|left| left.saturating_add(past));
             let (a, b) = (from as usize, to as usize);
             lane.tokens = lane.tokens[a..b].to_vec();
             if !lane.positions.is_empty() {

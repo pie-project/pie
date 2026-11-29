@@ -410,7 +410,12 @@ fn cx(pe: &Pe) -> R<Vec<u32>> {
     let q = [
         rq.lo.map_or(pk[0], word),
         rq.hi.map_or(pk[1], word),
-        pk[2],
+        // (a ring: unit 0 reads its embedding FIFO through the loop-back)
+        if pe.prog.plan.seats > 1 {
+            pe.c(LOOPBACK)?
+        } else {
+            pk[2]
+        },
         inn.unwrap_or(pk[0]),
         pe.c(LOOPBACK)?,
         pe.c(ROW_CAST)?,

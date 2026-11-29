@@ -1619,6 +1619,14 @@ impl Lane {
                     step,
                     outcome,
                 } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
+                        if let Some(completion) = engine.as_mut().and_then(|e| e.completion())
+                            && let Err(error) = completion.publish_landed()
+                        {
+                            tracing::error!(%error, "publishing landed steps on a wake");
+                        }
+                        return;
+                    }
                     if step == 0
                         && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
                     {
