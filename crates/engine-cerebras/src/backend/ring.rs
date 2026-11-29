@@ -13,6 +13,9 @@ use crate::wafer;
 /// The laps a launch seating a lane runs past its rows (the run-on launch takes the rest).
 const JOIN_LOOP: usize = 1;
 
+/// The last laps a launch running on to every seat's last row leaves to a launch of their own.
+const TAIL: usize = 4;
+
 /// A lane's rows in a fire: every token to its last row, and the positions whose logits are read
 /// (none: the argmax after the last).
 pub(super) struct Want {
@@ -507,6 +510,9 @@ impl Ring {
             // (no further than the seats' lanes' last rows, where each states its own)
             if let Some(most) = self.last_laps(wants) {
                 laps = laps.min(most.max(need.unwrap_or(0)));
+                if wants.is_empty() && laps == most && most > 2 * TAIL {
+                    laps = most - TAIL;
+                }
             }
             for (j, s) in self.seats.iter().enumerate() {
                 if let (Some(slot), true) = (s.lane, s.holds)
