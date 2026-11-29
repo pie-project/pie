@@ -21,6 +21,7 @@ use crate::codegen::fault::M3_THREADS_EXCEEDED;
 use crate::codegen::lane_scratch::LANE_SCRATCH;
 use crate::codegen::op_view::{OpView, result_bases};
 use crate::codegen::slots::Slots;
+use crate::codegen::temporary::{TemporaryNeed, ValueTemporary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -647,6 +648,10 @@ inline uint m4_spread_index(const M4Spread s, const M1ValueDesc bd0, const M1Val
 
 const MAX_SPLIT_REDUCTIONS: usize = 64;
 
+/// The host caps the grid's argmax groups at this many candidates per row.
+pub const ARGMAX_MAX_GROUPS: u32 = 64;
+pub const ARGMAX_CANDIDATE_BYTES: u64 = 16;
+
 /// A select's state and histograms in the region's temporaries: the
 /// runtime's `M4_SEL_BYTES` (16 rows of 3200 bytes).
 const SELECT_BYTES: usize = 16 * 3200;
@@ -662,28 +667,60 @@ pub const fn is_streamed_select(tag: u8, pred_tag: u8) -> bool {
         )
 }
 
-/// What the streamed form of `plan`'s region `region` takes of a lane's
-/// temporary area: each select's [`SELECT_BYTES`] at its bottom, and above
-/// them the split reductions' planes in what the whole-value rule leaves
-/// (`m4_plane_bytes`).
+/// The streamed kernel's select state, split planes, and launch workspaces.
 #[must_use]
-pub fn streamed_temporary_need(
+pub fn streamed_temporary_needs(
     plan: &crate::codegen::launch::LaunchStagePlan,
     region: usize,
-) -> crate::codegen::temporary::TemporaryNeed {
-    let selects = plan.fused.get(region).map_or(0, |region| {
-        region
-            .nodes
-            .iter()
-            .filter_map(|&node| plan.ops.get(node as usize))
-            .filter(|op| is_streamed_select(op.tag, op.pred_tag))
-            .count()
-    });
-    crate::codegen::temporary::TemporaryNeed {
-        fixed: (selects * SELECT_BYTES) as u64,
-        per_row: None,
-        above_whole: true,
+    steps: impl Iterator<Item = (StepKind, u32)>,
+) -> Vec<TemporaryNeed> {
+    let Some(region) = plan.fused.get(region) else {
+        return Vec::new();
+    };
+    let ops = region
+        .nodes
+        .iter()
+        .filter_map(|&node| plan.ops.get(node as usize));
+    let selects = ops
+        .clone()
+        .filter(|op| is_streamed_select(op.tag, op.pred_tag))
+        .count();
+    let select_bytes = (selects * SELECT_BYTES) as u64;
+    let mut needs = Vec::new();
+    if select_bytes != 0 {
+        needs.push(TemporaryNeed {
+            fixed: select_bytes,
+            ..TemporaryNeed::default()
+        });
     }
+    // A split reduction may share a Wide dispatch. Bound those planes by the
+    // number of eligible op tags, including any that the emitter ran as Reduce.
+    // m4_plane_bytes divides the available space into equal aligned planes.
+    let reductions = ops
+        .filter(|op| {
+            matches!(
+                op.tag,
+                tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN
+            )
+        })
+        .filter_map(|op| op.args.first().copied())
+        .collect::<Vec<_>>();
+    let planes = reductions.len().min(MAX_SPLIT_REDUCTIONS) as u64;
+    needs.extend(reductions.into_iter().map(|value| TemporaryNeed {
+        fixed: select_bytes,
+        ..TemporaryNeed::for_value(value, ValueTemporary::SplitReduction(planes))
+    }));
+    needs.extend(steps.filter_map(|(kind, input)| {
+        let need = match kind {
+            StepKind::Reduce => ValueTemporary::RowReduction,
+            StepKind::Argmax => {
+                ValueTemporary::Rows(u64::from(ARGMAX_MAX_GROUPS) * ARGMAX_CANDIDATE_BYTES)
+            }
+            _ => return None,
+        };
+        Some(TemporaryNeed::for_value(input, need))
+    }));
+    needs
 }
 
 enum Plan {

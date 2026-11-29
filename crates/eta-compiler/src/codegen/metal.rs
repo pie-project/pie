@@ -22,7 +22,7 @@ pub use preamble::RUNTIME_TEMPLATE;
 pub use streamed::{
     M4_STEP_CONSTANT, STEP_NODE, STEP_NODES, STEP_VIEW, StepKind, StepNodes, emit_streamed_region,
     is_streamed_select, reduce_dispatch_levels, reduce_levels, step_kind, step_node_table,
-    step_value, streamed_step, streamed_temporary_need,
+    step_value, streamed_step, streamed_temporary_needs,
 };
 pub use streamed_topk::{TOPK_ROW_BYTES, emit_streamed_topk, streamed_topk_temporary_need};
 pub use topk::emit_grouped_topk;

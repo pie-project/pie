@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use eta_compiler::codegen::lane_scratch::LaneScratch;
 use eta_compiler::codegen::launch::{LaunchChannel, LaunchStagePlan};
-use eta_compiler::codegen::metal::StepNodes;
 use eta_exec::{
     Extents, LANE_ABI_VERSION, LaneChannelSlot, LaneHeader, LaneRecord, LaneShape, NO_TICKET,
     OpParams, SCRATCH_ALIGN, Status, ValueDesc, describe,
@@ -27,33 +26,15 @@ fn launches<'a>(
     regions: &'a [Region],
     descriptors: &[ValueDesc],
 ) -> std::result::Result<Launches<'a>, eta_exec::TemporaryRefused> {
-    let published: Vec<Option<&StepNodes>> = (0..plan.fused.len())
-        .map(|index| {
-            regions
-                .iter()
-                .find(|compiled| compiled.region_index as usize == index)
-                .filter(|compiled| compiled.form == Form::Streamed)
-                .map(|compiled| &*compiled.launches)
-        })
-        .collect();
-    published_launches(plan, &published, descriptors)
-}
-
-/// [`launches`] from what each region of `plan` published: a streamed
-/// region's step lists (empty where it is one launch), `None` for a region
-/// of another form.
-pub(crate) fn published_launches<'a>(
-    plan: &'a LaunchStagePlan,
-    published: &[Option<&'a StepNodes>],
-    descriptors: &[ValueDesc],
-) -> std::result::Result<Launches<'a>, eta_exec::TemporaryRefused> {
     let mut each = Vec::new();
     let mut idle = Vec::new();
     for (index, region) in plan.fused.iter().enumerate() {
-        let published = published
-            .get(index)
-            .copied()
-            .flatten()
+        let published = regions
+            .iter()
+            .find(|compiled| {
+                compiled.region_index as usize == index && compiled.form == Form::Streamed
+            })
+            .map(|compiled| &*compiled.launches)
             .filter(|published| !published.steps.is_empty());
         if let Some(published) = published {
             // The streamed form dispatches its steps one after another, a
@@ -93,9 +74,6 @@ pub(crate) fn published_launches<'a>(
         .iter()
         .flat_map(|&node| results_of(plan, node))
         .collect();
-    let streamed: Vec<usize> = (0..plan.fused.len())
-        .filter(|&index| published.get(index).copied().flatten().is_some())
-        .collect();
     Ok(Launches {
         each,
         idle,
@@ -103,28 +81,52 @@ pub(crate) fn published_launches<'a>(
         // Held clear below the temporary area as the whole-value layout held
         // it: a one-row select keeps its state there.
         reserve: eta_exec::SELECT_RESERVE,
-        temporary: eta_exec::stage_temporaries(descriptors, &temporary_needs(plan, &streamed))?,
+        temporary: eta_exec::stage_temporaries(descriptors, &temporary_needs(plan, regions))?,
         ..Launches::default()
     })
 }
 
-/// What each streamed region's kernel takes of a lane's temporary area, as
-/// Metal's emitter publishes it: a top-k's histograms and candidates a row
-/// of its input, or each select's state below the reductions' planes, for
-/// the regions `streamed` names. The other forms take the whole-value rule
-/// alone.
-pub(crate) fn temporary_needs(
-    plan: &LaunchStagePlan,
-    streamed: &[usize],
-) -> Vec<eta_exec::TemporaryNeed> {
-    use eta_compiler::codegen::metal::{streamed_temporary_need, streamed_topk_temporary_need};
-    streamed
-        .iter()
-        .map(|&index| {
-            streamed_topk_temporary_need(plan, index)
-                .unwrap_or_else(|| streamed_temporary_need(plan, index))
-        })
-        .collect()
+/// What the compiled region's selected Metal emitter uses.
+fn temporary_needs(plan: &LaunchStagePlan, regions: &[Region]) -> Vec<eta_exec::TemporaryNeed> {
+    use eta_compiler::codegen::metal::{
+        fused::fused_temporary_needs, streamed_temporary_needs, streamed_topk_temporary_need,
+        topk::SELECT_MAX_K,
+    };
+    use eta_compiler::plan::{LibraryOp, RegionKind};
+
+    let mut needs = Vec::new();
+    for compiled in regions {
+        let index = compiled.region_index as usize;
+        let region = &plan.fused[index];
+        match compiled.form {
+            Form::Streamed => {
+                if let Some(topk) = streamed_topk_temporary_need(plan, index) {
+                    needs.push(topk);
+                } else {
+                    let steps = compiled.steps.iter().map(|step| (step.kind, step.input));
+                    needs.extend(streamed_temporary_needs(plan, index, steps));
+                }
+            }
+            Form::GroupedLibrary => {
+                // The radix ladders in grouped nucleus and large top-k
+                // use whole rows. Small grouped top-k uses threadgroup memory.
+                let sorts = region.kind == RegionKind::Library(LibraryOp::NucleusSample)
+                    || (region.kind == RegionKind::Library(LibraryOp::TopK)
+                        && region
+                            .nodes
+                            .first()
+                            .is_some_and(|&node| plan.ops[node as usize].imm > SELECT_MAX_K));
+                if sorts {
+                    needs.push(eta_exec::TemporaryNeed {
+                        above_whole: true,
+                        ..eta_exec::TemporaryNeed::default()
+                    });
+                }
+            }
+            Form::Fused | Form::Grouped => needs.extend(fused_temporary_needs(plan, index)),
+        }
+    }
+    needs
 }
 
 /// The values node `node` of `plan` results in.
@@ -188,7 +190,10 @@ use super::held::{self, Cells, Held, Tables};
 use super::shared::SharedRing;
 use crate::store::Pools;
 use crate::store::layout::CHANNEL;
-use eta_compiler::codegen::metal::{StepKind, reduce_dispatch_levels};
+use eta_compiler::codegen::metal::{
+    StepKind, reduce_dispatch_levels,
+    streamed::{ARGMAX_CANDIDATE_BYTES, ARGMAX_MAX_GROUPS},
+};
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 const FIRST_CHANNEL_BUFFER: usize = 7;
@@ -1049,9 +1054,8 @@ fn streamed_dispatches(
                     .get(step.input as usize)
                     .copied()
                     .unwrap_or_default();
-                let candidate_bytes = 16u64;
-                let fit = (temporary_bytes / candidate_bytes / u64::from(desc.rows.max(1)))
-                    .clamp(1, u64::from(STREAMED_MAX_GROUPS)) as u32;
+                let fit = (temporary_bytes / ARGMAX_CANDIDATE_BYTES / u64::from(desc.rows.max(1)))
+                    .clamp(1, u64::from(ARGMAX_MAX_GROUPS)) as u32;
                 let groups = groups_for(desc.last).min(fit);
                 for _ in 0..repeats(StepKind::Argmax) {
                     out.push((
