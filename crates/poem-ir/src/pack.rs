@@ -137,7 +137,7 @@ impl RegimePred {
     pub fn collect_token_cutpoints(&self, out: &mut Vec<u32>) {
         match self {
             RegimePred::TokensEq(n) => {
-                if *n > 0 {
+                if *n > 1 {
                     out.push(*n - 1);
                 }
                 out.push(*n);

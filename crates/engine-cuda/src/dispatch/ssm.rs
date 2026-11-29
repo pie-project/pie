@@ -22,18 +22,6 @@ impl Run<'_> {
                 dilation,
                 y,
             } => {
-                if self.rs_extended() {
-                    return self.conv1d_extended(
-                        "ssm.causal_conv1d",
-                        *x,
-                        *weight,
-                        *bias,
-                        *state,
-                        *conv_width,
-                        *dilation,
-                        *y,
-                    );
-                }
                 if self.is_step_window() {
                     if self.rs_buffered(*x) {
                         return self.conv1d_carried(
@@ -55,6 +43,18 @@ impl Run<'_> {
                         *conv_width,
                         *dilation,
                         &mut self.tensor(*y),
+                    );
+                }
+                if self.rs_extended() {
+                    return self.conv1d_extended(
+                        "ssm.causal_conv1d",
+                        *x,
+                        *weight,
+                        *bias,
+                        *state,
+                        *conv_width,
+                        *dilation,
+                        *y,
                     );
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
@@ -129,20 +129,6 @@ impl Run<'_> {
                 v_dim,
                 y,
             } => {
-                if self.rs_extended() {
-                    return self.gated_delta_extended(
-                        "ssm.gated_delta",
-                        *qkv,
-                        *z,
-                        *gates,
-                        *state,
-                        *k_heads,
-                        *v_heads,
-                        *k_dim,
-                        *v_dim,
-                        *y,
-                    );
-                }
                 if self.is_step_window() {
                     if self.rs_buffering() {
                         let gated = self
@@ -173,6 +159,23 @@ impl Run<'_> {
                         *v_dim,
                         &mut self.tensor(*y),
                     );
+                }
+                if self.rs_extended() {
+                    return self.gated_delta_extended(
+                        "ssm.gated_delta",
+                        *qkv,
+                        *z,
+                        *gates,
+                        *state,
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        *y,
+                    );
+                }
+                if let Some((ba, _, _)) = self.gdn_gated(*gates) {
+                    self.rs_move("ssm.gated_delta", ba, self.tensor(ba))?;
                 }
                 let tail = self.recurrent_tail_absolute(*state);
                 kernels_cuda::ssm::gated_delta_chunked(
@@ -225,22 +228,6 @@ impl Run<'_> {
                 gate_floor,
                 y,
             } => {
-                if self.rs_extended() {
-                    return self.kda_extended(
-                        "ssm.kda",
-                        *mixed,
-                        *f,
-                        *b,
-                        *dt_bias,
-                        *a_log,
-                        *state,
-                        *heads,
-                        *head_dim,
-                        *norm_eps,
-                        *gate_floor,
-                        *y,
-                    );
-                }
                 if self.is_step_window() {
                     if self.rs_buffered(*f) {
                         return self.kda_carried(
@@ -269,6 +256,22 @@ impl Run<'_> {
                         *norm_eps,
                         *gate_floor,
                         &mut self.tensor(*y),
+                    );
+                }
+                if self.rs_extended() {
+                    return self.kda_extended(
+                        "ssm.kda",
+                        *mixed,
+                        *f,
+                        *b,
+                        *dt_bias,
+                        *a_log,
+                        *state,
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        *y,
                     );
                 }
                 self.rs_move("ssm.kda", *f, self.tensor(*f))?;
@@ -330,7 +333,7 @@ impl Run<'_> {
                 state_dim,
                 y,
             } => {
-                let chunked = !self.is_step_window() || self.rs_extended();
+                let chunked = !self.is_step_window();
                 let m = kernels_cuda::ssm::Mamba2 {
                     a_log: self.tensor(*a_log),
                     dt_bias: self.tensor(*dt_bias),
@@ -1052,7 +1055,30 @@ impl Run<'_> {
     ) -> Result<(), kernels_cuda::Error> {
         self.rs_begin();
         let qkv_ext = self.rs_ext_of(op, qkv)?;
-        let gates_ext = self.rs_ext_of(op, gates)?;
+        let gates_ext = match self.rs_ext_of(op, gates) {
+            Ok(t) => t,
+            Err(_) => {
+                let (ba, dt_bias, a_log) =
+                    self.gdn_gated(gates)
+                        .ok_or_else(|| kernels_cuda::Error::Backend {
+                            op,
+                            detail: format!(
+                                "value {} was not landed extended and has no gdn_gates prep",
+                                gates.0
+                            ),
+                        })?;
+                let ba_ext = self.rs_extend(op, ba, true)?;
+                let mut out = self.rs_out(op, gates)?;
+                kernels_cuda::ssm::gdn_gates(
+                    self.rs_ext_ctx(op)?,
+                    ba_ext,
+                    self.tensor(dt_bias),
+                    self.tensor(a_log),
+                    &mut out,
+                )?;
+                out
+            }
+        };
         let z_ext = self.rs_extend(op, z, false)?;
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;

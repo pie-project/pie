@@ -92,7 +92,7 @@ pub fn default_token_regime_splits() -> Vec<poem_ir::RegimeSplit> {
             op_name: op_name.to_string(),
             arms: vec![
                 RegimeArm {
-                    pred: RegimePred::TokensEq(1),
+                    pred: RegimePred::TokensLe(1),
                     binding: BindingId(0),
                     prepare: None,
                 },
