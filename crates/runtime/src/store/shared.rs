@@ -54,6 +54,7 @@ use ::engine::chunk::{
 };
 
 use super::chunks::STORE;
+use super::roles::RECORD_WAITER;
 use super::segments::{Evacuation, SegmentState};
 use super::slots::{
     Demand, Holder, RungEvacuation, ShapeId, ShapeKind, Slot, SlotError, SlotPool, SlotPoolFacts,
@@ -1378,6 +1379,18 @@ impl SharedPool {
     #[must_use]
     pub fn fixed(&self) -> &[FixedShape] {
         &self.fixed
+    }
+
+    pub(super) fn wait_records(&mut self, records: u64) {
+        for shape in &self.fixed {
+            let waiter = RECORD_WAITER - u64::from(shape.pool);
+            if records == 0 {
+                self.pool.unwait(waiter);
+            } else {
+                self.pool
+                    .wait(waiter, shape.pool, records * u64::from(shape.pieces));
+            }
+        }
     }
 
     /// Whether the pool lays recurrent-state records: the model holds state.
