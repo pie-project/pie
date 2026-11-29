@@ -223,7 +223,11 @@ fn assert_old_tuning(
             .iter()
             .map(|rule| rule.kernel())
             .collect::<Vec<_>>(),
-        ["fused.residual_add_rmsnorm", "fused.matmul_swiglu_matmul"],
+        // A checked-in profile turns no fusion off.
+        engine_metal::FUSIONS
+            .iter()
+            .map(|rule| rule.kernel())
+            .collect::<Vec<_>>(),
         "{device}"
     );
 }
