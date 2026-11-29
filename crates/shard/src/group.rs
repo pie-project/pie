@@ -283,6 +283,7 @@ impl ShardGroup {
         }
 
         let mut facts = BTreeMap::new();
+        #[allow(unused_mut)]
         let mut open_pairs: Vec<_> = shards.iter_mut().map(|(&id, sh)| {
             let lp = shard_plans.remove(&id).ok_or_else(|| Error::Invalid(format!("missing ShardLoadPlan for shard {id}")))?;
             Ok((id, sh, lp))
