@@ -653,7 +653,7 @@ impl Run<'_> {
                 } else {
                     (ys.rows, ys.width)
                 };
-                let rows = xr.max(yr);
+                let rows = if xr == 0 || yr == 0 { 0 } else { xr.max(yr) };
                 let width = xw.max(yw);
                 let fetch = |b_rows: usize,
                              b_width: usize,
@@ -746,7 +746,11 @@ impl Run<'_> {
             }
             Elemwise::Select { cond, a, b, y } => {
                 let (cs, as_, bs) = (self.floats(cond)?, self.floats(a)?, self.floats(b)?);
-                let rows = cs.rows.max(as_.rows).max(bs.rows);
+                let rows = if cs.rows == 0 || as_.rows == 0 || bs.rows == 0 {
+                    0
+                } else {
+                    cs.rows.max(as_.rows).max(bs.rows)
+                };
                 let width = cs.width.max(as_.width).max(bs.width);
                 let fetch = |b_rows: usize, b_width: usize, v: &[f32], t: usize, c: usize| -> f32 {
                     let r = if b_rows == 1 { 0 } else { t };

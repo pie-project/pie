@@ -217,7 +217,7 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
         );
         assert!(
             (split.params.iter())
-                .any(|p| p.name == "layers.0.q_norm"
+                .any(|p| p.name == "layers.0.attn.q_norm"
                     && matches!(p.shard, poem_ir::Shard::Cut { .. })),
             "{ranks} ranks: q's norm is cut with q's heads"
         );
