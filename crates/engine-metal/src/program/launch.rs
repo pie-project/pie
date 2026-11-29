@@ -86,43 +86,29 @@ fn launches<'a>(
     })
 }
 
-/// What the compiled region's selected Metal emitter uses.
+/// What each compiled region's Metal emitter publishes it takes of a
+/// lane's temporary area, for the form it was compiled in.
 fn temporary_needs(plan: &LaunchStagePlan, regions: &[Region]) -> Vec<eta_exec::TemporaryNeed> {
     use eta_compiler::codegen::metal::{
-        fused::fused_temporary_needs, streamed_temporary_needs, streamed_topk_temporary_need,
-        topk::SELECT_MAX_K,
+        fused::fused_temporary_needs, grouped_nucleus_temporary_need, grouped_topk_temporary_need,
+        streamed_temporary_needs, streamed_topk_temporary_need,
     };
-    use eta_compiler::plan::{LibraryOp, RegionKind};
 
     let mut needs = Vec::new();
     for compiled in regions {
         let index = compiled.region_index as usize;
-        let region = &plan.fused[index];
         match compiled.form {
-            Form::Streamed => {
-                if let Some(topk) = streamed_topk_temporary_need(plan, index) {
-                    needs.push(topk);
-                } else {
+            Form::Streamed => match streamed_topk_temporary_need(plan, index) {
+                Some(topk) => needs.push(topk),
+                None => {
                     let steps = compiled.steps.iter().map(|step| (step.kind, step.input));
                     needs.extend(streamed_temporary_needs(plan, index, steps));
                 }
-            }
-            Form::GroupedLibrary => {
-                // The radix ladders in grouped nucleus and large top-k
-                // use whole rows. Small grouped top-k uses threadgroup memory.
-                let sorts = region.kind == RegionKind::Library(LibraryOp::NucleusSample)
-                    || (region.kind == RegionKind::Library(LibraryOp::TopK)
-                        && region
-                            .nodes
-                            .first()
-                            .is_some_and(|&node| plan.ops[node as usize].imm > SELECT_MAX_K));
-                if sorts {
-                    needs.push(eta_exec::TemporaryNeed {
-                        above_whole: true,
-                        ..eta_exec::TemporaryNeed::default()
-                    });
-                }
-            }
+            },
+            Form::GroupedLibrary => needs.extend(
+                grouped_topk_temporary_need(plan, index)
+                    .or_else(|| grouped_nucleus_temporary_need(plan, index)),
+            ),
             Form::Fused | Form::Grouped => needs.extend(fused_temporary_needs(plan, index)),
         }
     }
@@ -192,7 +178,7 @@ use crate::store::Pools;
 use crate::store::layout::CHANNEL;
 use eta_compiler::codegen::metal::{
     StepKind, reduce_dispatch_levels,
-    streamed::{ARGMAX_CANDIDATE_BYTES, ARGMAX_MAX_GROUPS},
+    streamed::{ARGMAX_CANDIDATE_BYTES, STREAMED_MAX_GROUPS},
 };
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -972,9 +958,6 @@ fn streamed_knobs() -> StreamedKnobs {
 }
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-const STREAMED_MAX_GROUPS: u32 = 64;
-
-#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 const REDUCE_CHUNKS_PER_GROUP: u32 = 4;
 
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -1055,8 +1038,17 @@ fn streamed_dispatches(
                     .copied()
                     .unwrap_or_default();
                 let fit = (temporary_bytes / ARGMAX_CANDIDATE_BYTES / u64::from(desc.rows.max(1)))
-                    .clamp(1, u64::from(ARGMAX_MAX_GROUPS)) as u32;
+                    .clamp(1, u64::from(STREAMED_MAX_GROUPS)) as u32;
                 let groups = groups_for(desc.last).min(fit);
+                // `fit` floors at one group: a region that declared less
+                // than a row's candidate would write past its temporaries.
+                debug_assert!(
+                    u64::from(groups) * ARGMAX_CANDIDATE_BYTES * u64::from(desc.rows.max(1))
+                        <= temporary_bytes,
+                    "an argmax step's {groups} group(s) over {} row(s) pass the {temporary_bytes} \
+                     temporary bytes its stage declared",
+                    desc.rows
+                );
                 for _ in 0..repeats(StepKind::Argmax) {
                     out.push((
                         StepWord {

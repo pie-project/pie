@@ -77,12 +77,7 @@ pub fn fused_temporary_needs(
         .into_iter()
         .flat_map(|region| &region.nodes)
         .filter_map(|&node| plan.ops.get(node as usize))
-        .filter(|op| {
-            matches!(
-                op.tag,
-                tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN
-            )
-        })
+        .filter(|op| super::streamed::is_plane_reduce(op.tag))
         .filter_map(|op| op.args.first())
         .map(|&input| TemporaryNeed::for_value(input, ValueTemporary::Last(8)))
 }

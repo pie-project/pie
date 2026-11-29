@@ -2348,16 +2348,23 @@ mod tests {
         use eta_dsl::prelude::*;
         use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
 
+        // The realistic case: a 248,320-token vocabulary's logits a row.
         const VOCAB: u32 = 248_320;
+        // A Mac Studio's guest pool as Etude lays it: the bytes of a chunk,
+        // and the most chunks one segment holds, which a guest's run may
+        // not pass.
         const CHUNK: u64 = 7_347_200;
         const SEGMENT: u32 = 9;
+        // A run the control pool can count past the segment (the
+        // whole-value floor took 17 chunks for 24 readouts).
+        const CONTROL_RUN: u32 = 24;
         let Ok(context) = Context::bind() else {
             eprintln!("no device: skipping");
             return;
         };
         let pools =
             Pools::guests_over(&context, CHUNK, 3 * SEGMENT, SEGMENT).expect("a Studio-sized pool");
-        let control = Pools::guests_over(&context, CHUNK, 2 * 24, 24)
+        let control = Pools::guests_over(&context, CHUNK, 2 * CONTROL_RUN, CONTROL_RUN)
             .expect("a pool that can count either run");
         let mut plane = Plane::new();
         let backend = Backend::parse("metal").expect("the Metal codegen");
@@ -2508,8 +2515,8 @@ mod tests {
                 .expect("the slots can be reused");
         }
         assert!(
-            counts.iter().all(|&run| run <= 5),
-            "verifier chunk counts: {counts:?}"
+            counts.iter().all(|&run| run <= SEGMENT),
+            "verifier chunk counts {counts:?} pass the {SEGMENT}-chunk segment"
         );
     }
 
