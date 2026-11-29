@@ -32,11 +32,6 @@ TOKENIZER = tokenizer(
     ],
 )
 
-MODELS = [
-    model("hy4-preview", template = HY, tokenizer = TOKENIZER, drafters = ["mtp"], arch = "hy_v4", layers = 78, vocab = 120832),
-    model("hy4-mini", mini = True, template = HY, tokenizer = TOKENIZER, arch = "hy_v4", layers = 6, vocab = 120832),
-]
-
 BF = dtype.bf16
 U4 = dtype.u4g64
 U2 = dtype.u2g64
@@ -47,18 +42,40 @@ U2 = dtype.u2g64
 # no tcgen05 GEMMs); the tables, gates and latent up-projection bf16.
 MX8 = dtype.mxfp8a8g32
 
-DEPLOYMENTS = [
-    deployment("hy4-preview", weights = MX8, kv = BF),
-    deployment("hy4-preview", weights = [MX8, MX8, MX8], kv = BF, drafter = "mtp"),
-    deployment("hy4-preview", weights = [U4, U2], kv = BF),
-    deployment("hy4-preview", weights = [U4, U2, U4], kv = BF, drafter = "mtp"),
-    deployment("hy4-preview", weights = BF, kv = BF),
-    deployment("hy4-mini", weights = BF, kv = BF),
-    deployment("hy4-mini", weights = [U4, U4], kv = BF),
-    # The latent rows as vLLM's standard fp8 rows, read by B200's sparse pass.
-    deployment("hy4-preview", weights = [U4, U2], kv = dtype.e4m3),
-    deployment("hy4-mini", weights = BF, kv = dtype.e4m3),
-    deployment("hy4-mini", weights = MX8, kv = BF),
+MODELS = [
+    model(
+        "hy4-preview",
+        template = HY,
+        tokenizer = TOKENIZER,
+        drafters = ["mtp"],
+        arch = "hy_v4",
+        layers = 78,
+        vocab = 120832,
+        schema = [
+            schema(weights = MX8, kv = BF),
+            schema(weights = [MX8, MX8, MX8], kv = BF, drafter = "mtp"),
+            schema(weights = [U4, U2], kv = BF),
+            schema(weights = [U4, U2, U4], kv = BF, drafter = "mtp"),
+            schema(weights = BF, kv = BF),
+            # The latent rows as vLLM's standard fp8 rows, read by B200's sparse pass.
+            schema(weights = [U4, U2], kv = dtype.e4m3),
+        ],
+    ),
+    model(
+        "hy4-mini",
+        mini = True,
+        template = HY,
+        tokenizer = TOKENIZER,
+        arch = "hy_v4",
+        layers = 6,
+        vocab = 120832,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = [U4, U4], kv = BF),
+            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = MX8, kv = BF),
+        ],
+    ),
 ]
 
 # The weights of Hy4-preview: gated latent attention with a sink per head

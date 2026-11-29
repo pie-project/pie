@@ -15,11 +15,6 @@ MODELS = [
     model("minimax-h3-mini", mini = True, template = CHATML, tokenizer = TOKENIZER, arch = "minimax_h3", layers = 3, vocab = 0),
 ]
 
-DEPLOYMENTS = [
-    deployment("minimax-h3-fl2va", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("minimax-h3-mini", weights = dtype.bf16, kv = dtype.bf16),
-]
-
 # The weights of MiniMax H3: the denoiser's patch projections, timestep
 # embedder, caption refiner, blocks (each with an adaLN projection per
 # modality) and output heads; and the text encoder the full model carries.

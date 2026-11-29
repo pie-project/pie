@@ -11,12 +11,6 @@ ATEM = template("atem_open")
 
 TOKENIZER = tokenizer(markers = [["<|eot|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>"]])
 
-MODELS = [
-    model("muse-spark-open", template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 62, vocab = 202048),
-    model("muse-spark-open-mini-l8", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 8, vocab = 202048),
-    model("muse-spark-open-mini-l4", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 4, vocab = 202048),
-]
-
 NVFP4 = [dtype.bf16, dtype.nvfp4]
 
 NVFP4_A4 = [dtype.bf16, dtype.nvfp4a4]
@@ -24,22 +18,28 @@ NVFP4_A4 = [dtype.bf16, dtype.nvfp4a4]
 MXFP4 = [dtype.bf16, dtype.mxfp4]
 
 # An NVFP4 checkpoint identifies as NVFP4 activations, as vLLM serves it.
-DEPLOYMENTS = [
-    deployment("muse-spark-open", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("muse-spark-open", weights = NVFP4_A4, kv = dtype.bf16),
-    deployment("muse-spark-open-mini-l8", weights = NVFP4_A4, kv = dtype.bf16),
-    deployment("muse-spark-open", weights = NVFP4, kv = dtype.bf16),
-    deployment("muse-spark-open-mini-l8", weights = NVFP4, kv = dtype.bf16),
-    deployment("muse-spark-open", weights = MXFP4, kv = dtype.bf16),
-    deployment("muse-spark-open-mini-l4", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("muse-spark-open-mini-l4", weights = MXFP4, kv = dtype.bf16),
-    # A miniature quantized by mlx under the release's names (affine 4-bit in
-    # 64-wide groups): the embedding, every projection and every layer's
-    # experts; the head, norms, gates and router as released.
-    deployment("muse-spark-open-mini-l4", weights = dtype.u4g64, kv = dtype.bf16),
-    # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
-    deployment("muse-spark-open", weights = NVFP4_A4, kv = dtype.e4m3),
-    deployment("muse-spark-open-mini-l8", weights = NVFP4_A4, kv = dtype.e4m3),
+MODELS = [
+    model("muse-spark-open", template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 62, vocab = 202048, schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        schema(weights = NVFP4_A4, kv = dtype.bf16),
+        schema(weights = NVFP4, kv = dtype.bf16),
+        schema(weights = MXFP4, kv = dtype.bf16),
+        # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
+        schema(weights = NVFP4_A4, kv = dtype.e4m3),
+    ]),
+    model("muse-spark-open-mini-l8", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 8, vocab = 202048, schema = [
+        schema(weights = NVFP4_A4, kv = dtype.bf16),
+        schema(weights = NVFP4, kv = dtype.bf16),
+        schema(weights = NVFP4_A4, kv = dtype.e4m3),
+    ]),
+    model("muse-spark-open-mini-l4", mini = True, template = ATEM, tokenizer = TOKENIZER, arch = "muse_spark", layers = 4, vocab = 202048, schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        schema(weights = MXFP4, kv = dtype.bf16),
+        # A miniature quantized by mlx under the release's names (affine 4-bit in
+        # 64-wide groups): the embedding, every projection and every layer's
+        # experts; the head, norms, gates and router as released.
+        schema(weights = dtype.u4g64, kv = dtype.bf16),
+    ]),
 ]
 
 # Muse Spark Open: gated attention (sliding windows, a full NoPE layer every

@@ -13,12 +13,18 @@ TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|audio_start|>", "<|audio_pad|>",
 CUTS = "inferred"
 
 MODELS = [
-    model("qwen3-asr-0.6b", template = CHATML, tokenizer = TOKENIZER, arch = "qwen3_asr", layers = 28, vocab = 151936),
-]
-
-DEPLOYMENTS = [
-    deployment("qwen3-asr-0.6b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-asr-0.6b", weights = dtype.u8g64, kv = dtype.bf16),
+    model(
+        "qwen3-asr-0.6b",
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_asr",
+        layers = 28,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
 ]
 
 # The weights of Qwen3-ASR: three strided convolutions over the log-mel,

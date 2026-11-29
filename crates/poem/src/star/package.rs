@@ -114,7 +114,7 @@ impl Package {
         hasher.finalize().to_hex().to_string()
     }
 
-    /// What the package states of itself in its `MODELS` and `DEPLOYMENTS`.
+    /// What the package states of itself in its `MODELS` (and `PUBLISHED`).
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.manifest

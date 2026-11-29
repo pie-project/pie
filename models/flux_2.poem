@@ -11,16 +11,20 @@ NO_THINKING = template("chatml", thinking = True, generation_suffix = "<think>\n
 TOKENIZER = tokenizer(markers = [QWEN_STOP])
 
 MODELS = [
-    model("flux2-klein-4b", template = NO_THINKING, tokenizer = TOKENIZER, arch = "flux_2", layers = 27, vocab = 151936),
+    model(
+        "flux2-klein-4b",
+        template = NO_THINKING,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 27,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
     model("flux2-mini", mini = True, template = NO_THINKING, tokenizer = TOKENIZER, arch = "flux_2", layers = 4, vocab = 0),
     model("flux2-mini-gqa", mini = True, template = NO_THINKING, tokenizer = TOKENIZER, arch = "flux_2", layers = 4, vocab = 0),
-]
-
-DEPLOYMENTS = [
-    deployment("flux2-klein-4b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("flux2-klein-4b", weights = dtype.u4g64, kv = dtype.bf16),
-    deployment("flux2-mini", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("flux2-mini-gqa", weights = dtype.bf16, kv = dtype.bf16),
 ]
 
 # The weights of FLUX.2: double-stream blocks over text and image, then

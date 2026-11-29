@@ -30,32 +30,243 @@ def qwen(id, layers, vocab = 248320, template = CHATML, tokenizer = TOKENIZER, *
     return model(id, template = template, tokenizer = tokenizer, arch = "qwen3_5", layers = layers, vocab = vocab, **kwargs)
 
 def fixture(id, **kwargs):
-    return model(id, mini = True, template = CHATML, tokenizer = TOKENIZER, **kwargs)
+    return model(id, mini = True, template = CHATML, tokenizer = TOKENIZER, schema = [], **kwargs)
+
+U4 = dtype.u4g64
+BF = dtype.bf16
+U8 = dtype.u8g64
+F8 = dtype.e4m3tile128a8
+MODELOPT = [BF, dtype.nvfp4, F8]
+MODELOPT_A4 = [BF, dtype.nvfp4a4, F8]
 
 MODELS = [
-    qwen("qwen36-27b", parts = ["vision"], drafters = ["mtp", "dflash"], layers = 64),
-    qwen("qwen38-27b", template = CHATML_QWEN38, tokenizer = TOKENIZER_38, parts = ["vision"], drafters = ["mtp", "dflash2", "dspark"], layers = 64),
-    qwen("qwen35-d0.8b", parts = ["vision"], drafters = ["mtp", "eagle"], layers = 24),
-    qwen("qwen35-d2b", layers = 24),
+    qwen(
+        "qwen36-27b",
+        parts = ["vision"],
+        drafters = ["mtp", "dflash"],
+        layers = 64,
+        schema = [
+            schema(weights = U4, kv = BF, drafter = "mtp"),
+            schema(weights = U4, kv = BF, drafter = "dflash"),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF, drafter = "mtp"),
+            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV); the GDN
+            # states stay bf16.
+            schema(weights = U4, kv = dtype.e4m3),
+            schema(weights = BF, kv = dtype.e4m3),
+            # nvidia/Qwen3.6-*-NVFP4 as modelopt exports them and vLLM serves them:
+            # experts, MLP and head NVFP4 against bf16 rows, attention and GDN
+            # projections e4m3 under one scale, keys and values e4m3 (or bf16).
+            schema(weights = MODELOPT, kv = dtype.e4m3),
+            schema(weights = MODELOPT, kv = BF),
+            schema(weights = U4, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+        ],
+    ),
+    qwen(
+        "qwen38-27b",
+        template = CHATML_QWEN38,
+        tokenizer = TOKENIZER_38,
+        parts = ["vision"],
+        drafters = ["mtp", "dflash2", "dspark"],
+        layers = 64,
+        schema = [
+            schema(weights = BF, kv = BF, drafter = "mtp"),
+            schema(weights = U4, kv = BF, drafter = "dflash2"),
+            schema(weights = U4, kv = BF, drafter = "dspark"),
+            schema(weights = U4, kv = BF, drafter = "mtp"),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = dtype.e4m3),
+            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = U4, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+        ],
+    ),
+    qwen(
+        "qwen35-d0.8b",
+        parts = ["vision"],
+        drafters = ["mtp", "eagle"],
+        layers = 24,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = BF, kv = BF, drafter = "eagle"),
+            schema(weights = BF, kv = BF, drafter = "mtp"),
+            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+            schema(weights = BF, kv = BF),
+            schema(weights = BF, kv = BF, drafter = "eagle", parts = ["vision"]),
+            schema(weights = U4, kv = BF, parts = ["vision"]),
+            schema(weights = U8, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF, parts = ["vision"]),
+        ],
+    ),
+    qwen("qwen35-d2b", layers = 24, schema = [schema(weights = U4, kv = BF)]),
     qwen("qwen35-d3b", layers = 24, vocab = 151936),
-    qwen("qwen35-d4b", parts = ["vision"], drafters = ["mtp"], layers = 32),
+    qwen(
+        "qwen35-d4b",
+        parts = ["vision"],
+        drafters = ["mtp"],
+        layers = 32,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF, drafter = "mtp"),
+            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+            schema(weights = BF, kv = BF),
+        ],
+    ),
     qwen("qwen35-a3b", layers = 40),
-    qwen("qwen35-d9b", parts = ["vision"], drafters = ["mtp", "dflash"], layers = 32),
-    qwen("qwen36-35b-a3b", drafters = ["mtp", "dflash", "dflash2"], layers = 40),
-    qwen("qwen35-397b-a17b", parts = ["vision"], layers = 60),
-    qwen("qwen35-122b-a10b", layers = 48),
-    qwen("qwen35-122b-a10b-mini", mini = True, layers = 8),
-    qwen("qwen3-next-80b-a3b", template = CHATML_NEXT, layers = 48, vocab = 151936),
-    qwen("qwen3-next-80b-a3b-mini", mini = True, template = CHATML_NEXT, layers = 8, vocab = 151936),
-    qwen("ornith15-397b", template = CHATML_INTERLEAVED, parts = ["vision"], layers = 60),
-    qwen("ornith15-397b-mini", mini = True, template = CHATML_INTERLEAVED, layers = 5),
-    qwen("qwen38-max", template = CHATML_INTERLEAVED, tokenizer = TOKENIZER_38, layers = 92),
-    qwen("qwen38-max-mini", mini = True, template = CHATML_INTERLEAVED, tokenizer = TOKENIZER_38, layers = 5),
-    qwen("qwen35-tiny", mini = True, layers = 4),
-    qwen("qwen36-35b-a3b-mini", mini = True, layers = 5),
-    qwen("qwen36-35b-a3b-mini64", mini = True, layers = 5),
-    qwen("qwen36-27b-mini", mini = True, layers = 8),
-    qwen("qwen38-27b-mini", mini = True, template = CHATML_QWEN38, tokenizer = TOKENIZER_38, layers = 8),
+    qwen(
+        "qwen35-d9b",
+        parts = ["vision"],
+        drafters = ["mtp", "dflash"],
+        layers = 32,
+        schema = [
+            schema(weights = U4, kv = BF, drafter = "dflash"),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF, drafter = "mtp"),
+            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+            schema(weights = BF, kv = BF),
+        ],
+    ),
+    qwen(
+        "qwen36-35b-a3b",
+        drafters = ["mtp", "dflash", "dflash2"],
+        layers = 40,
+        schema = [
+            schema(weights = U4, kv = BF, drafter = "dflash"),
+            schema(weights = U4, kv = BF, drafter = "dflash2"),
+            schema(weights = U4, kv = BF, drafter = "mtp"),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF),
+            # Qwen3.6-35B-A3B-FP8 as released: its projections and experts as stored
+            # (128-square blocks, activations e4m3 in 1x128), the rest bf16.
+            schema(weights = F8, kv = BF),
+            schema(weights = U4, kv = dtype.e4m3),
+            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = F8, kv = dtype.e4m3),
+            schema(weights = MODELOPT, kv = dtype.e4m3),
+            schema(weights = MODELOPT, kv = BF),
+            schema(weights = MODELOPT_A4, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "qwen35-397b-a17b",
+        parts = ["vision"],
+        layers = 60,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF),
+            schema(weights = F8, kv = BF),
+            schema(weights = U4, kv = BF, parts = ["vision"]),
+        ],
+    ),
+    qwen(
+        "qwen35-122b-a10b",
+        layers = 48,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = F8, kv = BF),
+            schema(weights = U4, kv = BF),
+        ],
+    ),
+    qwen(
+        "qwen35-122b-a10b-mini",
+        mini = True,
+        layers = 8,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = F8, kv = BF),
+        ],
+    ),
+    qwen(
+        "qwen3-next-80b-a3b",
+        template = CHATML_NEXT,
+        layers = 48,
+        vocab = 151936,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = BF),
+            # Qwen3-Next-80B-A3B-FP8 as released (one B200 holds it): projections
+            # and experts as stored, 128-square blocks against e4m3 activations.
+            schema(weights = F8, kv = BF),
+            schema(weights = F8, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "qwen3-next-80b-a3b-mini",
+        mini = True,
+        template = CHATML_NEXT,
+        layers = 8,
+        vocab = 151936,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = F8, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "ornith15-397b",
+        template = CHATML_INTERLEAVED,
+        parts = ["vision"],
+        layers = 60,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = U4, kv = BF, parts = ["vision"]),
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "ornith15-397b-mini",
+        mini = True,
+        template = CHATML_INTERLEAVED,
+        layers = 5,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "qwen38-max",
+        template = CHATML_INTERLEAVED,
+        tokenizer = TOKENIZER_38,
+        layers = 92,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = dtype.e4m3),
+        ],
+    ),
+    qwen(
+        "qwen38-max-mini",
+        mini = True,
+        template = CHATML_INTERLEAVED,
+        tokenizer = TOKENIZER_38,
+        layers = 5,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = dtype.e4m3),
+        ],
+    ),
+    qwen("qwen35-tiny", mini = True, layers = 4, schema = [schema(weights = U4, kv = BF)]),
+    qwen(
+        "qwen36-35b-a3b-mini",
+        mini = True,
+        layers = 5,
+        schema = [
+            schema(weights = U4, kv = BF),
+            schema(weights = MODELOPT, kv = dtype.e4m3),
+            schema(weights = MODELOPT, kv = BF),
+            schema(weights = MODELOPT_A4, kv = dtype.e4m3),
+        ],
+    ),
+    qwen("qwen36-35b-a3b-mini64", mini = True, layers = 5, schema = [schema(weights = U4, kv = BF)]),
+    qwen("qwen36-27b-mini", mini = True, layers = 8, schema = [schema(weights = U4, kv = BF)]),
+    qwen("qwen38-27b-mini", mini = True, template = CHATML_QWEN38, tokenizer = TOKENIZER_38, layers = 8, schema = [schema(weights = U4, kv = BF)]),
     fixture("qwen36-27b-bonsai"),
     # Served end to end (`scripts/tiny_qwen3_moe.py`): an inferlet reads its depth and vocabulary.
     fixture("qwen3-a3b-micro", layers = 4, vocab = 2048),
@@ -67,118 +278,6 @@ MODELS = [
     fixture("qwen3-micro-text-hd256"),
     fixture("qwen3-micro-text-hd256-rotated"),
     fixture("qwen35-pico"),
-]
-
-U4 = dtype.u4g64
-BF = dtype.bf16
-U8 = dtype.u8g64
-F8 = dtype.e4m3tile128a8
-MODELOPT = [BF, dtype.nvfp4, F8]
-MODELOPT_A4 = [BF, dtype.nvfp4a4, F8]
-
-DEPLOYMENTS = [
-    deployment("qwen35-397b-a17b", weights = U4, kv = BF),
-    deployment("qwen35-397b-a17b", weights = BF, kv = BF),
-    deployment("qwen35-397b-a17b", weights = F8, kv = BF),
-    deployment("qwen35-397b-a17b", weights = U4, kv = BF, parts = ["vision"]),
-    deployment("qwen35-122b-a10b", weights = BF, kv = BF),
-    deployment("qwen35-122b-a10b", weights = F8, kv = BF),
-    deployment("qwen35-122b-a10b", weights = U4, kv = BF),
-    deployment("qwen35-122b-a10b-mini", weights = BF, kv = BF),
-    deployment("qwen35-122b-a10b-mini", weights = F8, kv = BF),
-    deployment("qwen3-next-80b-a3b", weights = BF, kv = BF),
-    deployment("qwen3-next-80b-a3b", weights = U4, kv = BF),
-    # Qwen3-Next-80B-A3B-FP8 as released (one B200 holds it): projections
-    # and experts as stored, 128-square blocks against e4m3 activations.
-    deployment("qwen3-next-80b-a3b", weights = F8, kv = BF),
-    deployment("qwen3-next-80b-a3b", weights = F8, kv = dtype.e4m3),
-    deployment("qwen3-next-80b-a3b-mini", weights = BF, kv = BF),
-    deployment("qwen3-next-80b-a3b-mini", weights = F8, kv = dtype.e4m3),
-    deployment("qwen36-27b", weights = U4, kv = BF, drafter = "mtp"),
-    deployment("qwen36-27b", weights = U4, kv = BF, drafter = "dflash"),
-    deployment("qwen36-27b", weights = U4, kv = BF),
-    deployment("qwen35-tiny", weights = U4, kv = BF),
-    deployment("qwen35-d0.8b", weights = U4, kv = BF),
-    deployment("qwen35-d2b", weights = U4, kv = BF),
-    deployment("qwen35-d4b", weights = U4, kv = BF),
-    deployment("qwen35-d4b", weights = BF, kv = BF, parts = ["vision"]),
-    deployment("qwen35-d9b", weights = U4, kv = BF, drafter = "dflash"),
-    deployment("qwen35-d9b", weights = U4, kv = BF),
-    deployment("qwen35-d9b", weights = BF, kv = BF, parts = ["vision"]),
-    deployment("qwen36-35b-a3b", weights = U4, kv = BF, drafter = "dflash"),
-    deployment("qwen36-35b-a3b", weights = U4, kv = BF, drafter = "dflash2"),
-    deployment("qwen36-35b-a3b", weights = U4, kv = BF, drafter = "mtp"),
-    deployment("qwen36-35b-a3b", weights = U4, kv = BF),
-    deployment("qwen36-35b-a3b-mini", weights = U4, kv = BF),
-    deployment("qwen36-35b-a3b-mini64", weights = U4, kv = BF),
-    deployment("qwen36-27b-mini", weights = U4, kv = BF),
-    deployment("qwen38-27b-mini", weights = U4, kv = BF),
-    deployment("ornith15-397b", weights = U4, kv = BF),
-    deployment("ornith15-397b", weights = U4, kv = BF, parts = ["vision"]),
-    deployment("ornith15-397b", weights = BF, kv = BF),
-    deployment("ornith15-397b-mini", weights = BF, kv = BF),
-    deployment("ornith15-397b-mini", weights = U4, kv = BF),
-    deployment("qwen38-max", weights = U4, kv = BF),
-    deployment("qwen38-max", weights = BF, kv = BF),
-    deployment("qwen38-max-mini", weights = BF, kv = BF),
-    deployment("qwen38-max-mini", weights = U4, kv = BF),
-    deployment("qwen36-27b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("qwen38-27b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("qwen38-27b", weights = U4, kv = BF, drafter = "dflash2"),
-    deployment("qwen38-27b", weights = U4, kv = BF, drafter = "dspark"),
-    deployment("qwen38-27b", weights = U4, kv = BF, drafter = "mtp"),
-    deployment("qwen38-27b", weights = U4, kv = BF),
-    deployment("qwen38-27b", weights = BF, kv = BF),
-    deployment("qwen35-a3b", weights = BF, kv = BF),
-    deployment("qwen36-35b-a3b", weights = BF, kv = BF),
-    # Qwen3.6-35B-A3B-FP8 as released: its projections and experts as stored
-    # (128-square blocks, activations e4m3 in 1x128), the rest bf16.
-    deployment("qwen36-35b-a3b", weights = F8, kv = BF),
-    # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV); the GDN
-    # states stay bf16.
-    deployment("qwen36-27b", weights = U4, kv = dtype.e4m3),
-    deployment("qwen36-27b", weights = BF, kv = dtype.e4m3),
-    deployment("qwen38-27b", weights = U4, kv = dtype.e4m3),
-    deployment("qwen38-27b", weights = BF, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b", weights = U4, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b", weights = BF, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b", weights = F8, kv = dtype.e4m3),
-    deployment("qwen35-d0.8b", weights = BF, kv = dtype.e4m3),
-    deployment("ornith15-397b", weights = U4, kv = dtype.e4m3),
-    deployment("ornith15-397b-mini", weights = BF, kv = dtype.e4m3),
-    deployment("qwen38-max", weights = U4, kv = dtype.e4m3),
-    deployment("qwen38-max-mini", weights = BF, kv = dtype.e4m3),
-    # nvidia/Qwen3.6-*-NVFP4 as modelopt exports them and vLLM serves them:
-    # experts, MLP and head NVFP4 against bf16 rows, attention and GDN
-    # projections e4m3 under one scale, keys and values e4m3; or the experts
-    # against NVFP4 rows.
-    deployment("qwen36-35b-a3b", weights = MODELOPT, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b", weights = MODELOPT, kv = BF),
-    deployment("qwen36-35b-a3b", weights = MODELOPT_A4, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b-mini", weights = MODELOPT, kv = dtype.e4m3),
-    deployment("qwen36-35b-a3b-mini", weights = MODELOPT, kv = BF),
-    deployment("qwen36-35b-a3b-mini", weights = MODELOPT_A4, kv = dtype.e4m3),
-    deployment("qwen36-27b", weights = MODELOPT, kv = dtype.e4m3),
-    deployment("qwen36-27b", weights = MODELOPT, kv = BF),
-    deployment("qwen35-d3b", weights = BF, kv = BF),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF, drafter = "eagle"),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF),
-    deployment("qwen35-d4b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("qwen35-d4b", weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-    deployment("qwen35-d4b", weights = BF, kv = BF),
-    deployment("qwen35-d9b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("qwen35-d9b", weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-    deployment("qwen35-d9b", weights = BF, kv = BF),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF, drafter = "eagle", parts = ["vision"]),
-    deployment("qwen36-27b", weights = U4, kv = BF, parts = ["vision"]),
-    deployment("qwen36-27b", weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-    deployment("qwen38-27b", weights = U4, kv = BF, parts = ["vision"]),
-    deployment("qwen38-27b", weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-    deployment("qwen35-d0.8b", weights = U4, kv = BF, parts = ["vision"]),
-    deployment("qwen35-d0.8b", weights = U8, kv = BF, parts = ["vision"]),
-    deployment("qwen35-d0.8b", weights = BF, kv = BF, parts = ["vision"]),
 ]
 
 # The drafters published apart from the models they draft for.

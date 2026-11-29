@@ -15,13 +15,19 @@ TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<tts_pad>", "<tts_text_bos>", "<tt
 CUTS = "inferred"
 
 MODELS = [
-    model("qwen3-tts-0.6b", template = CHATML, tokenizer = TOKENIZER, arch = "qwen3_tts", layers = 28, vocab = 151936),
-]
-
-DEPLOYMENTS = [
-    deployment("qwen3-tts-0.6b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-tts-0.6b", weights = dtype.u8g64, kv = dtype.bf16),
-    deployment("qwen3-tts-0.6b", weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
+    model(
+        "qwen3-tts-0.6b",
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_tts",
+        layers = 28,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
+        ],
+    ),
 ]
 
 # The weights of Qwen3-TTS: the talker (a dense Qwen3 over projected text and

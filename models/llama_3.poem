@@ -14,28 +14,28 @@ TOKENIZER = tokenizer(markers = [["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"]
 def llama(id, layers, mini = False, **kwargs):
     return model(id, mini = mini, template = LLAMA, tokenizer = TOKENIZER, arch = "llama", layers = layers, vocab = 128256, **kwargs)
 
-MODELS = [
-    llama("llama31-8b", layers = 32, drafters = ["mtp"]),
-    llama("llama33-70b", layers = 80),
-    llama("llama33-70b-mini-l4", layers = 4, mini = True),
-]
-
 BF, U4, F8, NV4W, E4M3 = dtype.bf16, dtype.u4g64, dtype.e4m3tile128a8, dtype.nvfp4, dtype.e4m3
 
-DEPLOYMENTS = [
-    deployment("llama31-8b", weights = BF, kv = BF, drafter = "mtp"),
-    deployment("llama31-8b", weights = BF, kv = BF),
-    deployment("llama31-8b", weights = BF, kv = E4M3),
-    deployment("llama31-8b", weights = F8, kv = E4M3),
-    deployment("llama31-8b", weights = F8, kv = BF),
-    deployment("llama31-8b", weights = NV4W, kv = E4M3),
-    deployment("llama31-8b", weights = U4, kv = BF),
-    deployment("llama33-70b", weights = BF, kv = BF),
-    deployment("llama33-70b", weights = F8, kv = E4M3),
-    deployment("llama33-70b", weights = NV4W, kv = E4M3),
-    deployment("llama33-70b", weights = U4, kv = BF),
-    deployment("llama33-70b-mini-l4", weights = BF, kv = BF),
-    deployment("llama33-70b-mini-l4", weights = F8, kv = E4M3),
+MODELS = [
+    llama("llama31-8b", layers = 32, drafters = ["mtp"], schema = [
+        schema(weights = BF, kv = BF, drafter = "mtp"),
+        schema(weights = BF, kv = BF),
+        schema(weights = BF, kv = E4M3),
+        schema(weights = F8, kv = E4M3),
+        schema(weights = F8, kv = BF),
+        schema(weights = NV4W, kv = E4M3),
+        schema(weights = U4, kv = BF),
+    ]),
+    llama("llama33-70b", layers = 80, schema = [
+        schema(weights = BF, kv = BF),
+        schema(weights = F8, kv = E4M3),
+        schema(weights = NV4W, kv = E4M3),
+        schema(weights = U4, kv = BF),
+    ]),
+    llama("llama33-70b-mini-l4", layers = 4, mini = True, schema = [
+        schema(weights = BF, kv = BF),
+        schema(weights = F8, kv = E4M3),
+    ]),
 ]
 
 def dims(hidden, layers, q_heads, inter):

@@ -14,39 +14,81 @@ STOP = ["<|im_end|>"]
 CHATML = template("chatml", thinking = True, tools = True, generation_suffix = "<think>\n", stop = STOP)
 TOKENIZER = tokenizer(markers = [STOP])
 
-MODELS = [
-    model("nemotron3-super", template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 88, vocab = 131072),
-    model("nemotron3-ultra", template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 108, vocab = 131072),
-    model("nemotron3-super-mini", mini = True, template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 9, vocab = 131072),
-    model("nemotron3-ultra-mini", mini = True, template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 9, vocab = 131072),
-    model("nemotron3-nano", template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 52, vocab = 131072),
-    model("nemotron3-nano-mini", mini = True, template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 6, vocab = 131072),
-]
-
 RELEASE = [dtype.bf16, dtype.nvfp4a4, dtype.e4m3tile128a8]
 
-DEPLOYMENTS = [
-    # Super's keys and values cached e4m3, as vLLM serves the export (its
-    # scales are one); the miniature also bf16. Ultra as released.
-    deployment("nemotron3-super", weights = RELEASE, kv = dtype.e4m3),
-    deployment("nemotron3-super-mini", weights = RELEASE, kv = dtype.e4m3),
-    deployment("nemotron3-super-mini", weights = RELEASE, kv = dtype.bf16),
-    deployment("nemotron3-ultra", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("nemotron3-ultra-mini", weights = dtype.bf16, kv = dtype.bf16),
-    # Ultra's miniature as mlx_lm.convert quantizes it (affine 4-bit in
-    # 64-wide groups): every projection, the routed experts, the embedding
-    # and the head; the router, the norms, the conv and the SSM parameters as
-    # the release keeps them.
-    deployment("nemotron3-ultra-mini", weights = dtype.u4g64, kv = dtype.bf16),
-    # Nano as released (bf16), and modelopt's NVFP4 export (attention and the
-    # Mamba-2 ahead of it bf16, the rest NVFP4 against bf16 activations: the
-    # experts' 1856 rows are no whole number of the 128-row blocks the
-    # NVFP4-activation product takes).
-    deployment("nemotron3-nano", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("nemotron3-nano", weights = dtype.bf16, kv = dtype.e4m3),
-    deployment("nemotron3-nano", weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.e4m3),
-    deployment("nemotron3-nano-mini", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("nemotron3-nano-mini", weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.e4m3),
+MODELS = [
+    model(
+        "nemotron3-super",
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "nemotron_h",
+        layers = 88,
+        vocab = 131072,
+        # Super's keys and values cached e4m3, as vLLM serves the export (its
+        # scales are one); the miniature also bf16. Ultra as released.
+        schema = [schema(weights = RELEASE, kv = dtype.e4m3)],
+    ),
+    model("nemotron3-ultra", template = CHATML, tokenizer = TOKENIZER, arch = "nemotron_h", layers = 108, vocab = 131072),
+    model(
+        "nemotron3-super-mini",
+        mini = True,
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "nemotron_h",
+        layers = 9,
+        vocab = 131072,
+        schema = [
+            schema(weights = RELEASE, kv = dtype.e4m3),
+            schema(weights = RELEASE, kv = dtype.bf16),
+        ],
+    ),
+    model(
+        "nemotron3-ultra-mini",
+        mini = True,
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "nemotron_h",
+        layers = 9,
+        vocab = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            # Ultra's miniature as mlx_lm.convert quantizes it (affine 4-bit in
+            # 64-wide groups): every projection, the routed experts, the embedding
+            # and the head; the router, the norms, the conv and the SSM parameters as
+            # the release keeps them.
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    model(
+        "nemotron3-nano",
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "nemotron_h",
+        layers = 52,
+        vocab = 131072,
+        # Nano as released (bf16), and modelopt's NVFP4 export (attention and the
+        # Mamba-2 ahead of it bf16, the rest NVFP4 against bf16 activations: the
+        # experts' 1856 rows are no whole number of the 128-row blocks the
+        # NVFP4-activation product takes).
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.e4m3),
+        ],
+    ),
+    model(
+        "nemotron3-nano-mini",
+        mini = True,
+        template = CHATML,
+        tokenizer = TOKENIZER,
+        arch = "nemotron_h",
+        layers = 6,
+        vocab = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.nvfp4, dtype.nvfp4], kv = dtype.e4m3),
+        ],
+    ),
 ]
 
 # The weights of Nemotron-3 Super, Ultra and Nano: per layer an RMS norm and

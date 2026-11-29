@@ -7,18 +7,6 @@ load("//lib/norm.poem", "rmsnorm_per_head_plus_one", "rmsnorm_plus_one")
 MINIMAX = template("minimax")
 TOKENIZER = tokenizer(markers = [["[e~[", "]~b]", "]~!b[", "]<]minimax[>[", "<mm:think>", "</mm:think>"]])
 
-def m3(id, **kwargs):
-    return model(id, template = MINIMAX, tokenizer = TOKENIZER, arch = "minimax_m3_vl", vocab = 200064, **kwargs)
-
-MODELS = [
-    m3("minimax-m3", layers = 60),
-    m3("minimax-m3-mini", mini = True, layers = 6),
-    # MiniMax-M3.1-Flash read out to bf16 (the ROCm and TPU rows): its own model, since it turns its
-    # rope at 1e7 where M3 turns at 5e6 (its MXFP8 + NVFP4 rows stay with M3's, at 1e7 there)
-    m3("minimax-m31-flash", layers = 60),
-    m3("minimax-m31-flash-mini", mini = True, layers = 6),
-]
-
 BF = dtype.bf16
 U4 = dtype.u4g64
 
@@ -27,18 +15,36 @@ U4 = dtype.u4g64
 # blocks (W8A8; W8A16 where there are no tcgen05 GEMMs).
 MX8 = dtype.mxfp8a8g32
 
-DEPLOYMENTS = [
-    deployment("minimax-m3", weights = MX8, kv = BF),
-    # MiniMax-M3.1-Flash: MXFP8 projections, compressed-tensors NVFP4 experts
-    deployment("minimax-m3", weights = [MX8, dtype.nvfp4a4], kv = BF),
-    deployment("minimax-m3", weights = U4, kv = BF),
-    deployment("minimax-m3", weights = BF, kv = BF),
-    deployment("minimax-m3-mini", weights = BF, kv = BF),
-    deployment("minimax-m3-mini", weights = U4, kv = BF),
-    deployment("minimax-m3-mini", weights = MX8, kv = BF),
-    deployment("minimax-m3-mini", weights = [MX8, dtype.nvfp4a4], kv = BF),
-    deployment("minimax-m31-flash", weights = BF, kv = BF),
-    deployment("minimax-m31-flash-mini", weights = BF, kv = BF),
+def m3(id, **kwargs):
+    return model(id, template = MINIMAX, tokenizer = TOKENIZER, arch = "minimax_m3_vl", vocab = 200064, **kwargs)
+
+MODELS = [
+    m3(
+        "minimax-m3",
+        layers = 60,
+        schema = [
+            schema(weights = MX8, kv = BF),
+            # MiniMax-M3.1-Flash: MXFP8 projections, compressed-tensors NVFP4 experts
+            schema(weights = [MX8, dtype.nvfp4a4], kv = BF),
+            schema(weights = U4, kv = BF),
+            schema(weights = BF, kv = BF),
+        ],
+    ),
+    m3(
+        "minimax-m3-mini",
+        mini = True,
+        layers = 6,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = U4, kv = BF),
+            schema(weights = MX8, kv = BF),
+            schema(weights = [MX8, dtype.nvfp4a4], kv = BF),
+        ],
+    ),
+    # MiniMax-M3.1-Flash read out to bf16 (the ROCm and TPU rows): its own model, since it turns its
+    # rope at 1e7 where M3 turns at 5e6 (its MXFP8 + NVFP4 rows stay with M3's, at 1e7 there)
+    m3("minimax-m31-flash", layers = 60),
+    m3("minimax-m31-flash-mini", mini = True, layers = 6),
 ]
 
 # The weights of MiniMax-M3's language model: GQA with plus-one q/k norms and

@@ -19,8 +19,30 @@ CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
 CODER = template("qwen3_coder")
 TOKENIZER = tokenizer(markers = [QWEN_STOP, ["<|im_start|>"]])
 
+BF = dtype.bf16
+U4 = dtype.u4g64
+F8 = dtype.e4m3tile128a8
+NV4 = dtype.nvfp4a4
+NV4W = dtype.nvfp4
+
+def schemas(mini = False):
+    """A model's serving schemas: as released, Qwen's FP8, quantized to u4 at
+    import, and modelopt's NVFP4 (projections against bf16 activations, experts
+    against NVFP4 ones, or bf16 where no GEMM quantizes them)."""
+    out = [
+        schema(weights = BF, kv = BF),
+        schema(weights = F8, kv = BF),
+        schema(weights = F8, kv = dtype.e4m3),
+        schema(weights = [NV4W, NV4], kv = BF),
+        schema(weights = [NV4W, NV4], kv = dtype.e4m3),
+        schema(weights = [NV4W, NV4W], kv = BF),
+    ]
+    if not mini:
+        out.append(schema(weights = U4, kv = BF))
+    return out
+
 def qwen3(id, layers, mini = False, spoken = CHATML):
-    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "qwen3_moe", layers = layers, vocab = 151936)
+    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "qwen3_moe", layers = layers, vocab = 151936, schema = schemas(mini = mini))
 
 MODELS = [
     qwen3("qwen3-30b-a3b", layers = 48),
@@ -33,40 +55,6 @@ MODELS = [
     qwen3("qwen3-coder-480b-a35b-mini", layers = 4, mini = True, spoken = CODER),
     qwen3("qwen3-coder-30b-a3b", layers = 48, spoken = CODER),
 ]
-
-BF = dtype.bf16
-U4 = dtype.u4g64
-F8 = dtype.e4m3tile128a8
-NV4 = dtype.nvfp4a4
-NV4W = dtype.nvfp4
-
-def rows(id, mini = False):
-    """A model's rows: as released, Qwen's FP8, quantized to u4 at import,
-    and modelopt's NVFP4 (projections against bf16 activations, experts
-    against NVFP4 ones, or bf16 where no GEMM quantizes them)."""
-    out = [
-        deployment(id, weights = BF, kv = BF),
-        deployment(id, weights = F8, kv = BF),
-        deployment(id, weights = F8, kv = dtype.e4m3),
-        deployment(id, weights = [NV4W, NV4], kv = BF),
-        deployment(id, weights = [NV4W, NV4], kv = dtype.e4m3),
-        deployment(id, weights = [NV4W, NV4W], kv = BF),
-    ]
-    if not mini:
-        out.append(deployment(id, weights = U4, kv = BF))
-    return out
-
-DEPLOYMENTS = (
-    rows("qwen3-30b-a3b") +
-    rows("qwen3-30b-a3b-2507") +
-    rows("qwen3-30b-a3b-mini", mini = True) +
-    rows("qwen3-235b-a22b") +
-    rows("qwen3-235b-a22b-2507") +
-    rows("qwen3-235b-a22b-2507-mini", mini = True) +
-    rows("qwen3-coder-480b-a35b") +
-    rows("qwen3-coder-480b-a35b-mini", mini = True) +
-    rows("qwen3-coder-30b-a3b")
-)
 
 # The weights of Qwen 3 MoE: per layer an RMS norm, the q, k and v
 # projections with per-head q and k norms, the output projection, an RMS

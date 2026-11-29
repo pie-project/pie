@@ -10,14 +10,6 @@ TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>", "<think>", "</t
 def mimo(id, layers, **kwargs):
     return model(id, template = MIMO, tokenizer = TOKENIZER, arch = "mimo_v2", layers = layers, vocab = 152576, **kwargs)
 
-MODELS = [
-    mimo("mimo26-flash", 48),
-    mimo("mimo26-flash-mini", 6, mini = True),
-    mimo("mimo26-flash-l6", 6, mini = True),
-    mimo("mimo26-pro", 70),
-    mimo("mimo26-pro-mini", 4, mini = True),
-]
-
 BF = dtype.bf16
 FP4 = dtype.mxfp4
 
@@ -25,19 +17,29 @@ FP4 = dtype.mxfp4
 # against e4m3 in 1x128 blocks, its MXFP4 experts likewise.
 W8A8 = [dtype.e4m3g128a8, dtype.mxfp4a8]
 
-DEPLOYMENTS = [
-    deployment("mimo26-flash", weights = [BF, FP4], kv = BF),
-    deployment("mimo26-flash", weights = W8A8, kv = BF),
-    deployment("mimo26-flash-mini", weights = W8A8, kv = BF),
-    deployment("mimo26-flash-mini", weights = [BF, FP4], kv = BF),
-    deployment("mimo26-flash-mini", weights = [BF, dtype.mxfp4a8], kv = BF),
-    deployment("mimo26-flash-l6", weights = [BF, FP4], kv = BF),
-    deployment("mimo26-flash-l6", weights = W8A8, kv = BF),
-    deployment("mimo26-flash-l6", weights = [BF, dtype.mxfp4a8], kv = BF),
-    deployment("mimo26-pro", weights = [BF, FP4], kv = BF),
-    deployment("mimo26-pro", weights = W8A8, kv = BF),
-    deployment("mimo26-pro-mini", weights = [BF, FP4], kv = BF),
-    deployment("mimo26-pro-mini", weights = W8A8, kv = BF),
+MODELS = [
+    mimo("mimo26-flash", 48, schema = [
+        schema(weights = [BF, FP4], kv = BF),
+        schema(weights = W8A8, kv = BF),
+    ]),
+    mimo("mimo26-flash-mini", 6, mini = True, schema = [
+        schema(weights = W8A8, kv = BF),
+        schema(weights = [BF, FP4], kv = BF),
+        schema(weights = [BF, dtype.mxfp4a8], kv = BF),
+    ]),
+    mimo("mimo26-flash-l6", 6, mini = True, schema = [
+        schema(weights = [BF, FP4], kv = BF),
+        schema(weights = W8A8, kv = BF),
+        schema(weights = [BF, dtype.mxfp4a8], kv = BF),
+    ]),
+    mimo("mimo26-pro", 70, schema = [
+        schema(weights = [BF, FP4], kv = BF),
+        schema(weights = W8A8, kv = BF),
+    ]),
+    mimo("mimo26-pro-mini", 4, mini = True, schema = [
+        schema(weights = [BF, FP4], kv = BF),
+        schema(weights = W8A8, kv = BF),
+    ]),
 ]
 
 # The weights of MiMo-V2.6: GQA, full on a few layers and windowed (128,

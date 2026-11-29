@@ -19,52 +19,50 @@ TOKENIZER = tokenizer(markers = [QWEN_STOP])
 def qwen3(id, layers, vocab = 151936, **kwargs):
     return model(id, template = CHATML, tokenizer = TOKENIZER, arch = "qwen3", layers = layers, vocab = vocab, **kwargs)
 
+F8 = dtype.e4m3tile128a8
+
 MODELS = [
-    qwen3("qwen3-0.6b", layers = 28),
+    qwen3("qwen3-0.6b", layers = 28, schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
+        schema(weights = dtype.bf16, kv = dtype.e4m3),
+        # compressed-tensors per-channel FP8 (RedHatAI/Qwen3-*-FP8-dynamic): a
+        # factor a row against e4m3 activations in 1x128 blocks (finer than the
+        # release's per-token), keys and values e4m3 as vLLM serves it on B200.
+        schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
+    ]),
     qwen3("qwen3-1.7b", layers = 28),
-    qwen3("qwen3-8b", layers = 36, drafters = ["mtp"]),
-    qwen3("qwen3-14b", layers = 40),
-    qwen3("qwen3-32b", layers = 64),
+    qwen3("qwen3-8b", layers = 36, drafters = ["mtp"], schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        schema(weights = dtype.u4g64, kv = dtype.bf16),
+        schema(weights = F8, kv = dtype.bf16),
+        schema(weights = F8, kv = dtype.e4m3),
+        schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+        schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+    ]),
+    qwen3("qwen3-14b", layers = 40, schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        schema(weights = dtype.bf16, kv = dtype.e4m3),
+        schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+        schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
+        schema(weights = F8, kv = dtype.e4m3),
+        schema(weights = dtype.u4g64, kv = dtype.bf16),
+    ]),
+    qwen3("qwen3-32b", layers = 64, schema = [
+        schema(weights = dtype.bf16, kv = dtype.bf16),
+        schema(weights = F8, kv = dtype.e4m3),
+        schema(weights = dtype.nvfp4, kv = dtype.e4m3),
+        schema(weights = dtype.u4g64, kv = dtype.bf16),
+        schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+    ]),
     # A random-weight architecture slice for the simulator gate (its golden: Hugging Face's
     # forward on the same weights).
     qwen3("qwen3-sim", layers = 2, vocab = 512),
     # The same at four q heads a K / V head: the search replicates each K / V head over
     # columns (a head root's tiles past its budget), the simulator gate of the replicas.
     qwen3("qwen3-sim4", layers = 2, vocab = 512),
-]
-
-F8 = dtype.e4m3tile128a8
-
-DEPLOYMENTS = [
-    deployment("qwen3-0.6b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-1.7b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-sim", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-sim4", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-8b", weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
-    deployment("qwen3-8b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-8b", weights = dtype.u4g64, kv = dtype.bf16),
-    deployment("qwen3-14b", weights = dtype.bf16, kv = dtype.bf16),
-    # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
-    deployment("qwen3-0.6b", weights = dtype.bf16, kv = dtype.e4m3),
-    deployment("qwen3-14b", weights = dtype.bf16, kv = dtype.e4m3),
-    # compressed-tensors per-channel FP8 (RedHatAI/Qwen3-*-FP8-dynamic): a
-    # factor a row against e4m3 activations in 1x128 blocks (finer than the
-    # release's per-token), keys and values e4m3 as vLLM serves it on B200.
-    deployment("qwen3-0.6b", weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-    deployment("qwen3-0.6b", weights = dtype.e4m3g128a8, kv = dtype.bf16),
-    deployment("qwen3-14b", weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-    deployment("qwen3-14b", weights = dtype.e4m3g128a8, kv = dtype.bf16),
-    deployment("qwen3-8b", weights = F8, kv = dtype.bf16),
-    deployment("qwen3-8b", weights = F8, kv = dtype.e4m3),
-    deployment("qwen3-8b", weights = dtype.nvfp4, kv = dtype.e4m3),
-    deployment("qwen3-14b", weights = F8, kv = dtype.e4m3),
-    deployment("qwen3-32b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("qwen3-32b", weights = F8, kv = dtype.e4m3),
-    deployment("qwen3-32b", weights = dtype.nvfp4, kv = dtype.e4m3),
-    deployment("qwen3-32b", weights = dtype.u4g64, kv = dtype.bf16),
-    deployment("qwen3-8b", weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-    deployment("qwen3-32b", weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-    deployment("qwen3-14b", weights = dtype.u4g64, kv = dtype.bf16),
 ]
 
 # The weights of Qwen 3 (dense): per layer an RMS norm, q, k, v and o

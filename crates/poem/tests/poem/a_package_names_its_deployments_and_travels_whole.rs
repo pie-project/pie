@@ -1,5 +1,5 @@
-//! `MODELS` and `DEPLOYMENTS` state a package's models and the deployments it lists,
-//! each named by the one grammar every deployment is named by; and its
+//! `MODELS` (with per-model `schema(...)` recipes) states a package's models and
+//! the serving configs it admits, each named by the one grammar; and its
 //! digest follows its files.
 
 use poem::star::{Deploy, Package};
@@ -8,14 +8,24 @@ const PACKAGE: &str = r#"
 TOY = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]], parts = {"vision": [["<image>"]]})
 MODELS = [
-    model("toy-1b", template = TOY, tokenizer = TOKENIZER, parts = ["vision"], drafters = ["mtp"]),
-    model("toy-1b-mini-l2", mini = True, template = TOY, tokenizer = TOKENIZER),
-]
-
-DEPLOYMENTS = [
-    deployment("toy-1b", weights = dtype.bf16, kv = dtype.bf16),
-    deployment("toy-1b", weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
-    deployment("toy-1b-mini-l2", weights = dtype.bf16, kv = dtype.e4m3),
+    model(
+        "toy-1b",
+        template = TOY,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        drafters = ["mtp"],
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+        ],
+    ),
+    model(
+        "toy-1b-mini-l2",
+        mini = True,
+        template = TOY,
+        tokenizer = TOKENIZER,
+        schema = [schema(weights = dtype.bf16, kv = dtype.e4m3)],
+    ),
 ]
 "#;
 
@@ -108,8 +118,7 @@ fn a_manifest_refuses_a_deployment_its_model_cannot_serve() {
         r#"
 TOY = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER)]
-DEPLOYMENTS = [deployment("toy-1b", weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")]
+MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")])]
 "#,
     );
     assert!(why.contains("pairs with no mtp drafter"), "{why}");
@@ -117,11 +126,10 @@ DEPLOYMENTS = [deployment("toy-1b", weights = dtype.bf16, kv = dtype.bf16, draft
         r#"
 TOY = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER)]
-DEPLOYMENTS = [deployment("toy-2b", weights = dtype.bf16, kv = dtype.bf16)]
+MODELS = [model("toy-1b", template = TOY, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"])])]
 "#,
     );
-    assert!(why.contains("states no model of"), "{why}");
+    assert!(why.contains("vision"), "{why}");
 }
 
 #[test]

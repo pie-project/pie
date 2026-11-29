@@ -18,18 +18,6 @@ GLM47 = template("glm47")
 
 TOKENIZER = tokenizer(markers = [["<|user|>", "<|observation|>", "<|endoftext|>"], ["[gMASK]", "<sop>", "<|system|>", "<|assistant|>", "<think>", "</think>"]])
 
-def glm(id, layers, spoken, mini = False):
-    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "glm4_moe", layers = layers, vocab = 151552)
-
-MODELS = [
-    glm("glm45", layers = 92, spoken = GLM45),
-    glm("glm45-air", layers = 46, spoken = GLM45),
-    glm("glm45-air-mini", layers = 4, spoken = GLM45, mini = True),
-    glm("glm46", layers = 92, spoken = GLM45),
-    glm("glm47", layers = 92, spoken = GLM47),
-    glm("glm47-mini", layers = 5, spoken = GLM47, mini = True),
-]
-
 BF = dtype.bf16
 U4 = dtype.u4g64
 # Z.ai's FP8 releases (a scale a row) are read by the formats, and wait on
@@ -38,28 +26,31 @@ U4 = dtype.u4g64
 NV4 = dtype.nvfp4a4
 NV4W = dtype.nvfp4
 
-def rows(id, mini = False):
-    """A model's rows: as released; modelopt's NVFP4 (attention bf16, the routed experts
-    against NVFP4 activations or bf16 ones, the dense and shared MLPs against
-    bf16 ones); and quantized to u4 at import."""
+def schemas(mini = False):
+    """A model's serving schemas: as released; modelopt's NVFP4 (attention bf16,
+    the routed experts against NVFP4 activations or bf16 ones, the dense and
+    shared MLPs against bf16 ones); and quantized to u4 at import."""
     out = [
-        deployment(id, weights = BF, kv = BF),
-        deployment(id, weights = [BF, NV4, NV4W], kv = BF),
-        deployment(id, weights = [BF, NV4, NV4W], kv = dtype.e4m3),
-        deployment(id, weights = [BF, NV4W, NV4W], kv = BF),
+        schema(weights = BF, kv = BF),
+        schema(weights = [BF, NV4, NV4W], kv = BF),
+        schema(weights = [BF, NV4, NV4W], kv = dtype.e4m3),
+        schema(weights = [BF, NV4W, NV4W], kv = BF),
     ]
     if not mini:
-        out.append(deployment(id, weights = U4, kv = BF))
+        out.append(schema(weights = U4, kv = BF))
     return out
 
-DEPLOYMENTS = (
-    rows("glm47") +
-    rows("glm47-mini", mini = True) +
-    rows("glm46") +
-    rows("glm45") +
-    rows("glm45-air") +
-    rows("glm45-air-mini", mini = True)
-)
+def glm(id, layers, spoken, mini = False):
+    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "glm4_moe", layers = layers, vocab = 151552, schema = schemas(mini = mini))
+
+MODELS = [
+    glm("glm47", layers = 92, spoken = GLM47),
+    glm("glm47-mini", layers = 5, spoken = GLM47, mini = True),
+    glm("glm46", layers = 92, spoken = GLM45),
+    glm("glm45", layers = 92, spoken = GLM45),
+    glm("glm45-air", layers = 46, spoken = GLM45),
+    glm("glm45-air-mini", layers = 4, spoken = GLM45, mini = True),
+]
 
 # The weights of GLM-4.5 / 4.6 / 4.7: per layer an RMS norm, q, k and v
 # projections and their biases (per-head q and k norms where the model has

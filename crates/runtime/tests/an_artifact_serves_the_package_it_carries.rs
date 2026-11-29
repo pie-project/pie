@@ -16,7 +16,6 @@ use runtime::engine::load::{Overrides, packaged};
 const PACKAGE: &str = r#"
 CHATML = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>"])
 MODELS = [model("stranger-1b", template = CHATML, tokenizer = tokenizer(markers = [["<|im_end|>"]]), arch = "stranger", layers = 1, vocab = 16)]
-DEPLOYMENTS = [deployment("stranger-1b", weights = dtype.bf16, kv = dtype.bf16)]
 "#;
 
 const MODEL: &str = r#"

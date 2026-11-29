@@ -6,7 +6,7 @@ live in [`lib/`](lib) and are loaded as `//lib/…`.
 
 | Entry | Purpose |
 |---|---|
-| `MODELS`, `DEPLOYMENTS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters), deployments in import preference order, and published draft heads |
+| `MODELS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters, declarative `schema(...)` serving recipes), and published draft heads |
 | `layout(id, deploy)` | Weights and state: each field's path (`layers.3.q`) names its parameter in the trace and its tensor in the `.zt` artifact; `state(shape, dtype)` declares what the model remembers (a first axis of `tokens` is per-token kv, otherwise a fixed slab), named by its path (`layers.3.kv`) |
 | `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
 | `forward(m, inputs)` | The traced forward pass; it hands each `state(...)` handle to the ops that read and write it |

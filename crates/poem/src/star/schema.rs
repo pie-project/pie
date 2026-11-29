@@ -1,7 +1,7 @@
 //! Hierarchical `schema(...)`, path-glob `Package::instantiate(...)`, subtree
 //! `mounts`, and named `ragged_axis(...)` (`AxisId(u8)`, Poem v3.5 §6).
 //!
-//! Replaces closed `DEPLOYMENTS` lists, hyphenated `struct Deploy` strings,
+//! Replaces closed deployment lists, hyphenated `struct Deploy` strings,
 //! and static `PUBLISHED` tables with open, typed, path-globbed instantiation.
 
 use std::collections::BTreeMap;

@@ -16,12 +16,6 @@ TOKENIZER = tokenizer(markers = [STOP])
 GLM = template("glm")
 GLM_TOKENIZER = tokenizer(markers = [["<|user|>", "<|observation|>", "<|endoftext|>"]])
 
-MODELS = [
-    model("glm5-a12b", template = CHATML, tokenizer = TOKENIZER, arch = "glm_moe_dsa", layers = 46, vocab = 151552),
-    model("glm53", template = GLM, tokenizer = GLM_TOKENIZER, drafters = ["mtp"], arch = "glm_moe_dsa", layers = 78, vocab = 154880),
-    model("glm53-mini", mini = True, template = GLM, tokenizer = GLM_TOKENIZER, arch = "glm_moe_dsa", layers = 7, vocab = 154880),
-]
-
 BF = dtype.bf16
 U4 = dtype.u4g64
 F8 = dtype.e4m3tile128a8
@@ -29,43 +23,65 @@ F8W = dtype.e4m3tile128
 NV4 = dtype.nvfp4a4
 NV4W = dtype.nvfp4
 
-DEPLOYMENTS = [
-    deployment("glm5-a12b", weights = BF, kv = BF),
-    deployment("glm53", weights = [BF, U4], kv = BF),
-    deployment("glm53", weights = [BF, U4, U4], kv = BF, drafter = "mtp"),
-    deployment("glm53", weights = F8, kv = BF),
-    deployment("glm53-mini", weights = BF, kv = BF),
-    deployment("glm53-mini", weights = [BF, U4], kv = BF),
-    # The release's own FP8 experts (128x128 blocks under f32 factors), as
-    # vLLM serves them: the like-for-like row.
-    deployment("glm53-mini", weights = [BF, F8], kv = BF),
-    # Every FP8 tensor of the release as released: the projections too.
-    deployment("glm53-mini", weights = [F8, F8], kv = BF),
-    deployment("glm53-mini", weights = F8, kv = BF),
-    # ... against bf16 activations, the codes read as they are (a TPU: no
-    # FP8 product; sglang-jax serves the release this way).
-    deployment("glm53-mini", weights = F8W, kv = BF),
-    # modelopt's NVFP4 export as vLLM serves it: routed experts NVFP4 against
-    # NVFP4 or bf16 activations, attention and shared experts bf16, the dense
-    # MLP widened from its per-tensor FP8.
-    deployment("glm53", weights = [BF, NV4], kv = BF),
-    deployment("glm53-mini", weights = [BF, NV4], kv = BF),
-    # ... with the dense layers' MLP kept the export's FP8 (its one scale a
-    # projection as every 128-square block's factor), as vLLM serves it.
-    deployment("glm53", weights = [BF, NV4, F8], kv = BF),
-    deployment("glm53-mini", weights = [BF, NV4, F8], kv = BF),
-    # The export's NVFP4 experts against bf16 activations, where no GEMM
-    # quantizes them (Hopper), as vLLM's Marlin serves them there.
-    deployment("glm53", weights = [BF, NV4W], kv = BF),
-    deployment("glm53-mini", weights = [BF, NV4W], kv = BF),
-    # ... with the dense MLP the export's FP8, on mma.sync (Hopper).
-    deployment("glm53", weights = [BF, NV4W, F8], kv = BF),
-    deployment("glm53-mini", weights = [BF, NV4W, F8], kv = BF),
-    # The latent rows as vLLM's standard fp8 rows (B200's sparse pass reads
-    # them, at any rank's share of the heads), as nvidia's export states.
-    deployment("glm53", weights = [BF, NV4, F8], kv = dtype.e4m3),
-    deployment("glm53-mini", weights = [BF, NV4, F8], kv = dtype.e4m3),
-    deployment("glm53", weights = F8, kv = dtype.e4m3),
+MODELS = [
+    model("glm5-a12b", template = CHATML, tokenizer = TOKENIZER, arch = "glm_moe_dsa", layers = 46, vocab = 151552),
+    model(
+        "glm53",
+        template = GLM,
+        tokenizer = GLM_TOKENIZER,
+        drafters = ["mtp"],
+        arch = "glm_moe_dsa",
+        layers = 78,
+        vocab = 154880,
+        schema = [
+            schema(weights = [BF, U4], kv = BF),
+            schema(weights = [BF, U4, U4], kv = BF, drafter = "mtp"),
+            schema(weights = F8, kv = BF),
+            # modelopt's NVFP4 export as vLLM serves it: routed experts NVFP4 against
+            # NVFP4 or bf16 activations, attention and shared experts bf16, the dense
+            # MLP widened from its per-tensor FP8.
+            schema(weights = [BF, NV4], kv = BF),
+            # ... with the dense layers' MLP kept the export's FP8 (its one scale a
+            # projection as every 128-square block's factor), as vLLM serves it.
+            schema(weights = [BF, NV4, F8], kv = BF),
+            # The export's NVFP4 experts against bf16 activations, where no GEMM
+            # quantizes them (Hopper), as vLLM's Marlin serves them there.
+            schema(weights = [BF, NV4W], kv = BF),
+            # ... with the dense MLP the export's FP8, on mma.sync (Hopper).
+            schema(weights = [BF, NV4W, F8], kv = BF),
+            # The latent rows as vLLM's standard fp8 rows (B200's sparse pass reads
+            # them, at any rank's share of the heads), as nvidia's export states.
+            schema(weights = [BF, NV4, F8], kv = dtype.e4m3),
+            schema(weights = F8, kv = dtype.e4m3),
+        ],
+    ),
+    model(
+        "glm53-mini",
+        mini = True,
+        template = GLM,
+        tokenizer = GLM_TOKENIZER,
+        arch = "glm_moe_dsa",
+        layers = 7,
+        vocab = 154880,
+        schema = [
+            schema(weights = BF, kv = BF),
+            schema(weights = [BF, U4], kv = BF),
+            # The release's own FP8 experts (128x128 blocks under f32 factors), as
+            # vLLM serves them: the like-for-like row.
+            schema(weights = [BF, F8], kv = BF),
+            # Every FP8 tensor of the release as released: the projections too.
+            schema(weights = [F8, F8], kv = BF),
+            schema(weights = F8, kv = BF),
+            # ... against bf16 activations, the codes read as they are (a TPU: no
+            # FP8 product; sglang-jax serves the release this way).
+            schema(weights = F8W, kv = BF),
+            schema(weights = [BF, NV4], kv = BF),
+            schema(weights = [BF, NV4, F8], kv = BF),
+            schema(weights = [BF, NV4W], kv = BF),
+            schema(weights = [BF, NV4W, F8], kv = BF),
+            schema(weights = [BF, NV4, F8], kv = dtype.e4m3),
+        ],
+    ),
 ]
 
 # The weights of GLM-5: three dense layers, then routed experts with a shared
