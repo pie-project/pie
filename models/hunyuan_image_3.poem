@@ -5,15 +5,19 @@
 # The canvas rides the language model's KV lane, so the guest states its rows
 # and every row's `positions` itself; no token grid is read.
 
-load("//lib/elemwise.poem", "add_bias", "modulate", "residual_add")
+load("//lib/elemwise.poem", "modulate", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 
-STOP = ["<|endoftext|>", "</answer>"]
-LINES = template("lines", stop = STOP, bos = "<|startoftext|>", eos = "<|endoftext|>")
+TEMPLATE = template(
+    "lines",
+    stop = ["<|endoftext|>", "</answer>"],
+    bos = "<|startoftext|>",
+    eos = "<|endoftext|>",
+)
 TOKENIZER = tokenizer(
     markers = [
-        STOP,
+        ["<|endoftext|>", "</answer>"],
         ["<boi>", "<eoi>", "<img>", "<cfg>", "<timestep>", "<guidance>", "<joint_img_sep>", "<img_size_1024>", "<img_ratio_0>"],
         ["<think>", "</think>", "<recaption>", "</recaption>", "<answer>"],
         ["<|startoftext|>"],
@@ -21,10 +25,10 @@ TOKENIZER = tokenizer(
     pinned = {"<boi>": 128000, "<eoi>": 128001, "<img>": 128006},
 )
 
-MODELS = [
-    model(
+SPECS = [
+    spec(
         "hunyuanimage3-80b-a13b",
-        template = LINES,
+        template = TEMPLATE,
         tokenizer = TOKENIZER,
         arch = "hunyuan_image_3_moe",
         layers = 32,
@@ -33,450 +37,438 @@ MODELS = [
             schema(weights = [dtype.bf16, dtype.u8g64], kv = dtype.bf16),
             schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
         ],
-    ),
-    model("hunyuanimage3-mini", mini = True, template = LINES, tokenizer = TOKENIZER, arch = "hunyuan_image_3_moe", layers = 2, vocab = 133120),
-]
-
-# The weights of HunyuanImage 3: the trunk's layers (GQA attention with a 2-D
-# rope, routed and shared experts), the timestep embedders, and the U-Net
-# blocks that take a latent clip into the trunk and its rows back out.
-
-TRAIN_STEPS = 1000
-FLOW_SHIFT = 3.0
-ROPE_AXES = 2
-T_FREQ_DIM = 256
-PATCH = 1
-LATENT_CHANNELS = 32
-SPATIAL_COMPRESSION = 16
-CONV3 = [1, 3, 3]
-CONV1 = [1, 1, 1]
-
-DIMS = {
-    "hunyuanimage3-80b-a13b": struct(
         hidden = 4096,
-        layers = 32,
         q_heads = 32,
         kv_heads = 8,
         head_dim = 128,
-        vocab = 133120,
         experts = 64,
         top_k = 8,
         moe_inter = 3072,
         shared_inter = 3072,
         head_hidden = 1024,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        rope_axes = 2,
+        t_freq_dim = 256,
+        latent_channels = 32,
+        spatial_compression = 16,
+        flow_shift = 3.0,
+        train_steps = 1000,
     ),
-    "hunyuanimage3-mini": struct(
-        hidden = 256,
+    spec(
+        "hunyuanimage3-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "hunyuan_image_3_moe",
         layers = 2,
+        vocab = 133120,
+        hidden = 256,
         q_heads = 4,
         kv_heads = 2,
         head_dim = 64,
-        vocab = 133120,
         experts = 8,
         top_k = 2,
         moe_inter = 256,
         shared_inter = 256,
         head_hidden = 64,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        rope_axes = 2,
+        t_freq_dim = 256,
+        latent_channels = 32,
+        spatial_compression = 16,
+        flow_shift = 3.0,
+        train_steps = 1000,
     ),
-}
+]
 
-def conv_weights(c_out, c_in, k, banks):
-    taps = k[0] * k[1] * k[2]
-    return struct(
-        w = weight([c_out, c_in * taps], banks),
-        bias = weight([c_out], dtype.f32),
-        k = k,
-    )
+# Submodules: U-Net residual blocks and timestep embedders at the image ends,
+# plus the trunk's routed+shared MoE layers with 2-D split RoPE and masked
+# canvas attention over the shared KV cache.
 
-def resblock(c_in, c_out, emb, banks):
+def group_norm(channels, groups = 32, eps = 1e-5):
     s = struct(
-        norm_in = group_norm(c_in),
-        conv_in = conv_weights(c_out, c_in, CONV3, banks),
-        emb = biased_linear(emb, 2 * c_out, banks),
-        norm_out = group_norm(c_out),
-        conv_out = conv_weights(c_out, c_out, CONV3, banks),
-        skip = conv_weights(c_out, c_in, CONV1, banks) if c_in != c_out else None,
+        w = weight([channels], dtype.f32),
+        bias = weight([channels], dtype.f32),
     )
-    def forward(s, x, g, temb):
-        h = run_group_norm(x, g, s.norm_in, True)
-        h, g1 = convolve(h, g, s.conv_in)
-        mod = s.emb(ops.elemwise.silu(temb))
-        h = run_group_norm(h, g1, s.norm_out, False)
-        h = modulate(h, mod, None, "scale_shift")
-        h = ops.elemwise.silu(h)
-        h, _ = convolve(h, g1, s.conv_out)
-        skip = convolve(x, g, s.skip)[0] if s.skip != None else x
-        return ops.elemwise.add(skip, h)
+
+    def forward(s, x, g, silu = False):
+        return ops.conv.group_norm(x, g, groups, s.w, s.bias, eps, silu)
+
     return module(s, forward)
 
-def embedder(hidden, out, banks):
+def resblock(c_in, c_out, emb, banks):
+    conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
+    conv1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
-        mlp_in = biased_linear(T_FREQ_DIM, hidden, banks),
-        mlp_out = biased_linear(hidden, out, banks),
+        norm_in = group_norm(c_in),
+        conv_in = conv3d(c_in, c_out, 9, banks, bias = dtype.f32),
+        emb = linear(emb, 2 * c_out, banks, bias = True),
+        norm_out = group_norm(c_out),
+        conv_out = conv3d(c_out, c_out, 9, banks, bias = dtype.f32),
+        skip = conv3d(c_in, c_out, 1, banks, bias = dtype.f32) if c_in != c_out else None,
     )
-    return module(s, lambda s, t_freq: s.mlp_out(ops.elemwise.gelu(s.mlp_in(t_freq), True)))
 
-def trunk_layer(d, banks, experts, kv):
-    hidden, hd = d.hidden, d.head_dim
-    q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
-    iw, sw = d.moe_inter, d.shared_inter
+    def forward(s, x, g, temb):
+        h = s.norm_in(x, g, True)
+        h, g1 = s.conv_in(h, g, conv3)
+        mod = s.emb(ops.elemwise.silu(temb))
+        h = s.norm_out(h, g1, False)
+        h = modulate(h, mod, None, "scale_shift")
+        h = ops.elemwise.silu(h)
+        h, _ = s.conv_out(h, g1, conv3)
+        skip = s.skip(x, g, conv1)[0] if s.skip != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def embedder(freq_dim, hidden, out, banks):
     s = struct(
-        attn_norm = weight([hidden]),
-        qkv = linear(hidden, q_w + 2 * kv_w, banks),
-        q_norm = weight([hd]),
-        k_norm = weight([hd]),
-        o_proj = linear(q_w, hidden, banks),
-        kv = kv,
-        mlp_norm = weight([hidden]),
-        router = linear(hidden, d.experts),
-        experts_gate_up = expert_bank(d.experts, 2 * iw, hidden, experts),
-        experts_down = expert_bank(d.experts, hidden, iw, experts),
-        shared = struct(
-            gate = linear(hidden, sw, banks),
-            up = linear(hidden, sw, banks),
-        ),
-        shared_down = linear(sw, hidden, banks),
+        mlp_in = linear(freq_dim, hidden, banks, bias = True),
+        mlp_out = linear(hidden, out, banks, bias = True),
     )
-    def layer_fwd(s, y, first, all, m, positions, rope_dims, classes, plan_den, plan_ar, mask):
-        d = m.dims
-        hd = d.head_dim
-        sm = m.sm_scale
-        n = rmsnorm(y, s.attn_norm, NORM_EPS)
-        q, k, v = ops.gather.split_qkv(s.qkv(n), m.q_width, m.kv_width)
-        turn = lambda x: ops.elemwise.rope_axes(x, positions, rope_dims, [ROPE_THETA] * 4, "split", hd, hd)
-        q = rmsnorm_per_head(turn(q), s.q_norm, hd, NORM_EPS)
-        k = rmsnorm_per_head(turn(k), s.k_norm, hd, NORM_EPS)
+
+    def forward(s, t_freq):
+        return s.mlp_out(ops.elemwise.gelu(s.mlp_in(t_freq), True))
+
+    return module(s, forward)
+
+def moe(c, banks, experts):
+    s = struct(
+        router = linear(c.hidden, c.experts),
+        experts_gate_up = expert_bank(c.experts, 2 * c.moe_inter, c.hidden, experts),
+        experts_down = expert_bank(c.experts, c.hidden, c.moe_inter, experts),
+        shared = swiglu(c.hidden, c.shared_inter, banks),
+    )
+
+    def forward(s, x):
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            c.experts,
+            c.top_k,
+            routing.softmax(),
+        )
+        act = glu(ops.linear.moe_matmul_select(x, s.experts_gate_up, routes, c.top_k), gating.swiglu(), c.moe_inter)
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.experts_down, routes, c.top_k), weights)
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
+def trunk_layer(c, banks, experts, kv_dtype):
+    hidden, hd = c.hidden, c.head_dim
+    q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    rope_dims = [hd // 2, hd // 2, 0, 0]
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = c.eps),
+        qkv = linear(hidden, q_w + 2 * kv_w, banks),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        o_proj = linear(q_w, hidden, banks),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dtype),
+        mlp_norm = rmsnorm(hidden, eps = c.eps),
+        mlp = moe(c, banks, experts),
+    )
+
+    def forward(s, y, first, all, positions, classes, plan_den, plan_ar, mask):
+        n = s.attn_norm(y)
+        q, k, v = ops.gather.split_qkv(s.qkv(n), q_w, kv_w)
+        turn = lambda x: ops.elemwise.rope_axes(x, positions, rope_dims, [c.rope_theta] * 4, "split", hd, hd)
+        q = s.q_norm(turn(q))
+        k = s.k_norm(turn(k))
 
         pages = all.kv(s.kv)
         ops.attn.kv_append(k, v, pages, all.write_page(s.kv), all.write_offset(s.kv))
 
         ([dq], aq) = q.partition(classes)
         a = merge([
-            ops.attn.paged(dq, plan_den, pages, None, hd, d.kv_heads, sm, mask = mask, causal = False),
-            ops.attn.paged(aq, plan_ar, pages, None, hd, d.kv_heads, sm),
+            ops.attn.paged(dq, plan_den, pages, None, hd, c.kv_heads, sm_scale, mask = mask, causal = False),
+            ops.attn.paged(aq, plan_ar, pages, None, hd, c.kv_heads, sm_scale),
         ])
         o = s.o_proj(a)
-        if first:
-            y = ops.elemwise.add(o, y)
-        else:
-            y = residual_add(o, y)
+        y = ops.elemwise.add(o, y) if first else residual_add(o, y)
 
-        n = rmsnorm(y, s.mlp_norm, NORM_EPS)
-        return residual_add(moe(n, s, m), y)
-    return module(s, layer_fwd)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
 
-def declare(id, deploy):
-    d = DIMS[id]
-    if id == "hunyuanimage3-mini":
+    return module(s, forward)
+
+def canvas_embed(c, banks):
+    s = struct(
+        timestep_emb = embedder(c.t_freq_dim, c.hidden, 2 * c.hidden, banks),
+        # A column of ones over one of minus ones, spreading a special token's flag into its two halves.
+        ones = linear(1, 2 * c.hidden, banks, values = [1.0] * c.hidden + [-1.0] * c.hidden),
+    )
+
+    def forward(s, arm):
+        u = arm.input("latents", dtype.bf16, "row", c.hidden)
+        flag = arm.input("special", dtype.bf16, "row", 1)
+        lanes = arm.request_of_token()
+
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        freqs = ops.elemwise.sinusoid(t, c.t_freq_dim, 10000.0, True, 1.0)
+        doubled = s.timestep_emb(freqs)
+
+        spread = s.ones(flag)
+        pos, neg = ops.gather.split_rows(spread, c.hidden)
+        zero = ops.elemwise.add(pos, neg)
+        special = modulate(zero, doubled, lanes, "scale_shift")
+
+        kept = modulate(u, neg, None, "scale")
+        return ops.elemwise.add(kept, ops.elemwise.mul(special, pos))
+
+    return module(s, forward)
+
+def trunk(c, banks, experts, kv_dtype):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, banks),
+        canvas = canvas_embed(c, banks),
+        layers = [trunk_layer(c, banks, experts, kv_dtype) for _ in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, banks),
+    )
+
+    def forward(s, all):
+        # The canvas rows: the denoise reading's, with the mask the canvas attends
+        # through. A denoise lane sent without one reads as text.
+        on_canvas = switch_is("reading", "denoise") & fact.has(fact.Mask)
+        den = all.on(on_canvas)
+        classes = [on_canvas]
+        ([canvas_in], ar_in) = all.partition(classes)
+
+        plan_den = ops.attn.plan(canvas_in, c.q_heads, c.kv_heads, c.head_dim, None)
+        plan_ar = ops.attn.plan(ar_in, c.q_heads, c.kv_heads, c.head_dim, None)
+        mask = canvas_in.mask()
+
+        positions = all.input("positions", dtype.f32, "row", c.rope_axes)
+        y = s.embed(all.tokens())
+        encoded = y.on(~on_canvas)
+        y = merge([s.canvas(den), encoded])
+
+        y = all.fold_layers(
+            s.layers,
+            y,
+            lambda l, layer, y: layer(y, l == 0, all, positions, classes, plan_den, plan_ar, mask),
+        )
+
+        canvas, text = y.on(on_canvas), y.on(~on_canvas)
+        output("hidden", canvas)
+        text_in = all.on(~on_canvas)
+        x = s.final_norm(text)
+        x = ops.gather.gather_rows(x, text_in.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        output("logits", logits)
+        return canvas
+
+    return module(s, forward)
+
+def image_in(c, banks):
+    conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
+    s = struct(
+        time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden, banks),
+        conv_in = conv3d(c.latent_channels, c.head_hidden, 9, banks, bias = dtype.f32),
+        res = resblock(c.head_hidden, c.hidden, c.hidden, banks),
+    )
+
+    def forward(s, arm):
+        g = arm.grid()
+        clip = arm.input("latents", dtype.bf16, "voxel", c.latent_channels + c.t_freq_dim)
+        z, freqs = ops.gather.split_rows(clip, c.latent_channels)
+        temb = s.time_embed(freqs)
+        h, g1 = s.conv_in(z, g, conv3)
+        x = s.res(h, g1, temb)
+        output("pixels", x, grid = g1)
+        return x
+
+    return module(s, forward)
+
+def image_out(c, banks):
+    conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
+    s = struct(
+        time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden, banks),
+        res = resblock(c.hidden, c.head_hidden, c.hidden, banks),
+        norm_out = group_norm(c.head_hidden),
+        conv_out = conv3d(c.head_hidden, c.latent_channels, 9, banks, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        g = arm.grid()
+        clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim)
+        rows, freqs = ops.gather.split_rows(clip, c.hidden)
+        temb = s.time_embed(freqs)
+        x = s.res(rows, g, temb)
+        h = s.norm_out(x, g, True)
+        v, gv = s.conv_out(h, g, conv3)
+        output("pixels", v, grid = gv)
+        return v
+
+    return module(s, forward)
+
+# Root model: one trunk carrying the text rows it encodes and the canvas rows
+# it denoises, flanked by the `image.in` and `image.out` U-Net ends.
+
+def model(c, deploy):
+    if c.mini:
         banks = roles(deploy, "banks", exact = True).banks
         experts = banks
     else:
         r = roles(deploy, "banks", "experts", exact = True)
         banks, experts = r.banks, r.experts
         if banks != dtype.bf16:
-            fail("{} stores its weights at bf16, not {}".format(id, banks))
-    if d.head_dim % 4 != 0:
+            fail("{} stores its weights at bf16, not {}".format(c.id, banks))
+    if c.head_dim % 4 != 0:
         fail("the 2-D rope splits a head into two even blocks")
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
-    # An attention's keys and values, two planes of its kv heads a token.
-    kv = lambda: state([tokens, 2, d.kv_heads, hd], deploy.kv)
-    hw = d.head_hidden
-    return struct(
-        dims = d,
-        rope_axes = ROPE_AXES,
-        t_freq_dim = T_FREQ_DIM,
-        latent_channels = LATENT_CHANNELS,
-        q_width = q_w,
-        kv_width = kv_w,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = embed(d.vocab, hidden, banks),
-        head = linear(hidden, d.vocab, banks),
-        final_norm = weight([hidden]),
-        layers = [trunk_layer(d, banks, experts, kv()) for _ in range(d.layers)],
-        timestep_emb = embedder(hidden, 2 * hidden, banks),
-        time_embed = embedder(hidden, hidden, banks),
-        time_embed_2 = embedder(hidden, hidden, banks),
-        patch_embed = struct(
-            conv_in = conv_weights(hw, LATENT_CHANNELS, CONV3, banks),
-            res = resblock(hw, hidden, hidden, banks),
-        ),
-        final_layer = struct(
-            res = resblock(hidden, hw, hidden, banks),
-            norm_out = group_norm(hw),
-            conv_out = conv_weights(LATENT_CHANNELS, hw, CONV3, banks),
-        ),
-        # A column of ones over one of minus ones, the forward's spread of a
-        # special token's flag into its two halves.
-        ones = linear(1, 2 * hidden, banks, values = [1.0] * hidden + [-1.0] * hidden),
+    s = struct(
+        trunk = trunk(c, banks, experts, deploy.kv),
+        image_in = image_in(c, banks),
+        image_out = image_out(c, banks),
     )
 
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "image.in", "image.out"])
+        s.image_in(inputs.on(switch_is("reading", "image.in")))
+        s.image_out(inputs.on(switch_is("reading", "image.out")))
+        trunk_rows = inputs.on(~switch_is("reading", "image.in") & ~switch_is("reading", "image.out"))
+        s.trunk(trunk_rows)
+
+    return module(s, forward)
+
+# Domain metadata: latent space and flow-matching schedule.
+
 def generative(m):
+    c = m.spec
     return generation(
         latent = latent_space(
-            channels = LATENT_CHANNELS,
-            spatial_compression = SPATIAL_COMPRESSION,
+            channels = c.latent_channels,
+            spatial_compression = c.spatial_compression,
             temporal_compression = 1,
             first_frames = 1,
         ),
-        schedule = schedule("flow", shift = FLOW_SHIFT, train_steps = TRAIN_STEPS),
+        schedule = schedule("flow", shift = c.flow_shift, train_steps = c.train_steps),
     )
 
-# How a HunyuanImage 3 checkpoint is laid out: transformers' names. Its fused
+# How a HunyuanImage 3 checkpoint is laid out: Hugging Face names. Its fused
 # qkv interleaves each kv group's query, key and value heads and its rope
 # channels are interleaved, so both are gathered into the trunk's order; its
 # gate-and-up projections hold up before gate.
 
-def rope_channels(head_dim):
-    q = head_dim // 4
-    h = head_dim // 2
-    return ([2 * j for j in range(q)] + [2 * j + h for j in range(q)] +
-            [2 * j + 1 for j in range(q)] + [2 * j + 1 + h for j in range(q)])
+def checkpoints(m):
+    c = m.spec
 
-def head_permutation(heads, head_dim):
-    channels = rope_channels(head_dim)
-    return [h * head_dim + c for h in range(heads) for c in channels]
+    def rope_channels(head_dim):
+        q = head_dim // 4
+        h = head_dim // 2
+        return ([2 * j for j in range(q)] + [2 * j + h for j in range(q)] +
+                [2 * j + 1 for j in range(q)] + [2 * j + 1 + h for j in range(q)])
 
-def qkv_rows(kv_heads, groups, head_dim, q_perm, k_perm):
-    d = head_dim
-    stride = (groups + 2) * d
-    rows = []
-    for q in q_perm:
-        head, c = q // d, q % d
-        g, j = head // groups, head % groups
-        rows.append(g * stride + j * d + c)
-    for k in k_perm:
-        head, c = k // d, k % d
-        rows.append(head * stride + groups * d + c)
-    for g in range(kv_heads):
-        for c in range(d):
-            rows.append(g * stride + (groups + 1) * d + c)
-    return rows
+    def head_permutation(heads, head_dim):
+        channels = rope_channels(head_dim)
+        return [h * head_dim + ch for h in range(heads) for ch in channels]
 
-def swap_halves(e, inter):
-    return concat(0, [e.slice(0, inter, inter), e.slice(0, 0, inter)])
+    def qkv_rows(kv_heads, groups, head_dim, q_perm, k_perm):
+        stride = (groups + 2) * head_dim
+        rows = []
+        for q in q_perm:
+            head, ch = q // head_dim, q % head_dim
+            g, j = head // groups, head % groups
+            rows.append(g * stride + j * head_dim + ch)
+        for k in k_perm:
+            head, ch = k // head_dim, k % head_dim
+            rows.append(head * stride + groups * head_dim + ch)
+        for g in range(kv_heads):
+            for ch in range(head_dim):
+                rows.append(g * stride + (groups + 1) * head_dim + ch)
+        return rows
 
-def doubled(e):
-    return concat(0, [e, e])
+    def swap_halves(e, inter):
+        return concat(0, [e.slice(0, inter, inter), e.slice(0, 0, inter)])
 
-def read_embedder(reads, e, prefix):
-    read_biased(reads, e.mlp_in, prefix + ".mlp.0")
-    read_biased(reads, e.mlp_out, prefix + ".mlp.2")
+    def doubled(e):
+        return concat(0, [e, e])
 
-def read_resblock(reads, r, prefix):
-    read_group_norm(reads, r.norm_in, prefix + ".in_layers.0")
-    read_conv(reads, r.conv_in, prefix + ".in_layers.2")
-    read_biased(reads, r.emb, prefix + ".emb_layers.1")
-    read_group_norm(reads, r.norm_out, prefix + ".out_layers.0")
-    read_conv(reads, r.conv_out, prefix + ".out_layers.3")
-    if r.skip != None:
-        read_conv(reads, r.skip, prefix + ".skip_connection")
-
-def read_rest(reads, m):
-    d = m.dims
-    hd = d.head_dim
-    groups = d.q_heads // d.kv_heads
-    q_perm = head_permutation(d.q_heads, hd)
-    k_perm = head_permutation(d.kv_heads, hd)
-    rope_perm = rope_channels(hd)
-    qkv = qkv_rows(d.kv_heads, groups, hd, q_perm, k_perm)
-
-    for l, w in enumerate(m.layers):
-        at = lambda tail: "model.layers.{}.{}".format(l, tail)
-        reads.read(w.attn_norm, at("input_layernorm.weight"))
-        reads.read(w.mlp_norm, at("post_attention_layernorm.weight"))
-        reads.read_expr(w.qkv, src(at("self_attn.qkv_proj.weight")).gather(0, qkv))
-        reads.read_expr(w.q_norm, src(at("self_attn.query_layernorm.weight")).gather(0, rope_perm))
-        reads.read_expr(w.k_norm, src(at("self_attn.key_layernorm.weight")).gather(0, rope_perm))
-        reads.read(w.o_proj, at("self_attn.o_proj.weight"))
-        reads.read(w.router, at("mlp.gate.wg.weight"))
-
-        inter = d.moe_inter
-        hidden = d.hidden
-        # The release stores the shared expert's up rows, then its gate rows.
-        shared = src(at("mlp.shared_mlp.gate_and_up_proj.weight"))
-        reads.read_expr(w.shared.gate, shared.slice(0, d.shared_inter, d.shared_inter))
-        reads.read_expr(w.shared.up, shared.slice(0, 0, d.shared_inter))
-        reads.read(w.shared_down, at("mlp.shared_mlp.down_proj.weight"))
-
-        held = stored(at("mlp.experts.0.down_proj.weight"))
-        expert = lambda e, leaf: src(at("mlp.experts.{}.{}.weight".format(e, leaf)))
-        reads.read_expr(w.experts_gate_up, concat(0, [
-            swap_halves(expert(e, "gate_and_up_proj"), inter).transmute([1, 2 * inter, hidden], held)
-            for e in range(d.experts)
-        ]))
-        reads.read_expr(w.experts_down, concat(0, [
-            expert(e, "down_proj").transmute([1, hidden, inter], held)
-            for e in range(d.experts)
-        ]))
-
-    read_biased(reads, m.timestep_emb.mlp_in, "timestep_emb.mlp.0")
-    reads.read_expr(m.timestep_emb.mlp_out.w, doubled(src("timestep_emb.mlp.2.weight")))
-    reads.read_expr(m.timestep_emb.mlp_out.bias, doubled(src("timestep_emb.mlp.2.bias")))
-    read_embedder(reads, m.time_embed, "time_embed")
-    read_embedder(reads, m.time_embed_2, "time_embed_2")
-
-    read_conv(reads, m.patch_embed.conv_in, "patch_embed.model.0")
-    read_resblock(reads, m.patch_embed.res, "patch_embed.model.1")
-    read_resblock(reads, m.final_layer.res, "final_layer.model.0")
-    read_group_norm(reads, m.final_layer.norm_out, "final_layer.model.1.0")
-    read_conv(reads, m.final_layer.conv_out, "final_layer.model.1.2")
-
-CHECKPOINTS = [
-    checkpoint(
-        "huggingface",
-        map = [
-            ("model.wte.weight", "embed"),
-            ("lm_head.weight", "head"),
-            ("model.ln_f.weight", "final_norm"),
-        ],
-        extra = read_rest,
-    ),
-]
-
-# The forward of HunyuanImage 3. One trunk carries the text rows it encodes
-# and the canvas rows it denoises; the `image.in` and `image.out` readings
-# run its U-Net ends over a latent clip and the trunk's rows.
-
-NORM_EPS = 1e-5
-ROPE_THETA = 10000.0
-T_MAX_PERIOD = 10000.0
-GN_GROUPS = 32
-GN_EPS = 1e-5
-
-def on_canvas():
-    """The canvas rows: the denoise reading's, with the mask the canvas
-    attends through. A denoise lane sent without one reads as text."""
-    return switch_is("reading", "denoise") & fact.has(fact.Mask)
-
-def forward(m, inputs):
-    switch("reading", ["text", "denoise", "image.in", "image.out"])
-    image_in(inputs.on(switch_is("reading", "image.in")), m)
-    image_out(inputs.on(switch_is("reading", "image.out")), m)
-    trunk_rows = inputs.on(~switch_is("reading", "image.in") & ~switch_is("reading", "image.out"))
-    canvas_rows = trunk_rows.on(on_canvas())
-    trunk(trunk_rows, canvas_rows, m)
-
-def trunk(all, den, m):
-    d = m.dims
-    hd = d.head_dim
-    classes = [on_canvas()]
-    ([canvas_in], ar_in) = all.partition(classes)
-
-    plan_den = ops.attn.plan(canvas_in, d.q_heads, d.kv_heads, hd, None)
-    plan_ar = ops.attn.plan(ar_in, d.q_heads, d.kv_heads, hd, None)
-    mask = canvas_in.mask()
-
-    positions = all.input("positions", dtype.f32, "row", m.rope_axes)
-    y = m.embed(all.tokens())
-    encoded = y.on(~on_canvas())
-    y = merge([canvas_rows(den, m), encoded])
-    rope_dims = [hd // 2, hd // 2, 0, 0]
-
-    y = all.fold_layers(
-        m.layers,
-        y,
-        lambda l, layer, y: layer(y, l == 0, all, m, positions, rope_dims, classes, plan_den, plan_ar, mask),
-    )
-
-    canvas, text = y.on(on_canvas()), y.on(~on_canvas())
-    output("hidden", canvas)
-    text_in = all.on(~on_canvas())
-    x = rmsnorm(text, m.final_norm, NORM_EPS)
-    x = ops.gather.gather_rows(x, text_in.readout_rows())
-    logits = ops.linear.lm_head(x, m.head)
-    output("logits", logits)
-    return canvas
-
-def moe(x, w, m):
-    d = m.dims
-    routes, weights = ops.linear.moe_route(
-        w.router(x),
-        d.experts,
-        d.top_k,
-        routing.softmax(),
-    )
-
-    act = glu(ops.linear.moe_matmul_select(x, w.experts_gate_up, routes, d.top_k), gating.swiglu(), d.moe_inter)
-    routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, w.experts_down, routes, d.top_k), weights)
-    shared = w.shared_down(glu(w.shared.gate(x), gating.swiglu(), up = w.shared.up(x)))
-    return residual_add(shared, routed)
-
-def canvas_rows(arm, m):
-    d = m.dims
-    u = arm.input("latents", dtype.bf16, "row", d.hidden)
-    flag = arm.input("special", dtype.bf16, "row", 1)
-    lanes = arm.request_of_token()
-
-    t = arm.input("timestep", dtype.f32, "lane", 1)
-    freqs = ops.elemwise.sinusoid(t, m.t_freq_dim, T_MAX_PERIOD, True, 1.0)
-    doubled = m.timestep_emb(freqs)
-
-    spread = m.ones(flag)
-    pos, neg = ops.gather.split_rows(spread, d.hidden)
-    zero = ops.elemwise.add(pos, neg)
-    special = modulate(zero, doubled, lanes, "scale_shift")
-
-    kept = modulate(u, neg, None, "scale")
-    return ops.elemwise.add(kept, ops.elemwise.mul(special, pos))
-
-def convolve(x, g, c):
-    shape = conv(c.k, [1, 1, 1], [0, c.k[1] // 2, c.k[2] // 2])
-    return ops.conv.conv3d(x, g, c.w, c.bias, shape, None)
-
-def run_group_norm(x, g, n, silu):
-    return ops.conv.group_norm(x, g, GN_GROUPS, n.weight, n.bias, GN_EPS, silu)
-
-def image_in(arm, m):
-    g = arm.grid()
-    clip = arm.input("latents", dtype.bf16, "voxel", m.latent_channels + m.t_freq_dim)
-    z, freqs = ops.gather.split_rows(clip, m.latent_channels)
-    temb = m.time_embed(freqs)
-    h, g1 = convolve(z, g, m.patch_embed.conv_in)
-    x = m.patch_embed.res(h, g1, temb)
-    output("pixels", x, grid = g1)
-
-def image_out(arm, m):
-    g = arm.grid()
-    clip = arm.input("rows", dtype.bf16, "voxel", m.dims.hidden + m.t_freq_dim)
-    rows, freqs = ops.gather.split_rows(clip, m.dims.hidden)
-    temb = m.time_embed_2(freqs)
-    x = m.final_layer.res(rows, g, temb)
-    h = run_group_norm(x, g, m.final_layer.norm_out, True)
-    v, gv = convolve(h, g, m.final_layer.conv_out)
-    output("pixels", v, grid = gv)
-
-def biased_linear(in_dim, out_dim, dt, bias = True):
-    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
-    s = struct(
-        w = linear(in_dim, out_dim, dt),
-        bias = weight([out_dim]) if bias else None,
-    )
-
-    def forward(s, x):
-        y = s.w(x)
-        return y if s.bias == None else add_bias(s.bias, y)
-
-    return module(s, forward)
-def read_biased(reads, proj, stem):
-    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
-    reads.read(proj.w, stem + ".weight")
-    if proj.bias != None:
+    def read_biased(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
         reads.read(proj.bias, stem + ".bias")
 
-def group_norm(c, groups = GN_GROUPS):
-    return struct(
-        weight = weight([c], dtype.f32),
-        bias = weight([c], dtype.f32),
-        groups = groups,
-    )
-def read_conv(reads, c, stem):
-    """Read convolution `c` from `stem`, transmuted to taps-major layout."""
-    name = stem + ".weight"
-    reads.read_expr(c.w, src(name).transmute(c.w.shape, stored(name)))
-    reads.read(c.bias, stem + ".bias")
-def read_group_norm(reads, n, stem):
-    reads.read(n.weight, stem + ".weight")
-    reads.read(n.bias, stem + ".bias")
+    def read_conv(reads, conv_mod, stem):
+        name = stem + ".weight"
+        reads.read_expr(conv_mod.w, src(name).transmute(conv_mod.w.shape, stored(name)))
+        reads.read(conv_mod.bias, stem + ".bias")
+
+    def read_group_norm(reads, n, stem):
+        reads.read(n.w, stem + ".weight")
+        reads.read(n.bias, stem + ".bias")
+
+    def read_embedder(reads, e, prefix):
+        read_biased(reads, e.mlp_in, prefix + ".mlp.0")
+        read_biased(reads, e.mlp_out, prefix + ".mlp.2")
+
+    def read_resblock(reads, r, prefix):
+        read_group_norm(reads, r.norm_in, prefix + ".in_layers.0")
+        read_conv(reads, r.conv_in, prefix + ".in_layers.2")
+        read_biased(reads, r.emb, prefix + ".emb_layers.1")
+        read_group_norm(reads, r.norm_out, prefix + ".out_layers.0")
+        read_conv(reads, r.conv_out, prefix + ".out_layers.3")
+        if r.skip != None:
+            read_conv(reads, r.skip, prefix + ".skip_connection")
+
+    def read_rest(reads, m):
+        hd = c.head_dim
+        groups = c.q_heads // c.kv_heads
+        q_perm = head_permutation(c.q_heads, hd)
+        k_perm = head_permutation(c.kv_heads, hd)
+        rope_perm = rope_channels(hd)
+        qkv = qkv_rows(c.kv_heads, groups, hd, q_perm, k_perm)
+
+        for l, w in enumerate(m.trunk.layers):
+            at = lambda tail: "model.layers.{}.{}".format(l, tail)
+            reads.read(w.attn_norm.w, at("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, at("post_attention_layernorm.weight"))
+            reads.read_expr(w.qkv, src(at("self_attn.qkv_proj.weight")).gather(0, qkv))
+            reads.read_expr(w.q_norm.w, src(at("self_attn.query_layernorm.weight")).gather(0, rope_perm))
+            reads.read_expr(w.k_norm.w, src(at("self_attn.key_layernorm.weight")).gather(0, rope_perm))
+            reads.read(w.o_proj, at("self_attn.o_proj.weight"))
+            reads.read(w.mlp.router, at("mlp.gate.wg.weight"))
+
+            inter = c.moe_inter
+            hidden = c.hidden
+            # The release stores the shared expert's up rows, then its gate rows.
+            shared = src(at("mlp.shared_mlp.gate_and_up_proj.weight"))
+            reads.read_expr(w.mlp.shared.gate, shared.slice(0, c.shared_inter, c.shared_inter))
+            reads.read_expr(w.mlp.shared.up, shared.slice(0, 0, c.shared_inter))
+            reads.read(w.mlp.shared.down, at("mlp.shared_mlp.down_proj.weight"))
+
+            held = stored(at("mlp.experts.0.down_proj.weight"))
+            expert = lambda e, leaf: src(at("mlp.experts.{}.{}.weight".format(e, leaf)))
+            reads.read_expr(w.mlp.experts_gate_up, concat(0, [
+                swap_halves(expert(e, "gate_and_up_proj"), inter).transmute([1, 2 * inter, hidden], held)
+                for e in range(c.experts)
+            ]))
+            reads.read_expr(w.mlp.experts_down, concat(0, [
+                expert(e, "down_proj").transmute([1, hidden, inter], held)
+                for e in range(c.experts)
+            ]))
+
+        read_biased(reads, m.trunk.canvas.timestep_emb.mlp_in, "timestep_emb.mlp.0")
+        reads.read_expr(m.trunk.canvas.timestep_emb.mlp_out.w, doubled(src("timestep_emb.mlp.2.weight")))
+        reads.read_expr(m.trunk.canvas.timestep_emb.mlp_out.bias, doubled(src("timestep_emb.mlp.2.bias")))
+        read_embedder(reads, m.image_in.time_embed, "time_embed")
+        read_embedder(reads, m.image_out.time_embed, "time_embed_2")
+
+        read_conv(reads, m.image_in.conv_in, "patch_embed.model.0")
+        read_resblock(reads, m.image_in.res, "patch_embed.model.1")
+        read_resblock(reads, m.image_out.res, "final_layer.model.0")
+        read_group_norm(reads, m.image_out.norm_out, "final_layer.model.1.0")
+        read_conv(reads, m.image_out.conv_out, "final_layer.model.1.2")
+
+    return [
+        checkpoint(
+            "hf",
+            map = [
+                ("model.wte.weight", "trunk.embed"),
+                ("lm_head.weight", "trunk.head"),
+                ("model.ln_f.weight", "trunk.final_norm.w"),
+            ],
+            extra = read_rest,
+        ),
+    ]

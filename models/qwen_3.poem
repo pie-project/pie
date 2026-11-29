@@ -1,735 +1,981 @@
 # Qwen 3.5 / 3.6 / 3.8, Qwen3.8 Max, Ornith-1.5 and Qwen3-Next: GDN layers
 # with gated attention every few, dense or routed MLPs, a vision tower, and
 # their drafters. Qwen3.5-397B-A17B's configuration is Ornith-1.5's, so an
-# import reads either as Qwen3.5 unless told `--deployment ornith15-397b-...`. Ternary-Bonsai 27B and the test geometries are unlisted models of
-# it that tests trace and import by id.
+# import reads either as Qwen3.5 unless told `--deployment ornith15-397b-...`.
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "add_bias", "gate_sigmoid_mul", "hadamard_plain", "residual_add")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "gelu_tanh", "glu", "moe_sigmoid_gate_add")
-load(
-    "//lib/norm.poem",
-    "layernorm",
-    "rmsnorm_gated",
-    "rmsnorm_per_head_plus_one",
-    "rmsnorm_plus_one",
-)
+load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/reads.poem", "flattened", "squeezed")
 load("//lib/rope.poem", "yarn")
 load("//lib/ssm.poem", "gdn_gates")
 load("//pie/codec.poem", "bank", read_fused = "fused", "kept", read_weight = "weight")
 
-QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
-QWEN_VISION = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-QWEN_AUDIO = {
-    "<|audio_start|>": 248070,
-    "<|audio_end|>": 248071,
-    "<tts_pad>": 248072,
-    "<tts_text_bos>": 248073,
-    "<tts_text_eod>": 248074,
-    "<tts_text_bos_single>": 248075,
-    "<|audio_pad|>": 248076,
-}
-
-SMALL = struct(depth = 12, hidden = 768, heads = 12, inter = 3072)
-MEDIUM = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096)
-LARGE = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304)
-PATCH = 16
-TEMPORAL = 2
-PATCH_WIDTH = 3 * TEMPORAL * PATCH * PATCH
-MERGE = 2
-GRID_SIDE = 48
-POSITIONS = GRID_SIDE * GRID_SIDE
-CHANNELS = 3
-MROPE_SECTIONS = [11, 11, 10]
-
-def smart_resize(h, w, factor, min_pixels, max_pixels):
-    """Qwen's: each side rounded to a multiple of `factor`, the area clamped
-    to [min_pixels, max_pixels], an aspect ratio past 200 refused."""
-    long, short = max(h, w), min(h, w)
-    if short <= 0 or long > 200 * short:
-        fail("a {} x {} image has an aspect ratio past 200".format(h, w))
-    round_f = lambda x: int(x / factor + 0.5) * factor
-    floor_f = lambda x: int(x / factor) * factor
-    ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
-    h_bar, w_bar = round_f(h), round_f(w)
-    if h_bar * w_bar > max_pixels:
-        beta = sqrt(h * w / max_pixels)
-        h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = sqrt(min_pixels / (h * w))
-        h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
-    return (h_bar, w_bar)
-
-def VisionTower(size, out, dt):
-    """Qwen vision tower merging patches into `out`-wide rows (`module(s, forward)`)."""
-    th, ti = size.hidden, size.inter
-    merged = MERGE * MERGE * th
-    head_dim = th // size.heads
-
-    def block():
-        return struct(
-            norm1 = weight([th], dt),
-            norm1_bias = weight([th], dt),
-            qkv = linear(th, 3 * th, dt),
-            qkv_bias = weight([3 * th], dt),
-            proj = linear(th, th, dt),
-            proj_bias = weight([th], dt),
-            norm2 = weight([th], dt),
-            norm2_bias = weight([th], dt),
-            fc1 = linear(th, ti, dt),
-            fc1_bias = weight([ti], dt),
-            fc2 = linear(ti, th, dt),
-            fc2_bias = weight([th], dt),
-        )
-
-    s = struct(
-        hidden = th,
-        heads = size.heads,
-        head_dim = head_dim,
-        merge = MERGE,
-        patch = PATCH,
-        temporal = TEMPORAL,
-        patch_width = PATCH_WIDTH,
-        grid_side = GRID_SIDE,
-        positions = POSITIONS,
-        theta = 10000.0,
-        norm_eps = 1e-6,
-        sm_scale = f32(1.0 / f32(sqrt(head_dim))),
-        patch_embed = linear(PATCH_WIDTH, th, dt),
-        patch_embed_bias = weight([th], dt),
-        pos_embed = weight([POSITIONS, th], dt),
-        blocks = [block() for _ in range(size.depth)],
-        merger = struct(
-            norm = weight([th], dt),
-            norm_bias = weight([th], dt),
-            fc1 = linear(merged, merged, dt),
-            fc1_bias = weight([merged], dt),
-            fc2 = linear(merged, out, dt),
-            fc2_bias = weight([out], dt),
-        ),
-    )
-
-    def forward(s, inputs):
-        d = s.head_dim
-        x = ops.gather.pixels(inputs.pixels(3 * s.patch * s.patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", s.temporal)
-        segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
-
-        y = add_bias(s.patch_embed_bias, s.patch_embed(x))
-        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", s.grid_side)
-        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, s.positions)
-        y = residual_add(pos, y)
-
-        for b in s.blocks:
-            n = layernorm(y, b.norm1, b.norm1_bias, s.norm_eps)
-            q, k, v = ops.gather.split_qkv(add_bias(b.qkv_bias, b.qkv(n)), s.hidden, s.hidden)
-            q, k = ops.elemwise.rope(q, grid, d, s.theta, rotary.mrope([0, d // 4, d // 4], "blocked", d), k = k)
-            o = ops.attn.dense(q, k, v, segments, d, s.sm_scale)
-            y = residual_add(add_bias(b.proj_bias, b.proj(o)), y)
-
-            n = layernorm(y, b.norm2, b.norm2_bias, s.norm_eps)
-            a = gelu_tanh(add_bias(b.fc1_bias, b.fc1(n)))
-            y = residual_add(add_bias(b.fc2_bias, b.fc2(a)), y)
-
-        mg = s.merger
-        n = layernorm(y, mg.norm, mg.norm_bias, s.norm_eps)
-        folded = ops.gather.merge_rows(n, s.merge)
-        a = gelu_tanh(add_bias(mg.fc1_bias, mg.fc1(folded)))
-        return add_bias(mg.fc2_bias, mg.fc2(a))
-
-    return module(s, forward)
-def read_tower(reads, t, prefix, channels_last):
-    v = lambda s: prefix + s
-    flat = flattened(v("patch_embed.proj.weight"), t.patch_embed.shape, broadcast = True)
-    if channels_last:
-        per = t.patch_embed.shape[1] // CHANNELS
-        flat = flat.gather(1, [j * CHANNELS + c for c in range(CHANNELS) for j in range(per)])
-    reads.read_expr(t.patch_embed, flat)
-    reads.read(t.patch_embed_bias, v("patch_embed.proj.bias"))
-    reads.read(t.pos_embed, v("pos_embed.weight"))
-    for l, blk in enumerate(t.blocks):
-        n = lambda s: v("blocks.{}.{}".format(l, s))
-        for w, name in [
-            (blk.norm1, "norm1.weight"),
-            (blk.norm1_bias, "norm1.bias"),
-            (blk.qkv, "attn.qkv.weight"),
-            (blk.qkv_bias, "attn.qkv.bias"),
-            (blk.proj, "attn.proj.weight"),
-            (blk.proj_bias, "attn.proj.bias"),
-            (blk.norm2, "norm2.weight"),
-            (blk.norm2_bias, "norm2.bias"),
-            (blk.fc1, "mlp.linear_fc1.weight"),
-            (blk.fc1_bias, "mlp.linear_fc1.bias"),
-            (blk.fc2, "mlp.linear_fc2.weight"),
-            (blk.fc2_bias, "mlp.linear_fc2.bias"),
-        ]:
-            reads.read(w, n(name))
-    mg = t.merger
-    for w, name in [
-        (mg.norm, "merger.norm.weight"),
-        (mg.norm_bias, "merger.norm.bias"),
-        (mg.fc1, "merger.linear_fc1.weight"),
-        (mg.fc1_bias, "merger.linear_fc1.bias"),
-        (mg.fc2, "merger.linear_fc2.weight"),
-        (mg.fc2_bias, "merger.linear_fc2.bias"),
-    ]:
-        reads.read(w, v(name))
-def scatter(y, towered, inputs):
-    """`y` with vision tower rows scattered into media token positions."""
-    imaged = y.on(fact.has(fact.Media))
-    return ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-def positions(inputs, vision):
-    """Positions for trunk attention (M-RoPE when vision is enabled)."""
-    return inputs.mrope_positions() if vision else inputs.positions()
-def rope(q, k, positions, vision, rotary_dim, head_dim, theta, scaling = None):
-    mode = rotary.mrope(MROPE_SECTIONS, "interleaved", rotary_dim) if vision else rotary.partial(rotary_dim)
-    return ops.elemwise.rope(q, positions, head_dim, theta, mode, k = k, scaling = scaling)
-def routed(hidden, m, experts, proj, gate):
-    """Routed MoE banks + gated shared expert weights."""
-    return struct(
-        routed = True,
-        router = linear(hidden, m.experts, gate),
-        gate = expert_bank(m.experts, m.inter, hidden, experts),
-        up = expert_bank(m.experts, m.inter, hidden, experts),
-        down = expert_bank(m.experts, hidden, m.inter, experts),
-        shared = struct(
-            gate = linear(hidden, m.shared_inter, proj),
-            up = linear(hidden, m.shared_inter, proj),
-        ),
-        shared_down = linear(m.shared_inter, hidden, proj),
-        shared_gate = linear(hidden, 1, gate),
-        experts = m.experts,
-        top_k = m.top_k,
-        inter = m.inter,
-        shared_inter = m.shared_inter,
-    )
-def draft_attn(x, inputs, plan, a, head_dim, kv_heads, rope, append = True):
-    """Gated draft attention over `plan`, rotating q and k by `rope(q, k)`."""
-    d = head_dim
-    pages = inputs.kv(a.kv)
-    q, gate = ops.gather.split_q_gate(a.qg_proj(x), d)
-    k, v = a.k_proj(x), a.v_proj(x)
-    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
-    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
-    q, k = rope(q, k)
-    if append:
-        ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
-    o = ops.attn.paged(q, plan, pages, None, d, kv_heads, a.sm_scale)
-    return a.o_proj(gate_sigmoid_mul(o, gate))
-def norm_of(layout):
-    """Read norm weights, subtracting 1.0 for MLX-exported `(1 + w)` checkpoints."""
-    if layout.mlx:
-        return lambda name: src(name).bias(-1.0)
-    return lambda name: src(name)
-
-def dflash_head(
-        taps,
-        windows,
-        q_heads,
-        kv_heads,
-        head_dim,
-        inter,
-        theta,
-        block,
-        mask_token,
-        proposals_from = 1,
-        conv = None,
-        readout = "argmax",
-        attn_bias = False,
-        bidirectional = False):
-    return struct(
-        taps = taps,
-        windows = windows,
-        q_heads = q_heads,
-        kv_heads = kv_heads,
-        head_dim = head_dim,
-        inter = inter,
-        theta = theta,
-        block = block,
-        mask_token = mask_token,
-        proposals_from = proposals_from,
-        conv = conv,
-        readout = readout,
-        attn_bias = attn_bias,
-        bidirectional = bidirectional,
-    )
-def selector(rank, top_k):
-    return struct(kind = "selector", rank = rank, top_k = top_k)
-def markov(rank, top_k):
-    return struct(kind = "markov", rank = rank, top_k = top_k)
-def dflash_declare(head, hidden, vocab, norm_eps, w, kv, blocks_w = None):
-    """Declare DFlash drafter weights and KV states."""
-    bw = blocks_w if blocks_w != None else w
-    dq, dkv, hd = head.q_heads, head.kv_heads, head.head_dim
-    inter = head.inter
-
-    def dyn_conv():
-        c = head.conv
-        if c == None:
-            return None
-        return struct(
-            base = weight([2 * c.taps, hidden]),
-            proj = linear(hidden, 2 * c.taps * (hidden // c.group), w),
-            taps = c.taps,
-            group = c.group,
-        )
-
-    def block(window):
-        bias = lambda width: weight([width]) if head.attn_bias else None
-        return struct(
-            mixer_norm = weight([hidden]),
-            mixer_norm_eps = norm_eps,
-            attn = struct(
-                q_heads = dq,
-                kv_heads = dkv,
-                head_dim = hd,
-                rotary_dim = hd,
-                theta = head.theta,
-                sm_scale = f32(1.0 / f32(sqrt(hd))),
-                q_proj = linear(hidden, dq * hd, bw),
-                k_proj = linear(hidden, dkv * hd, bw),
-                v_proj = linear(hidden, dkv * hd, bw),
-                o_proj = linear(dq * hd, hidden, bw),
-                q_norm = weight([hd]),
-                q_norm_eps = norm_eps,
-                k_norm = weight([hd]),
-                k_norm_eps = norm_eps,
-                q_bias = bias(dq * hd),
-                k_bias = bias(dkv * hd),
-                v_bias = bias(dkv * hd),
-                o_bias = bias(hidden),
-                kv = state([tokens, 2, dkv, hd], kv),
-            ),
-            mlp_norm = weight([hidden]),
-            mlp_norm_eps = norm_eps,
-            mlp = struct(
-                gate = linear(hidden, inter, bw),
-                up = linear(hidden, inter, bw),
-                down = linear(inter, hidden, bw),
-                inter = inter,
-            ),
-            window = window,
-            attn_conv = dyn_conv(),
-            mlp_conv = dyn_conv(),
-        )
-
-    readout = head.readout
-    if readout == "argmax":
-        chooser = None
-    elif readout.kind == "selector":
-        chooser = struct(
-            kind = "selector",
-            hidden_projection = linear(hidden, readout.rank, w),
-            pred = weight([vocab, readout.rank]),
-            succ = weight([vocab, readout.rank]),
-            top_k = readout.top_k,
-        )
-    else:
-        chooser = struct(
-            kind = "markov",
-            hidden_projection = None,
-            pred = weight([vocab, readout.rank]),
-            succ = weight([vocab, readout.rank]),
-            top_k = readout.top_k,
-        )
-    return struct(
-        taps = head.taps,
-        fc = [linear(hidden, hidden, w) for _ in range(len(head.taps))],
-        hidden_norm = weight([hidden]),
-        hidden_norm_eps = norm_eps,
-        blocks = [block(window) for window in head.windows],
-        norm = weight([hidden]),
-        norm_eps = norm_eps,
-        block = head.block,
-        mask_token = head.mask_token,
-        selector = chooser,
-        proposals_from = head.proposals_from,
-        bidirectional = head.bidirectional,
-    )
-def bind_aux(d, reads, norm):
-    """Read DFlash weights from `aux.` checkpoint namespace."""
-    reads.read_expr(d.hidden_norm, norm("aux.hidden_norm.weight"))
-    span = d.fc[0].shape[1]
-    for i, bank in enumerate(d.fc):
-        reads.read_expr(bank, src("aux.fc.weight").slice(1, span * i, span))
-    for l, block in enumerate(d.blocks):
-        n = lambda s: "aux.layers.{}.{}".format(l, s)
-        a = block.attn
-        reads.read_expr(block.mixer_norm, norm(n("input_layernorm.weight")))
-        reads.read(a.q_proj, n("self_attn.q_proj.weight"))
-        reads.read(a.k_proj, n("self_attn.k_proj.weight"))
-        reads.read(a.v_proj, n("self_attn.v_proj.weight"))
-        reads.read(a.o_proj, n("self_attn.o_proj.weight"))
-        for bias, leaf in [(a.q_bias, "q_proj"), (a.k_bias, "k_proj"), (a.v_bias, "v_proj"), (a.o_bias, "o_proj")]:
-            if bias != None:
-                reads.read(bias, n("self_attn.{}.bias".format(leaf)))
-        reads.read_expr(a.q_norm, norm(n("self_attn.q_norm.weight")))
-        reads.read_expr(a.k_norm, norm(n("self_attn.k_norm.weight")))
-        reads.read_expr(block.mlp_norm, norm(n("post_attention_layernorm.weight")))
-        for c, which in [(block.attn_conv, "attention_conv"), (block.mlp_conv, "mlp_conv")]:
-            if c != None:
-                reads.read_expr(c.base, flattened(n("{}.base_kernel".format(which)), c.base.shape))
-                reads.read(c.proj, n("{}.kernel_projection.weight".format(which)))
-        reads.read(block.mlp.gate, n("mlp.gate_proj.weight"))
-        reads.read(block.mlp.up, n("mlp.up_proj.weight"))
-        reads.read(block.mlp.down, n("mlp.down_proj.weight"))
-    reads.read_expr(d.norm, norm("aux.norm.weight"))
-    sel = d.selector
-    if sel == None:
-        return
-    if sel.kind == "selector":
-        if sel.hidden_projection != None:
-            reads.read(sel.hidden_projection, "aux.candidate_selector.hidden_projection.weight")
-        reads.read(sel.pred, "aux.candidate_selector.predecessor_codebook")
-        reads.read(sel.succ, "aux.candidate_selector.successor_codebook")
-    else:
-        reads.read(sel.pred, "aux.markov_head.markov_w1.weight")
-        reads.read(sel.succ, "aux.markov_head.markov_w2.weight")
-def block_rows(d):
-    _ = d
-    return switch_is("block_draft", "on")
-def tap(d, layer, y, fused):
-    """Accumulate tapped trunk residual `y` after `layer` into `fused`."""
-    if layer not in d.taps:
-        return fused
-    part = d.fc[d.taps.index(layer)](y)
-    return part if fused == None else residual_add(part, fused)
-def biased(x, bias):
-    return x if bias == None else add_bias(bias, x)
-def conv_prepare(x, c):
-    if c == None:
-        return x, None
-    coeff = c.proj(x)
-    return ops.ssm.dyn_conv(x, coeff, c.base, 0, c.taps, c.group), coeff
-def conv_finish(y, c, coeff):
-    if c == None or coeff == None:
-        return y
-    return ops.ssm.dyn_conv(y, coeff, c.base, 1, c.taps, c.group)
-def arm(d, inputs, fused, h_block, block_draft):
-    """Draft block hidden states from trunk `fused` taps and embedded `h_block`."""
-    h_ctx = rmsnorm_plus_one(fused, d.hidden_norm, d.hidden_norm_eps)
-    ctx_positions = inputs.positions().on(~block_draft)
-    for b in d.blocks:
-        a = b.attn
-        hd = a.head_dim
-        k = biased(a.k_proj(h_ctx), a.k_bias)
-        v = biased(a.v_proj(h_ctx), a.v_bias)
-        k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
-        k = ops.elemwise.rope(k, ctx_positions, hd, a.theta, rotary.partial(a.rotary_dim))
-        ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
-
-    input_block = inputs.on(block_draft)
-    block_positions = inputs.positions().on(block_draft)
-    h = h_block
-    for b in d.blocks:
-        a = b.attn
-        hd = a.head_dim
-        plan = ops.attn.plan(input_block, a.q_heads, a.kv_heads, hd, b.window)
-        x = rmsnorm_plus_one(h, b.mixer_norm, b.mixer_norm_eps)
-        x, attn_coeff = conv_prepare(x, b.attn_conv)
-        q = biased(a.q_proj(x), a.q_bias)
-        k = biased(a.k_proj(x), a.k_bias)
-        v = biased(a.v_proj(x), a.v_bias)
-        q = rmsnorm_per_head_plus_one(q, a.q_norm, hd, a.q_norm_eps)
-        k = rmsnorm_per_head_plus_one(k, a.k_norm, hd, a.k_norm_eps)
-        q, k = ops.elemwise.rope(q, block_positions, hd, a.theta, rotary.partial(a.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
-        causal = b.window != None and not d.bidirectional
-        o = ops.attn.paged(q, plan, inputs.kv(a.kv), b.window, hd, a.kv_heads, a.sm_scale, causal = causal)
-        o = conv_finish(biased(a.o_proj(o), a.o_bias), b.attn_conv, attn_coeff)
-        h = residual_add(o, h)
-
-        x = rmsnorm_plus_one(h, b.mlp_norm, b.mlp_norm_eps)
-        x, mlp_coeff = conv_prepare(x, b.mlp_conv)
-        f = b.mlp.down(glu(b.mlp.gate(x), gating.swiglu(), up = b.mlp.up(x)))
-        h = residual_add(conv_finish(f, b.mlp_conv, mlp_coeff), h)
-    return rmsnorm_plus_one(h, d.norm, d.norm_eps)
-def plant_readout(d, logits, inputs, read, block_draft):
-    """Declare block drafter metadata and emit drafted logits and tokens."""
-    block_drafter(
-        logits,
-        rows = d.block,
-        mask_token = d.mask_token,
-        proposals_from = d.proposals_from,
-    )
-    dlogits = logits.on(block_draft)
-    output("mtp.logits", dlogits)
-    sel = d.selector
-    if sel != None:
-        unary, cand = ops.sampling.top_k(dlogits, sel.top_k)
-        hb = read.on(block_draft)
-        hp = sel.hidden_projection(hb) if sel.hidden_projection != None else None
-        toks = ops.gather.gather_rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
-        picks = ops.sampling.selector_walk(cand, unary, hp, toks, sel.pred, sel.succ, d.proposals_from)
-    else:
-        picks = ops.sampling.argmax([dlogits])
-    output("mtp.drafts", picks)
 # Qwen 3.5, 3.6 and 3.8 templates end a thinking request's prompt inside an open `<think>`.
-THINKING_CUE = "<think>\n"
-CHATML = template("chatml", thinking = True, tools = True, xml_tools = True, generation_suffix = THINKING_CUE, stop = QWEN_STOP)
-CHATML_INTERLEAVED = template("chatml", thinking = True, preserve_thinking = True, tools = True, generation_suffix = THINKING_CUE, stop = QWEN_STOP)
+TEMPLATE_CHATML = template(
+    "chatml",
+    thinking = True,
+    tools = True,
+    xml_tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TEMPLATE_INTERLEAVED = template(
+    "chatml",
+    thinking = True,
+    preserve_thinking = True,
+    tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
 # Qwen3.8's template opens a thinking request's system turn with its reasoning-effort instruction.
-CHATML_QWEN38 = template("chatml", thinking = True, preserve_thinking = True, reasoning_effort = True, tools = True, xml_tools = True, generation_suffix = THINKING_CUE, stop = QWEN_STOP)
+TEMPLATE_QWEN38 = template(
+    "chatml",
+    thinking = True,
+    preserve_thinking = True,
+    reasoning_effort = True,
+    tools = True,
+    xml_tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
 # Qwen3-Next's Instruct and Thinking releases share one configuration; its
 # Instruct template's cue opens no thinking block.
-CHATML_NEXT = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
-TOKENIZER = tokenizer(markers = [QWEN_STOP], parts = {"vision": [QWEN_VISION]})
-TOKENIZER_38 = tokenizer(markers = [QWEN_STOP], pinned = QWEN_AUDIO, parts = {"vision": [QWEN_VISION]})
+TEMPLATE_NEXT = template(
+    "chatml",
+    thinking = True,
+    tools = True,
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TOKENIZER = tokenizer(
+    markers = [["<|im_end|>", "<|endoftext|>"]],
+    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+)
+TOKENIZER_38 = tokenizer(
+    markers = [["<|im_end|>", "<|endoftext|>"]],
+    pinned = {
+        "<|audio_start|>": 248070,
+        "<|audio_end|>": 248071,
+        "<tts_pad>": 248072,
+        "<tts_text_bos>": 248073,
+        "<tts_text_eod>": 248074,
+        "<tts_text_bos_single>": 248075,
+        "<|audio_pad|>": 248076,
+    },
+    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+)
 
-def qwen(id, layers, vocab = 248320, template = CHATML, tokenizer = TOKENIZER, **kwargs):
-    return model(id, template = template, tokenizer = tokenizer, arch = "qwen3_5", layers = layers, vocab = vocab, **kwargs)
-
-def fixture(id, **kwargs):
-    return model(id, mini = True, template = CHATML, tokenizer = TOKENIZER, schema = [], **kwargs)
-
-U4 = dtype.u4g64
-BF = dtype.bf16
-U8 = dtype.u8g64
-F8 = dtype.e4m3tile128a8
-MODELOPT = [BF, dtype.nvfp4, F8]
-MODELOPT_A4 = [BF, dtype.nvfp4a4, F8]
-
-MODELS = [
-    qwen(
+SPECS = [
+    spec(
         "qwen36-27b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         drafters = ["mtp", "dflash"],
         layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = False,
+        inter = 17408,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = True,
+        dflash = {
+            "dflash": struct(
+                taps = [1, 16, 31, 46, 61],
+                windows = [2048, 2048, 2048, 2048, None],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 17408,
+                theta = 10000000.0,
+                block = 16,
+                mask_token = 248070,
+                proposals_from = 1,
+                conv = None,
+                readout = None,
+                bidirectional = False,
+            ),
+        },
         schema = [
-            schema(weights = U4, kv = BF, drafter = "mtp"),
-            schema(weights = U4, kv = BF, drafter = "dflash"),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
             # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV); the GDN
             # states stay bf16.
-            schema(weights = U4, kv = dtype.e4m3),
-            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
             # nvidia/Qwen3.6-*-NVFP4 as modelopt exports them and vLLM serves them:
             # experts, MLP and head NVFP4 against bf16 rows, attention and GDN
             # projections e4m3 under one scale, keys and values e4m3 (or bf16).
-            schema(weights = MODELOPT, kv = dtype.e4m3),
-            schema(weights = MODELOPT, kv = BF),
-            schema(weights = U4, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
         ],
     ),
-    qwen(
+    spec(
         "qwen38-27b",
-        template = CHATML_QWEN38,
+        template = TEMPLATE_QWEN38,
         tokenizer = TOKENIZER_38,
+        arch = "qwen3_5",
         parts = ["vision"],
         drafters = ["mtp", "dflash2", "dspark"],
         layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = False,
+        inter = 17408,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = True,
+        dflash = {
+            "dflash2": struct(
+                taps = [5, 19, 33, 47, 61],
+                windows = [2048, 2048, 2048, 2048, 2048],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 17408,
+                theta = 10000000.0,
+                block = 8,
+                mask_token = 248070,
+                proposals_from = 1,
+                conv = struct(taps = 2, group = 16),
+                readout = struct(kind = "selector", rank = 256, top_k = 16),
+                bidirectional = True,
+            ),
+            "dspark": struct(
+                taps = [1, 16, 31, 46, 61],
+                windows = [None, None, None, None, None],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 17408,
+                theta = 10000000.0,
+                block = 15,
+                mask_token = 248200,
+                proposals_from = 0,
+                conv = None,
+                readout = struct(kind = "markov", rank = 256, top_k = 16),
+                bidirectional = False,
+            ),
+        },
         schema = [
-            schema(weights = BF, kv = BF, drafter = "mtp"),
-            schema(weights = U4, kv = BF, drafter = "dflash2"),
-            schema(weights = U4, kv = BF, drafter = "dspark"),
-            schema(weights = U4, kv = BF, drafter = "mtp"),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = dtype.e4m3),
-            schema(weights = BF, kv = dtype.e4m3),
-            schema(weights = U4, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash2"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dspark"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
         ],
     ),
-    qwen(
+    spec(
         "qwen35-d0.8b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         drafters = ["mtp", "eagle"],
         layers = 24,
+        vocab = 248320,
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 16,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = False,
+        inter = 3584,
+        vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072),
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = dtype.e4m3),
-            schema(weights = BF, kv = BF, drafter = "eagle"),
-            schema(weights = BF, kv = BF, drafter = "mtp"),
-            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-            schema(weights = BF, kv = BF),
-            schema(weights = BF, kv = BF, drafter = "eagle", parts = ["vision"]),
-            schema(weights = U4, kv = BF, parts = ["vision"]),
-            schema(weights = U8, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "eagle"),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "eagle", parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
         ],
     ),
-    qwen("qwen35-d2b", layers = 24, schema = [schema(weights = U4, kv = BF)]),
-    qwen("qwen35-d3b", layers = 24, vocab = 151936),
-    qwen(
+    spec(
+        "qwen35-d2b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 24,
+        vocab = 248320,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 16,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = False,
+        inter = 6144,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+    ),
+    spec(
+        "qwen35-d3b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 24,
+        vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = False,
+        inter = 8192,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+    ),
+    spec(
         "qwen35-d4b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         drafters = ["mtp"],
         layers = 32,
+        vocab = 248320,
+        hidden = 2560,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = False,
+        inter = 9216,
+        vision = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096),
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF, drafter = "mtp"),
-            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-            schema(weights = BF, kv = BF),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
         ],
     ),
-    qwen("qwen35-a3b", layers = 40),
-    qwen(
+    spec(
+        "qwen35-a3b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 40,
+        vocab = 248320,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 256,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+    ),
+    spec(
         "qwen35-d9b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         drafters = ["mtp", "dflash"],
         layers = 32,
+        vocab = 248320,
+        hidden = 4096,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = False,
+        inter = 12288,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = False,
+        dflash = {
+            "dflash": struct(
+                taps = [1, 5, 9, 13, 17, 21, 25, 29],
+                windows = [4096, 4096, 4096, 4096, 4096, None],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 12288,
+                theta = 10000000.0,
+                block = 16,
+                mask_token = 248077,
+                proposals_from = 1,
+                conv = None,
+                readout = None,
+                bidirectional = False,
+            ),
+        },
         schema = [
-            schema(weights = U4, kv = BF, drafter = "dflash"),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF, drafter = "mtp"),
-            schema(weights = BF, kv = BF, drafter = "mtp", parts = ["vision"]),
-            schema(weights = BF, kv = BF),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp", parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
         ],
     ),
-    qwen(
+    spec(
         "qwen36-35b-a3b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         drafters = ["mtp", "dflash", "dflash2"],
         layers = 40,
+        vocab = 248320,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 256,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {
+            "dflash": struct(
+                taps = [1, 6, 11, 16, 22, 27, 32, 37],
+                windows = [4096, 4096, 4096, 4096, 4096, None],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 6144,
+                theta = 10000000.0,
+                block = 16,
+                mask_token = 248077,
+                proposals_from = 1,
+                conv = None,
+                readout = None,
+                bidirectional = False,
+            ),
+            "dflash2": struct(
+                taps = [1, 6, 11, 16, 22, 27, 32, 37],
+                windows = [2048, 2048, 2048, 2048, 2048, 2048],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 6144,
+                theta = 10000000.0,
+                block = 8,
+                mask_token = 248077,
+                proposals_from = 1,
+                conv = struct(taps = 2, group = 16),
+                readout = struct(kind = "selector", rank = 256, top_k = 16),
+                bidirectional = True,
+            ),
+        },
         schema = [
-            schema(weights = U4, kv = BF, drafter = "dflash"),
-            schema(weights = U4, kv = BF, drafter = "dflash2"),
-            schema(weights = U4, kv = BF, drafter = "mtp"),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "dflash2"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
             # Qwen3.6-35B-A3B-FP8 as released: its projections and experts as stored
             # (128-square blocks, activations e4m3 in 1x128), the rest bf16.
-            schema(weights = F8, kv = BF),
-            schema(weights = U4, kv = dtype.e4m3),
-            schema(weights = BF, kv = dtype.e4m3),
-            schema(weights = F8, kv = dtype.e4m3),
-            schema(weights = MODELOPT, kv = dtype.e4m3),
-            schema(weights = MODELOPT, kv = BF),
-            schema(weights = MODELOPT_A4, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.e4m3tile128a8], kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "qwen35-397b-a17b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         layers = 60,
+        vocab = 248320,
+        hidden = 4096,
+        attn_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 1024,
+        shared_inter = 1024,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF),
-            schema(weights = F8, kv = BF),
-            schema(weights = U4, kv = BF, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
         ],
     ),
-    qwen(
+    spec(
         "qwen35-122b-a10b",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 48,
+        vocab = 248320,
+        hidden = 3072,
+        attn_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 256,
+        top_k = 8,
+        inter = 1024,
+        shared_inter = 1024,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = F8, kv = BF),
-            schema(weights = U4, kv = BF),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
     ),
-    qwen(
+    spec(
         "qwen35-122b-a10b-mini",
         mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 8,
+        vocab = 248320,
+        hidden = 3072,
+        attn_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 8,
+        inter = 1024,
+        shared_inter = 1024,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = F8, kv = BF),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
         ],
     ),
-    qwen(
+    spec(
         "qwen3-next-80b-a3b",
-        template = CHATML_NEXT,
+        template = TEMPLATE_NEXT,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 48,
         vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = BF),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
             # Qwen3-Next-80B-A3B-FP8 as released (one B200 holds it): projections
             # and experts as stored, 128-square blocks against e4m3 activations.
-            schema(weights = F8, kv = BF),
-            schema(weights = F8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "qwen3-next-80b-a3b-mini",
         mini = True,
-        template = CHATML_NEXT,
+        template = TEMPLATE_NEXT,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 8,
         vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 10,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = F8, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "ornith15-397b",
-        template = CHATML_INTERLEAVED,
+        template = TEMPLATE_INTERLEAVED,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         parts = ["vision"],
         layers = 60,
+        vocab = 248320,
+        hidden = 4096,
+        attn_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 1024,
+        shared_inter = 1024,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = U4, kv = BF, parts = ["vision"]),
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "ornith15-397b-mini",
         mini = True,
-        template = CHATML_INTERLEAVED,
+        template = TEMPLATE_INTERLEAVED,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 5,
+        vocab = 248320,
+        hidden = 4096,
+        attn_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 10,
+        inter = 1024,
+        shared_inter = 1024,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "qwen38-max",
-        template = CHATML_INTERLEAVED,
+        template = TEMPLATE_INTERLEAVED,
         tokenizer = TOKENIZER_38,
+        arch = "qwen3_5",
         layers = 92,
+        vocab = 248320,
+        hidden = 8192,
+        attn_every = 4,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 128,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 2048,
+        shared_inter = 2048,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.e4m3),
         ],
     ),
-    qwen(
+    spec(
         "qwen38-max-mini",
         mini = True,
-        template = CHATML_INTERLEAVED,
+        template = TEMPLATE_INTERLEAVED,
         tokenizer = TOKENIZER_38,
+        arch = "qwen3_5",
         layers = 5,
+        vocab = 248320,
+        hidden = 8192,
+        attn_every = 4,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 128,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 10,
+        inter = 2048,
+        shared_inter = 2048,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = BF, kv = BF),
-            schema(weights = U4, kv = BF),
-            schema(weights = BF, kv = dtype.e4m3),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
         ],
     ),
-    qwen("qwen35-tiny", mini = True, layers = 4, schema = [schema(weights = U4, kv = BF)]),
-    qwen(
+    spec(
+        "qwen35-tiny",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 4,
+        vocab = 248320,
+        hidden = 256,
+        attn_every = 4,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 32,
+        theta = 10000000.0,
+        k_heads = 4,
+        v_heads = 8,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = False,
+        inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+    ),
+    spec(
         "qwen36-35b-a3b-mini",
         mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
         layers = 5,
+        vocab = 248320,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
         schema = [
-            schema(weights = U4, kv = BF),
-            schema(weights = MODELOPT, kv = dtype.e4m3),
-            schema(weights = MODELOPT, kv = BF),
-            schema(weights = MODELOPT_A4, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.e4m3tile128a8], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.e4m3tile128a8], kv = dtype.e4m3),
         ],
     ),
-    qwen("qwen36-35b-a3b-mini64", mini = True, layers = 5, schema = [schema(weights = U4, kv = BF)]),
-    qwen("qwen36-27b-mini", mini = True, layers = 8, schema = [schema(weights = U4, kv = BF)]),
-    qwen("qwen38-27b-mini", mini = True, template = CHATML_QWEN38, tokenizer = TOKENIZER_38, layers = 8, schema = [schema(weights = U4, kv = BF)]),
-    fixture("qwen36-27b-bonsai"),
-    # Served end to end (`scripts/tiny_qwen3_moe.py`): an inferlet reads its depth and vocabulary.
-    fixture("qwen3-a3b-micro", layers = 4, vocab = 2048),
-    fixture("qwen3-a3b-uncached-bank"),
-    fixture("qwen3-micro-text"),
-    fixture("qwen3-micro-text-rotated"),
-    fixture("qwen3-micro-text-hd128"),
-    fixture("qwen3-micro-text-hd128-rotated"),
-    fixture("qwen3-micro-text-hd256"),
-    fixture("qwen3-micro-text-hd256-rotated"),
-    fixture("qwen35-pico"),
+    spec(
+        "qwen36-35b-a3b-mini64",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 5,
+        vocab = 248320,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 64,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+    ),
+    spec(
+        "qwen36-27b-mini",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 8,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = False,
+        inter = 17408,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+    ),
+    spec(
+        "qwen38-27b-mini",
+        mini = True,
+        template = TEMPLATE_QWEN38,
+        tokenizer = TOKENIZER_38,
+        arch = "qwen3_5",
+        layers = 8,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = False,
+        inter = 17408,
+        vision = None,
+        vision_with_mtp = False,
+        dflash = {},
+        schema = [schema(weights = dtype.u4g64, kv = dtype.bf16)],
+    ),
 ]
 
 # The drafters published apart from the models they draft for.
@@ -742,317 +988,382 @@ PUBLISHED = [
     published(target = "mlx-community/Qwen3.5-9B-4bit", head = "z-lab/Qwen3.5-9B-DFlash", drafter = "dflash", deployment = "qwen35-d9b-dflash-u4g64-kv-bf16"),
 ]
 
-# The weights of Qwen 3.5 / 3.6 / 3.8: gated-delta (GDN) mixers with a gated
-# attention every few layers, dense or routed MLPs, a vision tower, an MTP or
-# EAGLE draft head or a DFlash-family block drafter; Ternary-Bonsai's
-# rotation signs; and the small geometries the engines' tests serve.
+# Submodules: vision tower, gated attention, GDN recurrence, routed MoE,
+# decoder layer, MTP/EAGLE draft head, and DFlash-family block drafters.
 
-# The Bonsai online-Hadamard rotation: a sign diagonal per rotated input width.
-
-BONSAI_BLOCK = 1024
-
-def turns(signs):
-    """Each input's turn by its sign diagonal: the weights reading it are
-    stored against it."""
-    by = lambda s: lambda w: w.turned(s, block = BONSAI_BLOCK)
-    return struct(hidden = by(signs.hidden), ssm = by(signs.ssm), ffn_down = by(signs.ffn_down))
-
-UNTURNED = struct(hidden = lambda w: w, ssm = lambda w: w, ffn_down = lambda w: w)
-
-def gated_attn(d, w, kv, t = UNTURNED):
-    """Gated attention over `d`'s heads, its projections at `w` (stored
-    against `t`'s turns), its keys and values the state `kv`."""
-    hd = d.head_dim
+def vision_block(th, ti, heads, dt):
+    """One ViT encoder block: pre-LayerNorm dense 2D-RoPE attention + GELU MLP."""
+    head_dim = th // heads
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
-        rotary_dim = d.rotary_dim,
-        theta = d.theta,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        qg_proj = t.hidden(linear(d.hidden, 2 * d.q_heads * hd, w)),
-        k_proj = t.hidden(linear(d.hidden, d.kv_heads * hd, w)),
-        v_proj = t.hidden(linear(d.hidden, d.kv_heads * hd, w)),
-        o_proj = t.ssm(linear(d.q_heads * hd, d.hidden, w)),
-        q_norm = weight([hd]),
-        q_norm_eps = d.norm_eps,
-        k_norm = weight([hd]),
-        k_norm_eps = d.norm_eps,
+        norm1 = layernorm(th, dt, eps = 1e-6),
+        qkv = linear(th, 3 * th, dt, bias = dt),
+        proj = linear(th, th, dt, bias = dt),
+        norm2 = layernorm(th, dt, eps = 1e-6),
+        fc1 = linear(th, ti, dt, bias = dt),
+        fc2 = linear(ti, th, dt, bias = dt),
+    )
+
+    def forward(s, y, grid, segments):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
+        q, k = ops.elemwise.rope(
+            q,
+            grid,
+            head_dim,
+            10000.0,
+            rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
+            k = k,
+        )
+        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(gelu_tanh(s.fc1(s.norm2(y)))), y)
+
+    return module(s, forward)
+
+def vision_merger(th, out, merge, dt):
+    """Spatial 2x2 patch merger projecting vision tokens into trunk width."""
+    merged = merge * merge * th
+    s = struct(
+        norm = layernorm(th, dt, eps = 1e-6),
+        fc1 = linear(merged, merged, dt, bias = dt),
+        fc2 = linear(merged, out, dt, bias = dt),
+    )
+
+    def forward(s, y):
+        folded = ops.gather.merge_rows(s.norm(y), merge)
+        return s.fc2(gelu_tanh(s.fc1(folded)))
+
+    return module(s, forward)
+
+def vision_tower(v, out, dt):
+    """Qwen vision tower merging 16x16 patches into `out`-wide trunk rows."""
+    th = v.hidden
+    patch = 16
+    temporal = 2
+    patch_width = 3 * temporal * patch * patch
+    merge = 2
+    grid_side = 48
+    positions = grid_side * grid_side
+    s = struct(
+        patch_embed = linear(patch_width, th, dt, bias = dt),
+        pos_embed = weight([positions, th], dt),
+        blocks = [vision_block(th, v.inter, v.heads, dt) for _ in range(v.depth)],
+        merger = vision_merger(th, out, merge, dt),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", temporal)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
+        pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
+        y = residual_add(pos, y)
+        for b in s.blocks:
+            y = b(y, grid, segments)
+        return s.merger(y)
+
+    return module(s, forward)
+
+def gated_attn(c, proj, kv, scaling, vision = False):
+    """Gated GQA with plus-one per-head q/k norms over paged `kv`."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
     )
-    return module(s, lambda a, x, inputs, m, lanes: attn_mixer(x, inputs, m, lanes, a))
 
-def gdn(d, proj, ba, conv_state, delta_state, t):
-    """A GDN mixer: its projections at `proj` (stored against `t`'s turns),
-    beta/alpha's at `ba`."""
-    k_w = d.k_heads * d.k_dim
-    v_w = d.v_heads * d.v_dim
+    def forward(s, x, inputs, lanes = None, plan = None):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        use_mrope = vision and plan == None
+        pos = inputs.mrope_positions() if use_mrope else inputs.positions()
+        mode = rotary.mrope([11, 11, 10], "interleaved", c.rotary_dim) if use_mrope else rotary.partial(c.rotary_dim)
+        q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = rope_scaling(scaling))
+        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+        if plan != None:
+            o = ops.attn.paged(q, plan, pages, None, hd, c.kv_heads, sm_scale)
+        else:
+            o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, proj, ba, conv_state, delta_state):
+    """Gated-delta recurrence over depthwise causal conv and recurrent state."""
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        k_heads = d.k_heads,
-        v_heads = d.v_heads,
-        k_dim = d.k_dim,
-        v_dim = d.v_dim,
-        qkv_width = qkv,
-        conv_kernel = d.conv_kernel,
-        in_qkv = t.hidden(linear(d.hidden, qkv, proj)),
-        in_z = t.hidden(linear(d.hidden, v_w, proj)),
-        in_b = linear(d.hidden, d.v_heads, ba),
-        in_a = linear(d.hidden, d.v_heads, ba),
-        conv = weight([qkv, d.conv_kernel]),
-        dt_bias = weight([d.v_heads]),
-        a_log = weight([d.v_heads], dtype.f32),
-        norm = weight([d.v_dim], dtype.f32),
-        norm_eps = d.norm_eps,
-        out_proj = t.ssm(linear(v_w, d.hidden, proj)),
+        in_qkv = linear(c.hidden, qkv, proj),
+        in_z = linear(c.hidden, v_w, proj),
+        in_b = linear(c.hidden, c.v_heads, ba),
+        in_a = linear(c.hidden, c.v_heads, ba),
+        conv = causal_conv(qkv, c.conv_kernel),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj),
         conv_state = conv_state,
         delta_state = delta_state,
     )
-    return module(s, lambda g, x, inputs: gdn_mixer(x, inputs, g))
 
-def media(id, deploy):
-    """How a still is spoken: framed by the processor's resize, cut into
-    `PATCH` patches in `MERGE` blocks, its tokens placed by mrope."""
-    if "vision" not in deploy.parts:
-        return None
-    return struct(image = struct(
-        patch = PATCH, block = MERGE, mrope = True,
-        prefix = "<|vision_start|>", placeholder = "<|image_pad|>", suffix = "<|vision_end|>",
-        frame = lambda h, w, budget: smart_resize(h, w, PATCH * MERGE, 65536, 16777216),
-    ))
+    def forward(s, x, inputs):
+        conv_state = inputs.state(s.conv_state)
+        delta_state = inputs.state(s.delta_state)
+        qkv = s.in_qkv(x)
+        z = s.in_z(x)
+        # The gates read each v head's beta and alpha side by side.
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        qkv = s.conv(qkv, conv_state)
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv, z, gates, delta_state, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        o = rmsnorm_gated(core, z, s.norm, c.v_dim, c.norm_eps, "silu")
+        return s.out_proj(o)
 
-BONSAI_WIDTHS = struct(hidden = 5120, ssm = 6144, ffn_down = 17408)
+    return module(s, forward)
 
-SLIDING = 2048
-
-HEADS = {
-    "qwen36-27b-dflash": dflash_head(
-        taps = [1, 16, 31, 46, 61], windows = [SLIDING] * 4 + [None], q_heads = 32, kv_heads = 8,
-        head_dim = 128, inter = 17408, theta = 10000000.0, block = 16, mask_token = 248070,
-    ),
-    "qwen38-27b-dflash2": dflash_head(
-        taps = [5, 19, 33, 47, 61], windows = [SLIDING] * 5, q_heads = 32, kv_heads = 8,
-        head_dim = 128, inter = 17408, theta = 10000000.0, block = 8, mask_token = 248070,
-        conv = struct(taps = 2, group = 16), readout = selector(rank = 256, top_k = 16),
-        bidirectional = True,
-    ),
-    "qwen38-27b-dspark": dflash_head(
-        taps = [1, 16, 31, 46, 61], windows = [None] * 5, q_heads = 32, kv_heads = 8,
-        head_dim = 128, inter = 17408, theta = 10000000.0, block = 15, mask_token = 248200,
-        proposals_from = 0, readout = markov(rank = 256, top_k = 16),
-    ),
-    "qwen36-35b-a3b-dflash": dflash_head(
-        taps = [1, 6, 11, 16, 22, 27, 32, 37], windows = [4096] * 5 + [None], q_heads = 32,
-        kv_heads = 8, head_dim = 128, inter = 6144, theta = 10000000.0, block = 16, mask_token = 248077,
-    ),
-    "qwen36-35b-a3b-dflash2": dflash_head(
-        taps = [1, 6, 11, 16, 22, 27, 32, 37], windows = [SLIDING] * 6, q_heads = 32, kv_heads = 8,
-        head_dim = 128, inter = 6144, theta = 10000000.0, block = 8, mask_token = 248077,
-        conv = struct(taps = 2, group = 16), readout = selector(rank = 256, top_k = 16),
-        bidirectional = True,
-    ),
-    "qwen35-d9b-dflash": dflash_head(
-        taps = [1, 5, 9, 13, 17, 21, 25, 29], windows = [4096] * 5 + [None], q_heads = 32,
-        kv_heads = 8, head_dim = 128, inter = 12288, theta = 10000000.0, block = 16, mask_token = 248077,
-    ),
-}
-
-def dims(**d):
-    base = dict(theta = 10000000.0, conv_kernel = 4, norm_eps = 1e-6, tower = None, draft = None,
-                dflash_head = None, rotate_kv = False)
-    base.update(d)
-    return base
-
-def dense(inter):
-    return struct(routed = False, inter = inter)
-
-def moe(experts, top_k, inter, shared_inter):
-    return struct(routed = True, experts = experts, top_k = top_k, inter = inter, shared_inter = shared_inter)
-
-def a3b(**over):
-    d = dims(hidden = 2048, layers = 40, attn_every = 4, q_heads = 16, kv_heads = 2, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 32, k_dim = 128, v_dim = 128,
-             mlp = moe(256, 8, 512, 512), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def d27b(**over):
-    d = dims(hidden = 5120, layers = 64, attn_every = 4, q_heads = 24, kv_heads = 4, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 48, k_dim = 128, v_dim = 128,
-             mlp = dense(17408), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def d0_8b(**over):
-    d = dims(hidden = 1024, layers = 24, attn_every = 4, q_heads = 8, kv_heads = 2, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 16, k_dim = 128, v_dim = 128,
-             mlp = dense(3584), vocab = 248320, tied = True)
-    d.update(over)
-    return d
-
-def a17b(**over):
-    """Qwen3.5-397B-A17B's geometry, as Ornith-1.5-397B ships it."""
-    d = dims(hidden = 4096, layers = 60, attn_every = 4, q_heads = 32, kv_heads = 2, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 64, k_dim = 128, v_dim = 128,
-             mlp = moe(512, 10, 1024, 1024), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def a10b(**over):
-    """Qwen3.5-122B-A10B."""
-    d = dims(hidden = 3072, layers = 48, attn_every = 4, q_heads = 32, kv_heads = 2, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 64, k_dim = 128, v_dim = 128,
-             mlp = moe(256, 8, 1024, 1024), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def next80b(**over):
-    """Qwen3-Next-80B-A3B: Qwen3.5-35B-A3B's mixer geometry, deeper, twice
-    the experts, ten a token, and Qwen 3's vocabulary."""
-    d = a3b(layers = 48, mlp = moe(512, 10, 512, 512), vocab = 151936)
-    d.update(over)
-    return d
-
-def a95b(**over):
-    """Qwen3.8 Max (2.4T-A95B), text only."""
-    d = dims(hidden = 8192, layers = 92, attn_every = 4, q_heads = 64, kv_heads = 4, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 128, k_dim = 128, v_dim = 128,
-             mlp = moe(512, 10, 2048, 2048), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def micro_text(head_dim, rotate_kv):
-    return dims(hidden = 128, layers = 2, attn_every = 1, q_heads = 4, kv_heads = 2, head_dim = head_dim,
-                rotary_dim = 16, k_heads = 4, v_heads = 4, k_dim = head_dim, v_dim = head_dim,
-                mlp = dense(256), vocab = 256, tied = True, rotate_kv = rotate_kv)
-
-FIXED = {
-    "qwen35-d2b": dims(hidden = 2048, layers = 24, attn_every = 4, q_heads = 8, kv_heads = 2,
-                       head_dim = 256, rotary_dim = 64, k_heads = 16, v_heads = 16, k_dim = 128,
-                       v_dim = 128, mlp = dense(6144), vocab = 248320, tied = True),
-    "qwen35-d3b": dims(hidden = 2048, layers = 24, attn_every = 4, q_heads = 16, kv_heads = 2,
-                       head_dim = 256, rotary_dim = 64, k_heads = 16, v_heads = 32, k_dim = 128,
-                       v_dim = 128, mlp = dense(8192), vocab = 151936, tied = True),
-    "qwen35-a3b": a3b(),
-    "qwen35-tiny": dims(hidden = 256, layers = 4, attn_every = 4, q_heads = 4, kv_heads = 2,
-                        head_dim = 64, rotary_dim = 32, k_heads = 4, v_heads = 8, k_dim = 128,
-                        v_dim = 128, mlp = dense(512), vocab = 248320, tied = True),
-    # Every weight, pool and activation of a fire fits one Cerebras PE.
-    "qwen35-pico": dims(hidden = 16, layers = 2, attn_every = 2, q_heads = 1, kv_heads = 1,
-                        head_dim = 8, rotary_dim = 4, theta = 10000.0, k_heads = 1, v_heads = 1,
-                        k_dim = 8, v_dim = 8, mlp = dense(32), vocab = 32, tied = True),
-    "qwen36-35b-a3b-mini": a3b(layers = 5, mlp = moe(16, 8, 512, 512)),
-    "qwen36-35b-a3b-mini64": a3b(layers = 5, mlp = moe(64, 8, 512, 512)),
-    "ornith15-397b-mini": a17b(layers = 5, mlp = moe(16, 10, 1024, 1024)),
-    "qwen35-122b-a10b": a10b(),
-    "qwen35-122b-a10b-mini": a10b(layers = 8, mlp = moe(16, 8, 1024, 1024)),
-    "qwen3-next-80b-a3b": next80b(),
-    "qwen3-next-80b-a3b-mini": next80b(layers = 8, mlp = moe(16, 10, 512, 512)),
-    "qwen38-max": a95b(),
-    "qwen38-max-mini": a95b(layers = 5, mlp = moe(16, 10, 2048, 2048)),
-    "qwen3-a3b-micro": dims(hidden = 512, layers = 4, attn_every = 1, q_heads = 8, kv_heads = 2,
-                            head_dim = 64, rotary_dim = 64, k_heads = 8, v_heads = 8, k_dim = 64,
-                            v_dim = 64, mlp = moe(32, 4, 128, 128), vocab = 2048, tied = True),
-    "qwen3-a3b-uncached-bank": dims(hidden = 2048, layers = 1, attn_every = 1, q_heads = 8,
-                                    kv_heads = 2, head_dim = 64, rotary_dim = 64, k_heads = 8,
-                                    v_heads = 8, k_dim = 64, v_dim = 64,
-                                    mlp = moe(32, 4, 512, 512), vocab = 2048, tied = True),
-    "qwen3-micro-text": micro_text(64, False),
-    "qwen3-micro-text-rotated": micro_text(64, True),
-    "qwen3-micro-text-hd128": micro_text(128, False),
-    "qwen3-micro-text-hd128-rotated": micro_text(128, True),
-    "qwen3-micro-text-hd256": micro_text(256, False),
-    "qwen3-micro-text-hd256-rotated": micro_text(256, True),
-    "qwen36-27b-bonsai": d27b(),
-    "qwen36-27b-mini": d27b(layers = 8),
-    "qwen38-27b-mini": d27b(layers = 8),
-}
-
-def d4b(**over):
-    d = dims(hidden = 2560, layers = 32, attn_every = 4, q_heads = 16, kv_heads = 4, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 32, k_dim = 128, v_dim = 128,
-             mlp = dense(9216), vocab = 248320, tied = True)
-    d.update(over)
-    return d
-
-def d9b(**over):
-    d = dims(hidden = 4096, layers = 32, attn_every = 4, q_heads = 16, kv_heads = 4, head_dim = 256,
-             rotary_dim = 64, k_heads = 16, v_heads = 32, k_dim = 128, v_dim = 128,
-             mlp = dense(12288), vocab = 248320, tied = False)
-    d.update(over)
-    return d
-
-def drafting(id, draft):
-    return {"draft": draft, "dflash_head": HEADS["{}-{}".format(id, draft)]}
-
-# The models that draft or carry a tower, by id and drafter: the dims they
-# build, the tower a vision deployment adds, and what they override.
-DRAFTED = {
-    ("qwen36-27b", None): (d27b, LARGE, {}),
-    ("qwen38-27b", None): (d27b, LARGE, {}),
-    ("qwen36-27b", "mtp"): (d27b, LARGE, {"draft": "mtp"}),
-    ("qwen38-27b", "mtp"): (d27b, LARGE, {"draft": "mtp"}),
-    ("qwen36-27b", "dflash"): (d27b, None, drafting("qwen36-27b", "dflash")),
-    ("qwen38-27b", "dflash2"): (d27b, None, drafting("qwen38-27b", "dflash2")),
-    ("qwen38-27b", "dspark"): (d27b, None, drafting("qwen38-27b", "dspark")),
-    ("ornith15-397b", None): (a17b, LARGE, {}),
-    ("qwen35-397b-a17b", None): (a17b, LARGE, {}),
-    ("qwen35-d4b", None): (d4b, MEDIUM, {}),
-    ("qwen35-d4b", "mtp"): (d4b, MEDIUM, {"draft": "mtp"}),
-    ("qwen35-d9b", None): (d9b, LARGE, {}),
-    ("qwen35-d9b", "mtp"): (d9b, LARGE, {"draft": "mtp"}),
-    ("qwen35-d9b", "dflash"): (d9b, None, drafting("qwen35-d9b", "dflash")),
-    ("qwen36-35b-a3b", None): (a3b, None, {}),
-    ("qwen36-35b-a3b", "mtp"): (a3b, None, {"draft": "mtp"}),
-    ("qwen36-35b-a3b", "dflash"): (a3b, None, drafting("qwen36-35b-a3b", "dflash")),
-    ("qwen36-35b-a3b", "dflash2"): (a3b, None, drafting("qwen36-35b-a3b", "dflash2")),
-}
-
-def drafted(id, deploy):
-    """The dims `id` builds for `deploy`'s parts and drafter; a model
-    `DRAFTED` names none of drafts with nothing and has no tower."""
-    vision = "vision" in deploy.parts and not (deploy.drafter == "mtp" and id in ["qwen35-d0.8b", "qwen35-d4b", "qwen35-d9b"])
-    if id == "qwen35-d0.8b":
-        return d0_8b(tower = SMALL if vision else None, draft = deploy.drafter)
-    build, tower, over = DRAFTED.get((id, deploy.drafter), (None, None, {}))
-    if ("vision" in deploy.parts) and tower == None or build == None and deploy.drafter != None:
-        fail("{} does not ship {}".format(id, deploy))
-    if build == None:
-        return dict(FIXED[id])
-    return build(tower = tower if vision else None, **over)
-
-def dense_mlp(w, hidden, inter, t = UNTURNED):
-    return struct(
-        routed = False,
-        gate = t.hidden(linear(hidden, inter, w)),
-        up = t.hidden(linear(hidden, inter, w)),
-        down = t.ffn_down(linear(inter, hidden, w)),
-        inter = inter,
+def routed_moe(c, experts, top_k, experts_dt, proj_dt, gate_dt):
+    """Softmax-routed SwiGLU experts beside a sigmoid-gated shared expert."""
+    s = struct(
+        router = linear(c.hidden, experts, gate_dt),
+        gate = expert_bank(experts, c.inter, c.hidden, experts_dt),
+        up = expert_bank(experts, c.inter, c.hidden, experts_dt),
+        down = expert_bank(experts, c.hidden, c.inter, experts_dt),
+        shared = swiglu(c.hidden, c.shared_inter, proj_dt),
+        shared_gate = linear(c.hidden, 1, gate_dt),
     )
 
-def modelopt_mix(weights):
-    """modelopt's mixed export (nvidia/Qwen3.6-*-NVFP4) as vLLM serves it:
-    experts, shared expert, dense MLP and head NVFP4 against bf16 rows
-    (`W4A16_NVFP4`), or the experts against NVFP4 rows; attention and GDN
-    projections e4m3 under one scale, read as 128-square blocks against e4m3
-    rows; the rest bf16. `None` for any other list."""
-    if len(weights) != 3 or weights[0] != dtype.bf16 or weights[2] != dtype.e4m3tile128a8:
-        return None
-    if weights[1] not in [dtype.nvfp4, dtype.nvfp4a4]:
-        return None
-    return struct(experts = weights[1], mlp = dtype.nvfp4, proj = weights[2])
+    def forward(s, x):
+        routes, weights = ops.linear.moe_route(s.router(x), experts, top_k, routing.softmax())
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
-def declare(id, deploy):
-    mix = modelopt_mix(deploy.weights)
-    if len(deploy.weights) != 1 and mix == None:
-        fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(id, deploy.weights))
-    w = deploy.weights[0]
-    d = drafted(id, deploy)
-    if deploy.layers:
-        d["layers"] = deploy.layers
-    if deploy.experts:
-        d["mlp"] = moe(deploy.experts, min(d["mlp"].top_k, deploy.experts), d["mlp"].inter, d["mlp"].shared_inter)
-    d = struct(**d)
-    if mix != None and d.draft != None:
-        fail("{}: modelopt's export ships no draft head".format(id))
-    bonsai = id == "qwen36-27b-bonsai"
+    return module(s, forward)
+
+def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, kv_dt, scaling, vision = False):
+    """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense or routed MLP."""
+    lora_a, lora_b = lora_banks(c.hidden)
+    is_attn = l % c.attn_every == c.attn_every - 1
+    qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
+    s = struct(
+        attn = gated_attn(c, proj, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt), scaling, vision = vision) if is_attn else None,
+        gdn = None if is_attn else gdn(
+            c,
+            proj,
+            ba,
+            state([c.conv_kernel, qkv], dtype.bf16),
+            state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+        ),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = routed_moe(c, experts, top_k, experts_dt, mlp_dt, gate_dt) if c.routed else swiglu(c.hidden, c.inter, mlp_dt),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, trunk_inputs, routes):
+        x = s.mixer_norm(y)
+        o = s.attn(x, inputs, lanes = trunk_inputs) if s.attn != None else s.gdn(x, inputs)
+        o = apply_lora(x, o, s, routes)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def mtp_drafter(c, w, kv, is_mtp, scaling):
+    """Single-step MTP or EAGLE draft head over trunk hidden states and logits."""
+    s = struct(
+        pre_fc = struct(
+            embedding = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+            hidden = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        ) if is_mtp else None,
+        fc_embed = linear(c.hidden, c.hidden, w),
+        fc_hidden = linear(c.hidden, c.hidden, w),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn = gated_attn(c, w, kv, scaling, vision = False),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(c.hidden, c.inter, w),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True) if is_mtp else None,
+    )
+
+    def forward(s, inputs, x, logits, embed, head):
+        input_draft = inputs.on(fact.drafts())
+        plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, None)
+        hidden = x.on(fact.drafts())
+        chosen = ops.sampling.argmax([logits.on(fact.drafts())])
+        e = embed(chosen)
+        if s.pre_fc != None:
+            e = s.pre_fc.embedding(e)
+            hidden = s.pre_fc.hidden(hidden)
+        dy = residual_add(s.fc_embed(e), s.fc_hidden(hidden))
+        o = s.attn(s.mixer_norm(dy), input_draft, plan = plan)
+        dy = residual_add(o, dy)
+        dy = residual_add(s.mlp(s.mlp_norm(dy)), dy)
+        read = s.norm(dy) if s.norm != None else dy
+        proposal = ops.linear.lm_head(read, head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+        draft_depth(1)
+
+    return module(s, forward)
+
+def dyn_conv(hidden, conv, w):
+    """Dynamic two-sided block convolution used by DFlash2 sublayers."""
+    s = struct(
+        base = weight([2 * conv.taps, hidden]),
+        proj = linear(hidden, 2 * conv.taps * (hidden // conv.group), w),
+    )
+
+    def forward(s, x, coeff = None):
+        if coeff == None:
+            c_out = s.proj(x)
+            return ops.ssm.dyn_conv(x, c_out, s.base, 0, conv.taps, conv.group), c_out
+        return ops.ssm.dyn_conv(x, coeff, s.base, 1, conv.taps, conv.group)
+
+    return module(s, forward)
+
+def dflash_attention(hidden, d, norm_eps, bw, kv, window):
+    """DFlash GQA with plus-one per-head q/k norms over paged `kv`."""
+    dq, dkv, hd = d.q_heads, d.kv_heads, d.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(hidden, dq * hd, bw),
+        k_proj = linear(hidden, dkv * hd, bw),
+        v_proj = linear(hidden, dkv * hd, bw),
+        o_proj = linear(dq * hd, hidden, bw),
+        q_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, block_inputs = None):
+        if block_inputs == None:
+            k, v = s.k_proj(x), s.v_proj(x)
+            k = s.k_norm(k)
+            k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
+            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            return None
+
+        plan = ops.attn.plan(block_inputs, dq, dkv, hd, window)
+        q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        causal = window != None and not d.bidirectional
+        o = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, dkv, sm_scale, causal = causal)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def dflash_block(hidden, d, norm_eps, w, bw, kv, window):
+    """One DFlash block: pre-norm GQA + SwiGLU with optional dynamic convolutions."""
+    s = struct(
+        mixer_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        attn = dflash_attention(hidden, d, norm_eps, bw, kv, window),
+        mlp_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        mlp = swiglu(hidden, d.inter, bw),
+        attn_conv = dyn_conv(hidden, d.conv, w) if d.conv != None else None,
+        mlp_conv = dyn_conv(hidden, d.conv, w) if d.conv != None else None,
+    )
+
+    def forward(s, h, inputs, block_inputs, positions):
+        x = s.mixer_norm(h)
+        attn_coeff = None
+        if s.attn_conv != None:
+            x, attn_coeff = s.attn_conv(x)
+        o = s.attn(x, inputs, positions, block_inputs = block_inputs)
+        if s.attn_conv != None:
+            o = s.attn_conv(o, attn_coeff)
+        h = residual_add(o, h)
+
+        x = s.mlp_norm(h)
+        mlp_coeff = None
+        if s.mlp_conv != None:
+            x, mlp_coeff = s.mlp_conv(x)
+        f = s.mlp(x)
+        if s.mlp_conv != None:
+            f = s.mlp_conv(f, mlp_coeff)
+        return residual_add(f, h)
+
+    return module(s, forward)
+
+def dflash_selector(hidden, vocab, readout, w):
+    """Candidate selector or Markov bigram lattice readout for DFlash2 / DSpark."""
+    s = struct(
+        hidden_projection = linear(hidden, readout.rank, w) if readout.kind == "selector" else None,
+        pred = weight([vocab, readout.rank]),
+        succ = weight([vocab, readout.rank]),
+    )
+
+    def forward(s, dlogits, inputs, read, block_draft, proposals_from):
+        unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
+        hb = read.on(block_draft)
+        hp = s.hidden_projection(hb) if s.hidden_projection != None else None
+        toks = ops.gather.gather_rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
+
+    return module(s, forward)
+
+def dflash_drafter(c, d, w, bw, kv_dt):
+    """DFlash-family block drafter fusing tapped trunk residuals into draft hidden states."""
+    s = struct(
+        fc = [linear(c.hidden, c.hidden, w) for _ in range(len(d.taps))],
+        hidden_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        blocks = [
+            dflash_block(c.hidden, d, c.norm_eps, w, bw, state([tokens, 2, d.kv_heads, d.head_dim], kv_dt), win)
+            for win in d.windows
+        ],
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        selector = dflash_selector(c.hidden, c.vocab, d.readout, w) if d.readout != None else None,
+    )
+
+    def forward(s, inputs, fused, h_block, block_draft):
+        h_ctx = s.hidden_norm(fused)
+        ctx_positions = inputs.positions().on(~block_draft)
+        for b in s.blocks:
+            b.attn(h_ctx, inputs, ctx_positions)
+
+        input_block = inputs.on(block_draft)
+        block_positions = inputs.positions().on(block_draft)
+        h = h_block
+        for b in s.blocks:
+            h = b(h, inputs, input_block, block_positions)
+        return s.norm(h)
+
+    return module(s, forward)
+
+# Root model: Qwen 3.5 / 3.6 / 3.8 / Ornith-1.5 / Qwen3-Next.
+
+def model(c, deploy):
+    ws = deploy.weights
+    mix = None
+    if len(ws) == 3 and ws[0] == dtype.bf16 and ws[1] in [dtype.nvfp4, dtype.nvfp4a4] and ws[2] == dtype.e4m3tile128a8:
+        mix = struct(experts = ws[1], mlp = dtype.nvfp4, proj = ws[2])
+    elif len(ws) != 1:
+        fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(c.id, ws))
+
+    if deploy.drafter != None and deploy.drafter not in c.drafters:
+        fail("{} does not ship {}".format(c.id, deploy))
+    for p in deploy.parts:
+        if p != "vision" or c.vision == None or deploy.drafter in c.dflash:
+            fail("{} does not ship {}".format(c.id, deploy))
+    if mix != None and deploy.drafter != None:
+        fail("{}: modelopt's export ships no draft head".format(c.id))
+
+    w = ws[0]
     dense = compute(w)
     # The release's FP8 (Qwen3.6-35B-A3B-FP8) as vLLM serves it: projections
     # and experts as stored, 128-square blocks against e4m3 activations; its
@@ -1060,733 +1371,565 @@ def declare(id, deploy):
     fp8 = w in [dtype.e4m3tile128, dtype.e4m3tile128a8]
     table = dtype.bf16 if fp8 else w
     gate = dtype.u8g64 if w == dtype.u4g64 else table
-    proj = w
-    experts = w
-    mlp_at = proj
-    head_at = proj if table == w else table
-    if mix != None:
-        proj = mix.proj
-        experts = mix.experts
-        mlp_at = mix.mlp
-        head_at = mix.mlp
-    hidden = d.hidden
-    attn_at = lambda l: l % d.attn_every == d.attn_every - 1
-    # Ternary-Bonsai stores its projections, table and head rotated against
-    # turned inputs, each input's turn by its width's sign diagonal.
-    signs = None
-    if bonsai:
-        sign = lambda width: weight([1, width])
-        signs = struct(
-            hidden = sign(BONSAI_WIDTHS.hidden),
-            ssm = sign(BONSAI_WIDTHS.ssm),
-            ffn_down = sign(BONSAI_WIDTHS.ffn_down),
-        )
-    t = turns(signs) if bonsai else UNTURNED
-    # An attention's keys and values, two planes of its kv heads a token.
-    kv = lambda: state([tokens, 2, d.kv_heads, d.head_dim], deploy.kv)
+    proj = mix.proj if mix != None else w
+    experts_dt = mix.experts if mix != None else w
+    mlp_dt = mix.mlp if mix != None else proj
+    head_dt = mix.mlp if mix != None else (proj if table == w else table)
+    ba = dense if fp8 or mix != None else proj
 
-    def layer(l):
-        lora_a, lora_b = lora_banks(hidden)
-        attn = None
-        delta = None
-        if attn_at(l):
-            attn = gated_attn(d, proj, kv(), t)
-        else:
-            # Ternary-Bonsai stores the GDN beta/alpha projections in bf16,
-            # not ternary: they are served as stored.
-            # The FP8 release keeps them unquantized, as does its router.
-            ba = dense if bonsai or fp8 or mix != None else proj
-            # The convolution's last taps over the q, k and v channels, and
-            # the recurrence's state a value head.
-            qkv = 2 * d.k_heads * d.k_dim + d.v_heads * d.v_dim
-            conv_state = state([d.conv_kernel, qkv], dtype.bf16)
-            delta_state = state([d.v_heads, d.k_dim, d.v_dim], dtype.bf16)
-            delta = gdn(d, proj, ba, conv_state, delta_state, t)
-        if d.mlp.routed:
-            mlp = routed(hidden, d.mlp, experts, mlp_at, gate)
-        else:
-            mlp = dense_mlp(mlp_at, hidden, d.mlp.inter, t)
-        s = struct(
-            attn = attn,
-            gdn = delta,
-            mixer_norm = weight([hidden]),
-            mixer_norm_eps = d.norm_eps,
-            mlp_norm = weight([hidden]),
-            mlp_norm_eps = d.norm_eps,
-            mlp = mlp,
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-        return module(s, layer_fwd)
+    layers = deploy.layers or c.layers
+    experts = (deploy.experts or c.experts) if c.routed else 0
+    top_k = min(c.top_k, experts) if c.routed else 0
+    # The native 262144 tokens a deployment's YaRN stretches (the cards:
+    # factor 4 toward a million).
+    scaling = yarn(deploy, 262144)
 
-    visual = VisionTower(d.tower, hidden, dense) if d.tower != None else None
+    build_tower = ("vision" in deploy.parts) and not (deploy.drafter == "mtp" and not c.vision_with_mtp)
+    dflash_cfg = c.dflash.get(deploy.drafter, None) if deploy.drafter != None else None
+    has_mtp = deploy.drafter in ["mtp", "eagle"]
+    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
 
-    blocks = ["dflash", "dflash2", "dspark"]
-    mtp = None
-    if d.draft != None and d.draft not in blocks:
-        inter = d.mlp.inter
-        p = "mtp" if d.draft == "mtp" else "aux"
-        mtp = struct(
-            prefix = p,
-            pre_fc = struct(
-                embedding = weight([hidden]),
-                hidden = weight([hidden]),
-                eps = d.norm_eps,
-            ) if d.draft == "mtp" else None,
-            fc_embed = linear(hidden, hidden, w),
-            fc_hidden = linear(hidden, hidden, w),
-            mixer_norm = weight([hidden]),
-            mixer_norm_eps = d.norm_eps,
-            attn = gated_attn(d, w, kv()),
-            mlp_norm = weight([hidden]),
-            mlp_norm_eps = d.norm_eps,
-            mlp = dense_mlp(w, hidden, inter),
-            norm = weight([hidden]) if d.draft == "mtp" else None,
-            norm_eps = d.norm_eps,
-        )
-    dflash = None
-    if d.draft in blocks:
-        dflash = dflash_declare(d.dflash_head, hidden, d.vocab, d.norm_eps, w, deploy.kv, blocks_w = proj)
-
-    # Ternary-Bonsai's token embedding is gathered whole, which no ternary
-    # kernel does: it is served decoded.
-    emb = t.hidden(embed(d.vocab, hidden, dense if bonsai else table))
-    head = None if d.tied else t.hidden(linear(hidden, d.vocab, head_at))
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = d.head_dim,
-        rotate_kv = d.rotate_kv,
-        # The native 262144 tokens a deployment's YaRN stretches (the cards:
-        # factor 4 toward a million).
-        rope = yarn(deploy, 262144),
-        embed = emb,
-        head = head,
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden]),
-        final_norm_eps = d.norm_eps,
-        tower = visual,
-        mtp = mtp,
+    s = struct(
+        embed = embed(c.vocab, c.hidden, table),
+        head = None if c.tied else linear(c.hidden, c.vocab, head_dt),
+        layers = [
+            decoder_layer(
+                l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate,
+                deploy.kv, scaling, vision = build_tower,
+            )
+            for l in range(layers)
+        ],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        tower = vision_tower(c.vision, c.hidden, dense) if build_tower else None,
+        mtp = mtp_drafter(c, w, kv(), deploy.drafter == "mtp", scaling) if has_mtp else None,
         # A dense deployment ending in an attention, drafting by itself,
         # keeps the rows a draft layer's keys and values would take.
-        draft_kv = kv() if mtp == None and dflash == None and attn_at(d.layers - 1) and not d.mlp.routed else None,
-        dflash = dflash,
-        bonsai = signs,
+        draft_kv = kv() if not has_mtp and dflash_cfg == None and ends_in_attn and not c.routed else None,
+        dflash = dflash_drafter(c, dflash_cfg, w, proj, deploy.kv) if dflash_cfg != None else None,
     )
 
-# How a Qwen 3.5 / 3.6 / 3.8 checkpoint is laid out: transformers', mlx_lm's
-# (its norms stored less one) and GGUF's spellings. Ternary-Bonsai's GGUF
-# also states its rotation's sign diagonals in its metadata, which its
-# contract carries as constants.
+    def forward(s, inputs):
+        dr = s.dflash
+        block_draft = None
+        if dr != None:
+            switch("block_draft", ["off", "on"])
+            block_draft = switch_is("block_draft", "on")
+        trunk_inputs = inputs.on(~block_draft) if dr != None else inputs
 
-# The Bonsai GGUF's rotation metadata.
+        towered = s.tower(inputs) if s.tower != None else None
 
-LAYOUTS = [
-    struct(
-        name = "transformers",
-        trunk = "model.language_model.",
-        head = "lm_head.weight",
-        tower = "model.visual.",
-        mlx = False,
-        config = "text_config.",
-    ),
-    struct(
-        name = "transformers_text",
-        trunk = "model.",
-        head = "lm_head.weight",
-        tower = None,
-        mlx = False,
-        config = "",
-    ),
-    struct(
-        name = "mlx_lm",
-        trunk = "language_model.model.",
-        head = "language_model.lm_head.weight",
-        tower = "vision_tower.",
-        mlx = True,
-        config = "text_config.",
-    ),
-]
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.has(fact.Media))
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
-# Qwen3-Next's release: transformers' names under `model.`, each GDN's q, k,
-# v and z (and its beta and alpha) one projection interleaved a key head at a
-# time, and each expert apart.
-NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
+        h_block = None
+        if dr != None:
+            h_block = y.on(block_draft)
+            y = y.on(~block_draft)
 
-def safetensors_checkpoint(layout, states = None):
-    """`layout`'s checkpoint map, recognized by its embedding: `safetensors(reads, m, layout)`."""
-    return checkpoint(
-        layout.name,
-        map = [],
-        recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight") and not has(NEXT_QKVZ),
-        states = states,
-        extra = lambda reads, m: safetensors(reads, m, layout),
-    )
+        routes = inputs.adapter_routes()
 
-def read_attn(reads, a, n, norm):
-    read_weight(reads, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
-    read_weight(reads, a.k_proj, n("self_attn.k_proj.weight"), quantized = "read")
-    read_weight(reads, a.v_proj, n("self_attn.v_proj.weight"), quantized = "read")
-    read_weight(reads, a.o_proj, n("self_attn.o_proj.weight"), quantized = "read")
-    reads.read_expr(a.q_norm, norm(n("self_attn.q_norm.weight")))
-    reads.read_expr(a.k_norm, norm(n("self_attn.k_norm.weight")))
+        def step(l, layer, carried):
+            y, fused = carried
+            y = layer(y, inputs, trunk_inputs, routes)
+            if dr != None and l in dflash_cfg.taps:
+                part = dr.fc[dflash_cfg.taps.index(l)](y)
+                fused = part if fused == None else residual_add(part, fused)
+            return (y, fused)
 
-def read_gdn(reads, g, n):
-    read_weight(reads, g.in_qkv, n("linear_attn.in_proj_qkv.weight"), quantized = "read")
-    read_weight(reads, g.in_z, n("linear_attn.in_proj_z.weight"), quantized = "read")
-    reads.read(g.in_b, n("linear_attn.in_proj_b.weight"))
-    reads.read(g.in_a, n("linear_attn.in_proj_a.weight"))
-    reads.read_expr(g.conv, squeezed(n("linear_attn.conv1d.weight")))
-    reads.read(g.dt_bias, n("linear_attn.dt_bias"))
-    reads.read(g.a_log, n("linear_attn.A_log"))
-    reads.read(g.norm, n("linear_attn.norm.weight"))
-    read_weight(reads, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+        y, fused = inputs.fold_layers(s.layers, (y, None), step)
 
-def read_routed(reads, f, n, layout):
-    reads.read(f.router, n("mlp.gate.weight"))
-    if layout.mlx:
-        reads.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
-        reads.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
-        reads.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
-    elif kept(f.gate):
-        # A quantized release stores each expert apart.
-        e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
-        bank(reads, f.gate, [[e(i, "gate_proj")] for i in range(f.experts)])
-        bank(reads, f.up, [[e(i, "up_proj")] for i in range(f.experts)])
-        bank(reads, f.down, [[e(i, "down_proj")] for i in range(f.experts)])
-    else:
-        # The release stores each expert's gate rows, then its up rows.
-        read_fused(reads, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
-        reads.read(f.down, n("mlp.experts.down_proj"))
-    read_weight(reads, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
-    read_weight(reads, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
-    read_weight(reads, f.shared_down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
-    reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+        x = s.final_norm(y)
+        head = s.embed if s.head == None else s.head
+        if dr != None:
+            hb = dr(inputs, fused, h_block, block_draft)
+            x = merge([hb, x])
+        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        logits = ops.linear.lm_head(x, head)
+        if dr != None:
+            block_drafter(
+                logits,
+                rows = dflash_cfg.block,
+                mask_token = dflash_cfg.mask_token,
+                proposals_from = dflash_cfg.proposals_from,
+            )
+            dlogits = logits.on(block_draft)
+            output("mtp.logits", dlogits)
+            picks = dr.selector(dlogits, inputs, x, block_draft, dflash_cfg.proposals_from) if dr.selector != None else ops.sampling.argmax([dlogits])
+            output("mtp.drafts", picks)
+        if s.mtp != None:
+            s.mtp(inputs, x, logits, s.embed, head)
+        elif dr == None and s.layers[-1].attn != None and not c.routed:
+            proposal = logits.on(fact.drafts())
+            output("mtp.logits", proposal)
+            output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+            draft_depth(1)
+        output("logits", logits)
 
-BLOCK_SIZE_KEY = "prism.hadamard.block_size"
-SIGN_MODE_KEY = "prism.hadamard.sign_mode"
-SIGN_WIDTHS_KEY = "prism.hadamard.sign_widths"
-SIGN_VALUES_KEY = "prism.hadamard.sign_values"
-GDN_V_GROUPED_KEY = "prism.hadamard.gdn_v_grouped"
+    return module(s, forward)
+
+# Domain metadata: vision framing and resize bounds.
+
+def media(c, deploy):
+    """How a still is spoken: framed by the processor's resize, cut into
+    16x16 patches in 2x2 merge blocks, its tokens placed by M-RoPE."""
+    if "vision" not in deploy.parts:
+        return None
+    patch = 16
+    merge = 2
+
+    def smart_resize(h, w, factor, min_pixels, max_pixels):
+        long, short = max(h, w), min(h, w)
+        if short <= 0 or long > 200 * short:
+            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
+        round_f = lambda x: int(x / factor + 0.5) * factor
+        floor_f = lambda x: int(x / factor) * factor
+        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
+        h_bar, w_bar = round_f(h), round_f(w)
+        if h_bar * w_bar > max_pixels:
+            beta = sqrt(h * w / max_pixels)
+            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = sqrt(min_pixels / (h * w))
+            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
+        return (h_bar, w_bar)
+
+    return struct(image = struct(
+        patch = patch,
+        block = merge,
+        mrope = True,
+        prefix = "<|vision_start|>",
+        placeholder = "<|image_pad|>",
+        suffix = "<|vision_end|>",
+        frame = lambda h, w, budget: smart_resize(h, w, patch * merge, 65536, 16777216),
+    ))
+
+# How a Qwen 3.5 / 3.6 / 3.8 / Qwen3-Next checkpoint is laid out: Hugging Face
+# safetensors (multimodal, text-only, or Qwen3-Next interleaved), MLX (norms
+# stored less one), and GGUF (reordering tiled v-heads into block order).
 
 def checkpoints(m):
-    if m.bonsai != None:
-        return [checkpoint(
-            "gguf",
-            map = [],
-            recognizes = lambda checkpoint: attribute_value(SIGN_VALUES_KEY) != None,
-            extra = gguf,
-        )]
-    arch = text_attribute("general.architecture") or ""
-    return [
-        safetensors_checkpoint(layout, configured(m, layout.config))
-        for layout in LAYOUTS
-    ] + [
-        checkpoint(
-            "qwen3_next",
-            map = [],
-            recognizes = lambda checkpoint: has(NEXT_QKVZ),
-            states = configured_next(m),
-            extra = qwen3_next,
-        ),
-        checkpoint(
-            "gguf",
-            map = [],
-            recognizes = lambda checkpoint: text_attribute("general.architecture") != None,
-            states = attributed(m, arch),
-            extra = gguf,
-        ),
-    ]
+    c = m.spec
+    next_qkvz = "model.layers.0.linear_attn.in_proj_qkvz.weight"
+    has_attn = any([w.attn != None for w in m.layers])
 
-def theta(m):
-    for w in m.layers:
-        if w.attn != None:
-            return w.attn.theta
-    return None
+    def configured(at):
+        states = [
+            config(at + "hidden_size", c.hidden),
+            config(at + "vocab_size", c.vocab),
+            config(at + "num_attention_heads", c.q_heads),
+            config(at + "num_key_value_heads", c.kv_heads),
+            config(at + "head_dim", c.head_dim),
+            config(at + "num_hidden_layers", len(m.layers), or_deeper = True),
+            config(at + "rms_norm_eps", c.norm_eps),
+        ]
+        if has_attn:
+            states.append(config(at + "rope_parameters.rope_theta", c.theta))
+        return states
 
-def configured(m, at):
-    """The shape a transformers configuration states of this model, its text
-    model's keys under `at`."""
-    states = [
-        config(at + "hidden_size", m.hidden),
-        config(at + "vocab_size", m.vocab),
-        config(at + "num_attention_heads", m.q_heads),
-        config(at + "num_key_value_heads", m.kv_heads),
-        config(at + "head_dim", m.head_dim),
-        config(at + "num_hidden_layers", len(m.layers), or_deeper = True),
-        config(at + "rms_norm_eps", m.final_norm_eps),
-    ]
-    if theta(m) != None:
-        states.append(config(at + "rope_parameters.rope_theta", theta(m)))
-    return states
+    def configured_next():
+        states = [
+            config("hidden_size", c.hidden),
+            config("vocab_size", c.vocab),
+            config("num_attention_heads", c.q_heads),
+            config("num_key_value_heads", c.kv_heads),
+            config("head_dim", c.head_dim),
+            config("num_hidden_layers", len(m.layers), or_deeper = True),
+            config("rms_norm_eps", c.norm_eps),
+        ]
+        if has_attn:
+            states.append(config("rope_theta", c.theta))
+        return states
 
-def configured_next(m):
-    """The shape Qwen3-Next's configuration states, its theta at the top."""
-    states = [
-        config("hidden_size", m.hidden),
-        config("vocab_size", m.vocab),
-        config("num_attention_heads", m.q_heads),
-        config("num_key_value_heads", m.kv_heads),
-        config("head_dim", m.head_dim),
-        config("num_hidden_layers", len(m.layers), or_deeper = True),
-        config("rms_norm_eps", m.final_norm_eps),
-    ]
-    if theta(m) != None:
-        states.append(config("rope_theta", theta(m)))
-    return states
+    def attributed(arch):
+        states = [
+            attribute(arch + ".embedding_length", c.hidden),
+            attribute(arch + ".block_count", len(m.layers), or_deeper = True),
+            attribute(arch + ".attention.head_count", c.q_heads),
+            attribute(arch + ".attention.head_count_kv", c.kv_heads),
+        ]
+        if has_attn:
+            states.append(attribute(arch + ".rope.freq_base", c.theta))
+        return states
 
-def next_gdn(reads, g, n):
-    """A Qwen3-Next GDN: `in_proj_qkvz` holds, a key head at a time, that
-    head's q, its k, and its group's v and z heads; `in_proj_ba` its group's
-    betas then alphas. Each is gathered into the block order the scan reads
-    (every q, every k, every v, every z; every beta, every alpha)."""
-    k_w, v_g = g.k_dim, (g.v_heads // g.k_heads) * g.v_dim
-    stride = 2 * k_w + 2 * v_g
-    pick = lambda at, width: [h * stride + at + i for h in range(g.k_heads) for i in range(width)]
-    qkvz = n("linear_attn.in_proj_qkvz.weight")
-    read_weight(reads, g.in_qkv, qkvz, rows = pick(0, k_w) + pick(k_w, k_w) + pick(2 * k_w, v_g), quantized = "read")
-    read_weight(reads, g.in_z, qkvz, rows = pick(2 * k_w + v_g, v_g), quantized = "read")
-    per = g.v_heads // g.k_heads
-    ba_pick = lambda at: [h * 2 * per + at + i for h in range(g.k_heads) for i in range(per)]
-    ba = src(n("linear_attn.in_proj_ba.weight"))
-    reads.read_expr(g.in_b, ba.gather(0, ba_pick(0)))
-    reads.read_expr(g.in_a, ba.gather(0, ba_pick(per)))
-    reads.read_expr(g.conv, squeezed(n("linear_attn.conv1d.weight")))
-    reads.read(g.dt_bias, n("linear_attn.dt_bias"))
-    reads.read(g.a_log, n("linear_attn.A_log"))
-    reads.read(g.norm, n("linear_attn.norm.weight"))
-    read_weight(reads, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+    def spelled(names):
+        for name in names:
+            if has(name):
+                return name
+        return None
 
-def qwen3_next(reads, m):
-    if m.tower != None or m.mtp != None:
-        fail("Qwen3-Next ships no vision tower, and its draft head is not read here")
-    norm = lambda name: src(name)
-    reads.read(m.embed, "model.embed_tokens.weight")
-    reads.read(m.final_norm, "model.norm.weight")
-    reads.read(m.head, "lm_head.weight")
-    for l, w in enumerate(m.layers):
-        n = lambda s: "model.layers.{}.{}".format(l, s)
-        reads.read(w.mixer_norm, n("input_layernorm.weight"))
-        reads.read(w.mlp_norm, n("post_attention_layernorm.weight"))
-        if w.attn != None:
-            read_attn(reads, w.attn, n, norm)
-        else:
-            next_gdn(reads, w.gdn, n)
-        f = w.mlp
+    def held(names):
+        name = spelled(names)
+        if name == None:
+            shape("` or `".join(names))
+        return name
+
+    def read_tower(reads, t, prefix, channels_last):
+        v = lambda s: prefix + s
+        flat = flattened(v("patch_embed.proj.weight"), t.patch_embed.w.shape, broadcast = True)
+        if channels_last:
+            per = t.patch_embed.w.shape[1] // 3
+            flat = flat.gather(1, [j * 3 + ch for ch in range(3) for j in range(per)])
+        reads.read_expr(t.patch_embed.w, flat)
+        reads.read(t.patch_embed.bias, v("patch_embed.proj.bias"))
+        reads.read(t.pos_embed, v("pos_embed.weight"))
+        for l, blk in enumerate(t.blocks):
+            n = lambda s: v("blocks.{}.{}".format(l, s))
+            for w, name in [
+                (blk.norm1.w, "norm1.weight"),
+                (blk.norm1.bias, "norm1.bias"),
+                (blk.qkv.w, "attn.qkv.weight"),
+                (blk.qkv.bias, "attn.qkv.bias"),
+                (blk.proj.w, "attn.proj.weight"),
+                (blk.proj.bias, "attn.proj.bias"),
+                (blk.norm2.w, "norm2.weight"),
+                (blk.norm2.bias, "norm2.bias"),
+                (blk.fc1.w, "mlp.linear_fc1.weight"),
+                (blk.fc1.bias, "mlp.linear_fc1.bias"),
+                (blk.fc2.w, "mlp.linear_fc2.weight"),
+                (blk.fc2.bias, "mlp.linear_fc2.bias"),
+            ]:
+                reads.read(w, n(name))
+        mg = t.merger
+        for w, name in [
+            (mg.norm.w, "merger.norm.weight"),
+            (mg.norm.bias, "merger.norm.bias"),
+            (mg.fc1.w, "merger.linear_fc1.weight"),
+            (mg.fc1.bias, "merger.linear_fc1.bias"),
+            (mg.fc2.w, "merger.linear_fc2.weight"),
+            (mg.fc2.bias, "merger.linear_fc2.bias"),
+        ]:
+            reads.read(w, v(name))
+
+    def read_attn(reads, a, n, norm):
+        read_weight(reads, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
+        read_weight(reads, a.k_proj, n("self_attn.k_proj.weight"), quantized = "read")
+        read_weight(reads, a.v_proj, n("self_attn.v_proj.weight"), quantized = "read")
+        read_weight(reads, a.o_proj, n("self_attn.o_proj.weight"), quantized = "read")
+        reads.read_expr(a.q_norm.w, norm(n("self_attn.q_norm.weight")))
+        reads.read_expr(a.k_norm.w, norm(n("self_attn.k_norm.weight")))
+
+    def read_gdn(reads, g, n):
+        read_weight(reads, g.in_qkv, n("linear_attn.in_proj_qkv.weight"), quantized = "read")
+        read_weight(reads, g.in_z, n("linear_attn.in_proj_z.weight"), quantized = "read")
+        reads.read(g.in_b, n("linear_attn.in_proj_b.weight"))
+        reads.read(g.in_a, n("linear_attn.in_proj_a.weight"))
+        reads.read_expr(g.conv.w, squeezed(n("linear_attn.conv1d.weight")))
+        reads.read(g.dt_bias, n("linear_attn.dt_bias"))
+        reads.read(g.a_log, n("linear_attn.A_log"))
+        reads.read(g.norm, n("linear_attn.norm.weight"))
+        read_weight(reads, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+
+    def read_routed(reads, f, n, is_mlx):
         reads.read(f.router, n("mlp.gate.weight"))
-        e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
-        for held, leg in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            bank(reads, held, [[e(i, leg)] for i in range(f.experts)])
+        if is_mlx:
+            reads.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
+            reads.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
+            reads.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
+        elif kept(f.gate):
+            e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
+            count = f.gate.shape[0]
+            bank(reads, f.gate, [[e(i, "gate_proj")] for i in range(count)])
+            bank(reads, f.up, [[e(i, "up_proj")] for i in range(count)])
+            bank(reads, f.down, [[e(i, "down_proj")] for i in range(count)])
+        else:
+            read_fused(reads, [f.gate, f.up], n("mlp.experts.gate_up_proj"), axis = 1)
+            reads.read(f.down, n("mlp.experts.down_proj"))
         read_weight(reads, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
         read_weight(reads, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
-        read_weight(reads, f.shared_down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
+        read_weight(reads, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
         reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
 
-def attributed(m, arch):
-    """The shape a GGUF's metadata states of this model, under `arch`."""
-    states = [
-        attribute(arch + ".embedding_length", m.hidden),
-        attribute(arch + ".block_count", len(m.layers), or_deeper = True),
-        attribute(arch + ".attention.head_count", m.q_heads),
-        attribute(arch + ".attention.head_count_kv", m.kv_heads),
-    ]
-    if theta(m) != None:
-        states.append(attribute(arch + ".rope.freq_base", theta(m)))
-    return states
-
-def spelled(names):
-    """The first of `names` the checkpoint holds, or `None`."""
-    for name in names:
-        if has(name):
-            return name
-    return None
-
-def held(names):
-    """The first of `names` the checkpoint holds, which it must."""
-    name = spelled(names)
-    if name == None:
-        # The checkpoint's refusal names every spelling.
-        shape("` or `".join(names))
-    return name
-
-def safetensors(reads, m, layout):
-    norm = norm_of(layout)
-    reads.read(m.embed, layout.trunk + "embed_tokens.weight")
-    reads.read_expr(m.final_norm, norm(layout.trunk + "norm.weight"))
-    if m.head != None:
-        reads.read(m.head, layout.head)
-
-    for l, w in enumerate(m.layers):
-        n = lambda s: "{}layers.{}.{}".format(layout.trunk, l, s)
-        reads.read_expr(w.mixer_norm, norm(n("input_layernorm.weight")))
-        reads.read_expr(w.mlp_norm, norm(n("post_attention_layernorm.weight")))
-        if w.attn != None:
-            read_attn(reads, w.attn, n, norm)
+    def read_dflash_aux(d, reads, norm):
+        reads.read_expr(d.hidden_norm.w, norm("aux.hidden_norm.weight"))
+        span = c.hidden
+        for i, fc in enumerate(d.fc):
+            reads.read_expr(fc, src("aux.fc.weight").slice(1, span * i, span))
+        for l, block in enumerate(d.blocks):
+            n = lambda s: "aux.layers.{}.{}".format(l, s)
+            a = block.attn
+            reads.read_expr(block.mixer_norm.w, norm(n("input_layernorm.weight")))
+            reads.read(a.q_proj, n("self_attn.q_proj.weight"))
+            reads.read(a.k_proj, n("self_attn.k_proj.weight"))
+            reads.read(a.v_proj, n("self_attn.v_proj.weight"))
+            reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+            reads.read_expr(a.q_norm.w, norm(n("self_attn.q_norm.weight")))
+            reads.read_expr(a.k_norm.w, norm(n("self_attn.k_norm.weight")))
+            reads.read_expr(block.mlp_norm.w, norm(n("post_attention_layernorm.weight")))
+            for cv, which in [(block.attn_conv, "attention_conv"), (block.mlp_conv, "mlp_conv")]:
+                if cv != None:
+                    reads.read_expr(cv.base, flattened(n("{}.base_kernel".format(which)), cv.base.shape))
+                    reads.read(cv.proj, n("{}.kernel_projection.weight".format(which)))
+            reads.read(block.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(block.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(block.mlp.down, n("mlp.down_proj.weight"))
+        reads.read_expr(d.norm.w, norm("aux.norm.weight"))
+        sel = d.selector
+        if sel == None:
+            return
+        if sel.hidden_projection != None:
+            reads.read(sel.hidden_projection, "aux.candidate_selector.hidden_projection.weight")
+            reads.read(sel.pred, "aux.candidate_selector.predecessor_codebook")
+            reads.read(sel.succ, "aux.candidate_selector.successor_codebook")
         else:
-            read_gdn(reads, w.gdn, n)
-        if w.mlp.routed:
-            read_routed(reads, w.mlp, n, layout)
-        else:
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+            reads.read(sel.pred, "aux.markov_head.markov_w1.weight")
+            reads.read(sel.succ, "aux.markov_head.markov_w2.weight")
 
-    if m.tower != None:
-        if layout.tower == None:
-            fail("a {} checkpoint holds no vision tower; import this deployment without it".format(layout.name))
-        read_tower(reads, m.tower, layout.tower, layout.mlx)
+    def read_safetensors(reads, m, name, trunk, head_name, tower_prefix, is_mlx):
+        norm = (lambda key: src(key).bias(-1.0)) if is_mlx else (lambda key: src(key))
+        reads.read(m.embed, trunk + "embed_tokens.weight")
+        reads.read_expr(m.final_norm.w, norm(trunk + "norm.weight"))
+        if m.head != None:
+            reads.read(m.head, head_name)
 
-    if m.mtp != None:
-        mtp = m.mtp
-        p = "aux" if has("aux.fc.weight") or has("aux.fc_embed.weight") else mtp.prefix
-        n = lambda s: "{}.layers.0.{}".format(p, s)
-        if mtp.pre_fc != None:
-            reads.read(mtp.pre_fc.embedding, p + ".pre_fc_norm_embedding.weight")
-            reads.read(mtp.pre_fc.hidden, p + ".pre_fc_norm_hidden.weight")
-        if has(p + ".fc_embed.weight"):
-            reads.read(mtp.fc_embed, p + ".fc_embed.weight")
-            reads.read(mtp.fc_hidden, p + ".fc_hidden.weight")
-        else:
-            half = mtp.fc_embed.shape[1]
-            reads.read_expr(mtp.fc_embed, src(p + ".fc.weight").slice(1, 0, half))
-            reads.read_expr(mtp.fc_hidden, src(p + ".fc.weight").slice(1, half, half))
-        a = mtp.attn
-        reads.read(mtp.mixer_norm, n("input_layernorm.weight"))
-        reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
-        reads.read(a.k_proj, n("self_attn.k_proj.weight"))
-        reads.read(a.v_proj, n("self_attn.v_proj.weight"))
-        reads.read(a.o_proj, n("self_attn.o_proj.weight"))
-        reads.read(a.q_norm, n("self_attn.q_norm.weight"))
-        reads.read(a.k_norm, n("self_attn.k_norm.weight"))
-        reads.read(mtp.mlp_norm, n("post_attention_layernorm.weight"))
-        reads.read(mtp.mlp.gate, n("mlp.gate_proj.weight"))
-        reads.read(mtp.mlp.up, n("mlp.up_proj.weight"))
-        reads.read(mtp.mlp.down, n("mlp.down_proj.weight"))
-        if mtp.norm != None:
-            reads.read(mtp.norm, p + ".norm.weight")
-
-    if m.dflash != None:
-        bind_aux(m.dflash, reads, norm)
-
-def v_head_reorder_rows(prefix, heads, width, k_heads, rep):
-    """The rows that reorder a GDN tensor's v-heads from a GGUF's tiled
-    ("v-grouped") layout into the block layout the scan pairs by: a v-head at
-    block position `p` lives at tiled index `(p % rep) * k_heads + p // rep`;
-    `prefix` leading rows (the fused q and k) pass through."""
-    idx = list(range(prefix))
-    for p in range(heads):
-        base = prefix + ((p % rep) * k_heads + p // rep) * width
-        idx.extend(range(base, base + width))
-    return idx
-
-def gguf(reads, m):
-    if m.tower != None:
-        fail("this deployment declares a vision tower and no GGUF spelling of one is settled; import it from the safetensors checkpoint")
-    if m.mtp != None:
-        fail("this deployment declares an MTP draft head and no GGUF spelling of one is settled; import it from the safetensors checkpoint")
-    minus_one = lambda e: e.bias(-1.0)
-    # llama.cpp's qwen35 converters store the GDN v-heads tiled, for ggml's
-    # broadcast; the reads reorder every v-head-indexed tensor to the block
-    # order the scan pairs by. A Hadamard-folded out_proj (Ternary-Bonsai's,
-    # `gdn_v_grouped`) keeps its columns in block order.
-    out_grouped = attribute_value(GDN_V_GROUPED_KEY) == True
-    tiled = out_grouped or text_attribute("general.architecture") in ["qwen35", "qwen35moe"]
-
-    reads.read(m.embed, "token_embd.weight")
-    reads.read_over(m.final_norm, "output_norm.weight", minus_one)
-    if m.head != None:
-        reads.read(m.head, held(["output.weight", "token_embd.weight"]))
-
-    for l, w in enumerate(m.layers):
-        n = lambda s: "blk.{}.{}".format(l, s)
-        reads.read_over(w.mixer_norm, n("attn_norm.weight"), minus_one)
-        reads.read_over(w.mlp_norm, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), minus_one)
-        if w.attn != None:
-            a = w.attn
-            reads.read(a.qg_proj, n("attn_q.weight"))
-            reads.read(a.k_proj, n("attn_k.weight"))
-            reads.read(a.v_proj, n("attn_v.weight"))
-            reads.read(a.o_proj, n("attn_output.weight"))
-            reads.read_over(a.q_norm, n("attn_q_norm.weight"), minus_one)
-            reads.read_over(a.k_norm, n("attn_k_norm.weight"), minus_one)
-        else:
-            g = w.gdn
-            k_w = 2 * g.k_heads * g.k_dim
-            heads = g.v_heads
-            width = g.v_dim
-            rep = heads // g.k_heads
-            untile = tiled and rep > 1   # one v-head per k-head is the same either way
-            sigma = lambda prefix, width: v_head_reorder_rows(prefix, heads, width, g.k_heads, rep)
-
-            # `ssm_in` is qkv's rows, then z's.
-            fused = spelled([n("ssm_in.weight")])
-            z_base = k_w + heads * width
-            if fused != None and untile:
-                rows = sigma(k_w, width) + [z_base + i for i in sigma(0, width)]
-                read_fused(reads, [g.in_qkv, g.in_z], fused, rows = rows)
-            elif fused != None:
-                read_fused(reads, [g.in_qkv, g.in_z], fused)
-            elif untile:
-                reads.read_expr(g.in_qkv, src(n("attn_qkv.weight")).gather(0, sigma(k_w, width)))
-                reads.read_expr(g.in_z, src(n("attn_gate.weight")).gather(0, sigma(0, width)))
+        for l, w in enumerate(m.layers):
+            n = lambda s: "{}layers.{}.{}".format(trunk, l, s)
+            reads.read_expr(w.mixer_norm.w, norm(n("input_layernorm.weight")))
+            reads.read_expr(w.mlp_norm.w, norm(n("post_attention_layernorm.weight")))
+            if w.attn != None:
+                read_attn(reads, w.attn, n, norm)
             else:
-                reads.read(g.in_qkv, n("attn_qkv.weight"))
-                reads.read(g.in_z, n("attn_gate.weight"))
+                read_gdn(reads, w.gdn, n)
+            if hasattr(w.mlp, "router"):
+                read_routed(reads, w.mlp, n, is_mlx)
+            else:
+                reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+                reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+                reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
-            # `ssm_beta_alpha` is the betas' rows, then the alphas'.
-            fused = spelled([n("ssm_beta_alpha.weight")])
-            idx = sigma(0, 1)
-            if fused != None and untile:
-                read_fused(reads, [g.in_b, g.in_a], fused, rows = idx + [len(idx) + i for i in idx])
-            elif fused != None:
-                read_fused(reads, [g.in_b, g.in_a], fused)
+        if m.tower != None:
+            if tower_prefix == None:
+                fail("a {} checkpoint holds no vision tower; import this deployment without it".format(name))
+            read_tower(reads, m.tower, tower_prefix, is_mlx)
+
+        if m.mtp != None:
+            mtp = m.mtp
+            default_p = "mtp" if mtp.pre_fc != None else "aux"
+            p = "aux" if has("aux.fc.weight") or has("aux.fc_embed.weight") else default_p
+            n = lambda s: "{}.layers.0.{}".format(p, s)
+            if mtp.pre_fc != None:
+                reads.read(mtp.pre_fc.embedding.w, p + ".pre_fc_norm_embedding.weight")
+                reads.read(mtp.pre_fc.hidden.w, p + ".pre_fc_norm_hidden.weight")
+            if has(p + ".fc_embed.weight"):
+                reads.read(mtp.fc_embed, p + ".fc_embed.weight")
+                reads.read(mtp.fc_hidden, p + ".fc_hidden.weight")
             else:
-                for leg, name in [(g.in_b, n("ssm_beta.weight")), (g.in_a, n("ssm_alpha.weight"))]:
-                    if untile:
-                        reads.read_expr(leg, src(name).gather(0, idx))
-                    else:
-                        reads.read(leg, name)
-            if untile:
-                reads.read_expr(g.conv, src(n("ssm_conv1d.weight")).gather(0, sigma(k_w, width)))
-                reads.read_expr(g.dt_bias, src(n("ssm_dt.bias")).gather(0, sigma(0, 1)))
+                half = c.hidden
+                reads.read_expr(mtp.fc_embed, src(p + ".fc.weight").slice(1, 0, half))
+                reads.read_expr(mtp.fc_hidden, src(p + ".fc.weight").slice(1, half, half))
+            a = mtp.attn
+            reads.read(mtp.mixer_norm.w, n("input_layernorm.weight"))
+            reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
+            reads.read(a.k_proj, n("self_attn.k_proj.weight"))
+            reads.read(a.v_proj, n("self_attn.v_proj.weight"))
+            reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+            reads.read(a.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(a.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(mtp.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(mtp.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(mtp.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(mtp.mlp.down, n("mlp.down_proj.weight"))
+            if mtp.norm != None:
+                reads.read(mtp.norm.w, p + ".norm.weight")
+
+        if m.dflash != None:
+            read_dflash_aux(m.dflash, reads, norm)
+
+    def read_qwen3_next(reads, m):
+        if m.tower != None or m.mtp != None:
+            fail("Qwen3-Next ships no vision tower, and its draft head is not read here")
+        norm = lambda key: src(key)
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+
+        k_w = c.k_dim
+        v_g = (c.v_heads // c.k_heads) * c.v_dim
+        stride = 2 * k_w + 2 * v_g
+        pick = lambda at, width: [h * stride + at + i for h in range(c.k_heads) for i in range(width)]
+        per = c.v_heads // c.k_heads
+        ba_pick = lambda at: [h * 2 * per + at + i for h in range(c.k_heads) for i in range(per)]
+
+        for l, w in enumerate(m.layers):
+            n = lambda s: "model.layers.{}.{}".format(l, s)
+            reads.read(w.mixer_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            if w.attn != None:
+                read_attn(reads, w.attn, n, norm)
             else:
-                reads.read(g.conv, n("ssm_conv1d.weight"))
-                reads.read(g.dt_bias, n("ssm_dt.bias"))
-            logarithm = spelled([n("ssm_a_log")])
-            if logarithm != None and untile:
-                reads.read_expr(g.a_log, src(logarithm).gather(0, sigma(0, 1)))
-            elif logarithm != None:
-                reads.read(g.a_log, logarithm)
-            elif has(n("ssm_a")):
-                a = src(n("ssm_a"))
+                g = w.gdn
+                qkvz = n("linear_attn.in_proj_qkvz.weight")
+                read_weight(reads, g.in_qkv, qkvz, rows = pick(0, k_w) + pick(k_w, k_w) + pick(2 * k_w, v_g), quantized = "read")
+                read_weight(reads, g.in_z, qkvz, rows = pick(2 * k_w + v_g, v_g), quantized = "read")
+                ba = src(n("linear_attn.in_proj_ba.weight"))
+                reads.read_expr(g.in_b, ba.gather(0, ba_pick(0)))
+                reads.read_expr(g.in_a, ba.gather(0, ba_pick(per)))
+                reads.read_expr(g.conv.w, squeezed(n("linear_attn.conv1d.weight")))
+                reads.read(g.dt_bias, n("linear_attn.dt_bias"))
+                reads.read(g.a_log, n("linear_attn.A_log"))
+                reads.read(g.norm, n("linear_attn.norm.weight"))
+                read_weight(reads, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
+            f = w.mlp
+            reads.read(f.router, n("mlp.gate.weight"))
+            e = lambda i, s: n("mlp.experts.{}.{}.weight".format(i, s))
+            count = f.gate.shape[0]
+            for leg, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+                bank(reads, leg, [[e(i, leaf)] for i in range(count)])
+            read_weight(reads, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"), quantized = "read")
+            read_weight(reads, f.shared.up, n("mlp.shared_expert.up_proj.weight"), quantized = "read")
+            read_weight(reads, f.shared.down, n("mlp.shared_expert.down_proj.weight"), quantized = "read")
+            reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+
+    def v_head_reorder_rows(prefix, heads, width, k_heads, rep):
+        idx = list(range(prefix))
+        for p in range(heads):
+            base = prefix + ((p % rep) * k_heads + p // rep) * width
+            idx.extend(range(base, base + width))
+        return idx
+
+    def read_gguf(reads, m):
+        if m.tower != None:
+            fail("this deployment declares a vision tower and no GGUF spelling of one is settled; import it from the safetensors checkpoint")
+        if m.mtp != None:
+            fail("this deployment declares an MTP draft head and no GGUF spelling of one is settled; import it from the safetensors checkpoint")
+        minus_one = lambda e: e.bias(-1.0)
+        # llama.cpp's qwen35 converters store the GDN v-heads tiled, for ggml's
+        # broadcast; the reads reorder every v-head-indexed tensor to the block
+        # order the scan pairs by. A v-grouped out_proj keeps its columns in block order.
+        out_grouped = attribute_value("prism.hadamard.gdn_v_grouped") == True
+        tiled = out_grouped or text_attribute("general.architecture") in ["qwen35", "qwen35moe"]
+
+        reads.read(m.embed, "token_embd.weight")
+        reads.read_over(m.final_norm.w, "output_norm.weight", minus_one)
+        if m.head != None:
+            reads.read(m.head, held(["output.weight", "token_embd.weight"]))
+
+        k_w = 2 * c.k_heads * c.k_dim
+        heads = c.v_heads
+        width = c.v_dim
+        rep = heads // c.k_heads
+        untile = tiled and rep > 1
+        sigma = lambda prefix, w: v_head_reorder_rows(prefix, heads, w, c.k_heads, rep)
+
+        for l, w in enumerate(m.layers):
+            n = lambda s: "blk.{}.{}".format(l, s)
+            reads.read_over(w.mixer_norm.w, n("attn_norm.weight"), minus_one)
+            reads.read_over(w.mlp_norm.w, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), minus_one)
+            if w.attn != None:
+                a = w.attn
+                reads.read(a.qg_proj, n("attn_q.weight"))
+                reads.read(a.k_proj, n("attn_k.weight"))
+                reads.read(a.v_proj, n("attn_v.weight"))
+                reads.read(a.o_proj, n("attn_output.weight"))
+                reads.read_over(a.q_norm.w, n("attn_q_norm.weight"), minus_one)
+                reads.read_over(a.k_norm.w, n("attn_k_norm.weight"), minus_one)
+            else:
+                g = w.gdn
+                fused = spelled([n("ssm_in.weight")])
+                z_base = k_w + heads * width
+                if fused != None and untile:
+                    rows = sigma(k_w, width) + [z_base + i for i in sigma(0, width)]
+                    read_fused(reads, [g.in_qkv, g.in_z], fused, rows = rows)
+                elif fused != None:
+                    read_fused(reads, [g.in_qkv, g.in_z], fused)
+                elif untile:
+                    reads.read_expr(g.in_qkv, src(n("attn_qkv.weight")).gather(0, sigma(k_w, width)))
+                    reads.read_expr(g.in_z, src(n("attn_gate.weight")).gather(0, sigma(0, width)))
+                else:
+                    reads.read(g.in_qkv, n("attn_qkv.weight"))
+                    reads.read(g.in_z, n("attn_gate.weight"))
+
+                fused = spelled([n("ssm_beta_alpha.weight")])
+                idx = sigma(0, 1)
+                if fused != None and untile:
+                    read_fused(reads, [g.in_b, g.in_a], fused, rows = idx + [len(idx) + i for i in idx])
+                elif fused != None:
+                    read_fused(reads, [g.in_b, g.in_a], fused)
+                else:
+                    for leg, name in [(g.in_b, n("ssm_beta.weight")), (g.in_a, n("ssm_alpha.weight"))]:
+                        if untile:
+                            reads.read_expr(leg, src(name).gather(0, idx))
+                        else:
+                            reads.read(leg, name)
+
                 if untile:
-                    a = a.gather(0, sigma(0, 1))
-                reads.read_expr(g.a_log, a.unary("neg_ln"))
+                    reads.read_expr(g.conv.w, src(n("ssm_conv1d.weight")).gather(0, sigma(k_w, width)))
+                    reads.read_expr(g.dt_bias, src(n("ssm_dt.bias")).gather(0, sigma(0, 1)))
+                else:
+                    reads.read(g.conv.w, n("ssm_conv1d.weight"))
+                    reads.read(g.dt_bias, n("ssm_dt.bias"))
+
+                logarithm = spelled([n("ssm_a_log")])
+                if logarithm != None and untile:
+                    reads.read_expr(g.a_log, src(logarithm).gather(0, sigma(0, 1)))
+                elif logarithm != None:
+                    reads.read(g.a_log, logarithm)
+                elif has(n("ssm_a")):
+                    a = src(n("ssm_a"))
+                    if untile:
+                        a = a.gather(0, sigma(0, 1))
+                    reads.read_expr(g.a_log, a.unary("neg_ln"))
+                else:
+                    held([n("ssm_a_log")])
+
+                reads.read(g.norm, n("ssm_norm.weight"))
+                if untile and not out_grouped:
+                    reads.read_expr(g.out_proj, src(n("ssm_out.weight")).gather(1, sigma(0, width)))
+                else:
+                    reads.read(g.out_proj, n("ssm_out.weight"))
+
+            f = w.mlp
+            if hasattr(f, "router"):
+                reads.read(f.router, n("ffn_gate_inp.weight"))
+                reads.read(f.gate, n("ffn_gate_exps.weight"))
+                reads.read(f.up, n("ffn_up_exps.weight"))
+                reads.read(f.down, n("ffn_down_exps.weight"))
+                reads.read(f.shared.gate, n("ffn_gate_shexp.weight"))
+                reads.read(f.shared.up, n("ffn_up_shexp.weight"))
+                reads.read(f.shared.down, n("ffn_down_shexp.weight"))
+                reads.read(f.shared_gate, n("ffn_gate_inp_shexp.weight"))
             else:
-                held([n("ssm_a_log")])
-            reads.read(g.norm, n("ssm_norm.weight"))
-            if untile and not out_grouped:
-                reads.read_expr(g.out_proj, src(n("ssm_out.weight")).gather(1, sigma(0, width)))
-            else:
-                reads.read(g.out_proj, n("ssm_out.weight"))
+                reads.read(f.gate, n("ffn_gate.weight"))
+                reads.read(f.up, n("ffn_up.weight"))
+                reads.read(f.down, n("ffn_down.weight"))
 
-        f = w.mlp
-        if not f.routed:
-            reads.read(f.gate, n("ffn_gate.weight"))
-            reads.read(f.up, n("ffn_up.weight"))
-            reads.read(f.down, n("ffn_down.weight"))
-        else:
-            reads.read(f.router, n("ffn_gate_inp.weight"))
-            reads.read(f.gate, n("ffn_gate_exps.weight"))
-            reads.read(f.up, n("ffn_up_exps.weight"))
-            reads.read(f.down, n("ffn_down_exps.weight"))
-            reads.read(f.shared.gate, n("ffn_gate_shexp.weight"))
-            reads.read(f.shared.up, n("ffn_up_shexp.weight"))
-            reads.read(f.shared_down, n("ffn_down_shexp.weight"))
-            reads.read(f.shared_gate, n("ffn_gate_inp_shexp.weight"))
-
-    if m.bonsai != None:
-        signs = decode_signs()
-        for sign in [m.bonsai.hidden, m.bonsai.ssm, m.bonsai.ffn_down]:
-            width = sign.shape[1]
-            if width not in signs:
-                fail("the Bonsai GGUF states no sign diagonal {} wide".format(width))
-            reads.read_expr(sign, constant(sign.name, signs[width], sign.shape, sign.dtype))
-
-def decode_signs():
-    """The sign diagonals a Ternary-Bonsai GGUF's metadata states, keyed by
-    width: `sign_values` cut into runs of `sign_widths`, each a whole number
-    of 1024-wide Hadamard blocks, every value exactly +1 or -1."""
-    mode = attribute_value(SIGN_MODE_KEY)
-    if mode == "identity":
-        return {}
-    if mode not in [None, "explicit"]:
-        fail("{} `{}` is not identity|explicit".format(SIGN_MODE_KEY, mode))
-    block = attribute_value(BLOCK_SIZE_KEY)
-    if block != 1024:
-        fail("{} is {}, and the Bonsai rotation is 1024 wide".format(BLOCK_SIZE_KEY, block))
-    widths = attribute_value(SIGN_WIDTHS_KEY)
-    values = attribute_value(SIGN_VALUES_KEY)
-    if type(widths) != "list" or type(values) != "list":
-        fail("the Bonsai GGUF states no {} and {}".format(SIGN_WIDTHS_KEY, SIGN_VALUES_KEY))
-    out = {}
-    at = 0
-    for width in widths:
-        if width <= 0 or width % block != 0 or at + width > len(values):
-            fail("prism.hadamard: invalid sign width {}".format(width))
-        run = values[at:at + width]
-        for k, v in enumerate(run):
-            if v != 1 and v != -1:
-                fail("prism.hadamard: sign {} of width {} is {}, not +/-1".format(k, width, v))
-        out[width] = [float(v) for v in run]
-        at += width
-    if at != len(values):
-        fail("prism.hadamard.sign_values length mismatch: widths consume {} of {}".format(at, len(values)))
-    return out
-
-# The forward of Qwen 3.5 / 3.6 / 3.8: gated-delta mixers walking their
-# recurrence, gated attention every few layers, a dense or routed MLP; a
-# vision tower's rows scattered into the embedding; the drafters'
-# proposals. Ternary-Bonsai's weights are stored rotated, so its forward turns
-# each rotated projection's input by the same Hadamard and signs; the KV-
-# rotated geometries turn their attention's q, k and v by a Hadamard.
-
-def run_moe(x, f):
-    """The routed MLP: `f.top_k` of `f.experts`, plus the gated shared expert."""
-    experts, weights = ops.linear.moe_route(
-        f.router(x),
-        f.experts,
-        f.top_k,
-        routing.softmax(),
-    )
-
-    gate = ops.linear.moe_matmul_select(x, f.gate, experts, f.top_k)
-    hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, experts, f.top_k))
-    routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, experts, f.top_k), weights)
-    gate, up = f.shared.gate(x), f.shared.up(x)
-    shared = f.shared_down(glu(gate, gating.swiglu(), up = up))
-    return moe_sigmoid_gate_add(routed, shared, f.shared_gate(x))
-
-def layer_fwd(w, l, carried, m, inputs, trunk_inputs, dr, routes):
-    y, fused = carried
-    x = rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
-    o = w.attn(x, inputs, m, trunk_inputs) if w.attn != None else w.gdn(x, inputs)
-    o = apply_lora(x, o, w, routes)
-    y = residual_add(o, y)
-
-    x = rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
-    y = residual_add(mlp(x, w.mlp), y)
-    if dr != None:
-        fused = tap(dr, l, y, fused)
-    return (y, fused)
-
-def forward(m, inputs):
-    dr = m.dflash
-    if dr != None:
-        switch("block_draft", ["off", "on"])
-    trunk_inputs = inputs.on(~block_rows(dr)) if dr != None else inputs
-
-    towered = m.tower(inputs) if m.tower != None else None
-
-    ids = inputs.tokens()
-    y = m.embed(ids)
-
-    if towered != None:
-        y = scatter(y, towered, inputs)
-
-    h_block = None
-    if dr != None:
-        h_block = y.on(block_rows(dr))
-        y = y.on(~block_rows(dr))
-
-    routes = inputs.adapter_routes()
-
-    y, fused = inputs.fold_layers(
-        m.layers,
-        (y, None),
-        lambda l, layer, carried: layer(l, carried, m, inputs, trunk_inputs, dr, routes),
-    )
-
-    x = rmsnorm_plus_one(y, m.final_norm, m.final_norm_eps)
-    head = m.embed if m.head == None else m.head
-    hb = None
-    if dr != None:
-        hb = arm(dr, inputs, fused, h_block, block_rows(dr))
-        x = merge([hb, x])
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    logits = ops.linear.lm_head(x, head)
-    if dr != None:
-        plant_readout(dr, logits, inputs, x, block_rows(dr))
-    if m.mtp != None:
-        draft(m, inputs, x, logits, head)
-    elif m.dflash == None and m.layers[-1].attn != None and not m.layers[-1].mlp.routed:
-        draft_self(m, inputs, x, logits, head)
-    output("logits", logits)
-
-def mlp(x, f):
-    if not f.routed:
-        gate, up = f.gate(x), f.up(x)
-        h = glu(gate, gating.swiglu(), up = up)
-        return f.down(h)
-    return run_moe(x, f)
-
-def draft(m, inputs, x, logits, head):
-    mtp = m.mtp
-    input_draft = inputs.on(fact.drafts())
-    dpos = input_draft.positions()
-    plan = ops.attn.plan(input_draft, m.q_heads, m.kv_heads, m.head_dim, None)
-    hidden = x.on(fact.drafts())
-    chosen = ops.sampling.argmax([logits.on(fact.drafts())])
-    e = m.embed(chosen)
-    if mtp.pre_fc != None:
-        pre = mtp.pre_fc
-        e = rmsnorm_plus_one(e, pre.embedding, pre.eps)
-        hidden = rmsnorm_plus_one(hidden, pre.hidden, pre.eps)
-    dy = residual_add(mtp.fc_embed(e), mtp.fc_hidden(hidden))
-
-    nx = rmsnorm_plus_one(dy, mtp.mixer_norm, mtp.mixer_norm_eps)
-    a = mtp.attn
-    o = draft_attn(nx, input_draft, plan, a, m.head_dim, m.kv_heads, lambda q, k: rope(q, k, dpos, False, a.rotary_dim, m.head_dim, a.theta, rope_scaling(m.rope)))
-    dy = residual_add(o, dy)
-
-    nx = rmsnorm_plus_one(dy, mtp.mlp_norm, mtp.mlp_norm_eps)
-    gate, up = mtp.mlp.gate(nx), mtp.mlp.up(nx)
-    f = mtp.mlp.down(glu(gate, gating.swiglu(), up = up))
-    dy = residual_add(f, dy)
-
-    read = rmsnorm_plus_one(dy, mtp.norm, mtp.norm_eps) if mtp.norm != None else dy
-    proposal = ops.linear.lm_head(read, head)
-    output("mtp.logits", proposal)
-    output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-    draft_depth(1)
-
-def draft_self(m, inputs, x, logits, head):
-    proposal = logits.on(fact.drafts())
-    output("mtp.logits", proposal)
-    output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-    draft_depth(1)
-
-def rotate(q, k, inputs, m, a):
-    vision = m.tower != None
-    return rope(q, k, positions(inputs, vision), vision, a.rotary_dim, m.head_dim, a.theta, rope_scaling(m.rope))
-
-def attn_mixer(x, inputs, m, lanes, a):
-    pages = inputs.kv(a.kv)
-    write_page = inputs.write_page(a.kv)
-    write_offset = inputs.write_offset(a.kv)
-    d = m.head_dim
-    q, gate = ops.gather.split_q_gate(a.qg_proj(x), d)
-    k = a.k_proj(x)
-    v = a.v_proj(x)
-    q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.q_norm_eps)
-    k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.k_norm_eps)
-    q, k = rotate(q, k, inputs, m, a)
-    # KV rotation: K and V are cached turned by a Hadamard, Q turned to keep
-    # the scores, and the output turned back once more.
-    if m.rotate_kv:
-        q = hadamard_plain(q, d)
-        k = hadamard_plain(k, d)
-        v = hadamard_plain(v, d)
-    ops.attn.kv_append(k, v, pages, write_page, write_offset)
-
-    # Each lane by its kind; a lane capturing scores reads them out too.
-    o = attend(q, lanes, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True, scores = True)
-    if m.rotate_kv:
-        o = hadamard_plain(o, d)
-    return a.o_proj(gate_sigmoid_mul(o, gate))
-
-def gdn_mixer(x, inputs, g):
-    conv_state = inputs.state(g.conv_state)
-    delta_state = inputs.state(g.delta_state)
-    qkv = g.in_qkv(x)
-    z = g.in_z(x)
-    # The gates read each v head's beta and alpha side by side.
-    ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
-
-    qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel)
-    gates = gdn_gates(ba, g.dt_bias, g.a_log)
-    core = ops.ssm.gated_delta(qkv, z, gates, delta_state, g.k_heads, g.v_heads, g.k_dim, g.v_dim)
-    o = rmsnorm_gated(core, z, g.norm, g.v_dim, g.norm_eps, "silu")
-    return g.out_proj(o)
+    arch = text_attribute("general.architecture") or ""
+    return [
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(next_qkvz),
+            states = configured("text_config."),
+            extra = lambda reads, m: read_safetensors(reads, m, "hf", "model.language_model.", "lm_head.weight", "model.visual.", False),
+        ),
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(next_qkvz),
+            states = configured(""),
+            extra = lambda reads, m: read_safetensors(reads, m, "hf", "model.", "lm_head.weight", None, False),
+        ),
+        checkpoint(
+            "mlx",
+            map = [],
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(next_qkvz),
+            states = configured("text_config."),
+            extra = lambda reads, m: read_safetensors(reads, m, "mlx", "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True),
+        ),
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda ckpt: has(next_qkvz),
+            states = configured_next(),
+            extra = read_qwen3_next,
+        ),
+        checkpoint(
+            "gguf",
+            map = [],
+            recognizes = lambda ckpt: text_attribute("general.architecture") != None,
+            states = attributed(arch),
+            extra = read_gguf,
+        ),
+    ]

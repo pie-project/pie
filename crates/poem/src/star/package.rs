@@ -75,7 +75,7 @@ impl Package {
                 &mut Vec::new(),
             )?;
         }
-        let manifest = match defining(name, &modules, &loaded, "MODELS")? {
+        let manifest = match defining(name, &modules, &loaded, "SPECS")? {
             Some(file) => Manifest::of(name, &modules[file])?,
             None => Manifest::default(),
         };

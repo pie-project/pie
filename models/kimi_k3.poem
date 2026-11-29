@@ -4,45 +4,278 @@
 # experts).
 
 load("//lib/attn.poem", "attend_mla", "mla_latents")
-load("//lib/elemwise.poem", "gate_sigmoid_mul", _res_blend = "res_blend", "residual_add")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_gated_by")
+load("//lib/nn.poem", "causal_conv", "rmsnorm")
+load("//lib/norm.poem", "rmsnorm_gated_by")
 load("//lib/reads.poem", "product", "squeezed")
 load("//pie/codec.poem", read_fused = "fused")
 
-def KDA(k, hidden, weights, conv, eps, gate_floor, gate_rank = None, **extra):
-    """KDA mixer over a short causal conv and f32 delta-rule state (`module(s, forward)`)."""
-    width = k.heads * k.head_dim
-    if gate_rank == None:
-        gate = [linear(hidden, width, weights)]
-    else:
-        gate = [
-            linear(hidden, gate_rank, weights),
-            linear(gate_rank, width, weights),
-        ]
+TEMPLATE_KIMI = template("kimi")
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "[EOS]"]])
+TEMPLATE_XTML = template("kimi3")
+TOKENIZER3 = tokenizer(markers = [["<|end_of_msg|>", "[EOS]", "[EOT]"]])
+
+SPECS = [
+    spec(
+        "kimik3-2.8t",
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k3",
+        layers = 93,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 1,
+        full_attn_every = 4,
+        # The release's last layer (index 92) is MLA whatever its place in the
+        # period; cuts keep each layer's kind by index.
+        last_full_layer = 92,
+        res_block = 12,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 96,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        kda_heads = 96,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 896,
+        top_k = 16,
+        routed_scaling = 1.0,
+        moe_inter = 3072,
+        shared_inter = 6144,
+        moe_latent = 3584,
+        moe_latent_norm = True,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 33792,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
+    spec(
+        "kimik3-mini",
+        mini = True,
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k3",
+        layers = 8,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4a8], kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = 92,
+        res_block = 4,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 96,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        kda_heads = 96,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 32,
+        top_k = 16,
+        routed_scaling = 1.0,
+        moe_inter = 3072,
+        shared_inter = 6144,
+        moe_latent = 3584,
+        moe_latent_norm = True,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 33792,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
+    # The release's first four layers with every expert: the dense layer,
+    # two KDA layers and an MLA one, in AttnRes blocks of two (as
+    # shrink_checkpoint.py rewrites the block for four layers).
+    spec(
+        "kimik3-l4",
+        mini = True,
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k3",
+        layers = 4,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.mxfp4a8], kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = 92,
+        res_block = 2,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 96,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        kda_heads = 96,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 896,
+        top_k = 16,
+        routed_scaling = 1.0,
+        moe_inter = 3072,
+        shared_inter = 6144,
+        moe_latent = 3584,
+        moe_latent_norm = True,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 33792,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
+    spec(
+        "kimik3",
+        template = TEMPLATE_KIMI,
+        tokenizer = TOKENIZER,
+        arch = "kimi_k3",
+        layers = 8,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        hidden = 2048,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = None,
+        res_block = 4,
+        attn_res = "at_block_start",
+        gate_floor = 0.0,
+        mla_heads = 16,
+        q_lora_rank = 768,
+        kv_lora_rank = 256,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        kda_heads = 16,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 64,
+        top_k = 6,
+        routed_scaling = 2.0,
+        moe_inter = 1024,
+        shared_inter = 1024,
+        moe_latent = None,
+        moe_latent_norm = False,
+        moe_bias = False,
+        moe_renorm = False,
+        dense_inter = 5632,
+        situ_beta = 1.0,
+        situ_cap = None,
+        norm_eps = 1e-5,
+    ),
+    # The simulator's gate (kda_tiny.py's): the release's structure, its KDA
+    # head width, conv, gate floor, AttnRes at every layer and SiTU, at hidden
+    # 256, two KDA heads, a 256-wide dense MLP, vocab 512, one (KDA) layer.
+    spec(
+        "kimik3-tiny",
+        mini = True,
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k3",
+        layers = 1,
+        vocab = 512,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        hidden = 256,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = 92,
+        res_block = 12,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 2,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        kda_heads = 2,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 8,
+        top_k = 2,
+        routed_scaling = 1.0,
+        moe_inter = 256,
+        shared_inter = 512,
+        moe_latent = None,
+        moe_latent_norm = False,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 256,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
+]
+
+# Submodules: AttnRes block blend, KDA linear attention, gated absorbed MLA,
+# SiTU dense/shared MLP, latent MoE wrapper, routed SiTU MoE, and decoder layer.
+
+def res_blend(hidden, weights, eps):
+    """AttnRes softmax residual blend across closed blocks and the running prefix."""
     s = struct(
-        heads = k.heads,
-        head_dim = k.head_dim,
-        conv_kernel = k.conv_kernel,
-        norm_eps = eps,
-        gate_floor = gate_floor,
-        q = linear(hidden, width, weights),
-        k = linear(hidden, width, weights),
-        v = linear(hidden, width, weights),
-        conv = weight([3 * width, k.conv_kernel], conv),
-        f_a = linear(hidden, k.f_rank, weights),
-        f_b = linear(k.f_rank, width, weights),
-        gate = gate,
-        b = linear(hidden, k.heads, weights),
-        dt_bias = weight([k.heads, k.head_dim], dtype.f32),
-        a_log = weight([k.heads], dtype.f32),
-        o_norm = weight([k.head_dim], dtype.f32),
-        o_norm_eps = eps,
-        o_proj = linear(width, hidden, weights),
-        conv_state = state([k.conv_kernel, 3 * width], dtype.bf16),
-        delta_state = state([k.heads, k.head_dim, k.head_dim], dtype.f32),
-        **extra
+        norm = weight([hidden], weights),
+        proj = weight([1, hidden], weights),
+    )
+
+    def forward(s, prefix, blocks):
+        return _res_blend(prefix, blocks, s.norm, eps, s.proj)
+
+    return module(s, forward)
+
+def kda_mixer(c, weights, conv_dt):
+    """KDA linear-attention mixer over a short causal conv and f32 delta-rule state."""
+    width = c.kda_heads * c.kda_head_dim
+    s = struct(
+        q = linear(c.hidden, width, weights),
+        k = linear(c.hidden, width, weights),
+        v = linear(c.hidden, width, weights),
+        conv = causal_conv(3 * width, c.kda_conv_kernel, conv_dt),
+        f_a = linear(c.hidden, c.kda_f_rank, weights),
+        f_b = linear(c.kda_f_rank, width, weights),
+        gate = linear(c.hidden, width, weights),
+        b = linear(c.hidden, c.kda_heads, weights),
+        dt_bias = weight([c.kda_heads, c.kda_head_dim], dtype.f32),
+        a_log = weight([c.kda_heads], dtype.f32),
+        o_norm = weight([c.kda_head_dim], dtype.f32),
+        o_proj = linear(width, c.hidden, weights),
+        conv_state = state([c.kda_conv_kernel, 3 * width], dtype.bf16),
+        delta_state = state([c.kda_heads, c.kda_head_dim, c.kda_head_dim], dtype.f32),
     )
 
     def forward(s, x, inputs):
@@ -52,790 +285,490 @@ def KDA(k, hidden, weights, conv, eps, gate_floor, gate_rank = None, **extra):
         f = s.f_b(s.f_a(x))
         b = s.b(x)
         core = ops.ssm.kda(
-            ops.ssm.causal_conv1d(qkv, s.conv, conv_st, s.conv_kernel),
+            s.conv(qkv, conv_st),
             f,
             b,
             s.dt_bias,
             s.a_log,
             delta_st,
-            s.heads,
-            s.head_dim,
-            s.norm_eps,
-            s.gate_floor,
+            c.kda_heads,
+            c.kda_head_dim,
+            c.kda_norm_eps,
+            c.gate_floor,
         )
-        g = x
-        for proj in s.gate:
-            g = proj(g)
-        o = rmsnorm_gated_by(core, g, s.o_norm, s.heads, s.o_norm_eps)
+        o = rmsnorm_gated_by(core, s.gate(x), s.o_norm, c.kda_heads, c.kda_norm_eps)
         return s.o_proj(o)
 
     return module(s, forward)
-def kda_qkv(at):
-    """Checkpoint names for the q, k, and v projections."""
-    return [at("self_attn.{}_proj.weight".format(p)) for p in ["q", "k", "v"]]
-def kda_conv(k, at):
-    """Packed `conv` weight expression concatenated from q, k, and v conv1d weights."""
-    return concat(k.conv.cut_axis, [squeezed(at("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]])
-def kda_gate(k, at):
-    """Output gate projection(s) paired with their checkpoint names."""
-    if len(k.gate) == 1:
-        return [(k.gate[0], at("self_attn.g_proj.weight"))]
-    return [(k.gate[0], at("self_attn.g_a_proj.weight")), (k.gate[1], at("self_attn.g_b_proj.weight"))]
 
-def mla_named(a, at):
-    """`a`'s MLA weights paired with checkpoint names produced by `at`."""
-    out = [
-        (a.q_a_proj, at("self_attn.q_a_proj.weight")),
-        (a.q_a_norm, at("self_attn.q_a_layernorm.weight")),
-        (a.q_b_proj, at("self_attn.q_b_proj.weight")),
-        (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
-        (a.kv_a_norm, at("self_attn.kv_a_layernorm.weight")),
-        (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
-    ]
-    if a.gate != None:
-        out.append((a.gate, at("self_attn.g_proj.weight")))
-    out.append((a.o_proj, at("self_attn.o_proj.weight")))
-    return out
-def mla_attend(x, inputs, q_nope, q_pe, a, selection = None, prefill_only = False):
-    """Absorbed MLA attention over latent `a.kv` (or `selection`), out through `a.o_proj`."""
-    def arm(qn, qp, lane_inputs, sel):
-        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
-        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
-        ops.attn.mla_plan(lane_inputs, a.heads, a.kv_lora_rank)
-        q = ops.attn.mla_absorb_q(qn, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
-        scored = attend_mla(
-            q,
-            qp,
-            lane_inputs,
-            a.kv,
-            a.heads,
-            a.kv_lora_rank,
-            a.sm_scale,
-            selection = sel,
-            prefill_only = prefill_only,
+def mla_mixer(c, weights, kv):
+    """Gated absorbed MLA attention over latent `s.kv`, its rope part unrotated."""
+    qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
+    v_width = c.mla_heads * c.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    s = struct(
+        q_a_proj = linear(c.hidden, c.q_lora_rank, weights),
+        q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, weights),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, weights),
+        kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), weights),
+        gate = linear(c.hidden, v_width, weights),
+        o_proj = linear(v_width, c.hidden, weights),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        kv_c, k_pe = mla_latents(s.kv_a_proj(x), s.kv_a_norm.w, c.norm_eps, c.kv_lora_rank)
+        q_nope, q_pe = ops.attn.mla_split_q_b(
+            s.q_b_proj(q_a),
+            c.mla_heads,
+            c.qk_nope_head_dim,
+            c.qk_rope_head_dim,
         )
-        return ops.attn.mla_absorb_out(scored, a.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
-    if selection == None and not prefill_only:
+        def arm(qn, qp, lane_inputs):
+            # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
+            # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+            ops.attn.mla_plan(lane_inputs, c.mla_heads, c.kv_lora_rank)
+            q = ops.attn.mla_absorb_q(qn, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+            scored = attend_mla(q, qp, lane_inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale)
+            return ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+
         one = fact.single_token()
         pre = ~one
         o = merge([
-            arm(q_nope.on(one), q_pe.on(one), inputs.on(one), None),
-            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre), None),
+            arm(q_nope.on(one), q_pe.on(one), inputs.on(one)),
+            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre)),
         ])
-    else:
-        o = arm(q_nope, q_pe, inputs, selection)
-    if a.gate != None:
-        o = gate_sigmoid_mul(o, a.gate(x))
-    return a.o_proj(o)
-KIMI = template("kimi")
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "[EOS]"]])
-XTML = template("kimi3")
-TOKENIZER3 = tokenizer(markers = [["<|end_of_msg|>", "[EOS]", "[EOT]"]])
+        o = gate_sigmoid_mul(o, s.gate(x))
+        return s.o_proj(o)
 
-MODELS = [
-    model(
-        "kimik3-2.8t",
-        template = XTML,
-        tokenizer = TOKENIZER3,
-        arch = "kimi_k3",
-        layers = 93,
-        vocab = 163840,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-        ],
-    ),
-    model(
-        "kimik3-mini",
-        mini = True,
-        template = XTML,
-        tokenizer = TOKENIZER3,
-        arch = "kimi_k3",
-        layers = 8,
-        vocab = 163840,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-            schema(weights = [dtype.bf16, dtype.mxfp4a8], kv = dtype.bf16),
-        ],
-    ),
-    model(
-        "kimik3-l4",
-        mini = True,
-        template = XTML,
-        tokenizer = TOKENIZER3,
-        arch = "kimi_k3",
-        layers = 4,
-        vocab = 163840,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-            schema(weights = [dtype.bf16, dtype.mxfp4a8], kv = dtype.bf16),
-        ],
-    ),
-    model(
-        "kimik3",
-        template = KIMI,
-        tokenizer = TOKENIZER,
-        arch = "kimi_k3",
-        layers = 8,
-        vocab = 163840,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-        ],
-    ),
-    model(
-        "kimik3-tiny",
-        mini = True,
-        template = XTML,
-        tokenizer = TOKENIZER3,
-        arch = "kimi_k3",
-        layers = 1,
-        vocab = 512,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-        ],
-    ),
-]
+    return module(s, forward)
 
-# The weights of Kimi-K3: KDA linear attention with an MLA layer every
-# fourth, one dense layer and then routed experts (in the released model a
-# latent MoE), the residual stream carried as AttnRes blocks.
-
-# Where AttnRes blends the residual stream with its closed blocks.
-
-def attention(d, hidden, weights, eps, kv, theta = None, gated = False, **extra):
-    """Latent attention, its projections in `weights`, its latent rows the
-    state `kv`. Its rope part is rotated at `theta`, or left as it is with
-    none; `gated` adds a sigmoid gate on its output. `extra` rides along."""
-    qk_head_dim = d.qk_nope_head_dim + d.qk_rope_head_dim
-    v_width = d.heads * d.v_head_dim
+def situ_mlp(hidden, inter, weights, beta, up_cap):
+    """Dense SiTU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
     s = struct(
-        heads = d.heads,
-        kv_lora_rank = d.kv_lora_rank,
-        qk_nope_head_dim = d.qk_nope_head_dim,
-        qk_rope_head_dim = d.qk_rope_head_dim,
-        v_head_dim = d.v_head_dim,
-        theta = theta,
-        sm_scale = f32(1.0 / f32(sqrt(qk_head_dim))),
-        q_a_proj = linear(hidden, d.q_lora_rank, weights),
-        q_a_norm = weight([d.q_lora_rank]),
-        q_a_norm_eps = eps,
-        q_b_proj = linear(d.q_lora_rank, d.heads * qk_head_dim, weights),
-        kv_a_proj = linear(hidden, d.kv_lora_rank + d.qk_rope_head_dim, weights),
-        kv_a_norm = weight([d.kv_lora_rank]),
-        kv_a_norm_eps = eps,
-        kv_b_proj = linear(d.kv_lora_rank, d.heads * (d.qk_nope_head_dim + d.v_head_dim), weights),
-        gate = linear(hidden, v_width, weights) if gated else None,
-        o_proj = linear(v_width, hidden, weights),
-        kv = kv,
-        **extra
-    )
-    return module(s, lambda a, x, inputs, plan: mla_mixer(x, inputs, plan, a))
-
-AT_BLOCK_START = "at_block_start"
-EVERY = "every"
-
-def fixture():
-    return struct(
-        hidden = 2048,
-        layers = 8,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full = False,
-        res_block = 4,
-        attn_res = AT_BLOCK_START,
-        gate_floor = 0.0,
-        mla = struct(
-            heads = 16,
-            q_lora_rank = 768,
-            kv_lora_rank = 256,
-            qk_nope_head_dim = 128,
-            qk_rope_head_dim = 64,
-            v_head_dim = 128,
-        ),
-        kda = struct(heads = 16, head_dim = 128, f_rank = 128, conv_kernel = 4, norm_eps = 1e-5),
-        moe = struct(
-            experts = 64,
-            top_k = 6,
-            routed_scaling = 2.0,
-            inter = 1024,
-            shared_inter = 1024,
-            latent = None,
-            latent_norm = False,
-            bias = False,
-            renorm = False,
-        ),
-        dense_inter = 5632,
-        situ_beta = 1.0,
-        situ_cap = None,
-        vocab = 163840,
-        norm_eps = 1e-5,
+        gate = linear(hidden, inter, weights),
+        up = linear(hidden, inter, weights),
+        down = linear(inter, hidden, weights),
     )
 
-# The release's layers: its last (index 92) an MLA layer whatever its place
-# in the period. A cut of fewer layers keeps each layer's kind by its index,
-# as transformers' config (`full_attn_layers`) cut to `num_hidden_layers` does.
-RELEASED_LAYERS = 93
+    def forward(s, x):
+        act = glu(s.gate(x), gating.situ(beta, up_cap = up_cap), up = s.up(x))
+        return s.down(act)
 
-def released(layers, experts, res_block):
-    """`moonshotai/Kimi-K3` at `layers` layers and `experts` routed experts,
-    AttnRes blocks of `res_block`."""
-    return struct(
-        hidden = 7168,
-        layers = layers,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full = True,
-        res_block = res_block,
-        attn_res = EVERY,
-        gate_floor = -5.0,
-        mla = struct(
-            heads = 96,
-            q_lora_rank = 1536,
-            kv_lora_rank = 512,
-            qk_nope_head_dim = 128,
-            qk_rope_head_dim = 64,
-            v_head_dim = 128,
-        ),
-        kda = struct(heads = 96, head_dim = 128, f_rank = 128, conv_kernel = 4, norm_eps = 1e-5),
-        moe = struct(
-            experts = experts,
-            top_k = min(16, experts),
-            routed_scaling = 1.0,
-            inter = 3072,
-            shared_inter = 2 * 3072,
-            latent = 3584,
-            latent_norm = True,
-            bias = True,
-            renorm = True,
-        ),
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        vocab = 163840,
-        norm_eps = 1e-5,
+    return module(s, forward)
+
+def moe_latent(hidden, latent_dim, use_norm, weights, eps):
+    """Latent projection pair wrapping routed experts (`down`, optional `norm`, `up`)."""
+    s = struct(
+        down = linear(hidden, latent_dim, weights),
+        norm = rmsnorm(latent_dim, weights, eps = eps) if use_norm else None,
+        up = linear(latent_dim, hidden, weights),
     )
 
-def tiny():
-    """The simulator's gate (kda_tiny.py's): the release's structure, its KDA
-    head width, conv, gate floor, AttnRes at every layer and SiTU, at hidden
-    256, two KDA heads, a 256-wide dense MLP, vocab 512, one (KDA) layer."""
-    return struct(
-        hidden = 256,
-        layers = 1,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full = True,
-        res_block = 12,
-        attn_res = EVERY,
-        gate_floor = -5.0,
-        mla = struct(
-            heads = 2,
-            q_lora_rank = 1536,
-            kv_lora_rank = 512,
-            qk_nope_head_dim = 128,
-            qk_rope_head_dim = 64,
-            v_head_dim = 128,
-        ),
-        kda = struct(heads = 2, head_dim = 128, f_rank = 128, conv_kernel = 4, norm_eps = 1e-5),
-        moe = struct(
-            experts = 8,
-            top_k = 2,
-            routed_scaling = 1.0,
-            inter = 256,
-            shared_inter = 512,
-            latent = None,
-            latent_norm = False,
-            bias = True,
-            renorm = True,
-        ),
-        dense_inter = 256,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        vocab = 512,
-        norm_eps = 1e-5,
+    def forward(s, x, routed_fn):
+        routed = routed_fn(s.down(x))
+        r = s.norm(routed) if s.norm != None else routed
+        return s.up(r)
+
+    return module(s, forward)
+
+def moe_mlp(c, num_experts, top_k, weights, experts):
+    """Routed SiTU MoE (optionally in a latent subspace) beside a shared SiTU expert."""
+    moe_in = c.moe_latent if c.moe_latent != None else c.hidden
+    s = struct(
+        router = linear(c.hidden, num_experts, weights),
+        bias = weight([num_experts], dtype.f32) if c.moe_bias else None,
+        gate = expert_bank(num_experts, c.moe_inter, moe_in, experts),
+        up = expert_bank(num_experts, c.moe_inter, moe_in, experts),
+        down = expert_bank(num_experts, moe_in, c.moe_inter, experts),
+        latent = moe_latent(c.hidden, c.moe_latent, c.moe_latent_norm, weights, c.norm_eps) if c.moe_latent != None else None,
+        shared = situ_mlp(c.hidden, c.shared_inter, weights, c.situ_beta, c.situ_cap),
     )
 
-DIMS = {
-    "kimik3-2.8t": released(93, 896, 12),
-    "kimik3-mini": released(8, 32, 4),
-    # The release's first four layers with every expert: the dense layer,
-    # two KDA layers and an MLA one, in AttnRes blocks of two (as
-    # shrink_checkpoint.py rewrites the block for four layers).
-    "kimik3-l4": released(4, 896, 2),
-    "kimik3": fixture(),
-    "kimik3-tiny": tiny(),
-}
+    def forward(s, x):
+        logits = s.router(x)
+        if s.bias != None:
+            routes, scores = ops.linear.moe_route(
+                logits,
+                num_experts,
+                top_k,
+                routing.sigmoid(renormalize = c.moe_renorm, scaling = c.routed_scaling),
+                bias = s.bias,
+            )
+        else:
+            routes, scores = ops.linear.moe_route(
+                logits,
+                num_experts,
+                top_k,
+                routing.sigmoid(renormalize = c.moe_renorm, scaling = c.routed_scaling),
+            )
 
-def closes_a_block(l, every):
-    return (l + 1) % every == 0
+        def run_routed(z):
+            gate = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
+            up = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+            act = glu(gate, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = up)
+            return ops.linear.moe_weighted_sum(
+                ops.linear.moe_matmul_select(act, s.down, routes, top_k),
+                scores,
+            )
 
-def declare(id, deploy):
+        routed = s.latent(x, run_routed) if s.latent != None else run_routed(x)
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, is_mla, num_experts, top_k, weights, experts, kv_dt):
+    """AttnRes decoder layer: KDA or MLA mixer (LoRA-adapted) + dense or routed SiTU MLP."""
+    every = c.attn_res == "every"
+    # Under `every` the first layer has no closed block to blend with, so its
+    # blend planes are never read.
+    blend_at = l > 0 if every else (l > 0 and l % c.res_block == 0)
+    opens_block = l % c.res_block == 0
+    mixer = (
+        mla_mixer(c, weights, state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_dt))
+        if is_mla
+        else kda_mixer(c, weights, weights)
+    )
+    mlp = (
+        moe_mlp(c, num_experts, top_k, weights, experts)
+        if l >= c.dense_layers
+        else situ_mlp(c.hidden, c.dense_inter, weights, c.situ_beta, c.situ_cap)
+    )
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        res_blend = res_blend(c.hidden, weights, c.norm_eps) if blend_at else None,
+        mlp_res = res_blend(c.hidden, weights, c.norm_eps) if every else None,
+        mixer = mixer,
+        mixer_norm = rmsnorm(c.hidden, weights, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, weights, eps = c.norm_eps),
+        mlp = mlp,
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, carried, inputs, routes):
+        y, blocks = carried
+
+        # The sublayer input: under `every`, a blend of the closed blocks and
+        # the running prefix sum `y`; under `at_block_start`, `y` itself,
+        # re-blended where a block opens.
+        h = y
+        if s.res_blend != None:
+            if every:
+                if blocks:
+                    h = s.res_blend(y, blocks)
+            else:
+                y = s.res_blend(y, blocks)
+                blocks = blocks + [y]
+                h = y
+
+        # Where a block opens the prefix sum is banked and restarts from this
+        # layer's attention output.
+        fresh = False
+        if every and opens_block:
+            blocks = blocks + [y]
+            fresh = True
+
+        x = s.mixer_norm(h)
+        o = s.mixer(x, inputs)
+        o = apply_lora(x, o, s, routes)
+        y = o if fresh else residual_add(o, y)
+
+        h = s.mlp_res(y, blocks) if s.mlp_res != None and blocks else y
+        x = s.mlp_norm(h)
+        y = residual_add(s.mlp(x), y)
+        return (y, blocks)
+
+    return module(s, forward)
+
+# Root model: KDA linear attention with an MLA layer every fourth (and at the
+# release's last layer), one dense SiTU layer then routed experts (latent MoE in
+# the released model), the residual stream carried as AttnRes blocks.
+
+def model(c, deploy):
     r = roles(deploy, "weights", "experts", exact = True)
     weights, experts = r.weights, r.experts
     if weights != dtype.bf16:
-        fail("{} stores its weights at bf16, not {}".format(id, weights))
-    d = DIMS[id]
-    if id not in ["kimik3", "kimik3-tiny"] and (deploy.layers or deploy.experts):
-        d = released(deploy.layers or d.layers, deploy.experts or d.moe.experts, d.res_block)
-    hidden = d.hidden
-    moe_in = d.moe.latent if d.moe.latent != None else hidden
-    a = d.mla
-    k = d.kda
+        fail("{} stores its weights at bf16, not {}".format(c.id, weights))
+    if c.id not in ["kimik3", "kimik3-tiny"] and (deploy.layers or deploy.experts):
+        num_layers = deploy.layers or c.layers
+        num_experts = deploy.experts or c.experts
+        top_k = min(c.top_k, num_experts)
+    else:
+        num_layers = c.layers
+        num_experts = c.experts
+        top_k = c.top_k
 
-    def blend_at(l):
-        # Under `every` the first layer has no closed block to blend with, so
-        # its blend planes are never read.
-        if d.attn_res == AT_BLOCK_START:
-            return l > 0 and closes_a_block(l - 1, d.res_block)
-        return l > 0
+    is_mla = lambda l: (l + 1) % c.full_attn_every == 0 or (c.last_full_layer != None and l == c.last_full_layer)
+    has_mla = any([is_mla(l) for l in range(num_layers)])
 
-    def blend():
-        return struct(
-            norm = weight([hidden], weights),
-            norm_eps = d.norm_eps,
-            proj = weight([1, hidden], weights),
-        )
-
-    def layer(l):
-        if closes_a_block(l, d.full_attn_every) or (d.last_full and l == RELEASED_LAYERS - 1):
-            mixer = attention(
-                a,
-                hidden,
-                weights = weights,
-                eps = d.norm_eps,
-                kv = state([tokens, [a.kv_lora_rank, a.qk_rope_head_dim]], deploy.kv),
-                gated = True,
-                mla = True,
-            )
-        else:
-            mixer = KDA(
-                k,
-                hidden,
-                weights = weights,
-                conv = weights,
-                eps = k.norm_eps,
-                gate_floor = d.gate_floor,
-                mla = False,
-            )
-        if l >= d.dense_layers:
-            m = d.moe
-            inter = m.inter
-            sw = m.shared_inter
-            mlp_s = struct(
-                routed = True,
-                router = linear(hidden, m.experts, weights),
-                bias = weight([m.experts], dtype.f32) if m.bias else None,
-                gate = expert_bank(m.experts, inter, moe_in, experts),
-                up = expert_bank(m.experts, inter, moe_in, experts),
-                down = expert_bank(m.experts, moe_in, inter, experts),
-                latent = struct(
-                    width = m.latent,
-                    down = linear(hidden, m.latent, weights),
-                    norm = weight([m.latent], weights) if m.latent_norm else None,
-                    norm_eps = d.norm_eps,
-                    up = linear(m.latent, hidden, weights),
-                ) if m.latent != None else None,
-                shared = struct(
-                    gate = linear(hidden, sw, weights),
-                    up = linear(hidden, sw, weights),
-                    down = linear(sw, hidden, weights),
-                    inter = sw,
-                ),
-                experts = m.experts,
-                top_k = m.top_k,
-                renorm = m.renorm,
-                routed_scaling = m.routed_scaling,
-                inter = inter,
-                beta = d.situ_beta,
-                up_cap = d.situ_cap,
-            )
-        else:
-            inter = d.dense_inter
-            mlp_s = struct(
-                routed = False,
-                gate = linear(hidden, inter, weights),
-                up = linear(hidden, inter, weights),
-                down = linear(inter, hidden, weights),
-                inter = inter,
-                beta = d.situ_beta,
-                up_cap = d.situ_cap,
-            )
-        lora_a, lora_b = lora_banks(hidden)
-        s = struct(
-            res_blend = blend() if blend_at(l) else None,
-            mlp_res = blend() if d.attn_res == EVERY else None,
-            mixer = mixer,
-            mixer_norm = weight([hidden], weights),
-            mixer_norm_eps = d.norm_eps,
-            mlp_norm = weight([hidden], weights),
-            mlp_norm_eps = d.norm_eps,
-            mlp = module(mlp_s, lambda f, x: run_mlp(x, f)),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-        return module(s, layer_fwd)
-
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        res_block = d.res_block,
-        mla_heads = a.heads,
-        kv_lora_rank = a.kv_lora_rank,
-        embed = embed(d.vocab, hidden, weights),
-        head = linear(hidden, d.vocab, weights),
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden], weights),
-        final_norm_eps = d.norm_eps,
-        attn_res = d.attn_res,
-        output_res = struct(
-            norm = weight([hidden], weights),
-            norm_eps = d.norm_eps,
-            proj = weight([1, hidden], weights),
-        ) if d.attn_res == EVERY else None,
+    s = struct(
+        embed = embed(c.vocab, c.hidden, weights),
+        head = linear(c.hidden, c.vocab, weights),
+        layers = [
+            decoder_layer(l, c, is_mla(l), num_experts, top_k, weights, experts, deploy.kv)
+            for l in range(num_layers)
+        ],
+        final_norm = rmsnorm(c.hidden, weights, eps = c.norm_eps),
+        output_res = res_blend(c.hidden, weights, c.norm_eps) if c.attn_res == "every" else None,
     )
+
+    def forward(s, inputs):
+        # a slice of KDA layers alone (kimik3-tiny) has no latent cache to plan
+        if has_mla:
+            one = fact.single_token()
+            ops.attn.mla_plan(inputs.on(one), c.mla_heads, c.kv_lora_rank)
+            ops.attn.mla_plan(inputs.on(~one), c.mla_heads, c.kv_lora_rank)
+        y = s.embed(inputs.tokens())
+        routes = inputs.adapter_routes()
+
+        y, blocks = inputs.fold_layers(
+            s.layers,
+            (y, []),
+            lambda l, layer, carried: layer(carried, inputs, routes),
+        )
+        if s.output_res != None and blocks:
+            y = s.output_res(y, blocks)
+        x = s.final_norm(y)
+        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
 
 # How a Kimi-K3 checkpoint is laid out: transformers' names under
 # `language_model.`, or under `model.` as a text-only cut flattens them, or
 # llama.cpp's GGUF names.
 
-GGUF_EMBED = "token_embd.weight"
-
-LAYOUTS = [
-    struct(
-        name = "huggingface",
-        trunk = "language_model.model.",
-        head = "language_model.lm_head.weight",
-        config = "text_config.",
-    ),
-    struct(name = "huggingface_text", trunk = "model.", head = "lm_head.weight", config = ""),
-]
-
-def configured(m, at):
-    """The shape a configuration states of this model, its text model's keys
-    under `at`: AttnRes's block stride is a model's own, never a reading's."""
-    return [
-        config(at + "hidden_size", m.hidden),
-        config(at + "num_hidden_layers", len(m.layers), or_deeper = True),
-        config(at + "attn_res_block_size", m.res_block),
-    ]
-
-def safetensors_checkpoint(m, layout):
-    """`layout`'s checkpoint mapping, recognized by its embedding."""
-    return checkpoint(
-        layout.name,
-        map = [],
-        recognizes = lambda c: has(layout.trunk + "embed_tokens.weight"),
-        states = configured(m, layout.config),
-        extra = lambda reads, m: huggingface(reads, m, layout),
-    )
-
 def checkpoints(m):
-    return [safetensors_checkpoint(m, layout) for layout in LAYOUTS] + [
-        checkpoint("gguf", map = [], recognizes = lambda c: has(GGUF_EMBED), extra = gguf),
+    c = m.spec
+    gguf_embed = "token_embd.weight"
+
+    def blk(l, leaf):
+        return "blk.{}.{}".format(l, leaf)
+
+    def lifted(w):
+        """`w`'s shape, its cut axis left for the stack to fill."""
+        dims = list(w.shape)
+        dims[w.cut_axis] = -1
+        return dims
+
+    def configured(at):
+        """The shape a configuration states of this model, its text model's keys
+        under `at`: AttnRes's block stride is a model's own, never a reading's."""
+        return [
+            config(at + "hidden_size", c.hidden),
+            config(at + "num_hidden_layers", len(m.layers), or_deeper = True),
+            config(at + "attn_res_block_size", c.res_block),
+        ]
+
+    def packed_bank(reads, w, names):
+        """A routed bank from compressed-tensors MXFP4 legs: each
+        `*.weight_packed` is a `[rows, cols/2]` u8 plane of e2m1 nibble pairs with
+        a `[rows, cols/32]` u8 e8m0 `*.weight_scale` beside it, stacked on the
+        leading axis and re-read as the bank's `[experts, ...]` rectangle."""
+        rows, cols = w.shape[1], w.shape[2]
+        legs = len(names)
+        per_leg = rows * w.shape[0] // legs
+        codes = []
+        scales = []
+        for part in names:
+            stem = part[:-len(".weight_packed")] if part.endswith(".weight_packed") else part
+            scale = stem + ".weight_scale"
+            if not has(scale):
+                fail("`{}`: `{}` holds MXFP4 codes whose exponents are stored beside it as `{}`, and the checkpoint holds none".format(w.name, part, scale))
+            codes.append(src(part).transmute([1, per_leg, cols], encoding(dtype.mxfp4)))
+            scales.append(src(scale).transmute([1, per_leg, cols // 32], encoding(dtype.e8m0)))
+        counted = scales_shape(w)
+        codes = concat(0, codes)
+        scales = concat(0, scales)
+
+        # Two legs per expert (gate, up) stack to `[2E, inter, cols]`, which is
+        # the declared `[E, 2*inter, cols]` rectangle byte for byte; one leg per
+        # expert already is the declared shape.
+        if [legs, per_leg, cols] != list(w.shape):
+            codes = codes.transmute(w.shape, encoding(dtype.mxfp4))
+            scales = scales.transmute(counted, encoding(dtype.e8m0))
+        reads.extend([
+            tensor(w.name, codes, encoding(dtype.mxfp4)),
+            tensor(scales_name(w.name), scales, encoding(dtype.e8m0), shape = counted, scaling = w),
+        ])
+
+    def read_expert_bank(reads, w, names):
+        if w.dtype == dtype.mxfp4 and names[0].endswith(".weight_packed"):
+            packed_bank(reads, w, names)
+            return
+        read = logical(stored(names[0]))
+        reads.read_expr(w, concat(0, [src(n) for n in names]).transmute(lifted(w), raw(read)))
+
+    def read_mla(reads, n, a):
+        for w, name in [
+            (a.q_a_proj, n("self_attn.q_a_proj.weight")),
+            (a.q_a_norm.w, n("self_attn.q_a_layernorm.weight")),
+            (a.q_b_proj, n("self_attn.q_b_proj.weight")),
+            (a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight")),
+            (a.kv_a_norm.w, n("self_attn.kv_a_layernorm.weight")),
+            (a.kv_b_proj, n("self_attn.kv_b_proj.weight")),
+            (a.gate, n("self_attn.g_proj.weight")),
+            (a.o_proj, n("self_attn.o_proj.weight")),
+        ]:
+            reads.read(w, name)
+
+    def read_kda(reads, n, k):
+        for w, p in zip([k.q, k.k, k.v], ["q", "k", "v"]):
+            reads.read(w, n("self_attn.{}_proj.weight".format(p)))
+        reads.read_expr(
+            k.conv.w,
+            concat(k.conv.w.cut_axis, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
+        )
+        reads.read(k.f_a, n("self_attn.f_a_proj.weight"))
+        reads.read(k.f_b, n("self_attn.f_b_proj.weight"))
+        reads.read(k.b, n("self_attn.b_proj.weight"))
+
+        # stored flat `[heads * head_dim]`; read as the `[heads, head_dim]` plane
+        reads.read_expr(k.dt_bias, src(n("self_attn.dt_bias")).transmute(lifted(k.dt_bias), raw(dtype.f32)))
+
+        # The released Kimi-K3 stores `A_log` as `[128]` against 96 heads; the
+        # reference's KDA gate loads one entry per head, so the first `heads`
+        # entries are the decays and the tail is never read.
+        a_log = n("self_attn.A_log")
+        if has(a_log) and product(shape(a_log)) > c.kda_heads:
+            reads.read_expr(k.a_log, src(a_log).slice(0, 0, c.kda_heads))
+        else:
+            reads.read(k.a_log, a_log)
+        reads.read(k.gate, n("self_attn.g_proj.weight"))
+        reads.read(k.o_norm, n("self_attn.o_norm.weight"))
+        reads.read(k.o_proj, n("self_attn.o_proj.weight"))
+
+    def huggingface(reads, m, trunk, head):
+        reads.read(m.embed, trunk + "embed_tokens.weight")
+        reads.read(m.final_norm.w, trunk + "norm.weight")
+        reads.read(m.head, head)
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+            reads.read(w.mixer_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            if w.res_blend != None:
+                reads.read(w.res_blend.norm, n("self_attention_res_norm.weight"))
+                reads.read(w.res_blend.proj, n("self_attention_res_proj.weight"))
+            if w.mlp_res != None:
+                reads.read(w.mlp_res.norm, n("mlp_res_norm.weight"))
+                reads.read(w.mlp_res.proj, n("mlp_res_proj.weight"))
+            if hasattr(w.mixer, "q_a_proj"):
+                read_mla(reads, n, w.mixer)
+            else:
+                read_kda(reads, n, w.mixer)
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, n("mlp.gate_proj.weight"))
+                reads.read(f.up, n("mlp.up_proj.weight"))
+                reads.read(f.down, n("mlp.down_proj.weight"))
+                continue
+            reads.read(f.router, n("block_sparse_moe.gate.weight"))
+            if f.bias != None:
+                reads.read(f.bias, n("block_sparse_moe.gate.e_score_correction_bias"))
+            lat = f.latent
+            if lat != None:
+                reads.read(lat.down, n("block_sparse_moe.routed_expert_down_proj.weight"))
+                if lat.norm != None:
+                    reads.read(lat.norm.w, n("block_sparse_moe.routed_expert_norm.weight"))
+                reads.read(lat.up, n("block_sparse_moe.routed_expert_up_proj.weight"))
+
+            # The released checkpoint stores every expert leg as
+            # compressed-tensors MXFP4 (`w1.weight_packed` beside
+            # `w1.weight_scale`); the fixture stores bf16 `w1.weight`.
+            def leg(e, what):
+                stem = n("block_sparse_moe.experts.{}.{}".format(e, what))
+                return stem + ".weight_packed" if has(stem + ".weight_packed") else stem + ".weight"
+
+            num_experts = f.gate.shape[0]
+            read_expert_bank(reads, f.gate, [leg(e, "w1") for e in range(num_experts)])
+            read_expert_bank(reads, f.up, [leg(e, "w3") for e in range(num_experts)])
+            read_expert_bank(reads, f.down, [leg(e, "w2") for e in range(num_experts)])
+            # one shared expert (`shared_expert.`) or several folded into one
+            # wider MLP (`shared_experts.`)
+            sh = f.shared
+            many = has(n("block_sparse_moe.shared_experts.gate_proj.weight"))
+            stem = "block_sparse_moe.shared_experts" if many else "block_sparse_moe.shared_expert"
+            reads.read(sh.gate, n(stem + ".gate_proj.weight"))
+            reads.read(sh.up, n(stem + ".up_proj.weight"))
+            reads.read(sh.down, n(stem + ".down_proj.weight"))
+        r = m.output_res
+        if r != None:
+            reads.read(r.norm, trunk + "output_attn_res_norm.weight")
+            reads.read(r.proj, trunk + "output_attn_res_proj.weight")
+
+    def gguf(reads, m):
+        reads.read(m.embed, gguf_embed)
+        reads.read(m.final_norm.w, "output_norm.weight")
+        reads.read(m.head, "output.weight")
+        for l, w in enumerate(m.layers):
+            reads.read(w.mixer_norm.w, blk(l, "attn_norm.weight"))
+            reads.read(w.mlp_norm.w, blk(l, "ffn_norm.weight"))
+            if w.res_blend != None:
+                reads.read(w.res_blend.norm, blk(l, "attn_res_norm.weight"))
+                reads.read(w.res_blend.proj, blk(l, "attn_res_proj.weight"))
+            a = w.mixer
+            if hasattr(a, "q_a_proj"):
+                reads.read(a.q_a_proj, blk(l, "attn_q_a.weight"))
+                reads.read(a.q_a_norm.w, blk(l, "attn_q_a_norm.weight"))
+                reads.read(a.q_b_proj, blk(l, "attn_q_b.weight"))
+                reads.read(a.kv_a_proj, blk(l, "attn_kv_a_mqa.weight"))
+                reads.read(a.kv_a_norm.w, blk(l, "attn_kv_a_norm.weight"))
+                reads.read(a.kv_b_proj, blk(l, "attn_kv_b.weight"))
+                reads.read(a.gate, blk(l, "attn_gate.weight"))
+                reads.read(a.o_proj, blk(l, "attn_output.weight"))
+            else:
+                read_fused(reads, [a.q, a.k, a.v], blk(l, "ssm_in.weight"))
+                reads.read(a.conv.w, blk(l, "ssm_conv1d.weight"))
+                reads.read(a.f_a, blk(l, "ssm_f_a.weight"))
+                reads.read(a.f_b, blk(l, "ssm_f_b.weight"))
+                reads.read(a.b, blk(l, "ssm_beta.weight"))
+                reads.read(a.dt_bias, blk(l, "ssm_dt.bias"))
+                reads.read(a.a_log, blk(l, "ssm_a"))
+                reads.read(a.gate, blk(l, "ssm_gate.weight"))
+                reads.read(a.o_norm, blk(l, "ssm_norm.weight"))
+                reads.read(a.o_proj, blk(l, "ssm_out.weight"))
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, blk(l, "ffn_gate.weight"))
+                reads.read(f.up, blk(l, "ffn_up.weight"))
+                reads.read(f.down, blk(l, "ffn_down.weight"))
+                continue
+            reads.read(f.router, blk(l, "ffn_gate_inp.weight"))
+            reads.read(f.gate, blk(l, "ffn_gate_exps.weight"))
+            reads.read(f.up, blk(l, "ffn_up_exps.weight"))
+            reads.read(f.down, blk(l, "ffn_down_exps.weight"))
+            reads.read(f.shared.gate, blk(l, "ffn_gate_shexp.weight"))
+            reads.read(f.shared.up, blk(l, "ffn_up_shexp.weight"))
+            reads.read(f.shared.down, blk(l, "ffn_down_shexp.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda chk: has("language_model.model.embed_tokens.weight"),
+            states = configured("text_config."),
+            extra = lambda reads, m: huggingface(reads, m, "language_model.model.", "language_model.lm_head.weight"),
+        ),
+        checkpoint(
+            "hf",
+            map = [],
+            recognizes = lambda chk: has("model.embed_tokens.weight") and not has("language_model.model.embed_tokens.weight"),
+            states = configured(""),
+            extra = lambda reads, m: huggingface(reads, m, "model.", "lm_head.weight"),
+        ),
+        checkpoint(
+            "gguf",
+            map = [],
+            recognizes = lambda chk: has(gguf_embed),
+            extra = gguf,
+        ),
     ]
-
-def blk(l, leaf):
-    return "blk.{}.{}".format(l, leaf)
-
-def lifted(w):
-    """`w`'s shape, its cut axis left for the stack to fill."""
-    dims = list(w.shape)
-    dims[w.cut_axis] = -1
-    return dims
-
-def huggingface(reads, m, layout):
-    trunk = layout.trunk
-    reads.read(m.embed, trunk + "embed_tokens.weight")
-    reads.read(m.final_norm, trunk + "norm.weight")
-    reads.read(m.head, layout.head)
-    for l, w in enumerate(m.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
-        reads.read(w.mixer_norm, n("input_layernorm.weight"))
-        reads.read(w.mlp_norm, n("post_attention_layernorm.weight"))
-        if w.res_blend != None:
-            reads.read(w.res_blend.norm, n("self_attention_res_norm.weight"))
-            reads.read(w.res_blend.proj, n("self_attention_res_proj.weight"))
-        if w.mlp_res != None:
-            reads.read(w.mlp_res.norm, n("mlp_res_norm.weight"))
-            reads.read(w.mlp_res.proj, n("mlp_res_proj.weight"))
-        if w.mixer.mla:
-            for a, name in mla_named(w.mixer, n):
-                reads.read(a, name)
-        else:
-            read_kda(reads, n, w.mixer)
-        f = w.mlp
-        if not f.routed:
-            reads.read(f.gate, n("mlp.gate_proj.weight"))
-            reads.read(f.up, n("mlp.up_proj.weight"))
-            reads.read(f.down, n("mlp.down_proj.weight"))
-            continue
-        reads.read(f.router, n("block_sparse_moe.gate.weight"))
-        if f.bias != None:
-            reads.read(f.bias, n("block_sparse_moe.gate.e_score_correction_bias"))
-        lat = f.latent
-        if lat != None:
-            reads.read(lat.down, n("block_sparse_moe.routed_expert_down_proj.weight"))
-            if lat.norm != None:
-                reads.read(lat.norm, n("block_sparse_moe.routed_expert_norm.weight"))
-            reads.read(lat.up, n("block_sparse_moe.routed_expert_up_proj.weight"))
-
-        # The released checkpoint stores every expert leg as
-        # compressed-tensors MXFP4 (`w1.weight_packed` beside
-        # `w1.weight_scale`); the fixture stores bf16 `w1.weight`.
-        def leg(e, what):
-            stem = n("block_sparse_moe.experts.{}.{}".format(e, what))
-            return stem + ".weight_packed" if has(stem + ".weight_packed") else stem + ".weight"
-
-        read_expert_bank(reads, f.gate, [leg(e, "w1") for e in range(f.experts)])
-        read_expert_bank(reads, f.up, [leg(e, "w3") for e in range(f.experts)])
-        read_expert_bank(reads, f.down, [leg(e, "w2") for e in range(f.experts)])
-        # one shared expert (`shared_expert.`) or several folded into one
-        # wider MLP (`shared_experts.`)
-        s = f.shared
-        many = has(n("block_sparse_moe.shared_experts.gate_proj.weight"))
-        stem = "block_sparse_moe.shared_experts" if many else "block_sparse_moe.shared_expert"
-        reads.read(s.gate, n(stem + ".gate_proj.weight"))
-        reads.read(s.up, n(stem + ".up_proj.weight"))
-        reads.read(s.down, n(stem + ".down_proj.weight"))
-    r = m.output_res
-    if r != None:
-        reads.read(r.norm, trunk + "output_attn_res_norm.weight")
-        reads.read(r.proj, trunk + "output_attn_res_proj.weight")
-
-def read_kda(reads, n, k):
-    for w, name in zip([k.q, k.k, k.v], kda_qkv(n)):
-        reads.read(w, name)
-    reads.read_expr(k.conv, kda_conv(k, n))
-    reads.read(k.f_a, n("self_attn.f_a_proj.weight"))
-    reads.read(k.f_b, n("self_attn.f_b_proj.weight"))
-    reads.read(k.b, n("self_attn.b_proj.weight"))
-
-    # stored flat `[heads * head_dim]`; read as the `[heads, head_dim]` plane
-    reads.read_expr(k.dt_bias, src(n("self_attn.dt_bias")).transmute(lifted(k.dt_bias), raw(dtype.f32)))
-
-    # The released Kimi-K3 stores `A_log` as `[128]` against 96 heads; the
-    # reference's KDA gate loads one entry per head, so the first `heads`
-    # entries are the decays and the tail is never read.
-    a_log = n("self_attn.A_log")
-    if has(a_log) and product(shape(a_log)) > k.heads:
-        reads.read_expr(k.a_log, src(a_log).slice(0, 0, k.heads))
-    else:
-        reads.read(k.a_log, a_log)
-    for w, name in kda_gate(k, n):
-        reads.read(w, name)
-    reads.read(k.o_norm, n("self_attn.o_norm.weight"))
-    reads.read(k.o_proj, n("self_attn.o_proj.weight"))
-
-def read_expert_bank(reads, w, names):
-    if w.dtype == dtype.mxfp4 and names[0].endswith(".weight_packed"):
-        packed_bank(reads, w, names)
-        return
-    read = logical(stored(names[0]))
-    reads.read_expr(w, concat(0, [src(n) for n in names]).transmute(lifted(w), raw(read)))
-
-def packed_bank(reads, w, names):
-    """A routed bank from compressed-tensors MXFP4 legs: each
-    `*.weight_packed` is a `[rows, cols/2]` u8 plane of e2m1 nibble pairs with
-    a `[rows, cols/32]` u8 e8m0 `*.weight_scale` beside it, stacked on the
-    leading axis and re-read as the bank's `[experts, ...]` rectangle."""
-    rows, cols = w.shape[1], w.shape[2]
-    legs = len(names)
-    per_leg = rows * w.shape[0] // legs
-    codes = []
-    scales = []
-    for part in names:
-        stem = part[:-len(".weight_packed")] if part.endswith(".weight_packed") else part
-        scale = stem + ".weight_scale"
-        if not has(scale):
-            fail("`{}`: `{}` holds MXFP4 codes whose exponents are stored beside it as `{}`, and the checkpoint holds none".format(w.name, part, scale))
-        codes.append(src(part).transmute([1, per_leg, cols], encoding(dtype.mxfp4)))
-        scales.append(src(scale).transmute([1, per_leg, cols // 32], encoding(dtype.e8m0)))
-    counted = scales_shape(w)
-    codes = concat(0, codes)
-    scales = concat(0, scales)
-
-    # Two legs per expert (gate, up) stack to `[2E, inter, cols]`, which is
-    # the declared `[E, 2*inter, cols]` rectangle byte for byte; one leg per
-    # expert already is the declared shape.
-    if [legs, per_leg, cols] != list(w.shape):
-        codes = codes.transmute(w.shape, encoding(dtype.mxfp4))
-        scales = scales.transmute(counted, encoding(dtype.e8m0))
-    reads.extend([
-        tensor(w.name, codes, encoding(dtype.mxfp4)),
-        tensor(scales_name(w.name), scales, encoding(dtype.e8m0), shape = counted, scaling = w),
-    ])
-
-def gguf(reads, m):
-    reads.read(m.embed, GGUF_EMBED)
-    reads.read(m.final_norm, "output_norm.weight")
-    reads.read(m.head, "output.weight")
-    for l, w in enumerate(m.layers):
-        reads.read(w.mixer_norm, blk(l, "attn_norm.weight"))
-        reads.read(w.mlp_norm, blk(l, "ffn_norm.weight"))
-        if w.res_blend != None:
-            reads.read(w.res_blend.norm, blk(l, "attn_res_norm.weight"))
-            reads.read(w.res_blend.proj, blk(l, "attn_res_proj.weight"))
-        a = w.mixer
-        if a.mla:
-            reads.read(a.q_a_proj, blk(l, "attn_q_a.weight"))
-            reads.read(a.q_a_norm, blk(l, "attn_q_a_norm.weight"))
-            reads.read(a.q_b_proj, blk(l, "attn_q_b.weight"))
-            reads.read(a.kv_a_proj, blk(l, "attn_kv_a_mqa.weight"))
-            reads.read(a.kv_a_norm, blk(l, "attn_kv_a_norm.weight"))
-            reads.read(a.kv_b_proj, blk(l, "attn_kv_b.weight"))
-            reads.read(a.gate, blk(l, "attn_gate.weight"))
-            reads.read(a.o_proj, blk(l, "attn_output.weight"))
-        else:
-            read_fused(reads, [a.q, a.k, a.v], blk(l, "ssm_in.weight"))
-            reads.read(a.conv, blk(l, "ssm_conv1d.weight"))
-            reads.read(a.f_a, blk(l, "ssm_f_a.weight"))
-            reads.read(a.f_b, blk(l, "ssm_f_b.weight"))
-            reads.read(a.b, blk(l, "ssm_beta.weight"))
-            reads.read(a.dt_bias, blk(l, "ssm_dt.bias"))
-            reads.read(a.a_log, blk(l, "ssm_a"))
-            reads.read(a.gate[0], blk(l, "ssm_gate.weight"))
-            reads.read(a.o_norm, blk(l, "ssm_norm.weight"))
-            reads.read(a.o_proj, blk(l, "ssm_out.weight"))
-        f = w.mlp
-        if not f.routed:
-            reads.read(f.gate, blk(l, "ffn_gate.weight"))
-            reads.read(f.up, blk(l, "ffn_up.weight"))
-            reads.read(f.down, blk(l, "ffn_down.weight"))
-            continue
-        reads.read(f.router, blk(l, "ffn_gate_inp.weight"))
-        reads.read(f.gate, blk(l, "ffn_gate_exps.weight"))
-        reads.read(f.up, blk(l, "ffn_up_exps.weight"))
-        reads.read(f.down, blk(l, "ffn_down_exps.weight"))
-        reads.read(f.shared.gate, blk(l, "ffn_gate_shexp.weight"))
-        reads.read(f.shared.up, blk(l, "ffn_up_shexp.weight"))
-        reads.read(f.shared.down, blk(l, "ffn_down_shexp.weight"))
-
-# The forward of Kimi-K3: each layer's mixer (MLA or KDA) and MLP read a
-# blend of the residual stream's closed AttnRes blocks.
-
-def plans(inputs, heads, kv_lora_rank):
-    """The decode and prefill arms' plans over `inputs`."""
-    one = fact.single_token()
-    decode, prefill = inputs.on(one), inputs.on(~one)
-    return struct(
-        decode = ops.attn.mla_plan(decode, heads, kv_lora_rank),
-        prefill = ops.attn.mla_plan(prefill, heads, kv_lora_rank),
-    )
-
-def opens_block(m, l):
-    return l % m.res_block == 0
-
-def layer_fwd(w, l, carried, m, inputs, plan, every, routes):
-    y, blocks = carried
-
-    # The sublayer input: under `every`, a blend of the closed blocks and
-    # the running prefix sum `y`; under `at_block_start`, `y` itself,
-    # re-blended where a block opens.
-    h = y
-    b = w.res_blend
-    if b != None:
-        if every:
-            if blocks:
-                h = _res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
-        else:
-            y = _res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
-            blocks = blocks + [y]
-            h = y
-
-    # Where a block opens the prefix sum is banked and restarts from this
-    # layer's attention output.
-    fresh = False
-    if every and opens_block(m, l):
-        blocks = blocks + [y]
-        fresh = True
-
-    x = rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
-    o = w.mixer(x, inputs, plan) if w.mixer.mla else w.mixer(x, inputs)
-    o = apply_lora(x, o, w, routes)
-    y = o if fresh else residual_add(o, y)
-
-    r = w.mlp_res
-    h = _res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
-    x = rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
-    y = residual_add(w.mlp(x), y)
-    return (y, blocks)
-
-def forward(m, inputs):
-    # a slice of KDA layers alone (kimik3-tiny) has no latent cache to plan
-    has_mla = any([w.mixer.mla for w in m.layers])
-    plan = plans(inputs, m.mla_heads, m.kv_lora_rank) if has_mla else None
-    y = m.embed(inputs.tokens())
-    every = m.attn_res == "every"
-    routes = inputs.adapter_routes()
-
-    y, blocks = inputs.fold_layers(
-        m.layers,
-        (y, []),
-        lambda l, layer, carried: layer(l, carried, m, inputs, plan, every, routes),
-    )
-    r = m.output_res
-    if r != None and blocks:
-        y = _res_blend(y, blocks, r.norm, r.norm_eps, r.proj)
-    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.head))
-
-def run_mlp(x, f):
-    if not f.routed:
-        gate, up = f.gate(x), f.up(x)
-        act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-        return f.down(act)
-    logits = f.router(x)
-    if f.bias != None:
-        routes, weights = ops.linear.moe_route(
-            logits,
-            f.experts,
-            f.top_k,
-            routing.sigmoid(renormalize = f.renorm, scaling = f.routed_scaling),
-            bias = f.bias,
-        )
-    else:
-        routes, weights = ops.linear.moe_route(
-            logits,
-            f.experts,
-            f.top_k,
-            routing.sigmoid(renormalize = f.renorm, scaling = f.routed_scaling),
-        )
-    lat = f.latent
-    z = lat.down(x) if lat != None else x
-    gate = ops.linear.moe_matmul_select(z, f.gate, routes, f.top_k)
-    up = ops.linear.moe_matmul_select(z, f.up, routes, f.top_k)
-    act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-    routed = ops.linear.moe_weighted_sum(
-        ops.linear.moe_matmul_select(act, f.down, routes, f.top_k),
-        weights,
-    )
-    if lat != None:
-        r = rmsnorm(routed, lat.norm, lat.norm_eps) if lat.norm != None else routed
-        routed = lat.up(r)
-    s = f.shared
-    gate, up = s.gate(x), s.up(x)
-    act = glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-    return residual_add(s.down(act), routed)
-
-def mla_mixer(x, inputs, plan, a):
-    """Latent attention over every cached key, its rope part unrotated."""
-    pages = inputs.kv(a.kv)
-    write_page = inputs.write_page(a.kv)
-    write_offset = inputs.write_offset(a.kv)
-    q_a = rmsnorm(a.q_a_proj(x), a.q_a_norm, a.q_a_norm_eps)
-    kv_c, k_pe = mla_latents(
-        a.kv_a_proj(x),
-        a.kv_a_norm,
-        a.kv_a_norm_eps,
-        a.kv_lora_rank,
-    )
-    q_nope, q_pe = ops.attn.mla_split_q_b(
-        a.q_b_proj(q_a),
-        a.heads,
-        a.qk_nope_head_dim,
-        a.qk_rope_head_dim,
-    )
-    ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
-    _ = plan
-    return mla_attend(x, inputs, q_nope, q_pe, a)

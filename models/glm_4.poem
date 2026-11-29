@@ -9,176 +9,295 @@
 # configuration is 4.7's, so an import reads either as 4.7 unless told
 # `--deployment glm46-…`.
 
-load("//lib/attn.poem", "Attention")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/mlp.poem", "SwiGLU", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 
-GLM45 = template("glm45")
-GLM47 = template("glm47")
-
+TEMPLATE_GLM45 = template("glm45")
+TEMPLATE_GLM47 = template("glm47")
 TOKENIZER = tokenizer(markers = [["<|user|>", "<|observation|>", "<|endoftext|>"], ["[gMASK]", "<sop>", "<|system|>", "<|assistant|>", "<think>", "</think>"]])
 
-BF = dtype.bf16
-U4 = dtype.u4g64
 # Z.ai's FP8 releases (a scale a row) are read by the formats, and wait on
 # a per-channel bank product that keeps their codes as stored before a row
 # deploys them at `e4m3g128a8`.
-NV4 = dtype.nvfp4a4
-NV4W = dtype.nvfp4
-
-def schemas(mini = False):
-    """A model's serving schemas: as released; modelopt's NVFP4 (attention bf16,
-    the routed experts against NVFP4 activations or bf16 ones, the dense and
-    shared MLPs against bf16 ones); and quantized to u4 at import."""
-    out = [
-        schema(weights = BF, kv = BF),
-        schema(weights = [BF, NV4, NV4W], kv = BF),
-        schema(weights = [BF, NV4, NV4W], kv = dtype.e4m3),
-        schema(weights = [BF, NV4W, NV4W], kv = BF),
-    ]
-    if not mini:
-        out.append(schema(weights = U4, kv = BF))
-    return out
-
-def glm(id, layers, spoken, mini = False):
-    return model(id, mini = mini, template = spoken, tokenizer = TOKENIZER, arch = "glm4_moe", layers = layers, vocab = 151552, schema = schemas(mini = mini))
-
-MODELS = [
-    glm("glm47", layers = 92, spoken = GLM47),
-    glm("glm47-mini", layers = 5, spoken = GLM47, mini = True),
-    glm("glm46", layers = 92, spoken = GLM45),
-    glm("glm45", layers = 92, spoken = GLM45),
-    glm("glm45-air", layers = 46, spoken = GLM45),
-    glm("glm45-air-mini", layers = 4, spoken = GLM45, mini = True),
-]
-
-# The weights of GLM-4.5 / 4.6 / 4.7: per layer an RMS norm, q, k and v
-# projections and their biases (per-head q and k norms where the model has
-# them), the output projection and an RMS norm; then a SwiGLU MLP on the first
-# layers, routed experts behind a router and its score bias beside a shared
-# expert on the rest. The token embedding, a final norm and the head. The
-# deployment's first dtype stores the projections and the shared and dense
-# MLPs, its second (or the first) the routed banks; the norms, biases, router,
-# embedding and head stay bf16 under the FP8 release. Each layer also has the
-# LoRA banks the host registers.
-
-def dims(hidden, layers, experts, inter, dense_layers, dense_inter, qk_norm, scaling, max_position):
-    return struct(
-        hidden = hidden,
-        layers = layers,
+# 4.5 states a 128K context, 4.6 and 4.7 one of 198K; 4.6's and 4.7's
+# configurations are otherwise the same.
+SPECS = [
+    spec(
+        "glm47",
+        template = TEMPLATE_GLM47,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
         q_heads = 96,
         kv_heads = 8,
         head_dim = 128,
         rotary_dim = 64,
-        qk_norm = qk_norm,
-        experts = experts,
+        qk_norm = True,
+        experts = 160,
         top_k = 8,
-        inter = inter,
-        shared_inter = inter,
-        dense_layers = dense_layers,
-        dense_inter = dense_inter,
-        scaling = scaling,
-        vocab = 151552,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
         theta = 1000000.0,
         norm_eps = 1e-5,
-        max_position = max_position,
-    )
-
-def big(layers = 92, experts = 160, max_position = 202752):
-    return dims(hidden = 5120, layers = layers, experts = experts, inter = 1536, dense_layers = 3, dense_inter = 12288, qk_norm = True, scaling = 2.5, max_position = max_position)
-
-def air(layers = 46, experts = 128):
-    return dims(hidden = 4096, layers = layers, experts = experts, inter = 1408, dense_layers = 1, dense_inter = 10944, qk_norm = False, scaling = 1.0, max_position = 131072)
-
-# 4.5 states a 128K context, 4.6 and 4.7 one of 198K; 4.6's and 4.7's
-# configurations are otherwise the same.
-DIMS = {
-    "glm45": big(max_position = 131072),
-    "glm45-air": air(),
-    "glm45-air-mini": air(layers = 4, experts = 16),
-    "glm46": big(),
-    "glm47": big(),
+        max_position = 202752,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
     # Three dense layers and two routed ones.
-    "glm47-mini": big(layers = 5, experts = 16),
-}
+    spec(
+        "glm47-mini",
+        mini = True,
+        template = TEMPLATE_GLM47,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 5,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 16,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+        max_position = 202752,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "glm46",
+        template = TEMPLATE_GLM45,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 160,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+        max_position = 202752,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "glm45",
+        template = TEMPLATE_GLM45,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 160,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+        max_position = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "glm45-air",
+        template = TEMPLATE_GLM45,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 46,
+        vocab = 151552,
+        hidden = 4096,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = False,
+        experts = 128,
+        top_k = 8,
+        inter = 1408,
+        shared_inter = 1408,
+        dense_layers = 1,
+        dense_inter = 10944,
+        scaling = 1.0,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+        max_position = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "glm45-air-mini",
+        mini = True,
+        template = TEMPLATE_GLM45,
+        tokenizer = TOKENIZER,
+        arch = "glm4_moe",
+        layers = 4,
+        vocab = 151552,
+        hidden = 4096,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = False,
+        experts = 16,
+        top_k = 8,
+        inter = 1408,
+        shared_inter = 1408,
+        dense_layers = 1,
+        dense_inter = 10944,
+        scaling = 1.0,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+        max_position = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4, dtype.nvfp4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+]
 
-# A release whose planes a deployment keeps as released, its tables bf16.
-RELEASED = [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
+def dense_mlp(c, mlp_w):
+    iw = c.dense_inter
+    # The Air's dense MLP is 10944 wide, not a whole number of 128s:
+    # its down projection, stored a scale a row, is widened to bf16.
+    if mlp_w == dtype.e4m3g128a8 and iw % 128 != 0:
+        s = struct(
+            gate = linear(c.hidden, iw, mlp_w),
+            up = linear(c.hidden, iw, mlp_w),
+            down = linear(iw, c.hidden, dtype.bf16),
+        )
 
-def glm_mlp(l, d, mlp_w, experts):
-    hidden = d.hidden
-    if l < d.dense_layers:
-        iw = d.dense_inter
-        # The Air's dense MLP is 10944 wide, not a whole number of 128s:
-        # its down projection, stored a scale a row, is widened to bf16.
-        if mlp_w == dtype.e4m3g128a8 and iw % 128 != 0:
-            s = struct(
-                gate = linear(hidden, iw, mlp_w),
-                up = linear(hidden, iw, mlp_w),
-                down = linear(iw, hidden, dtype.bf16),
-            )
-            return module(s, lambda s, x: s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x))))
-        return SwiGLU(hidden, iw, mlp_w)
-    iw, sw = d.inter, d.shared_inter
+        def forward(s, x):
+            return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+
+        return module(s, forward)
+    return swiglu(c.hidden, iw, mlp_w)
+
+def moe_mlp(c, mlp_w, experts):
+    iw, sw = c.inter, c.shared_inter
     s = struct(
-        router = linear(hidden, d.experts),
-        bias = weight([d.experts], dtype.f32),
-        gate = expert_bank(d.experts, iw, hidden, experts),
-        up = expert_bank(d.experts, iw, hidden, experts),
-        down = expert_bank(d.experts, hidden, iw, experts),
-        shared = SwiGLU(hidden, sw, mlp_w),
-        experts = d.experts,
-        top_k = d.top_k,
-        scaling = d.scaling,
+        router = linear(c.hidden, c.experts),
+        bias = weight([c.experts], dtype.f32),
+        gate = expert_bank(c.experts, iw, c.hidden, experts),
+        up = expert_bank(c.experts, iw, c.hidden, experts),
+        down = expert_bank(c.experts, c.hidden, iw, experts),
+        shared = swiglu(c.hidden, sw, mlp_w),
     )
-    def routed_fwd(s, x):
+
+    def forward(s, x):
         routes, weights = ops.linear.moe_route(
             s.router(x),
-            s.experts,
-            s.top_k,
-            routing.sigmoid(renormalize = True, scaling = s.scaling),
+            c.experts,
+            c.top_k,
+            routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = s.bias,
         )
         shared = s.shared(x)
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, s.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, s.top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, s.top_k), weights)
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k))
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), weights)
         return residual_add(shared, routed)
-    return module(s, routed_fwd)
 
-def glm_layer(l, d, proj, experts, mlp_w, kv):
-    lora_a, lora_b = lora_banks(d.hidden)
+    return module(s, forward)
+
+def decoder_layer(l, c, proj, experts, mlp_w, kv):
+    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
-        attn_norm = weight([d.hidden]),
-        attn = Attention(
-            d.hidden,
-            d.q_heads,
-            d.kv_heads,
-            d.head_dim,
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
             proj,
             kv,
-            d.theta,
-            eps = d.norm_eps,
-            rotary_dim = d.rotary_dim,
-            qk_norm = "head" if d.qk_norm else None,
+            c.theta,
+            eps = c.norm_eps,
+            rotary_dim = c.rotary_dim,
+            qk_norm = "head" if c.qk_norm else None,
             biased = True,
         ),
-        mlp_norm = weight([d.hidden]),
-        mlp = glm_mlp(l, d, mlp_w, experts),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = dense_mlp(c, mlp_w) if l < c.dense_layers else moe_mlp(c, mlp_w, experts),
         lora_a = lora_a,
         lora_b = lora_b,
     )
-    def layer_fwd(s, y, inputs, m, positions, routes):
-        x = rmsnorm(y, s.attn_norm, m.eps)
+
+    def forward(s, y, inputs, positions, routes):
+        x = s.attn_norm(y)
         o = s.attn(x, inputs, positions)
         y = residual_add(apply_lora(x, o, s, routes), y)
-        x = rmsnorm(y, s.mlp_norm, m.eps)
+        x = s.mlp_norm(y)
         return residual_add(s.mlp(x), y)
-    return module(s, layer_fwd)
 
-def declare(id, deploy):
+    return module(s, forward)
+
+# The weights and forward of GLM-4.5 / 4.6 / 4.7: pre-norm layers of
+# grouped-query attention, q, k and v biased, q and k RMS-normed per head where
+# the model has the norms, and the first half of each head rotated (neox
+# halves); then a SwiGLU MLP on the first layers, and on the rest the shared
+# expert plus the routed experts a biased sigmoid picks, their weights
+# renormalized and scaled. A row with an adapter adds its LoRA correction to
+# the attention's output.
+
+def model(c, deploy):
     ws = deploy.weights
     if len(ws) == 1:
         proj, experts, mlp_w = ws[0], ws[0], ws[0]
@@ -188,22 +307,29 @@ def declare(id, deploy):
     elif len(ws) == 3:
         proj, experts, mlp_w = ws
     else:
-        fail("{} stores its weights at one dtype, or its attention, experts and MLPs at a dtype each; not {}".format(id, ws))
+        fail("{} stores its weights at one dtype, or its attention, experts and MLPs at a dtype each; not {}".format(c.id, ws))
     if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(id))
-    table = dtype.bf16 if proj in RELEASED else proj
-    d = DIMS[id]
-    hidden, hd = d.hidden, d.head_dim
-    return struct(
-        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
-        head_dim = hd, rotary_dim = d.rotary_dim, q_width = d.q_heads * hd,
-        experts = d.experts, theta = d.theta, max_position = d.max_position,
-        eps = d.norm_eps, sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = embed(d.vocab, hidden, table),
-        head = linear(hidden, d.vocab, table),
-        layers = [glm_layer(l, d, proj, experts, mlp_w, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for l in range(d.layers)],
-        final_norm = weight([hidden]),
+        fail("{} ships no drafter and no parts".format(c.id))
+    # A release whose planes a deployment keeps as released, its tables bf16.
+    released = [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
+    table = dtype.bf16 if proj in released else proj
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, table),
+        head = linear(c.hidden, c.vocab, table),
+        layers = [decoder_layer(l, c, proj, experts, mlp_w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        routes = inputs.adapter_routes()
+        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, positions, routes))
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
 
 # How a GLM-4.5 / 4.6 / 4.7 checkpoint is read: transformers' safetensors
 # under `model.`, each expert apart, as released (bf16), as Z.ai releases it
@@ -215,44 +341,45 @@ def declare(id, deploy):
 # read.
 
 def checkpoints(m):
+    c = m.spec
     attn_map = [
-        ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-        ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
-        ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
-        ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
-        ("model.layers.{l}.self_attn.q_proj.bias", "layers.{l}.attn.q_bias"),
-        ("model.layers.{l}.self_attn.k_proj.bias", "layers.{l}.attn.k_bias"),
-        ("model.layers.{l}.self_attn.v_proj.bias", "layers.{l}.attn.v_bias"),
+        ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+        ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q.w"),
+        ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k.w"),
+        ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v.w"),
+        ("model.layers.{l}.self_attn.q_proj.bias", "layers.{l}.attn.q.bias"),
+        ("model.layers.{l}.self_attn.k_proj.bias", "layers.{l}.attn.k.bias"),
+        ("model.layers.{l}.self_attn.v_proj.bias", "layers.{l}.attn.v.bias"),
         ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
     ]
     if hasattr(m.layers[0].attn, "q_norm"):
         attn_map += [
-            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm"),
-            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm.w"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm.w"),
         ]
     return [checkpoint(
-        "transformers",
+        "hf",
         recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_proj.bias") and has("model.layers.{}.mlp.gate.e_score_correction_bias".format(len(m.layers) - 1)),
         quantized = "widen",
         states = {
-            "hidden_size": "hidden",
-            "vocab_size": "vocab",
-            "num_attention_heads": "q_heads",
-            "num_key_value_heads": "kv_heads",
-            "head_dim": "head_dim",
-            "num_hidden_layers": "len(layers)",
-            "n_routed_experts": "experts",
+            "hidden_size": c.hidden,
+            "vocab_size": c.vocab,
+            "num_attention_heads": c.q_heads,
+            "num_key_value_heads": c.kv_heads,
+            "head_dim": c.head_dim,
+            "num_hidden_layers": len(m.layers),
+            "n_routed_experts": c.experts,
             "partial_rotary_factor": 0.5,
-            "rms_norm_eps": "eps",
-            "rope_theta": "theta",
-            "max_position_embeddings": "max_position",
+            "rms_norm_eps": c.norm_eps,
+            "rope_theta": c.theta,
+            "max_position_embeddings": c.max_position,
         },
         map = [
             ("model.embed_tokens.weight", "embed"),
-            ("model.norm.weight", "final_norm"),
+            ("model.norm.weight", "final_norm.w"),
             ("lm_head.weight", "head"),
         ] + attn_map + [
-            ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
+            ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
             # A dense layer's MLP; a routed one's router, shared expert and banks.
             ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
             ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
@@ -267,19 +394,3 @@ def checkpoints(m):
             ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.mlp.down"),
         ],
     )]
-
-# The forward of GLM-4.5 / 4.6 / 4.7: pre-norm layers of grouped-query
-# attention, q, k and v biased, q and k RMS-normed per head where the model
-# has the norms, and the first half of each head rotated (neox halves); then
-# a SwiGLU MLP on the first layers, and on the rest the shared expert plus
-# the routed experts a biased sigmoid picks, their weights renormalized and
-# scaled. A row with an adapter adds its LoRA correction to the attention's
-# output.
-
-def forward(m, inputs):
-    positions = inputs.positions()
-    y = m.embed(inputs.tokens())
-    routes = inputs.adapter_routes()
-    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, positions, routes))
-    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.eps), inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.head))

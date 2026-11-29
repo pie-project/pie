@@ -146,13 +146,24 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
             }
             Item::Leaf(leaf) => {
                 let name = seen[&Same::Leaf(leaf.leaf_id)].clone();
+                let weight_name = if leaf.bias.is_some() {
+                    format!("{name}.w")
+                } else {
+                    name.clone()
+                };
                 RENAMED.with(|r| {
                     if let Some(log) = r.borrow_mut().as_mut() {
-                        log.push((String::new(), name.clone()));
+                        log.push((String::new(), weight_name.clone()));
+                        if leaf.bias.is_some() {
+                            log.push((String::new(), format!("{name}.bias")));
+                        }
                     }
                 });
-                match leaf.materialize(name) {
-                    Ok(mut w) => {
+                match leaf.materialize(weight_name).and_then(|w| {
+                    let b = leaf.materialize_bias(&name)?;
+                    Ok((w, b))
+                }) {
+                    Ok((mut w, bias)) => {
                         if let Some(t) = w.turn.as_deref_mut() {
                             match seen.get(&same(&t.signs, t.origin)) {
                                 Some(signs) => t.signs.name = signs.clone(),
@@ -160,12 +171,22 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                             }
                         }
                         let wv = heap.alloc(WeightValue(w));
-                        if matches!(leaf.kind, LeafKind::ExpertBank { .. }) && !leaf.as_linear {
+                        if let Some(b) = bias {
+                            let bv = heap.alloc(WeightValue(b));
+                            let st = heap.alloc(AllocStruct([("w", wv), ("bias", bv)]));
+                            heap.alloc(Module {
+                                state: st,
+                                forward: leaf.forward_fn(heap),
+                                spec: Star::new_none(),
+                            })
+                        } else if matches!(leaf.kind, LeafKind::ExpertBank { .. }) && !leaf.as_linear
+                        {
                             wv
                         } else {
                             heap.alloc(Module {
                                 state: wv,
                                 forward: leaf.forward_fn(heap),
+                                spec: Star::new_none(),
                             })
                         }
                     }
@@ -218,6 +239,7 @@ fn walk<'v>(
         return heap.alloc(Module {
             state,
             forward: m.forward,
+            spec: m.spec,
         });
     }
     if let Some(s) = v.downcast_ref::<StateValue>() {

@@ -115,6 +115,13 @@ impl<'v> StarlarkValue<'v> for WeightValue {
     fn get_methods() -> Option<&'static Methods> {
         Some(WEIGHT_METHODS_STATICS.methods())
     }
+
+    fn length(&self) -> starlark::Result<i32> {
+        let n = self.0.shape.first().copied().unwrap_or(0);
+        i32::try_from(n).map_err(|_| {
+            starlark::Error::new_other(anyhow::anyhow!("weight dim {n} overflows i32"))
+        })
+    }
 }
 
 #[starlark_module]
@@ -227,6 +234,7 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         Ok(heap.alloc(crate::star::module::Module {
             state: this,
             forward: heap.alloc(crate::star::module::BuiltinForward::Linear),
+            spec: Value::new_none(),
         }))
     }
 }

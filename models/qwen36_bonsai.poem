@@ -1,0 +1,370 @@
+# Ternary-Bonsai 27B: Qwen3.6-27B's hybrid GDN + gated-attention trunk with
+# block-1024 online-Hadamard rotated weights and three width-keyed sign banks
+# (`bonsai.hidden`, `bonsai.ssm`, `bonsai.ffn_down`) decoded from GGUF metadata.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated")
+load("//lib/rope.poem", "yarn")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", read_fused = "fused")
+
+TEMPLATE_CHATML = template(
+    "chatml",
+    thinking = True,
+    tools = True,
+    xml_tools = True,
+    generation_suffix = "<think>\n",
+    stop = ["<|im_end|>", "<|endoftext|>"],
+)
+TOKENIZER = tokenizer(
+    markers = [["<|im_end|>", "<|endoftext|>"]],
+    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+)
+
+SPECS = [
+    spec(
+        "qwen36-27b-bonsai",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        inter = 17408,
+        norm_eps = 1e-6,
+        bonsai_block = 1024,
+        schema = [],
+    ),
+]
+
+# Submodules: rotated gated attention, rotated GDN recurrence, and pre-norm
+# decoder layer with LoRA banks.
+
+def gated_attn(c, proj, kv, bonsai, scaling):
+    """Gated GQA with plus-one per-head q/k norms and Bonsai input rotations."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj, turn = hidden_turn),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj, turn = hidden_turn),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj, turn = hidden_turn),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj, turn = ssm_turn),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs):
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(
+            q,
+            inputs.positions(),
+            hd,
+            c.theta,
+            rotary.partial(c.rotary_dim),
+            k = k,
+            scaling = rope_scaling(scaling),
+        )
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, proj, ba, conv_state, delta_state, bonsai):
+    """Gated-delta recurrence with rotated qkv/z/out projections and unrotated bf16 beta/alpha."""
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    s = struct(
+        in_qkv = linear(c.hidden, qkv, proj, turn = hidden_turn),
+        in_z = linear(c.hidden, v_w, proj, turn = hidden_turn),
+        in_b = linear(c.hidden, c.v_heads, ba),
+        in_a = linear(c.hidden, c.v_heads, ba),
+        conv = causal_conv(qkv, c.conv_kernel),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj, turn = ssm_turn),
+        conv_state = conv_state,
+        delta_state = delta_state,
+    )
+
+    def forward(s, x, inputs):
+        conv_state = inputs.state(s.conv_state)
+        delta_state = inputs.state(s.delta_state)
+        qkv = s.in_qkv(x)
+        z = s.in_z(x)
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        qkv = s.conv(qkv, conv_state)
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv, z, gates, delta_state, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        o = rmsnorm_gated(core, z, s.norm, c.v_dim, c.norm_eps, "silu")
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, proj, ba, kv_dt, bonsai, scaling):
+    """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + rotated SwiGLU."""
+    lora_a, lora_b = lora_banks(c.hidden)
+    is_attn = l % c.attn_every == c.attn_every - 1
+    qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
+    s = struct(
+        attn = gated_attn(c, proj, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt), bonsai, scaling) if is_attn else None,
+        gdn = None if is_attn else gdn(
+            c,
+            proj,
+            ba,
+            state([c.conv_kernel, qkv], dtype.bf16),
+            state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+            bonsai,
+        ),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(
+            c.hidden,
+            c.inter,
+            proj,
+            turn_in = (bonsai.hidden, c.bonsai_block),
+            turn_out = (bonsai.ffn_down, c.bonsai_block),
+        ),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, routes):
+        x = s.mixer_norm(y)
+        o = s.attn(x, inputs) if s.attn != None else s.gdn(x, inputs)
+        o = apply_lora(x, o, s, routes)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# Root model: Ternary-Bonsai 27B.
+
+def model(c, deploy):
+    if len(deploy.weights) != 1:
+        fail("{} stores its weights at one dtype, not {}".format(c.id, deploy.weights))
+    w = deploy.weights[0]
+    dense = compute(w)
+    fp8 = w in [dtype.e4m3tile128, dtype.e4m3tile128a8]
+    head_at = dtype.bf16 if fp8 else w
+    layers = deploy.layers or c.layers
+    scaling = yarn(deploy, 262144)
+
+    # Three width-keyed sign banks in activation compute dtype (`[1, W]`).
+    bonsai = struct(
+        hidden = weight([1, c.hidden]),
+        ssm = weight([1, c.v_heads * c.v_dim]),
+        ffn_down = weight([1, c.inter]),
+    )
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
+
+    # Ternary-Bonsai's token embedding is gathered whole, so it is served decoded;
+    # GDN beta/alpha stay bf16 and unrotated.
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense, turn = hidden_turn),
+        head = linear(c.hidden, c.vocab, head_at, turn = hidden_turn),
+        layers = [decoder_layer(l, c, w, dense, deploy.kv, bonsai, scaling) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        draft_kv = state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv) if ends_in_attn else None,
+        bonsai = bonsai,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        routes = inputs.adapter_routes()
+        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, routes))
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        if s.layers[-1].attn != None:
+            proposal = logits.on(fact.drafts())
+            output("mtp.logits", proposal)
+            output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+            draft_depth(1)
+        output("logits", logits)
+
+    return module(s, forward)
+
+# How a Ternary-Bonsai GGUF is read: GGUF tensors plus the three rotation sign
+# diagonals decoded from `prism.hadamard.sign_{widths,values}` metadata.
+
+def checkpoints(m):
+    c = m.spec
+    block_size_key = "prism.hadamard.block_size"
+    sign_mode_key = "prism.hadamard.sign_mode"
+    sign_widths_key = "prism.hadamard.sign_widths"
+    sign_values_key = "prism.hadamard.sign_values"
+    gdn_v_grouped_key = "prism.hadamard.gdn_v_grouped"
+
+    def spelled(names):
+        for name in names:
+            if has(name):
+                return name
+        return None
+
+    def held(names):
+        name = spelled(names)
+        if name == None:
+            shape("` or `".join(names))
+        return name
+
+    def v_head_reorder_rows(prefix, heads, width, k_heads, rep):
+        idx = list(range(prefix))
+        for p in range(heads):
+            base = prefix + ((p % rep) * k_heads + p // rep) * width
+            idx.extend(range(base, base + width))
+        return idx
+
+    def decode_signs():
+        mode = attribute_value(sign_mode_key)
+        if mode == "identity":
+            return {}
+        if mode not in [None, "explicit"]:
+            fail("{} `{}` is not identity|explicit".format(sign_mode_key, mode))
+        block = attribute_value(block_size_key)
+        if block != c.bonsai_block:
+            fail("{} is {}, and the Bonsai rotation is {} wide".format(block_size_key, block, c.bonsai_block))
+        widths = attribute_value(sign_widths_key)
+        values = attribute_value(sign_values_key)
+        if type(widths) != "list" or type(values) != "list":
+            fail("the Bonsai GGUF states no {} and {}".format(sign_widths_key, sign_values_key))
+        out = {}
+        at = 0
+        for width in widths:
+            if width <= 0 or width % block != 0 or at + width > len(values):
+                fail("prism.hadamard: invalid sign width {}".format(width))
+            run = values[at:at + width]
+            for k, v in enumerate(run):
+                if v != 1 and v != -1:
+                    fail("prism.hadamard: sign {} of width {} is {}, not +/-1".format(k, width, v))
+            out[width] = [float(v) for v in run]
+            at += width
+        if at != len(values):
+            fail("prism.hadamard.sign_values length mismatch: widths consume {} of {}".format(at, len(values)))
+        return out
+
+    def gguf(reads, m):
+        minus_one = lambda e: e.bias(-1.0)
+        out_grouped = attribute_value(gdn_v_grouped_key) == True
+        tiled = out_grouped or text_attribute("general.architecture") in ["qwen35", "qwen35moe"]
+
+        reads.read(m.embed, "token_embd.weight")
+        reads.read_over(m.final_norm.w, "output_norm.weight", minus_one)
+        reads.read(m.head, held(["output.weight", "token_embd.weight"]))
+
+        k_w = 2 * c.k_heads * c.k_dim
+        heads = c.v_heads
+        width = c.v_dim
+        rep = heads // c.k_heads
+        untile = tiled and rep > 1
+        sigma = lambda prefix, w: v_head_reorder_rows(prefix, heads, w, c.k_heads, rep)
+
+        for l, w in enumerate(m.layers):
+            n = lambda s: "blk.{}.{}".format(l, s)
+            reads.read_over(w.mixer_norm.w, n("attn_norm.weight"), minus_one)
+            reads.read_over(w.mlp_norm.w, held([n("ffn_norm.weight"), n("post_attention_norm.weight")]), minus_one)
+            if w.attn != None:
+                a = w.attn
+                reads.read(a.qg_proj, n("attn_q.weight"))
+                reads.read(a.k_proj, n("attn_k.weight"))
+                reads.read(a.v_proj, n("attn_v.weight"))
+                reads.read(a.o_proj, n("attn_output.weight"))
+                reads.read_over(a.q_norm.w, n("attn_q_norm.weight"), minus_one)
+                reads.read_over(a.k_norm.w, n("attn_k_norm.weight"), minus_one)
+            else:
+                g = w.gdn
+                fused = spelled([n("ssm_in.weight")])
+                z_base = k_w + heads * width
+                if fused != None and untile:
+                    rows = sigma(k_w, width) + [z_base + i for i in sigma(0, width)]
+                    read_fused(reads, [g.in_qkv, g.in_z], fused, rows = rows)
+                elif fused != None:
+                    read_fused(reads, [g.in_qkv, g.in_z], fused)
+                elif untile:
+                    reads.read_expr(g.in_qkv, src(n("attn_qkv.weight")).gather(0, sigma(k_w, width)))
+                    reads.read_expr(g.in_z, src(n("attn_gate.weight")).gather(0, sigma(0, width)))
+                else:
+                    reads.read(g.in_qkv, n("attn_qkv.weight"))
+                    reads.read(g.in_z, n("attn_gate.weight"))
+
+                fused = spelled([n("ssm_beta_alpha.weight")])
+                idx = sigma(0, 1)
+                if fused != None and untile:
+                    read_fused(reads, [g.in_b, g.in_a], fused, rows = idx + [len(idx) + i for i in idx])
+                elif fused != None:
+                    read_fused(reads, [g.in_b, g.in_a], fused)
+                else:
+                    for leg, name in [(g.in_b, n("ssm_beta.weight")), (g.in_a, n("ssm_alpha.weight"))]:
+                        if untile:
+                            reads.read_expr(leg, src(name).gather(0, idx))
+                        else:
+                            reads.read(leg, name)
+
+                if untile:
+                    reads.read_expr(g.conv.w, src(n("ssm_conv1d.weight")).gather(0, sigma(k_w, width)))
+                    reads.read_expr(g.dt_bias, src(n("ssm_dt.bias")).gather(0, sigma(0, 1)))
+                else:
+                    reads.read(g.conv.w, n("ssm_conv1d.weight"))
+                    reads.read(g.dt_bias, n("ssm_dt.bias"))
+
+                logarithm = spelled([n("ssm_a_log")])
+                if logarithm != None and untile:
+                    reads.read_expr(g.a_log, src(logarithm).gather(0, sigma(0, 1)))
+                elif logarithm != None:
+                    reads.read(g.a_log, logarithm)
+                elif has(n("ssm_a")):
+                    a = src(n("ssm_a"))
+                    if untile:
+                        a = a.gather(0, sigma(0, 1))
+                    reads.read_expr(g.a_log, a.unary("neg_ln"))
+                else:
+                    held([n("ssm_a_log")])
+
+                reads.read(g.norm, n("ssm_norm.weight"))
+                if untile and not out_grouped:
+                    reads.read_expr(g.out_proj, src(n("ssm_out.weight")).gather(1, sigma(0, width)))
+                else:
+                    reads.read(g.out_proj, n("ssm_out.weight"))
+
+            reads.read(w.mlp.gate, n("ffn_gate.weight"))
+            reads.read(w.mlp.up, n("ffn_up.weight"))
+            reads.read(w.mlp.down, n("ffn_down.weight"))
+
+        signs = decode_signs()
+        for sign in [m.bonsai.hidden, m.bonsai.ssm, m.bonsai.ffn_down]:
+            w_sign = sign.shape[1]
+            if w_sign not in signs:
+                fail("the Bonsai GGUF states no sign diagonal {} wide".format(w_sign))
+            reads.read_expr(sign, constant(sign.name, signs[w_sign], sign.shape, sign.dtype))
+
+    return [
+        checkpoint(
+            "gguf",
+            map = [],
+            recognizes = lambda ckpt: attribute_value(sign_values_key) != None,
+            extra = gguf,
+        ),
+    ]

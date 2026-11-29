@@ -366,7 +366,12 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
             "{row}: every op but the collectives"
         );
         let norms: Vec<&poem_ir::Param> = (split.params.iter())
-            .filter(|p| p.name.ends_with("norm_q") || p.name.ends_with("q_norm"))
+            .filter(|p| {
+                p.name.ends_with("norm_q")
+                    || p.name.ends_with("q_norm")
+                    || p.name.ends_with("norm_q.w")
+                    || p.name.ends_with("q_norm.w")
+            })
             .collect();
         assert!(!norms.is_empty(), "{row} norms its q");
         for p in norms {

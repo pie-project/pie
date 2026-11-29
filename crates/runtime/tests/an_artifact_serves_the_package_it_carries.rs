@@ -13,22 +13,24 @@ use checkpoint::serving::Stamp;
 use poem::star::Package;
 use runtime::engine::load::{Overrides, packaged};
 
-const PACKAGE: &str = r#"
-CHATML = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>"])
-MODELS = [model("stranger-1b", template = CHATML, tokenizer = tokenizer(markers = [["<|im_end|>"]]), arch = "stranger", layers = 1, vocab = 16)]
-"#;
+const STRANGER: &str = r#"
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>"]])
 
-const MODEL: &str = r#"
-def layout(id, deploy):
-    return struct(
-        embed = weight([16, 8], deploy.weights[0]),
-        head = weight([16, 8], deploy.weights[0]),
+SPECS = [
+    spec("stranger-1b", template = TEMPLATE, tokenizer = TOKENIZER, arch = "stranger", layers = 1, vocab = 16, hidden = 8),
+]
+
+def model(c, deploy):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, deploy.weights[0]),
+        head = linear(c.hidden, c.vocab, deploy.weights[0]),
     )
-"#;
 
-const FORWARD: &str = r#"
-def forward(m, inputs):
-    return ops.linear.lm_head(ops.gather.embed(inputs.tokens(), m.embed, 16), m.head)
+    def forward(s, inputs):
+        return ops.linear.lm_head(s.embed(inputs.tokens()), s.head)
+
+    return module(s, forward)
 "#;
 
 fn artifact(dir: &std::path::Path, package: &Package) -> std::path::PathBuf {
@@ -49,15 +51,8 @@ fn artifact(dir: &std::path::Path, package: &Package) -> std::path::PathBuf {
 fn an_artifact_is_served_by_the_package_its_stamp_names() {
     let home = tempfile::tempdir().unwrap();
     let models = home.path().join("models");
-    let stranger = models.join("stranger");
-    std::fs::create_dir_all(&stranger).unwrap();
-    for (file, source) in [
-        ("package.poem", PACKAGE),
-        ("model.poem", MODEL),
-        ("forward.poem", FORWARD),
-    ] {
-        std::fs::write(stranger.join(file), source).unwrap();
-    }
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(models.join("stranger.poem"), STRANGER).unwrap();
     assert!(runtime::catalog::embedded().package("stranger").is_none());
     runtime::catalog::install(&models);
     a_package_under_models_serves_its_artifact();
@@ -65,15 +60,7 @@ fn an_artifact_is_served_by_the_package_its_stamp_names() {
 }
 
 fn a_package_under_models_serves_its_artifact() {
-    let package = Package::new(
-        "stranger",
-        &[
-            ("package.poem", PACKAGE),
-            ("model.poem", MODEL),
-            ("forward.poem", FORWARD),
-        ],
-    )
-    .unwrap();
+    let package = Package::new("stranger", &[("stranger.poem", STRANGER)]).unwrap();
     assert!(
         runtime::catalog::deployment("stranger-1b-bf16-kv-bf16").is_some(),
         "the installed package lists it"

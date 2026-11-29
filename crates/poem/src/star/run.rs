@@ -135,6 +135,19 @@ fn error(e: starlark::Error) -> anyhow::Error {
 }
 
 impl Package {
+    /// The spec config `c` for `id`, if declared via `SPECS = [spec(...)]`.
+    fn spec_arg<'v>(&self, id: &str, heap: Heap<'v>) -> anyhow::Result<Star<'v>> {
+        if let Some(spec) = self.manifest().model(id)
+            && let Some(cfg) = &spec.spec_config
+        {
+            return Ok(heap.access_owned_frozen_value(cfg));
+        }
+        anyhow::bail!(
+            "`{}` defines `model(c, deploy)` but `SPECS` contains no spec for `{id}`",
+            self.name()
+        )
+    }
+
     /// The layout `id`'s deployment `deploy` takes, evaluated in `eval`.
     fn layout<'v>(
         &self,
@@ -143,22 +156,38 @@ impl Package {
         module: &Module<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Star<'v>> {
-        let layout_entry = match self.entry("declare")? {
-            Some(d) => d,
-            None => self.required("layout")?,
-        };
-        let layout = module.heap().access_owned_frozen_value(&layout_entry);
         let heap = module.heap();
+        let model_fn = self.required("model")?;
+        let c = self.spec_arg(id, heap)?;
+        let layout = heap.access_owned_frozen_value(&model_fn);
         let compute = deploy
             .weights
             .first()
             .and_then(|stated| crate::compute_dtype(stated.dtype));
         let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::Declare);
         let before = crate::star::layout::COMPUTE.with(|c| c.replace(compute));
-        let m = eval.eval_function(layout, &[heap.alloc(id), deploy.alloc(heap)], &[]);
+        let m = eval.eval_function(layout, &[c, deploy.alloc(heap)], &[]);
         let res = m
             .map_err(error)
-            .and_then(|m| crate::star::paths::named(heap, m));
+            .and_then(|m| {
+                if crate::star::module::Module::from_value(m).is_none() {
+                    anyhow::bail!(
+                        "`{}`: `model(c, deploy)` must return `module(s, forward)`, not {}",
+                        self.name(),
+                        m.get_type()
+                    );
+                }
+                crate::star::paths::named(heap, m)
+            })
+            .map(|m| {
+                let root = crate::star::module::Module::from_value(m)
+                    .expect("`paths::named` preserves `Module`");
+                heap.alloc(crate::star::module::Module {
+                    state: root.state,
+                    forward: root.forward,
+                    spec: c,
+                })
+            });
         crate::star::layout::COMPUTE.with(|c| c.set(before));
         res
     }
@@ -248,8 +277,9 @@ impl Package {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
             let media = heap.access_owned_frozen_value(&media);
+            let c = self.spec_arg(id, heap)?;
             let stated = eval
-                .eval_function(media, &[heap.alloc(id), deploy.alloc(heap)], &[])
+                .eval_function(media, &[c, deploy.alloc(heap)], &[])
                 .map_err(error)?;
             if stated.is_none() {
                 return Ok(None);
@@ -279,9 +309,6 @@ impl Package {
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let m = self.layout(id, deploy, &module, &mut eval)?;
-            let run = module
-                .heap()
-                .access_owned_frozen_value(&self.required("forward")?);
             let states = crate::star::state::declared(m);
 
             if self.entry("caches")?.is_some() {
@@ -294,12 +321,12 @@ impl Package {
             crate::star::forward::DEPTH.with(|d| d.set(deploy.layers));
             let trace = (|| {
                 if states.is_empty() {
-                    return traced(name, StateRows::default(), &mut eval, run, m, platform);
+                    return traced(name, StateRows::default(), &mut eval, m, platform);
                 }
                 let first = crate::star::state::provisional(&states)?;
-                let first = traced(name, first, &mut eval, run, m, platform)?;
+                let first = traced(name, first, &mut eval, m, platform)?;
                 let spec = crate::star::state::lowered(&states, &first)?;
-                traced(name, spec, &mut eval, run, m, platform)
+                traced(name, spec, &mut eval, m, platform)
             })();
             crate::star::forward::DEPTH.with(|d| d.set(None));
             let trace = trace?;
@@ -316,13 +343,12 @@ impl Package {
     }
 }
 
-/// The trace `run`, a package's forward over the layout `m`, records over
-/// the cache rows `spec` declares.
+/// The trace recorded by invoking the root module `m` over the cache rows
+/// `spec` declares.
 fn traced<'v, 'e>(
     name: &str,
     spec: StateRows,
     eval: &mut Evaluator<'v, 'e, 'e>,
-    run: Star<'v>,
     m: Star<'v>,
     platform: Platform,
 ) -> anyhow::Result<Trace> {
@@ -330,7 +356,6 @@ fn traced<'v, 'e>(
     let model = Model {
         spec,
         eval: RefCell::new(eval),
-        run,
         m,
         failed: RefCell::new(None),
     };
@@ -364,7 +389,6 @@ fn stretched(trace: &Trace) -> bool {
 struct Model<'a, 'v, 'e> {
     spec: StateRows,
     eval: RefCell<&'a mut Evaluator<'v, 'e, 'e>>,
-    run: Star<'v>,
     m: Star<'v>,
     failed: RefCell<Option<anyhow::Error>>,
 }
@@ -380,7 +404,7 @@ impl ForwardHybrid for Model<'_, '_, '_> {
         let handle = hold_input(inputs);
         let heap = eval.heap();
         let out = eval
-            .eval_function(self.run, &[self.m, heap.alloc(handle)], &[])
+            .eval_function(self.m, &[heap.alloc(handle)], &[])
             .map_err(error);
         // The trail's values hold the trace, which finishes once this returns.
         TRAIL.with(|t| {
@@ -547,39 +571,16 @@ impl Package {
                 .iter()
                 .map(crate::import::stated)
                 .collect::<Result<Vec<_>, _>>()?;
-            let listed = if let Some(cp_fn) = self
-                .entry("checkpoints")
-                .map_err(|e| illegible(format!("{e:#}")))?
-            {
-                let cp_fn = heap.access_owned_frozen_value(&cp_fn);
-                eval.eval_function(cp_fn, &[m], &[])
-                    .map_err(|e| illegible(format!("{e}")))?
-            } else if let Some(cp_val) = self
-                .entry("CHECKPOINTS")
-                .map_err(|e| illegible(format!("{e:#}")))?
-            {
-                heap.access_owned_frozen_value(&cp_val)
-            } else if let Some(lenses_fn) =
-                self.entry("lenses").map_err(|e| illegible(format!("{e:#}")))?
-            {
-                let lenses_fn = heap.access_owned_frozen_value(&lenses_fn);
-                eval.eval_function(lenses_fn, &[m], &[])
-                    .map_err(|e| illegible(format!("{e}")))?
-            } else if let Some(lenses_val) =
-                self.entry("LENSES").map_err(|e| illegible(format!("{e:#}")))?
-            {
-                heap.access_owned_frozen_value(&lenses_val)
-            } else {
-                let formats = self
-                    .required("formats")
-                    .map_err(|e| illegible(format!("{e:#}")))?;
-                let formats = heap.access_owned_frozen_value(&formats);
-                eval.eval_function(formats, &[m], &[])
-                    .map_err(|e| illegible(format!("{e}")))?
-            };
+            let cp_fn = self
+                .required("checkpoints")
+                .map_err(|e| illegible(format!("{e:#}")))?;
+            let cp_fn = heap.access_owned_frozen_value(&cp_fn);
+            let listed = eval
+                .eval_function(cp_fn, &[m], &[])
+                .map_err(|e| illegible(format!("{e}")))?;
             let listed: Vec<Star<'_>> = listed
                 .iterate(heap)
-                .map_err(|e| illegible(format!("`CHECKPOINTS`/`formats` returned no list: {e}")))?
+                .map_err(|e| illegible(format!("`checkpoints(m)` returned no list: {e}")))?
                 .collect();
             let mapped_fn = self
                 .codec_symbol("mapped")
@@ -594,49 +595,37 @@ impl Package {
                         .get_attr(name, heap)
                         .ok()
                         .flatten()
-                        .ok_or_else(|| illegible(format!("a format states no `{name}`")))
+                        .ok_or_else(|| illegible(format!("a checkpoint states no `{name}`")))
                 };
-                let is_lens = format
-                    .get_attr("__lens__", heap)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|v| v.to_bool());
                 let name: String = field("name")?
                     .unpack_str()
-                    .ok_or_else(|| illegible("a format's name is text".to_string()))?
+                    .ok_or_else(|| illegible("a checkpoint's format kind is text".to_string()))?
                     .to_string();
                 let recognizes = field("recognizes")?;
                 let states = resolve_states(m, field("states")?, heap, &illegible)?;
                 let eval = &eval;
                 let stated = &stated;
                 let said = name.clone();
-                let read_spec: Result<Star<'_>, (Star<'_>, Star<'_>, Star<'_>)> = if is_lens {
-                    Err((field("map")?, field("extra")?, field("quantized")?))
-                } else {
-                    Ok(field("read")?)
-                };
+                let (map, extra, quantized) = (field("map")?, field("extra")?, field("quantized")?);
                 let reads =
                     move || -> Result<checkpoint::contract::ModelContract, crate::import::Error> {
                         crate::star::formats::READS.with(|r| r.borrow_mut().clear());
                         crate::star::formats::missed();
                         let reads_handle = heap.alloc(crate::star::formats::ReadsHandle);
-                        let eval_res = match read_spec {
-                            Ok(read) => eval.borrow_mut().eval_function(read, &[reads_handle], &[]),
-                            Err((map, extra, quantized)) => {
-                                let mut ev = eval.borrow_mut();
-                                let mut r = Ok(Star::new_none());
-                                if !map.is_none() && map.length().unwrap_or(0) > 0 {
-                                    r = ev.eval_function(
-                                        mapped_fn,
-                                        &[reads_handle, m, map],
-                                        &[("quantized", quantized)],
-                                    );
-                                }
-                                if r.is_ok() && !extra.is_none() {
-                                    r = ev.eval_function(extra, &[reads_handle, m], &[]);
-                                }
-                                r
+                        let eval_res = {
+                            let mut ev = eval.borrow_mut();
+                            let mut r = Ok(Star::new_none());
+                            if !map.is_none() && map.length().unwrap_or(0) > 0 {
+                                r = ev.eval_function(
+                                    mapped_fn,
+                                    &[reads_handle, m, map],
+                                    &[("quantized", quantized)],
+                                );
                             }
+                            if r.is_ok() && !extra.is_none() {
+                                r = ev.eval_function(extra, &[reads_handle, m], &[]);
+                            }
+                            r
                         };
                         eval_res.map_err(|e| match crate::star::formats::missed() {
                             Some(name) => crate::import::Error::Missing(name),

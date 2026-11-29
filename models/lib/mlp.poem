@@ -100,16 +100,3 @@ def moe_sigmoid_gate_add(routed, shared, gate):
     sig = ops.elemwise.sigmoid(gf)
     gs = ops.elemwise.mul(sig, sf)
     return ops.elemwise.cast(ops.elemwise.add(rf, gs), routed.dtype())
-
-def SwiGLU(hidden, inter, dt):
-    """SwiGLU MLP (`gate`, `up`, `down`) as a self-contained `module(s, forward)`."""
-    s = struct(
-        gate = linear(hidden, inter, dt),
-        up = linear(hidden, inter, dt),
-        down = linear(inter, hidden, dt),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))
-
-    return module(s, forward)

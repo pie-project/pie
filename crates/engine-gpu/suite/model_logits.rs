@@ -1416,28 +1416,24 @@ fn a_shared_tail_answers_what_plain_attention_does() {
 /// attention and its readout tail's alike, or none (`"None"`).
 fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixture {
     let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
-    let (_, text) = package
+    let target = "    win = None if is_global else c.window\n";
+    let mut matched = false;
+    let files: Vec<(String, String)> = package
         .files()
-        .find(|(_, text)| text.contains("def forward(m, inputs):"))
-        .expect("the package states its forward");
-    let start = text.find("def forward(m, inputs):").expect("found above");
-    let end = start
-        + text[start..]
-            .find("\ndef ")
-            .expect("a function after the forward");
-    let mut forward = text[start..end].to_string();
-    for stated in [
-        "        d, kv_heads, win = geometry(m, at.reading)\n",
-        "        d, _, win = geometry(m, at.reading)\n",
-    ] {
-        assert!(
-            forward.contains(stated),
-            "{model}'s forward reads its geometry: {stated:?}"
-        );
-        forward = forward.replace(stated, &format!("{stated}        win = {rule}\n"));
-    }
-    let narrowed = poem_compiler::catalog::replacing(model, "forward", &forward)
-        .unwrap_or_else(|why| panic!("the narrowed forward loads: {why}"));
+        .map(|(name, text)| {
+            let patched = if text.contains(target) {
+                matched = true;
+                text.replace(target, &format!("{target}    win = {rule}\n"))
+            } else {
+                text.to_string()
+            };
+            (name.to_string(), patched)
+        })
+        .collect();
+    assert!(matched, "{model}'s package states `{target:?}`");
+    let refs: Vec<(&str, &str)> = files.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+    let narrowed = poem::star::Package::new(package.name(), &refs)
+        .unwrap_or_else(|why| panic!("the narrowed package loads: {why:#}"));
     fixture_in(&narrowed, model, layers, variant)
 }
 

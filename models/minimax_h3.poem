@@ -4,198 +4,60 @@
 
 load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
-QWEN_STOP = ["<|im_end|>", "<|endoftext|>"]
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
 
-def biased_linear(in_dim, out_dim, dt, bias = True):
-    """Projection `in_dim -> out_dim` with optional bias (`module(s, forward)`)."""
-    s = struct(
-        w = linear(in_dim, out_dim, dt),
-        bias = weight([out_dim]) if bias else None,
-    )
-
-    def forward(s, x):
-        y = s.w(x)
-        return y if s.bias == None else add_bias(s.bias, y)
-
-    return module(s, forward)
-def read_biased(reads, proj, stem):
-    """Read `proj.w` from `stem.weight` and optional `proj.bias` from `stem.bias`."""
-    reads.read(proj.w, stem + ".weight")
-    if proj.bias != None:
-        reads.read(proj.bias, stem + ".bias")
-def adaln_order(slices):
-    """Reorder checkpoint `(shift, scale)` adaLN pairs into `(scale, shift)`."""
-    return {
-        2: [1, 0],
-        3: [1, 0, 2],
-        6: [1, 0, 2, 4, 3, 5],
-        9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
-    }[slices]
-def reordered(e, order, width, axis = 0):
-    """Concatenate `width`-wide slices of `e` along `axis` in `order`."""
-    return concat(axis, [e.slice(axis, i * width, width) for i in order])
-def chunks(x, widths):
-    """Split `x` into consecutive column slices of `widths` (last takes remainder)."""
-    out = []
-    for width in widths[:-1]:
-        head, x = ops.gather.split_rows(x, width)
-        out.append(head)
-    out.append(x)
-    return out
-def attend(q, k, v, rows, over, head_dim, sm_scale, mask):
-    """Ragged attention over rows grouped by `rows.{perm,csr}` and `over.{perm,csr}`."""
-    o = ops.attn.ragged(
-        ops.gather.pack_rows(q, rows.perm),
-        ops.gather.pack_rows(k, over.perm),
-        ops.gather.pack_rows(v, over.perm),
-        rows.csr,
-        over.csr,
-        head_dim,
-        sm_scale,
-        mask,
-    )
-    return ops.gather.unpack_rows(o, rows.perm)
-
-def Qwen3Encoder(c, layers, dt, kv):
-    """First `layers` layers of a Qwen3 text encoder (`module(s, forward)`)."""
-    hidden, hd, inter = c.hidden, c.head_dim, c.inter
-    q_w, kv_w = c.q_heads * hd, c.kv_heads * hd
-
-    def layer():
-        return struct(
-            attn_norm = weight([hidden]),
-            q = linear(hidden, q_w, dt),
-            k = linear(hidden, kv_w, dt),
-            v = linear(hidden, kv_w, dt),
-            o = linear(q_w, hidden, dt),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            gate = linear(hidden, inter, dt),
-            up = linear(hidden, inter, dt),
-            down = linear(inter, hidden, dt),
-            kv = state([tokens, 2, c.kv_heads, hd], kv),
-        )
-
-    s = struct(
-        hidden = hidden,
-        vocab = c.vocab,
-        q_heads = c.q_heads,
-        kv_heads = c.kv_heads,
-        head_dim = hd,
-        inter = inter,
-        theta = c.theta,
-        eps = c.eps,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = embed(c.vocab, hidden, dt),
-        layers = [layer() for _ in range(layers)],
-    )
-
-    def forward(s, arm, tap = None):
-        plan = ops.attn.plan(arm, s.q_heads, s.kv_heads, s.head_dim, None)
-        positions = arm.positions()
-        y = s.embed(arm.tokens())
-        last = len(s.layers) - 1
-
-        def step(l, w, y):
-            pages = arm.kv(w.kv)
-            x = rmsnorm(y, w.attn_norm, s.eps)
-            q = rmsnorm_per_head(w.q(x), w.q_norm, s.head_dim, s.eps)
-            k = rmsnorm_per_head(w.k(x), w.k_norm, s.head_dim, s.eps)
-            v = w.v(x)
-            q, k = ops.elemwise.rope(q, positions, s.head_dim, s.theta, rotary.full(), k = k)
-            ops.attn.kv_append(k, v, pages, arm.write_page(w.kv), arm.write_offset(w.kv))
-            o = ops.attn.paged(q, plan, pages, None, s.head_dim, s.kv_heads, s.sm_scale)
-            y = residual_add(w.o(o), y)
-            x = rmsnorm(y, w.mlp_norm, s.eps)
-            y = residual_add(
-                w.down(glu(w.gate(x), gating.swiglu(), up = w.up(x))),
-                y,
-            )
-            if tap != None:
-                tap(l, y)
-            if l == last and tap == None:
-                output("hidden", y)
-            return y
-
-        return arm.fold_layers(s.layers, y, step)
-
-    return module(s, forward)
-def te_read(reads, te, prefix):
-    """Read Qwen3 text encoder weights from `prefix`."""
-    reads.read(te.embed, prefix + "embed_tokens.weight")
-    for l, w in enumerate(te.layers):
-        n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
-        reads.read(w.attn_norm, n("input_layernorm.weight"))
-        reads.read(w.q, n("self_attn.q_proj.weight"))
-        reads.read(w.k, n("self_attn.k_proj.weight"))
-        reads.read(w.v, n("self_attn.v_proj.weight"))
-        reads.read(w.o, n("self_attn.o_proj.weight"))
-        reads.read(w.q_norm, n("self_attn.q_norm.weight"))
-        reads.read(w.k_norm, n("self_attn.k_norm.weight"))
-        reads.read(w.mlp_norm, n("post_attention_layernorm.weight"))
-        reads.read(w.gate, n("mlp.gate_proj.weight"))
-        reads.read(w.up, n("mlp.up_proj.weight"))
-        reads.read(w.down, n("mlp.down_proj.weight"))
-CHATML = template("chatml", thinking = True, tools = True, stop = QWEN_STOP)
-TOKENIZER = tokenizer(markers = [QWEN_STOP])
-
-MODELS = [
-    model("minimax-h3-fl2va", template = CHATML, tokenizer = TOKENIZER, arch = "minimax_h3", layers = 50, vocab = 151936),
-    model("minimax-h3-mini", mini = True, template = CHATML, tokenizer = TOKENIZER, arch = "minimax_h3", layers = 3, vocab = 0),
-]
-
-# The weights of MiniMax H3: the denoiser's patch projections, timestep
-# embedder, caption refiner, blocks (each with an adaLN projection per
-# modality) and output heads; and the text encoder the full model carries.
-
-LATENT_CHANNELS = 24
-AUDIO_CHANNELS = 32
-PATCH_T = 1
-PATCH_H = 2
-PATCH_W = 2
-VIDEO_FEATURES = LATENT_CHANNELS * PATCH_T * PATCH_H * PATCH_W
-SPATIAL_COMPRESSION = 16
-TEMPORAL_COMPRESSION = 4
-ROPE_AXES = 3
-ADALN_SLICES = 6
-MODALITIES = 3
-FINAL_SLICES = 2
-TIMESTEP_SLOTS = 4
-TRAIN_STEPS = 1
-VIDEO_SHIFT = 12.0
-AUDIO_SHIFT = 3.0
-STEPS = 50
-
-TE = struct(
-    hidden = 5120,
-    vocab = 151936,
-    q_heads = 64,
-    kv_heads = 8,
-    head_dim = 128,
-    inter = 25600,
-    theta = 5000000.0,
-    eps = 1e-6,
-)
-TE_LAYERS = 50
-
-DIMS = {
-    "minimax-h3-fl2va": struct(
+SPECS = [
+    spec(
+        "minimax-h3-fl2va",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "minimax_h3",
+        layers = 50,
+        vocab = 151936,
         dim = 5376,
         heads = 56,
         head_dim = 128,
         inter = 14336,
         blocks = 50,
         refiners = 2,
-        text_dim = TE.hidden,
+        text_dim = 5120,
         t_freq = 256,
         t_hidden = 5376,
         t_dim = 2688,
         rope_freqs = 16,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        audio_channels = 32,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 4,
+        video_shift = 12.0,
+        audio_shift = 3.0,
+        train_steps = 1,
+        steps = 50,
+        has_te = True,
+        te_hidden = 5120,
+        te_vocab = 151936,
+        te_q_heads = 64,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 25600,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 50,
     ),
-    "minimax-h3-mini": struct(
+    spec(
+        "minimax-h3-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "minimax_h3",
+        layers = 3,
+        vocab = 0,
         dim = 128,
         heads = 2,
         head_dim = 64,
@@ -207,115 +69,364 @@ DIMS = {
         t_hidden = 128,
         t_dim = 64,
         rope_freqs = 8,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        audio_channels = 32,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 4,
+        video_shift = 12.0,
+        audio_shift = 3.0,
+        train_steps = 1,
+        steps = 50,
+        has_te = False,
     ),
-}
+]
 
-def attn(d, banks):
-    inner = d.heads * d.head_dim
-    return struct(
-        qkv = linear(d.dim, 3 * inner, banks),
-        q_norm = weight([d.head_dim]),
-        k_norm = weight([d.head_dim]),
-        out = linear(inner, d.dim, banks),
+# Submodules: Qwen3 text encoder, joint video/audio DiT attention and SwiGLU
+# MLP, refiner and per-modality adaLN denoiser blocks, and 3-D RoPE position
+# computation.
+
+def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks, kv_dtype):
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = eps),
+        q = linear(hidden, q_heads * head_dim, banks),
+        k = linear(hidden, kv_heads * head_dim, banks),
+        v = linear(hidden, kv_heads * head_dim, banks),
+        o = linear(q_heads * head_dim, hidden, banks),
+        q_norm = rmsnorm_head(head_dim, eps = eps),
+        k_norm = rmsnorm_head(head_dim, eps = eps),
+        mlp_norm = rmsnorm(hidden, eps = eps),
+        mlp = swiglu(hidden, inter, banks),
+        kv = state([tokens, 2, kv_heads, head_dim], kv_dtype),
     )
 
-def mlp(d, banks):
-    return struct(
-        fc1 = linear(d.dim, 2 * d.inter, banks),
-        fc2 = linear(d.inter, d.dim, banks),
+    def forward(s, y, arm, plan, positions):
+        pages = arm.kv(s.kv)
+        x = s.attn_norm(y)
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.paged(q, plan, pages, None, head_dim, kv_heads, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def qwen3_encoder(c, banks, kv_dtype):
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden, banks),
+        layers = [
+            qwen3_layer(
+                c.te_hidden,
+                c.te_q_heads,
+                c.te_kv_heads,
+                c.te_head_dim,
+                c.te_inter,
+                c.te_theta,
+                c.te_eps,
+                banks,
+                kv_dtype,
+            )
+            for _ in range(c.te_layers)
+        ],
     )
 
-def refine_fwd(b, x, m, geom):
-    h = rmsnorm(x, b.norm1, NORM_EPS)
-    x = residual_add(run_attention(h, b.attn, m, geom, None), x)
-    h = rmsnorm(x, b.norm2, NORM_EPS)
-    return residual_add(run_mlp(h, b.mlp, m.dims), x)
+    def forward(s, arm):
+        plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
+        positions = arm.positions()
+        y = s.embed(arm.tokens())
+        last = len(s.layers) - 1
 
-def denoise_fwd(b, x, m, sides, lanes, joint, positions):
-    d = m.dims
-    mods = merge([b.adaln[MODALITY[s.stream]](s.stemb) for s in sides])
-    attn_ss, attn_gate, mlp_ss, mlp_gate = chunks(mods, [2 * d.dim, d.dim, 2 * d.dim, d.dim])
-    h = modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
-    x = gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
-    h = modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
-    return gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
+        def step(l, layer, y):
+            y = layer(y, arm, plan, positions)
+            if l == last:
+                output("hidden", y)
+            return y
 
-def block(d, banks, modulated):
-    """A refiner block, or (`modulated`) a denoiser block with an adaLN
-    projection per modality."""
-    return module(struct(
-        norm1 = weight([d.dim]),
-        norm2 = weight([d.dim]),
-        attn = attn(d, banks),
-        mlp = mlp(d, banks),
-        adaln = [
-            biased_linear(d.t_dim, ADALN_SLICES * d.dim, banks)
-            for _ in range(MODALITIES)
-        ] if modulated else None,
-    ), denoise_fwd if modulated else refine_fwd)
+        return arm.fold_layers(s.layers, y, step)
 
-def declare(id, deploy):
+    return module(s, forward)
+
+def dit_attention(c, banks):
+    hd = c.head_dim
+    inner = c.heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    rope_dims = [2 * c.rope_freqs, 2 * c.rope_freqs, 2 * c.rope_freqs, 0]
+    rotary_dim = 6 * c.rope_freqs
+    s = struct(
+        qkv = linear(c.dim, 3 * inner, banks),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        out = linear(inner, c.dim, banks),
+    )
+
+    def forward(s, x, g, positions):
+        q, k, v = ops.gather.split_qkv(s.qkv(x), inner, inner)
+        q = s.q_norm(q)
+        k = s.k_norm(k)
+        if positions != None:
+            q = ops.elemwise.rope_axes(q, positions, rope_dims, [c.rope_theta] * 4, "neox", rotary_dim, hd)
+            k = ops.elemwise.rope_axes(k, positions, rope_dims, [c.rope_theta] * 4, "neox", rotary_dim, hd)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            g.mask,
+        )
+        return s.out(ops.gather.unpack_rows(o, g.perm))
+
+    return module(s, forward)
+
+def dit_mlp(c, banks):
+    s = struct(
+        fc1 = linear(c.dim, 2 * c.inter, banks),
+        fc2 = linear(c.inter, c.dim, banks),
+    )
+
+    def forward(s, x):
+        return s.fc2(glu(s.fc1(x), gating.swiglu(), c.inter))
+
+    return module(s, forward)
+
+def refiner_block(c, banks):
+    s = struct(
+        norm1 = rmsnorm(c.dim, eps = c.eps),
+        norm2 = rmsnorm(c.dim, eps = c.eps),
+        attn = dit_attention(c, banks),
+        mlp = dit_mlp(c, banks),
+    )
+
+    def forward(s, x, geom):
+        x = residual_add(s.attn(s.norm1(x), geom, None), x)
+        return residual_add(s.mlp(s.norm2(x)), x)
+
+    return module(s, forward)
+
+def denoiser_block(c, banks):
+    modality = {"latents": 0, "reference": 0, "audio": 2, "context": 1}
+    s = struct(
+        norm1 = rmsnorm(c.dim, eps = c.eps),
+        norm2 = rmsnorm(c.dim, eps = c.eps),
+        attn = dit_attention(c, banks),
+        mlp = dit_mlp(c, banks),
+        adaln = [linear(c.t_dim, 6 * c.dim, banks, bias = True) for _ in range(3)],
+    )
+
+    def forward(s, x, sides, lanes, joint, positions):
+        mods = merge([s.adaln[modality[side.stream]](side.stemb) for side in sides])
+        attn_ss, rest = ops.gather.split_rows(mods, 2 * c.dim)
+        attn_gate, rest = ops.gather.split_rows(rest, c.dim)
+        mlp_ss, mlp_gate = ops.gather.split_rows(rest, 2 * c.dim)
+        h = modulate(s.norm1(x), attn_ss, lanes, "scale_shift")
+        x = gated_residual_add(x, attn_gate, s.attn(h, joint, positions), lanes)
+        h = modulate(s.norm2(x), mlp_ss, lanes, "scale_shift")
+        return gated_residual_add(x, mlp_gate, s.mlp(h), lanes)
+
+    return module(s, forward)
+
+def rope_positions(c):
+    """The reference's 3-D rope positions: one timeline in audio ticks (1/40 s)
+    after the text rows, spatial grids aspect-normalised onto [0, 32) about 16."""
+    grid_centre = 16.0
+    frame_ticks = 17.0 / 3.0
+    rope_axes = 3
+    s = struct(
+        four = weight([1], dtype.f32, values = [4.0]),
+        five = weight([1], dtype.f32, values = [5.0]),
+        minus_four = weight([1], dtype.f32, values = [-4.0]),
+        minus_span = weight([1], dtype.f32, values = [-5.0 / 3.0]),
+        centre = weight([1], dtype.f32, values = [grid_centre]),
+    )
+
+    def forward(s, arm, streams):
+        def column(v, slot, total):
+            tail = v if slot == 0 else ops.gather.split_rows(v, slot)[1]
+            return tail if slot + 1 == total else ops.gather.split_rows(tail, 1)[0]
+
+        def frames_time(k):
+            five = add_bias(s.five, ops.elemwise.mul_scalar(0.0, copy(k)))
+            tail = ops.elemwise.mod(add_bias(s.four, copy(k)), five)
+            return ops.elemwise.add(ops.elemwise.mul_scalar(frame_ticks, copy(k)), add_bias(s.minus_four, tail))
+
+        def grid_axis(cell, n, area):
+            span = ops.elemwise.add(ops.elemwise.mul_scalar(2.0, copy(cell)), ops.elemwise.mul_scalar(-1.0, copy(n)))
+            return add_bias(s.centre, ops.elemwise.mul_scalar(grid_centre, ops.elemwise.div(span, area)))
+
+        text, video, audio, reference = streams
+        lanes = arm.request_of_token()
+        groups = arm.group_of_lane()
+        cells, size = ops.gather.split_rows(ops.conv.cells(arm.token_grid(c.patch), arm.positions(), 0), rope_axes)
+        k, i, j = [column(cells, a, rope_axes) for a in range(rope_axes)]
+        _, nh, nw = [column(size, a, rope_axes) for a in range(rope_axes)]
+        _, video_size = ops.gather.split_rows(ops.conv.cells(video.token_grid(c.patch), video.positions(), 0), rope_axes)
+        peer = ops.gather.group_first(
+            ops.gather.pack_rows(video_size, video.row_permutation()),
+            video.group_indptr(),
+            groups,
+            lanes,
+        )
+        v_frames, v_nh, v_nw = [column(peer, a, rope_axes) for a in range(rope_axes)]
+        text_rows = ops.gather.group_rows(text.group_indptr(), groups, lanes)
+        root = lambda a, b: ops.elemwise.sqrt(ops.elemwise.mul(a, b))
+
+        area = root(nh, nw)
+        h = grid_axis(i, nh, area)
+        w = grid_axis(j, nw, area)
+        video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k)), h, w])
+
+        last = add_bias(s.minus_span, frames_time(v_frames))
+        reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
+
+        ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
+        tick = ops.elemwise.mod(k, ticks)
+        channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.mul_scalar(-1.0, copy(tick))), ticks)
+        edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.mul_scalar(-1.0, copy(channel)))
+        a_w = grid_axis(edge, v_nw, root(v_nh, v_nw))
+        zero = ops.elemwise.mul_scalar(0.0, copy(k))
+        audio_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
+
+        t, v, a = [switch_is("stream", name) for name in ["context", "latents", "audio"]]
+        computed = merge([
+            cells.on(t),
+            video_rows.on(~t).on(v),
+            audio_rows.on(~t).on(~v).on(a),
+            reference_rows.on(~t).on(~v).on(~a),
+        ])
+        given = switch_is("positions", "given")
+        return merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
+
+    return module(s, forward)
+
+def denoiser(c, banks):
+    video_features = c.latent_channels * c.patch[0] * c.patch[1] * c.patch[2]
+    slot = {"latents": 0, "context": 0, "reference": 1, "audio": 2}
+    timestep_slots = 4
+    s = struct(
+        video_patch = linear(video_features, c.dim, banks, bias = True),
+        audio_patch = linear(c.audio_channels, c.dim, banks, bias = True),
+        condition = linear(c.text_dim, c.dim, banks, bias = True),
+        t_in = linear(c.t_freq, c.t_hidden, banks, bias = True),
+        t_out = linear(c.t_hidden, c.t_dim, banks, bias = True),
+        refine = [refiner_block(c, banks) for _ in range(c.refiners)],
+        refine_norm = rmsnorm(c.dim, eps = c.eps),
+        blocks = [denoiser_block(c, banks) for _ in range(c.blocks)],
+        final_norm = rmsnorm(c.dim, eps = c.eps),
+        final_adaln = linear(c.t_dim, 2 * c.dim, banks, bias = True),
+        video_out = linear(c.dim, video_features, banks, bias = True),
+        audio_out = linear(c.dim, c.audio_channels, banks, bias = True),
+        rope = rope_positions(c),
+    )
+
+    def forward(s, arm):
+        def column(v, idx, total):
+            tail = v if idx == 0 else ops.gather.split_rows(v, idx)[1]
+            return tail if idx + 1 == total else ops.gather.split_rows(tail, 1)[0]
+
+        def patched(rows, name, grid, tgrid):
+            return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels), grid, c.patch, tgrid)
+
+        text, rest = arm.on(switch_is("stream", "context")), arm.on(~switch_is("stream", "context"))
+        video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
+        audio, reference = rest.on(switch_is("stream", "audio")), rest.on(~switch_is("stream", "audio"))
+
+        lanes = arm.request_of_token()
+        positions = s.rope(arm, (text, video, audio, reference))
+        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
+
+        def side(rows, stream):
+            t = column(rows.input("timestep", dtype.f32, "lane", timestep_slots), slot[stream], timestep_slots)
+            e = ops.elemwise.sinusoid(t, c.t_freq, 10000.0, True, 1.0)
+            e = s.t_out(ops.elemwise.silu(s.t_in(e)))
+            return struct(stream = stream, stemb = ops.elemwise.silu(e))
+
+        sides = [
+            side(text, "context"),
+            side(video, "latents"),
+            side(audio, "audio"),
+            side(reference, "reference"),
+        ]
+
+        ctx = s.condition(text.input("context", dtype.bf16, "row", c.text_dim))
+        geom = struct(perm = text.row_permutation(), csr = text.lane_indptr(), mask = unmasked())
+        text_rows = s.refine_norm(text.fold_layers(s.refine, ctx, lambda l, b, x: b(x, geom)))
+
+        video_grid, video_tgrid = video.grid(), video.token_grid(c.patch)
+        video_rows = s.video_patch(patched(video, "latents", video_grid, video_tgrid))
+        audio_rows = s.audio_patch(audio.input("audio", dtype.bf16, "row", c.audio_channels))
+        reference_rows = s.video_patch(patched(reference, "reference", reference.grid(), reference.token_grid(c.patch)))
+        x = merge([text_rows, video_rows, audio_rows, reference_rows])
+
+        x = arm.fold_layers(s.blocks, x, lambda l, b, x: b(x, sides, lanes, joint, positions))
+
+        final_mod = merge([s.final_adaln(side_i.stemb) for side_i in sides])
+        h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")
+        rest = h.on(~switch_is("stream", "context"))
+        h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
+        h_audio = rest.on(switch_is("stream", "audio"))
+        audio_velocity = s.audio_out(h_audio)
+        output("audio.velocity", audio_velocity)
+        # The video head last: the forward ends on the voxel axis.
+        video_tokens = s.video_out(h_video)
+        velocity = ops.conv.unpatchify(video_tokens, video_tgrid, c.patch, video_grid)
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+# Root model: the text encoder's `text` reading and the `denoise` reading.
+
+def model(c, deploy):
     banks = roles(deploy, "banks", exact = True).banks
-    d = DIMS[id]
-    rotary = 6 * d.rope_freqs
-    if rotary % 2 != 0 or rotary > d.head_dim:
-        fail("the three rotary axes cover {} of a {}-wide head".format(rotary, d.head_dim))
-    dim = d.dim
-    return struct(
-        dims = d,
-        sm_scale = f32(1.0 / f32(sqrt(d.head_dim))),
-        rope_dims = [2 * d.rope_freqs, 2 * d.rope_freqs, 2 * d.rope_freqs, 0],
-        rotary_dim = rotary,
-        rope_axes = ROPE_AXES,
-        timestep_slots = TIMESTEP_SLOTS,
-        video_features = VIDEO_FEATURES,
-        audio_channels = AUDIO_CHANNELS,
-        dit = struct(
-            video_patch = biased_linear(VIDEO_FEATURES, dim, banks),
-            audio_patch = biased_linear(AUDIO_CHANNELS, dim, banks),
-            condition = biased_linear(d.text_dim, dim, banks),
-            t_in = biased_linear(d.t_freq, d.t_hidden, banks),
-            t_out = biased_linear(d.t_hidden, d.t_dim, banks),
-            refine = [block(d, banks, False) for _ in range(d.refiners)],
-            refine_norm = weight([dim]),
-            blocks = [block(d, banks, True) for _ in range(d.blocks)],
-            final_norm = weight([dim]),
-            final_adaln = biased_linear(d.t_dim, FINAL_SLICES * dim, banks),
-            video_out = biased_linear(dim, VIDEO_FEATURES, banks),
-            audio_out = biased_linear(dim, AUDIO_CHANNELS, banks),
-        ),
-        te = Qwen3Encoder(TE, TE_LAYERS, banks, deploy.kv) if id == "minimax-h3-fl2va" else None,
-        rope = struct(
-            four = weight([1], dtype.f32, values = [4.0]),
-            five = weight([1], dtype.f32, values = [5.0]),
-            minus_four = weight([1], dtype.f32, values = [-4.0]),
-            minus_span = weight([1], dtype.f32, values = [-5.0 / 3.0]),
-            centre = weight([1], dtype.f32, values = [GRID_CENTRE]),
-        ),
+    rotary_dim = 6 * c.rope_freqs
+    if rotary_dim % 2 != 0 or rotary_dim > c.head_dim:
+        fail("the three rotary axes cover {} of a {}-wide head".format(rotary_dim, c.head_dim))
+    s = struct(
+        dit = denoiser(c, banks),
+        te = qwen3_encoder(c, banks, deploy.kv) if c.has_te else None,
     )
 
-def shifted_sigmas(shift, steps):
-    n = max(steps, 2)
-    out = []
-    for i in range(n - 1):
-        base = 1.0 - float(i) / float(n - 1)
-        out.append(shift * base / (1.0 + (shift - 1.0) * base))
-    return out
+    def forward(s, inputs):
+        switch("reading", (["text"] if s.te != None else []) + ["denoise"])
+        switch("stream", ["context", "latents", "audio", "reference"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(switch_is("reading", name))
+        if s.te != None:
+            s.te(reading("text"))
+        s.dit(reading("denoise"))
+
+    return module(s, forward)
+
+# Domain metadata: video-audio latent space and shifted flow schedule.
 
 def generative(m):
+    c = m.spec
+    n = max(c.steps, 2)
+    pinned = []
+    for i in range(n - 1):
+        base = 1.0 - float(i) / float(n - 1)
+        pinned.append(c.video_shift * base / (1.0 + (c.video_shift - 1.0) * base))
     return generation(
         latent = latent_space(
-            channels = LATENT_CHANNELS,
-            spatial_compression = SPATIAL_COMPRESSION,
-            temporal_compression = TEMPORAL_COMPRESSION,
+            channels = c.latent_channels,
+            spatial_compression = c.spatial_compression,
+            temporal_compression = c.temporal_compression,
             first_frames = 1,
         ),
         schedule = schedule(
             "flow",
-            shift = VIDEO_SHIFT,
-            train_steps = TRAIN_STEPS,
-            pinned_sigmas = shifted_sigmas(VIDEO_SHIFT, STEPS),
-            stream_shifts = [("latents", VIDEO_SHIFT), ("audio", AUDIO_SHIFT), ("reference", 1.0)],
+            shift = c.video_shift,
+            train_steps = c.train_steps,
+            pinned_sigmas = pinned,
+            stream_shifts = [("latents", c.video_shift), ("audio", c.audio_shift), ("reference", 1.0)],
         ),
     )
 
@@ -324,255 +435,109 @@ def generative(m):
 # bare transformer state_dict. The fused qkv interleaves q, k and v head by
 # head, and the adaLN projections' slices come in another order.
 
-PIPELINE = "a MiniMax H3 partition (`dit.`/`te.` prefixes)"
-BARE = "a bare transformer state_dict"
-
 def checkpoints(m):
+    c = m.spec
+
+    def read_biased(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def adaln_order(slices):
+        return {
+            2: [1, 0],
+            3: [1, 0, 2],
+            6: [1, 0, 2, 4, 3, 5],
+            9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
+        }[slices]
+
+    def reordered(e, order, width, axis = 0):
+        return concat(axis, [e.slice(axis, i * width, width) for i in order])
+
+    def modulation(reads, w, stem, order, width):
+        rows = lambda e: reordered(e, order, width)
+        reads.read_over(w.w, stem + ".weight", rows)
+        reads.read_over(w.bias, stem + ".bias", rows)
+
+    def read_attention(reads, a, stem):
+        name = stem + ".qkv_proj.weight"
+        raw_dtype = stored(name).raw
+        if raw_dtype == None:
+            fail("`{}`: `{}` is stored {}; a fused qkv bank is a raw plane".format(a.qkv.name, name, stored(name)))
+        heads = c.heads
+        group = c.head_dim * c.dim
+        want = a.qkv.shape
+
+        def interleaved(e):
+            grouped = e.transmute([3 * heads, group], raw(raw_dtype))
+            return concat(0, [grouped.stride(0, which, heads, 3) for which in range(3)]).transmute(want, raw(raw_dtype))
+
+        reads.read_over(a.qkv, name, interleaved)
+        reads.read(a.q_norm.w, stem + ".q_norm.weight")
+        reads.read(a.k_norm.w, stem + ".k_norm.weight")
+        reads.read(a.out, stem + ".out_proj.weight")
+
+    def read_block(reads, b, stem):
+        reads.read(b.norm1.w, stem + ".norm1.weight")
+        reads.read(b.norm2.w, stem + ".norm2.weight")
+        read_attention(reads, b.attn, stem + ".attn")
+        reads.read(b.mlp.fc1, stem + ".mlp.fc1.weight")
+        reads.read(b.mlp.fc2, stem + ".mlp.fc2.weight")
+
+    def read_te(reads, te, prefix):
+        reads.read(te.embed, prefix + "embed_tokens.weight")
+        for l, w in enumerate(te.layers):
+            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.q, n("self_attn.q_proj.weight"))
+            reads.read(w.k, n("self_attn.k_proj.weight"))
+            reads.read(w.v, n("self_attn.v_proj.weight"))
+            reads.read(w.o, n("self_attn.o_proj.weight"))
+            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+
+    def read(reads, m, prefix):
+        dit = m.dit
+        at = lambda tail: prefix + tail
+
+        read_biased(reads, dit.video_patch, at("video_patch_proj"))
+        read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
+        read_biased(reads, dit.condition, at("condition_proj"))
+        read_biased(reads, dit.t_in, at("time_embedder.proj_in"))
+        read_biased(reads, dit.t_out, at("time_embedder.proj_out"))
+
+        for i, b in enumerate(dit.refine):
+            read_block(reads, b, at("token_refiner.blocks.{}".format(i)))
+        reads.read(dit.refine_norm.w, at("token_refiner.final_norm.weight"))
+
+        for i, b in enumerate(dit.blocks):
+            stem = at("blocks.{}".format(i))
+            read_block(reads, b, stem)
+            for k, w in enumerate(b.adaln):
+                base = k * 6
+                order = [base + s for s in adaln_order(6)]
+                modulation(reads, w, stem + ".adaln_proj.linear", order, c.dim)
+
+        reads.read(dit.final_norm.w, at("final_layer.norm.weight"))
+        modulation(reads, dit.final_adaln, at("final_layer.adaln_proj.linear"), adaln_order(2), c.dim)
+        read_biased(reads, dit.video_out, at("final_layer.video_out"))
+        read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
+
+        if m.te != None:
+            read_te(reads, m.te, "te.model.language_model.")
+
     out = [checkpoint(
-        PIPELINE,
+        "hf",
         recognizes = lambda checkpoint: has_prefix("dit."),
         extra = lambda reads, m: read(reads, m, "dit."),
     )]
     if m.te == None:
         out.append(checkpoint(
-            BARE,
+            "hf",
             recognizes = lambda checkpoint: not has_prefix("dit."),
             extra = lambda reads, m: read(reads, m, ""),
         ))
     return out
-
-def modulation(reads, w, stem, order, width):
-    rows = lambda e: reordered(e, order, width)
-    reads.read_over(w.w, stem + ".weight", rows)
-    reads.read_over(w.bias, stem + ".bias", rows)
-
-def attention(reads, m, a, stem):
-    d = m.dims
-    name = stem + ".qkv_proj.weight"
-    raw_dtype = stored(name).raw
-    if raw_dtype == None:
-        fail("`{}`: `{}` is stored {}; a fused qkv bank is a raw plane".format(a.qkv.name, name, stored(name)))
-    heads = d.heads
-    group = d.head_dim * d.dim
-    want = a.qkv.shape
-
-    def interleaved(e):
-        grouped = e.transmute([3 * heads, group], raw(raw_dtype))
-        return concat(0, [grouped.stride(0, which, heads, 3) for which in range(3)]).transmute(want, raw(raw_dtype))
-
-    reads.read_over(a.qkv, name, interleaved)
-    reads.read(a.q_norm, stem + ".q_norm.weight")
-    reads.read(a.k_norm, stem + ".k_norm.weight")
-    reads.read(a.out, stem + ".out_proj.weight")
-
-def read_block(reads, m, b, stem):
-    reads.read(b.norm1, stem + ".norm1.weight")
-    reads.read(b.norm2, stem + ".norm2.weight")
-    attention(reads, m, b.attn, stem + ".attn")
-    reads.read(b.mlp.fc1, stem + ".mlp.fc1.weight")
-    reads.read(b.mlp.fc2, stem + ".mlp.fc2.weight")
-
-def read(reads, m, prefix):
-    d = m.dims
-    dit = m.dit
-    at = lambda tail: prefix + tail
-
-    read_biased(reads, dit.video_patch, at("video_patch_proj"))
-    read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
-    read_biased(reads, dit.condition, at("condition_proj"))
-    read_biased(reads, dit.t_in, at("time_embedder.proj_in"))
-    read_biased(reads, dit.t_out, at("time_embedder.proj_out"))
-
-    for i, b in enumerate(dit.refine):
-        read_block(reads, m, b, at("token_refiner.blocks.{}".format(i)))
-    reads.read(dit.refine_norm, at("token_refiner.final_norm.weight"))
-
-    for i, b in enumerate(dit.blocks):
-        stem = at("blocks.{}".format(i))
-        read_block(reads, m, b, stem)
-        for k, w in enumerate(b.adaln):
-            base = k * ADALN_SLICES
-            order = [base + s for s in adaln_order(ADALN_SLICES)]
-            modulation(reads, w, stem + ".adaln_proj.linear", order, d.dim)
-
-    reads.read(dit.final_norm, at("final_layer.norm.weight"))
-    modulation(reads, dit.final_adaln, at("final_layer.adaln_proj.linear"), adaln_order(2), d.dim)
-    read_biased(reads, dit.video_out, at("final_layer.video_out"))
-    read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
-
-    if m.te != None:
-        te_read(reads, m.te, "te.model.language_model.")
-
-# The forward of MiniMax H3: the text encoder's `text` reading and the
-# `denoise` reading, which refines the caption, then attends it with the
-# video, audio and reference rows jointly, each stream modulated by its own
-# timestep through its modality's adaLN.
-
-NORM_EPS = 1e-5
-T_MAX_PERIOD = 10000.0
-ROPE_THETA = 10000.0
-
-# The modality whose adaLN modulates a stream, and its timestep's slot.
-MODALITY = {"latents": 0, "reference": 0, "audio": 2, "context": 1}
-SLOT = {"latents": 0, "context": 0, "reference": 1, "audio": 2}
-
-def forward(m, inputs):
-    switch("reading", (["text"] if m.te != None else []) + ["denoise"])
-    switch("stream", ["context", "latents", "audio", "reference"])
-    switch("positions", ["computed", "given"])
-    reading = lambda name: inputs.on(switch_is("reading", name))
-    if m.te != None:
-        m.te(reading("text"))
-    denoise(reading("denoise"), m)
-
-def run_attention(x, a, m, g, positions):
-    """Self-attention over `g`'s rows; with `positions`, its q and k turned."""
-    hd = m.dims.head_dim
-    inner = m.dims.heads * hd
-
-    def norm(x, gain):
-        x = rmsnorm_per_head(x, gain, hd, NORM_EPS)
-        if positions == None:
-            return x
-        return ops.elemwise.rope_axes(x, positions, m.rope_dims, [ROPE_THETA] * 4, "neox", m.rotary_dim, hd)
-
-    q, k, v = ops.gather.split_qkv(a.qkv(x), inner, inner)
-    q = norm(q, a.q_norm)
-    k = norm(k, a.k_norm)
-    o = attend(q, k, v, g, g, hd, m.sm_scale, g.mask)
-    return a.out(o)
-
-def run_mlp(x, f, d):
-    return f.fc2(glu(f.fc1(x), gating.swiglu(), d.inter))
-
-def refine(arm, m):
-    d = m.dims
-    x = m.dit.condition(arm.input("context", dtype.bf16, "row", d.text_dim))
-    geom = struct(perm = arm.row_permutation(), csr = arm.lane_indptr(), mask = unmasked())
-    return rmsnorm(arm.fold_layers(m.dit.refine, x, lambda l, b, x: b(x, m, geom)), m.dit.refine_norm, NORM_EPS)
-
-def column(v, slot, total):
-    tail = v if slot == 0 else ops.gather.split_rows(v, slot)[1]
-    if slot + 1 == total:
-        return tail
-    return ops.gather.split_rows(tail, 1)[0]
-
-PATCH = [PATCH_T, PATCH_H, PATCH_W]
-
-def patched(rows, name, grid, tgrid):
-    return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", LATENT_CHANNELS), grid, PATCH, tgrid)
-
-# The reference's rope positions: one timeline in audio ticks (1/40 s) after
-# the text rows `L`, spatial grids aspect-normalised onto [0, 32) about 16.
-# text `(j, 0, 0)`; video frame `k` at `L + 17k/3 − 4 + (k + 4) mod 5`;
-# audio row `j` at tick `j mod n` of channel `j div n`, in the first or last
-# video column; keyframe `f` at `f · (5/3 · Σ_all − 5/3)` past the first frame.
-GRID_CENTRE = 16.0
-FRAME_TICKS = 17.0 / 3.0
-
-# In-place ops must be the last read of their operand; `fresh` copies first.
-fresh = copy
-
-def frames_time(k, m):
-    """`5/3 · Σ_{f<k} FRAMES[f mod 5]`, the ticks `k` latent frames cover."""
-    c = m.rope
-    five = add_bias(c.five, ops.elemwise.mul_scalar(0.0, fresh(k)))
-    tail = ops.elemwise.mod(add_bias(c.four, fresh(k)), five)
-    return ops.elemwise.add(ops.elemwise.mul_scalar(FRAME_TICKS, fresh(k)), add_bias(c.minus_four, tail))
-
-def grid_axis(cell, n, area, m):
-    """A cell on an aspect-normalised axis of `n` cells: `16 + 16 · (2·cell −
-    n) / √area`."""
-    span = ops.elemwise.add(ops.elemwise.mul_scalar(2.0, fresh(cell)), ops.elemwise.mul_scalar(-1.0, fresh(n)))
-    return add_bias(m.rope.centre, ops.elemwise.mul_scalar(GRID_CENTRE, ops.elemwise.div(span, area)))
-
-def turn_positions(arm, m, streams):
-    text, video, audio, reference = streams
-    lanes = arm.request_of_token()
-    groups = arm.group_of_lane()
-    cells, size = ops.gather.split_rows(ops.conv.cells(arm.token_grid(PATCH), arm.positions(), 0), ROPE_AXES)
-    k, i, j = [column(cells, a, ROPE_AXES) for a in range(ROPE_AXES)]
-    _, nh, nw = [column(size, a, ROPE_AXES) for a in range(ROPE_AXES)]
-    _, video_size = ops.gather.split_rows(ops.conv.cells(video.token_grid(PATCH), video.positions(), 0), ROPE_AXES)
-    peer = ops.gather.group_first(
-        ops.gather.pack_rows(video_size, video.row_permutation()),
-        video.group_indptr(),
-        groups,
-        lanes,
-    )
-    v_frames, v_nh, v_nw = [column(peer, a, ROPE_AXES) for a in range(ROPE_AXES)]
-    text_rows = ops.gather.group_rows(text.group_indptr(), groups, lanes)
-    root = lambda a, b: ops.elemwise.sqrt(ops.elemwise.mul(a, b))
-
-    area = root(nh, nw)
-    h = grid_axis(i, nh, area, m)
-    w = grid_axis(j, nw, area, m)
-    video_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, frames_time(k, m)), h, w])
-
-    last = add_bias(m.rope.minus_span, frames_time(v_frames, m))
-    reference_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, ops.elemwise.mul(k, last)), h, w])
-
-    ticks = ops.elemwise.mul_scalar(0.5, ops.gather.group_rows(audio.group_indptr(), groups, lanes))
-    tick = ops.elemwise.mod(k, ticks)
-    channel = ops.elemwise.div(ops.elemwise.add(k, ops.elemwise.mul_scalar(-1.0, fresh(tick))), ticks)
-    edge = ops.elemwise.add(ops.elemwise.mul(channel, v_nw), ops.elemwise.mul_scalar(-1.0, fresh(channel)))
-    a_w = grid_axis(edge, v_nw, root(v_nh, v_nw), m)
-    zero = ops.elemwise.mul_scalar(0.0, fresh(k))
-    audio_rows = ops.gather.concat_cols([ops.elemwise.add(text_rows, tick), zero, a_w])
-
-    # Split as the denoise splits its streams, so the rows merge back whole.
-    t, v, a = [switch_is("stream", name) for name in ["context", "latents", "audio"]]
-    computed = merge([
-        cells.on(t),
-        video_rows.on(~t).on(v),
-        audio_rows.on(~t).on(~v).on(a),
-        reference_rows.on(~t).on(~v).on(~a),
-    ])
-    given = switch_is("positions", "given")
-    return merge([arm.on(given).input("positions", dtype.f32, "row", m.rope_axes), computed.on(~given)])
-
-def denoise(arm, m):
-    d = m.dims
-    dit = m.dit
-    text, rest = arm.on(switch_is("stream", "context")), arm.on(~switch_is("stream", "context"))
-    video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
-    audio, reference = rest.on(switch_is("stream", "audio")), rest.on(~switch_is("stream", "audio"))
-
-    lanes = arm.request_of_token()
-    positions = turn_positions(arm, m, (text, video, audio, reference))
-    joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
-
-    def side(rows, stream):
-        t = column(rows.input("timestep", dtype.f32, "lane", m.timestep_slots), SLOT[stream], m.timestep_slots)
-        e = ops.elemwise.sinusoid(t, d.t_freq, T_MAX_PERIOD, True, 1.0)
-        e = dit.t_out(ops.elemwise.silu(dit.t_in(e)))
-        return struct(stream = stream, stemb = ops.elemwise.silu(e))
-
-    sides = [
-        side(text, "context"),
-        side(video, "latents"),
-        side(audio, "audio"),
-        side(reference, "reference"),
-    ]
-
-    text_rows = refine(text, m)
-    video_grid, video_tgrid = video.grid(), video.token_grid(PATCH)
-    video_rows = dit.video_patch(patched(video, "latents", video_grid, video_tgrid))
-    audio_rows = dit.audio_patch(audio.input("audio", dtype.bf16, "row", m.audio_channels))
-    reference_rows = dit.video_patch(patched(reference, "reference", reference.grid(), reference.token_grid(PATCH)))
-    x = merge([text_rows, video_rows, audio_rows, reference_rows])
-
-    x = arm.fold_layers(dit.blocks, x, lambda l, b, x: b(x, m, sides, lanes, joint, positions))
-
-    final_mod = merge([dit.final_adaln(s.stemb) for s in sides])
-    h = modulate(rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")
-    rest = h.on(~switch_is("stream", "context"))
-    h_video, rest = rest.on(switch_is("stream", "latents")), rest.on(~switch_is("stream", "latents"))
-    h_audio = rest.on(switch_is("stream", "audio"))
-    audio_velocity = dit.audio_out(h_audio)
-    output("audio.velocity", audio_velocity)
-    # The video head last: the forward ends on the voxel axis.
-    video_tokens = dit.video_out(h_video)
-    velocity = ops.conv.unpatchify(video_tokens, video_tgrid, PATCH, video_grid)
-    output("velocity", velocity)
-    return velocity

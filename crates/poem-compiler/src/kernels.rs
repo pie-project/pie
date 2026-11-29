@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn star_catalog_annotates_laminar_bound_calls_across_all_29_packages() {
+    fn star_catalog_annotates_laminar_bound_calls_across_all_packages() {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
@@ -457,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn all_29_packages_compile_under_no_kernels_reference_floor() {
+    fn all_packages_compile_under_no_kernels_reference_floor() {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();

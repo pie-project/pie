@@ -4,68 +4,25 @@
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/reads.poem", "flattened")
 
-INKLING = template("inkling")
+TEMPLATE = template("inkling")
 TOKENIZER = tokenizer(markers = [
     ["<|content_model_end_sampling|>", "<|endoftext|>"],
     ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>"],
 ])
 
-MODELS = [
-    model(
+SPECS = [
+    spec(
         "inkling",
-        template = INKLING,
+        template = TEMPLATE,
         tokenizer = TOKENIZER,
         arch = "inkling",
         layers = 66,
         vocab = 200058,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-        ],
-    ),
-    model("inkling-mini-l7-e8", mini = True, template = INKLING, tokenizer = TOKENIZER, arch = "inkling", layers = 7, vocab = 200058),
-    model(
-        "inkling-small",
-        template = INKLING,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 42,
-        vocab = 200058,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-        ],
-    ),
-    model(
-        "inkling-small-mini-l7-e8",
-        mini = True,
-        template = INKLING,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 7,
-        vocab = 200058,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-        ],
-    ),
-]
-
-# The weights of Inkling: attention with a relative bias over a local window,
-# every sixth layer over a longer reach; short convolutions on its keys,
-# values and both residual branches; two dense layers, then routed experts
-# with sink experts always taken.
-
-def dims(layers = 66, experts = 256, **over):
-    d = dict(
+        embed_vocab = 201024,
         hidden = 6144,
-        layers = layers,
-        vocab = 201024,
-        head_rows = 200058,
         heads = 64,
         head_dim = 128,
         local_kv_heads = 16,
@@ -77,8 +34,8 @@ def dims(layers = 66, experts = 256, **over):
         global_every = 6,
         dense_layers = 2,
         dense_inter = 24576,
-        experts = experts,
-        top_k = min(6, experts),
+        experts = 256,
+        top_k = 6,
         sink = 2,
         moe_inter = 3072,
         route_scale = 8.0,
@@ -86,258 +43,327 @@ def dims(layers = 66, experts = 256, **over):
         norm_eps = 1e-6,
         log_floor = 128000,
         log_alpha = 0.1,
-    )
-    d.update(over)
-    return struct(**d)
-
-def small(layers = 42, experts = 256):
-    """Inkling-Small: the same layer pattern, narrower and shallower."""
-    return dims(
-        layers,
-        experts,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "inkling-mini-l7-e8",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "inkling",
+        layers = 7,
+        vocab = 200058,
+        embed_vocab = 201024,
+        hidden = 6144,
+        heads = 64,
+        head_dim = 128,
+        local_kv_heads = 16,
+        global_kv_heads = 8,
+        d_rel = 16,
+        window = 512,
+        global_extent = 1024,
+        conv_width = 4,
+        global_every = 6,
+        dense_layers = 2,
+        dense_inter = 24576,
+        experts = 8,
+        top_k = 6,
+        sink = 2,
+        moe_inter = 3072,
+        route_scale = 8.0,
+        mup = 24.0,
+        norm_eps = 1e-6,
+        log_floor = 128000,
+        log_alpha = 0.1,
+    ),
+    spec(
+        "inkling-small",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "inkling",
+        layers = 42,
+        vocab = 200058,
+        embed_vocab = 201024,
         hidden = 4096,
         heads = 32,
+        head_dim = 128,
         local_kv_heads = 8,
+        global_kv_heads = 8,
+        d_rel = 16,
+        window = 512,
+        global_extent = 1024,
+        conv_width = 4,
+        global_every = 6,
+        dense_layers = 2,
         dense_inter = 16384,
+        experts = 256,
+        top_k = 6,
+        sink = 2,
         moe_inter = 2048,
+        route_scale = 8.0,
         mup = 16.0,
+        norm_eps = 1e-6,
+        log_floor = 128000,
+        log_alpha = 0.1,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+        ],
+    ),
+    spec(
+        "inkling-small-mini-l7-e8",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "inkling",
+        layers = 7,
+        vocab = 200058,
+        embed_vocab = 201024,
+        hidden = 4096,
+        heads = 32,
+        head_dim = 128,
+        local_kv_heads = 8,
+        global_kv_heads = 8,
+        d_rel = 16,
+        window = 512,
+        global_extent = 1024,
+        conv_width = 4,
+        global_every = 6,
+        dense_layers = 2,
+        dense_inter = 16384,
+        experts = 8,
+        top_k = 6,
+        sink = 2,
+        moe_inter = 2048,
+        route_scale = 8.0,
+        mup = 16.0,
+        norm_eps = 1e-6,
+        log_floor = 128000,
+        log_alpha = 0.1,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+        ],
+    ),
+]
+
+def short_conv(channels, width):
+    s = struct(
+        w = weight([channels, width]),
+        state = state([width, channels], dtype.bf16),
     )
 
-DIMS = {
-    "inkling": dims(),
-    "inkling-mini-l7-e8": dims(layers = 7, experts = 8),
-    "inkling-small": small(),
-    "inkling-small-mini-l7-e8": small(layers = 7, experts = 8),
-}
+    def forward(s, x, inputs):
+        return ops.ssm.short_conv(x, s.w, inputs.state(s.state), width)
 
-LOCAL = 0
-GLOBAL = 1
+    return module(s, forward)
 
-def layer_fwd(w, y, inputs, m, geometry, plans, routes):
-    d = m.head_dim
-    reading = w.reading
-    win = geometry[reading][1]
-    x = rmsnorm(y, w.attn_norm, m.norm_eps)
-    pages = inputs.kv(w.kv)
-
-    q = w.q_proj(x)
-    k = conv(w.k_proj(x), w.k_conv, w.k_state, inputs, m)
-    v = conv(w.v_proj(x), w.v_conv, w.v_state, inputs, m)
-    r = w.r_proj(x)
-    q = rmsnorm_per_head(q, w.q_norm, d, m.norm_eps)
-    k = rmsnorm_per_head(k, w.k_norm, d, m.norm_eps)
-    ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
-
-    bias = ops.linear.rel_bias(r, w.rel_proj, m.heads, m.d_rel, w.extent)
-    log_scaling = m.log_scaling if reading == GLOBAL else None
-    a = ops.attn.paged(
-        q,
-        plans[reading],
-        pages,
-        win,
-        d,
-        w.kv_heads,
-        m.sm_scale,
-        bias = bias,
-        extent = w.extent,
-        log_scaling = log_scaling,
+def dense_mlp(c, w):
+    iw = c.dense_inter
+    s = struct(
+        gate = linear(c.hidden, iw, w),
+        up = linear(c.hidden, iw, w),
+        down = linear(iw, c.hidden, w),
+        scale = weight([1]),
     )
-    o = w.o_proj(a)
-    o = apply_lora(x, o, w, routes)
-    o = conv(o, w.attn_conv, w.attn_state, inputs, m)
-    y = residual_add(o, y)
 
-    x = rmsnorm(y, w.mlp_norm, m.norm_eps)
-    f = conv(mlp(x, w.mlp), w.mlp_conv, w.mlp_state, inputs, m)
-    return residual_add(f, y)
+    def forward(s, x):
+        act = glu(s.gate(x), gating.swiglu(), up = s.up(x))
+        return ops.elemwise.scale(s.scale, s.down(act))
 
-def declare(id, deploy):
-    d = DIMS[id]
-    w = roles(deploy, "w", exact = True).w
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.heads * hd
-    r_w = d.heads * d.d_rel
-    kw = d.conv_width
+    return module(s, forward)
 
-    def layer(l):
-        lora_a, lora_b = lora_banks(hidden)
-        if (l + 1) % d.global_every == 0:
-            reading, kv_heads, extent = GLOBAL, d.global_kv_heads, d.global_extent
-        else:
-            reading, kv_heads, extent = LOCAL, d.local_kv_heads, d.window
-        kv_w = kv_heads * hd
-        if l < d.dense_layers:
-            iw = d.dense_inter
-            mlp = struct(
-                routed = False,
-                gate = linear(hidden, iw, w),
-                up = linear(hidden, iw, w),
-                inter = iw,
-                down = linear(iw, hidden, w),
-                scale = weight([1]),
-            )
-        else:
-            bank = d.experts + d.sink
-            mi = d.moe_inter
-            mlp = struct(
-                routed = True,
-                router = linear(hidden, bank, w),
-                bias = weight([d.experts], dtype.f32),
-                scale = weight([1], dtype.f32),
-                gate = expert_bank(bank, mi, hidden, w),
-                up = expert_bank(bank, mi, hidden, w),
-                down = expert_bank(bank, hidden, mi, w),
-                experts = d.experts,
-                top_k = d.top_k,
-                sink = d.sink,
-                inter = mi,
-                scaling = d.route_scale,
-            )
-        return module(struct(
-            reading = reading,
-            kv_heads = kv_heads,
+def moe_mlp(c, w):
+    bank = c.experts + c.sink
+    mi = c.moe_inter
+    fan = c.top_k + c.sink
+    s = struct(
+        router = linear(c.hidden, bank, w),
+        bias = weight([c.experts], dtype.f32),
+        scale = weight([1], dtype.f32),
+        gate = expert_bank(bank, mi, c.hidden, w),
+        up = expert_bank(bank, mi, c.hidden, w),
+        down = expert_bank(bank, c.hidden, mi, w),
+    )
+
+    def forward(s, x):
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            c.experts,
+            c.top_k,
+            routing.sigmoid_sink(c.sink, scaling = c.route_scale),
+            bias = s.bias,
+            scale = s.scale,
+        )
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, fan)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, fan))
+        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, fan), weights)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, w, kv_dt):
+    hd = c.head_dim
+    q_w = c.heads * hd
+    r_w = c.heads * c.d_rel
+    kw = c.conv_width
+    sm_scale = f32(1.0 / f32(hd))
+    log_scaling = (c.log_floor, c.log_alpha)
+    is_global = (l + 1) % c.global_every == 0
+    reading = 1 if is_global else 0
+    kv_heads = c.global_kv_heads if is_global else c.local_kv_heads
+    extent = c.global_extent if is_global else c.window
+    kv_w = kv_heads * hd
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        q_proj = linear(c.hidden, q_w, w),
+        k_proj = linear(c.hidden, kv_w, w),
+        v_proj = linear(c.hidden, kv_w, w),
+        r_proj = linear(c.hidden, r_w, w),
+        o_proj = linear(q_w, c.hidden, w),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps),
+        rel_proj = weight([c.d_rel, extent]),
+        k_conv = short_conv(kv_w, kw),
+        v_conv = short_conv(kv_w, kw),
+        attn_conv = short_conv(c.hidden, kw),
+        mlp_conv = short_conv(c.hidden, kw),
+        # A layer's keys and values, two planes of its kv heads a token.
+        kv = state([tokens, 2, kv_heads, hd], kv_dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = dense_mlp(c, w) if l < c.dense_layers else moe_mlp(c, w),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, geometry, plans, routes):
+        win = geometry[reading][1]
+        x = s.attn_norm(y)
+        pages = inputs.kv(s.kv)
+
+        q = s.q_proj(x)
+        k = s.k_conv(s.k_proj(x), inputs)
+        v = s.v_conv(s.v_proj(x), inputs)
+        r = s.r_proj(x)
+        q = s.q_norm(q)
+        k = s.k_norm(k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+
+        bias = ops.linear.rel_bias(r, s.rel_proj, c.heads, c.d_rel, extent)
+        a = ops.attn.paged(
+            q,
+            plans[reading],
+            pages,
+            win,
+            hd,
+            kv_heads,
+            sm_scale,
+            bias = bias,
             extent = extent,
-            attn_norm = weight([hidden]),
-            q_proj = linear(hidden, q_w, w),
-            k_proj = linear(hidden, kv_w, w),
-            v_proj = linear(hidden, kv_w, w),
-            r_proj = linear(hidden, r_w, w),
-            o_proj = linear(q_w, hidden, w),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            rel_proj = weight([d.d_rel, extent]),
-            k_conv = weight([kv_w, kw]),
-            v_conv = weight([kv_w, kw]),
-            attn_conv = weight([hidden, kw]),
-            mlp_conv = weight([hidden, kw]),
-            # A layer's keys and values, two planes of its kv heads a token,
-            # and the taps each short convolution keeps.
-            kv = state([tokens, 2, kv_heads, hd], deploy.kv),
-            k_state = state([kw, kv_w], dtype.bf16),
-            v_state = state([kw, kv_w], dtype.bf16),
-            attn_state = state([kw, hidden], dtype.bf16),
-            mlp_state = state([kw, hidden], dtype.bf16),
-            mlp_norm = weight([hidden]),
-            mlp = mlp,
-            lora_a = lora_a,
-            lora_b = lora_b,
-        ), layer_fwd)
+            log_scaling = log_scaling if is_global else None,
+        )
+        o = s.o_proj(a)
+        o = apply_lora(x, o, s, routes)
+        o = s.attn_conv(o, inputs)
+        y = residual_add(o, y)
 
-    return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        head_rows = d.head_rows,
-        heads = d.heads,
-        head_dim = hd,
-        d_rel = d.d_rel,
-        window = d.window,
-        conv_width = kw,
-        sm_scale = f32(1.0 / f32(hd)),
-        norm_eps = d.norm_eps,
-        head_scale = f32(1.0 / f32(d.mup)),
-        log_scaling = (d.log_floor, d.log_alpha),
-        embed = embed(d.vocab, hidden, w),
-        embed_norm = weight([hidden]),
-        layers = [layer(l) for l in range(d.layers)],
-        final_norm = weight([hidden]),
-        unembed = linear(hidden, d.head_rows, w),
+        x = s.mlp_norm(y)
+        f = s.mlp_conv(s.mlp(x), inputs)
+        return residual_add(f, y)
+
+    return module(s, forward)
+
+# The weights and forward of Inkling: attention with a relative bias over a
+# local window, every sixth layer over a longer reach; short convolutions on
+# its keys, values and both residual branches; two dense layers, then routed
+# experts with sink experts always taken.
+
+def model(c, deploy):
+    w = roles(deploy, "w", exact = True).w
+    head_scale = f32(1.0 / f32(c.mup))
+    has_local = c.layers > 0 and c.global_every > 1
+    has_global = c.layers >= c.global_every
+    geometry = [
+        (c.local_kv_heads if has_local else 0, c.window),
+        (c.global_kv_heads if has_global else 0, None),
+    ]
+
+    s = struct(
+        embed = embed(c.embed_vocab, c.hidden, w),
+        embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        layers = [decoder_layer(l, c, w, deploy.kv) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        unembed = linear(c.hidden, c.vocab, w),
     )
+
+    def forward(s, inputs):
+        plans = [
+            ops.attn.plan(inputs, c.heads, kv_heads, c.head_dim, win) if kv_heads > 0 else None
+            for kv_heads, win in geometry
+        ]
+        y = s.embed_norm(s.embed(inputs.tokens()))
+        routes = inputs.adapter_routes()
+
+        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, geometry, plans, routes))
+        x = s.final_norm(y) * head_scale
+        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.unembed))
+
+    return module(s, forward)
 
 # How an Inkling checkpoint is laid out: the language model under
 # `model.llm.`, its MLPs' gate and up projections interleaved row by row.
 
-TRUNK = "model.llm."
+def checkpoints(m):
+    c = m.spec
+    trunk = "model.llm."
 
-def huggingface(reads, m):
-    at = lambda leaf: TRUNK + leaf
-    reads.read(m.embed, at("embed.weight"))
-    reads.read(m.embed_norm, at("embed_norm.weight"))
-    reads.read(m.final_norm, at("norm.weight"))
-    reads.read_expr(m.unembed, src(at("unembed.weight")).slice(0, 0, m.head_rows))
-    for l, w in enumerate(m.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(TRUNK, l, leaf)
-        reads.read(w.attn_norm, n("attn_norm.weight"))
-        reads.read(w.mlp_norm, n("mlp_norm.weight"))
-        reads.read(w.q_proj, n("attn.wq_du.weight"))
-        reads.read(w.k_proj, n("attn.wk_dv.weight"))
-        reads.read(w.v_proj, n("attn.wv_dv.weight"))
-        reads.read(w.r_proj, n("attn.wr_du.weight"))
-        reads.read(w.o_proj, n("attn.wo_ud.weight"))
-        reads.read(w.q_norm, n("attn.q_norm.weight"))
-        reads.read(w.k_norm, n("attn.k_norm.weight"))
-        reads.read(w.rel_proj, n("attn.rel_logits_proj.proj"))
-        for conv_w, leaf in [
-            (w.k_conv, "attn.k_sconv.weight"),
-            (w.v_conv, "attn.v_sconv.weight"),
-            (w.attn_conv, "attn_sconv.weight"),
-            (w.mlp_conv, "mlp_sconv.weight"),
-        ]:
-            reads.read_expr(conv_w, flattened(n(leaf), conv_w.shape))
-        f = w.mlp
-        if not f.routed:
-            w13 = src(n("mlp.w13_dn.weight"))
-            reads.read_expr(f.gate, w13.stride(0, 0, f.inter, 2))
-            reads.read_expr(f.up, w13.stride(0, 1, f.inter, 2))
-            reads.read(f.down, n("mlp.w2_md.weight"))
-            reads.read(f.scale, n("mlp.global_scale"))
-            continue
-        reads.read(f.router, n("mlp.gate.weight"))
-        reads.read(f.bias, n("mlp.gate.bias"))
-        reads.read(f.scale, n("mlp.gate.global_scale"))
-        w13 = [src(n("mlp.experts.w13_weight")), src(n("mlp.shared_experts.shared_w13_weight"))]
-        reads.read_expr(f.gate, concat(0, [x.stride(1, 0, f.inter, 2) for x in w13]))
-        reads.read_expr(f.up, concat(0, [x.stride(1, 1, f.inter, 2) for x in w13]))
-        reads.read_expr(f.down, concat(0, [
-            src(n("mlp.experts.w2_weight")),
-            src(n("mlp.shared_experts.shared_w2_weight")),
-        ]))
+    def huggingface(reads, m):
+        at = lambda leaf: trunk + leaf
+        reads.read(m.embed, at("embed.weight"))
+        reads.read(m.embed_norm.w, at("embed_norm.weight"))
+        reads.read(m.final_norm.w, at("norm.weight"))
+        reads.read_expr(m.unembed, src(at("unembed.weight")).slice(0, 0, c.vocab))
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+            reads.read(w.attn_norm.w, n("attn_norm.weight"))
+            reads.read(w.mlp_norm.w, n("mlp_norm.weight"))
+            reads.read(w.q_proj, n("attn.wq_du.weight"))
+            reads.read(w.k_proj, n("attn.wk_dv.weight"))
+            reads.read(w.v_proj, n("attn.wv_dv.weight"))
+            reads.read(w.r_proj, n("attn.wr_du.weight"))
+            reads.read(w.o_proj, n("attn.wo_ud.weight"))
+            reads.read(w.q_norm.w, n("attn.q_norm.weight"))
+            reads.read(w.k_norm.w, n("attn.k_norm.weight"))
+            reads.read(w.rel_proj, n("attn.rel_logits_proj.proj"))
+            for conv_w, leaf in [
+                (w.k_conv.w, "attn.k_sconv.weight"),
+                (w.v_conv.w, "attn.v_sconv.weight"),
+                (w.attn_conv.w, "attn_sconv.weight"),
+                (w.mlp_conv.w, "mlp_sconv.weight"),
+            ]:
+                reads.read_expr(conv_w, flattened(n(leaf), conv_w.shape))
+            f = w.mlp
+            if l < c.dense_layers:
+                w13 = src(n("mlp.w13_dn.weight"))
+                reads.read_expr(f.gate, w13.stride(0, 0, c.dense_inter, 2))
+                reads.read_expr(f.up, w13.stride(0, 1, c.dense_inter, 2))
+                reads.read(f.down, n("mlp.w2_md.weight"))
+                reads.read(f.scale, n("mlp.global_scale"))
+                continue
+            reads.read(f.router, n("mlp.gate.weight"))
+            reads.read(f.bias, n("mlp.gate.bias"))
+            reads.read(f.scale, n("mlp.gate.global_scale"))
+            w13 = [src(n("mlp.experts.w13_weight")), src(n("mlp.shared_experts.shared_w13_weight"))]
+            reads.read_expr(f.gate, concat(0, [x.stride(1, 0, c.moe_inter, 2) for x in w13]))
+            reads.read_expr(f.up, concat(0, [x.stride(1, 1, c.moe_inter, 2) for x in w13]))
+            reads.read_expr(f.down, concat(0, [
+                src(n("mlp.experts.w2_weight")),
+                src(n("mlp.shared_experts.shared_w2_weight")),
+            ]))
 
-CHECKPOINTS = [checkpoint("huggingface", extra = huggingface)]
-
-# The forward of Inkling: relative-biased attention, short convolutions
-# around it and the MLP, a dense or sink-routed MLP.
-
-def kv_heads_of(m, reading):
-    for w in m.layers:
-        if w.reading == reading:
-            return w.kv_heads
-    return 0
-
-def forward(m, inputs):
-    d = m.head_dim
-    geometry = [(kv_heads_of(m, LOCAL), m.window), (kv_heads_of(m, GLOBAL), None)]
-    plans = [
-        ops.attn.plan(inputs, m.heads, kv_heads, d, win) if kv_heads > 0 else None
-        for kv_heads, win in geometry
-    ]
-
-    y = rmsnorm(m.embed(inputs.tokens()), m.embed_norm, m.norm_eps)
-    routes = inputs.adapter_routes()
-
-    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, geometry, plans, routes))
-    x = rmsnorm(y, m.final_norm, m.norm_eps) * m.head_scale
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.unembed))
-
-def mlp(x, f):
-    if not f.routed:
-        gate, up = f.gate(x), f.up(x)
-        act = glu(gate, gating.swiglu(), up = up)
-        return ops.elemwise.scale(f.scale, f.down(act))
-    fan = f.top_k + f.sink
-    routes, weights = ops.linear.moe_route(
-        f.router(x),
-        f.experts,
-        f.top_k,
-        routing.sigmoid_sink(f.sink, scaling = f.scaling),
-        bias = f.bias,
-        scale = f.scale,
-    )
-    gate = ops.linear.moe_matmul_select(x, f.gate, routes, fan)
-    hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, fan))
-    return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, f.down, routes, fan), weights)
-
-def conv(v, weight, state, inputs, m):
-    slab = inputs.state(state)
-    return ops.ssm.short_conv(v, weight, slab, m.conv_width)
+    return [checkpoint("hf", extra = huggingface)]

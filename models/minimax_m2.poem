@@ -3,155 +3,204 @@
 # head rotated; every layer routed experts picked by a biased sigmoid, no
 # shared expert.
 
-load("//lib/attn.poem", "Attention")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", "rmsnorm")
+load("//lib/nn.poem", "attention", "rmsnorm")
 load("//pie/codec.poem", "kept")
 
-def spoken(name):
-    return template("minimax2", identity = "You are a helpful assistant. Your name is {} and is built by MiniMax.".format(name))
-
+TEMPLATE_M25 = template("minimax2", identity = "You are a helpful assistant. Your name is MiniMax-M2.5 and is built by MiniMax.")
+TEMPLATE_M27 = template("minimax2", identity = "You are a helpful assistant. Your name is MiniMax-M2.7 and is built by MiniMax.")
 TOKENIZER = tokenizer(markers = [["[e~["], ["]~!b[", "]~b]", "<think>", "</think>", "<minimax:tool_call>", "</minimax:tool_call>"]])
 
-BF, F8, NV4, NV4W = dtype.bf16, dtype.e4m3tile128a8, dtype.nvfp4a4, dtype.nvfp4
-
-def schemas():
-    return [
-        schema(weights = F8, kv = dtype.e4m3),
-        schema(weights = F8, kv = BF),
-        schema(weights = [BF, NV4], kv = dtype.e4m3),
-        schema(weights = [BF, NV4], kv = BF),
-        schema(weights = [BF, NV4W], kv = BF),
-    ]
-
-def minimax(id, layers, name, mini = False):
-    return model(id, mini = mini, template = spoken(name), tokenizer = TOKENIZER, arch = "minimax_m2", layers = layers, vocab = 200064, schema = schemas())
-
-MODELS = [
-    minimax("minimax-m25", layers = 62, name = "MiniMax-M2.5"),
-    minimax("minimax-m27", layers = 62, name = "MiniMax-M2.7"),
-    minimax("minimax-m25-mini", layers = 4, name = "MiniMax-M2.5", mini = True),
-]
-
-def dims(layers, experts, max_position):
-    return struct(
-        hidden = 3072, layers = layers, q_heads = 48, kv_heads = 8, head_dim = 128,
-        rotary_dim = 64, experts = experts, top_k = 8, inter = 1536, vocab = 200064,
-        theta = 5000000.0, norm_eps = 1e-6, max_position = max_position,
-    )
-
-DIMS = {
-    "minimax-m25": dims(layers = 62, experts = 256, max_position = 196608),
-    "minimax-m25-mini": dims(layers = 4, experts = 16, max_position = 196608),
-    "minimax-m27": dims(layers = 62, experts = 256, max_position = 204800),
-}
-
-def minimax_layer(d, proj, experts, kv):
-    s = struct(
-        attn_norm = weight([d.hidden]),
-        attn = Attention(
-            d.hidden,
-            d.q_heads,
-            d.kv_heads,
-            d.head_dim,
-            proj,
-            kv,
-            d.theta,
-            eps = d.norm_eps,
-            rotary_dim = d.rotary_dim,
-            qk_norm = "width",
-        ),
-        mlp_norm = weight([d.hidden]),
-        router = linear(d.hidden, d.experts),
-        bias = weight([d.experts], dtype.f32),
-        gate = expert_bank(d.experts, d.inter, d.hidden, experts),
-        up = expert_bank(d.experts, d.inter, d.hidden, experts),
-        down = expert_bank(d.experts, d.hidden, d.inter, experts),
-    )
-    def layer_fwd(s, y, inputs, m, positions):
-        x = rmsnorm(y, s.attn_norm, m.eps)
-        o = s.attn(x, inputs, positions)
-        y = residual_add(o, y)
-        x = rmsnorm(y, s.mlp_norm, m.eps)
-        routes, weights = ops.linear.moe_route(
-            s.router(x), m.experts, m.top_k,
-            routing.sigmoid(renormalize = True, scaling = 1.0),
-            bias = s.bias,
-        )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, m.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, m.top_k))
-        return residual_add(
-            ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, m.top_k), weights),
-            y,
-        )
-    return module(s, layer_fwd)
-
-def declare(id, deploy):
-    r = roles(deploy, "proj", "experts")
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(id))
-    d = DIMS[id]
-    hidden, hd = d.hidden, d.head_dim
-    return struct(
-        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
-        head_dim = hd, rotary_dim = d.rotary_dim, q_width = d.q_heads * hd,
-        experts = d.experts, top_k = d.top_k, inter = d.inter, theta = d.theta,
-        max_position = d.max_position, eps = d.norm_eps,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = embed(d.vocab, hidden),
-        head = linear(hidden, d.vocab),
-        layers = [minimax_layer(d, r.proj, r.experts, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for _ in range(d.layers)],
-        final_norm = weight([hidden]),
-    )
-
-def check_kept(reads, m):
-    for w in m.layers:
-        if not kept(w.gate):
-            fail("`{}`: MiniMax-M2 is released FP8 and exported NVFP4; this deployment reads its experts as {}".format(w.gate.name, w.gate.dtype))
-
-CHECKPOINTS = [
-    checkpoint(
-        "transformers",
-        recognizes = lambda checkpoint: has("model.layers.0.block_sparse_moe.e_score_correction_bias"),
-        states = {
-            "hidden_size": "hidden",
-            "vocab_size": "vocab",
-            "num_attention_heads": "q_heads",
-            "num_key_value_heads": "kv_heads",
-            "head_dim": "head_dim",
-            "num_hidden_layers": "len(layers)",
-            "num_local_experts": "experts",
-            "rotary_dim": "rotary_dim",
-            "rms_norm_eps": "eps",
-            "rope_theta": "theta",
-            "max_position_embeddings": "max_position",
-        },
-        map = [
-            ("model.embed_tokens.weight", "embed"),
-            ("model.norm.weight", "final_norm"),
-            ("lm_head.weight", "head"),
-            ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
-            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
-            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
-            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
-            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm"),
-            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm"),
-            ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
-            ("model.layers.{l}.block_sparse_moe.gate.weight", "layers.{l}.router"),
-            ("model.layers.{l}.block_sparse_moe.e_score_correction_bias", "layers.{l}.bias"),
-            ("model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", "layers.{l}.gate"),
-            ("model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", "layers.{l}.up"),
-            ("model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", "layers.{l}.down"),
+SPECS = [
+    spec(
+        "minimax-m25",
+        template = TEMPLATE_M25,
+        tokenizer = TOKENIZER,
+        arch = "minimax_m2",
+        layers = 62,
+        vocab = 200064,
+        hidden = 3072,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        experts = 256,
+        top_k = 8,
+        inter = 1536,
+        theta = 5000000.0,
+        eps = 1e-6,
+        max_position = 196608,
+        schema = [
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
         ],
-        extra = check_kept,
+    ),
+    spec(
+        "minimax-m27",
+        template = TEMPLATE_M27,
+        tokenizer = TOKENIZER,
+        arch = "minimax_m2",
+        layers = 62,
+        vocab = 200064,
+        hidden = 3072,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        experts = 256,
+        top_k = 8,
+        inter = 1536,
+        theta = 5000000.0,
+        eps = 1e-6,
+        max_position = 204800,
+        schema = [
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "minimax-m25-mini",
+        mini = True,
+        template = TEMPLATE_M25,
+        tokenizer = TOKENIZER,
+        arch = "minimax_m2",
+        layers = 4,
+        vocab = 200064,
+        hidden = 3072,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        experts = 16,
+        top_k = 8,
+        inter = 1536,
+        theta = 5000000.0,
+        eps = 1e-6,
+        max_position = 196608,
+        schema = [
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
+        ],
     ),
 ]
 
-def forward(m, inputs):
-    positions = inputs.positions()
-    y = m.embed(inputs.tokens())
-    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, positions))
-    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.eps), inputs.readout_rows())
-    output("logits", ops.linear.lm_head(x, m.head))
+def layer(c, proj, experts_dt, kv):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            proj,
+            kv,
+            c.theta,
+            eps = c.eps,
+            rotary_dim = c.rotary_dim,
+            qk_norm = "width",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        router = linear(c.hidden, c.experts),
+        bias = weight([c.experts], dtype.f32),
+        gate = expert_bank(c.experts, c.inter, c.hidden, experts_dt),
+        up = expert_bank(c.experts, c.inter, c.hidden, experts_dt),
+        down = expert_bank(c.experts, c.hidden, c.inter, experts_dt),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            c.experts,
+            c.top_k,
+            routing.sigmoid(renormalize = True, scaling = 1.0),
+            bias = s.bias,
+        )
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k))
+        return residual_add(
+            ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), weights),
+            y,
+        )
+
+    return module(s, forward)
+
+def model(c, deploy):
+    r = roles(deploy, "proj", "experts")
+    if deploy.drafter != None or deploy.parts:
+        fail("{} ships no drafter and no parts".format(c.id))
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
+        layers = [layer(c, r.proj, r.experts, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for _ in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        y = inputs.fold_layers(s.layers, y, lambda l, blk, y: blk(y, inputs, positions))
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def check_kept(reads, m):
+        for w in m.layers:
+            if not kept(w.gate):
+                fail("`{}`: MiniMax-M2 is released FP8 and exported NVFP4; this deployment reads its experts as {}".format(w.gate.name, w.gate.dtype))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda checkpoint: has("model.layers.0.block_sparse_moe.e_score_correction_bias"),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "head_dim": c.head_dim,
+                "num_hidden_layers": len(m.layers),
+                "num_local_experts": c.experts,
+                "rotary_dim": c.rotary_dim,
+                "rms_norm_eps": c.eps,
+                "rope_theta": c.theta,
+                "max_position_embeddings": c.max_position,
+            },
+            map = [
+                ("model.embed_tokens.weight", "embed"),
+                ("model.norm.weight", "final_norm.w"),
+                ("lm_head.weight", "head"),
+                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
+                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
+                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
+                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
+                ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm.w"),
+                ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm.w"),
+                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+                ("model.layers.{l}.block_sparse_moe.gate.weight", "layers.{l}.router"),
+                ("model.layers.{l}.block_sparse_moe.e_score_correction_bias", "layers.{l}.bias"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight", "layers.{l}.gate"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight", "layers.{l}.up"),
+                ("model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight", "layers.{l}.down"),
+            ],
+            extra = check_kept,
+        ),
+    ]

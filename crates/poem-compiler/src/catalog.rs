@@ -698,34 +698,12 @@ impl Tree {
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| Refused(format!("{dir:?} is no package name")))?
-                .to_string();
-            let mut files = Vec::new();
-            let entries =
-                std::fs::read_dir(&dir).map_err(|why| io(&format!("read {dir:?}"), why))?;
-            for entry in entries {
-                let path = entry
-                    .map_err(|why| io(&format!("read {dir:?}"), why))?
-                    .path();
-                let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if file.ends_with(".poem") && path.is_file() {
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|why| io(&format!("read {path:?}"), why))?;
-                    files.push((file.to_string(), text));
-                }
-            }
-            files.sort();
-            packages.push((name, files));
-        }
-        packages.sort();
-        if let Some(twice) = packages.windows(2).find(|p| p[0].0 == p[1].0) {
+                .ok_or_else(|| Refused(format!("{dir:?} is no package name")))?;
             return Err(Refused(format!(
-                "both `{0}.poem` and `{0}/` are the package `{0}`; keep one",
-                twice[0].0
+                "directory package `{name}/` is forbidden; declare each model in a single `{name}.poem` file"
             )));
         }
+        packages.sort();
         Ok(Tree { packages, library })
     }
 
@@ -852,6 +830,7 @@ impl std::fmt::Display for Unmatched {
 impl std::error::Error for Unmatched {}
 
 pub const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+const TEST_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     // `PIE_MODELS_DIR` names a copy of `models/` for a binary run away from
@@ -861,6 +840,30 @@ static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         .unwrap_or_else(|why| panic!("the repository's packages under {dir}: {why}"))
 });
 
+static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+    let fixtures_dir = Path::new(TEST_FIXTURES);
+    if !fixtures_dir.is_dir() {
+        return Catalog::from_tree(&Tree {
+            packages: Vec::new(),
+            library: Vec::new(),
+        })
+        .expect("empty fixture catalog");
+    }
+    let models_dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    let mut library = Vec::new();
+    let lib_dir = Path::new(&models_dir).join("lib");
+    if lib_dir.is_dir() {
+        walk(&lib_dir, LIBRARY, &mut library)
+            .unwrap_or_else(|why| panic!("fixture library under {lib_dir:?}: {why}"));
+        library.sort();
+    }
+    let mut tree = Tree::read(fixtures_dir)
+        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"));
+    tree.library = library;
+    Catalog::from_tree(&tree)
+        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"))
+});
+
 /// The repository's `models/`, read from disk: what the tests serve.
 pub fn repository() -> &'static Catalog {
     &REPOSITORY_CATALOG
@@ -868,7 +871,9 @@ pub fn repository() -> &'static Catalog {
 
 #[must_use]
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
-    repository().deployment(name)
+    repository()
+        .deployment(name)
+        .or_else(|| FIXTURE_CATALOG.deployment(name))
 }
 
 pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
@@ -885,12 +890,18 @@ pub fn traced_splits(platform: Platform) -> impl Iterator<Item = (Deployment, Tr
 
 #[must_use]
 pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
-    repository().package_of(id)
+    repository()
+        .package_of(id)
+        .or_else(|| FIXTURE_CATALOG.package_of(id))
 }
 
 #[must_use]
 pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
-    repository().trace_of(id, w, kv, platform)
+    if repository().package_of(id).is_some() {
+        repository().trace_of(id, w, kv, platform)
+    } else {
+        FIXTURE_CATALOG.trace_of(id, w, kv, platform)
+    }
 }
 
 pub fn import_of(
@@ -900,11 +911,19 @@ pub fn import_of(
     src: &ztensor::Source,
     platform: Platform,
 ) -> Result<ModelContract, poem::import::Error> {
-    repository().import_of(id, w, kv, src, platform)
+    if repository().package_of(id).is_some() {
+        repository().import_of(id, w, kv, src, platform)
+    } else {
+        FIXTURE_CATALOG.import_of(id, w, kv, src, platform)
+    }
 }
 
 pub fn replacing(id: &str, function: &str, source: &str) -> Result<Package, String> {
-    repository().replacing(id, function, source)
+    if repository().package_of(id).is_some() {
+        repository().replacing(id, function, source)
+    } else {
+        FIXTURE_CATALOG.replacing(id, function, source)
+    }
 }
 
 pub fn identify(src: &ztensor::Source, platform: Platform) -> Result<&'static str, Unmatched> {
@@ -968,9 +987,10 @@ mod lb1_tests {
     }
 
     #[test]
-    fn n2_n4_all_29_packages_trace_desugar_and_check_clean() {
+    fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             ("deepseek_v4", "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16"),
+            ("diffusion_gemma", "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16"),
             ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
             ("flux_2", "flux2-mini-bf16-kv-bf16"),
             ("gemma_4", "gemma4-sim-bf16-kv-bf16"),
@@ -1017,7 +1037,7 @@ mod lb1_tests {
                 .unwrap_or_else(|e| panic!("regime desugar `{pkg}`: {e:?}"));
             poem_ir::check(&trace)
                 .unwrap_or_else(|e| panic!("desugared trace check `{pkg}`: {e:?}"));
-            // Also verify LENSES / lenses(m) evaluates without Starlark errors.
+            // Also verify checkpoints(m) evaluates without Starlark errors.
             if let Err(poem::import::Error::Illegible { detail, .. }) =
                 dep.contract(&empty_src, Platform::Cuda)
             {
@@ -1025,10 +1045,143 @@ mod lb1_tests {
                     !detail.contains("Traceback")
                         && !detail.contains("has no attribute")
                         && !detail.contains("not found"),
-                    "LENSES Starlark error in `{pkg}/{dep_name}`: {detail}"
+                    "checkpoints(m) Starlark error in `{pkg}/{dep_name}`: {detail}"
                 );
             }
         }
+        // Also verify the 31st package (`qwen36_bonsai`, schema = []).
+        let mut bonsai_trace = trace_of("qwen36-27b-bonsai", Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
+        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[]).expect("desugar qwen36_bonsai");
+        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
+        if let Err(poem::import::Error::Illegible { detail, .. }) =
+            import_of("qwen36-27b-bonsai", Dtype::Bf16, Dtype::Bf16, &empty_src, Platform::Cuda)
+        {
+            assert!(
+                !detail.contains("Traceback")
+                    && !detail.contains("has no attribute")
+                    && !detail.contains("not found"),
+                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
+            );
+        }
         let _ = std::fs::remove_file(&tmp_zt);
+    }
+
+    #[test]
+    fn every_model_file_obeys_the_poem_constitution() {
+        let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&models_dir).expect("read models/") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                assert_eq!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("lib"),
+                    "Article 1.1: directory package forbidden under models/: {path:?}"
+                );
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("poem") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        assert_eq!(files.len(), 31, "expected 31 single-file model packages in models/");
+
+        let mut violations = Vec::new();
+        for path in &files {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let text = std::fs::read_to_string(path).expect("read model file");
+            let mut specs_line = None;
+            let mut model_line = None;
+            let mut checkpoints_line = None;
+            let mut last_def_line = None;
+
+            for (idx, line) in text.lines().enumerate() {
+                let lineno = idx + 1;
+                if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') || line.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("def ") {
+                    let fn_name = rest.split('(').next().unwrap_or("").trim();
+                    last_def_line = Some((lineno, fn_name.to_string()));
+                    if matches!(fn_name, "declare" | "layout" | "forward" | "formats" | "lenses") {
+                        violations.push(format!("{name}:{lineno}: forbidden legacy entry `def {fn_name}`"));
+                    }
+                    if fn_name.starts_with("run_") {
+                        violations.push(format!("{name}:{lineno}: forbidden free function `def {fn_name}`"));
+                    }
+                    if fn_name == "model" {
+                        model_line = Some(lineno);
+                        if !rest.starts_with("model(c, deploy):") {
+                            violations.push(format!("{name}:{lineno}: `model` must have signature `def model(c, deploy):`"));
+                        }
+                    }
+                    if fn_name == "checkpoints" {
+                        checkpoints_line = Some(lineno);
+                        if !rest.starts_with("checkpoints(m):") {
+                            violations.push(format!("{name}:{lineno}: `checkpoints` must have signature `def checkpoints(m):`"));
+                        }
+                    }
+                } else if !line.starts_with("load(")
+                    && !line.starts_with('"')
+                    && !line.starts_with(')')
+                    && !line.starts_with(']')
+                    && let Some((lhs, _)) = line.split_once('=')
+                {
+                    let var = lhs.trim();
+                    if var == "SPECS" {
+                        specs_line = Some(lineno);
+                    } else if matches!(var, "MODELS" | "CHECKPOINTS" | "LENSES") {
+                        violations.push(format!("{name}:{lineno}: forbidden legacy global `{var}`"));
+                    } else if !(var.starts_with("TEMPLATE")
+                        || var.starts_with("TOKENIZER")
+                        || var == "PUBLISHED")
+                    {
+                        violations.push(format!("{name}:{lineno}: forbidden top-level global `{var}`"));
+                    }
+                }
+            }
+
+            if specs_line.is_none() {
+                violations.push(format!("{name}: missing `SPECS = [...]`"));
+            }
+            if model_line.is_none() {
+                violations.push(format!("{name}: missing `def model(c, deploy):`"));
+            }
+            if checkpoints_line.is_none() {
+                violations.push(format!("{name}: missing `def checkpoints(m):`"));
+            }
+            if let (Some(s), Some(m), Some(cp)) = (specs_line, model_line, checkpoints_line) {
+                if !(s < m && m < cp) {
+                    violations.push(format!("{name}: section order must be SPECS ({s}) < model ({m}) < checkpoints ({cp})"));
+                }
+                if let Some((last_ln, last_fn)) = &last_def_line
+                    && *last_ln > cp
+                {
+                    violations.push(format!("{name}:{last_ln}: top-level `def {last_fn}` after `def checkpoints(m)`"));
+                }
+            }
+        }
+
+        // Article 1.3: zero synthetic pico/micro fixtures in models/ catalog.
+        for pkg in repository().packages() {
+            for m in &pkg.manifest().models {
+                if m.id.contains("-pico") || m.id.contains("-micro") || m.id.contains("uncached-bank") {
+                    violations.push(format!(
+                        "{}: synthetic test fixture `{}` must live in tests/fixtures/, not models/",
+                        pkg.name(),
+                        m.id
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Constitution violations ({}):\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
     }
 }

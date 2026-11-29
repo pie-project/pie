@@ -642,32 +642,10 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 
 #[starlark_module]
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
-    /// A format named `name`: `read(reads)` states what lands where, and
-    /// `recognizes(checkpoint)`, if given, tells a checkpoint of it apart
-    /// (without one, reading is the test); `states` is what a checkpoint of
-    /// it states of the model.
-    fn format<'v>(
-        #[starlark(require = pos)] name: &str,
-        #[starlark(require = named)] read: Value<'v>,
-        #[starlark(require = named, default = NoneOr::None)] recognizes: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = UnpackList::default())] states: UnpackList<Value<'v>>,
-        heap: Heap<'v>,
-    ) -> anyhow::Result<Value<'v>> {
-        let recognizes = match recognizes {
-            NoneOr::Other(f) => f,
-            NoneOr::None => Value::new_none(),
-        };
-        Ok(heap.alloc(AllocStruct([
-            ("name", heap.alloc(name)),
-            ("read", read),
-            ("recognizes", recognizes),
-            ("states", heap.alloc(states.items)),
-        ])))
-    }
-
-    /// A declarative checkpoint weight map: maps checkpoint tensor patterns `map`
-    /// onto model weight paths via `//pie/codec.poem`'s `mapped`, optionally guarded
-    /// by `recognizes(checkpoint)`, asserting `states` (a list of `config`/
+    /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
+    /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
+    /// paths via `//pie/codec.poem`'s `mapped`, optionally guarded by
+    /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.
     fn checkpoint<'v>(
@@ -679,6 +657,11 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = "refuse")] quantized: &str,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        if !matches!(name, "hf" | "gguf" | "mlx") {
+            anyhow::bail!(
+                "checkpoint format kind must be \"hf\", \"gguf\", or \"mlx\", not {name:?}"
+            );
+        }
         let recognizes = match recognizes {
             NoneOr::Other(f) => f,
             NoneOr::None => Value::new_none(),
@@ -692,40 +675,6 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             NoneOr::None => Value::new_none(),
         };
         Ok(heap.alloc(AllocStruct([
-            ("__lens__", Value::new_bool(true)),
-            ("name", heap.alloc(name)),
-            ("map", heap.alloc(map.items)),
-            ("recognizes", recognizes),
-            ("states", states),
-            ("extra", extra),
-            ("quantized", heap.alloc(quantized)),
-        ])))
-    }
-
-    /// Backwards-compatible alias for `checkpoint(...)`.
-    fn lens<'v>(
-        #[starlark(require = pos)] name: &str,
-        #[starlark(require = named, default = UnpackList::default())] map: UnpackList<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] recognizes: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = "refuse")] quantized: &str,
-        heap: Heap<'v>,
-    ) -> anyhow::Result<Value<'v>> {
-        let recognizes = match recognizes {
-            NoneOr::Other(f) => f,
-            NoneOr::None => Value::new_none(),
-        };
-        let states = match states {
-            NoneOr::Other(v) => v,
-            NoneOr::None => Value::new_none(),
-        };
-        let extra = match extra {
-            NoneOr::Other(f) => f,
-            NoneOr::None => Value::new_none(),
-        };
-        Ok(heap.alloc(AllocStruct([
-            ("__lens__", Value::new_bool(true)),
             ("name", heap.alloc(name)),
             ("map", heap.alloc(map.items)),
             ("recognizes", recognizes),

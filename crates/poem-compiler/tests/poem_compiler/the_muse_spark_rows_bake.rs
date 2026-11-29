@@ -39,7 +39,7 @@ fn the_muse_spark_rows_bake() {
             trace
                 .params
                 .iter()
-                .find(|p| p.name == format!("layers.{l}.down"))
+                .find(|p| p.name == format!("layers.{l}.mlp.down"))
                 .unwrap_or_else(|| panic!("`{}` has layer {l}'s down bank", row.name))
                 .dtype
         };
