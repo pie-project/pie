@@ -106,6 +106,27 @@ impl FrameIdMap {
         self.engine_to_client.retain(|_, (cf, _, _)| *cf != client_frame);
         self.emitted_sync_steps.remove(&client_frame).unwrap_or(0)
     }
+
+    fn cancel_submitted(&mut self, client_frame: FrameId) {
+        self.pending_submit.retain(|(cf, _, _)| *cf != client_frame);
+        self.engine_to_client.retain(|_, (cf, _, _)| *cf != client_frame);
+        self.emitted_sync_steps.remove(&client_frame);
+    }
+
+    fn confirm_submitted(&mut self, client_frame: FrameId, engine_frame: FrameId, fired_steps: u32) {
+        if fired_steps == 0 {
+            self.cancel_submitted(client_frame);
+            return;
+        }
+        if let Some(pos) = self.pending_submit.iter().position(|(cf, _, _)| *cf == client_frame) {
+            let (_, _, track) = self.pending_submit.remove(pos).unwrap();
+            self.engine_to_client.insert(engine_frame, (client_frame, fired_steps, track));
+        } else if let Some(entry) = self.engine_to_client.get_mut(&engine_frame)
+            && entry.0 == client_frame
+        {
+            entry.1 = fired_steps;
+        }
+    }
 }
 
 /// Wraps an [`engine::Engine`] inside [`Backend`], driving `VmPool` and forwarding `ShardEvent`s.
@@ -412,16 +433,18 @@ impl Backend for EngineBackendAdapter {
         let device_domain = device_facts.as_ref().map_or(engine::transfer::MemoryDomain::HostPinned, |f| f.domain);
         let initial_table = self.inner.pool().and_then(|pool| pool.chunk_table().ok());
         if !loaded.caps.chunks.shapes.is_empty() {
-            let (act_rungs, span_on_demand, seg_chunks) = (
+            let (act_rungs, span_on_demand, seg_chunks, act_span_chunks) = (
                 loaded.caps.chunks.act_chunks.clone(),
                 loaded.caps.chunks.span_backed_on_demand,
                 loaded.caps.chunks.segment_chunks.max(1),
+                loaded.caps.chunks.act_span_chunks,
             );
             self.vm_pool.init(&loaded.caps.chunks, device_domain, initial_table);
             if let (Some(&(first_tokens, _)), Some(&(widest_tokens, widest_chunks))) = (act_rungs.first(), act_rungs.last())
                 && let Some(pool) = self.inner.pool()
             {
-                if span_on_demand && widest_chunks > 0 { let _ = pool.commit_span(widest_chunks.div_ceil(seg_chunks)); }
+                let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
+                if span_on_demand && span_chunks > 0 { let _ = pool.commit_span(span_chunks.div_ceil(seg_chunks)); }
                 if widest_tokens > first_tokens { pool.set_rung(first_tokens, widest_tokens)?; }
             }
             loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
@@ -504,6 +527,13 @@ impl Backend for EngineBackendAdapter {
         let step_shapes: Vec<_> = if self.multi_shard { steps.iter().map(|s| s.shape).collect() } else { Vec::new() };
         let ticket = match self.inner.submit(&FrameSubmission { steps }) {
             Ok(t) => {
+                if self.has_completion {
+                    self.frame_map.lock().unwrap().confirm_submitted(
+                        client_frame_id,
+                        t.id,
+                        u32::try_from(t.steps.len()).unwrap_or(u32::MAX),
+                    );
+                }
                 if self.multi_shard {
                     let live = self.inner.live();
                     for shape in step_shapes { live.fired(shape); }
@@ -511,7 +541,7 @@ impl Backend for EngineBackendAdapter {
                 t
             }
             Err(err) => {
-                if self.has_completion { self.frame_map.lock().unwrap().pending_submit.pop_back(); }
+                if self.has_completion { self.frame_map.lock().unwrap().cancel_submitted(client_frame_id); }
                 return Err(err);
             }
         };
@@ -544,4 +574,24 @@ impl Backend for EngineBackendAdapter {
     fn host_room(&self) -> Option<engine::HostRoom> { self.inner.host_room() }
     fn committed_covers_static(&self) -> &'static [&'static str] { self.inner.committed_covers() }
     fn set_piggyback_channels(&mut self, enabled: bool) { self.mirrors.lock().unwrap().enabled = enabled; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_id_map_drops_zero_step_refusal_without_stealing_next_frame() {
+        let mut map = FrameIdMap::default();
+        // Frame 100 submitted, then refused with 0 fired steps.
+        map.pending_submit.push_back((FrameId(100), 4, false));
+        map.confirm_submitted(FrameId(100), FrameId(1), 0);
+        // Frame 101 submitted and accepted with 2 fired steps on engine frame 2.
+        map.pending_submit.push_back((FrameId(101), 2, false));
+        map.confirm_submitted(FrameId(101), FrameId(2), 2);
+        // Engine completions for frame 2 must resolve to client frame 101, not 100.
+        assert_eq!(map.resolve(FrameId(2), 0), FrameId(101));
+        assert_eq!(map.resolve(FrameId(2), 1), FrameId(101));
+        assert!(map.pending_submit.is_empty() && map.engine_to_client.is_empty());
+    }
 }

@@ -969,6 +969,11 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             crate::store::registry::with_kv_lock(&stores.kv, "attach-vm", |kv| {
                 kv.attach_vm_tracker(std::sync::Arc::clone(tracker));
             });
+            stores
+                .rs
+                .lock()
+                .unwrap()
+                .attach_vm_tracker(std::sync::Arc::clone(tracker));
             let kv_ref = std::sync::Arc::clone(&stores.kv);
             tracker.set_eviction_handler(std::sync::Arc::new(move |kind, pages| {
                 if kind == ::engine::wire::PageKind::Kv {

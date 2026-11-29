@@ -331,8 +331,9 @@ impl VmPool {
 
     fn next_tick(&mut self) -> u64 { let t = self.tick; self.tick = self.tick.wrapping_add(1).max(1); t }
     fn current_act_chunks(&self) -> u32 { self.facts.act_chunks.get(self.current_rung_idx).map_or(0, |&(_, c)| c) }
+    fn reserved_top_chunks(&self) -> u32 { self.current_act_chunks().max(self.facts.act_span_chunks.unwrap_or(0)) }
     #[must_use] pub fn max_fire_tokens(&self) -> u32 { self.facts.act_chunks.get(self.current_rung_idx).map_or(u32::MAX, |&(t, _)| t) }
-    fn state_phys_limit(&self) -> u32 { self.facts.total_chunks.min(self.budget_chunks).saturating_sub(self.current_act_chunks()) }
+    fn state_phys_limit(&self) -> u32 { self.facts.total_chunks.min(self.budget_chunks).saturating_sub(self.reserved_top_chunks()) }
     fn committed_phys_limit(&self) -> u32 { self.committed_segments.saturating_mul(self.segment_chunks).min(self.state_phys_limit()) }
     fn state_chunks_capacity(&self) -> u32 { self.state_phys_limit().saturating_sub(self.reserved_chunks.len() as u32) }
 
@@ -844,7 +845,8 @@ impl VmPool {
         let (target_tokens, target_act) = self.facts.act_chunks[target_idx];
         if target_idx <= self.current_rung_idx { return Ok(old_tokens); }
 
-        let new_limit = self.facts.total_chunks.min(self.budget_chunks).saturating_sub(target_act);
+        let target_top = target_act.max(self.facts.act_span_chunks.unwrap_or(0));
+        let new_limit = self.facts.total_chunks.min(self.budget_chunks).saturating_sub(target_top);
         self.evacuate_above(engine, new_limit, events)?;
         if let Some(pool) = engine.pool() { pool.set_rung(old_tokens, target_tokens)?; }
         self.current_rung_idx = target_idx;
@@ -855,7 +857,8 @@ impl VmPool {
     pub fn update_budget(&mut self, engine: &mut dyn Engine, device_bytes: Option<u64>, _yield_ratio: f32, events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized { return Ok(()); }
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
-        let min_floor = self.reserved_chunks.len() as u32 + self.facts.act_chunks.first().map_or(0, |&(_, c)| c) + 1;
+        let min_top = self.facts.act_chunks.first().map_or(0, |&(_, c)| c).max(self.facts.act_span_chunks.unwrap_or(0));
+        let min_floor = self.reserved_chunks.len() as u32 + min_top + 1;
         self.budget_chunks = match device_bytes {
             Some(bytes) => u32::try_from(bytes / chunk_bytes).unwrap_or(max_chunks).clamp(min_floor.min(max_chunks), max_chunks),
             None => max_chunks.saturating_sub(u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0)),
@@ -1189,14 +1192,36 @@ impl VmPool {
     pub fn translate_step(&self, step: &mut Step) -> Result<()> {
         if !self.is_initialized() { return Ok(()); }
         let (kv_id, rs_id, win_id) = (self.kv_shape.map(|s| s.id), self.rs_buf_shape.map(|s| s.id), self.win_buf_shape.map(|s| s.id));
+        let shape_kind = |sid: ShapeId| -> Option<PageKind> {
+            if Some(sid) == kv_id { Some(PageKind::Kv) }
+            else if Some(sid) == rs_id { Some(PageKind::RsBuffer) }
+            else if Some(sid) == win_id { Some(PageKind::WindowBuffer) }
+            else { None }
+        };
+        let rs_verb_kind = if rs_id.is_some() { Some(PageKind::RsBuffer) } else if win_id.is_some() { Some(PageKind::WindowBuffer) } else { None };
         for lane in &mut step.lanes {
             for (shape_id, pages) in &mut lane.tables {
-                let kind = if Some(*shape_id) == kv_id { Some(PageKind::Kv) }
-                    else if Some(*shape_id) == rs_id { Some(PageKind::RsBuffer) }
-                    else if Some(*shape_id) == win_id { Some(PageKind::WindowBuffer) }
-                    else { None };
-                if let Some(kind) = kind {
-                    for p in pages.iter_mut() { *p = self.resolve_pinned_page(kind, *p)?; }
+                if let Some(kind) = shape_kind(*shape_id) {
+                    for p in pages.iter_mut() {
+                        if kind != PageKind::Kv && *p == u32::MAX { continue; }
+                        *p = self.resolve_pinned_page(kind, *p)?;
+                    }
+                }
+            }
+            if let engine::fire::RsVerb::Buffer { pages, .. } = &mut lane.rs
+                && let Some(kind) = rs_verb_kind
+            {
+                for p in pages.iter_mut() {
+                    if *p == u32::MAX { continue; }
+                    *p = self.resolve_pinned_page(kind, *p)?;
+                }
+            }
+            for (shape_id, pairs) in &mut lane.slot_copies {
+                if let Some(kind) = shape_kind(*shape_id) {
+                    for pair in pairs.iter_mut() {
+                        pair[0] = self.resolve_pinned_page(kind, pair[0])?;
+                        pair[1] = self.resolve_pinned_page(kind, pair[1])?;
+                    }
                 }
             }
             if kv_id.is_some() {
@@ -1211,6 +1236,21 @@ impl VmPool {
                 *pieces = run_p.iter().zip(cow_p.iter())
                     .map(|((sid, rs), (_, cs))| (*sid, rs.iter().copied().zip(cs.iter().copied()).map(|(r, c)| [r, c]).collect()))
                     .collect();
+            }
+            if !self.record_shapes.is_empty() {
+                for snap in &mut lane.rs_snapshots {
+                    let resolved = self.resolve_pinned_record(snap.slot)?;
+                    snap.fixed = resolved.to_vec();
+                    snap.pieces = resolved
+                        .first()
+                        .map(|(_, refs)| refs.clone())
+                        .filter(|refs| refs.len() > 1)
+                        .unwrap_or_default();
+                    snap.slot = resolved
+                        .first()
+                        .and_then(|(_, refs)| refs.first().copied())
+                        .unwrap_or(0);
+                }
             }
         }
         Ok(())
@@ -1355,5 +1395,94 @@ mod tests {
         pool.alloc_record(&mut eng, 5, &mut ev).unwrap();
         let mut step = Step { lanes: vec![Lane { record: LaneRecord::Pieces(vec![(ShapeId(2), vec![[5, 99]])]), ..Lane::default() }], ..Step::default() };
         assert!(pool.translate_step(&mut step).unwrap_err().to_string().contains("99"));
+    }
+
+    #[test]
+    fn state_phys_limit_respects_act_span_chunks_segment_rounding() {
+        // Mirror Metal/GPU pool where act_chunks=(128, 343) rounds up to segment-aligned act_span_chunks=348,
+        // leaving top_first = 663 - 348 = 315. VmPool must never allocate physical chunk >= 315.
+        let mut facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 663,
+            segment_chunks: 63,
+            segments: SegmentFacts { committed: 5, max: 11, growth: Growth::TwoEnded },
+            reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                role: SlotRole::State,
+                slot_bytes: 1024,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+            }],
+            act_chunks: vec![(128, 343)],
+            act_span_chunks: Some(348),
+            ..ChunkFacts::default()
+        };
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        assert_eq!(pool.state_phys_limit(), 315);
+        assert_eq!(pool.committed_phys_limit(), 315);
+        // Without act_span_chunks, falls back to current_act_chunks (663 - 343 = 320).
+        facts.act_span_chunks = None;
+        let mut pool2 = VmPool::new();
+        pool2.init(&facts, dev_domain(), None);
+        assert_eq!(pool2.state_phys_limit(), 320);
+    }
+
+    #[test]
+    fn translate_step_resolves_rs_buffer_unmapped_slot_copies_and_snapshots() {
+        let mk = |id, kind, role| SlotShape { id: ShapeId(id), kind, slot_bytes: 512, slots_per_chunk: 2, sets_per_working_set: 1, rows: Vec::new(), pinned: None, role };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 16,
+            segment_chunks: 16,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+            shapes: vec![
+                mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::State),
+                mk(1, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::RsBuffer),
+                mk(2, SlotKind::Fixed { pieces: 2 }, SlotRole::State),
+            ],
+            ..ChunkFacts::default()
+        };
+        let mut eng = MockPoolEngine::new(16);
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::RsBuffer, &[10, 11], &mut ev).unwrap();
+        pool.alloc_record(&mut eng, 7, &mut ev).unwrap();
+        pool.alloc_record(&mut eng, 8, &mut ev).unwrap();
+        let phys_10 = pool.resolve_pinned_page(PageKind::RsBuffer, 10).unwrap();
+        let phys_11 = pool.resolve_pinned_page(PageKind::RsBuffer, 11).unwrap();
+        let rec_8 = pool.resolve_pinned_record(8).unwrap().to_vec();
+
+        let mut step = Step {
+            lanes: vec![Lane {
+                tables: vec![(ShapeId(1), vec![u32::MAX, 10])],
+                rs: engine::fire::RsVerb::Buffer {
+                    pages: vec![u32::MAX, 11],
+                    base: 0,
+                    folded: 0,
+                    fold: engine::fire::FoldLen::Host(0),
+                    lineage: engine::fire::Lineage::Set,
+                },
+                slot_copies: vec![(ShapeId(1), vec![[10, 11]])],
+                record: LaneRecord::Pieces(vec![(ShapeId(u32::MAX), vec![[7, 8]])]),
+                rs_snapshots: vec![engine::fire::RsSnapshot { row: 0, slot: 8, pieces: Vec::new(), fixed: Vec::new() }],
+                ..Lane::default()
+            }],
+            ..Step::default()
+        };
+        pool.translate_step(&mut step).unwrap();
+        let lane = &step.lanes[0];
+        assert_eq!(lane.tables[0].1, vec![u32::MAX, phys_10]);
+        assert!(matches!(&lane.rs, engine::fire::RsVerb::Buffer { pages, .. } if *pages == vec![u32::MAX, phys_11]));
+        assert_eq!(lane.slot_copies[0].1, vec![[phys_10, phys_11]]);
+        assert_eq!(lane.rs_snapshots[0].fixed, rec_8);
+        assert_eq!(lane.rs_snapshots[0].pieces, rec_8[0].1);
+        assert_eq!(lane.rs_snapshots[0].slot, rec_8[0].1[0]);
     }
 }

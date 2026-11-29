@@ -490,6 +490,42 @@ impl RsStore {
         store
     }
 
+    /// Attaches a logical VM tracker to this store's device record and buffer pools
+    /// so `VmPool` mirrors every logical record / `RsBuffer` / `WindowBuffer` slot.
+    pub fn attach_vm_tracker(&mut self, tracker: std::sync::Arc<crate::store::vm::VmTracker>) {
+        if self.slots.is_shared() {
+            self.slots.attach_vm(
+                std::sync::Arc::clone(&tracker),
+                crate::store::vm::VmKind::Record,
+            );
+        }
+        if self.pages.is_shared() {
+            let kind = if self.window_buffer && self.w_tokens.is_none() {
+                ::engine::wire::PageKind::WindowBuffer
+            } else {
+                ::engine::wire::PageKind::RsBuffer
+            };
+            self.pages.attach_vm(
+                std::sync::Arc::clone(&tracker),
+                crate::store::vm::VmKind::Page(kind),
+            );
+        }
+        if self.wpages.is_shared() {
+            self.wpages.attach_vm(
+                tracker,
+                crate::store::vm::VmKind::Page(::engine::wire::PageKind::WindowBuffer),
+            );
+        }
+    }
+
+    /// Whether a shard-autonomous `VmTracker` backs this store's device pools.
+    #[must_use]
+    pub fn is_vm_attached(&self) -> bool {
+        self.slots.vm_tracker().is_some()
+            || self.pages.vm_tracker().is_some()
+            || self.wpages.vm_tracker().is_some()
+    }
+
     /// The rows of `writes` a fire on `ws` buffers, `(rs, window)`: the
     /// rs list's and the window buffer's (CONTRACT-BC 19, 21). A store of
     /// recurrent layers alone buffers every row in its rs list; one of
