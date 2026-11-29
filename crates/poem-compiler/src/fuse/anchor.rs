@@ -90,6 +90,14 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
     let escapes = Escapes::of(trace);
     let count = u32::try_from(trace.nodes.len()).unwrap_or(u32::MAX);
     let mut taken = vec![false; trace.nodes.len()];
+    // Never walk into nodes already claimed by an earlier Cover.
+    for c in &trace.covers {
+        for j in c.span.start..c.span.end {
+            if let Some(slot) = taken.get_mut(j as usize) {
+                *slot = true;
+            }
+        }
+    }
     let mut out = Vec::new();
     for at in 0..count {
         if taken[at as usize] {

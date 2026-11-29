@@ -63,17 +63,61 @@ pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>)
         } else {
             Vec::new()
         };
+        let unconditional = is_unconditional_pack_rule(rule.kernel);
         let cost_us = crate::FamilyCosts::default().custom;
-        let _id = pack.push_binding_with_abi(
+        let _id = pack.push_binding_with_payload(
             rule.kernel,
             BindingAbi::capture_safe(),
             cost_us,
             layout_reqs,
             op_sig,
             forbids_aliasing,
+            unconditional,
+            None,
         );
     }
     pack
+}
+
+/// Built-in single-op / pure-math lowering covers that never dynamically
+/// decline at runtime, allowing [`poem_ir::cover::elided_values`] to elide
+/// their internal F32 math intermediates to 0 Arena bytes.
+#[must_use]
+pub fn is_unconditional_pack_rule(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "fused.rmsnorm"
+            | "fused.rmsnorm_gated"
+            | "fused.layernorm"
+            | "fused.norm_gate"
+            | "fused.res_blend"
+            | "fused.res_blend_rmsnorm"
+            | "fused.residual_add"
+            | "fused.glu"
+            | "fused.add_bias"
+            | "fused.gdn_gates"
+            | "fused.modulate"
+            | "fused.moe_bias_sum"
+            | "fused.moe_sigmoid_gate_add"
+            | "fused.relu2"
+            | "fused.softcap"
+            | "fused.clamp"
+            | "fused.standardize"
+            | "fused.snake"
+            | "fused.ple_gate"
+            | "fused.hadamard"
+            | "fused.gate_sigmoid_mul"
+            | "fused.hc_rmsnorm_f32"
+            | "fused.hc_gates"
+            | "fused.hc_collapse"
+            | "fused.hc_fold"
+            | "fused.hc_mix"
+            | "fused.hc_inject"
+            | "fused.hc_pre"
+            | "fused.hc_fold_pre"
+            | "fused.hc_gates_norm"
+            | "fused.hc_prenorm_project"
+    )
 }
 
 /// Topologically clusters `matched` into a strictly contiguous `Range<u32>` in
@@ -381,6 +425,22 @@ pub fn annotate_rules<'r>(
                                 .any(|cand| cand.binding == Binding::Pack(pack_binding.id))
                     });
                     if already_attached {
+                        at += 1;
+                        continue;
+                    }
+                    // If any node of `matched` is already claimed by an
+                    // existing `Unconditional` cover (such as a `SynthAnchored`
+                    // or `SynthRegion` cover), do not attach an overlapping or
+                    // wrapping rule over it.
+                    let covered_unconditionally = trace.covers.iter().any(|c| {
+                        matched
+                            .iter()
+                            .any(|&j| (j as u32) >= c.span.start && (j as u32) < c.span.end)
+                            && c.candidates
+                                .iter()
+                                .any(|cand| matches!(cand.guard, RealizeGuard::Unconditional))
+                    });
+                    if covered_unconditionally {
                         at += 1;
                         continue;
                     }

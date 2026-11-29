@@ -308,8 +308,38 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     } else {
         default_pack
     };
+    let (leaf_kernels, multi_kernels): (Vec<_>, Vec<_>) = kernels.into_iter().partition(|rule| {
+        matches!(
+            rule.kernel(),
+            "fused.rmsnorm"
+                | "fused.rmsnorm_gated"
+                | "fused.layernorm"
+                | "fused.norm_gate"
+                | "fused.res_blend"
+                | "fused.residual_add"
+                | "fused.glu"
+                | "fused.add_bias"
+                | "fused.modulate"
+                | "fused.moe_bias_sum"
+                | "fused.moe_sigmoid_gate_add"
+                | "fused.relu2"
+                | "fused.softcap"
+                | "fused.clamp"
+                | "fused.standardize"
+                | "fused.snake"
+                | "fused.ple_gate"
+                | "fused.hadamard"
+                | "fused.gate_sigmoid_mul"
+                | "fused.hc_rmsnorm_f32"
+                | "fused.hc_gates"
+                | "fused.hc_collapse"
+                | "fused.hc_fold"
+                | "fused.hc_mix"
+                | "fused.hc_inject"
+        )
+    });
     boot.trace = poem_compiler::fuse::cover::annotate_pack(boot.trace.clone(), &pack);
-    boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), kernels, &pack);
+    boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), multi_kernels, &pack);
     #[cfg(not(feature = "rocm"))]
     {
         let tuning = kernels_cuda::tuning::Tuning::of(&chip);
@@ -372,6 +402,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     } else {
         std::collections::BTreeMap::new()
     };
+    // Attach single-op M9 algebraic fallback covers AFTER synth_anchors and
+    // synth_regions so larger synthesized regions/epilogues claim them first
+    // while every remaining standalone op gets an Unconditional fast kernel
+    // with 0 B F32 intermediates.
+    if !leaf_kernels.is_empty() {
+        boot.trace =
+            poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), leaf_kernels, &pack);
+    }
     // The tables the weight cache streams by their rows keep their copy on
     // the pinned host tier: a row not cached is read from it in place. Told
     // of the trace as the load runs it: a table whose gather a rewrite

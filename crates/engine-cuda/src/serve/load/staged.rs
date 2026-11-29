@@ -45,10 +45,9 @@ impl Staged {
             .experts()
             .is_some_and(|tier| tier.plan().files());
         let held_copied = weights_held
-            && shell
-                .weights
-                .experts()
-                .is_some_and(|tier| !tier.plan().cached_experts().is_empty());
+            && shell.weights.experts().is_some_and(|tier| {
+                !tier.plan().cached_experts().is_empty() || !shell.pools.row_params().is_empty()
+            });
         if filed || held_copied {
             shell.preseat_weights(filed, held_copied)?;
         }
