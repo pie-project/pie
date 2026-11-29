@@ -2378,16 +2378,6 @@ impl Lane {
                         let groups = engine.taps().and_then(|taps| taps.groups());
                         Ok(serde_json::to_vec(&groups).unwrap_or_default())
                     }
-                    HostKvOp::WeightResidency(residency) => {
-                        serve(engine, Engine::weights, "weight_residency")
-                            .and_then(|weights| weights.set_residency(&residency))
-                            .map(|held| serde_json::to_vec(&held).unwrap_or_default())
-                            .map_err(Into::into)
-                    }
-                    HostKvOp::WeightUses => serve(engine, Engine::weights, "weight_uses")
-                        .and_then(|weights| weights.uses())
-                        .map(|uses| serde_json::to_vec(&uses).unwrap_or_default())
-                        .map_err(Into::into),
                     HostKvOp::BeamList(instance, beam) => {
                         serve(engine, Engine::programs, "beam_list")
                             .and_then(|programs| programs.beam_list(instance, beam))

@@ -473,7 +473,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             .iter()
             .any(|d| d.engine_backend.host_room().is_some()),
     );
-    let (memory_yield, stated) = crate::governor::yield_for(memory_yield, unified_memory, room);
+    let (_memory_yield, stated) = crate::governor::yield_for(memory_yield, unified_memory, room);
     tracing::info!("{stated}");
 
     // Each engine's readouts, a fire bound (`Engine::readout_facts`): a
@@ -695,9 +695,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             )
         })
         .collect();
-    // Each engine's weight shapes and the chunks they may take.
-    let chunk_facts: Vec<::engine::chunk::ChunkFacts> =
-        engine_configs.iter().map(|d| d.chunks.clone()).collect();
     let arena_disk_kept: Vec<Option<KeptDisk>> =
         engine_configs.iter().map(|d| d.disk_kept.clone()).collect();
     // Each engine's pools as chunks: the shared pool it states.
@@ -759,19 +756,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // Test builds: a slot the shared pool gives back is poisoned by its
-    // engine before the engine's next verb (`Pool::poison_queue`), so a
-    // fire that reads a cell its owner never wrote reads NaN.
-    #[cfg(feature = "test-slot-fill")]
-    for (engine, stores) in engine_configs.iter_mut().zip(&arena_stores) {
-        if let Some(shared) = &stores.shared {
-            let queue = ::engine::chunk::PoisonQueue::default();
-            shared.lock().unwrap().pool_mut().poison_into(queue.clone());
-            if let Some(pool) = engine.engine_backend.pool() {
-                pool.poison_queue(queue);
-            }
-        }
-    }
     // A shared pool's tiers are its host chunks and disk slots; today's
     // pools state theirs in pages.
     let kv_swap_capable = engine_configs.first().is_some_and(|d| {
@@ -892,20 +876,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let cover_skipped = engine_configs
         .iter()
         .all(|d| d.engine_backend.skips_measuring());
-    let readers: Vec<Option<::engine::HostRoom>> = engine_configs
-        .iter()
-        .map(|d| d.engine_backend.host_room())
-        .collect();
-    let host = readers
-        .iter()
-        .flatten()
-        .next()
-        .cloned()
-        .map(crate::governor::run::HostShare::new);
-    let mut rooms: Vec<Option<crate::governor::run::PoolRoom>> = readers
-        .iter()
-        .map(|reader| reader.as_ref().and(host.as_ref()).map(|host| host.pool()))
-        .collect();
     // Every engine's own measurements beside the cover's, said once the
     // load stands: "measured 0" where none was timed.
     let mut measured: Vec<String> = Vec::new();
@@ -1001,31 +971,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 
     // A planner for each engine: each holds its own kv pages, and a process
     // runs on one of them.
-    let mut shared_grows: Vec<crate::store::shared::SharedGrow> = Vec::new();
-    let mut governed = Vec::new();
     for engine in 0..engines.len().max(1) {
         // What the worker policy reads tier bytes at; a page of unknown size
         // leaves them unread.
         crate::policy::pressure::scale(engine, scales.get(engine).copied().unwrap_or_default());
-        let mut pool = crate::planner::RegistryPool::new(arena_model_idx, engine, kv_swap_capable);
-        let shared = arena_stores
-            .get(engine)
-            .and_then(|stores| stores.shared.clone());
-        let steered = match &shared {
-            Some(shared) => {
-                let grow =
-                    crate::store::shared::SharedGrow::new(arena_model_idx, engine, shared.clone());
-                shared_grows.push(grow.clone());
-                pool = pool.with_shared_grow(grow.clone());
-                shared_steered_pool(arena_model_idx, engine, chunk_facts.get(engine), grow)?
-            }
-            None => steered_pool(arena_model_idx, engine, chunk_facts.get(engine))?,
-        };
+        let pool = crate::planner::RegistryPool::new(arena_model_idx, engine, kv_swap_capable);
         crate::planner::init_planner(
             arena_model_idx,
             engine,
-            crate::planner::ResidencyPlanner::new(std::sync::Arc::new(pool))
-                .weight_shed(steered.shed_hook()),
+            crate::planner::ResidencyPlanner::new(std::sync::Arc::new(pool)),
         );
         if let Some(Some(tracker)) = vm_trackers.get(engine)
             && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
@@ -1034,7 +988,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 let _ = planner.preempt_for_pin_debt(debt);
             }));
         }
-        governed.push(steered);
     }
     // After the gates and the planner it orders exist.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1047,42 +1000,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
 
     let scheduler_shutdown = crate::scheduler::spawn(&engines, kv_page_size as u32).await?;
-    // Each engine takes the weight residency it starts with before the load
-    // returns, so before any fire is submitted: none reads from the host a
-    // row the cache holds. An engine that streams and refuses it fails the
-    // load: its fires would read every row from the host.
-    for (engine, steered) in governed.iter().enumerate() {
-        if let Err(error) = steered.boot().await {
-            scheduler_shutdown.shutdown().await.ok();
-            return Err(error.context(format!(
-                "engine {engine} refused the weight residency it starts with"
-            )));
-        }
-    }
-    for grow in &shared_grows {
-        grow.start();
-    }
-    // A yield that moves some pool needs the system's memory pressure: with
-    // none to read, the load is refused by name rather than yielding
-    // nothing. At yield 0, or where every pool is laid whole, nothing is
-    // read.
-    let moves = governed.iter().any(crate::governor::run::yield_applies);
-    let source = if moves {
-        crate::governor::source_for(memory_yield, || room.source())
-    } else {
-        Ok(None)
-    };
-    let source = match source {
-        Ok(source) => source,
-        Err(why) => {
-            scheduler_shutdown.shutdown().await.ok();
-            return Err(anyhow::anyhow!(why));
-        }
-    };
-    for (engine, steered) in governed.into_iter().enumerate() {
-        let room = rooms.get_mut(engine).and_then(Option::take);
-        crate::governor::run::start(steered, memory_yield, room, source.clone());
-    }
     let builtins = match builtins_ready.await {
         Ok(prepared) => prepared,
         Err(_) => Err(anyhow::anyhow!(
@@ -1471,57 +1388,6 @@ async fn prepare_builtins(names: Vec<&'static str>) -> Result<()> {
             .with_context(|| format!("the built-in program {name}"))?;
     }
     Ok(())
-}
-
-/// Engine `engine`'s governor target where its pools are pinned (they never
-/// change size), with its weight cache in front ([`boot_cache`]: held where
-/// the pool seats every weight, else streaming).
-///
-/// [`boot_cache`]: crate::store::weights::boot_cache
-fn steered_pool(
-    model: usize,
-    engine: usize,
-    facts: Option<&::engine::chunk::ChunkFacts>,
-) -> Result<crate::governor::steered::Shared<crate::governor::steered::Steered>> {
-    use crate::store::weights::{WeightFirst, boot_cache, port::EnginePort, slot_pool};
-    let none = ::engine::chunk::ChunkFacts::default();
-    let facts = facts.unwrap_or(&none);
-    let mut slots = slot_pool(facts);
-    let cache = boot_cache(engine, &facts.weights, 0, &mut slots)?;
-    let quiet = cache.shapes() == 0;
-    let pool = crate::governor::steered::EnginePool::new(model, engine, slots);
-    Ok(crate::governor::steered::Shared::new(WeightFirst::new(
-        pool,
-        cache,
-        EnginePort::new(engine, quiet),
-    )))
-}
-
-/// Engine `engine`'s governor target where its stores draw from a shared
-/// pool: `grow` moves the pool's segments, and the weight shapes take their
-/// slots from the same pool, after the state shapes.
-fn shared_steered_pool(
-    model: usize,
-    engine: usize,
-    facts: Option<&::engine::chunk::ChunkFacts>,
-    grow: crate::store::shared::SharedGrow,
-) -> Result<crate::governor::steered::Shared<crate::governor::steered::Steered>> {
-    use crate::store::weights::{WeightFirst, boot_cache, port::EnginePort};
-    let none = ::engine::chunk::ChunkFacts::default();
-    let facts = facts.unwrap_or(&none);
-    let cache = {
-        let mut shared = grow.shared().lock().unwrap();
-        let first = shared.weights_first();
-        boot_cache(engine, &facts.weights, first, shared.pool_mut())?
-    };
-    grow.hold_mapped();
-    let quiet = cache.shapes() == 0;
-    let pool = crate::governor::steered::EnginePool::shared(model, engine, grow);
-    Ok(crate::governor::steered::Shared::new(WeightFirst::new(
-        pool,
-        cache,
-        EnginePort::new(engine, quiet),
-    )))
 }
 
 fn verify_config(config: &Config) -> Result<()> {

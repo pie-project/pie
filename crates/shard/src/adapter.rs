@@ -231,13 +231,21 @@ impl EngineBackendAdapter {
                 sub!(programs_ref, "program_facts").facts(id)?
             })),
             ShardMutation::AdapterKey(b) => Ok(ApplyResult::OptU128(sub!(programs_ref, "adapter_key").adapter_key(&b)?)),
-            ShardMutation::FireFacts { program, extents } => Ok(ApplyResult::FireFacts(sub!(programs_ref, "fire_facts").fire_facts(program, &extents)?)),
+            ShardMutation::FireFacts { program, extents } => Ok(ApplyResult::FireFacts(if self.vm_pool.is_initialized() {
+                engine::FireFacts::default()
+            } else {
+                sub!(programs_ref, "fire_facts").fire_facts(program, &extents)?
+            })),
             ShardMutation::GuestState { program, extents, geometry } => Ok(ApplyResult::GuestState(if self.vm_pool.is_initialized() {
                 engine::GuestState::default()
             } else {
                 sub!(programs_ref, "guest_state").guest_state(program, &extents, geometry)?
             })),
-            ShardMutation::StandingAfter(b) => Ok(ApplyResult::U64(sub!(programs_ref, "standing_after").standing_after(&b)?)),
+            ShardMutation::StandingAfter(b) => Ok(ApplyResult::U64(if self.vm_pool.is_initialized() {
+                0
+            } else {
+                sub!(programs_ref, "standing_after").standing_after(&b)?
+            })),
             ShardMutation::RebindSlots(r) => { sub!(programs, "rebind_slots").rebind(r)?; Ok(ApplyResult::Unit) }
             ShardMutation::BindInstance(mut binding) => {
                 let guard = self.run_vm(|vm, eng, evs| vm.prepare_instance(eng, &mut binding, evs))?;

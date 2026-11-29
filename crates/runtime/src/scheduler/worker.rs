@@ -439,13 +439,6 @@ pub(crate) enum HostKvOp {
     WriteTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>, Vec<u8>),
     /// The engine's tap groups (`Taps::groups`), as JSON.
     TapGroups,
-    /// The weight cache's resident set (`WeightCache::set_residency`),
-    /// answered with the bytes the engine holds back once it took it, ahead
-    /// of every fire queued after it.
-    WeightResidency(::engine::chunk::WeightResidency),
-    /// The engine's weight use record since it last answered
-    /// (`WeightCache::uses`), as JSON.
-    WeightUses,
     /// A beam group's beam's page list (`Programs::beam_list`), little-endian
     /// u32s: behind every fire queued before it.
     BeamList(::engine::InstanceId, u32),

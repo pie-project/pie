@@ -10,7 +10,6 @@ pub mod shared;
 pub mod slots;
 pub mod vm;
 pub mod waiting;
-pub mod weights;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PipelineScopeId(u128);
