@@ -9,7 +9,7 @@ use kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
-use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RS, Slots, WINDOWS};
+use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
 use super::pool::Pool;
 use super::{
     Seats, Spill, TableSeat, compressed_rows, elem_bytes, elem_size, narrow, row_stride, split,
@@ -1320,6 +1320,14 @@ impl Pools {
         self.slot_offset(WINDOWS[k.min(MAX_WINDOWS - 1)], slot)
     }
 
+    /// Checks the backing chunks of a snapshot's ring.
+    pub(crate) fn admit_ring_pieces(&self, pieces: &[u32]) -> Result<()> {
+        let ring = self.shape(RING)?;
+        pieces
+            .iter()
+            .try_for_each(|&piece| self.pool.admit(self.place(ring, piece)?.0))
+    }
+
     /// Where window slot `index` of physical chunk `chunk` lies (a page the
     /// range's own-row chunks hold, no slot ref of its own), and its page id.
     pub fn window_slot_at(&self, k: usize, chunk: u32, index: u32) -> Result<(u64, u32)> {
@@ -1434,8 +1442,8 @@ impl Pools {
     }
 
     /// A lane's record as kernels address it, one physical id a piece:
-    /// `refs` (slot refs of the fixed shape, a piece each), or a lone ref of
-    /// a one-piece record, or seat `seat`'s record.
+    /// `refs` (slot refs of the fixed shape, a piece each), or seat
+    /// `seat`'s record.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
@@ -1461,26 +1469,6 @@ impl Pools {
                     .collect()
             }
         }
-    }
-
-    /// The physical fixed slot a one-piece record's slot ref (or, seated,
-    /// its seat) names.
-    pub fn state_slot(&self, id: u32, seated: bool) -> Result<u32> {
-        if !self.has_state() {
-            return Ok(id);
-        }
-        if seated {
-            return Ok(self.record(None, id)?[0]);
-        }
-        if self.layout.pieces != 1 {
-            return Err(Fault::Unbound {
-                what: format!(
-                    "a record named by one slot ref, where this pool's records are {} pieces",
-                    self.layout.pieces
-                ),
-            });
-        }
-        self.physical(FIXED, id)
     }
 
     #[must_use]

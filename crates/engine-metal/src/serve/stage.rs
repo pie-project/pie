@@ -89,7 +89,8 @@ impl Shell {
         let end = have + rows;
         let held = u64::from(fold.base) + buffer.len() as u64 * u64::from(page);
         // The fire's own rows past the buffer: their ring rows, or own pages.
-        let direct = crate::store::windowed::direct_allowed(shared, rows, ring_rows, window);
+        let direct = seated.rs_snapshots.is_empty()
+            && crate::store::windowed::direct_allowed(shared, rows, ring_rows, window);
         // Rows of the fire no buffer slot holds: below the buffer's base (the
         // rows it folds itself) or past its last slot.
         let outside = have < fold.base || u64::from(end) > held;
@@ -180,6 +181,44 @@ impl Shell {
         }
         if !fills.is_empty() {
             self.window_fills.push((k, fills));
+        }
+        for snap in seated.rs_snapshots {
+            let physical = self.pools.ring().expect("windowed pages have a ring");
+            let pieces = snap
+                .fixed
+                .iter()
+                .find(|(id, _)| *id == crate::store::layout::RING)
+                .map(|(_, pieces)| pieces.as_slice())
+                .unwrap_or_default();
+            if pieces.len() != physical.pieces as usize {
+                return Err(refuse(format!(
+                    "a snapshot names {} ring pieces, and a record has {}",
+                    pieces.len(),
+                    physical.pieces
+                )));
+            }
+            self.pools.admit_ring_pieces(pieces)?;
+            let target = (0..r)
+                .map(|j| {
+                    let slot = pieces[(j / per_chunk) as usize] * per_chunk + j % per_chunk;
+                    self.pools.window_slot_offset(k, slot)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let first = r + b + o;
+            let destination: Vec<u32> = (first..first + r).collect();
+            let copies = by_index
+                .snapshot_copies(have + snap.row, &destination)?
+                .into_iter()
+                .map(|(src, dst, in_page, rows)| {
+                    (
+                        bytes[src as usize],
+                        target[(dst - first) as usize],
+                        in_page,
+                        rows,
+                    )
+                })
+                .collect();
+            self.window_snapshots.push((k, copies));
         }
         // A device-counted fold reads its count from the lane's `fold` port,
         // as the recurrent state's does, bounded by the rows the lane holds.
@@ -880,6 +919,7 @@ impl Shell {
         }
         self.window_fills.clear();
         self.window_folds.clear();
+        self.window_snapshots.clear();
         let window_tables: Vec<Vec<Vec<u32>>> = vec![Vec::with_capacity(lanes.len()); window_lists];
         let tokens: Vec<i32> = Vec::with_capacity(rows as usize);
         // Token rows copied from a cell on the device before the forward:
@@ -2894,6 +2934,26 @@ impl Shell {
             engine::fire::RsReset::Fresh => true,
             engine::fire::RsReset::Held => false,
         };
+        const MAX: usize = kernels_metal::ssm::RS_SNAPSHOTS as usize;
+        let snaps = seated.rs_snapshots;
+        if snaps.len() > MAX
+            || (!snaps.is_empty() && row.rows as usize != lane.tokens.len())
+            || snaps
+                .iter()
+                .any(|snap| snap.row == 0 || snap.row >= row.rows)
+        {
+            return Err(Fault::program(
+                "serve::rs",
+                format!(
+                    "lane {source} snapshots its recurrent state at rows {:?} and runs \
+                         {} of its {} rows in this fire; a fire lands at most {MAX} \
+                         interior rows of a lane it runs whole",
+                    snaps.iter().map(|snap| snap.row).collect::<Vec<_>>(),
+                    row.rows,
+                    lane.tokens.len()
+                ),
+            ));
+        }
         let record = self.record_of(seated)?;
         for (k, lists) in window_tables.iter_mut().enumerate() {
             lists.push(if seated.kv_less {
@@ -2908,6 +2968,12 @@ impl Shell {
                         .to_string(),
                 ));
             } else if let Some(fold) = seated.window {
+                // `own_row_chunks` reserves own-row pages for one snapshotting
+                // lane: the runtime fires a snapshotting lane alone.
+                debug_assert!(
+                    seated.rs_snapshots.is_empty() || lanes.len() == 1,
+                    "a snapshotting fire seats one lane"
+                );
                 let port_fold = ports.as_ref().and_then(engine::ports::LanePorts::fold);
                 self.windowed_pages(k, seated, fold, port_fold, have, row.rows)?
             } else if seated.ring.is_some() {
@@ -3053,26 +3119,6 @@ impl Shell {
         // This lane's index: its seat was pushed above.
         let at_lane = seats.len() as i32 - 1;
         {
-            const MAX: usize = kernels_metal::ssm::RS_SNAPSHOTS as usize;
-            let snaps = seated.rs_snapshots;
-            if snaps.len() > MAX
-                || (!snaps.is_empty() && row.rows as usize != lane.tokens.len())
-                || snaps
-                    .iter()
-                    .any(|snap| snap.row == 0 || snap.row >= row.rows)
-            {
-                return Err(Fault::program(
-                    "serve::rs",
-                    format!(
-                        "lane {source} snapshots its recurrent state at rows {:?} and runs \
-                         {} of its {} rows in this fire; a fire lands at most {MAX} \
-                         interior rows of a lane it runs whole",
-                        snaps.iter().map(|snap| snap.row).collect::<Vec<_>>(),
-                        row.rows,
-                        lane.tokens.len()
-                    ),
-                ));
-            }
             if !snaps.is_empty() && snap_bands.is_empty() {
                 *snap_bands = widths
                     .iter()
@@ -3082,18 +3128,15 @@ impl Shell {
             // Lane 0 leaves the tables empty above, so emptiness cannot
             // stand for "no lane has snapshots".
             if !snaps.is_empty() || !snap_bands.is_empty() {
-                // Each snapshot's record, a physical id a piece
-                // (`RsSnapshot::pieces`, its slot the first; a seat's
-                // record where the lane is seat-addressed).
                 let mut records = Vec::with_capacity(snaps.len());
                 for snap in snaps {
-                    let record = if !seated.refs {
-                        self.pools.record(None, snap.slot)?
-                    } else if snap.pieces.is_empty() {
-                        vec![self.pools.state_slot(snap.slot, false)?]
-                    } else {
-                        self.pools.record(Some(&snap.pieces), lane.slot)?
-                    };
+                    let fixed = snap
+                        .fixed
+                        .iter()
+                        .find(|(id, _)| *id == crate::store::layout::FIXED)
+                        .map(|(_, refs)| refs.as_slice())
+                        .unwrap_or_default();
+                    let record = self.pools.record(Some(fixed), lane.slot)?;
                     *snap_slots = record
                         .iter()
                         .map(|&id| id.saturating_add(1))
