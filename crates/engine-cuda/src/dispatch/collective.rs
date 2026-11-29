@@ -1,4 +1,3 @@
-use comm::GpuTransport as _;
 use kernels_cuda::collective::{self, Landing, Tokens};
 use kernels_cuda::{Error, Tensor};
 use poem_exec::{DispatchCollective, KernelError};

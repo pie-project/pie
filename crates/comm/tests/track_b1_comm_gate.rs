@@ -110,10 +110,9 @@ fn exercise_collectives(addr: &TransportAddr, comm: CommId, world: u32, secret: 
 fn track_b1_uds_shm_host_collectives_and_0600_mode() {
     let dir = temp_dir("uds_shm");
     let sock = dir.join("comm.sock");
-    let shm = dir.join("shm");
     let comm = CommId(0);
     let policy = HandshakePolicy::open_loopback(comm, 4);
-    let coord = HostCoordinator::bind_uds(&sock, Some(shm.clone()), policy, None).unwrap();
+    let coord = HostCoordinator::bind_uds(&sock, policy, None).unwrap();
 
     // Verify 0600 owner-only socket permissions.
     let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
@@ -224,7 +223,7 @@ fn track_b1_ep_rendezvous_straggler_demotion_zero_step_splitting() {
         straggler_grace_us: 25_000, // 25 ms bounded grace window
     };
     let policy = HandshakePolicy::open_loopback(comm, 4);
-    let coord = HostCoordinator::bind_uds(&sock, None, policy, Some(ep_cfg)).unwrap();
+    let coord = HostCoordinator::bind_uds(&sock, policy, Some(ep_cfg)).unwrap();
 
     // Connect all 4 ranks and announce all 4 as busy.
     let clients: Vec<HostClient> = (0..4)
@@ -302,10 +301,7 @@ fn track_b1_ep_rendezvous_straggler_demotion_zero_step_splitting() {
 #[test]
 fn track_b1_child_helper_entry() {
     if let Ok(sock) = std::env::var("PIE_B1_KILL_PEER_SOCK") {
-        let addr = TransportAddr::Uds {
-            socket_path: PathBuf::from(sock),
-            shm_dir: None,
-        };
+        let addr = TransportAddr::Uds(PathBuf::from(sock));
         let comm = CommId(9);
         let client = HostClient::connect(&addr, CommHandshake::new(comm, 1, 2)).unwrap();
         // Complete barrier #1 so parent knows child is live in the collective,
@@ -332,9 +328,7 @@ fn track_b1_killed_peer_and_abort_watchdog_recovery() {
     let dir = temp_dir("killed_peer");
     let sock = dir.join("kill.sock");
     let comm = CommId(9);
-    let coord =
-        HostCoordinator::bind_uds(&sock, None, HandshakePolicy::open_loopback(comm, 2), None)
-            .unwrap();
+    let coord = HostCoordinator::bind_uds(&sock, HandshakePolicy::open_loopback(comm, 2), None).unwrap();
 
     let mut child = Command::new(&exe)
         .arg("--exact")

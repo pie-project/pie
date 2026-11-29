@@ -260,11 +260,9 @@ fn single_gpu_cuda_tp2_uds_shm_teacher_forced_logits_gate() {
     // 2. 2-rank CUDA `TP=2` sharing `cuda:0` via UDS+SHM `HostCoordinator` (`CommId::DEFAULT_TP`).
     let token = "single-gpu-tp2-uds-shm-logits-secret".to_string();
     let sock_path = tmp.path().join("tp.sock");
-    let shm_dir = tmp.path().join("shm");
     let policy = HandshakePolicy::open_loopback(CommId::DEFAULT_TP, 2)
         .with_shared_secret("shard-auth", token.clone());
-    let tp_coord =
-        HostCoordinator::bind_uds(&sock_path, Some(shm_dir), policy, None).expect("bind UDS+SHM");
+    let tp_coord = HostCoordinator::bind_uds(&sock_path, policy, None).expect("bind UDS");
     let tp_addr = comm::format_transport_addr(tp_coord.addr());
 
     let base_req = load_req(&cuda_zt, DEPLOYMENT_TP2);

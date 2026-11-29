@@ -474,14 +474,8 @@ impl MeshComm {
                 }
                 #[cfg(unix)]
                 comm::CommTransportKind::Shm => {
-                    let (sock, shm) = match addr_str.split_once('|') {
-                        Some((s, d)) => (PathBuf::from(s), Some(PathBuf::from(d))),
-                        None => (PathBuf::from(addr_str), None),
-                    };
-                    comm::TransportAddr::Uds {
-                        socket_path: sock,
-                        shm_dir: shm,
-                    }
+                    let sock = addr_str.split_once('|').map_or(addr_str, |(s, _)| s);
+                    comm::TransportAddr::Uds(PathBuf::from(sock))
                 }
                 other => {
                     return Err(format!(

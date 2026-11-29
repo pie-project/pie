@@ -1533,9 +1533,8 @@ pub(crate) fn create_gpu_tp_shard_group(
                     .map_or(0, |d| d.as_nanos())
             ));
             let sock_path = base_dir.join("tp.sock");
-            let shm_dir = base_dir.join("shm");
-            let coord = HostCoordinator::bind_uds(&sock_path, Some(shm_dir), policy, None)
-                .map_err(|e| anyhow!("bind GPU TP UDS+SHM comm coordinator: {e}"))?;
+            let coord = HostCoordinator::bind_uds(&sock_path, policy, None)
+                .map_err(|e| anyhow!("bind GPU TP UDS comm coordinator: {e}"))?;
             let addr_str = comm::format_transport_addr(coord.addr());
             (coord, CommTransportKind::Shm, addr_str)
         }
