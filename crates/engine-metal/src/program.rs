@@ -2341,6 +2341,178 @@ mod tests {
         );
     }
 
+    #[test]
+    fn greedy_verifiers_bind_below_the_nine_chunk_limit() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_compiler::plan::compile_bound_with;
+        use eta_dsl::prelude::*;
+        use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
+
+        const VOCAB: u32 = 248_320;
+        const CHUNK: u64 = 7_347_200;
+        const SEGMENT: u32 = 9;
+        let Ok(context) = Context::bind() else {
+            eprintln!("no device: skipping");
+            return;
+        };
+        let pools =
+            Pools::guests_over(&context, CHUNK, 3 * SEGMENT, SEGMENT).expect("a Studio-sized pool");
+        let control = Pools::guests_over(&context, CHUNK, 2 * 24, 24)
+            .expect("a pool that can count either run");
+        let mut plane = Plane::new();
+        let backend = Backend::parse("metal").expect("the Metal codegen");
+        let mut runs = Vec::new();
+        for read in [8, 24] {
+            plane.set_flight(1, 1, read);
+            let outputs = vec![vec![OutputDecl {
+                name: "logits".into(),
+                axis: Axis::Row,
+                width: VOCAB,
+                dtype: dtype::f32,
+                layers: 0,
+                readout: true,
+            }]];
+            let positions: Vec<_> = (0..read).collect();
+            let ports = [
+                (
+                    Port::EmbedTokens,
+                    Channel::seeded([read], dtype::i32),
+                    vec![1; read as usize],
+                ),
+                (
+                    Port::EmbedIndptr,
+                    Channel::seeded([2], dtype::u32),
+                    vec![0, read],
+                ),
+                (
+                    Port::Slots,
+                    Channel::seeded([read], dtype::u32),
+                    positions.clone(),
+                ),
+                (
+                    Port::Readout,
+                    Channel::seeded([read], dtype::u32),
+                    positions,
+                ),
+                (Port::Fold, Channel::seeded([1], dtype::u32), vec![0]),
+            ];
+            let out = Channel::new([read], dtype::i32);
+            let mut builder = Builder::new(VOCAB, 256);
+            builder.outputs(outputs.clone());
+            for (port, channel, _) in &ports {
+                builder.bind_port(*port, channel);
+            }
+            // Etude's temperature-zero verify epilogue.
+            builder.stage(Stage::Epilogue, || {
+                out.put(reshape(
+                    reduce_argmax(intrinsics::output(0, "logits")),
+                    [read],
+                ));
+            });
+            let trace = builder.build().expect("the verifier traces");
+            let seeds = ports
+                .iter()
+                .map(|(_, channel, seed)| {
+                    let id = trace
+                        .channel_order()
+                        .iter()
+                        .position(|&gid| gid == channel.gid())
+                        .expect("the seed channel is in the trace");
+                    (
+                        id as u32,
+                        seed.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let bound = eta_ir::validate::bind(
+                trace.container().clone(),
+                outputs,
+                EngineCaps {
+                    lora: true,
+                    attn_page_mask: true,
+                },
+            )
+            .expect("the verifier validates");
+            let stages = compile_bound_with(&bound, backend.library_forms());
+            let program = plane
+                .register(
+                    &context,
+                    &ProgramRegistration {
+                        program_hash: bound.hash,
+                        emitted_kernels: emit_program(backend, &stages, &bound),
+                        emitter_version: backend.emitter_version(),
+                        launch: eta_compiler::codegen::launch::build(&bound, &stages),
+                        ..Default::default()
+                    },
+                )
+                .expect("the verifier registers");
+            let extents = Extents {
+                sampled_rows: read,
+                ..Extents::default()
+            };
+            let measured = plane
+                .guest_state(&control, program, &extents)
+                .expect("the control counts the run");
+            eprintln!(
+                "{read} readouts: {} chunks ({} scratch bytes)",
+                measured.run, measured.scratch
+            );
+            runs.push((
+                program,
+                extents,
+                seeds,
+                bound.container.channels.len(),
+                measured.run,
+            ));
+        }
+        let counts: Vec<_> = runs.iter().map(|run| run.4).collect();
+        for (program, extents, seeds, channels, _) in runs {
+            let state = plane
+                .guest_state(&pools, program, &extents)
+                .expect("the verifier fits nine chunks");
+            let facts = plane.facts(program, &pools).expect("the verifier's facts");
+            let ids: Vec<_> = (1..=channels as u64).map(ChannelId).collect();
+            let (instance, rings) = slots_for(&pools, &facts, 0);
+            let place = |first, bytes| {
+                if bytes == 0 {
+                    engine::ScratchPlace::None
+                } else {
+                    assert!(bytes <= u64::from(state.run) * CHUNK);
+                    engine::ScratchPlace::Chunks {
+                        run: state.run,
+                        pieces: vec![first],
+                    }
+                }
+            };
+            let instance = plane
+                .bind(
+                    &context,
+                    program,
+                    &seeds,
+                    extents,
+                    GeometryClass::Host,
+                    PortMask::NONE,
+                    &ids,
+                    session::Pooled {
+                        pools: &pools,
+                        instance: &instance,
+                        rings: &rings,
+                    },
+                    &place(SEGMENT, state.instance_bytes()),
+                    &place(2 * SEGMENT, state.per_pair),
+                    0,
+                )
+                .expect("the verifier binds");
+            plane
+                .close_instance(instance)
+                .expect("the slots can be reused");
+        }
+        assert!(
+            counts.iter().all(|&run| run <= 5),
+            "verifier chunk counts: {counts:?}"
+        );
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,
