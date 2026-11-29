@@ -54,13 +54,13 @@ fn record_alias(path: &str, canonical: &str) {
         return;
     }
     ALIASES.with(|a| {
-        if let Some(log) = a.borrow_mut().as_mut() {
-            if !log.iter().any(|entry| entry.path == path && entry.canonical == canonical) {
-                log.push(AliasOf {
-                    path: path.to_string(),
-                    canonical: canonical.to_string(),
-                });
-            }
+        if let Some(log) = a.borrow_mut().as_mut()
+            && !log.iter().any(|entry| entry.path == path && entry.canonical == canonical)
+        {
+            log.push(AliasOf {
+                path: path.to_string(),
+                canonical: canonical.to_string(),
+            });
         }
     });
 }
