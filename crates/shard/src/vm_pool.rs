@@ -82,11 +82,14 @@ impl TierPool {
         for (&chunk, open) in &mut self.open {
             if open.shape == shape && let Some(slot) = open.alloc_one(chunk) { return Some(slot); }
         }
-        let chunk = self.free_chunks.pop_first()?;
+        let chunk = self.free_chunks.pop_last()?;
         let mut open = OpenChunk::new(shape, slots_per_chunk);
         let slot = open.alloc_one(chunk)?;
         self.open.insert(chunk, open);
         Some(slot)
+    }
+    fn reserve_external_chunk(&mut self, chunk: u32) {
+        self.free_chunks.remove(&chunk);
     }
     fn free_slot(&mut self, slots_per_chunk: u32, slot_ref: u32) {
         let chunk = slot_ref / slots_per_chunk.max(1);
@@ -422,7 +425,7 @@ impl VmPool {
     #[must_use]
     pub fn logical_chunk_facts(&self) -> ChunkFacts {
         if !self.initialized { return self.facts.clone(); }
-        let total_chunks = self.state_chunks_capacity().max(1).saturating_add(1);
+        let total_chunks = self.kv_chunks_capacity().max(1).saturating_add(1);
         ChunkFacts {
             chunk_bytes: self.facts.chunk_bytes.max(1),
             total_chunks,
@@ -439,8 +442,8 @@ impl VmPool {
             outside_bytes: self.facts.outside_bytes,
             span_backed_on_demand: false,
             act_span_chunks: None,
-            host_chunks: 0,
-            disk_chunks: 0,
+            host_chunks: self.facts.host_chunks,
+            disk_chunks: self.facts.disk_chunks,
             disk_persistent: false,
             disk_kept: false,
             record_bytes: self.facts.record_bytes,
@@ -457,6 +460,33 @@ impl VmPool {
     fn committed_phys_limit(&self) -> u32 { self.committed_segments.saturating_mul(self.segment_chunks).min(self.state_phys_limit()) }
     fn state_chunks_capacity(&self) -> u32 { self.state_phys_limit().saturating_sub(self.reserved_chunks.len() as u32) }
 
+    /// Physical chunks reserved for shard-managed guest state (`Instance`, `Channel`,
+    /// `Adapter`, scratch/pair) so runtime's logical KV pool cannot exhaust the pool
+    /// out from under concurrent guest binds: one chunk per present guest role.
+    fn guest_reserve_chunks(&self) -> u32 {
+        let roles = u32::from(self.instance_shape.is_some())
+            + u32::from(self.channel_shape.is_some())
+            + u32::from(self.adapter_shape.is_some());
+        if roles == 0 { return 0; }
+        let cap = self.state_chunks_capacity();
+        roles.min(cap.saturating_sub(1))
+    }
+
+    fn is_state_shape(&self, id: ShapeId) -> bool {
+        Some(id) == self.kv_shape.map(|s| s.id)
+            || Some(id) == self.rs_buf_shape.map(|s| s.id)
+            || Some(id) == self.win_buf_shape.map(|s| s.id)
+            || self.record_shapes.iter().any(|m| m.id == id)
+    }
+
+    fn guest_chunks_used(&self) -> u32 {
+        self.open_chunks.values().filter(|c| !self.is_state_shape(c.shape)).count() as u32
+    }
+
+    fn kv_chunks_capacity(&self) -> u32 {
+        self.state_chunks_capacity().saturating_sub(self.guest_chunks_used().max(self.guest_reserve_chunks()))
+    }
+
     fn shape_for_kind(&self, kind: PageKind) -> Result<ShapeMeta> {
         match kind { PageKind::Kv => self.kv_shape, PageKind::RsBuffer => self.rs_buf_shape, PageKind::WindowBuffer => self.win_buf_shape }
             .ok_or_else(|| Error::Invalid(format!("VmPool has no shape for PageKind::{kind:?}")))
@@ -469,7 +499,7 @@ impl VmPool {
 
     #[must_use]
     pub fn target_kv_capacity_pages(&self) -> u32 {
-        self.kv_shape.map_or(0, |kv| u32::try_from(u64::from(self.state_chunks_capacity()).saturating_mul(u64::from(kv.slots_per_chunk))).unwrap_or(u32::MAX))
+        self.kv_shape.map_or(0, |kv| u32::try_from(u64::from(self.kv_chunks_capacity()).saturating_mul(u64::from(kv.slots_per_chunk))).unwrap_or(u32::MAX))
     }
 
     #[must_use]
@@ -1364,27 +1394,61 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn translate_slot_copy(&self, copy: &mut SlotCopy) -> Result<()> {
+    fn slots_per_chunk_for_shape(&self, shape: ShapeId) -> u32 {
+        if let Some(m) = self.kv_shape && m.id == shape { return m.slots_per_chunk.max(1); }
+        if let Some(m) = self.rs_buf_shape && m.id == shape { return m.slots_per_chunk.max(1); }
+        if let Some(m) = self.win_buf_shape && m.id == shape { return m.slots_per_chunk.max(1); }
+        if let Some(m) = self.record_shapes.iter().find(|m| m.id == shape) { return m.slots_per_chunk.max(1); }
+        1
+    }
+
+    fn translate_dev_slot(&self, shape: ShapeId, lid: u32) -> Result<u32> {
+        if Some(shape) == self.kv_shape.map(|s| s.id) {
+            return self.translate_page(PageKind::Kv, lid);
+        }
+        if Some(shape) == self.rs_buf_shape.map(|s| s.id) {
+            return self.translate_page(PageKind::RsBuffer, lid);
+        }
+        if Some(shape) == self.win_buf_shape.map(|s| s.id) {
+            return self.translate_page(PageKind::WindowBuffer, lid);
+        }
+        if self.record_shapes.iter().any(|m| m.id == shape) {
+            let pieces = match self.records.get(&lid) {
+                Some(RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. }) => pieces,
+                Some(RecordState::Swapped { .. }) => {
+                    return Err(Error::Invalid(format!("SlotCopy referenced swapped record {lid}")));
+                }
+                None => {
+                    return Err(Error::Invalid(format!("SlotCopy referenced unallocated record {lid}")));
+                }
+            };
+            return pieces
+                .iter()
+                .find(|(sid, _)| *sid == shape)
+                .and_then(|(_, refs)| refs.first().copied())
+                .ok_or_else(|| Error::Invalid(format!("SlotCopy record {lid} missing shape {shape:?}")));
+        }
+        Ok(lid)
+    }
+
+    pub fn translate_slot_copy(&mut self, copy: &mut SlotCopy) -> Result<()> {
         if !self.is_initialized() { return Ok(()); }
-        let kind = if Some(copy.shape) == self.kv_shape.map(|s| s.id) {
-            Some(PageKind::Kv)
-        } else if Some(copy.shape) == self.rs_buf_shape.map(|s| s.id) {
-            Some(PageKind::RsBuffer)
-        } else if Some(copy.shape) == self.win_buf_shape.map(|s| s.id) {
-            Some(PageKind::WindowBuffer)
-        } else {
-            None
-        };
-        let Some(kind) = kind else { return Ok(()); };
         let src_dev = matches!(copy.src, MemoryDomain::Device { .. });
         let dst_dev = matches!(copy.dst, MemoryDomain::Device { .. });
+        let spc = self.slots_per_chunk_for_shape(copy.shape);
         for (s, d) in &mut copy.slots {
-            if src_dev { *s = self.translate_page(kind, *s)?; }
-            if dst_dev { *d = self.translate_page(kind, *d)?; }
+            if src_dev { *s = self.translate_dev_slot(copy.shape, *s)?; }
+            if dst_dev {
+                *d = self.translate_dev_slot(copy.shape, *d)?;
+            } else if copy.dst == MemoryDomain::HostPinned {
+                self.host_tier.reserve_external_chunk(*d / spc);
+            } else if copy.dst == MemoryDomain::LocalDisk {
+                self.disk_tier.reserve_external_chunk(*d / spc);
+            }
         }
         for r in &mut copy.runs {
-            if src_dev { r.src = self.translate_page(kind, r.src)?; }
-            if dst_dev { r.dst = self.translate_page(kind, r.dst)?; }
+            if src_dev { r.src = self.translate_dev_slot(copy.shape, r.src)?; }
+            if dst_dev { r.dst = self.translate_dev_slot(copy.shape, r.dst)?; }
         }
         Ok(())
     }
@@ -1794,5 +1858,33 @@ mod tests {
 
         let rev = pool.reverse_translate_kv_pages(vec![p200, p100, 9999]);
         assert_eq!(rev, vec![200, 100, 9999]);
+    }
+
+    #[test]
+    fn logical_chunk_facts_reserves_guest_chunks_and_exposes_swap_tiers() {
+        let mk = |id, kind, role| SlotShape { id: ShapeId(id), kind, slot_bytes: 512, slots_per_chunk: 2, sets_per_working_set: 1, rows: Vec::new(), pinned: None, role };
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 18, // 1 null + 17 state
+            segment_chunks: 18,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            reserved: vec![ReservedRun { what: Reserved::Null, first: 0, chunks: 1 }],
+            shapes: vec![
+                mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::State),
+                mk(1, SlotKind::Fixed { pieces: 1 }, SlotRole::Instance),
+                mk(2, SlotKind::Fixed { pieces: 1 }, SlotRole::Channel),
+            ],
+            host_chunks: 64,
+            disk_chunks: 128,
+            ..ChunkFacts::default()
+        };
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        let logical = pool.logical_chunk_facts();
+        // 17 state chunks minus 2 guest role chunks (Instance + Channel) = 15 KV chunks + 1 null = 16.
+        assert_eq!(logical.total_chunks, 16);
+        assert_eq!(logical.host_chunks, 64);
+        assert_eq!(logical.disk_chunks, 128);
+        assert_eq!(pool.target_kv_capacity_pages(), 30);
     }
 }

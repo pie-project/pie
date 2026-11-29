@@ -216,7 +216,10 @@ fn run_vm_shard_check(
         .expect("wgpu shard vm load");
     assert!(shard.vm_memory().is_some(), "wgpu VM shard exposes VmMemory");
     assert!(shard.pool().is_none(), "wgpu VM shard hides raw Pool");
-    assert!(shard.tiers().is_none(), "wgpu VM shard hides raw Tiers");
+    assert!(
+        shard.tiers().is_some(),
+        "wgpu VM shard exposes VM-translated Tiers for CoW and swap copies"
+    );
 
     let kv_shape = loaded
         .caps

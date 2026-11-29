@@ -201,7 +201,10 @@ fn run_vm_suite(
         "VM-managed shard exposes VmMemory"
     );
     assert!(shard.pool().is_none(), "VM-managed shard hides raw Pool");
-    assert!(shard.tiers().is_none(), "VM-managed shard hides raw Tiers");
+    assert!(
+        shard.tiers().is_some(),
+        "VM-managed shard exposes VM-translated Tiers for CoW and swap copies"
+    );
 
     let kv_shape = loaded
         .caps
@@ -567,7 +570,10 @@ fn cuda_shard_group_publishes_shard_layout_and_plans_reshard() {
     let reshard = state::reshard::plan(&[src_layout], &[dst0, dst1])
         .expect("state::reshard::plan from live CUDA ShardLayout");
     assert_eq!(reshard.ops.len(), 2);
-    assert!(reshard.is_one_to_one_direct());
+    assert!(
+        !reshard.is_one_to_one_direct(),
+        "TP=1 -> TP=2 head-split must not report is_one_to_one_direct"
+    );
 
     // 3. Allocate + Pin logical pages via ShardGroup and fire a wave on the live GPU!
     let kv_shape = facts
