@@ -7,14 +7,16 @@
 //! `dense_gemv_t_rows2/4/8`, included).
 
 use engine::fire::{FoldLen, Lineage, RsVerb};
-use engine_metal::serve::Seated;
+use engine::frame::Shell as FrameShell;
+use engine::{StepShapes, Treatment};
+use engine_metal::serve::{Seated, StepView};
 use engine_metal::{Lane, Shell};
 use poem::{
     BlockDrafter, Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Value, Weight, ops,
 };
 
 use super::a_scattered_pool_serves_the_same_logits::{
-    Load, fixture_from, fixture_of, load_with, word,
+    Fixture, Load, fixture_from, fixture_of, load_with, word,
 };
 
 #[test]
@@ -104,13 +106,7 @@ impl ForwardHybrid for BlockConv {
     }
 }
 
-#[test]
-fn a_load_walks_the_guest_block_draft() {
-    let _device = crate::device_alone();
-    if !engine_metal::device::present() {
-        eprintln!("skipping: no Metal device");
-        return;
-    }
+fn block_conv_load() -> (Fixture, Shell) {
     let trace = poem::trace_hybrid("block-conv", &BlockConv, Platform::Metal);
     let fixture = fixture_from(trace, "block-conv");
     let mut shell = Load {
@@ -122,6 +118,82 @@ fn a_load_walks_the_guest_block_draft() {
     .boot(&fixture)
     .expect("the miniature loads");
     shell.raise_whole().expect("the widest rung");
+    (fixture, shell)
+}
+
+#[test]
+fn adjacent_held_buffer_forms_leave_no_live_recurrent_cursor() {
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, mut shell) = block_conv_load();
+    let mut shape = shell
+        .step_shapes()
+        .shapes
+        .into_iter()
+        .find(|shape| shape.treatment == Treatment::Buffers && shape.rung >= 2)
+        .expect("a buffered rung can replay a row");
+    shape.rows = engine::shapes::Span { lo: 1, hi: 1 };
+    shape.readout_rows = shape.rows;
+    let steps = StepShapes {
+        shapes: vec![shape],
+    };
+    let (fires, _) = shell
+        .warm_pipelines_over(&steps)
+        .expect("both buffered forms warm");
+    assert_eq!(
+        fires, 4,
+        "two forms at each buffered verb, including consecutive Host(1) fires"
+    );
+
+    // Prepare a live replay against the record used by the dry walk. Its
+    // first row is at 1 and it declares folded=0. A cursor inherited from
+    // the two dry folds would say folded=2 and refuse this seat.
+    let layout = shell.pool_layout();
+    let chunk = 1 + layout.tables;
+    let record = vec![layout.fixed.expect("a record").per_chunk * chunk; layout.pieces as usize];
+    let rs = RsVerb::Buffer {
+        pages: vec![layout.rs.expect("a recurrent buffer").per_chunk * (chunk + 1)],
+        base: 0,
+        folded: 0,
+        fold: FoldLen::Host(1),
+        lineage: Lineage::Set,
+    };
+    shell
+        .commit_segments((chunk + 2).div_ceil(layout.segment_chunks))
+        .expect("the test's refs are resident");
+    let lane = [Seated {
+        held: Some(1),
+        refs: true,
+        record: Some(&record),
+        rs: &rs,
+        ..Seated::of(Lane {
+            slot: 0,
+            word: word(&fixture.trace, 1),
+            tokens: &[17],
+        })
+    }];
+    let step = StepView {
+        lanes: &lane,
+        attachments: &[],
+        media: &[],
+        clips: &[],
+        done: None,
+    };
+    FrameShell::prepare(&mut shell, step, None)
+        .unwrap_or_else(|why| panic!("a live prepare can replay slot 0: {why}"));
+}
+
+#[test]
+fn a_load_walks_the_guest_block_draft() {
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, mut shell) = block_conv_load();
     let steps = shell.step_shapes();
     shell.warm_pipelines_over(&steps).expect("the walk runs");
     assert!(

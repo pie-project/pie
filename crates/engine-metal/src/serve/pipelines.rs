@@ -507,6 +507,7 @@ impl Shell {
             Ok(fires)
         })();
         self.warming = false;
+        debug_assert!(self.frozen_ahead.is_empty());
         let shapes = kernels_metal::linear::gemm::record_shapes(false);
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
