@@ -454,6 +454,32 @@ impl Package {
         Ok(contract)
     }
 
+    /// Like [`Package::import_lowered`], but probes the checkpoint without
+    /// tracing the deployment's lowering first so unmatched deployments (such as
+    /// packages without a `recognizes` predicate during catalog identification)
+    /// fail immediately on the first missing tensor or illegible format instead
+    /// of tracing dozens of layers in Starlark.
+    pub fn import_lazy_lowered(
+        &self,
+        id: &str,
+        deploy: &Deploy,
+        src: &ztensor::Source,
+        platform: Platform,
+        lowering: impl FnOnce() -> crate::Lowering,
+    ) -> Result<checkpoint::contract::ModelContract, crate::import::Error> {
+        crate::star::formats::JOINED_READ.with(|j| j.set(false));
+        let probe = self.import_lowered(id, deploy, src, platform, &crate::Lowering::default());
+        let read_joins = crate::star::formats::JOINED_READ.with(std::cell::Cell::get);
+        if let Err(err @ (crate::import::Error::Missing(_) | crate::import::Error::Illegible { .. })) =
+            probe
+            && !read_joins
+        {
+            return Err(err);
+        }
+        let lowering = lowering();
+        self.import_lowered(id, deploy, src, platform, &lowering)
+    }
+
     /// Whether `id`'s deployment `deploy` may read `src`: false only where
     /// [`Package::import_lowered`] refuses it under any lowering, for no
     /// format of it takes the checkpoint (or its layout, stated values or

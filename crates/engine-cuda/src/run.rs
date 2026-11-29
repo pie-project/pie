@@ -1696,7 +1696,7 @@ impl<'c> Run<'c> {
             self.values.get(plane.0 as usize).map(|decl| &decl.ty)
             && matches!(
                 shape.first(),
-                Some(Dim::Readouts | Dim::Lanes | Dim::LanesPlus(_))
+                Some(Dim::Readouts | Dim::Lanes | Dim::LanesPlus(_) | Dim::Const(_))
             )
         {
             return 1;

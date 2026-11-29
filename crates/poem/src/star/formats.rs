@@ -433,6 +433,9 @@ thread_local! {
     /// Set while a deployment's formats are recognized without its lowering
     /// (`Package::may_read`): whether anything read the lowering.
     pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Set whenever `joined(...)` is queried during an import probe so the
+    /// caller knows whether the lowering's join list could affect source lookups.
+    pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A read of the deployment's lowering: noted where a recognition runs
@@ -767,6 +770,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         lowering_read();
+        JOINED_READ.with(|j| j.set(true));
         Ok(JOINS.with(|joins| {
             joins
                 .borrow()

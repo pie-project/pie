@@ -64,12 +64,12 @@ impl Deployment {
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
         whole(self.deploy.tp)?;
-        self.package.import_lowered(
+        self.package.import_lazy_lowered(
             &self.model.id,
             &self.deploy,
             src,
             platform,
-            &self.lowering(platform),
+            || self.lowering(platform),
         )
     }
 

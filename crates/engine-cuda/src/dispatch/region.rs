@@ -50,7 +50,6 @@ impl Run<'_> {
         for (k, (&v, form)) in ins.iter().zip(&forms).enumerate() {
             let t = self.tensor(v);
             let read = reads.get(k).copied().unwrap_or_default();
-            let in_fan = self.plane_fan(v).max(1);
             planes.push(match form {
                 kernels_cuda::synth::In::Shared(_) | kernels_cuda::synth::In::One(_) => {
                     Plane::shared(&t)
@@ -62,7 +61,10 @@ impl Run<'_> {
                     })?;
                     Plane::cols(&t, read.from).by(&self.tensor(*by))
                 }
-                _ if t.rows >= rows => Plane::cols(&t, read.from).with_fan(in_fan),
+                _ if t.rows >= rows => {
+                    let in_fan = self.plane_fan(v).max(1);
+                    Plane::cols(&t, read.from).with_fan(in_fan)
+                }
                 _ => {
                     return Err(broken(format!(
                         "parameter value {} holds {} rows and the region lands {rows}",
