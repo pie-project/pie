@@ -60,6 +60,8 @@ mod a_lane_sampler_draws_what_the_interpreter_draws;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
+#[cfg(feature = "cuda")]
+mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_nucleus_cut_agrees_with_the_host_interpreter;
 mod a_padded_row_writes_nothing;
 #[cfg(feature = "cuda")]

@@ -703,7 +703,11 @@ impl Shell {
         }
         let tuning = kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
             .with_family(device.family());
-        let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
+        let catalog = if poem_compiler::kernels::reference_floor_enabled() {
+            poem_compiler::kernels::empty_catalog()
+        } else {
+            poem_compiler::fuse::flags::on(&chip, &crate::catalog())
+        };
         let boot = Boot {
             trace: poem_compiler::fuse::select::annotate_specs(
                 boot.trace,

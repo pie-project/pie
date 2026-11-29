@@ -22,6 +22,7 @@ mod dispatch;
 pub mod encode;
 mod error;
 pub mod experts;
+pub mod floor;
 pub mod weight_store;
 
 pub mod decoded;

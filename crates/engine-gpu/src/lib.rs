@@ -24,6 +24,7 @@ pub mod dense;
 mod dispatch;
 pub mod error;
 pub mod experts;
+pub mod floor;
 pub mod guest;
 pub mod handles;
 pub mod host_memory;

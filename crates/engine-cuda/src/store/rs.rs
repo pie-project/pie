@@ -462,19 +462,33 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 _ => continue,
             };
             let written = |id: ValueId| defined.get(&id.0).map(|n| (*n, &trace.nodes[*n]));
-            let conv = match reads {
-                Reads::GatedDelta { qkv, .. }
-                | Reads::Kda { mixed: qkv, .. }
-                | Reads::Mamba2 { xbc: qkv, .. } => written(qkv),
-            }
-            .and_then(|(n, cnode)| match &cnode.op {
-                Operation::Ssm(Ssm::CausalConv1d { x, .. })
-                    if (!poem_compiler::regime::is_step_arm(trace, cnode)) == chunked =>
+            let conv = {
+                let qkv_id = match reads {
+                    Reads::GatedDelta { qkv, .. }
+                    | Reads::Kda { mixed: qkv, .. }
+                    | Reads::Mamba2 { xbc: qkv, .. } => qkv,
+                };
+                let mut candidates = Vec::new();
+                if let Some(hit) = written(qkv_id) {
+                    candidates.push(hit);
+                } else if let Some(decl) = trace.values.get(qkv_id.0 as usize)
+                    && let poem_ir::Def::Merge(arms) = &decl.def
                 {
-                    Some((n, *x))
+                    for &(arm_v, _) in arms {
+                        if let Some(hit) = written(arm_v) {
+                            candidates.push(hit);
+                        }
+                    }
                 }
-                _ => None,
-            });
+                candidates.into_iter().find_map(|(n, cnode)| match &cnode.op {
+                    Operation::Ssm(Ssm::CausalConv1d { x, .. })
+                        if (!poem_compiler::regime::is_step_arm(trace, cnode)) == chunked =>
+                    {
+                        Some((n, *x))
+                    }
+                    _ => None,
+                })
+            };
             // The planes read beside the conv's rows, each with the node that
             // writes it when one does: the gate prep's `[b | a]`, or the KDA
             // scan's forget and beta projections.

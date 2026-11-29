@@ -66,17 +66,27 @@ pub struct BufferedConv {
 /// Mamba-2, `rs_mamba2` false), whose conv then commits with it.
 pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = BufferedConv> + '_ {
     let mut feeds: HashMap<u32, Feeds> = HashMap::new();
+    let mut record_feed = |id: ValueId, kind: Feeds| {
+        feeds.insert(id.0, kind);
+        if let Some(decl) = trace.values.get(id.0 as usize)
+            && let Def::Merge(arms) = &decl.def
+        {
+            for &(arm_v, _) in arms {
+                feeds.insert(arm_v.0, kind);
+            }
+        }
+    };
     for node in &trace.nodes {
         if let Operation::Ssm(op) = &node.op {
             match op {
                 Ssm::GatedDelta { qkv, .. } => {
-                    feeds.insert(qkv.0, Feeds::GatedDelta);
+                    record_feed(*qkv, Feeds::GatedDelta);
                 }
                 Ssm::Kda { mixed, .. } => {
-                    feeds.insert(mixed.0, Feeds::Kda);
+                    record_feed(*mixed, Feeds::Kda);
                 }
                 Ssm::Mamba2 { xbc, .. } => {
-                    feeds.insert(xbc.0, Feeds::Mamba2);
+                    record_feed(*xbc, Feeds::Mamba2);
                 }
                 _ => {}
             }

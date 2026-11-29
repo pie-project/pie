@@ -517,19 +517,48 @@ impl Run<'_> {
                 z,
                 op: binary,
             } => {
-                let f = match binary {
-                    poem_ir::BinaryOp::Add => elemwise::pointwise::add,
-                    poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
-                    poem_ir::BinaryOp::Div => elemwise::pointwise::div,
-                    poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
-                    _ => return Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-                };
-                f(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*y),
-                    &mut self.tensor(*z),
-                )
+                let xt = self.tensor(*x);
+                let yt = self.tensor(*y);
+                let mut zt = self.tensor(*z);
+                let same_shape_dtype = xt.dtype == yt.dtype
+                    && xt.dtype == zt.dtype
+                    && xt.rows == zt.rows
+                    && xt.width == zt.width
+                    && yt.rows == zt.rows
+                    && yt.width == zt.width;
+                match binary {
+                    poem_ir::BinaryOp::Add if same_shape_dtype => {
+                        elemwise::pointwise::add(self.ctx(), xt, yt, &mut zt)
+                    }
+                    poem_ir::BinaryOp::Mul if same_shape_dtype => {
+                        elemwise::pointwise::mul(self.ctx(), xt, yt, &mut zt)
+                    }
+                    poem_ir::BinaryOp::Div if same_shape_dtype => {
+                        elemwise::pointwise::div(self.ctx(), xt, yt, &mut zt)
+                    }
+                    poem_ir::BinaryOp::Mod if same_shape_dtype => {
+                        elemwise::pointwise::modulo(self.ctx(), xt, yt, &mut zt)
+                    }
+                    _ => {
+                        let x_is_w = matches!(
+                            self.values().get(x.0 as usize).map(|v| &v.def),
+                            Some(poem_ir::Def::Weight(_))
+                        );
+                        let y_is_w = matches!(
+                            self.values().get(y.0 as usize).map(|v| &v.def),
+                            Some(poem_ir::Def::Weight(_))
+                        );
+                        crate::floor::dispatch_binary(
+                            self.ctx(),
+                            xt,
+                            x_is_w,
+                            yt,
+                            y_is_w,
+                            zt,
+                            *binary,
+                        )
+                    }
+                }
             }
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x);
@@ -541,16 +570,48 @@ impl Run<'_> {
                 {
                     kernels_cuda::linear::cast::cast_fp32_to(self.ctx(), src, &mut dst)
                 } else {
-                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                    crate::floor::dispatch_cast(self.ctx(), src, dst)
                 }
             }
-            Elemwise::Unary { .. }
-            | Elemwise::Select { .. }
-            | Elemwise::Fill { .. }
-            | Elemwise::Reduce { .. }
-            | Elemwise::Iota { .. }
-            | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::Unary { x, op, y } => {
+                crate::floor::dispatch_unary(self.ctx(), self.tensor(*x), self.tensor(*y), *op)
+            }
+            Elemwise::Select { cond, a, b, y } => {
+                let is_w = |id: poem_ir::ValueId| {
+                    matches!(
+                        self.values().get(id.0 as usize).map(|v| &v.def),
+                        Some(poem_ir::Def::Weight(_))
+                    )
+                };
+                crate::floor::dispatch_select(
+                    self.ctx(),
+                    self.tensor(*cond),
+                    is_w(*cond),
+                    self.tensor(*a),
+                    is_w(*a),
+                    self.tensor(*b),
+                    is_w(*b),
+                    self.tensor(*y),
+                )
+            }
+            Elemwise::Fill { value, y, .. } => {
+                crate::floor::dispatch_fill(self.ctx(), self.tensor(*y), *value)
+            }
+            Elemwise::Reduce { x, op, axis, y } => crate::floor::dispatch_reduce(
+                self.ctx(),
+                self.tensor(*x),
+                self.tensor(*y),
+                *op,
+                *axis,
+            ),
+            Elemwise::Iota { y, .. } => crate::floor::dispatch_iota(self.ctx(), self.tensor(*y)),
+            Elemwise::Peer { x, at, y } => crate::floor::dispatch_peer(
+                self.ctx(),
+                self.tensor(*x),
+                self.tensor(*at),
+                self.tensor(*y),
+            ),
+            Elemwise::BitUnpack { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,

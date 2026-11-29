@@ -200,19 +200,146 @@ pub fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
 
 /// Finds the `gdn_gates` expansion that produces `gates`, returning
 /// `(start_node_idx, end_node_idx_inclusive, GdnGatesMatch)`.
+///
+/// Tries the contiguous 19-node fast path first, then falls back to SSA
+/// def-use graph matching so passes like `branch::split` or `cse` under
+/// `--no-kernels` (when no `fused.gdn_gates` cover pins the span) still
+/// resolve `ba`, `dt_bias`, and `a_log`.
 #[must_use]
 pub fn gdn_gates_of_slices(
     nodes: &[crate::Node],
     values: &[crate::ValueDecl],
     gates: ValueId,
 ) -> Option<(std::ops::RangeInclusive<usize>, GdnGatesMatch)> {
-    let crate::Def::Op(end) = values.get(gates.0 as usize)?.def else {
+    use crate::{BinaryOp, Def, Elemwise, Gather, Operation, UnaryOp};
+
+    let def_node = |id: ValueId| -> Option<usize> {
+        if let Some(Def::Op(idx)) = values.get(id.0 as usize).map(|v| &v.def) {
+            let i = *idx as usize;
+            if let Some(n) = nodes.get(i) {
+                let mut outs = Vec::new();
+                crate::Operands::outputs(&n.op, &mut outs);
+                if outs.contains(&id) {
+                    return Some(i);
+                }
+            }
+        }
+        nodes.iter().position(|n| {
+            let mut outs = Vec::new();
+            crate::Operands::outputs(&n.op, &mut outs);
+            outs.contains(&id)
+        })
+    };
+
+    let end = def_node(gates)?;
+    if let Some(start) = end.checked_sub(18)
+        && let Some(slice) = nodes.get(start..=end)
+        && let Some(m) = decode_gdn_gates(slice)
+        && m.gates == gates
+    {
+        return Some((start..=end, m));
+    }
+
+    // SSA def-use fallback (order-independent across branch::split / cse).
+    let Operation::Gather(Gather::ConcatCols { xs, y }) = &nodes.get(end)?.op else {
         return None;
     };
-    let end = end as usize;
-    let start = end.checked_sub(18)?;
-    let m = decode_gdn_gates(nodes.get(start..=end)?)?;
-    (m.gates == gates).then_some((start..=end, m))
+    if *y != gates || xs.len() != 2 {
+        return None;
+    }
+    let (g_id, beta_id) = (xs[0], xs[1]);
+
+    // beta = sigmoid(cast(b))
+    let Operation::Elemwise(Elemwise::Unary {
+        x: bf_id,
+        op: UnaryOp::Sigmoid,
+        ..
+    }) = &nodes.get(def_node(beta_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: b_id, .. }) = &nodes.get(def_node(*bf_id)?)?.op
+    else {
+        return None;
+    };
+
+    // g = -(exp(al_row) * sp)
+    let Operation::Elemwise(Elemwise::Unary {
+        x: g_pos_id,
+        op: UnaryOp::Neg,
+        ..
+    }) = &nodes.get(def_node(g_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary {
+        x: exp_al_id,
+        y: sp_id,
+        op: BinaryOp::Mul,
+        ..
+    }) = &nodes.get(def_node(*g_pos_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Unary {
+        x: al_row_id,
+        op: UnaryOp::Exp,
+        ..
+    }) = &nodes.get(def_node(*exp_al_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary {
+        y: a_log,
+        op: BinaryOp::Add,
+        ..
+    }) = &nodes.get(def_node(*al_row_id)?)?.op
+    else {
+        return None;
+    };
+
+    // sp = select(over, z, sp_raw), z = af + dt_bias, af = cast(a)
+    let Operation::Elemwise(Elemwise::Select { a: z_id, .. }) = &nodes.get(def_node(*sp_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Binary {
+        x: af_id,
+        y: dt_bias,
+        op: BinaryOp::Add,
+        ..
+    }) = &nodes.get(def_node(*z_id)?)?.op
+    else {
+        return None;
+    };
+    let Operation::Elemwise(Elemwise::Cast { x: a_id, .. }) = &nodes.get(def_node(*af_id)?)?.op
+    else {
+        return None;
+    };
+
+    let split_idx = def_node(*b_id)?;
+    let Operation::Gather(Gather::SplitRows {
+        x: ba,
+        left,
+        right,
+        ..
+    }) = &nodes.get(split_idx)?.op
+    else {
+        return None;
+    };
+    if *left != *b_id || *right != *a_id {
+        return None;
+    }
+
+    Some((
+        split_idx..=end,
+        GdnGatesMatch {
+            ba: *ba,
+            dt_bias: *dt_bias,
+            a_log: *a_log,
+            gates,
+        },
+    ))
 }
 
 /// Convenience wrapper over [`gdn_gates_of_slices`] for a [`crate::Trace`].

@@ -10,6 +10,7 @@ pub mod chip;
 pub mod config;
 pub mod device;
 mod facts;
+pub mod floor;
 pub mod guest;
 pub mod prepare;
 pub mod reading;

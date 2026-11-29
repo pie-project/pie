@@ -1657,10 +1657,14 @@ impl<B: Serve> Shell<B> {
         let mut boot = boot;
         let (device, mut tuning) = B::open(boot.device, boot.residency.device, boot.handed.take())?;
         let tier = B::tier(&device);
-        let catalog = poem_compiler::fuse::flags::on(
-            tuning.profile(),
-            &poem_compiler::kernels::load_catalog(B::kernel_target()),
-        );
+        let catalog = if poem_compiler::kernels::reference_floor_enabled() {
+            poem_compiler::kernels::empty_catalog()
+        } else {
+            poem_compiler::fuse::flags::on(
+                tuning.profile(),
+                &poem_compiler::kernels::load_catalog(B::kernel_target()),
+            )
+        };
         let mut boot = Boot {
             trace: poem_compiler::fuse::select::annotate_specs(
                 boot.trace,
