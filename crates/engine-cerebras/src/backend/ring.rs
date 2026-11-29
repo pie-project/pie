@@ -164,6 +164,8 @@ pub(super) struct Ring {
     out: Option<Vec<Option<Run>>>,
     /// The want whose logits the launch out reads (an index into the rows' wants).
     reading: Option<usize>,
+    /// The seat whose row the launch out ends on, its logits read.
+    reader: Option<usize>,
 }
 
 impl Ring {
@@ -193,6 +195,7 @@ impl Ring {
             fires: 0,
             out: None,
             reading: None,
+            reader: None,
         }
     }
 
@@ -473,14 +476,18 @@ impl Ring {
                 Some(self.room(j) - self.from(w.0, w.1) - stream[j])
             })
             .min();
+        // (the launch ends on the first want's last row read)
         let read = wants
             .iter()
             .filter(|w| w.2)
             .filter_map(|w| {
                 let j = self.seat_of(w.0)?;
-                Some((j, w.1.len() - self.from(w.0, w.1) - stream[j]))
+                let laps = w.1.len() - self.from(w.0, w.1) - stream[j];
+                Some(((laps - 1) * m + j, (j, laps)))
             })
-            .min();
+            .min()
+            .map(|r| r.1);
+        self.reader = read.map(|r| r.0);
         let mut passes = 0;
         let mut reads = false;
         if let Some((j, laps)) = read {
@@ -744,15 +751,14 @@ impl Ring {
             }
             rows.truncate(self.seats.len());
             let launch = self.launch(&rows)?;
-            // the want its logits are for: the lowest seat's
+            // the want its logits are for: the seat's the launch ends on
             let reader = rows
                 .iter()
                 .zip(&open)
                 .filter(|(r, _)| launch.logits && r.2)
-                .filter_map(|(r, &i)| Some((self.seat_of(r.0)?, i)))
-                .min();
+                .find(|(r, _)| self.seat_of(r.0).is_some() && self.seat_of(r.0) == self.reader);
             dev.post(launch)?;
-            self.reading = Some(reader.map_or(usize::MAX, |(_, i)| i));
+            self.reading = Some(reader.map_or(usize::MAX, |(_, &i)| i));
         }
     }
 
