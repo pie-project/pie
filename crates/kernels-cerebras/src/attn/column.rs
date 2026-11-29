@@ -30,8 +30,7 @@ impl Kernel for Attention {
     fn ops(&self) -> &'static [&'static str] {
         &[
             "attn.ragged",
-            "attn.prefill",
-            "attn.decode",
+            "attn.paged",
             "attn.kv_append",
             "attn.sink",
         ]

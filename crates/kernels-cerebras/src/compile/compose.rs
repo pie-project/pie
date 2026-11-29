@@ -111,10 +111,11 @@ impl Needs {
                     ..
                 } => n.gdn = true,
                 Phase::SideIn { ops } => {
-                    n.side_in = true;
                     for o in ops {
                         if o.op == "gather.embed" && o.params.iter().any(|p| p.ends_with("bias")) {
                             n.expert_bias = true;
+                        } else if matches!(o.op, "gather.select" | "gather.embed") {
+                            n.side_in = true;
                         }
                     }
                 }
@@ -140,8 +141,9 @@ impl Needs {
                                         BiasOn::Router => n.router_bias = true,
                                     }
                                 }
+                                n.qk_norm |= o.params.iter().any(|p| head_norm(p));
                             }
-                            "elemwise.rmsnorm" => {
+                            "elemwise.cast" | "elemwise.rmsnorm" => {
                                 n.qk_norm |= o.params.iter().any(|p| head_norm(p));
                             }
                             _ => {}
@@ -153,6 +155,21 @@ impl Needs {
                         .position(|o| o.op == "elemwise.binary" && o.params.is_empty());
                     if let (Some(norm), Some(add)) = (at("elemwise.rmsnorm"), add) {
                         n.deferred_norm |= norm < add;
+                    } else if let Some(red) = at("elemwise.reduce")
+                        && let Some(w_off) = ops[red + 1..].iter().position(|o| {
+                            !o.params.is_empty()
+                                && o.params
+                                    .iter()
+                                    .all(|p| !head_norm(p) && bias_on(p).is_none())
+                        })
+                        && let Some(cast_off) = ops[red + 1 + w_off + 1..]
+                            .iter()
+                            .position(|o| o.op == "elemwise.cast")
+                    {
+                        let after_norm = red + 1 + w_off + 1 + cast_off + 1;
+                        n.deferred_norm |= ops[after_norm..]
+                            .iter()
+                            .any(|o| o.op == "elemwise.binary" && o.params.is_empty());
                     }
                 }
                 _ => {}

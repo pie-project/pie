@@ -408,12 +408,21 @@ impl Reader<'_> {
         }
     }
 
-    /// Whether `v` is a row a request (a lane vector).
+    /// Whether `v` (or the base value it aliases, e.g. a per-lane vector
+    /// broadcast to rows via `gather.rows`) is a row a request (a lane vector).
     #[must_use]
     pub fn lane(&self, v: ValueId) -> bool {
-        !self.prologue
-            && matches!(self.trace.values.get(unmoved(v).0 as usize).map(|d| &d.ty),
-            Some(Ty::Tensor { shape, .. }) if matches!(shape.first(), Some(Dim::Lanes | Dim::LanesPlus(_))))
+        if self.prologue {
+            return false;
+        }
+        let is_lane = |id: ValueId| {
+            matches!(
+                self.trace.values.get(unmoved(id).0 as usize).map(|d| &d.ty),
+                Some(Ty::Tensor { shape, .. })
+                    if matches!(shape.first(), Some(Dim::Lanes | Dim::LanesPlus(_)))
+            )
+        };
+        is_lane(v) || is_lane(self.cols(v).base)
     }
 
     /// The merge arm this class's word takes.

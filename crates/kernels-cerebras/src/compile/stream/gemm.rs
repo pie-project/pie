@@ -1996,10 +1996,9 @@ mod tests {
         let (wide, _) = at(32).unwrap_or_else(|e| panic!("{e}"));
         let p = &wide.first().expect("32 x 128 places").1;
         let files = crate::compile::emit::gemm::pe_files(p).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(
-            crate::compile::check::lo_dsds(&files, "gpe.csl", &BTreeMap::new()),
-            126
-        );
+        let lo = crate::compile::check::lo_dsds(&files, "gpe.csl", &BTreeMap::new());
+        assert_eq!(lo, 127);
+        assert!(lo <= crate::compile::check::LO_DSDS);
         let (narrow, why) = at(16).unwrap_or_else(|e| panic!("{e}"));
         assert!(narrow.is_empty(), "16 x 128 refused");
         assert!(why.contains("constant DSD values"), "{why}");

@@ -190,6 +190,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     Some(BiasOn::Qkv) => y.bias = true,
                     Some(BiasOn::O) => y.o_bias = true,
                     Some(BiasOn::Router) => y.router_bias = true,
+                    None if matches!(name.rsplit('.').next(), Some("dt_bias" | "a_log")) => {}
                     None => {
                         return Err(refuse(format!(
                             "elemwise.binary bias of {name}: no kernel adds that bias"
@@ -297,10 +298,35 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     }
                 }
             }
-            Operation::Elemwise(Elemwise::Unary {
-                op: poem_ir::UnaryOp::Sigmoid,
+            Operation::Elemwise(Elemwise::Binary {
+                x,
+                y: rhs,
+                op: poem_ir::BinaryOp::Mul,
                 ..
-            }) => y.gate = true,
+            }) => {
+                let unwrap_cast = |v: ValueId| match maker(trace, v) {
+                    Some(Operation::Elemwise(Elemwise::Cast { x, .. })) => *x,
+                    _ => v,
+                };
+                let is_attn = |v: ValueId| {
+                    matches!(
+                        maker(trace, unwrap_cast(v)),
+                        Some(Operation::Attn(Attn::Paged { .. } | Attn::Sink { .. }))
+                    )
+                };
+                let is_sig = |v: ValueId| {
+                    matches!(
+                        maker(trace, unwrap_cast(v)),
+                        Some(Operation::Elemwise(Elemwise::Unary {
+                            op: poem_ir::UnaryOp::Sigmoid,
+                            ..
+                        }))
+                    )
+                };
+                if (is_attn(*x) && is_sig(*rhs)) || (is_attn(*rhs) && is_sig(*x)) {
+                    y.gate = true;
+                }
+            }
             Operation::Elemwise(Elemwise::Rope {
                 theta,
                 turn,

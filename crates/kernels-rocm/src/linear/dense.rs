@@ -342,10 +342,7 @@ pub(crate) fn act_x_wt_swiglu(
         skinny_swiglu_bf16(ctx, gate_up, act, h, m, intermediate, k)?;
         return Ok(true);
     }
-    if way == Route::Batch && dense_batch_bf16(ctx, gate_up, act, h, m, intermediate, k, true)? {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(way == Route::Batch && dense_batch_bf16(ctx, gate_up, act, h, m, intermediate, k, true)?)
 }
 
 /// Whether the batch engine takes `m` rows over an n x k weight

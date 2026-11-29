@@ -3132,6 +3132,8 @@ impl<'c> Run<'c> {
         if !(self.is_step_window() || (any_reader && all_readout_rows)) {
             return false;
         }
+        #[cfg(feature = "rocm")]
+        let _ = (shape, window, has_lse, plain_for_grouped);
         // Wide-GQA grouped prefill gate (replaces retired `grouped_decode.rs`).
         #[cfg(not(feature = "rocm"))]
         if plain_for_grouped && shape.num_kv_heads > 0 {
