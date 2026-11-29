@@ -1854,6 +1854,12 @@ impl Metal {
             })
             .collect::<EngineResult<Vec<_>>>()?;
 
+        let wants_host_rows = submission
+            .lanes
+            .iter()
+            .any(|lane| matches!(lane.readout, Readout::Last))
+            && attached.iter().all(|a| a.adapter_only);
+
         let landed = {
             use engine::frame::Shell as FrameShell;
             let done = sink.map(|sink| Done { at, sink });
@@ -1869,7 +1875,10 @@ impl Metal {
                 None,
             )
             .map_err(fault)?;
-            let enqueued = FrameShell::enqueue(shell, prepared).map_err(fault)?;
+            shell.set_rows_wanted(wants_host_rows);
+            let enqueued = FrameShell::enqueue(shell, prepared);
+            shell.set_rows_wanted(false);
+            let enqueued = enqueued.map_err(fault)?;
             FrameShell::settle(shell, enqueued).map_err(fault)?
         };
 

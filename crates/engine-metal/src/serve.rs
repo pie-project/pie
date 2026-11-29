@@ -2033,6 +2033,11 @@ impl PreparedLoad<'_> {
 }
 
 impl Shell {
+    /// Sets whether the next `enqueue` copies readout rows back to host memory.
+    pub fn set_rows_wanted(&mut self, wanted: bool) {
+        self.rows_wanted = wanted;
+    }
+
     /// Attaches a host-bridged `comm` channel for cross-process / heterogeneous PP.
     pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
         self.host_comm = host_comm;
