@@ -581,6 +581,11 @@ pub(crate) enum PreLaunchCopy {
     /// Slots of one shape between the device and a tier below it
     /// (CONTRACT-BC 22).
     Slots(::engine::chunk::SlotCopy),
+    /// Logical CoW page clone routed through `VmMemory::clone_pages`.
+    ClonePages {
+        kind: ::engine::wire::PageKind,
+        pairs: Vec<(u32, u32)>,
+    },
 }
 
 impl PreLaunchCopy {
@@ -603,6 +608,9 @@ impl PreLaunchCopy {
                 copy.slots.len(),
                 copy.runs.len()
             ),
+            Self::ClonePages { kind, pairs } => {
+                format!("clone {:?} {} pages", kind, pairs.len())
+            }
         }
     }
 
@@ -611,6 +619,7 @@ impl PreLaunchCopy {
             Self::Kv(_) => "KV copy",
             Self::State(_) => "recurrent-state copy",
             Self::Slots(_) => "slot copy",
+            Self::ClonePages { .. } => "logical page clone",
         }
     }
 }

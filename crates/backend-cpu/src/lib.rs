@@ -868,6 +868,22 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
+                ShardMutation::ClonePages { kind, pairs } => {
+                    for (src, dst) in pairs {
+                        if !self.pages.contains_key(&(kind, src)) {
+                            return Err(Error::Invalid(format!(
+                                "ClonePages({kind:?}, {src} -> {dst}): unknown source page"
+                            )));
+                        }
+                        self.pages.insert((kind, dst), PageState::Pinned);
+                        if kind == PageKind::Kv
+                            && let Some(data) = self.kv_page_store.get(&src).cloned()
+                        {
+                            self.kv_page_store.insert(dst, data);
+                        }
+                    }
+                    ApplyResult::Unit
+                }
                 ShardMutation::UnpinPages { kind, pages, mode } => {
                     for p in pages {
                         if let Some(state) = self.pages.get_mut(&(kind, p)) {

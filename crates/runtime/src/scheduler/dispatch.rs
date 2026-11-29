@@ -229,6 +229,14 @@ pub(crate) fn copy_tier_tracked(
     scheduler_handle(engine_idx)?.copy_tracked(plan)
 }
 
+pub(crate) fn clone_pages_tracked(
+    engine_idx: EngineId,
+    kind: ::engine::wire::PageKind,
+    pairs: Vec<(u32, u32)>,
+) -> Result<super::ControlCompletion> {
+    scheduler_handle(engine_idx)?.copy_tracked(PreLaunchCopy::ClonePages { kind, pairs })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

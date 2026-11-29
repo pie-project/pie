@@ -494,6 +494,8 @@ pub type CapacitySink = std::sync::Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
 pub trait VmMemory: Engine {
     fn alloc_pages(&mut self, kind: crate::wire::PageKind, pages: &[u32]) -> Result<()>;
 
+    fn clone_pages(&mut self, kind: crate::wire::PageKind, pairs: &[(u32, u32)]) -> Result<()>;
+
     fn unpin_pages(
         &mut self,
         kind: crate::wire::PageKind,

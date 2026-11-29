@@ -2619,8 +2619,29 @@ fn copy_settled_on_landing(
     plan: PreLaunchCopy,
 ) -> anyhow::Result<SubmissionCompletion> {
     match plan {
-        PreLaunchCopy::Kv(plan) => crate::engine::verbs::settled(
-            serve(engine, Engine::tiers, "copy_kv").and_then(|tiers| tiers.copy_kv(&plan)),
+        PreLaunchCopy::Kv(plan) => {
+            if matches!(plan.src, ::engine::transfer::MemoryDomain::Device { .. })
+                && plan.src == plan.dst
+                && plan.moves.is_empty()
+                && plan.windowed.is_empty()
+                && let Some(vm) = engine.vm_memory()
+            {
+                let pairs: Vec<(u32, u32)> = plan
+                    .src_page_ids
+                    .into_iter()
+                    .zip(plan.dst_page_ids)
+                    .collect();
+                return crate::engine::verbs::settled(
+                    vm.clone_pages(::engine::wire::PageKind::Kv, &pairs),
+                );
+            }
+            crate::engine::verbs::settled(
+                serve(engine, Engine::tiers, "copy_kv").and_then(|tiers| tiers.copy_kv(&plan)),
+            )
+        }
+        PreLaunchCopy::ClonePages { kind, pairs } => crate::engine::verbs::settled(
+            serve(engine, Engine::vm_memory, "clone_pages")
+                .and_then(|vm| vm.clone_pages(kind, &pairs)),
         ),
         PreLaunchCopy::State(plan) => crate::engine::verbs::settled(
             serve(engine, Engine::tiers, "copy_state").and_then(|tiers| tiers.copy_state(&plan)),

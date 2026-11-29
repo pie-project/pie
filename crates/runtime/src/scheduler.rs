@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Result, anyhow};
 
 pub(crate) use dispatch::{
-    TierKind, TierMove, close_channels, copy_tier_tracked, register_channels_bind_classified,
+    TierKind, TierMove, clone_pages_tracked, close_channels, copy_tier_tracked,
+    register_channels_bind_classified,
 };
 pub(crate) use lane::open_behind;
 pub use stats::{AggregateStats, HostSubmitStats};

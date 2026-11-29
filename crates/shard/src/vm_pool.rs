@@ -842,6 +842,112 @@ impl VmPool {
         Ok(())
     }
 
+    /// Logical CoW page cloning (`src_logical -> dst_logical`): resolves physical
+    /// backing autonomously whether `src` is device-resident or swapped to Host/Disk,
+    /// and ensures `dst` is pinned on the device before copying.
+    pub fn clone_pages(
+        &mut self,
+        engine: &mut dyn Engine,
+        kind: PageKind,
+        pairs: &[(u32, u32)],
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        if !self.initialized || pairs.is_empty() { return Ok(()); }
+        let shape = self.shape_for_kind(kind)?;
+        let active: Vec<(u32, u32)> = pairs.iter().copied().filter(|(s, d)| s != d).collect();
+        if active.is_empty() { return Ok(()); }
+        for &(src, dst) in &active {
+            if !self.pages.contains_key(&(kind, src)) {
+                return Err(Error::Invalid(format!(
+                    "ClonePages({kind:?}, {src} -> {dst}): unknown or evicted source page"
+                )));
+            }
+        }
+        let mut missing_dst = Vec::new();
+        let mut unpinned_dst = Vec::new();
+        for &(_, dst) in &active {
+            match self.pages.get(&(kind, dst)) {
+                None => missing_dst.push(dst),
+                Some(PageState::Pinned { .. }) => {}
+                Some(PageState::UnpinnedResident { .. } | PageState::Swapped { .. }) => {
+                    unpinned_dst.push(dst);
+                }
+            }
+        }
+        if !missing_dst.is_empty() {
+            self.alloc_pages(engine, kind, &missing_dst, events)?;
+        }
+        if !unpinned_dst.is_empty() {
+            self.pin_pages(engine, kind, &unpinned_dst, events)?;
+        }
+        let mut dev_pairs = Vec::new();
+        let mut by_domain: BTreeMap<u8, (MemoryDomain, Vec<(u32, u32)>)> = BTreeMap::new();
+        for &(src, dst) in &active {
+            let dst_slot = match self.pages.get(&(kind, dst)) {
+                Some(&PageState::Pinned { device_slot }) => device_slot,
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "ClonePages({kind:?}, {src} -> {dst}): destination not pinned ({other:?})"
+                    )));
+                }
+            };
+            match self.pages.get(&(kind, src)).copied() {
+                Some(PageState::Pinned { device_slot } | PageState::UnpinnedResident { device_slot, .. }) => {
+                    dev_pairs.push((device_slot, dst_slot));
+                }
+                Some(PageState::Swapped { domain, tier_slot, .. }) => {
+                    let key = match domain {
+                        MemoryDomain::HostPinned => 0,
+                        MemoryDomain::LocalDisk => 1,
+                        _ => 2,
+                    };
+                    by_domain.entry(key).or_insert_with(|| (domain, Vec::new())).1.push((tier_slot, dst_slot));
+                }
+                None => {
+                    return Err(Error::Invalid(format!(
+                        "ClonePages({kind:?}, {src} -> {dst}): source evicted during destination allocation"
+                    )));
+                }
+            }
+        }
+        let ek = engine.kind();
+        let tiers = engine.tiers().ok_or_else(|| Error::unsupported(ek, "clone_pages"))?;
+        if !dev_pairs.is_empty() {
+            if kind == PageKind::Kv {
+                let (src_page_ids, dst_page_ids): (Vec<u32>, Vec<u32>) = dev_pairs.into_iter().unzip();
+                tiers.copy_kv(&engine::KvCopy {
+                    src: self.device_domain,
+                    dst: self.device_domain,
+                    src_page_ids,
+                    dst_page_ids,
+                    moves: Vec::new(),
+                    windowed: Vec::new(),
+                })?;
+            } else {
+                tiers.copy(&SlotCopy {
+                    shape: shape.id,
+                    src: self.device_domain,
+                    dst: self.device_domain,
+                    slots: dev_pairs,
+                    runs: Vec::new(),
+                })?;
+            }
+        }
+        if !by_domain.is_empty() {
+            for (_, (src, slots)) in by_domain {
+                tiers.copy(&SlotCopy {
+                    shape: shape.id,
+                    src,
+                    dst: self.device_domain,
+                    slots,
+                    runs: Vec::new(),
+                })?;
+            }
+            tiers.settle()?;
+        }
+        Ok(())
+    }
+
     // --- Logical VM Records ---
 
     fn alloc_record_pieces(&mut self, engine: &mut dyn Engine, events: &mut Vec<ShardEvent>) -> Result<RecordPieces> {
@@ -1891,5 +1997,28 @@ mod tests {
         assert_eq!(logical.host_chunks, 64);
         assert_eq!(logical.disk_chunks, 128);
         assert_eq!(pool.target_kv_capacity_pages(), 30);
+    }
+
+    #[test]
+    fn vm_pool_clone_pages_handles_resident_and_swapped_sources() {
+        let (mut pool, mut eng) = init_pool(3, 4, 0, false);
+        let mut ev = Vec::new();
+        // Device holds 3 chunks * 2 slots = 6 KV pages (after 1 guest chunk reserved -> 4 pages).
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[10, 11], &mut ev).unwrap();
+        // Resident -> newly allocated destination (auto-allocated by clone_pages).
+        pool.clone_pages(&mut eng, PageKind::Kv, &[(10, 20), (11, 11)], &mut ev).unwrap();
+        assert_ne!(pool.translate_kv_page(10).unwrap(), pool.translate_kv_page(20).unwrap());
+
+        // Swap logical page 10 to HostPinned by unpinning Preserve and filling the 4 KV slots.
+        pool.unpin_pages(&mut eng, PageKind::Kv, &[10], UnpinMode::Preserve, &mut ev).unwrap();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[30, 31], &mut ev).unwrap();
+        assert!(matches!(pool.pages.get(&(PageKind::Kv, 10)), Some(PageState::Swapped { domain: MemoryDomain::HostPinned, .. })));
+
+        // Free one device page so destination 40 fits, then clone directly from swapped source 10.
+        pool.free_pages(PageKind::Kv, &[31]).unwrap();
+        pool.clone_pages(&mut eng, PageKind::Kv, &[(10, 40)], &mut ev).unwrap();
+        assert!(matches!(pool.pages.get(&(PageKind::Kv, 40)), Some(PageState::Pinned { .. })));
+        // Unknown source page must fail cleanly.
+        assert!(pool.clone_pages(&mut eng, PageKind::Kv, &[(999, 41)], &mut ev).is_err());
     }
 }

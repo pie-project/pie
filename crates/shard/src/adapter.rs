@@ -346,6 +346,7 @@ impl EngineBackendAdapter {
             }
             ShardMutation::LiveTallies => Ok(ApplyResult::LiveTallies(self.inner.live().snapshot())),
             ShardMutation::AllocPages { kind, pages } => { self.run_vm(|vm, e, evs| vm.alloc_pages(e, kind, &pages, evs))?; Ok(ApplyResult::Unit) }
+            ShardMutation::ClonePages { kind, pairs } => { self.run_vm(|vm, e, evs| vm.clone_pages(e, kind, &pairs, evs))?; Ok(ApplyResult::Unit) }
             ShardMutation::UnpinPages { kind, pages, mode } => { self.run_vm(|vm, e, evs| vm.unpin_pages(e, kind, &pages, mode, evs))?; Ok(ApplyResult::Unit) }
             ShardMutation::PinPages { kind, pages } => { self.run_vm(|vm, e, evs| vm.pin_pages(e, kind, &pages, evs))?; Ok(ApplyResult::Unit) }
             ShardMutation::FreePages { kind, pages } => { self.vm_pool.free_pages(kind, &pages)?; Ok(ApplyResult::Unit) }

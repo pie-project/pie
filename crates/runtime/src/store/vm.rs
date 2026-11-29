@@ -582,6 +582,9 @@ mod tests {
         fn alloc_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
             Ok(())
         }
+        fn clone_pages(&mut self, _: PageKind, _: &[(u32, u32)]) -> Result<()> {
+            Ok(())
+        }
         fn unpin_pages(&mut self, _: PageKind, _: &[u32], _: UnpinMode) -> Result<()> {
             Ok(())
         }

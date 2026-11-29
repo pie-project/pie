@@ -529,6 +529,7 @@ pub enum ShardMutation {
     ResolveStepControl { step: Step, control: StepControl },
     LiveTallies,
     AllocPages { kind: PageKind, pages: Vec<u32> },
+    ClonePages { kind: PageKind, pairs: Vec<(u32, u32)> },
     UnpinPages { kind: PageKind, pages: Vec<u32>, mode: UnpinMode },
     PinPages { kind: PageKind, pages: Vec<u32> },
     FreePages { kind: PageKind, pages: Vec<u32> },

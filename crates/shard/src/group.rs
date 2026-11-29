@@ -728,6 +728,9 @@ impl Completion for ShardGroup {
 
 impl VmMemory for ShardGroup {
     fn alloc_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::alloc_pages(self, kind, pages) } }
+    fn clone_pages(&mut self, kind: PageKind, pairs: &[(u32, u32)]) -> Result<()> {
+        if pairs.is_empty() { Ok(()) } else { self.apply_all(ShardMutation::ClonePages { kind, pairs: pairs.to_vec() }) }
+    }
     fn unpin_pages(&mut self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::unpin_pages(self, kind, pages, mode) } }
     fn pin_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::pin_pages(self, kind, pages) } }
     fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::free_pages(self, kind, pages) } }

@@ -537,6 +537,10 @@ impl VmMemory for Shard {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::AllocPages { kind, pages: pages.to_vec() })
     }
+    fn clone_pages(&mut self, kind: engine::wire::PageKind, pairs: &[(u32, u32)]) -> Result<()> {
+        if pairs.is_empty() { return Ok(()); }
+        apply_unit!(self, ShardMutation::ClonePages { kind, pairs: pairs.to_vec() })
+    }
     fn unpin_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32], mode: engine::wire::UnpinMode) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::UnpinPages { kind, pages: pages.to_vec(), mode })
