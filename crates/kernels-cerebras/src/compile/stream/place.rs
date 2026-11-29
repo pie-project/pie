@@ -135,12 +135,12 @@ impl Layout {
     /// other than by a sum (a maximum: a router's top k) whole at the first rest root, its row
     /// in one chunk.
     #[must_use]
-    pub fn region_of(&self, side: Side, region: &kernels_ir::Region, cands: &[Cols]) -> RegionAt {
+    pub fn region_of(&self, side: Side, region: &poem_loop::Region, cands: &[Cols]) -> RegionAt {
         let at = self.region_at(side, region.width, cands);
         let whole = region.ops.iter().any(|o| {
             matches!(
                 o,
-                kernels_ir::Op::Reduce(kernels_ir::Reduce::Max | kernels_ir::Reduce::Min, _)
+                poem_loop::Op::Reduce(poem_loop::Reduce::Max | poem_loop::Reduce::Min, _)
             )
         });
         if whole && side == Side::Col && at.roots > 1 && at.first == self.heads {
@@ -370,7 +370,7 @@ pub fn row_params(r: &Reader, chain: &poem_compiler::fuse::chain::Chain) -> Vec<
         .iter()
         .enumerate()
         .filter(|(k, i)| {
-            chain.region.params[*k] != kernels_ir::Shape::Scalar
+            chain.region.params[*k] != poem_loop::Shape::Scalar
                 && !i.shared
                 && i.by.is_none()
                 && !r.lane(i.value)
@@ -861,7 +861,7 @@ fn region_halves(chain: &poem_compiler::fuse::chain::Chain, at: &RegionAt) -> Ar
         .params
         .iter()
         .map(|&s| {
-            if s == kernels_ir::Shape::Scalar {
+            if s == poem_loop::Shape::Scalar {
                 crate::compile::emit::region::ParamAt::Scalar
             } else {
                 crate::compile::emit::region::ParamAt::Row

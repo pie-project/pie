@@ -2141,9 +2141,9 @@ pub(super) struct Baked {
     pub(super) budgets: Budgets,
     pub(super) profile: DeviceProfile,
     /// The region each `fused.region` of the trace names, by key.
-    pub(super) regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
+    pub(super) regions: std::collections::BTreeMap<u64, poem_loop::Region>,
     /// The anchored region each `fused.anchored` of the trace names, by key.
-    pub(super) anchored: std::collections::BTreeMap<u64, kernels_ir::Anchored>,
+    pub(super) anchored: std::collections::BTreeMap<u64, poem_loop::Anchored>,
     /// The compiled `.piepack` binding table active on this shard.
     pub(super) pack: poem_ir::Piepack,
     /// The budget asked before the card cut its tokens at the asked lanes.

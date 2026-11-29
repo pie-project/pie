@@ -155,8 +155,8 @@ pub struct Forward {
     weights: Vec<Option<Held>>,
     lanes: Vec<Lane>,
     placed: std::collections::BTreeMap<u32, Placed>,
-    /// Synthesized `kernels-ir` row regions referenced by `Fused::Region` ops.
-    regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
+    /// Synthesized `poem-loop` row regions referenced by `Fused::Region` ops.
+    regions: std::collections::BTreeMap<u64, poem_loop::Region>,
     /// The keys a lane of the load may hold and its kv page size
     /// ([`Forward::at_context`]): what a score capture's row is a mass a
     /// key, or a page, of.
@@ -314,12 +314,12 @@ impl Forward {
         })
     }
 
-    /// Attach synthesized `kernels-ir` row regions so `Fused::Region` ops run
-    /// through [`kernels_ir::interp::eval`].
+    /// Attach synthesized `poem-loop` row regions so `Fused::Region` ops run
+    /// through [`poem_loop::interp::eval`].
     #[must_use]
     pub fn with_regions(
         mut self,
-        regions: std::collections::BTreeMap<u64, kernels_ir::Region>,
+        regions: std::collections::BTreeMap<u64, poem_loop::Region>,
     ) -> Forward {
         self.regions = regions;
         self
@@ -546,7 +546,7 @@ struct Run<'a> {
     lanes: &'a mut Vec<Lane>,
     group: Option<&'a Group>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
-    regions: &'a std::collections::BTreeMap<u64, kernels_ir::Region>,
+    regions: &'a std::collections::BTreeMap<u64, poem_loop::Region>,
     context: Option<(u32, u32)>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
@@ -653,7 +653,7 @@ impl Run<'_> {
         outs: &[ValueId],
     ) -> Result<(), String> {
         let region = self.regions.get(&key).ok_or_else(|| {
-            format!("`fused.region` {key:016x} has no registered kernels-ir Region")
+            format!("`fused.region` {key:016x} has no registered poem-loop Region")
         })?;
         let w = region_width as usize;
         if w == 0 || region.width != region_width {
@@ -717,7 +717,7 @@ impl Run<'_> {
                     let read = reads.get(k).copied().unwrap_or_default();
                     let from = read.from as usize;
                     match shape {
-                        kernels_ir::Shape::Scalar => {
+                        poem_loop::Shape::Scalar => {
                             let val = match self.held(v)? {
                                 Held::Floats {
                                     rows: hr,
@@ -756,9 +756,9 @@ impl Run<'_> {
                                     return Err(format!("`fused.region` input {} is opaque", v.0));
                                 }
                             };
-                            args.push(kernels_ir::interp::Arg::Scalar(val));
+                            args.push(poem_loop::interp::Arg::Scalar(val));
                         }
-                        kernels_ir::Shape::Row => {
+                        poem_loop::Shape::Row => {
                             let src_row = if let Some(by_idx) = read.by {
                                 let by_val = ins.get(by_idx as usize).copied().ok_or_else(|| {
                                     format!(
@@ -803,7 +803,7 @@ impl Run<'_> {
                                 ));
                             }
                             let base = row_idx * t.width + col;
-                            args.push(kernels_ir::interp::Arg::Row(t.v[base..base + w].to_vec()));
+                            args.push(poem_loop::interp::Arg::Row(t.v[base..base + w].to_vec()));
                         }
                         other => {
                             return Err(format!(
@@ -812,7 +812,7 @@ impl Run<'_> {
                         }
                     }
                 }
-                let results = kernels_ir::interp::eval(region, &args)
+                let results = poem_loop::interp::eval(region, &args)
                     .map_err(|why| format!("`fused.region` {key:016x}: {why}"))?;
                 for (o, res) in results.into_iter().enumerate() {
                     let dst = r * row_width + p * w;
@@ -1729,7 +1729,7 @@ mod tests {
     use poem_ir::{ActFn, Output as IrOutput, Param, ParamLayout, ParamPlacement};
 
     #[test]
-    fn fused_region_runs_through_kernels_ir_interpreter() {
+    fn fused_region_runs_through_poem_loop_interpreter() {
         // Build a minimal trace: Embed -> Act(Silu) -> Softcap so chain::fold produces a Fused::Region.
         let mut trace = Trace {
             name: "cpu_region_test".into(),

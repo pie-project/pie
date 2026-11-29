@@ -1,5 +1,5 @@
 //! Universal Loop Floor emitter for Slang (Vulkan SPIR-V + WebGPU WGSL):
-//! translates any [`kernels_ir::Region`] into a portable Slang compute shader
+//! translates any [`poem_loop::Region`] into a portable Slang compute shader
 //! (`[shader("compute")] [numthreads(TG, 1, 1)]`) respecting WebGPU/Vulkan
 //! storage rules:
 //! - `Bf16` buffers are stored packed two-per-u32 (`prim/bf16.slang`),
@@ -15,7 +15,7 @@
 use std::fmt::Write as _;
 
 use dtype::Dtype;
-use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId};
+use poem_loop::{Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId};
 
 use crate::encode::refuse;
 use crate::error::Error;
@@ -497,19 +497,19 @@ fn emit_op_slang(
             }
         }
         Op::MinifloatCast { value, fmt, to_f32 } => match (fmt, to_f32) {
-            (kernels_ir::MinifloatFmt::E8m0, true) => {
+            (poem_loop::MinifloatFmt::E8m0, true) => {
                 format!("(((v{value} & 0xFFu) == 0u) ? asfloat(0x00400000u) : asfloat((v{value} & 0xFFu) << 23u))")
             }
-            (kernels_ir::MinifloatFmt::E8m0, false) => {
+            (poem_loop::MinifloatFmt::E8m0, false) => {
                 format!("((asuint(v{value}) >> 23u) & 0xFFu)")
             }
-            (kernels_ir::MinifloatFmt::E2m1, true) => {
+            (poem_loop::MinifloatFmt::E2m1, true) => {
                 format!("((((v{value} & 8u) != 0u) ? -1.0f : 1.0f) * (((v{value} & 7u) == 0u) ? 0.0f : (((v{value} & 7u) == 1u) ? 0.5f : (((v{value} & 7u) == 2u) ? 1.0f : (((v{value} & 7u) == 3u) ? 1.5f : (((v{value} & 7u) == 4u) ? 2.0f : (((v{value} & 7u) == 5u) ? 3.0f : (((v{value} & 7u) == 6u) ? 4.0f : 6.0f))))))))")
             }
-            (kernels_ir::MinifloatFmt::E4m3, true) => {
+            (poem_loop::MinifloatFmt::E4m3, true) => {
                 format!("((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 3u) & 0xFu) == 0u) ? (float(v{value} & 7u) * 0.001953125f) : ((1.0f + float(v{value} & 7u) * 0.125f) * asfloat((((v{value} >> 3u) & 0xFu) + 120u) << 23u))))")
             }
-            (kernels_ir::MinifloatFmt::E5m2, true) => {
+            (poem_loop::MinifloatFmt::E5m2, true) => {
                 format!("((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 2u) & 0x1Fu) == 0u) ? (float(v{value} & 3u) * 0.000015258789f) : ((1.0f + float(v{value} & 3u) * 0.25f) * asfloat((((v{value} >> 2u) & 0x1Fu) + 112u) << 23u))))")
             }
             (_, false) => format!("asuint(v{value})"),

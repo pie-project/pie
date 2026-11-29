@@ -24,7 +24,7 @@ test-support = []
 
 [dependencies]
 dtype = { package = "pie-dtype", path = "../dtype" }
-kernels-ir = { path = "../kernels-ir" }
+poem-loop = { path = "../poem-loop" }
 profile = { package = "pie-profile", path = "../profile" }
 
 libloading = { version = "0.9", optional = true }

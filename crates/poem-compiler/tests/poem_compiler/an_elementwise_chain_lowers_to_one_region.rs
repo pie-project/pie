@@ -3,8 +3,8 @@
 //! the row core schedules into passes over the row, and folded into one
 //! `fused.region` op the plan is of. Off, nothing forms.
 
-use kernels_ir::interp::{Arg, eval};
-use kernels_ir::{Shape, schedule};
+use poem_loop::interp::{Arg, eval};
+use poem_loop::{Shape, schedule};
 use poem::ops::{elemwise, linear};
 use poem::pattern::{Pattern, template};
 use poem_compiler::DeviceProfile;
@@ -442,7 +442,7 @@ fn every_catalog_chain_has_a_body() {
 
 /// Pure-math RMSNorm and Hadamard butterfly written purely in M9b basic
 /// primitives (`cast`, `mul`, `reduce`, `fill`, `rsqrt`, `iota`, `peer`,
-/// `select`, `weight_val`) each lower into ONE schedulable `kernels-ir` Region.
+/// `select`, `weight_val`) each lower into ONE schedulable `poem-loop` Region.
 #[test]
 fn m9_basis_rmsnorm_and_hadamard_lower_to_one_region() {
     use poem::ops::elemwise;

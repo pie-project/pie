@@ -9,8 +9,8 @@
 
 use poem_ir::{Dtype, Operation, Ssm, Trace, ValueId};
 
-use kernels_ir::build::Ops;
-use kernels_ir::{Binary, Op, Region, Shape, Unary};
+use poem_loop::build::Ops;
+use poem_loop::{Binary, Op, Region, Shape, Unary};
 use poem_compiler::fuse::chain::{Chain, In, Out};
 
 use super::moe::SYNTH;
@@ -180,7 +180,7 @@ pub fn norm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernels_ir::interp::{Arg, eval};
+    use poem_loop::interp::{Arg, eval};
 
     /// The gate, the group sums (a `View::Sum` matvec's ones), their spread (a `View::Spread`'s)
     /// and the norm give Mamba-2's gated group norm `rmsnorm_group(r silu(z)) w`.

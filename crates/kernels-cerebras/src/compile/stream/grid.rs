@@ -157,7 +157,7 @@ pub enum RegIn {
 pub struct Reg {
     pub side: Side,
     pub head: bool,
-    pub region: kernels_ir::Region,
+    pub region: poem_loop::Region,
     pub ins: Vec<RegIn>,
     pub outs: Vec<ValueId>,
     pub printed: Option<Printed>,
@@ -745,7 +745,7 @@ impl B<'_> {
         let mut ins = Vec::new();
         let mut rows = Vec::new();
         for (k, i) in c.ins.iter().enumerate() {
-            if c.region.params[k] == kernels_ir::Shape::Scalar || i.by.is_some() {
+            if c.region.params[k] == poem_loop::Shape::Scalar || i.by.is_some() {
                 return Err(format!(
                     "node {}: a region over a scalar a row: no grid row carries one",
                     c.nodes[0]
@@ -849,7 +849,7 @@ impl B<'_> {
     }
 
     /// A region of the program's own (a bias, a group norm's apply): `region` over `ins`.
-    fn own_region(&mut self, region: kernels_ir::Region, ins: Vec<RegIn>, out: ValueId) {
+    fn own_region(&mut self, region: poem_loop::Region, ins: Vec<RegIn>, out: ValueId) {
         let side = self.vals[&out].side;
         let head = self.vals[&out].head;
         let r = self.regs.len();
@@ -1321,8 +1321,8 @@ pub(crate) fn split_runs(t: &Trace, run: &[u32]) -> R<Vec<Chain>> {
 }
 
 /// `x + b` over a row of `width` (a convolution's bias), rounded where `round`.
-pub(crate) fn add_region(width: u32, round: bool) -> kernels_ir::Region {
-    use kernels_ir::{Binary, Op, Region, Shape};
+pub(crate) fn add_region(width: u32, round: bool) -> poem_loop::Region {
+    use poem_loop::{Binary, Op, Region, Shape};
     Region {
         width,
         params: vec![Shape::Row, Shape::Row],
@@ -1338,8 +1338,8 @@ pub(crate) fn add_region(width: u32, round: bool) -> kernels_ir::Region {
 
 /// A group norm's apply over a row of `width`: `x a + b` (the scale and shift its statistics
 /// made a channel), then SiLU where `silu`, rounded where `round`.
-pub(crate) fn norm_region(width: u32, silu: bool, round: bool) -> kernels_ir::Region {
-    use kernels_ir::{Binary, Literal, Op, Region, Shape, Unary};
+pub(crate) fn norm_region(width: u32, silu: bool, round: bool) -> poem_loop::Region {
+    use poem_loop::{Binary, Literal, Op, Region, Shape, Unary};
     let mut ops = vec![Op::Fma(0, 1, 2)];
     let last = if silu {
         ops.extend([
@@ -2200,7 +2200,7 @@ pub type Rows = crate::compile::stream::host::Rows;
 /// each output's rows.
 #[allow(clippy::too_many_lines)]
 pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32, Vec<f32>>> {
-    use kernels_ir::interp::{Arg, eval};
+    use poem_loop::interp::{Arg, eval};
     let b16 = |x: f32| -> f32 {
         if g.round16 {
             let b = x.to_bits();

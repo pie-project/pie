@@ -1,4 +1,4 @@
-//! The root region: a kernels-ir [`Region`] (a root phase's fused ops) printed as a CSL module a
+//! The root region: a poem-loop [`Region`] (a root phase's fused ops) printed as a CSL module a
 //! root PE runs on its chunk of every row, the row cut across `roots` roots in order. Values are
 //! classed as **static** (no parameter: evaluated by the host into [`Table`]s), **rows** (an f32
 //! buffer each, an op one DSD op where it can), **scalars** (one f32 a row) and **heads**. A row
@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use kernels_ir::interp::{self, Arg};
-use kernels_ir::{Binary, Elem, Literal, Op, Reduce, Region, Shape, Unary, ValueId};
+use poem_loop::interp::{self, Arg};
+use poem_loop::{Binary, Elem, Literal, Op, Reduce, Region, Shape, Unary, ValueId};
 
 /// How a parameter reaches the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

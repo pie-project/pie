@@ -48,7 +48,7 @@ members = [
     "crates/chat-template",
     "crates/media",
     "crates/kernels-cuda",
-    "crates/kernels-ir",
+    "crates/poem-loop",
     "crates/kernels-rocm",
     "crates/kernels-metal",
     "crates/engine-cuda",

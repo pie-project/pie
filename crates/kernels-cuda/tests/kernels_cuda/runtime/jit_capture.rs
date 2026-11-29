@@ -14,7 +14,7 @@ use crate::common::attn_ref::ten;
 use crate::common::{Gpu, captured, forget, replay};
 use dtype::Dtype::Bf16;
 use kernels_cuda::synth::{self, In, Plane, Region, Synthesized};
-use kernels_ir::{Binary, Literal, Op, Shape};
+use poem_loop::{Binary, Literal, Op, Shape};
 
 const WIDTH: usize = 256;
 const ROWS: usize = 4;

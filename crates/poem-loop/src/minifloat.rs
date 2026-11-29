@@ -1,6 +1,6 @@
 //! Exact IEEE / OCP minifloat floor codecs (`e4m3`, `e5m2`, `e2m1`, `ue8m0`).
 //!
-//! Used by `kernels-ir::interp` (host oracle), `engine-cpu`, and load-time
+//! Used by `poem-loop::interp` (host oracle), `engine-cpu`, and load-time
 //! constant evaluation to guarantee bit-exact agreement on OCP MX/FP8/NVFP4
 //! formats across all backends.
 

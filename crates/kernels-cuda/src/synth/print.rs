@@ -1,4 +1,4 @@
-//! A kernel (kernels-ir's kernel form) printed as CUDA C++ over the row
+//! A kernel (poem-loop's kernel form) printed as CUDA C++ over the row
 //! skeleton's hooks (`elemwise/skeleton.cuh`): one struct, pure computation.
 //!
 //! ```cpp
@@ -8,7 +8,7 @@
 //! ```
 //!
 //! fired as `::pie::elemwise::row_skeleton<Body, BLOCK, LANES, VECS, IN, OUT, ...>`. The
-//! skeleton's primitives ([`kernels_ir::skeleton::Skeleton`]) are its hooks:
+//! skeleton's primitives ([`poem_loop::skeleton::Skeleton`]) are its hooks:
 //!
 //! | primitive | hook |
 //! |---|---|
@@ -38,7 +38,7 @@
 use std::fmt::Write as _;
 
 use dtype::Dtype;
-use kernels_ir::{Binary, Elem, Expr, Kernel, Literal, Loop, Operand, Reduce, Unary};
+use poem_loop::{Binary, Elem, Expr, Kernel, Literal, Loop, Operand, Reduce, Unary};
 
 /// Where an expression is printed: a pass's element `e`, a head loop's
 /// vector `p`, or a table's column `c`.
@@ -593,7 +593,7 @@ pub fn body_with(kernel: &Kernel, packing: Option<&Packing>) -> Result<String, U
     body_with_specs(kernel, packing, 0)
 }
 
-/// [`body_with`], declaring `spec_count` Tier 2 [`kernels_ir::SpecScalar`]
+/// [`body_with`], declaring `spec_count` Tier 2 [`poem_loop::SpecScalar`]
 /// fields (`unsigned spec[spec_count];`) inside `struct Body` so two regions
 /// differing only in `eps`/`scale`/`softcap` share one compiled CUDA unit.
 pub fn body_with_specs(
@@ -891,19 +891,19 @@ fn expr(e: &Expr, at: At, elem: Elem) -> String {
         Expr::MinifloatCast { value, fmt, to_f32 } => {
             let v = o(value);
             match (fmt, to_f32) {
-                (kernels_ir::MinifloatFmt::E8m0, true) => {
+                (poem_loop::MinifloatFmt::E8m0, true) => {
                     format!("((({v}) & 0xFFu) == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((({v}) & 0xFFu) << 23u))")
                 }
-                (kernels_ir::MinifloatFmt::E8m0, false) => {
+                (poem_loop::MinifloatFmt::E8m0, false) => {
                     format!("((__float_as_uint({v}) >> 23u) & 0xFFu)")
                 }
-                (kernels_ir::MinifloatFmt::E2m1, true) => {
+                (poem_loop::MinifloatFmt::E2m1, true) => {
                     format!("((((({v}) & 8u) != 0u) ? -1.0f : 1.0f) * (((({v}) & 7u) == 0u) ? 0.0f : (((({v}) & 7u) == 1u) ? 0.5f : (((({v}) & 7u) == 2u) ? 1.0f : (((({v}) & 7u) == 3u) ? 1.5f : (((({v}) & 7u) == 4u) ? 2.0f : (((({v}) & 7u) == 5u) ? 3.0f : (((({v}) & 7u) == 6u) ? 4.0f : 6.0f))))))))")
                 }
-                (kernels_ir::MinifloatFmt::E4m3, true) => {
+                (poem_loop::MinifloatFmt::E4m3, true) => {
                     format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 3u) & 0xFu) == 0u) ? (float(({v}) & 7u) * 0.001953125f) : ((1.0f + float(({v}) & 7u) * 0.125f) * __uint_as_float(((((({v}) >> 3u) & 0xFu) + 120u) << 23u)))))")
                 }
-                (kernels_ir::MinifloatFmt::E5m2, true) => {
+                (poem_loop::MinifloatFmt::E5m2, true) => {
                     format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 2u) & 0x1Fu) == 0u) ? (float(({v}) & 3u) * 0.000015258789f) : ((1.0f + float(({v}) & 3u) * 0.25f) * __uint_as_float(((((({v}) >> 2u) & 0x1Fu) + 112u) << 23u)))))")
                 }
                 (_, false) => format!("__float_as_uint({v})"),

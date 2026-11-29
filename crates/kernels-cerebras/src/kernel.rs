@@ -1,4 +1,4 @@
-//! Hand-written kernels as modules: what sits outside a kernels-ir `Region` (a mixer, a routed
+//! Hand-written kernels as modules: what sits outside a poem-loop `Region` (a mixer, a routed
 //! bank, a tiled conv), each under the poem-ir group it implements and registered once in
 //! [`KERNELS`]. A module states its CSL sources, its poem-ir ops and, by regime, how it runs.
 //! Elementwise ops are not modules: they go through `fuse::chain` into a `Region`.
@@ -129,7 +129,7 @@ pub trait UnitKernel: Sync {
     fn lower(&self, cx: &mut Lowering, at: u32) -> R<bool>;
 }
 
-/// A kernel at a unit's roots: it lowers its node to a region step whose kernels-ir region
+/// A kernel at a unit's roots: it lowers its node to a region step whose poem-loop region
 /// states only its interface, so the roots place, chunk, feed and price it as any region, and
 /// prints the module the roots import (`in<k>` / `out<k>`, `init()`, `row()`) with its own state.
 pub trait RootKernel: Sync {

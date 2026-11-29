@@ -13,7 +13,7 @@
 //! unfused ops store it, its stream among them (read on by the norm as
 //! stored, even where nothing past the chain reads it), and sums a norm in
 //! its own order (`kernels_cuda`'s `elemwise::synth` tests hold it to the
-//! kernels-ir interpreter within each op's tolerance). Both runs decode one
+//! poem-loop interpreter within each op's tolerance). Both runs decode one
 //! sequence, the reference's greedy picks, and each step's logits stay
 //! within a share of their spread or of the ops' own carry ([`close`]).
 
@@ -463,7 +463,7 @@ fn an_anchored_region_serves_the_logits_of_its_ops() {
     }
 }
 
-/// Each KV append an epilogue pages into the cache (kernels-ir's `Paged`:
+/// Each KV append an epilogue pages into the cache (poem-loop's `Paged`:
 /// the qkv write's k and v, at their pages and slots, from the epilogue's
 /// own registers) served against the products, their ops and the cache's
 /// own append as their own kernels, over a bf16 cache and an e4m3 one (each

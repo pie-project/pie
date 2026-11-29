@@ -12,8 +12,8 @@ use dtype::Dtype::Bf16;
 use kernels_cuda::elemwise::skeleton;
 use kernels_cuda::jit::Ctx;
 use kernels_cuda::synth::{self, Body, In, Out, Plane, Region};
-use kernels_ir::interp::Arg;
-use kernels_ir::{Binary, Literal, Op, Reduce, Shape, Unary};
+use poem_loop::interp::Arg;
+use poem_loop::{Binary, Literal, Op, Reduce, Shape, Unary};
 
 use super::within::{EXACT, NORM, assert_within, deterministic, reference, row_of, widened};
 
@@ -83,7 +83,7 @@ fn hand_body() -> Body {
     Body {
         hash,
         source,
-        stem: kernels_ir::ShapeStem {
+        stem: poem_loop::ShapeStem {
             stem_hash: hash,
             width: 0,
             param_count: 3,
@@ -496,7 +496,7 @@ fn universal_loop_floor_runs_wide_softcap_scalar_tail_f32_erf_floor_and_in_place
         // Spot-check row 1 & 2 against interpreter and exact match with graph replay.
         for r in 1..3 {
             let row_slice = &x_f32[r * width..(r + 1) * width];
-            let want = kernels_ir::interp::eval(&region, &[Arg::Row(row_slice.to_vec())])
+            let want = poem_loop::interp::eval(&region, &[Arg::Row(row_slice.to_vec())])
                 .expect("eval")
                 .remove(0);
             for c in [0, 1, 7, 8191, 8192, 131_071, 262_143] {
@@ -551,7 +551,7 @@ fn universal_loop_floor_runs_wide_softcap_scalar_tail_f32_erf_floor_and_in_place
 
         let got = gpu.down::<f32>(y_dev, rows * width);
         for r in 0..rows {
-            let want = kernels_ir::interp::eval(
+            let want = poem_loop::interp::eval(
                 &region,
                 &[Arg::Row(x_host[r * width..(r + 1) * width].to_vec())],
             )
@@ -614,7 +614,7 @@ fn universal_loop_floor_runs_wide_softcap_scalar_tail_f32_erf_floor_and_in_place
 /// Poem 3.0 Phase 4 Out-of-Band Sanitizer Graduation Gate on live GPU:
 /// Captures a synthesized kernel at `bucket = 16`, replays with `live = 7, offset = 5`
 /// on NaN-poisoned (`0x7fc0_beef`) input and output buffers, verifying:
-/// 1. Every live row (`5..12`) matches `kernels_ir::interp::eval` with zero NaN leaks;
+/// 1. Every live row (`5..12`) matches `poem_loop::interp::eval` with zero NaN leaks;
 /// 2. Every padding row (`0..5` and `12..16`) retains exact `0x7fc0_beef` bits;
 /// 3. A mis-windowed replay (`live = 8`) is deterministically caught as a padding clobber at row 12.
 #[test]
@@ -674,7 +674,7 @@ fn sanitizer_graduation_gate_verifies_nan_padded_graph_replay_and_catches_clobbe
     let got = gpu.down::<f32>(y_dev, BUCKET * WIDTH);
     for r in 0..BUCKET {
         if (OFFSET..OFFSET + LIVE).contains(&r) {
-            let want = kernels_ir::interp::eval(
+            let want = poem_loop::interp::eval(
                 &region,
                 &[Arg::Row(x_host[r * WIDTH..(r + 1) * WIDTH].to_vec())],
             )

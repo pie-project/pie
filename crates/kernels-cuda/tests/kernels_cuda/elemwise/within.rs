@@ -3,7 +3,7 @@
 //! The contract a generated row kernel (and a hand body in the row skeleton)
 //! is held to, and its tolerances.
 //!
-//! - **The reference** is the kernels-ir interpreter (`interp::eval`): the
+//! - **The reference** is the poem-loop interpreter (`interp::eval`): the
 //!   region's own math, f32 ops as the region states them, a reduction's sum
 //!   in f64 and rounded to f32 once.
 //! - **Exact where the region says.** A value rounds to its dtype where the
@@ -93,22 +93,22 @@ pub(super) fn widened(row: &[u16]) -> Vec<f32> {
 /// `r`'s arguments: each result's rows end to end, as its bf16 plane holds
 /// them.
 pub(super) fn reference(
-    region: &kernels_ir::Region,
+    region: &poem_loop::Region,
     rows: usize,
-    args: impl Fn(usize) -> Vec<kernels_ir::interp::Arg>,
+    args: impl Fn(usize) -> Vec<poem_loop::interp::Arg>,
 ) -> Vec<Vec<f32>> {
     let mut out = vec![Vec::new(); region.results.len()];
     for r in 0..rows {
         let results =
-            kernels_ir::interp::eval(region, &args(r)).expect("the interpreter runs the region");
+            poem_loop::interp::eval(region, &args(r)).expect("the interpreter runs the region");
         for (k, row) in results.into_iter().enumerate() {
-            out[k].extend(row.into_iter().map(kernels_ir::skeleton::round_bf16));
+            out[k].extend(row.into_iter().map(poem_loop::skeleton::round_bf16));
         }
     }
     out
 }
 
 /// Row `r` of a plane of rows `width` wide, widened.
-pub(super) fn row_of(plane: &[u16], r: usize, width: usize) -> kernels_ir::interp::Arg {
-    kernels_ir::interp::Arg::Row(widened(&plane[r * width..(r + 1) * width]))
+pub(super) fn row_of(plane: &[u16], r: usize, width: usize) -> poem_loop::interp::Arg {
+    poem_loop::interp::Arg::Row(widened(&plane[r * width..(r + 1) * width]))
 }

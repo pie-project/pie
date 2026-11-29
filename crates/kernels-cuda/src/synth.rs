@@ -1,10 +1,10 @@
-//! Generated row kernels: a fused region (kernels-ir's [`Region`]),
-//! scheduled ([`kernels_ir::schedule`]) and printed as CUDA C++ ([`print`],
+//! Generated row kernels: a fused region (poem-loop's [`Region`]),
+//! scheduled ([`poem_loop::schedule`]) and printed as CUDA C++ ([`print`],
 //! a [`Body`]), compiled with the row skeleton (`elemwise/skeleton.cuh`) into a
 //! unit of its own and fired over the region's planes.
 //!
 //! - **What the skeleton takes** ([`supports`]): a region of pure math that
-//!   the row core schedules (`kernels_ir::schedule`), over one or more
+//!   the row core schedules (`poem_loop::schedule`), over one or more
 //!   parameters and to one or more results, every result a bf16 row and
 //!   every parameter a bf16 or f32 row (its own, one every row reads, or
 //!   one picked by id) or one element a row (bf16, f32 or i32), the row
@@ -27,8 +27,8 @@ use std::sync::{Mutex, OnceLock};
 use dtype::Dtype;
 
 pub use crate::elemwise::skeleton::{MAX_WIDTH, Plane, lanes};
-pub use kernels_ir::Region;
-use kernels_ir::{Op, Shape};
+pub use poem_loop::Region;
+use poem_loop::{Op, Shape};
 
 /// Maximum Tier 2 `SpecScalar` values carried in `struct Body`.
 const MAX_SPECS: usize = 16;
@@ -41,9 +41,9 @@ pub struct Body {
     /// FNV-1a over `source`: the body's part of a generated kernel's key.
     pub hash: u64,
     /// Tier 1 compile-time structural stem (`ShapeStem`, Axiom 3.2).
-    pub stem: kernels_ir::ShapeStem,
+    pub stem: poem_loop::ShapeStem,
     /// Tier 2 launch-time specialization scalars (`SpecScalar`, Axiom 3.2).
-    pub specs: Vec<kernels_ir::SpecScalar>,
+    pub specs: Vec<poem_loop::SpecScalar>,
     /// The passes the body makes over the row.
     pub passes: u32,
     /// The floats it tables what a column alone computes in.
@@ -60,12 +60,12 @@ pub struct Body {
 }
 
 impl Body {
-    /// `region` scheduled and printed (hoisting Tier 2 [`kernels_ir::SpecScalar`]s
+    /// `region` scheduled and printed (hoisting Tier 2 [`poem_loop::SpecScalar`]s
     /// out of the compiled source into `struct Body`), or why the row core or
     /// the printer does not take it.
     pub fn of(region: &Region) -> Result<Body, Refusal> {
         let (stem_region, stem, specs) = region.hoist_spec_scalars();
-        let kernel = kernels_ir::schedule(&stem_region)
+        let kernel = poem_loop::schedule(&stem_region)
             .map_err(|why| refusal(format!("the row core does not schedule the region: {why}")))?;
         let spec_count = specs.len();
         let printed = |packing: Option<&print::Packing>| {
@@ -77,7 +77,7 @@ impl Body {
                 },
             )?;
             Ok::<Body, Refusal>(Body {
-                hash: kernels_ir::fnv1a64(source.as_bytes()),
+                hash: poem_loop::fnv1a64(source.as_bytes()),
                 source,
                 stem: stem.clone(),
                 specs: specs.clone(),
@@ -727,7 +727,7 @@ impl Synthesized {
 
 #[cfg(test)]
 mod tests {
-    use kernels_ir::{Binary, Literal, Op, Reduce, Shape, Unary};
+    use poem_loop::{Binary, Literal, Op, Reduce, Shape, Unary};
 
     use super::*;
 
@@ -818,7 +818,7 @@ mod tests {
     /// A head's norm and its turn, as the chain lowers them: the head
     /// `head` wide, its first `rotary` dims' pairs `span` apart turned.
     fn norm_turn(head: u32, rotary: u32, span: u32) -> Region {
-        use kernels_ir::build::{Ops, Pairs, Turn};
+        use poem_loop::build::{Ops, Pairs, Turn};
         let mut b = Ops::new(3);
         let n = b.rms_normed(0, head, 1e-6);
         let y = b.push(Op::Binary(Binary::Mul, n, 1));

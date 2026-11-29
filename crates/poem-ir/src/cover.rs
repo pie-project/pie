@@ -41,15 +41,15 @@ pub struct BindingId(pub u32);
 pub enum Binding {
     /// Entry inside a loaded `.piepack` table.
     Pack(BindingId),
-    /// Dynamically synthesized `kernels-ir` `Region` keyed by `Region::key()`.
+    /// Dynamically synthesized `poem-loop` `Region` keyed by `Region::key()`.
     SynthRegion(u64),
-    /// Dynamically synthesized `kernels-ir` `Anchored` contraction+epilogue keyed by `Anchored::key()`.
+    /// Dynamically synthesized `poem-loop` `Anchored` contraction+epilogue keyed by `Anchored::key()`.
     SynthAnchored(u64),
-    /// Dynamically synthesized `kernels-ir` `Anchored` epilogue over a landed product.
+    /// Dynamically synthesized `poem-loop` `Anchored` epilogue over a landed product.
     SynthEpilogue(u64),
 }
 
-/// Optional per-site metadata for synthesized `kernels-ir` realizations.
+/// Optional per-site metadata for synthesized `poem-loop` realizations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct SynthSite {
     /// Non-default input read descriptors (`by`/`from`) for `Binding::SynthRegion`.
@@ -424,7 +424,7 @@ pub struct Realization {
     /// `(input_index_in_cover_ins, LayoutReq)` requirements on boundary inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout_reqs: Vec<(u8, LayoutReq)>,
-    /// Optional per-site metadata for synthesized `kernels-ir` realizations.
+    /// Optional per-site metadata for synthesized `poem-loop` realizations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synth: Option<SynthSite>,
     /// Canonical match-time call binding (`symbol`, `alt`, `ins`, `outs`, `attrs`).

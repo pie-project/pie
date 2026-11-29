@@ -37,7 +37,7 @@ pub enum RArg {
 /// A printed region over the array.
 #[derive(Clone, Debug)]
 pub struct GReg {
-    pub region: kernels_ir::Region,
+    pub region: poem_loop::Region,
     pub args: Vec<RArg>,
     pub outs: Vec<ValueId>,
     pub params: Vec<ParamAt>,
@@ -365,7 +365,7 @@ impl Lw<'_> {
                 for (k, input) in chain.ins.iter().enumerate() {
                     let base = self.canon(r.cols(input.value).base);
                     let from = r.cols(input.value).from + input.from;
-                    let scalar = chain.region.params[k] == kernels_ir::Shape::Scalar;
+                    let scalar = chain.region.params[k] == poem_loop::Shape::Scalar;
                     let weight = matches!(
                         t.values.get(base.0 as usize).map(|d| &d.def),
                         Some(Def::Weight(_))

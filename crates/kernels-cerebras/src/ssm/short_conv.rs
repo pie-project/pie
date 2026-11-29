@@ -88,9 +88,9 @@ impl UnitKernel for ShortConv {
                 dtype: dtype(y),
             }],
             // (its interface alone: a row in, a row out; its code the module's)
-            region: kernels_ir::Region {
+            region: poem_loop::Region {
                 width,
-                params: vec![kernels_ir::Shape::Row],
+                params: vec![poem_loop::Shape::Row],
                 ops: Vec::new(),
                 results: vec![0],
                 rounds: Vec::new(),

@@ -79,7 +79,7 @@ pub enum TOp {
 /// A printed region and what it reads and makes.
 #[derive(Clone, Debug)]
 pub struct TReg {
-    pub region: kernels_ir::Region,
+    pub region: poem_loop::Region,
     pub ins: Vec<RegIn>,
     pub outs: Vec<ValueId>,
     /// The columns a call of the module runs (the row a chunk at a time).
@@ -274,7 +274,7 @@ impl L<'_> {
             let mut ins = Vec::new();
             let mut grid = None;
             for (k, i) in c.ins.iter().enumerate() {
-                if c.region.params[k] == kernels_ir::Shape::Scalar || i.by.is_some() {
+                if c.region.params[k] == poem_loop::Shape::Scalar || i.by.is_some() {
                     return Err(refuse(
                         self.t,
                         c.nodes[0] as usize,
@@ -1417,7 +1417,7 @@ pub type Rows = crate::compile::stream::host::Rows;
 /// The program run on the host as its kernels compute: each convolution's weights read off the
 /// compile's own stream (its spans over the checkpoint's values, unpacked), its input rounded to
 /// the build's 16-bit type, summed in f32 in the order a PE sums (taps, then input rows); the
-/// norms' statistics in f64; the regions by `kernels_ir::interp`; the attention's keys and values
+/// norms' statistics in f64; the regions by `poem_loop::interp`; the attention's keys and values
 /// 16-bit. `get` gives a value's rows by id (a weight, or a host value); returns each output's.
 #[allow(clippy::too_many_lines)]
 pub fn emulate(p: &TileProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32, Vec<f32>>> {
@@ -1623,11 +1623,11 @@ pub fn emulate(p: &TileProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
         .collect())
 }
 
-fn eval_args(r: &kernels_ir::Region, args: &[kernels_ir::interp::Arg]) -> R<Vec<Vec<f32>>> {
-    kernels_ir::interp::eval(r, args).map_err(|e| format!("{e:?}"))
+fn eval_args(r: &poem_loop::Region, args: &[poem_loop::interp::Arg]) -> R<Vec<Vec<f32>>> {
+    poem_loop::interp::eval(r, args).map_err(|e| format!("{e:?}"))
 }
 
-type Eval = dyn Fn(&kernels_ir::Region, &[kernels_ir::interp::Arg]) -> R<Vec<Vec<f32>>>;
+type Eval = dyn Fn(&poem_loop::Region, &[poem_loop::interp::Arg]) -> R<Vec<Vec<f32>>>;
 
 /// Region `r` over every row of its inputs: its residents `res` (in order), a norm's scale and
 /// shift from `scales`.
@@ -1639,7 +1639,7 @@ fn region_rows(
     scales: &BTreeMap<usize, (Vec<f32>, Vec<f32>)>,
     ev: &Eval,
 ) -> R<()> {
-    use kernels_ir::interp::Arg;
+    use poem_loop::interp::Arg;
     let w = r.region.width as usize;
     let rows = r
         .ins

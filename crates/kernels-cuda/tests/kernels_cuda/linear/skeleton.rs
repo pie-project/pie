@@ -1,6 +1,6 @@
 //! The contraction skeletons (`linear::skeleton`) with an epilogue filled in land
 //! what the anchored region states: each skeleton and each epilogue against
-//! kernels-ir's interpreter (`anchor::eval`), within the tolerances below
+//! poem-loop's interpreter (`anchor::eval`), within the tolerances below
 //! (in bf16 ulps, as `elemwise::within` counts them), and the same bits on
 //! a second fire.
 //!
@@ -27,9 +27,9 @@ use kernels_cuda::linear::skeleton::{
     self, Anchored, Contraction, Epilogue, In, Input, Layout, Pointwise, Quant, Skeleton,
 };
 use kernels_cuda::tuning::Tuning;
-use kernels_ir::anchor::{Given, eval};
-use kernels_ir::skeleton::round_bf16;
-use kernels_ir::{Binary, Literal, Op, Region, Shape, Unary};
+use poem_loop::anchor::{Given, eval};
+use poem_loop::skeleton::round_bf16;
+use poem_loop::{Binary, Literal, Op, Region, Shape, Unary};
 
 fn contraction(n: usize, k: usize, layout: Layout, acc: Option<Dtype>) -> Contraction {
     Contraction {
@@ -586,8 +586,8 @@ fn cublaslts_own_epilogue_lands_the_anchored_region() {
 /// row's position (NeoX halves, every column of the head), v's as they are,
 /// each landing its own window: q, k, v.
 fn qkv(q_heads: usize, kv_heads: usize, hd: usize, k: usize, normed: bool) -> Anchored {
-    use kernels_ir::anchor::Window;
-    use kernels_ir::build::{Ops, Pairs, Turn};
+    use poem_loop::anchor::Window;
+    use poem_loop::build::{Ops, Pairs, Turn};
     let (q, kv) = (q_heads * hd, kv_heads * hd);
     let n = q + 2 * kv;
     let params = if normed { 4 } else { 2 };
@@ -847,8 +847,8 @@ fn a_turned_row_past_the_row_skeletons_width_lands_on_its_slices() {
 #[test]
 fn a_paged_epilogue_lands_k_and_v_in_their_caches_rows() {
     use kernels_cuda::linear::skeleton::{CacheDtype, CachePlane, Paged, Paging};
-    use kernels_ir::anchor::{Window, paged_rows};
-    use kernels_ir::build::{Ops, Pairs, Turn};
+    use poem_loop::anchor::{Window, paged_rows};
+    use poem_loop::build::{Ops, Pairs, Turn};
     let (qh, kvh, hd, k) = (4usize, 2usize, 64usize, 256usize);
     let (q, kv) = (qh * hd, kvh * hd);
     let n = q + 2 * kv;
@@ -1076,7 +1076,7 @@ fn e4m3_of(byte: u8) -> f32 {
 /// the whole heads it holds.
 #[test]
 fn a_head_major_window_lands_a_head_of_every_stride() {
-    use kernels_ir::anchor::Window;
+    use poem_loop::anchor::Window;
     for (rows, d, n, through) in [
         (5usize, 64usize, 256usize, false),
         (5, 64, 256, true),

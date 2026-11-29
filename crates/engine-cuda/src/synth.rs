@@ -1,5 +1,5 @@
 //! The generated row kernels a load fires: one for each `fused.region`
-//! region (kernels-ir's, as the compiler folded it) and width its trace
+//! region (poem-loop's, as the compiler folded it) and width its trace
 //! holds (`compiler.synth_regions`), each held to the row skeleton's contract
 //! ([`kernels_cuda::synth::supports`]), printed by kernels-cuda and loaded
 //! with the model, so that no fire compiles one or loads its module.
@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use kernels_ir::{Anchored, Region};
+use poem_loop::{Anchored, Region};
 use poem_ir::{Def, Dtype, Ty, ValueDecl};
 use poem_ir::{RegionRead, Trace, ValueId};
 
@@ -63,7 +63,7 @@ pub fn annotate_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64
         let worth = skinny
             || !anchored.paged.is_empty()
             || !anchored.windows.is_empty()
-            || anchored.contraction.layout != kernels_ir::Layout::Dense
+            || anchored.contraction.layout != poem_loop::Layout::Dense
             || anchored.contraction.acc.is_none();
         worth && kernels_cuda::linear::skeleton::serves(anchored, ins, outs).is_ok()
     })
@@ -178,17 +178,17 @@ pub fn pack_body_key(binding: poem_ir::BindingId, span_start: u32) -> u64 {
     bytes[..8].copy_from_slice(b"PIEPACKB");
     bytes[8..12].copy_from_slice(&binding.0.to_le_bytes());
     bytes[12..16].copy_from_slice(&span_start.to_le_bytes());
-    kernels_ir::fnv1a64(&bytes)
+    poem_loop::fnv1a64(&bytes)
 }
 
 fn extract_pack_specs(
     nodes: &[poem_ir::Node],
     specs: &[poem_ir::SpecExtract],
-) -> std::result::Result<Vec<kernels_ir::SpecScalar>, String> {
+) -> std::result::Result<Vec<poem_loop::SpecScalar>, String> {
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         match *spec {
-            poem_ir::SpecExtract::ConstF32(v) => out.push(kernels_ir::SpecScalar::F32(v)),
+            poem_ir::SpecExtract::ConstF32(v) => out.push(poem_loop::SpecScalar::F32(v)),
             poem_ir::SpecExtract::NodeEps(idx) => {
                 let tail = nodes.get(idx as usize..).ok_or_else(|| {
                     format!("spec_eps({idx}) out of bounds for {}-node span", nodes.len())
@@ -209,7 +209,7 @@ fn extract_pack_specs(
                         poem_ir::Operands::name(&tail[0].op)
                     ));
                 };
-                out.push(kernels_ir::SpecScalar::F32(eps));
+                out.push(poem_loop::SpecScalar::F32(eps));
             }
             poem_ir::SpecExtract::NodeScale(idx) => {
                 let node = nodes.get(idx as usize).ok_or_else(|| {
@@ -226,7 +226,7 @@ fn extract_pack_specs(
                         ));
                     }
                 };
-                out.push(kernels_ir::SpecScalar::F32(scale));
+                out.push(poem_loop::SpecScalar::F32(scale));
             }
             poem_ir::SpecExtract::NodePlusOne(idx) => {
                 let tail = nodes.get(idx as usize..).ok_or_else(|| {
@@ -249,7 +249,7 @@ fn extract_pack_specs(
                 } else {
                     0.0f32
                 };
-                out.push(kernels_ir::SpecScalar::F32(off));
+                out.push(poem_loop::SpecScalar::F32(off));
             }
         }
     }
@@ -424,12 +424,12 @@ impl Regions {
                                 .ok_or_else(|| broken(format!("value {} is a struct", v.0)))
                         })
                         .collect::<Result<Vec<Out>>>()?;
-                    let source_hash = kernels_ir::fnv1a64(source.as_bytes());
+                    let source_hash = poem_loop::fnv1a64(source.as_bytes());
                     let body = kernels_cuda::synth::Body {
                         hash: source_hash,
                         source: source.clone(),
-                        stem: kernels_ir::ShapeStem {
-                            stem_hash: kernels_ir::fnv1a64(stem.as_bytes()) ^ source_hash,
+                        stem: poem_loop::ShapeStem {
+                            stem_hash: poem_loop::fnv1a64(stem.as_bytes()) ^ source_hash,
                             width,
                             param_count: cover.ins.len() as u32,
                             result_count: cover.outs.len() as u32,

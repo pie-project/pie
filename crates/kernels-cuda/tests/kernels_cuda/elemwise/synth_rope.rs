@@ -9,7 +9,7 @@
 //! the turn.
 //!
 //! Each region is the one poem-compiler's `fuse::chain` lowers the two ops
-//! to (kernels-ir's `build`, the builder it lowers with): the norm over
+//! to (poem-loop's `build`, the builder it lowers with): the norm over
 //! each head (the row read as its heads, one head's weight across them, or
 //! a row one head wide normed as a row), its row rounded to bf16 as the
 //! norm's plane stores it, then each head turned as the rotation kernels
@@ -29,9 +29,9 @@ use kernels_cuda::elemwise::{norm, norm_rope, rope};
 use kernels_cuda::jit::Ctx;
 use kernels_cuda::synth::{self, In, Out, Plane, Region, Schedule, Synthesized};
 use kernels_cuda::tuning::Tuning;
-use kernels_ir::build::{Ops, Pairs, Ramp, Turn};
-use kernels_ir::interp::Arg;
-use kernels_ir::{Binary, Op, Shape};
+use poem_loop::build::{Ops, Pairs, Ramp, Turn};
+use poem_loop::interp::Arg;
+use poem_loop::{Binary, Op, Shape};
 
 use super::within::{TURN, apart, assert_within, deterministic, reference, row_of, widened};
 

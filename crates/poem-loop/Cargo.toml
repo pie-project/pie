@@ -1,5 +1,5 @@
 [package]
-name = "kernels-ir"
+name = "poem-loop"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
@@ -10,7 +10,7 @@ repository = "https://github.com/pie-project/pie"
 publish = false
 
 [lib]
-name = "kernels_ir"
+name = "poem_loop"
 path = "src/lib.rs"
 
 [dependencies]

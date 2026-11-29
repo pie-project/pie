@@ -2,7 +2,7 @@
 
 //! The chains the fold forms as one generated row kernel on CUDA (a residual
 //! add and its RMS norm, either way round), each against its own ops fired
-//! unfused and against the kernels-ir interpreter: what each lands.
+//! unfused and against the poem-loop interpreter: what each lands.
 //!
 //! Each region here is the one poem-compiler's `fuse::chain` lowers the
 //! chain's ops to on the catalog's models, op for op and in its parameters'
@@ -31,8 +31,8 @@ use kernels_cuda::elemwise::{norm, pointwise};
 use kernels_cuda::jit::Ctx;
 use kernels_cuda::synth::{self, In, Out, Plane, Region, Synthesized};
 use kernels_cuda::tuning::Tuning;
-use kernels_ir::interp::{self, Arg};
-use kernels_ir::{Binary, Literal, Op, Reduce, Shape, Unary};
+use poem_loop::interp::{self, Arg};
+use poem_loop::{Binary, Literal, Op, Reduce, Shape, Unary};
 
 use super::within::{EXACT, NORM, apart, assert_within, deterministic, widened};
 
@@ -458,7 +458,7 @@ fn land(chain: Chain, rows: usize, width: usize, by: Option<Knobs>) -> Landed {
     Landed { stream, out }
 }
 
-/// The chain's region by the kernels-ir interpreter, row by row: the
+/// The chain's region by the poem-loop interpreter, row by row: the
 /// region's own math in f32, each value rounded where it is defined.
 fn math(chain: Chain, rows: usize, width: usize) -> Landed {
     let (x, y, w, w1) = draw(rows, width);

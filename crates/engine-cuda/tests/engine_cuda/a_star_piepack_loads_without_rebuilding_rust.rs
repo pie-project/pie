@@ -188,20 +188,20 @@ fn run_star_kernel_sanitizer_gate(pack: &Piepack) {
     let win = SanitizerWindow::default(); // bucket=16, live=7, offset=5, width=64
     let width = win.width as u32;
     let eps: f32 = 1e-6;
-    let hash = kernels_ir::fnv1a64(source.as_bytes());
+    let hash = poem_loop::fnv1a64(source.as_bytes());
     let body = kernels_cuda::synth::Body {
         hash,
         source: source.clone(),
-        stem: kernels_ir::ShapeStem {
-            stem_hash: kernels_ir::fnv1a64(stem.as_bytes()) ^ hash,
+        stem: poem_loop::ShapeStem {
+            stem_hash: poem_loop::fnv1a64(stem.as_bytes()) ^ hash,
             width,
             param_count: 3,
             result_count: 2,
             spec_count: 2,
         },
         specs: vec![
-            kernels_ir::SpecScalar::F32(eps),
-            kernels_ir::SpecScalar::F32(0.0),
+            poem_loop::SpecScalar::F32(eps),
+            poem_loop::SpecScalar::F32(0.0),
         ],
         passes: *passes,
         shares: *shares,

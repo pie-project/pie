@@ -1799,10 +1799,10 @@ name = "engine-cpu"
 version = "0.6.0"
 dependencies = [
  "engine",
- "kernels-ir",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "poem-loop",
  "tokio",
  "tracing",
  "transport",
@@ -1821,7 +1821,6 @@ dependencies = [
  "eta-exec",
  "inferlet",
  "kernels-cuda",
- "kernels-ir",
  "kernels-rocm",
  "libc",
  "memmap2",
@@ -1832,6 +1831,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "state",
  "tempfile",
  "toml",
@@ -3120,10 +3120,10 @@ name = "kernels-cerebras"
 version = "0.6.0"
 dependencies = [
  "blake3",
- "kernels-ir",
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "serde",
  "serde_json",
 ]
@@ -3134,17 +3134,10 @@ version = "0.6.0"
 dependencies = [
  "cudarc",
  "engine",
- "kernels-ir",
  "pie-dtype",
  "pie-profile",
+ "poem-loop",
  "tracing",
-]
-
-[[package]]
-name = "kernels-ir"
-version = "0.6.0"
-dependencies = [
- "pie-dtype",
 ]
 
 [[package]]
@@ -3153,11 +3146,11 @@ version = "0.6.0"
 dependencies = [
  "block2",
  "cc",
- "kernels-ir",
  "objc2",
  "objc2-metal",
  "pie-dtype",
  "pie-profile",
+ "poem-loop",
 ]
 
 [[package]]
@@ -3165,12 +3158,12 @@ name = "kernels-rocm"
 version = "0.6.0"
 dependencies = [
  "engine",
- "kernels-ir",
  "kernels-rocm",
  "libloading 0.9.0",
  "miniz_oxide 0.9.1",
  "pie-dtype",
  "pie-profile",
+ "poem-loop",
  "tracing",
  "zstd 0.14.3",
 ]
@@ -3180,17 +3173,17 @@ name = "kernels-slang"
 version = "0.6.0"
 dependencies = [
  "ash",
- "kernels-ir",
  "pie-dtype",
+ "poem-loop",
 ]
 
 [[package]]
 name = "kernels-xla"
 version = "0.6.0"
 dependencies = [
- "kernels-ir",
  "pie-dtype",
  "pie-profile",
+ "poem-loop",
 ]
 
 [[package]]
@@ -4341,10 +4334,10 @@ version = "0.6.0"
 dependencies = [
  "chat-template",
  "checkpoint",
- "kernels-ir",
  "pie-poem",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "serde",
  "thiserror 2.0.21",
  "tokenizer",
@@ -4509,6 +4502,13 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poem-loop"
+version = "0.6.0"
+dependencies = [
+ "pie-dtype",
 ]
 
 [[package]]

@@ -798,7 +798,7 @@ pub fn program_at(
                 .iter()
                 .enumerate()
                 .map(|(k, input)| {
-                    if chain.region.params[k] == kernels_ir::Shape::Scalar {
+                    if chain.region.params[k] == poem_loop::Shape::Scalar {
                         ParamAt::Scalar
                     } else if input.shared || input.by.is_some() || r.lane(input.value) {
                         ParamAt::Resident

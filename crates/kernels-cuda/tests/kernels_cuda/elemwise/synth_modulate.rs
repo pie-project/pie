@@ -23,8 +23,8 @@ use kernels_cuda::elemwise::{modulate, norm};
 use kernels_cuda::jit::Ctx;
 use kernels_cuda::synth::{self, In, Out, Plane, Region, Synthesized};
 use kernels_cuda::tensor::Tensor;
-use kernels_ir::interp::Arg;
-use kernels_ir::{Binary, Literal, Op, Reduce, Shape, Unary};
+use poem_loop::interp::Arg;
+use poem_loop::{Binary, Literal, Op, Reduce, Shape, Unary};
 
 use super::within::{EXACT, NORM_SCALED, apart, assert_within, deterministic, reference, row_of};
 

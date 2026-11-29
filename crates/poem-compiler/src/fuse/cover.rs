@@ -558,7 +558,7 @@ pub fn annotate_rules<'r>(
 pub fn annotate_anchors(
     mut trace: Trace,
     serves: anchor::Serves<'_>,
-) -> (Trace, BTreeMap<u64, kernels_ir::Anchored>) {
+) -> (Trace, BTreeMap<u64, poem_loop::Anchored>) {
     let mut anchored = BTreeMap::new();
     let formed = anchor::anchors(&trace, serves);
     if formed.is_empty() {
@@ -644,7 +644,7 @@ pub fn annotate_anchors(
 pub fn annotate_chains(
     mut trace: Trace,
     serves: Serves<'_>,
-) -> (Trace, BTreeMap<u64, kernels_ir::Region>) {
+) -> (Trace, BTreeMap<u64, poem_loop::Region>) {
     let mut regions = BTreeMap::new();
     let formed = chain::chains(&trace, serves);
     if formed.is_empty() {

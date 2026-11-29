@@ -1,9 +1,9 @@
 //! Vertical fusion into generated kernels: the elementwise and row ops a
 //! trace runs back to back, formed into chains and each lowered to a
-//! region (kernels-ir's [`Region`], a function of one row) that kernels-*
+//! region (poem-loop's [`Region`], a function of one row) that kernels-*
 //! `synth` builds one kernel for. The compiler hands over the region alone:
-//! whether a chain is one the row core schedules is kernels-ir's question
-//! ([`kernels_ir::schedule`]), and each backend prints its own kernel.
+//! whether a chain is one the row core schedules is poem-loop's question
+//! ([`poem_loop::schedule`]), and each backend prints its own kernel.
 //!
 //! **Forming** is conservative, as the fuse rules are: a chain is a run of
 //! ops, each one this module lowers, each reading a value an earlier op of
@@ -38,8 +38,8 @@
 
 use std::collections::BTreeMap;
 
-use kernels_ir::build::{self, Ops};
-use kernels_ir::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
+use poem_loop::build::{self, Ops};
+use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
     ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
     RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
@@ -227,7 +227,7 @@ fn held(trace: &Trace, run: &[u32], escapes: &Escapes, serves: Serves<'_>) -> Op
             let Some(chain) = lower(trace, part, escapes) else {
                 continue;
             };
-            let fits = kernels_ir::schedule(&chain.region).is_ok()
+            let fits = poem_loop::schedule(&chain.region).is_ok()
                 && serves(&chain.region, &chain.ins, &chain.outs)
                 && lands_apart(trace, &chain);
             if fits {
@@ -669,7 +669,7 @@ fn lowers_explicitly(op: &Operation) -> bool {
 }
 
 /// The rotation `turn` states of `head_dim`-wide heads of a row of `width`
-/// at `theta`, as kernels-ir's builder turns it; `None` for a turn it does not.
+/// at `theta`, as poem-loop's builder turns it; `None` for a turn it does not.
 pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Option<build::Turn> {
     if head_dim == 0 || !width.is_multiple_of(head_dim) {
         return None;
@@ -1540,7 +1540,7 @@ impl Builder {
                     // a bare scale multiplies by itself as x's dtype holds
                     // it (`mul_scalar`), a scaled silu by the f32
                     let k = if *act == ActFn::Identity && dtype_of(trace, *x) == Dtype::Bf16 {
-                        kernels_ir::skeleton::round_bf16(*k)
+                        poem_loop::skeleton::round_bf16(*k)
                     } else {
                         *k
                     };

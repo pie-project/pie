@@ -1,13 +1,13 @@
 //! Under `compiler.synth_anchors`, a matmul and the pointwise ops over its
-//! product form an anchor (`fuse::anchor`): one kernels-ir anchored region,
+//! product form an anchor (`fuse::anchor`): one poem-loop anchored region,
 //! its contraction the matmul and its epilogue the ops, verified pointwise
 //! over the product tile and folded into one `fused.anchored` op where the
 //! backend serves it. The product keeps its accumulator through a bias
 //! alone, and the interpreter lands what the ops do over it.
 
-use kernels_ir::anchor::{Given, eval};
-use kernels_ir::skeleton::round_bf16;
-use kernels_ir::{Anchored, Input, Layout};
+use poem_loop::anchor::{Given, eval};
+use poem_loop::skeleton::round_bf16;
+use poem_loop::{Anchored, Input, Layout};
 use poem::ops::{attn, elemwise, linear};
 use poem::pattern::{Pattern, template};
 use poem_compiler::fuse::anchor::{Anchor, anchors};
@@ -21,7 +21,7 @@ fn trace(build: impl FnOnce(&Pattern)) -> Trace {
     template(build).trace
 }
 
-/// Every anchor kernels-ir verifies.
+/// Every anchor poem-loop verifies.
 fn all(_: &Anchored, _: &[Dtype], _: &[Dtype]) -> bool {
     true
 }
@@ -196,7 +196,7 @@ fn a_fold_lands_one_op_where_the_backend_serves_it() {
 /// position one a row; the cache write after it reads the pieces it lands.
 #[test]
 fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
-    use kernels_ir::Window;
+    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
     const D: u32 = 16;
@@ -305,7 +305,7 @@ fn a_rows_norm_over_a_piece_is_no_ones_span() {
 /// value landed.
 #[test]
 fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
-    use kernels_ir::{CacheDtype, CachePlane, Paged};
+    use poem_loop::{CacheDtype, CachePlane, Paged};
     use poem::ops::gather;
     use poem_ir::Turn;
     const D: u32 = 16;
@@ -390,7 +390,7 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
 /// product (a head of every two), k and v the cache's planes.
 #[test]
 fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
-    use kernels_ir::Window;
+    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
     const D: u32 = 16;
@@ -448,7 +448,7 @@ fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
 /// gate's heads its products as they are summed.
 #[test]
 fn a_gated_qs_windows_land_its_norms_and_partial_turn() {
-    use kernels_ir::Window;
+    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
     const D: u32 = 16;

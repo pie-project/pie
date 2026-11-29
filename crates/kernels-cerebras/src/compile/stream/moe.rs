@@ -7,8 +7,8 @@
 
 use poem_ir::{Dtype, Linear, Operation, RouteScore, Trace, ValueId};
 
-use kernels_ir::build::Ops;
-use kernels_ir::{Binary, Op, Reduce, Region, Shape, Unary};
+use poem_loop::build::Ops;
+use poem_loop::{Binary, Op, Reduce, Region, Shape, Unary};
 use poem_compiler::fuse::chain::{Chain, In, Out};
 
 type R<T> = Result<T, String>;
@@ -326,7 +326,7 @@ pub fn router(trace: &Trace, g: &Group) -> R<Chain> {
     // route picks), that one out of the next rounds
     let top = b.push(Op::Reduce(Reduce::Max, logits));
     let col = b.push(Op::Column);
-    let col = b.push(Op::Cast(col, kernels_ir::Elem::F32));
+    let col = b.push(Op::Cast(col, poem_loop::Elem::F32));
     let (lowest, past) = (b.f32(-3.0e38), b.f32(3.0e38));
     let (one, zero) = (b.f32(1.0), b.f32(0.0));
     let (mut left, mut mask) = (key, zero);
@@ -473,7 +473,7 @@ pub fn activation(g: &Group, narrow: Dtype) -> R<Chain> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernels_ir::interp::{Arg, eval};
+    use poem_loop::interp::{Arg, eval};
 
     fn group(score: RouteScore, bias: bool, scale: bool) -> Group {
         Group {

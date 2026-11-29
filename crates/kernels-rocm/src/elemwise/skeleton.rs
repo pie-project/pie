@@ -83,7 +83,7 @@ impl Store {
 
     /// Window `w`'s columns (a head-major one's heads, one after another),
     /// at the row `cache`'s page and slot name where it lands in one.
-    pub(crate) fn of(w: kernels_ir::Window, cache: Option<&Cache>) -> Store {
+    pub(crate) fn of(w: poem_loop::Window, cache: Option<&Cache>) -> Store {
         let c = cache.map_or((0, 0, 0, 0, None, 0), |c| {
             (c.page, c.slot, c.valid, c.page_size, c.e4m3, c.page_stride)
         });
@@ -206,7 +206,7 @@ impl Plane {
     #[must_use]
     pub fn window(t: &Tensor, from: u32, width: u32) -> Self {
         Self {
-            store: Store::of(kernels_ir::Window::of(from, width), None),
+            store: Store::of(poem_loop::Window::of(from, width), None),
             ..Self::rows(t)
         }
     }
@@ -221,7 +221,7 @@ impl Plane {
             ids: 0,
             period: 0,
             bound: 0,
-            store: Store::of(kernels_ir::Window::of(from, width), Some(&cache)),
+            store: Store::of(poem_loop::Window::of(from, width), Some(&cache)),
         }
     }
 

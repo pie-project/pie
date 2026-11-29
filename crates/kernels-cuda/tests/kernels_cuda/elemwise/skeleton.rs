@@ -74,7 +74,7 @@ fn draw(rows: usize, width: usize) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
 /// The chain's region by the interpreter over the draw: the stream, the
 /// normed row.
 fn math(rows: usize, width: usize, plus_one: bool) -> Vec<Vec<f32>> {
-    use kernels_ir::{Binary, Literal, Op, Reduce, Region, Shape, Unary};
+    use poem_loop::{Binary, Literal, Op, Reduce, Region, Shape, Unary};
     let mut ops = vec![
         Op::Binary(Binary::Add, 1, 0),
         Op::Binary(Binary::Mul, 3, 3),
@@ -106,7 +106,7 @@ fn math(rows: usize, width: usize, plus_one: bool) -> Vec<Vec<f32>> {
         vec![
             row_of(&x, r, width),
             row_of(&y, r, width),
-            kernels_ir::interp::Arg::Row(widened(&w)),
+            poem_loop::interp::Arg::Row(widened(&w)),
         ]
     })
 }

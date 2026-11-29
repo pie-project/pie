@@ -7,7 +7,6 @@ pub mod chunk;
 pub mod compiled;
 pub mod costs;
 pub mod cse;
-pub mod custom;
 pub mod error;
 pub mod expert;
 pub mod fuse;

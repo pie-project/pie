@@ -1,12 +1,12 @@
 //! Universal Loop Floor emitter for XLA (StableHLO): lowers any
-//! [`kernels_ir::Region`] directly into fused StableHLO tensor ops over
+//! [`poem_loop::Region`] directly into fused StableHLO tensor ops over
 //! `[rows, width]`, supporting arbitrary widths (including scalar tails and
 //! 262k-wide softcap), `F32`/`Bf16`/`F16` inputs and outputs, `Unary::Erf`,
 //! `Unary::Floor`, `Reduce`, `ReduceHeads`, `Column`, `Peer`, and exact
 //! intermediate roundings.
 
 use dtype::Dtype;
-use kernels_ir::{Binary, Elem as IrElem, Literal, Op, Reduce, Region, Shape, Unary};
+use poem_loop::{Binary, Elem as IrElem, Literal, Op, Reduce, Region, Shape, Unary};
 
 use crate::check::elem_of;
 use crate::error::{Error, refuse};
@@ -131,9 +131,9 @@ pub fn emit_region(
                 Literal::U32(u) => f.const_i(Elem::U32, i64::from(u), &[rows, 1]),
             },
             Op::Spec(_, elem) => match elem {
-                kernels_ir::Elem::F32 => f.const_f(Elem::F32, 0.0, &[rows, 1]),
-                kernels_ir::Elem::Bool => f.const_i(Elem::Pred, 0, &[rows, 1]),
-                kernels_ir::Elem::U32 => f.const_i(Elem::U32, 0, &[rows, 1]),
+                poem_loop::Elem::F32 => f.const_f(Elem::F32, 0.0, &[rows, 1]),
+                poem_loop::Elem::Bool => f.const_i(Elem::Pred, 0, &[rows, 1]),
+                poem_loop::Elem::U32 => f.const_i(Elem::U32, 0, &[rows, 1]),
             },
             Op::Column => f.iota(Elem::U32, &[rows, width], 1),
             Op::Broadcast(a) => promote(f, vals[a as usize], types[a as usize].0, Shape::Row, rows, width)?,

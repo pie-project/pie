@@ -32,7 +32,7 @@ required-features = ["wgsl"]
 
 [dependencies]
 dtype = { package = "pie-dtype", path = "../dtype" }
-kernels-ir = { path = "../kernels-ir" }
+poem-loop = { path = "../poem-loop" }
 ash = { version = "0.38", default-features = false, optional = true }
 
 [lints]

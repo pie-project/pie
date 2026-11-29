@@ -138,7 +138,7 @@ pub fn matmul_f32(ctx: &Ctx, act: Tensor, w: Tensor, y: &mut Tensor) -> Result<(
     }
 }
 
-/// `outs = epi(act . w^T)`: an anchored region (kernels-ir's, its epilogue
+/// `outs = epi(act . w^T)`: an anchored region (poem-loop's, its epilogue
 /// printed for the contraction skeletons, [`Epilogue`]) over a dense bf16 bank
 /// of `parts · n` rows, `n` its results' width, `ins` its epilogue's inputs.
 /// The GEMM tuner times, per shape and epilogue, each contraction skeleton

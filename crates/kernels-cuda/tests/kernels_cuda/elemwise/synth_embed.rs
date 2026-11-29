@@ -16,9 +16,9 @@ use crate::common::{Gpu, Lcg};
 use dtype::Dtype::{Bf16, I32};
 use kernels_cuda::jit::Ctx;
 use kernels_cuda::synth::{self, In, Out, Plane, Region, Synthesized};
-use kernels_ir::interp::Arg;
-use kernels_ir::skeleton::round_bf16;
-use kernels_ir::{Binary, Literal, Op, Shape};
+use poem_loop::interp::Arg;
+use poem_loop::skeleton::round_bf16;
+use poem_loop::{Binary, Literal, Op, Shape};
 
 use super::within::{EXACT, assert_within, reference, row_of};
 

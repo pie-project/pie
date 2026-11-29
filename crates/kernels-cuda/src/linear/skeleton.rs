@@ -4,7 +4,7 @@
 //! row of the product tile at a time, to an epilogue body through the hooks
 //! of `TileHook`.
 //!
-//! - **The epilogue** ([`Epilogue`]): an anchored region's (kernels-ir's
+//! - **The epilogue** ([`Epilogue`]): an anchored region's (poem-loop's
 //!   [`Anchored`]) epilogue scheduled and printed by the row skeleton's printer
 //!   ([`crate::synth::Body`]), whose hooks the tile hook provides, `f.ld(k,
 //!   e)` reading the parts' products below the parts and the inputs above.
@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::elemwise::skeleton::{Cache, Store};
 use dtype::Dtype;
-pub use kernels_ir::anchor::{
+pub use poem_loop::anchor::{
     Anchored, CacheDtype, CachePlane, Contraction, Input, Layout, Paged, Pointwise, Quant, Window,
 };
 
@@ -60,7 +60,7 @@ impl Paging {
         u32::try_from(bytes / element).unwrap_or(0)
     }
 }
-use kernels_ir::{Binary, Literal, Op, Region, Shape};
+use poem_loop::{Binary, Literal, Op, Region, Shape};
 
 use crate::error::Error;
 use crate::jit::{Kernel, Root, refuse};
@@ -273,18 +273,18 @@ impl LtEpilogue {
             width: WIDTH as u32,
             ..region.clone()
         };
-        let bf16 = kernels_ir::skeleton::round_bf16;
+        let bf16 = poem_loop::skeleton::round_bf16;
         #[allow(clippy::cast_precision_loss)]
         let y: Vec<f32> = (0..WIDTH).map(|i| (i as f32 - 31.5) * 0.190_137).collect();
         #[allow(clippy::cast_precision_loss)]
         let b: Vec<f32> = (0..WIDTH)
             .map(|i| bf16(((i * 37) % 11) as f32 * 0.21 - 1.0))
             .collect();
-        let mut args = vec![kernels_ir::interp::Arg::Row(y.clone())];
+        let mut args = vec![poem_loop::interp::Arg::Row(y.clone())];
         if biased {
-            args.push(kernels_ir::interp::Arg::Row(b.clone()));
+            args.push(poem_loop::interp::Arg::Row(b.clone()));
         }
-        let landed = kernels_ir::interp::eval(&probe, &args).ok()?;
+        let landed = poem_loop::interp::eval(&probe, &args).ok()?;
         let landed = landed.first()?;
         LtEpilogue::ALL
             .into_iter()
@@ -430,7 +430,7 @@ impl Epilogue {
         let stored = stored.to_vec();
         let paged = anchored.paged.clone();
         let spec_bits: Vec<u32> = body.specs.iter().map(|s| s.to_bits()).collect();
-        let key = kernels_ir::fnv1a64(
+        let key = poem_loop::fnv1a64(
             format!(
                 "{:016x}{parts}{inputs:?}{results}{round}{windows:?}{fixed:?}{stored:?}{paged:?}{spec_bits:?}",
                 body.hash
@@ -471,7 +471,7 @@ impl Epilogue {
     ) -> Result<&'static Epilogue, Error> {
         static EPILOGUES: OnceLock<Mutex<HashMap<u64, &'static Epilogue>>> = OnceLock::new();
         let key =
-            anchored.key() ^ kernels_ir::fnv1a64(format!("{stored:?}").as_bytes()).rotate_left(29);
+            anchored.key() ^ poem_loop::fnv1a64(format!("{stored:?}").as_bytes()).rotate_left(29);
         let table = EPILOGUES.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(found) = table
             .lock()
@@ -1525,7 +1525,7 @@ pub const ROWS_M: u32 = 16;
 mod tests {
     use super::*;
 
-    use kernels_ir::{Binary, Op};
+    use poem_loop::{Binary, Op};
 
     fn ruled(layout: Layout, region: Region, inputs: Vec<Input>) -> &'static Epilogue {
         Epilogue::interned(&Anchored {

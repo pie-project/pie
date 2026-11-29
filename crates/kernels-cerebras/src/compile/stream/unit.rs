@@ -568,7 +568,7 @@ fn mixed(trace: &Trace, c: &Chain) -> bool {
     };
     let ws: BTreeSet<u32> = (c.ins.iter().enumerate())
         .filter(|(k, i)| {
-            c.region.params[*k] != kernels_ir::Shape::Scalar
+            c.region.params[*k] != poem_loop::Shape::Scalar
                 && !i.shared
                 && i.by.is_none()
                 && i.from == 0
@@ -716,7 +716,7 @@ pub fn lower_through(
                     let v = c.ins[k].value;
                     let sliced = matches!(r.def(v), Some(Def::Op(n))
                         if matches!(trace.nodes[*n as usize].op, Operation::Gather(Gather::Select { .. })));
-                    if !sliced || c.region.params[k] == kernels_ir::Shape::Scalar {
+                    if !sliced || c.region.params[k] == poem_loop::Shape::Scalar {
                         continue;
                     }
                     let cc = r.cols(v);
@@ -757,7 +757,7 @@ pub fn lower_through(
                 let mut side = None;
                 let mut on: Vec<(usize, Cols, Side)> = Vec::new();
                 for (k, input) in c.ins.iter().enumerate() {
-                    if c.region.params[k] == kernels_ir::Shape::Scalar
+                    if c.region.params[k] == poem_loop::Shape::Scalar
                         || input.shared
                         || input.by.is_some()
                     {
@@ -1202,7 +1202,7 @@ pub fn step_reads(r: &Reader, s: &Step) -> Vec<ValueId> {
             .iter()
             .enumerate()
             .filter(|(k, i)| {
-                chain.region.params[*k] != kernels_ir::Shape::Scalar
+                chain.region.params[*k] != poem_loop::Shape::Scalar
                     && !i.shared
                     && i.by.is_none()
                     && !r.lane(i.value)

@@ -1,5 +1,5 @@
 //! Anchored regions: a matmul and the pointwise ops over its product tile,
-//! lowered to one kernels-ir [`Anchored`] (a contraction with an epilogue)
+//! lowered to one poem-loop [`Anchored`] (a contraction with an epilogue)
 //! that a backend's contraction skeletons fill their hooks with. The peer of
 //! the row chains ([`super::chain`]): the same forming, lowering and
 //! folding, anchored on a product instead of a row.
@@ -15,7 +15,7 @@
 //! and v, a row's two halves) and the ops over each piece's heads (a head's
 //! norm, q's and k's turn): each piece computed over the whole tile and
 //! landed in its window. Of the run, the longest leading part whose
-//! anchored region kernels-ir verifies (pointwise over the product tile, or
+//! anchored region poem-loop verifies (pointwise over the product tile, or
 //! combining columns only within a head's span: no sum across the row, no
 //! gather past a head) and the backend serves (`serves`) is the anchor's; a
 //! run of no op is no anchor, and the matmul keeps its own kernel.
@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 
-use kernels_ir::{
+use poem_loop::{
     Anchored, Binary, CacheDtype, CachePlane, Contraction, Input, Layout, Op, Paged, Pointwise,
     Quant, Region, Shape, Window,
 };
@@ -483,13 +483,13 @@ fn full_of(trace: &Trace, run: &[u32], product: &Product) -> Vec<ValueId> {
 
 /// Whether a rotation's stated frequencies (`freqs`, none: `theta`'s) are
 /// one a pair it turns, where no ramp stretches them too.
-fn table_fits(turn: &kernels_ir::build::Turn, freqs: Option<&poem_ir::RopeFreqs>) -> bool {
+fn table_fits(turn: &poem_loop::build::Turn, freqs: Option<&poem_ir::RopeFreqs>) -> bool {
     let Some(freqs) = freqs else {
         return true;
     };
     let pairs = match turn.pairs {
-        kernels_ir::build::Pairs::Halves { rotary, .. }
-        | kernels_ir::build::Pairs::Tail { rotary, .. } => rotary / 2,
+        poem_loop::build::Pairs::Halves { rotary, .. }
+        | poem_loop::build::Pairs::Tail { rotary, .. } => rotary / 2,
     };
     turn.ramp.is_none()
         && turn.mscale.is_none()

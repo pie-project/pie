@@ -4,7 +4,7 @@
 //! the row's columns in a plane of its own (a split's piece), or a paged
 //! cache's row its page and slot name (`page · page_size + slot`, none where
 //! the slot lies past the page or the row is not live), bf16 or e4m3 under a
-//! scale, each element as kernels-ir's `CacheDtype::stored` declares it. A
+//! scale, each element as poem-loop's `CacheDtype::stored` declares it. A
 //! cache whose pages lie a stride apart (rows of other planes between them)
 //! takes the same rows a stride apart, and nothing between.
 
@@ -13,8 +13,8 @@ use dtype::Dtype::Bf16;
 use kernels_cuda::elemwise::skeleton::Cache;
 use kernels_cuda::synth::{self, In, Plane, Region};
 use kernels_cuda::tensor::Tensor;
-use kernels_ir::anchor::CacheDtype;
-use kernels_ir::{Binary, Op, Shape};
+use poem_loop::anchor::CacheDtype;
+use poem_loop::{Binary, Op, Shape};
 
 /// An e4m3 byte's value.
 fn e4m3(byte: u8) -> f32 {
@@ -95,7 +95,7 @@ fn lands(gap: usize) {
         .unwrap_or_else(|e| panic!("fires: {e:?}"));
     gpu.sync();
     let product: Vec<f32> = (0..rows * width)
-        .map(|i| kernels_ir::skeleton::round_bf16(xv[i] * sv[i]))
+        .map(|i| poem_loop::skeleton::round_bf16(xv[i] * sv[i]))
         .collect();
     let windowed: Vec<u16> = gpu.down(window, rows * 128);
     for r in 0..rows {

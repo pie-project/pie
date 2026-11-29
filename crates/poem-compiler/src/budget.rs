@@ -225,13 +225,13 @@ pub struct DeviceProfile {
     /// side streams (0: every fire).
     pub dag_streams_until: u32,
 
-    /// Whether chains of elementwise and row ops are lowered to kernels-ir
+    /// Whether chains of elementwise and row ops are lowered to poem-loop
     /// regions and folded into `fused.region` ops (`fuse::chain`,
     /// `compiler.synth_regions`).
     pub synth_regions: bool,
 
     /// Whether each matmul and the pointwise ops over its product are
-    /// lowered to kernels-ir anchored regions and folded into
+    /// lowered to poem-loop anchored regions and folded into
     /// `fused.anchored` ops (`fuse::anchor`, `compiler.synth_anchors`).
     pub synth_anchors: bool,
 
