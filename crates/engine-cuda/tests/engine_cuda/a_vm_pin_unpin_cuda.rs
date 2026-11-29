@@ -622,18 +622,11 @@ fn cuda_shard_group_publishes_shard_layout_and_plans_reshard() {
                     control: engine::wire::ControlPlan::Inline(ctrl),
                     inbound_cells: Vec::new(),
                 }],
+                barrier: true,
             },
         )
         .expect("ShardGroup::fire_wave on live CUDA");
-    let settled = group
-        .settle_frame(wave.tail_ack.frame_id)
-        .expect("ShardGroup::settle_frame on live CUDA");
-    let steps = if settled.is_empty() {
-        wave.tail_ack.steps
-    } else {
-        settled
-    };
-    let logits = &steps[0].readouts[0].values;
+    let logits = &wave.tail_ack.steps[0].readouts[0].values;
     assert_eq!(logits.len(), VOCAB as usize);
     assert!(logits.iter().all(|x| x.is_finite()));
 }

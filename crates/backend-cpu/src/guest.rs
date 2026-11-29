@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use engine::channel::{ChannelId, ChannelRegistration, HostMirror, RegisteredChannel};
 use engine::error::{Error, Result};
 use engine::program::{
-    BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, ProgramRegistration,
+    BoundInstance, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
 };
 use eta_exec::{
     ChannelState, ExecPlan, HostOp, InterpInstance, Interpreted, PassInputs, StepOutcome, Value,
@@ -88,16 +88,6 @@ impl GuestPlane {
             id: id.0,
         })?;
         Ok(())
-    }
-
-    pub(crate) fn program_facts(&self, id: ProgramId) -> Result<ProgramFacts> {
-        if !self.programs.contains_key(&id) {
-            return Err(Error::Closed {
-                what: "program",
-                id: id.0,
-            });
-        }
-        Ok(ProgramFacts::default())
     }
 
     pub(crate) fn open_channel(

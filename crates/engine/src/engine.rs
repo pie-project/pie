@@ -507,16 +507,6 @@ pub trait VmMemory: Engine {
 
     fn free_pages(&mut self, kind: crate::wire::PageKind, pages: &[u32]) -> Result<()>;
 
-    fn alloc_record(&mut self, id: u32) -> Result<()>;
-
-    fn fork_record(&mut self, src: u32, dst: u32) -> Result<()>;
-
-    fn unpin_records(&mut self, records: &[u32], mode: crate::wire::UnpinMode) -> Result<()>;
-
-    fn pin_records(&mut self, records: &[u32]) -> Result<()>;
-
-    fn free_records(&mut self, records: &[u32]) -> Result<()>;
-
     fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32>;
 
     fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()>;

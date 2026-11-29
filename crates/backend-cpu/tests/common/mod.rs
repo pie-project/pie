@@ -68,6 +68,7 @@ pub fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> Frame
         frame_id: FrameId(frame_id),
         wave_slot: WaveSlot(0),
         steps: vec![StepPacket { step, control: ControlPlan::Inline(ctrl), inbound_cells: Vec::new() }],
+        barrier: false,
     }
 }
 

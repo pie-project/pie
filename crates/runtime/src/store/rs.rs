@@ -520,7 +520,7 @@ impl RsStore {
         if self.slots.is_shared() {
             self.slots.attach_vm(
                 std::sync::Arc::clone(&tracker),
-                crate::store::vm::VmKind::Record,
+                ::engine::wire::PageKind::Record,
             );
         }
         if self.pages.is_shared() {
@@ -531,13 +531,13 @@ impl RsStore {
             };
             self.pages.attach_vm(
                 std::sync::Arc::clone(&tracker),
-                crate::store::vm::VmKind::Page(kind),
+                kind,
             );
         }
         if self.wpages.is_shared() {
             self.wpages.attach_vm(
                 tracker,
-                crate::store::vm::VmKind::Page(::engine::wire::PageKind::WindowBuffer),
+                ::engine::wire::PageKind::WindowBuffer,
             );
         }
     }
@@ -2561,7 +2561,10 @@ impl RsStore {
         let w_lids = self.wpages.vm_resume(&wpages, dummy_w);
         let mut ops = Vec::new();
         if !s_lids.is_empty() {
-            ops.push(::engine::wire::ShardMutation::PinRecords(s_lids));
+            ops.push(::engine::wire::ShardMutation::PinPages {
+                kind: ::engine::wire::PageKind::Record,
+                pages: s_lids,
+            });
         }
         if !p_lids.is_empty() {
             let kind = if self.window_buffer && self.w_tokens.is_none() {

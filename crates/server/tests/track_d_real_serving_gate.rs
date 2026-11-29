@@ -23,7 +23,7 @@ use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weigh
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use runtime::scheduler::ProcessId;
 use runtime::scheduler::cohort::{CohortScheduler, StepKind};
-use runtime::store::vm::{VmKind, VmTracker};
+use runtime::store::vm::VmTracker;
 use shard::Shard;
 use shard::group::ShardGroup;
 
@@ -198,7 +198,7 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
     let inv_cb = Arc::clone(&invalidated);
     tracker.set_eviction_handler(Arc::new(move |k, p| if k == PageKind::Kv { inv_cb.lock().unwrap().extend_from_slice(p); }));
 
-    tracker.note_alloc(VmKind::Page(PageKind::Kv), &[10, 11, 12, 13]);
+    tracker.note_alloc(PageKind::Kv, &[10, 11, 12, 13]);
     let sub_prefill = make_submission(0, &[3, 7, 11], 0, &[10, 11]);
     tracker.flush_before_fire(&mut group, &sub_prefill).unwrap();
     let baseline = wave_vals(&mut group, 0, &sub_prefill);
@@ -211,7 +211,7 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
 
     assert!(matches!(group.pin_pages(PageKind::Kv, &[10]), Err(engine::Error::Exhausted { .. })));
 
-    tracker.note_alloc(VmKind::Page(PageKind::Kv), &[30, 31]);
+    tracker.note_alloc(PageKind::Kv, &[30, 31]);
     let sub_reprefill = make_submission(0, &[3, 7, 11], 0, &[30, 31]);
     tracker.flush_before_fire(&mut group, &sub_reprefill).unwrap();
     assert_eq!(bits(&wave_vals(&mut group, 0, &sub_reprefill)), bits(&baseline));

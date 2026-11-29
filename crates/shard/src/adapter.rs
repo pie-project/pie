@@ -5,14 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use engine::error::{Error, Result};
-use engine::fire::{FrameId, FrameSubmission, FrameTicket};
+use engine::fire::{FrameId, FrameSubmission};
 use engine::wire::{
-    ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, ShardEvent, ShardFacts,
-    ShardLoadPlan, ShardMutation,
+    ApplyAck, ApplyResult, Backend, ChannelHoldPolicy, EventSink, FrameAck, FramePacket, PageKind,
+    ShardEvent, ShardFacts, ShardLoadPlan, ShardMutation,
 };
 use engine::{Engine, StepDone, StepOutcome};
-
-const MAX_PENDING_TICKETS: usize = 64;
 
 fn arm_boot_activation_rung(
     pool: &mut dyn engine::Pool,
@@ -117,7 +115,6 @@ pub struct EngineBackendAdapter {
     sink: Arc<Mutex<Option<EventSink>>>,
     events: Arc<Mutex<Vec<ShardEvent>>>,
     frame_map: Arc<Mutex<FrameIdMap>>,
-    pending_tickets: VecDeque<(FrameId, FrameTicket)>,
     vm_pool: crate::vm_pool::VmPool,
     auth_token: Option<String>,
     checkpoint_override: Option<std::path::PathBuf>,
@@ -139,7 +136,6 @@ impl EngineBackendAdapter {
             sink: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(Vec::new())),
             frame_map: Arc::new(Mutex::new(FrameIdMap::default())),
-            pending_tickets: VecDeque::new(),
             vm_pool: crate::vm_pool::VmPool::new(),
             auth_token: None,
             checkpoint_override: None,
@@ -200,17 +196,6 @@ impl EngineBackendAdapter {
             let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
             taps.subscribe(Arc::new(move |t| push_event(&sink, &events, ShardEvent::Tapped(t))));
         }
-        if let Some(tiers) = self.inner.tiers() {
-            let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
-            tiers.on_landed(Arc::new(move |token, landing| {
-                push_event(&sink, &events, ShardEvent::CopyLanded { token, landing });
-            }));
-        }
-    }
-
-    fn take_pending_ticket(&mut self, frame_id: FrameId) -> Option<FrameTicket> {
-        let pos = self.pending_tickets.iter().position(|(id, _)| *id == frame_id)?;
-        self.pending_tickets.remove(pos).map(|(_, t)| t)
     }
 
     fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
@@ -222,31 +207,24 @@ impl EngineBackendAdapter {
             };
         }
         match mutation {
-            ShardMutation::RegisterProgram(reg) => Ok(ApplyResult::ProgramId(sub!(programs, "register_program").register(&reg)?)),
-            ShardMutation::PrewarmPrograms(regs) => { sub!(programs, "prewarm_programs").prewarm(&regs)?; Ok(ApplyResult::Unit) }
+            ShardMutation::RegisterProgram { reg, prewarm_only } => {
+                if prewarm_only {
+                    sub!(programs, "prewarm_programs").prewarm(&[reg])?;
+                    Ok(ApplyResult::Unit)
+                } else {
+                    let id = sub!(programs, "register_program").register(&reg)?;
+                    let fire_facts = if self.vm_pool.is_initialized() {
+                        engine::FireFacts::default()
+                    } else {
+                        self.inner
+                            .programs_ref()
+                            .and_then(|p| p.fire_facts(id, &engine::BindExtents::default()).ok())
+                            .unwrap_or_default()
+                    };
+                    Ok(ApplyResult::ProgramRegistered { id, fire_facts })
+                }
+            }
             ShardMutation::CloseProgram(id) => { sub!(programs, "close_program").close_program(id)?; Ok(ApplyResult::Unit) }
-            ShardMutation::ProgramFacts(id) => Ok(ApplyResult::ProgramFacts(if self.vm_pool.is_initialized() {
-                engine::ProgramFacts::default()
-            } else {
-                sub!(programs_ref, "program_facts").facts(id)?
-            })),
-            ShardMutation::AdapterKey(b) => Ok(ApplyResult::OptU128(sub!(programs_ref, "adapter_key").adapter_key(&b)?)),
-            ShardMutation::FireFacts { program, extents } => Ok(ApplyResult::FireFacts(if self.vm_pool.is_initialized() {
-                engine::FireFacts::default()
-            } else {
-                sub!(programs_ref, "fire_facts").fire_facts(program, &extents)?
-            })),
-            ShardMutation::GuestState { program, extents, geometry } => Ok(ApplyResult::GuestState(if self.vm_pool.is_initialized() {
-                engine::GuestState::default()
-            } else {
-                sub!(programs_ref, "guest_state").guest_state(program, &extents, geometry)?
-            })),
-            ShardMutation::StandingAfter(b) => Ok(ApplyResult::U64(if self.vm_pool.is_initialized() {
-                0
-            } else {
-                sub!(programs_ref, "standing_after").standing_after(&b)?
-            })),
-            ShardMutation::RebindSlots(r) => { sub!(programs, "rebind_slots").rebind(r)?; Ok(ApplyResult::Unit) }
             ShardMutation::BindInstance(mut binding) => {
                 let guard = self.run_vm(|vm, eng, evs| vm.prepare_instance(eng, &mut binding, evs))?;
                 let bound = match sub!(programs, "bind_instance").bind(&binding) {
@@ -265,13 +243,6 @@ impl EngineBackendAdapter {
                 let phys = sub!(programs, "beam_list").beam_list(instance, beam)?;
                 Ok(ApplyResult::U32Vec(self.vm_pool.reverse_translate_kv_pages(phys)))
             }
-            ShardMutation::RegisterAdapter(reg) => { sub!(programs, "register_adapter").adapter(&reg)?; Ok(ApplyResult::Unit) }
-            ShardMutation::ChannelHolds(reg) => Ok(ApplyResult::Bool(self.inner.channels_ref().is_some_and(|c| c.holds(&reg)))),
-            ShardMutation::RingFacts(reg) => Ok(ApplyResult::RingFacts(if self.vm_pool.is_initialized() {
-                None
-            } else {
-                sub!(channels_ref, "ring_facts").ring_facts(&reg)?
-            })),
             ShardMutation::OpenChannel(mut reg) => {
                 let slots = self.run_vm(|vm, eng, evs| vm.prepare_channel(eng, &mut reg, evs))?;
                 let registered = match sub!(channels, "register_channel").open(&reg) {
@@ -288,8 +259,6 @@ impl EngineBackendAdapter {
             }
             ShardMutation::PublishChannel { instance, channel, cell } => Ok(ApplyResult::Bool(sub!(channels, "publish_channel").publish(instance, channel, &cell)?)),
             ShardMutation::TakeChannel { instance, channel } => Ok(ApplyResult::OptBytes(sub!(channels, "take_channel").take(instance, channel)?)),
-            ShardMutation::ReadPeerKv(slots) => Ok(ApplyResult::Bytes(sub!(peers, "read_host_kv").read(&slots)?)),
-            ShardMutation::WritePeerKv { slots, bytes } => { sub!(peers, "write_host_kv").write(&slots, &bytes)?; Ok(ApplyResult::Unit) }
             ShardMutation::ExportKvToPool { pool_addr, logical_keys, pages } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -314,31 +283,32 @@ impl EngineBackendAdapter {
                 #[cfg(target_arch = "wasm32")]
                 { let _ = (pool_addr, src_layouts, logical_keys, local_pages); Err(Error::unsupported(kind, "import_kv_from_pool")) }
             }
-            ShardMutation::ExpectFire(step) => { if let Some(c) = self.inner.completion() { c.expect_fire(&step); } Ok(ApplyResult::Unit) }
-            ShardMutation::PublishLanded => { if let Some(c) = self.inner.completion() { c.publish_landed()?; } Ok(ApplyResult::Unit) }
-            ShardMutation::SettleFrame(fid) => {
-                if let Some(mut ticket) = self.take_pending_ticket(fid) {
-                    self.inner.settle_frame(&mut ticket)?;
-                    Ok(ApplyResult::SettledFrame(ticket.steps))
-                } else {
-                    Ok(ApplyResult::SettledFrame(Vec::new()))
-                }
-            }
             ShardMutation::ResolveStepControl { mut step, control } => {
                 if self.vm_pool.is_initialized() { self.vm_pool.translate_step(&mut step)?; }
                 Ok(ApplyResult::StepControl(Box::new(self.inner.resolve_step_control(&step, control)?)))
             }
-            ShardMutation::LiveTallies => Ok(ApplyResult::LiveTallies(self.inner.live().snapshot())),
+            ShardMutation::AllocPages { kind: PageKind::Record, pages } => {
+                self.run_vm(|vm, e, evs| {
+                    for &id in &pages { vm.alloc_record(e, id, evs)?; }
+                    Ok(())
+                })?;
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::AllocPages { kind, pages } => { self.run_vm(|vm, e, evs| vm.alloc_pages(e, kind, &pages, evs))?; Ok(ApplyResult::Unit) }
+            ShardMutation::ClonePages { kind: PageKind::Record, pairs } => {
+                self.run_vm(|vm, e, evs| {
+                    for &(src, dst) in &pairs { vm.fork_record(e, src, dst, evs)?; }
+                    Ok(())
+                })?;
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::ClonePages { kind, pairs } => { self.run_vm(|vm, e, evs| vm.clone_pages(e, kind, &pairs, evs))?; Ok(ApplyResult::Unit) }
+            ShardMutation::UnpinPages { kind: PageKind::Record, pages, mode } => { self.run_vm(|vm, e, evs| vm.unpin_records(e, &pages, mode, evs))?; Ok(ApplyResult::Unit) }
             ShardMutation::UnpinPages { kind, pages, mode } => { self.run_vm(|vm, e, evs| vm.unpin_pages(e, kind, &pages, mode, evs))?; Ok(ApplyResult::Unit) }
+            ShardMutation::PinPages { kind: PageKind::Record, pages } => { self.run_vm(|vm, e, evs| vm.pin_records(e, &pages, evs))?; Ok(ApplyResult::Unit) }
             ShardMutation::PinPages { kind, pages } => { self.run_vm(|vm, e, evs| vm.pin_pages(e, kind, &pages, evs))?; Ok(ApplyResult::Unit) }
+            ShardMutation::FreePages { kind: PageKind::Record, pages } => { self.vm_pool.free_records(&pages)?; Ok(ApplyResult::Unit) }
             ShardMutation::FreePages { kind, pages } => { self.vm_pool.free_pages(kind, &pages)?; Ok(ApplyResult::Unit) }
-            ShardMutation::AllocRecord(id) => { self.run_vm(|vm, e, evs| vm.alloc_record(e, id, evs))?; Ok(ApplyResult::Unit) }
-            ShardMutation::ForkRecord { src, dst } => { self.run_vm(|vm, e, evs| vm.fork_record(e, src, dst, evs))?; Ok(ApplyResult::Unit) }
-            ShardMutation::UnpinRecords { records, mode } => { self.run_vm(|vm, e, evs| vm.unpin_records(e, &records, mode, evs))?; Ok(ApplyResult::Unit) }
-            ShardMutation::PinRecords(records) => { self.run_vm(|vm, e, evs| vm.pin_records(e, &records, evs))?; Ok(ApplyResult::Unit) }
-            ShardMutation::FreeRecords(records) => { self.vm_pool.free_records(&records)?; Ok(ApplyResult::Unit) }
             ShardMutation::EnsureFireTokens(tokens) => Ok(ApplyResult::U32(self.run_vm(|vm, e, evs| vm.ensure_fire_tokens(e, tokens, evs))?)),
             ShardMutation::UpdateBudget { device_bytes, yield_ratio } => {
                 self.run_vm(|vm, e, evs| vm.update_budget(e, device_bytes, yield_ratio, evs))?;
@@ -447,6 +417,27 @@ impl Backend for EngineBackendAdapter {
         let asynchronous = self.inner.completion().is_some_and(|c| c.asynchronous());
         self.has_completion = has_completion;
         self.asynchronous = asynchronous;
+        let channel_hold_policy = match self.inner.channels_ref() {
+            None => ChannelHoldPolicy::None,
+            Some(ch) => {
+                let probe_host = engine::ChannelRegistration {
+                    id: engine::ChannelId(0),
+                    shape: vec![1],
+                    dtype: eta_ir::container::ChanDType::Act,
+                    host_role: eta_ir::container::HostRole::Reader,
+                    seeded: false,
+                    extern_dir: None,
+                    capacity: 1,
+                    extern_name: Vec::new(),
+                    slots: Vec::new(),
+                };
+                if ch.holds(&probe_host) {
+                    ChannelHoldPolicy::All
+                } else {
+                    ChannelHoldPolicy::DeviceOnly
+                }
+            }
+        };
         Ok(ShardFacts {
             kind: self.inner.kind().to_string(),
             page_size,
@@ -463,6 +454,7 @@ impl Backend for EngineBackendAdapter {
             disk_kv_tier: !vm_active && self.inner.disk_kv_tier(),
             supports_programs: self.inner.programs_ref().is_some(),
             supports_channels: self.inner.channels_ref().is_some(),
+            channel_hold_policy,
             supports_peers: self.inner.peers().is_some(),
             supports_taps: self.inner.taps().is_some(),
             supports_vm_memory: vm_active,
@@ -515,11 +507,17 @@ impl Backend for EngineBackendAdapter {
             steps.push(sp.step);
         }
 
+        let sync_settle = !self.asynchronous || packet.barrier;
+        if let Some(c) = self.inner.completion() {
+            for s in &steps {
+                c.expect_fire(s);
+            }
+        }
         if self.has_completion {
-            self.frame_map.lock().unwrap().pending_submit.push_back((client_frame_id, step_count, !self.asynchronous));
+            self.frame_map.lock().unwrap().pending_submit.push_back((client_frame_id, step_count, sync_settle));
         }
         let step_shapes: Vec<_> = if self.multi_shard { steps.iter().map(|s| s.shape).collect() } else { Vec::new() };
-        let ticket = match self.inner.submit(&FrameSubmission { steps }) {
+        let mut ticket = match self.inner.submit(&FrameSubmission { steps }) {
             Ok(t) => {
                 if self.has_completion {
                     self.frame_map.lock().unwrap().confirm_submitted(
@@ -540,15 +538,13 @@ impl Backend for EngineBackendAdapter {
             }
         };
 
-        let ack = FrameAck { frame_id: client_frame_id, steps: ticket.steps.clone(), refused: ticket.refused.clone() };
-        if self.asynchronous {
-            if self.pending_tickets.len() >= MAX_PENDING_TICKETS { self.pending_tickets.pop_front(); }
-            self.pending_tickets.push_back((client_frame_id, ticket));
-        } else {
-            let mut ticket = ticket;
+        if sync_settle {
             self.inner.settle_frame(&mut ticket)?;
+            if let Some(c) = self.inner.completion() {
+                let _ = c.publish_landed();
+            }
             let already = if self.has_completion { self.frame_map.lock().unwrap().finish_sync_frame(client_frame_id) } else { 0 };
-            for idx in (already as usize)..ack.steps.len() {
+            for idx in (already as usize)..ticket.steps.len() {
                 self.emit(ShardEvent::StepSettled {
                     done: StepDone { frame: client_frame_id, step: u32::try_from(idx).unwrap_or(u32::MAX) },
                     outcome: StepOutcome::committed(),
@@ -557,6 +553,12 @@ impl Backend for EngineBackendAdapter {
                 });
             }
         }
+        let ack = FrameAck {
+            frame_id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+            live_tallies: self.inner.live().snapshot(),
+        };
         Ok(ack)
     }
 
@@ -572,6 +574,7 @@ impl Backend for EngineBackendAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::fire::FrameTicket;
     use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
     #[test]
@@ -658,6 +661,7 @@ mod tests {
                 step,
                 inbound_cells: vec![],
             }],
+            barrier: false,
         };
         adapter.fire(pkt).unwrap();
         let evs = adapter.drain_events();

@@ -82,7 +82,7 @@ pub struct ShapePool<I> {
     /// Ids let go, each batch waiting on the fire at its epoch.
     pending: Vec<(u64, Vec<I>)>,
     /// Optional Phase 0b logical VM `Pin`/`Unpin` tracker.
-    vm: Option<(Arc<crate::store::vm::VmTracker>, crate::store::vm::VmKind)>,
+    vm: Option<(Arc<crate::store::vm::VmTracker>, ::engine::wire::PageKind)>,
     vm_ids: Option<VmIdMap>,
     id: PhantomData<I>,
 }
@@ -268,7 +268,7 @@ impl<I: PoolId> ShapePool<I> {
     pub fn attach_vm(
         &mut self,
         tracker: Arc<crate::store::vm::VmTracker>,
-        kind: crate::store::vm::VmKind,
+        kind: ::engine::wire::PageKind,
     ) {
         self.vm = Some((tracker, kind));
         self.vm_ids = Some(VmIdMap::default());
@@ -312,7 +312,7 @@ impl<I: PoolId> ShapePool<I> {
             }
         }
         if !suspended_lids.is_empty() {
-            tracker.note_unpin_vm(*kind, &suspended_lids, ::engine::wire::UnpinMode::Preserve);
+            tracker.note_unpin(*kind, &suspended_lids, ::engine::wire::UnpinMode::Preserve);
         }
         self.return_credits(&credits);
         suspended_lids
@@ -1165,7 +1165,7 @@ mod seats_tests {
 
         use crate::store::kv::page_table::PhysicalKvPageId;
         use crate::store::shared::SharedPool;
-        use crate::store::vm::{VmKind, VmTracker};
+        use crate::store::vm::VmTracker;
         use ::engine::chunk::{
             ChunkFacts, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
         };
@@ -1206,7 +1206,7 @@ mod seats_tests {
         let list = shared.lock().unwrap().list().expect("list shape");
         let mut pool: super::ShapePool<PhysicalKvPageId> = super::ShapePool::shared(&shared, list);
         let tracker = Arc::new(VmTracker::new(16));
-        pool.attach_vm(Arc::clone(&tracker), VmKind::Page(::engine::wire::PageKind::Kv));
+        pool.attach_vm(Arc::clone(&tracker), ::engine::wire::PageKind::Kv);
 
         // Fill all 12 device slots (3 non-reserved chunks * 4 slots/chunk).
         let first = pool.try_alloc_n(12).expect("initial 12 slots");

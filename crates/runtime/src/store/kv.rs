@@ -3022,7 +3022,7 @@ impl KvStore {
     pub fn attach_vm_tracker(&mut self, tracker: Arc<crate::store::vm::VmTracker>) {
         self.pool.attach_vm(
             tracker,
-            crate::store::vm::VmKind::Page(::engine::wire::PageKind::Kv),
+            ::engine::wire::PageKind::Kv,
         );
     }
 

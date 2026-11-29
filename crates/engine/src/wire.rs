@@ -8,16 +8,15 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::engine::{Landing, LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
+use crate::engine::{LaneFault, StepDone, StepOutcome, TapGroups, Tapped};
 use crate::error::{Error, Result};
 use crate::fire::{FireTicket, FrameId, Masking, Readout, Step};
 use crate::load::{FireCeiling, LoadRequest, Loaded};
 use crate::program::{
-    BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
-    ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
+    BoundInstance, FireFacts, InstanceBinding, InstanceId, ProgramId, ProgramRegistration,
+    ReadoutFacts,
 };
 
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
@@ -199,10 +198,30 @@ impl ShardGroupPlan {
 pub struct WaveSlot(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum PageKind { Kv, RsBuffer, WindowBuffer }
+pub enum PageKind { Kv, RsBuffer, WindowBuffer, Record }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnpinMode { Preserve, Droppable }
+
+/// Static channel-holding policy advertised in [`ShardFacts`] (replaces per-channel RPCs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChannelHoldPolicy {
+    #[default]
+    None,
+    All,
+    DeviceOnly,
+}
+
+impl ChannelHoldPolicy {
+    #[must_use]
+    pub const fn holds(self, reg: &ChannelRegistration) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::DeviceOnly => matches!(reg.host_role, eta_ir::container::HostRole::None),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShardLoadPlan {
@@ -232,6 +251,8 @@ pub struct ShardFacts {
     pub disk_kv_tier: bool,
     pub supports_programs: bool,
     pub supports_channels: bool,
+    #[serde(default)]
+    pub channel_hold_policy: ChannelHoldPolicy,
     pub supports_peers: bool,
     pub supports_taps: bool,
     #[serde(default)]
@@ -481,6 +502,8 @@ pub struct FramePacket {
     pub frame_id: FrameId,
     pub wave_slot: WaveSlot,
     pub steps: Vec<StepPacket>,
+    #[serde(default)]
+    pub barrier: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -489,49 +512,30 @@ pub struct FrameAck {
     pub steps: Vec<FireTicket>,
     #[serde(default)]
     pub refused: Vec<LaneFault>,
+    #[serde(default)]
+    pub live_tallies: Vec<(String, u64)>,
 }
 
 /// Declarative state transition or query sent in a batched `Apply(Vec<ShardMutation>)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ShardMutation {
-    RegisterProgram(ProgramRegistration),
-    PrewarmPrograms(Vec<ProgramRegistration>),
+    RegisterProgram { reg: ProgramRegistration, #[serde(default)] prewarm_only: bool },
     CloseProgram(ProgramId),
-    ProgramFacts(ProgramId),
-    AdapterKey(InstanceBinding),
-    FireFacts { program: ProgramId, extents: BindExtents },
-    GuestState { program: ProgramId, extents: BindExtents, geometry: eta_ir::registry::GeometryClass },
-    StandingAfter(InstanceBinding),
-    RebindSlots(Rebind),
     BindInstance(InstanceBinding),
     CloseInstance(InstanceId),
     BeamList { instance: InstanceId, beam: u32 },
-    RegisterAdapter(AdapterRegistration),
-    ChannelHolds(ChannelRegistration),
-    RingFacts(ChannelRegistration),
     OpenChannel(ChannelRegistration),
     CloseChannel(ChannelId),
     PublishChannel { instance: InstanceId, channel: u32, cell: Vec<u8> },
     TakeChannel { instance: InstanceId, channel: u32 },
-    ReadPeerKv(Vec<u32>),
-    WritePeerKv { slots: Vec<u32>, bytes: Vec<u8> },
     ExportKvToPool { pool_addr: String, logical_keys: Vec<[u8; 32]>, pages: Vec<u32> },
     ImportKvFromPool { pool_addr: String, src_layouts: Vec<state::ShardLayout>, logical_keys: Vec<[u8; 32]>, local_pages: Vec<u32> },
-    ExpectFire(Step),
-    PublishLanded,
-    SettleFrame(FrameId),
     ResolveStepControl { step: Step, control: StepControl },
-    LiveTallies,
     AllocPages { kind: PageKind, pages: Vec<u32> },
     ClonePages { kind: PageKind, pairs: Vec<(u32, u32)> },
     UnpinPages { kind: PageKind, pages: Vec<u32>, mode: UnpinMode },
     PinPages { kind: PageKind, pages: Vec<u32> },
     FreePages { kind: PageKind, pages: Vec<u32> },
-    AllocRecord(u32),
-    ForkRecord { src: u32, dst: u32 },
-    UnpinRecords { records: Vec<u32>, mode: UnpinMode },
-    PinRecords(Vec<u32>),
-    FreeRecords(Vec<u32>),
     EnsureFireTokens(u32),
     UpdateBudget { device_bytes: Option<u64>, yield_ratio: f32 },
 }
@@ -542,20 +546,12 @@ pub enum ApplyResult {
     Bool(bool),
     U32(u32),
     U64(u64),
-    OptU128(Option<u128>),
-    Bytes(Vec<u8>),
     OptBytes(Option<Vec<u8>>),
     U32Vec(Vec<u32>),
-    ProgramId(ProgramId),
-    ProgramFacts(ProgramFacts),
-    FireFacts(FireFacts),
-    GuestState(GuestState),
+    ProgramRegistered { id: ProgramId, fire_facts: FireFacts },
     BoundInstance(BoundInstance),
-    RingFacts(Option<RingFacts>),
     RegisteredChannel(RegisteredChannel),
-    SettledFrame(Vec<FireTicket>),
     StepControl(Box<StepControl>),
-    LiveTallies(Vec<(String, u64)>),
     KvExported { bytes_transferred: u64, layout: Box<state::ShardLayout> },
     KvImported { bytes_transferred: u64 },
 }
@@ -576,7 +572,6 @@ pub enum ShardEvent {
         outbound_drained: bool,
     },
     Tapped(Tapped),
-    CopyLanded { token: u64, landing: Landing },
     EvictedDroppable { kind: PageKind, pages: Vec<u32> },
     CapacityChanged {
         target_capacity_pages: u32,

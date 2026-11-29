@@ -136,6 +136,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
             frame_id: FrameId(1),
             wave_slot: WaveSlot(0),
             steps: vec![StepPacket { control: ControlPlan::Inline(StepControl::from_step(&oracle_step, 16)), step: oracle_step.clone(), inbound_cells: Vec::new() }],
+            barrier: false,
         })
         .expect("oracle fire");
     let oracle_bits: Vec<Vec<u32>> = oracle_ack.steps[0].readouts.iter().map(|r| bits(&r.values)).collect();
@@ -166,6 +167,7 @@ fn pp_control_plan_overlay_mixed_batch_and_drain_grace() {
             step,
             inbound_cells: Vec::new(),
         }],
+        barrier: false,
     };
     let (pkt0, pkt1) = (overlay_pkt(stage0_step), overlay_pkt(oracle_step));
     let (res0, res1) = std::thread::scope(|s| {

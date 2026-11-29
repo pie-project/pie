@@ -70,6 +70,7 @@ impl Backend for DummyBackend {
             frame_id: p.frame_id,
             steps: vec![FireTicket::default(); p.steps.len()],
             refused: Vec::new(),
+            live_tallies: Vec::new(),
         })
     }
 }
@@ -115,7 +116,7 @@ fn assert_healthy_client(addr: &str, token: &str, cert: [u8; 32]) {
     cfg.expected_cert_sha256 = Some(cert);
     cfg.connect_timeout = Duration::from_secs(5);
     let shard = Shard::connect(addr, cfg).expect("healthy client must still connect after attack");
-    let ack = shard.apply(vec![ShardMutation::LiveTallies]).expect("healthy client apply must succeed");
+    let ack = shard.apply(vec![ShardMutation::EnsureFireTokens(1)]).expect("healthy client apply must succeed");
     assert_eq!(ack.results.len(), 1);
 }
 
@@ -196,23 +197,25 @@ fn wire_types_randomized_serde_roundtrip_property() {
                 step,
                 inbound_cells: vec![(InstanceId(rng.next_u64()), rng.next_u32() % 4, rng.bytes_up_to(32))],
             }],
+            barrier: rng.next_u32().is_multiple_of(2),
         };
         assert_eq!(rmp_serde::from_slice::<FramePacket>(&rmp_serde::to_vec(&pkt).unwrap()).unwrap(), pkt);
 
-        let kind = match rng.next_u32() % 3 {
+        let kind = match rng.next_u32() % 4 {
             0 => PageKind::Kv,
             1 => PageKind::RsBuffer,
-            _ => PageKind::WindowBuffer,
+            2 => PageKind::WindowBuffer,
+            _ => PageKind::Record,
         };
         let mode = if rng.next_u32().is_multiple_of(2) { UnpinMode::Droppable } else { UnpinMode::Preserve };
         let muts = vec![
             ShardMutation::AllocPages { kind, pages: rng.u32_vec_up_to(8) },
+            ShardMutation::ClonePages { kind, pairs: vec![(1, 2)] },
             ShardMutation::UnpinPages { kind, pages: rng.u32_vec_up_to(8), mode },
             ShardMutation::PinPages { kind, pages: rng.u32_vec_up_to(8) },
             ShardMutation::FreePages { kind, pages: rng.u32_vec_up_to(8) },
             ShardMutation::EnsureFireTokens(1 + rng.next_u32() % 4096),
             ShardMutation::UpdateBudget { device_bytes: Some(rng.next_u64()), yield_ratio: 0.75 },
-            ShardMutation::LiveTallies,
         ];
         let req = WireRequest::Apply(muts);
         let req_bytes = rmp_serde::to_vec_named(&req).unwrap();
@@ -257,7 +260,7 @@ fn wire_decoders_reject_truncated_bitflipped_and_random_garbage_without_panic() 
     let seed_ev = rmp_serde::to_vec(&ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages: vec![1, 2, 3, 4] }).unwrap();
     let seed_req = rmp_serde::to_vec_named(&WireRequest::Apply(vec![
         ShardMutation::AllocPages { kind: PageKind::Kv, pages: vec![7, 8, 9] },
-        ShardMutation::LiveTallies,
+        ShardMutation::EnsureFireTokens(1),
     ])).unwrap();
     let seed_pkt = rmp_serde::to_vec(&FramePacket {
         frame_id: FrameId(42),
@@ -267,6 +270,7 @@ fn wire_decoders_reject_truncated_bitflipped_and_random_garbage_without_panic() 
             step: Step::default(),
             inbound_cells: vec![(InstanceId(9), 1, vec![1, 2, 3, 4])],
         }],
+        barrier: false,
     }).unwrap();
 
     // Every strict truncation of valid payloads must never panic (and must error on incomplete frames).

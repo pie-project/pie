@@ -504,7 +504,7 @@ impl VmPool {
     }
 
     fn shape_for_kind(&self, kind: PageKind) -> Result<ShapeMeta> {
-        match kind { PageKind::Kv => self.kv_shape, PageKind::RsBuffer => self.rs_buf_shape, PageKind::WindowBuffer => self.win_buf_shape }
+        match kind { PageKind::Kv => self.kv_shape, PageKind::RsBuffer => self.rs_buf_shape, PageKind::WindowBuffer => self.win_buf_shape, PageKind::Record => None }
             .ok_or_else(|| Error::Invalid(format!("VmPool has no shape for PageKind::{kind:?}")))
     }
 

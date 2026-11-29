@@ -31,13 +31,6 @@ pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
 /// Callback invoked whenever `pinned_pages > target_capacity_pages` (active-pin debt).
 pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
-/// Logical resource kind tracked by a [`crate::store::chunks::ShapePool`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmKind {
-    Page(PageKind),
-    Record,
-}
-
 #[derive(Default)]
 struct VmState {
     /// Causally ordered, adjacently coalesced mutations waiting for flush.
@@ -152,45 +145,32 @@ impl VmTracker {
         }
     }
 
-    pub fn note_alloc(&self, kind: VmKind, ids: &[u32]) {
+    pub fn note_alloc(&self, kind: PageKind, ids: &[u32]) {
         if ids.is_empty() {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        match kind {
-            VmKind::Page(pk) => {
-                self.remove_idle_kv(&mut s, pk, ids);
-                match s.ops.last_mut() {
-                    Some(ShardMutation::AllocPages { kind, pages }) if *kind == pk => {
-                        pages.extend_from_slice(ids);
-                    }
-                    _ => s.ops.push(ShardMutation::AllocPages { kind: pk, pages: ids.to_vec() }),
-                }
+        self.remove_idle_kv(&mut s, kind, ids);
+        match s.ops.last_mut() {
+            Some(ShardMutation::AllocPages { kind: k, pages }) if *k == kind => {
+                pages.extend_from_slice(ids);
             }
-            VmKind::Record => s.ops.extend(ids.iter().copied().map(ShardMutation::AllocRecord)),
+            _ => s.ops.push(ShardMutation::AllocPages { kind, pages: ids.to_vec() }),
         }
         self.has_pending.store(true, Ordering::Release);
     }
 
-    pub fn note_free(&self, kind: VmKind, ids: &[u32]) {
+    pub fn note_free(&self, kind: PageKind, ids: &[u32]) {
         if ids.is_empty() {
             return;
         }
         let mut s = self.state.lock().unwrap();
-        match kind {
-            VmKind::Page(pk) => {
-                self.remove_idle_kv(&mut s, pk, ids);
-                match s.ops.last_mut() {
-                    Some(ShardMutation::FreePages { kind, pages }) if *kind == pk => {
-                        pages.extend_from_slice(ids);
-                    }
-                    _ => s.ops.push(ShardMutation::FreePages { kind: pk, pages: ids.to_vec() }),
-                }
+        self.remove_idle_kv(&mut s, kind, ids);
+        match s.ops.last_mut() {
+            Some(ShardMutation::FreePages { kind: k, pages }) if *k == kind => {
+                pages.extend_from_slice(ids);
             }
-            VmKind::Record => match s.ops.last_mut() {
-                Some(ShardMutation::FreeRecords(recs)) => recs.extend_from_slice(ids),
-                _ => s.ops.push(ShardMutation::FreeRecords(ids.to_vec())),
-            },
+            _ => s.ops.push(ShardMutation::FreePages { kind, pages: ids.to_vec() }),
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -230,59 +210,28 @@ impl VmTracker {
         self.has_pending.store(true, Ordering::Release);
     }
 
-    pub fn note_unpin_records(&self, records: &[u32], mode: UnpinMode) {
-        if records.is_empty() {
-            return;
-        }
-        let mut s = self.state.lock().unwrap();
-        match s.ops.last_mut() {
-            Some(ShardMutation::UnpinRecords { records: r, mode: m }) if *m == mode => {
-                r.extend_from_slice(records);
-            }
-            _ => s.ops.push(ShardMutation::UnpinRecords { records: records.to_vec(), mode }),
-        }
-        self.has_pending.store(true, Ordering::Release);
-    }
-
-    pub fn note_unpin_vm(&self, kind: VmKind, ids: &[u32], mode: UnpinMode) {
-        match kind {
-            VmKind::Page(pk) => self.note_unpin(pk, ids, mode),
-            VmKind::Record => self.note_unpin_records(ids, mode),
-        }
-    }
-
-    /// Cancels not-yet-flushed `AllocPages` / `AllocRecord` ops for temporary
-    /// grant IDs (falling back to `note_free` if any were already flushed).
-    pub fn cancel_pending_alloc(&self, kind: VmKind, ids: &[u32]) {
+    /// Cancels not-yet-flushed `AllocPages` ops for temporary grant IDs
+    /// (falling back to `note_free` if any were already flushed).
+    pub fn cancel_pending_alloc(&self, kind: PageKind, ids: &[u32]) {
         if ids.is_empty() {
             return;
         }
         let remaining: Vec<u32> = {
             let mut s = self.state.lock().unwrap();
             let mut rem: HashSet<u32> = ids.iter().copied().collect();
-            match kind {
-                VmKind::Page(pk) => {
-                    for op in s.ops.iter_mut().rev() {
-                        if let ShardMutation::AllocPages { kind: k, pages } = op
-                            && *k == pk
-                        {
-                            pages.retain(|id| !rem.remove(id));
-                            if rem.is_empty() {
-                                break;
-                            }
-                        }
+            for op in s.ops.iter_mut().rev() {
+                if let ShardMutation::AllocPages { kind: k, pages } = op
+                    && *k == kind
+                {
+                    pages.retain(|id| !rem.remove(id));
+                    if rem.is_empty() {
+                        break;
                     }
-                    s.ops.retain(|op| {
-                        !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty())
-                    });
-                }
-                VmKind::Record => {
-                    s.ops.retain(|op| match op {
-                        ShardMutation::AllocRecord(id) => !rem.remove(id),
-                        _ => true,
-                    });
                 }
             }
+            s.ops.retain(|op| {
+                !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty())
+            });
             if s.ops.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
             }
@@ -293,8 +242,8 @@ impl VmTracker {
         }
     }
 
-    /// Flushes prior pending ops and then applies explicit `PinPages` / `PinRecords`
-    /// ops directly without leaving failed pins in the pending queue.
+    /// Flushes prior pending ops and then applies explicit `PinPages` ops
+    /// directly without leaving failed pins in the pending queue.
     pub fn apply_vm_pins(&self, engine: &mut dyn Engine, pin_ops: Vec<ShardMutation>) -> Result<()> {
         let _ = self.flush_pending_ops(engine)?;
         if pin_ops.is_empty() {
@@ -307,7 +256,6 @@ impl VmTracker {
             .iter()
             .map(|op| match op {
                 ShardMutation::PinPages { pages, .. } => pages.len() as u64,
-                ShardMutation::PinRecords(records) => records.len() as u64,
                 _ => 0,
             })
             .sum();
@@ -701,21 +649,6 @@ mod tests {
         fn free_pages(&mut self, _: PageKind, _: &[u32]) -> Result<()> {
             Ok(())
         }
-        fn alloc_record(&mut self, _: u32) -> Result<()> {
-            Ok(())
-        }
-        fn fork_record(&mut self, _: u32, _: u32) -> Result<()> {
-            Ok(())
-        }
-        fn unpin_records(&mut self, _: &[u32], _: UnpinMode) -> Result<()> {
-            Ok(())
-        }
-        fn pin_records(&mut self, _: &[u32]) -> Result<()> {
-            Ok(())
-        }
-        fn free_records(&mut self, _: &[u32]) -> Result<()> {
-            Ok(())
-        }
         fn ensure_fire_tokens(&mut self, n: u32) -> Result<u32> {
             Ok(n)
         }
@@ -796,7 +729,7 @@ mod tests {
         };
 
         // Track page in `VmTracker`, unpin as Droppable, then simulate `EvictedDroppable`.
-        tracker.note_alloc(VmKind::Page(PageKind::Kv), &[page_id]);
+        tracker.note_alloc(PageKind::Kv, &[page_id]);
         tracker.note_unpin(PageKind::Kv, &[page_id], UnpinMode::Droppable);
         tracker.on_evicted(PageKind::Kv, vec![page_id]);
 
@@ -808,7 +741,7 @@ mod tests {
 
         // Verify transactional `PinPages` failure restores `idle_unpinned_kv` cleanly so a
         // subsequent retry still issues `PinPages` instead of silently dropping it.
-        tracker.note_alloc(VmKind::Page(PageKind::Kv), &[99]);
+        tracker.note_alloc(PageKind::Kv, &[99]);
         tracker.note_unpin(PageKind::Kv, &[99], UnpinMode::Preserve);
         let mut engine = RejectPinEngine {
             reject_pin: true,

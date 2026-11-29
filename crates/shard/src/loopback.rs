@@ -248,6 +248,7 @@ impl LoopbackClient {
             frame_id,
             steps: (0..step_count).map(|_| FireTicket::default()).collect(),
             refused: Vec::new(),
+            live_tallies: Vec::new(),
         })
     }
 

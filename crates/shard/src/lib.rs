@@ -34,7 +34,7 @@ use engine::wire::{
 };
 use engine::{
     CapacitySink, CapacityUpdate, Channels, Completion, CompletionSink, Engine, EvictionSink,
-    LandingSink, Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, VmMemory,
+    Peers, Prepared, ProgramCompile, Programs, TapGroups, TapSink, Taps, VmMemory,
 };
 
 pub use adapter::EngineBackendAdapter;
@@ -80,40 +80,11 @@ macro_rules! apply_unit {
 struct EventBridge {
     completion: Option<CompletionSink>,
     taps: Option<TapSink>,
-    landed: Option<LandingSink>,
     evicted: Option<EvictionSink>,
     capacity: Option<CapacitySink>,
     custom: Option<EventSink>,
     outbound_cells: HashMap<(InstanceId, u32), VecDeque<Vec<u8>>>,
     outbound_drained: AtomicBool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct ChannelCacheKey {
-    shape: Vec<u32>,
-    dtype: eta_ir::container::ChanDType,
-    host_role: eta_ir::container::HostRole,
-    extern_dir: Option<eta_ir::container::ExternDir>,
-    capacity: u32,
-}
-
-impl ChannelCacheKey {
-    fn from_registration(r: &ChannelRegistration) -> Self {
-        Self { shape: r.shape.clone(), dtype: r.dtype, host_role: r.host_role, extern_dir: r.extern_dir, capacity: r.capacity }
-    }
-    fn matches(&self, r: &ChannelRegistration) -> bool {
-        self.capacity == r.capacity && self.dtype == r.dtype && self.host_role == r.host_role
-            && self.extern_dir == r.extern_dir && self.shape == r.shape
-    }
-}
-
-#[derive(Default)]
-struct QueryCache {
-    program_facts: HashMap<ProgramId, ProgramFacts>,
-    fire_facts: HashMap<(ProgramId, BindExtents), FireFacts>,
-    guest_state: HashMap<(ProgramId, BindExtents, eta_ir::registry::GeometryClass), GuestState>,
-    channel_holds: Vec<(ChannelCacheKey, bool)>,
-    ring_facts: Vec<(ChannelCacheKey, Option<RingFacts>)>,
 }
 
 /// Independently scheduled execution domain speaking (`Open`, `Apply`, `Fire`, `<- ShardEvent`).
@@ -124,7 +95,8 @@ pub struct Shard {
     facts: Option<ShardFacts>,
     next_frame_id: u64,
     bridge: Arc<Mutex<EventBridge>>,
-    cache: Mutex<QueryCache>,
+    fire_facts: Mutex<HashMap<ProgramId, FireFacts>>,
+    latest_live_tallies: Mutex<Vec<(String, u64)>>,
     piggyback_channels: bool,
     pending_inbound: Mutex<Vec<(InstanceId, u32, Vec<u8>)>>,
 }
@@ -149,7 +121,8 @@ impl Shard {
             facts: None,
             next_frame_id: 1,
             bridge,
-            cache: Mutex::new(QueryCache::default()),
+            fire_facts: Mutex::new(HashMap::new()),
+            latest_live_tallies: Mutex::new(Vec::new()),
             piggyback_channels,
             pending_inbound: Mutex::new(Vec::new()),
         }
@@ -221,13 +194,17 @@ impl Shard {
     }
 
     pub fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
-        dispatch_transport!(&mut *self.transport.lock().unwrap(), t => t.fire(packet))
+        let ack = dispatch_transport!(&mut *self.transport.lock().unwrap(), t => t.fire(packet))?;
+        if !ack.live_tallies.is_empty() {
+            *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
+        }
+        Ok(ack)
     }
 
     pub fn fire_pipelined(&mut self, packet: FramePacket) -> Result<FrameAck> {
         #[cfg(not(target_arch = "wasm32"))]
-        let is_async = self.facts.as_ref().is_some_and(|f| f.asynchronous);
-        match &mut *self.transport.lock().unwrap() {
+        let is_async = !packet.barrier && self.facts.as_ref().is_some_and(|f| f.asynchronous);
+        let ack = match &mut *self.transport.lock().unwrap() {
             Transport::Local(b) => b.fire(packet),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Loopback(c) if is_async => c.fire_async(packet),
@@ -237,7 +214,21 @@ impl Shard {
             Transport::Remote(c) if is_async => c.fire_async(packet),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Remote(c) => c.fire(packet),
+        }?;
+        if !ack.live_tallies.is_empty() {
+            *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
         }
+        Ok(ack)
+    }
+
+    #[must_use]
+    pub fn live_tallies_snapshot(&self) -> Vec<(String, u64)> {
+        let cached = self.latest_live_tallies.lock().unwrap();
+        if !cached.is_empty() {
+            return cached.clone();
+        }
+        drop(cached);
+        self.live().snapshot()
     }
 
     pub fn drain_events(&mut self) -> Vec<ShardEvent> {
@@ -260,7 +251,7 @@ impl Shard {
 }
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
-    let (completion, taps, landed, evicted, capacity, custom) = {
+    let (completion, taps, evicted, capacity, custom) = {
         let mut g = bridge.lock().unwrap();
         if let ShardEvent::StepSettled { outbound_cells, outbound_drained, .. } = &event {
             g.outbound_drained.store(*outbound_drained, Ordering::Release);
@@ -268,13 +259,12 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                 g.outbound_cells.entry((*instance, *channel)).or_default().push_back(cell.clone());
             }
         }
-        (g.completion.clone(), g.taps.clone(), g.landed.clone(), g.evicted.clone(), g.capacity.clone(), g.custom.clone())
+        (g.completion.clone(), g.taps.clone(), g.evicted.clone(), g.capacity.clone(), g.custom.clone())
     };
     if let Some(cb) = custom { cb(event.clone()); }
     match event {
         ShardEvent::StepSettled { done, outcome, .. } => if let Some(cb) = completion { cb(done, outcome); },
         ShardEvent::Tapped(t) => if let Some(cb) = taps { cb(t); },
-        ShardEvent::CopyLanded { token, landing } => if let Some(cb) = landed { cb(token, landing); },
         ShardEvent::EvictedDroppable { kind, pages } => if let Some(cb) = evicted { cb(kind, pages); },
         ShardEvent::CapacityChanged { target_capacity_pages, pinned_pages, max_fire_tokens, pressure, host_room } => {
             if let Some(cb) = capacity { cb(CapacityUpdate { target_capacity_pages, pinned_pages, max_fire_tokens, pressure, host_room }); }
@@ -333,21 +323,18 @@ impl Engine for Shard {
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.page_size();
         let mut pending = self.take_pending_inbound();
+        let barrier = self.bridge.lock().unwrap().completion.is_none();
         let steps = frame.steps.iter().enumerate().map(|(i, step)| StepPacket {
             control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
             step: step.clone(),
             inbound_cells: if i == 0 { std::mem::take(&mut pending) } else { Vec::new() },
         }).collect();
-        let ack = self.fire_pipelined(FramePacket { frame_id, wave_slot: WaveSlot(0), steps })?;
+        let ack = self.fire_pipelined(FramePacket { frame_id, wave_slot: WaveSlot(0), steps, barrier })?;
         Ok(FrameTicket { id: ack.frame_id, steps: ack.steps, refused: ack.refused })
     }
 
-    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
-        if let ApplyResult::SettledFrame(steps) = self.apply_single(ShardMutation::SettleFrame(ticket.id))?
-            && !steps.is_empty()
-        {
-            ticket.steps = steps;
-        }
+    fn settle_frame(&mut self, _ticket: &mut FrameTicket) -> Result<()> {
+        let _ = self.drain_events();
         Ok(())
     }
 
@@ -364,16 +351,25 @@ impl Engine for Shard {
 impl Completion for Shard {
     fn on_complete(&mut self, sink: CompletionSink) { self.bridge.lock().unwrap().completion = Some(sink); }
     fn asynchronous(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.asynchronous) }
-    fn publish_landed(&mut self) -> Result<()> { apply_unit!(self, ShardMutation::PublishLanded) }
-    fn expect_fire(&mut self, submission: &Step) { let _ = self.apply(vec![ShardMutation::ExpectFire(submission.clone())]); }
+    fn publish_landed(&mut self) -> Result<()> { Ok(()) }
+    fn expect_fire(&mut self, _submission: &Step) {}
 }
 
 impl Programs for Shard {
     fn register(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {
-        apply_expect!(self, ShardMutation::RegisterProgram(reg.clone()), ApplyResult::ProgramId(id) => id)
+        let (id, ff) = apply_expect!(
+            self,
+            ShardMutation::RegisterProgram { reg: reg.clone(), prewarm_only: false },
+            ApplyResult::ProgramRegistered { id, fire_facts } => (id, fire_facts)
+        )?;
+        self.fire_facts.lock().unwrap().insert(id, ff);
+        Ok(id)
     }
     fn prewarm(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
-        apply_unit!(self, ShardMutation::PrewarmPrograms(regs.to_vec()))
+        if regs.is_empty() { return Ok(()); }
+        let ops = regs.iter().cloned().map(|reg| ShardMutation::RegisterProgram { reg, prewarm_only: true }).collect();
+        let _ = self.apply(ops)?;
+        Ok(())
     }
     fn prepare(&mut self, reg: &ProgramRegistration) -> Result<ProgramCompile> {
         let reg = reg.clone();
@@ -385,42 +381,19 @@ impl Programs for Shard {
         self.register(&reg)
     }
     fn close_program(&mut self, program: ProgramId) -> Result<()> {
-        {
-            let mut c = self.cache.lock().unwrap();
-            c.program_facts.remove(&program);
-            c.fire_facts.retain(|(p, _), _| *p != program);
-            c.guest_state.retain(|(p, _, _), _| *p != program);
-        }
+        self.fire_facts.lock().unwrap().remove(&program);
         apply_unit!(self, ShardMutation::CloseProgram(program))
     }
-    fn facts(&self, program: ProgramId) -> Result<ProgramFacts> {
-        if let Some(v) = self.cache.lock().unwrap().program_facts.get(&program) { return Ok(v.clone()); }
-        let v = apply_expect!(self, ShardMutation::ProgramFacts(program), ApplyResult::ProgramFacts(f) => f)?;
-        self.cache.lock().unwrap().program_facts.insert(program, v.clone());
-        Ok(v)
+    fn facts(&self, _program: ProgramId) -> Result<ProgramFacts> { Ok(ProgramFacts::default()) }
+    fn adapter_key(&self, _binding: &InstanceBinding) -> Result<Option<u128>> { Ok(None) }
+    fn fire_facts(&self, program: ProgramId, _extents: &BindExtents) -> Result<FireFacts> {
+        Ok(self.fire_facts.lock().unwrap().get(&program).copied().unwrap_or_default())
     }
-    fn adapter_key(&self, binding: &InstanceBinding) -> Result<Option<u128>> {
-        if self.facts.as_ref().is_some_and(|f| !f.loaded.caps.has_lora) { return Ok(None); }
-        apply_expect!(self, ShardMutation::AdapterKey(binding.clone()), ApplyResult::OptU128(k) => k)
+    fn guest_state(&self, _program: ProgramId, _extents: &BindExtents, _geometry: eta_ir::registry::GeometryClass) -> Result<GuestState> {
+        Ok(GuestState::default())
     }
-    fn fire_facts(&self, program: ProgramId, extents: &BindExtents) -> Result<FireFacts> {
-        let key = (program, *extents);
-        if let Some(&v) = self.cache.lock().unwrap().fire_facts.get(&key) { return Ok(v); }
-        let v = apply_expect!(self, ShardMutation::FireFacts { program, extents: *extents }, ApplyResult::FireFacts(f) => f)?;
-        self.cache.lock().unwrap().fire_facts.insert(key, v);
-        Ok(v)
-    }
-    fn guest_state(&self, program: ProgramId, extents: &BindExtents, geometry: eta_ir::registry::GeometryClass) -> Result<GuestState> {
-        let key = (program, *extents, geometry);
-        if let Some(&v) = self.cache.lock().unwrap().guest_state.get(&key) { return Ok(v); }
-        let v = apply_expect!(self, ShardMutation::GuestState { program, extents: *extents, geometry }, ApplyResult::GuestState(s) => s)?;
-        self.cache.lock().unwrap().guest_state.insert(key, v);
-        Ok(v)
-    }
-    fn standing_after(&self, binding: &InstanceBinding) -> Result<u64> {
-        apply_expect!(self, ShardMutation::StandingAfter(binding.clone()), ApplyResult::U64(b) => b)
-    }
-    fn rebind(&mut self, rebind: Rebind) -> Result<()> { apply_unit!(self, ShardMutation::RebindSlots(rebind)) }
+    fn standing_after(&self, _binding: &InstanceBinding) -> Result<u64> { Ok(0) }
+    fn rebind(&mut self, _rebind: Rebind) -> Result<()> { Ok(()) }
     fn bind(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
         apply_expect!(self, ShardMutation::BindInstance(binding.clone()), ApplyResult::BoundInstance(b) => b)
     }
@@ -432,26 +405,16 @@ impl Programs for Shard {
     fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
         apply_expect!(self, ShardMutation::BeamList { instance, beam }, ApplyResult::U32Vec(v) => v)
     }
-    fn adapter(&mut self, reg: &AdapterRegistration) -> Result<()> { apply_unit!(self, ShardMutation::RegisterAdapter(reg.clone())) }
+    fn adapter(&mut self, _reg: &AdapterRegistration) -> Result<()> {
+        Err(Error::unsupported(self.kind_static, "register_adapter"))
+    }
 }
 
 impl Channels for Shard {
     fn holds(&self, reg: &ChannelRegistration) -> bool {
-        if let Some(&(_, v)) = self.cache.lock().unwrap().channel_holds.iter().find(|(k, _)| k.matches(reg)) {
-            return v;
-        }
-        let v = matches!(self.apply_single(ShardMutation::ChannelHolds(reg.clone())), Ok(ApplyResult::Bool(true)));
-        self.cache.lock().unwrap().channel_holds.push((ChannelCacheKey::from_registration(reg), v));
-        v
+        self.facts.as_ref().is_some_and(|f| f.channel_hold_policy.holds(reg))
     }
-    fn ring_facts(&self, reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
-        if let Some(&(_, v)) = self.cache.lock().unwrap().ring_facts.iter().find(|(k, _)| k.matches(reg)) {
-            return Ok(v);
-        }
-        let v = apply_expect!(self, ShardMutation::RingFacts(reg.clone()), ApplyResult::RingFacts(f) => f)?;
-        self.cache.lock().unwrap().ring_facts.push((ChannelCacheKey::from_registration(reg), v));
-        Ok(v)
-    }
+    fn ring_facts(&self, _reg: &ChannelRegistration) -> Result<Option<RingFacts>> { Ok(None) }
     fn open(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
         apply_expect!(self, ShardMutation::OpenChannel(reg.clone()), ApplyResult::RegisteredChannel(c) => c)
     }
@@ -482,11 +445,11 @@ impl Channels for Shard {
 impl Peers for Shard {
     fn export(&self) -> Option<KvHandle> { None }
     fn layout(&self) -> Option<state::PageLayout> { None }
-    fn read(&mut self, slots: &[u32]) -> Result<Vec<u8>> {
-        apply_expect!(self, ShardMutation::ReadPeerKv(slots.to_vec()), ApplyResult::Bytes(b) => b)
+    fn read(&mut self, _slots: &[u32]) -> Result<Vec<u8>> {
+        Err(Error::unsupported(self.kind_static, "read_host_kv"))
     }
-    fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()> {
-        apply_unit!(self, ShardMutation::WritePeerKv { slots: slots.to_vec(), bytes: bytes.to_vec() })
+    fn write(&mut self, _slots: &[u32], _bytes: &[u8]) -> Result<()> {
+        Err(Error::unsupported(self.kind_static, "write_host_kv"))
     }
     fn export_kv_to_pool(&mut self, pool_addr: &str, logical_keys: &[[u8; 32]], pages: &[u32]) -> Result<(u64, Vec<state::ShardLayout>)> {
         apply_expect!(
@@ -529,20 +492,6 @@ impl VmMemory for Shard {
     fn free_pages(&mut self, kind: engine::wire::PageKind, pages: &[u32]) -> Result<()> {
         if pages.is_empty() { return Ok(()); }
         apply_unit!(self, ShardMutation::FreePages { kind, pages: pages.to_vec() })
-    }
-    fn alloc_record(&mut self, id: u32) -> Result<()> { apply_unit!(self, ShardMutation::AllocRecord(id)) }
-    fn fork_record(&mut self, src: u32, dst: u32) -> Result<()> { apply_unit!(self, ShardMutation::ForkRecord { src, dst }) }
-    fn unpin_records(&mut self, records: &[u32], mode: engine::wire::UnpinMode) -> Result<()> {
-        if records.is_empty() { return Ok(()); }
-        apply_unit!(self, ShardMutation::UnpinRecords { records: records.to_vec(), mode })
-    }
-    fn pin_records(&mut self, records: &[u32]) -> Result<()> {
-        if records.is_empty() { return Ok(()); }
-        apply_unit!(self, ShardMutation::PinRecords(records.to_vec()))
-    }
-    fn free_records(&mut self, records: &[u32]) -> Result<()> {
-        if records.is_empty() { return Ok(()); }
-        apply_unit!(self, ShardMutation::FreeRecords(records.to_vec()))
     }
     fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> {
         apply_expect!(self, ShardMutation::EnsureFireTokens(min_tokens), ApplyResult::U32(n) => n)
@@ -620,8 +569,8 @@ mod tests {
                 device_facts: None, readout_facts: ReadoutFacts::default(), fire_ceiling: None,
                 tap_groups: None, cover_fingerprint: None, committed_covers: Vec::new(),
                 skips_measuring: true, measured_at_load: Vec::new(), asynchronous: false, disk_kv_tier: false,
-                supports_programs: false, supports_channels: false, supports_peers: false,
-                supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
+                supports_programs: false, supports_channels: false, channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
+                supports_peers: false, supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
             })
         }
         fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
@@ -651,7 +600,7 @@ mod tests {
                     s(ShardEvent::StepSettled { done: StepDone { frame: packet.frame_id, step: idx as u32 }, outcome: StepOutcome::committed(), outbound_cells: Vec::new(), outbound_drained: false });
                 }
             }
-            Ok(FrameAck { frame_id: packet.frame_id, steps: tickets, refused: Vec::new() })
+            Ok(FrameAck { frame_id: packet.frame_id, steps: tickets, refused: Vec::new(), live_tallies: Vec::new() })
         }
         fn set_event_sink(&mut self, sink: EventSink) { self.sink = Some(sink); }
     }
@@ -688,6 +637,7 @@ mod tests {
         let fired = shard.fire(FramePacket {
             frame_id: FrameId(7), wave_slot: WaveSlot(1),
             steps: vec![StepPacket { step, control: ControlPlan::Overlay { host_base: ctrl, device_lane_mask: vec![1], comm_id: CommId(3) }, inbound_cells: Vec::new() }],
+            barrier: false,
         }).expect("fire overlay");
         assert_eq!((fired.frame_id, &fired.steps[0].readouts[0].values), (FrameId(7), &vec![42.0; 4]));
 
@@ -695,6 +645,7 @@ mod tests {
         let err = shard.fire(FramePacket {
             frame_id: FrameId(8), wave_slot: WaveSlot(0),
             steps: vec![StepPacket { control: ControlPlan::Inline(StepControl::from_step(&bad, 16)), step: bad, inbound_cells: Vec::new() }],
+            barrier: false,
         }).expect_err("lane refusal");
         assert!(matches!(err, Error::Lanes(ref l) if l.len() == 1 && l[0].lane == 0));
 
@@ -725,9 +676,9 @@ mod tests {
         }
         let shard = Shard::local(Box::new(FailOnce { fail_next: true }));
         shard.pending_inbound.lock().unwrap().push((InstanceId(7), 2, vec![1, 2, 3, 4]));
-        assert!(shard.apply(vec![ShardMutation::LiveTallies]).is_err());
+        assert!(shard.apply(vec![ShardMutation::EnsureFireTokens(1)]).is_err());
         assert_eq!(shard.pending_inbound.lock().unwrap().len(), 1);
-        assert_eq!(shard.apply(vec![ShardMutation::LiveTallies]).unwrap().results.len(), 1);
+        assert_eq!(shard.apply(vec![ShardMutation::EnsureFireTokens(1)]).unwrap().results.len(), 1);
         assert!(shard.pending_inbound.lock().unwrap().is_empty());
     }
 }

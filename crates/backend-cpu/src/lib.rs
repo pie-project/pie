@@ -18,7 +18,7 @@ use engine::chunk::{
 use engine::error::{Error, Result};
 use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
 use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
-use engine::program::{FireFacts, GuestState, ReadoutFacts};
+use engine::program::{FireFacts, ReadoutFacts};
 use engine::transfer::MemoryDomain;
 use engine::wire::{
     ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
@@ -818,6 +818,11 @@ impl Backend for CpuBackend {
             disk_kv_tier: false,
             supports_programs: owns_eta,
             supports_channels: owns_eta,
+            channel_hold_policy: if owns_eta {
+                engine::wire::ChannelHoldPolicy::All
+            } else {
+                engine::wire::ChannelHoldPolicy::None
+            },
             supports_peers: true,
             supports_taps: true,
             supports_vm_memory: true,
@@ -862,9 +867,24 @@ impl CpuBackend {
         let mut results = Vec::with_capacity(mutations.len());
         for m in mutations {
             let res = match m {
+                ShardMutation::AllocPages { kind: PageKind::Record, pages } => {
+                    for id in pages {
+                        self.records.insert(id, PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
                 ShardMutation::AllocPages { kind, pages } => {
                     for p in pages {
                         self.pages.insert((kind, p), PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::ClonePages { kind: PageKind::Record, pairs } => {
+                    for (src, dst) in pairs {
+                        if !self.records.contains_key(&src) {
+                            return Err(Error::Invalid(format!("unknown source record {src}")));
+                        }
+                        self.records.insert(dst, PageState::Pinned);
                     }
                     ApplyResult::Unit
                 }
@@ -884,6 +904,14 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
+                ShardMutation::UnpinPages { kind: PageKind::Record, pages, mode } => {
+                    for id in pages {
+                        if let Some(state) = self.records.get_mut(&id) {
+                            *state = PageState::Unpinned(mode);
+                        }
+                    }
+                    ApplyResult::Unit
+                }
                 ShardMutation::UnpinPages { kind, pages, mode } => {
                     for p in pages {
                         if let Some(state) = self.pages.get_mut(&(kind, p)) {
@@ -891,6 +919,15 @@ impl CpuBackend {
                         }
                     }
                     self.reclaim_droppable_if_over_budget();
+                    ApplyResult::Unit
+                }
+                ShardMutation::PinPages { kind: PageKind::Record, pages } => {
+                    if pages.iter().any(|id| !self.records.contains_key(id)) {
+                        return Err(Error::Exhausted { resource: "state_slots", wanted: 1, available: 0 });
+                    }
+                    for id in pages {
+                        self.records.insert(id, PageState::Pinned);
+                    }
                     ApplyResult::Unit
                 }
                 ShardMutation::PinPages { kind, pages } => {
@@ -902,46 +939,18 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
+                ShardMutation::FreePages { kind: PageKind::Record, pages } => {
+                    for id in pages {
+                        self.records.remove(&id);
+                    }
+                    ApplyResult::Unit
+                }
                 ShardMutation::FreePages { kind, pages } => {
                     for p in pages {
                         self.pages.remove(&(kind, p));
                         if kind == PageKind::Kv {
                             self.kv_page_store.remove(&p);
                         }
-                    }
-                    ApplyResult::Unit
-                }
-                ShardMutation::AllocRecord(id) => {
-                    self.records.insert(id, PageState::Pinned);
-                    ApplyResult::Unit
-                }
-                ShardMutation::ForkRecord { src, dst } => {
-                    if !self.records.contains_key(&src) {
-                        return Err(Error::Invalid(format!("unknown source record {src}")));
-                    }
-                    self.records.insert(dst, PageState::Pinned);
-                    ApplyResult::Unit
-                }
-                ShardMutation::UnpinRecords { records, mode } => {
-                    for id in records {
-                        if let Some(state) = self.records.get_mut(&id) {
-                            *state = PageState::Unpinned(mode);
-                        }
-                    }
-                    ApplyResult::Unit
-                }
-                ShardMutation::PinRecords(records) => {
-                    if records.iter().any(|id| !self.records.contains_key(id)) {
-                        return Err(Error::Exhausted { resource: "state_slots", wanted: 1, available: 0 });
-                    }
-                    for id in records {
-                        self.records.insert(id, PageState::Pinned);
-                    }
-                    ApplyResult::Unit
-                }
-                ShardMutation::FreeRecords(records) => {
-                    for id in records {
-                        self.records.remove(&id);
                     }
                     ApplyResult::Unit
                 }
@@ -965,37 +974,27 @@ impl CpuBackend {
                     });
                     ApplyResult::Unit
                 }
-                ShardMutation::RegisterProgram(reg) if self.owns_eta => {
-                    ApplyResult::ProgramId(self.guest.register(&reg)?)
-                }
-                ShardMutation::PrewarmPrograms(regs) if self.owns_eta => {
-                    self.guest.prewarm(&regs)?;
-                    ApplyResult::Unit
+                ShardMutation::RegisterProgram { reg, prewarm_only } if self.owns_eta => {
+                    if prewarm_only {
+                        self.guest.prewarm(&[reg])?;
+                        ApplyResult::Unit
+                    } else {
+                        ApplyResult::ProgramRegistered {
+                            id: self.guest.register(&reg)?,
+                            fire_facts: FireFacts::default(),
+                        }
+                    }
                 }
                 ShardMutation::CloseProgram(id) if self.owns_eta => {
                     self.guest.close_program(id)?;
                     ApplyResult::Unit
                 }
-                ShardMutation::ProgramFacts(id) if self.owns_eta => {
-                    ApplyResult::ProgramFacts(self.guest.program_facts(id)?)
-                }
-                ShardMutation::AdapterKey(_) if self.owns_eta => ApplyResult::OptU128(None),
-                ShardMutation::FireFacts { .. } if self.owns_eta => {
-                    ApplyResult::FireFacts(FireFacts::default())
-                }
-                ShardMutation::GuestState { .. } if self.owns_eta => {
-                    ApplyResult::GuestState(GuestState::default())
-                }
-                ShardMutation::StandingAfter(_) if self.owns_eta => ApplyResult::U64(0),
-                ShardMutation::RebindSlots(_) if self.owns_eta => ApplyResult::Unit,
                 ShardMutation::BindInstance(b) if self.owns_eta => {
                     ApplyResult::BoundInstance(self.guest.bind(&b)?)
                 }
                 ShardMutation::CloseInstance(id) if self.owns_eta => {
                     ApplyResult::U64(self.guest.close_instance(id)?)
                 }
-                ShardMutation::ChannelHolds(_) if self.owns_eta => ApplyResult::Bool(true),
-                ShardMutation::RingFacts(_) if self.owns_eta => ApplyResult::RingFacts(None),
                 ShardMutation::OpenChannel(reg) if self.owns_eta => {
                     ApplyResult::RegisteredChannel(self.guest.open_channel(&reg)?)
                 }
@@ -1009,9 +1008,6 @@ impl CpuBackend {
                 ShardMutation::TakeChannel { instance, channel } if self.owns_eta => {
                     ApplyResult::OptBytes(self.guest.take(instance, channel)?)
                 }
-                ShardMutation::SettleFrame(_)
-                | ShardMutation::ExpectFire(_)
-                | ShardMutation::PublishLanded => ApplyResult::Unit,
                 ShardMutation::ResolveStepControl { step, mut control } if self.owns_eta => {
                     self.resolve_step_control(&step, &mut control, true)?;
                     ApplyResult::StepControl(Box::new(control))
@@ -1383,6 +1379,7 @@ impl CpuBackend {
             frame_id: packet.frame_id,
             steps: tickets,
             refused: Vec::new(),
+            live_tallies: self.guest.live().snapshot(),
         })
     }
 }
@@ -1609,6 +1606,7 @@ mod tests {
                     control: ControlPlan::Inline(ctrl.clone()),
                     inbound_cells: Vec::new(),
                 }],
+                barrier: false,
             })
             .expect("fire");
         assert_eq!(ack.frame_id, FrameId(9));

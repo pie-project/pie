@@ -586,7 +586,7 @@ impl RemoteClient {
         let (frame_id, step_count) = (packet.frame_id, packet.steps.len());
         let payload = rmp_serde::to_vec(&packet).map_err(|e| Error::Invalid(format!("remote async fire encode: {e}")))?;
         self.send_frame(TAG_ASYNC_FIRE, payload)?;
-        Ok(FrameAck { frame_id, steps: vec![FireTicket::default(); step_count], refused: Vec::new() })
+        Ok(FrameAck { frame_id, steps: vec![FireTicket::default(); step_count], refused: Vec::new(), live_tallies: Vec::new() })
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<ShardEvent> {
@@ -803,7 +803,7 @@ mod tests {
             Ok(ApplyAck { results: vec![engine::wire::ApplyResult::Unit; mutations.len()] })
         }
         fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
-            Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new() })
+            Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new(), live_tallies: Vec::new() })
         }
     }
 
@@ -831,7 +831,7 @@ mod tests {
         ok_cfg.expected_cert_sha256 = Some(server.cert_sha256());
         let mut client = RemoteClient::connect(&addr, ok_cfg).unwrap();
         assert_eq!((client.tls_version(), client.backend_kind()), (ProtocolVersion::TLSv1_3, "cpu"));
-        assert_eq!(client.apply(vec![ShardMutation::LiveTallies]).unwrap().results.len(), 1);
+        assert_eq!(client.apply(vec![ShardMutation::EnsureFireTokens(1)]).unwrap().results.len(), 1);
         drop(client);
         server.shutdown();
     }
@@ -900,7 +900,7 @@ mod tests {
         cfg.expected_cert_sha256 = Some(cert_sha256);
         let mut client = RemoteClient::connect(&addr.to_string(), cfg).unwrap();
         // > 1 MiB Sync request so wire_grace >= 8s covers the 6s simulated WAN transit.
-        let big_batch = vec![ShardMutation::LiveTallies; 120_000];
+        let big_batch = vec![ShardMutation::EnsureFireTokens(1); 120_000];
         let ack = client.apply(big_batch).expect("large slow WAN sync frame must not trigger false heartbeat timeout");
         assert!(ack.results.is_empty());
         drop(client);

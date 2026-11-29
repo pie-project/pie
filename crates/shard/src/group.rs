@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use engine::caps::DeviceFacts;
 use engine::error::{Error, Result};
-use engine::fire::{FireTicket, FrameId, FrameSubmission, FrameTicket, Step};
+use engine::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use engine::load::{FireCeiling, LoadRequest, Loaded};
 use engine::program::ReadoutFacts;
 use engine::wire::{
@@ -377,11 +377,7 @@ impl ShardGroup {
     pub fn per_shard_live(&self) -> Result<BTreeMap<u32, ShardLiveSnapshot>> {
         let mut out = BTreeMap::new();
         for (&id, sh) in &self.shards {
-            let tallies = match sh.apply(vec![ShardMutation::LiveTallies])?.results.into_iter().next() {
-                Some(ApplyResult::LiveTallies(v)) => v,
-                _ => sh.live().snapshot(),
-            };
-            out.insert(id, (sh.kind().to_string(), tallies));
+            out.insert(id, (sh.kind().to_string(), sh.live_tallies_snapshot()));
         }
         Ok(out)
     }
@@ -420,11 +416,6 @@ impl ShardGroup {
     pub fn drain_faults(&self) -> Vec<ShardFaultRecord> { std::mem::take(&mut self.events.lock().unwrap().faults).into() }
     pub fn drain_taps(&self) -> Vec<(u32, u32, Tapped)> { std::mem::take(&mut self.events.lock().unwrap().tapped).into() }
 
-    pub fn settle_frame(&self, frame_id: FrameId) -> Result<Vec<FireTicket>> {
-        let ack = self.eta_shard().apply(vec![ShardMutation::SettleFrame(frame_id)])?;
-        Ok(match ack.results.into_iter().next() { Some(ApplyResult::SettledFrame(s)) => s, _ => Vec::new() })
-    }
-
     pub fn drain_on_fatal_fault(&self, failed_shard: u32, reason: impl Into<String>, active_cohorts: usize) -> DrainReport {
         let reason = reason.into();
         let (pp_stage, tp_rank) = self.spec.member(failed_shard).map_or((0, 0), |m| (m.coord.pp_stage, m.coord.tp_rank));
@@ -443,14 +434,9 @@ impl ShardGroup {
             ShardMutation::UnpinPages { kind, pages: pages.to_vec(), mode: UnpinMode::Preserve },
         )
     }
-    pub fn alloc_record(&self, record: u32) -> Result<()> { self.apply_all(ShardMutation::AllocRecord(record)) }
-    pub fn unpin_records(&self, records: &[u32], mode: UnpinMode) -> Result<()> { self.apply_all(ShardMutation::UnpinRecords { records: records.to_vec(), mode }) }
-    pub fn pin_records(&self, records: &[u32]) -> Result<()> {
-        self.apply_all_transactional(
-            ShardMutation::PinRecords(records.to_vec()),
-            ShardMutation::UnpinRecords { records: records.to_vec(), mode: UnpinMode::Preserve },
-        )
-    }
+    pub fn alloc_record(&self, record: u32) -> Result<()> { self.alloc_pages(PageKind::Record, &[record]) }
+    pub fn unpin_records(&self, records: &[u32], mode: UnpinMode) -> Result<()> { self.unpin_pages(PageKind::Record, records, mode) }
+    pub fn pin_records(&self, records: &[u32]) -> Result<()> { self.pin_pages(PageKind::Record, records) }
 
     pub fn ensure_fire_tokens(&self, min_tokens: u32) -> Result<u32> {
         let mut min_ceiling = u32::MAX;
@@ -473,13 +459,17 @@ impl ShardGroup {
         packet.wave_slot = wave_slot;
 
         if self.shards.len() > 1 && !self.has_gpu_overlay && packet.steps.len() > 1 && packet.steps.iter().any(|sp| !sp.step.attachments.is_empty()) {
-            let (frame_id, eta_async) = (packet.frame_id, self.eta_facts().is_some_and(|f| f.asynchronous));
-            let mut merged_tail = FrameAck { frame_id, steps: Vec::with_capacity(packet.steps.len()), refused: Vec::new() };
+            let (frame_id, eta_async, orig_barrier) = (
+                packet.frame_id,
+                self.eta_facts().is_some_and(|f| f.asynchronous),
+                packet.barrier,
+            );
+            let mut merged_tail = FrameAck { frame_id, steps: Vec::with_capacity(packet.steps.len()), refused: Vec::new(), live_tallies: Vec::new() };
             let mut merged_shards: BTreeMap<u32, FrameAck> = BTreeMap::new();
             for (idx, sp) in packet.steps.into_iter().enumerate() {
                 let step_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
                 self.events.lock().unwrap().split_steps.push_back((frame_id, step_u32));
-                let res = match self.fire_wave_single(cohort, FramePacket { frame_id, wave_slot, steps: vec![sp] }) {
+                let res = match self.fire_wave_single(cohort, FramePacket { frame_id, wave_slot, steps: vec![sp], barrier: orig_barrier || eta_async }) {
                     Ok(r) => r,
                     Err(err) => {
                         let mut g = self.events.lock().unwrap();
@@ -487,13 +477,18 @@ impl ShardGroup {
                         return Err(err);
                     }
                 };
-                if eta_async { let _ = self.eta_shard().apply(vec![ShardMutation::SettleFrame(frame_id)])?; }
                 merged_tail.steps.extend(res.tail_ack.steps);
                 merged_tail.refused.extend(res.tail_ack.refused);
+                if !res.tail_ack.live_tallies.is_empty() {
+                    merged_tail.live_tallies = res.tail_ack.live_tallies;
+                }
                 for (sid, ack) in res.shard_acks {
                     let e = merged_shards.entry(sid).or_insert_with(|| FrameAck { frame_id, ..Default::default() });
                     e.steps.extend(ack.steps);
                     e.refused.extend(ack.refused);
+                    if !ack.live_tallies.is_empty() {
+                        e.live_tallies = ack.live_tallies;
+                    }
                 }
             }
             return Ok(WaveResult { cohort, wave_slot, tail_ack: merged_tail, shard_acks: merged_shards });
@@ -697,7 +692,8 @@ impl Engine for ShardGroup {
             StepPacket { control, step: step.clone(), inbound_cells: if idx == 0 { std::mem::take(&mut pending) } else { Vec::new() } }
         }).collect();
         let cohort = CohortId(wave_slot % self.spec.wave_depth);
-        let wave = self.fire_wave(cohort, FramePacket { frame_id, wave_slot: self.spec.wave_slot_for(cohort), steps })?;
+        let barrier = self.events.lock().unwrap().completion_sink.is_none();
+        let wave = self.fire_wave(cohort, FramePacket { frame_id, wave_slot: self.spec.wave_slot_for(cohort), steps, barrier })?;
         Ok(FrameTicket { id: wave.tail_ack.frame_id, steps: wave.tail_ack.steps, refused: wave.tail_ack.refused })
     }
 
@@ -716,8 +712,8 @@ impl Engine for ShardGroup {
 impl Completion for ShardGroup {
     fn on_complete(&mut self, sink: CompletionSink) { self.on_completion(sink); }
     fn asynchronous(&self) -> bool { self.eta_facts().is_some_and(|f| f.asynchronous) }
-    fn publish_landed(&mut self) -> Result<()> { let _ = self.eta_shard().apply(vec![ShardMutation::PublishLanded])?; Ok(()) }
-    fn expect_fire(&mut self, s: &Step) { let _ = self.eta_shard().apply(vec![ShardMutation::ExpectFire(s.clone())]); }
+    fn publish_landed(&mut self) -> Result<()> { Ok(()) }
+    fn expect_fire(&mut self, _s: &Step) {}
 }
 
 impl VmMemory for ShardGroup {
@@ -728,11 +724,6 @@ impl VmMemory for ShardGroup {
     fn unpin_pages(&mut self, kind: PageKind, pages: &[u32], mode: UnpinMode) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::unpin_pages(self, kind, pages, mode) } }
     fn pin_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::pin_pages(self, kind, pages) } }
     fn free_pages(&mut self, kind: PageKind, pages: &[u32]) -> Result<()> { if pages.is_empty() { Ok(()) } else { ShardGroup::free_pages(self, kind, pages) } }
-    fn alloc_record(&mut self, id: u32) -> Result<()> { ShardGroup::alloc_record(self, id) }
-    fn fork_record(&mut self, src: u32, dst: u32) -> Result<()> { self.apply_all(ShardMutation::ForkRecord { src, dst }) }
-    fn unpin_records(&mut self, records: &[u32], mode: UnpinMode) -> Result<()> { if records.is_empty() { Ok(()) } else { ShardGroup::unpin_records(self, records, mode) } }
-    fn pin_records(&mut self, records: &[u32]) -> Result<()> { if records.is_empty() { Ok(()) } else { ShardGroup::pin_records(self, records) } }
-    fn free_records(&mut self, records: &[u32]) -> Result<()> { if records.is_empty() { Ok(()) } else { self.apply_all(ShardMutation::FreeRecords(records.to_vec())) } }
     fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32> { ShardGroup::ensure_fire_tokens(self, min_tokens) }
     fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()> { self.apply_all(ShardMutation::UpdateBudget { device_bytes, yield_ratio }) }
 
@@ -750,7 +741,6 @@ impl VmMemory for ShardGroup {
         for m in mutations {
             match m {
                 ShardMutation::PinPages { kind, pages } => { flush(&self.shards, &mut batch)?; ShardGroup::pin_pages(self, kind, &pages)?; }
-                ShardMutation::PinRecords(records) => { flush(&self.shards, &mut batch)?; ShardGroup::pin_records(self, &records)?; }
                 other => batch.push(other),
             }
         }
@@ -882,6 +872,7 @@ fn resolve_shard_shape(shard_id: u32, stated: Option<&engine::StatedSteps>, lane
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::fire::FireTicket;
 
     fn sample_pp_plan() -> ShardGroupPlan {
         ShardGroupPlan {
@@ -957,8 +948,8 @@ mod tests {
                     device_facts: None, readout_facts: engine::program::ReadoutFacts::default(),
                     fire_ceiling: None, tap_groups: None, cover_fingerprint: None, committed_covers: Vec::new(),
                     skips_measuring: true, measured_at_load: Vec::new(), asynchronous: true, disk_kv_tier: false,
-                    supports_programs: false, supports_channels: false, supports_peers: false,
-                    supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
+                    supports_programs: false, supports_channels: false, channel_hold_policy: engine::wire::ChannelHoldPolicy::None,
+                    supports_peers: false, supports_taps: false, supports_vm_memory: false, vm_swap_pages: 0, shard_layout: None,
                 })
             }
             fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
@@ -966,7 +957,7 @@ mod tests {
             }
             fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
                 // Intentionally never emits StepSettled to simulate a peer killed mid-step.
-                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new() })
+                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new(), live_tallies: Vec::new() })
             }
             fn set_event_sink(&mut self, sink: engine::wire::EventSink) { self.sink = Some(sink); }
         }
@@ -987,7 +978,7 @@ mod tests {
                 Ok(engine::wire::ApplyAck { results: vec![ApplyResult::Unit; m.len()] })
             }
             fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
-                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new() })
+                Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new(), live_tallies: Vec::new() })
             }
             fn set_event_sink(&mut self, sink: engine::wire::EventSink) { *self.0.lock().unwrap() = Some(sink); }
         }
@@ -1021,6 +1012,7 @@ mod tests {
         let pkt = FramePacket {
             frame_id: FrameId(7), wave_slot: WaveSlot(0),
             steps: vec![StepPacket { control: ControlPlan::Inline(StepControl::from_step(&step, 16)), step, inbound_cells: vec![] }],
+            barrier: false,
         };
         group.fire_wave(CohortId(0), pkt).unwrap();
         assert!(settled.lock().unwrap().is_empty());
