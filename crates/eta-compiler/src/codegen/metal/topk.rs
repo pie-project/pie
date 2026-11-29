@@ -146,6 +146,33 @@ const BODY: &str = r#"
 
 pub const SELECT_MAX_K: u32 = 1024;
 
+/// A `k` the select form keeps in threadgroup memory; a larger one runs
+/// the radix ladder over the temporaries.
+const fn selects(k: u32) -> bool {
+    k <= SELECT_MAX_K
+}
+
+/// What [`emit_grouped_topk`]'s kernel takes of a lane's temporary area:
+/// the whole-value workspace where its `k` runs the radix ladder. `None`
+/// for any other region, or a `k` the select form keeps.
+#[must_use]
+pub fn grouped_topk_temporary_need(
+    plan: &crate::codegen::launch::LaunchStagePlan,
+    region: usize,
+) -> Option<crate::codegen::temporary::TemporaryNeed> {
+    let region = plan.fused.get(region)?;
+    if region.kind != crate::plan::RegionKind::Library(LibraryOp::TopK) {
+        return None;
+    }
+    let op = plan.ops.get(*region.nodes.first()? as usize)?;
+    (op.tag == tags::TOP_K && !selects(op.imm)).then_some(
+        crate::codegen::temporary::TemporaryNeed {
+            above_whole: true,
+            ..Default::default()
+        },
+    )
+}
+
 const SELECT_PROLOGUE: &str = r#"
 inline uint m3_topk_key(float value, thread uint& flag) {
   if (isnan(value)) { flag = 1u; return 0u; }
@@ -375,7 +402,7 @@ pub fn emit_grouped_topk(
     source.push_str(RUNTIME_TEMPLATE);
     source.push('\n');
     source.push_str(grouped_preamble());
-    if topk.imm <= SELECT_MAX_K {
+    if selects(topk.imm) {
         source.push_str(SELECT_PROLOGUE);
     }
     source.push_str(PROLOGUE);
@@ -389,7 +416,7 @@ pub fn emit_grouped_topk(
         bases[topk_node] + 1
     );
     let _ = writeln!(source, "  constexpr uint k = {}u;", topk.imm);
-    if topk.imm <= SELECT_MAX_K {
+    if selects(topk.imm) {
         let _ = writeln!(source, "  constexpr uint kSelectMax = {SELECT_MAX_K}u;");
         source.push_str(SELECT_BODY);
     } else {

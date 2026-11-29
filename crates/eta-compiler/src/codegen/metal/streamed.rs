@@ -143,10 +143,17 @@ pub fn reduce_dispatch_levels(last: u32) -> Vec<u32> {
     (0..reduce_levels(last)).step_by(2).collect()
 }
 
+/// A reduction the runtime folds through word planes of the temporaries
+/// (`m1_reduce_*_part`, `m4_reduce_partial`).
+#[must_use]
+pub const fn is_plane_reduce(tag: u8) -> bool {
+    matches!(tag, tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN)
+}
+
 #[must_use]
 pub fn op_step_kind(tag: u8, pred_tag: u8, argmax_over_f32: bool) -> StepKind {
     match tag {
-        tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN => StepKind::Reduce,
+        tag if is_plane_reduce(tag) => StepKind::Reduce,
         tags::REDUCE_ARGMAX => {
             if argmax_over_f32 {
                 StepKind::Argmax
@@ -648,8 +655,9 @@ inline uint m4_spread_index(const M4Spread s, const M1ValueDesc bd0, const M1Val
 
 const MAX_SPLIT_REDUCTIONS: usize = 64;
 
-/// The host caps the grid's argmax groups at this many candidates per row.
-pub const ARGMAX_MAX_GROUPS: u32 = 64;
+/// The most groups the host dispatches for a streamed step, so the most
+/// candidates an argmax keeps a row.
+pub const STREAMED_MAX_GROUPS: u32 = 64;
 pub const ARGMAX_CANDIDATE_BYTES: u64 = 16;
 
 /// A select's state and histograms in the region's temporaries: the
@@ -697,12 +705,7 @@ pub fn streamed_temporary_needs(
     // number of eligible op tags, including any that the emitter ran as Reduce.
     // m4_plane_bytes divides the available space into equal aligned planes.
     let reductions = ops
-        .filter(|op| {
-            matches!(
-                op.tag,
-                tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN
-            )
-        })
+        .filter(|op| is_plane_reduce(op.tag))
         .filter_map(|op| op.args.first().copied())
         .collect::<Vec<_>>();
     let planes = reductions.len().min(MAX_SPLIT_REDUCTIONS) as u64;
@@ -714,7 +717,7 @@ pub fn streamed_temporary_needs(
         let need = match kind {
             StepKind::Reduce => ValueTemporary::RowReduction,
             StepKind::Argmax => {
-                ValueTemporary::Rows(u64::from(ARGMAX_MAX_GROUPS) * ARGMAX_CANDIDATE_BYTES)
+                ValueTemporary::Rows(u64::from(STREAMED_MAX_GROUPS) * ARGMAX_CANDIDATE_BYTES)
             }
             _ => return None,
         };
