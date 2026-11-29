@@ -73,13 +73,12 @@ DEPLOYMENTS = [
 # on GLM-5.3, the selection of the last layer that ranked; and GLM-5.3's
 # optional MTP draft head.
 
-def attention(n, d, hidden, weights, norms, eps, kv, theta = None, interleaved = False, gated = False, latent = None, **extra):
-    """The latent attention named by `n`, its projections in `weights` and
-    its norms in `norms`, its latent rows the state `kv`. Its rope part is rotated at
-    `theta` (its pairs adjacent under `interleaved`), or left as it is with
-    none; `gated` adds a sigmoid gate on its output. `latent` is the dtype
-    of `kv_b_proj`, which the absorbs read as it is (`weights` by default).
-    `extra` rides along (an indexer, say)."""
+def attention(d, hidden, weights, eps, kv, theta = None, interleaved = False, gated = False, latent = None, **extra):
+    """Latent attention, its projections in `weights`, its latent rows the
+    state `kv`. Its rope part is rotated at `theta` (its pairs adjacent under
+    `interleaved`), or left as it is with none; `gated` adds a sigmoid gate on
+    its output. `latent` is the dtype of `kv_b_proj`, which the absorbs read as
+    it is (`weights` by default). `extra` rides along (an indexer, say)."""
     qk_head_dim = d.qk_nope_head_dim + d.qk_rope_head_dim
     v_width = d.heads * d.v_head_dim
     return struct(
@@ -91,18 +90,16 @@ def attention(n, d, hidden, weights, norms, eps, kv, theta = None, interleaved =
         theta = theta,
         interleaved = interleaved,
         sm_scale = f32(1.0 / f32(sqrt(qk_head_dim))),
-        q_a_proj = weight([d.q_lora_rank, hidden], weights),
+        q_a_proj = linear(hidden, d.q_lora_rank, weights),
         q_a_norm = weight([d.q_lora_rank]),
         q_a_norm_eps = eps,
-        q_b_proj = weight([d.heads * qk_head_dim, d.q_lora_rank], weights),
-        kv_a_proj = weight([d.kv_lora_rank + d.qk_rope_head_dim, hidden], weights),
+        q_b_proj = linear(d.q_lora_rank, d.heads * qk_head_dim, weights),
+        kv_a_proj = linear(hidden, d.kv_lora_rank + d.qk_rope_head_dim, weights),
         kv_a_norm = weight([d.kv_lora_rank]),
         kv_a_norm_eps = eps,
-        kv_b_proj = weight([d.heads * (d.qk_nope_head_dim + d.v_head_dim), d.kv_lora_rank],
-            latent if latent != None else weights,
-        ),
-        gate = weight([v_width, hidden], weights) if gated else None,
-        o_proj = weight([hidden, v_width], weights),
+        kv_b_proj = linear(d.kv_lora_rank, d.heads * (d.qk_nope_head_dim + d.v_head_dim), latent if latent != None else weights),
+        gate = linear(hidden, v_width, weights) if gated else None,
+        o_proj = linear(v_width, hidden, weights),
         kv = kv,
         **extra
     )
@@ -186,7 +183,26 @@ def ranks(d, l):
     """Whether layer `l` runs an indexer of its own."""
     return max(l - d.index_offset + 1, 0) % d.index_freq == 0
 
-def layout(id, deploy):
+def layer_fwd(w, carried, l, inputs, positions, routes):
+    y, selection = carried
+    x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
+    a = w.attn
+    if a.indexer != None:
+        keys = index_keys(x, inputs, positions, a.indexer)
+        select = lambda q_a: index_select(x, q_a, keys, positions, a.indexer)
+    elif selection == None:
+        fail("layer {} reads the selection of an indexer no layer before it runs".format(l))
+    else:
+        ranked = selection
+        select = lambda q_a: ranked
+    o, selection = run_attention(x, inputs, a, positions = positions, select = select)
+    o = corrected(x, o, w, routes)
+    y = ops.elemwise.residual_add(o, y)
+
+    x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
+    return ops.elemwise.residual_add(mlp(x, w.mlp), y), selection
+
+def declare(id, deploy):
     d = DIMS[id]
     if deploy.layers or deploy.experts:
         d = glm53(layers = deploy.layers or d.layers, experts = deploy.experts or d.experts)
@@ -213,7 +229,6 @@ def layout(id, deploy):
     proj = w
     if w in [dtype.e4m3tile128a8, dtype.e4m3tile128]:
         w = dtype.bf16
-    dense = compute(w)
     hidden = d.hidden
     index_width = d.index_heads * d.index_head_dim
     index_in = d.q_lora_rank if d.index_weights_from == "q_a" else hidden
@@ -225,7 +240,7 @@ def layout(id, deploy):
                       else state([tokens, [d.kv_lora_rank, d.qk_rope_head_dim]], deploy.kv))
     index_keys = lambda: state([tokens, d.index_head_dim], dtype.bf16 if fp8 else deploy.kv)
 
-    def indexer(n, keys):
+    def indexer(keys):
         return struct(
             heads = d.index_heads,
             head_dim = d.index_head_dim,
@@ -233,29 +248,26 @@ def layout(id, deploy):
             rope_dim = d.qk_rope_head_dim,
             theta = d.theta,
             weights_from = d.index_weights_from,
-            q_proj = weight([index_width, d.q_lora_rank], proj),
-            k_proj = weight([d.index_head_dim, hidden], proj),
-            weights_proj = weight([d.index_heads, index_in], w),
+            q_proj = linear(d.q_lora_rank, index_width, proj),
+            k_proj = linear(hidden, d.index_head_dim, proj),
+            weights_proj = linear(index_in, d.index_heads, w),
             k_norm = weight([d.index_head_dim], w),
             k_norm_eps = d.index_norm_eps,
             k_norm_bias = weight([d.index_head_dim], w),
             keys = keys,
         )
 
-    def mla_at(prefix, kv, keys):
-        n = lambda s: "{}.{}".format(prefix, s)
+    def mla_at(kv, keys):
         return attention(
-            n,
             d,
             hidden,
             weights = proj,
-            norms = w,
             latent = w,
             eps = d.norm_eps,
             kv = kv,
             theta = d.theta,
             interleaved = d.interleaved,
-            indexer = indexer(n, keys) if keys != None else None,
+            indexer = indexer(keys) if keys != None else None,
         )
 
     def routed_at(banks_dtype):
@@ -263,15 +275,15 @@ def layout(id, deploy):
         sw = d.shared_inter
         return struct(
             routed = True,
-            router = weight([d.experts, hidden], w),
+            router = linear(hidden, d.experts, w),
             bias = weight([d.experts], dtype.f32) if d.router_bias else None,
-            gate = weight([d.experts, iw, hidden], banks_dtype),
-            up = weight([d.experts, iw, hidden], banks_dtype),
-            down = weight([d.experts, hidden, iw], banks_dtype),
+            gate = expert_bank(d.experts, iw, hidden, banks_dtype),
+            up = expert_bank(d.experts, iw, hidden, banks_dtype),
+            down = expert_bank(d.experts, hidden, iw, banks_dtype),
             shared = struct(
-                gate = weight([sw, hidden], proj),
-                up = weight([sw, hidden], proj),
-                down = weight([hidden, sw], proj),
+                gate = linear(hidden, sw, proj),
+                up = linear(hidden, sw, proj),
+                down = linear(sw, hidden, proj),
                 inter = sw,
             ),
             experts = d.experts,
@@ -282,41 +294,40 @@ def layout(id, deploy):
         )
 
     def layer(l):
-        norm = lambda s, width: weight([width], w)
         lora_a, lora_b = banks(hidden)
         keys = index_keys() if ranks(d, l) else None
-        attn = mla_at("layer.{}".format(l), latent(), keys)
+        attn = mla_at(latent(), keys)
         if l < d.dense_layers:
             iw = d.dense_inter
             mlp = struct(
                 routed = False,
-                gate = weight([iw, hidden], dense_mlp or proj),
-                up = weight([iw, hidden], dense_mlp or proj),
-                down = weight([hidden, iw], dense_mlp or proj),
+                gate = linear(hidden, iw, dense_mlp or proj),
+                up = linear(hidden, iw, dense_mlp or proj),
+                down = linear(iw, hidden, dense_mlp or proj),
                 inter = iw,
             )
         else:
             mlp = routed_at(experts)
-        return struct(
+        return module(struct(
             attn = attn,
-            attn_norm = norm("attn_norm", hidden),
+            attn_norm = weight([hidden], w),
             attn_norm_eps = d.norm_eps,
-            mlp_norm = norm("mlp_norm", hidden),
+            mlp_norm = weight([hidden], w),
             mlp_norm_eps = d.norm_eps,
             mlp = mlp,
             lora_a = lora_a,
             lora_b = lora_b,
-        )
+        ), layer_fwd)
 
     head = None
     if draft != None:
         head = struct(
             enorm = weight([hidden], w),
             hnorm = weight([hidden], w),
-            e_proj = weight([hidden, hidden], w),
-            h_proj = weight([hidden, hidden], w),
+            e_proj = linear(hidden, hidden, w),
+            h_proj = linear(hidden, hidden, w),
             attn_norm = weight([hidden], w),
-            attn = mla_at("mtp", latent(), index_keys()),
+            attn = mla_at(latent(), index_keys()),
             mlp_norm = weight([hidden], w),
             mlp = routed_at(draft),
             norm = weight([hidden], w),
@@ -328,8 +339,8 @@ def layout(id, deploy):
         vocab = d.vocab,
         heads = d.heads,
         kv_lora_rank = d.kv_lora_rank,
-        embed = weight([d.vocab, hidden], w),
-        head = weight([d.vocab, hidden], w),
+        embed = embed(d.vocab, hidden, w),
+        head = linear(hidden, d.vocab, w),
         layers = [layer(l) for l in range(d.layers)],
         final_norm = weight([hidden], w),
         final_norm_eps = d.norm_eps,
@@ -369,10 +380,7 @@ def named(a, at):
         ])
     return out
 
-def formats(m):
-    return [format("huggingface", read = lambda reads: huggingface(m, reads))]
-
-def huggingface(m, reads):
+def huggingface(reads, m):
     reads.read(m.embed, "model.embed_tokens.weight")
     reads.read(m.final_norm, "model.norm.weight")
     reads.read(m.head, "lm_head.weight")
@@ -420,6 +428,8 @@ def moe(reads, at, f):
     read_weight(reads, f.shared.up, at("mlp.shared_experts.up_proj.weight"), quantized = "widen")
     read_weight(reads, f.shared.down, at("mlp.shared_experts.down_proj.weight"), quantized = "widen")
 
+LENSES = [lens("huggingface", extra = huggingface)]
+
 # The forward of GLM-5: latent attention over the keys the indexer picks
 # (or, on a layer with none, the keys the last indexer picked), then a dense
 # or routed SwiGLU MLP; and the MTP head drafting from the trunk's last
@@ -435,10 +445,10 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
     write_page = inputs.write_page(a.kv)
     write_offset = inputs.write_offset(a.kv)
 
-    q_a = ops.linear.matmul(x, a.q_a_proj)
+    q_a = a.q_a_proj(x)
     q_a = rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
-    q_b = ops.linear.matmul(q_a, a.q_b_proj)
-    kv_a = ops.linear.matmul(x, a.kv_a_proj)
+    q_b = a.q_b_proj(q_a)
+    kv_a = a.kv_a_proj(x)
 
     selection = select(q_a) if select != None else None
 
@@ -486,29 +496,10 @@ def run_attention(x, inputs, a, positions = None, select = None, prefill_only = 
 
 def forward(m, inputs):
     positions = inputs.positions()
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     routes = inputs.adapter_routes()
 
-    def block(l, w, carried):
-        y, selection = carried
-        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
-        a = w.attn
-        if a.indexer != None:
-            keys = index_keys(x, inputs, positions, a.indexer)
-            select = lambda q_a: index_select(x, q_a, keys, positions, a.indexer)
-        elif selection == None:
-            fail("layer {} reads the selection of an indexer no layer before it runs".format(l))
-        else:
-            ranked = selection
-            select = lambda q_a: ranked
-        o, selection = run_attention(x, inputs, a, positions = positions, select = select)
-        o = corrected(x, o, w, routes)
-        y = ops.elemwise.residual_add(o, y)
-
-        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-        return ops.elemwise.residual_add(mlp(x, w.mlp), y), selection
-
-    y, _ = inputs.fold_layers(m.layers, (y, None), block)
+    y, _ = inputs.fold_layers(m.layers, (y, None), lambda l, layer, carried: layer(carried, l, inputs, positions, routes))
     y = ops.gather.gather_rows(y, inputs.readout_rows())
     x = rmsnorm(y, m.final_norm, m.final_norm_eps)
     logits = ops.linear.lm_head(x, m.head)
@@ -528,9 +519,9 @@ def draft_layer(m, fused, drafted, positions):
 
 def mlp(x, f):
     if not f.routed:
-        gate, up = ops.linear.matmul(x, f.gate), ops.linear.matmul(x, f.up)
-        return ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), f.down)
-    logits = ops.linear.matmul(x, f.router)
+        gate, up = f.gate(x), f.up(x)
+        return f.down(ops.linear.glu(gate, gating.swiglu(), up = up))
+    logits = f.router(x)
     if f.bias != None:
         routes, weights = ops.linear.moe_route(
             logits,
@@ -547,9 +538,9 @@ def mlp(x, f):
             routing.sigmoid(renormalize = f.norm_weights, scaling = f.scaling),
         )
 
-    gate, up = ops.linear.matmul(x, f.shared.gate), ops.linear.matmul(x, f.shared.up)
+    gate, up = f.shared.gate(x), f.shared.up(x)
     act = ops.linear.glu(gate, gating.swiglu(), up = up)
-    shared = ops.linear.matmul(act, f.shared.down)
+    shared = f.shared.down(act)
     gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
     act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
     routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)
@@ -562,7 +553,7 @@ def index_keys(x, inputs, positions, ix):
     write_page = inputs.write_page(ix.keys)
     write_offset = inputs.write_offset(ix.keys)
     k = ops.attn.index_layernorm_rope(
-        ops.linear.matmul(x, ix.k_proj),
+        ix.k_proj(x),
         positions,
         ix.k_norm,
         ix.k_norm_eps,
@@ -575,12 +566,12 @@ def index_keys(x, inputs, positions, ix):
 
 def index_select(x, q_a, keys, positions, ix):
     q = ops.attn.index_rope(
-        ops.linear.matmul(q_a, ix.q_proj),
+        ix.q_proj(q_a),
         positions,
         ix.heads,
         ix.head_dim,
         ix.rope_dim,
         ix.theta,
     )
-    weights = ops.linear.matmul(q_a if ix.weights_from == "q_a" else x, ix.weights_proj)
+    weights = ix.weights_proj(q_a if ix.weights_from == "q_a" else x)
     return ops.attn.index_topk(q, weights, keys, ix.heads, ix.head_dim, ix.top_k, 1)

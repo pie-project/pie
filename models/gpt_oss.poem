@@ -100,7 +100,99 @@ def inter(iw, tp):
     tile = tp * TILE
     return (iw + tile - 1) // tile * tile
 
-def layout(id, deploy):
+def gptoss_layer(l, d, weights, experts, router, iw, kv):
+    hidden, hd = d.hidden, d.head_dim
+    q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
+    lora_a, lora_b = banks(hidden)
+    s = struct(
+        attn = struct(
+            reading = WINDOWED if l % 2 == 0 else FULL,
+            q = linear(hidden, q_w, weights),
+            k = linear(hidden, kv_w, weights),
+            v = linear(hidden, kv_w, weights),
+            q_bias = weight([q_w]),
+            k_bias = weight([kv_w]),
+            v_bias = weight([kv_w]),
+            o_proj = linear(q_w, hidden, weights),
+            o_bias = weight([hidden]),
+            sinks = weight([d.q_heads]),
+            kv = kv,
+        ),
+        attn_norm = weight([hidden]),
+        attn_norm_eps = d.norm_eps,
+        mlp_norm = weight([hidden]),
+        mlp_norm_eps = d.norm_eps,
+        mlp = struct(
+            experts = d.experts,
+            top_k = d.top_k,
+            inter = iw,
+            swiglu_limit = d.swiglu_limit,
+            swiglu_alpha = d.swiglu_alpha,
+            router = linear(hidden, d.experts, router),
+            router_bias = weight([d.experts]),
+            gate = expert_bank(d.experts, iw, hidden, experts),
+            gate_bias = weight([d.experts, iw]),
+            up = expert_bank(d.experts, iw, hidden, experts),
+            up_bias = weight([d.experts, iw]),
+            down = expert_bank(d.experts, hidden, iw, experts),
+            down_bias = weight([d.experts, hidden]),
+        ),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, y, inputs, trunk_inputs, m, positions, routes):
+        d = m.head_dim
+        at = s.attn
+        pages = inputs.kv(at.kv)
+        write_page = inputs.write_page(at.kv)
+        write_offset = inputs.write_offset(at.kv)
+
+        x = rmsnorm(y, s.attn_norm, s.attn_norm_eps)
+        q = ops.elemwise.add_bias(at.q_bias, at.q(x))
+        k = ops.elemwise.add_bias(at.k_bias, at.k(x))
+        v = ops.elemwise.add_bias(at.v_bias, at.v(x))
+
+        rope = m.rope
+        q, k = ops.elemwise.rope(
+            q, positions, d, rope.theta,
+            rotary.yarn(
+                yarn(
+                    factor = rope.factor,
+                    beta_fast = rope.beta_fast,
+                    beta_slow = rope.beta_slow,
+                    original_max_position = rope.original_max_position,
+                ),
+                attention_factor = rope.attention_factor,
+            ),
+            k = k,
+        )
+        ops.attn.kv_append(k, v, pages, write_page, write_offset)
+
+        r = at.reading
+        win = m.window if r == WINDOWED else None
+        # Each lane by its kind, the sinks folded in; a full layer's scores
+        # are read out.
+        a = ops.attn.attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
+                            sinks = at.sinks, mask = True, scores = r == FULL)
+
+        o = corrected(x, ops.elemwise.add_bias(at.o_bias, at.o_proj(a)), s, routes)
+        y = ops.elemwise.residual_add(o, y)
+
+        e = s.mlp
+        x = rmsnorm(y, s.mlp_norm, s.mlp_norm_eps)
+        experts, weights = ops.linear.moe_route(
+            ops.elemwise.add_bias(e.router_bias, e.router(x)),
+            e.experts, e.top_k, routing.softmax(),
+        )
+        gate = ops.linear.moe_matmul_select(x, e.gate, experts, e.top_k, bias = e.gate_bias)
+        up = ops.linear.moe_matmul_select(x, e.up, experts, e.top_k, bias = e.up_bias)
+        act = ops.linear.glu(gate, gating.swiglu_alpha(e.swiglu_alpha), up = up, limit = e.swiglu_limit)
+        routed = ops.linear.moe_matmul_select(act, e.down, experts, e.top_k)
+        f = ops.linear.moe_bias_sum(ops.linear.moe_weighted_sum(routed, weights), e.down_bias, experts, weights)
+        return ops.elemwise.residual_add(f, y)
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     if deploy.drafter != None and deploy.drafter != "dflash":
         fail("{} drafts with dflash or nothing, not {}".format(id, deploy.drafter))
     d = DIMS[id]
@@ -110,72 +202,19 @@ def layout(id, deploy):
     weights, experts = r.weights, r.experts
     dense = compute(weights)
     router = dtype.u8g64 if weights in [dtype.u4g64, dtype.u4g32] else weights
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
+    hidden, hd = d.hidden, d.head_dim
     iw = inter(d.inter, deploy.tp)
-
-    def layer(l):
-        norm = lambda s, cols: weight([cols])
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            attn = struct(
-                reading = WINDOWED if l % 2 == 0 else FULL,
-                q = weight([q_w, hidden], weights),
-                k = weight([kv_w, hidden], weights),
-                v = weight([kv_w, hidden], weights),
-                q_bias = weight([q_w]),
-                k_bias = weight([kv_w]),
-                v_bias = weight([kv_w]),
-                o_proj = weight([hidden, q_w], weights),
-                o_bias = weight([hidden]),
-                sinks = weight([d.q_heads]),
-                kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            ),
-            attn_norm = norm("attn_norm", hidden),
-            attn_norm_eps = d.norm_eps,
-            mlp_norm = norm("mlp_norm", hidden),
-            mlp_norm_eps = d.norm_eps,
-            mlp = struct(
-                experts = d.experts,
-                top_k = d.top_k,
-                inter = iw,
-                swiglu_limit = d.swiglu_limit,
-                swiglu_alpha = d.swiglu_alpha,
-                router = weight([d.experts, hidden], router),
-                router_bias = weight([d.experts]),
-                gate = weight([d.experts, iw, hidden], experts),
-                gate_bias = weight([d.experts, iw]),
-                up = weight([d.experts, iw, hidden], experts),
-                up_bias = weight([d.experts, iw]),
-                down = weight([d.experts, hidden, iw], experts),
-                down_bias = weight([d.experts, hidden]),
-            ),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
-    head = weight([d.vocab, hidden], weights)
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        window = d.window,
-        sm_scale = f32(1.0 / f32(sqrt(hd))),
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
+        head_dim = hd, window = d.window, sm_scale = f32(1.0 / f32(sqrt(hd))),
         rope = struct(
-            theta = d.theta,
-            factor = d.yarn_factor,
-            beta_fast = d.yarn_beta_fast,
-            beta_slow = d.yarn_beta_slow,
-            attention_factor = d.yarn_attention_factor,
+            theta = d.theta, factor = d.yarn_factor, beta_fast = d.yarn_beta_fast,
+            beta_slow = d.yarn_beta_slow, attention_factor = d.yarn_attention_factor,
             original_max_position = d.yarn_original_max_position,
         ),
-        embed = weight([d.vocab, hidden], weights),
-        head = head,
-        layers = [layer(l) for l in range(d.layers)],
+        embed = embed(d.vocab, hidden, weights),
+        head = linear(hidden, d.vocab, weights),
+        layers = [gptoss_layer(l, d, weights, experts, router, iw, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for l in range(d.layers)],
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
         dflash = dflash_declare(DFLASH_20B, "aux", hidden, d.vocab, d.norm_eps, weights, dense, kv = deploy.kv)
@@ -190,19 +229,19 @@ TRANSFORMERS = dtype.u8
 MLX = dtype.u32
 BANK_ROWS = 1
 
-def formats(m):
+def lenses(m):
     codes = lambda probe, want: lambda checkpoint: has(probe) and stored(probe) == raw(want)
     return [
-        format(
+        lens(
             "transformers",
             recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", TRANSFORMERS),
-            read = lambda reads: read(m, reads, TRANSFORMERS),
+            extra = lambda reads, m: read(reads, m, TRANSFORMERS),
             states = configured(m),
         ),
-        format(
+        lens(
             "mlx_lm",
             recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX),
-            read = lambda reads: read(m, reads, MLX),
+            extra = lambda reads, m: read(reads, m, MLX),
             states = configured(m),
         ),
     ]
@@ -222,7 +261,7 @@ def configured(m):
         config("rope_theta", m.rope.theta),
     ]
 
-def read(m, reads, codes):
+def read(reads, m, codes):
     reads.read(m.embed, "model.embed_tokens.weight")
     reads.read(m.final_norm, "model.norm.weight")
     reads.read(m.head, "lm_head.weight")
@@ -330,71 +369,16 @@ def forward(m, inputs):
         switch("block_draft", ["off", "on"])
     trunk_inputs = inputs.on(~block_rows(dr)) if dr != None else inputs
     positions = trunk_inputs.positions()
-    d = m.head_dim
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     h_block = None
     if dr != None:
         h_block = y.on(block_rows(dr))
         y = y.on(~block_rows(dr))
     routes = inputs.adapter_routes()
 
-    def block(l, w, carried):
+    def block(l, layer, carried):
         y, tapped = carried
-        at = w.attn
-        pages = inputs.kv(at.kv)
-        write_page = inputs.write_page(at.kv)
-        write_offset = inputs.write_offset(at.kv)
-
-        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
-        q = ops.elemwise.add_bias(at.q_bias, ops.linear.matmul(x, at.q))
-        k = ops.elemwise.add_bias(at.k_bias, ops.linear.matmul(x, at.k))
-        v = ops.elemwise.add_bias(at.v_bias, ops.linear.matmul(x, at.v))
-
-        rope = m.rope
-        q, k = ops.elemwise.rope(
-            q,
-            positions,
-            d,
-            rope.theta,
-            rotary.yarn(
-                yarn(
-                    factor = rope.factor,
-                    beta_fast = rope.beta_fast,
-                    beta_slow = rope.beta_slow,
-                    original_max_position = rope.original_max_position,
-                ),
-                attention_factor = rope.attention_factor,
-            ),
-            k = k,
-        )
-        ops.attn.kv_append(k, v, pages, write_page, write_offset)
-
-        r = at.reading
-        win = m.window if r == WINDOWED else None
-        # Each lane by its kind, the sinks folded in; a full layer's scores
-        # are read out.
-        a = ops.attn.attend(q, trunk_inputs, at.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win,
-                            sinks = at.sinks, mask = True, scores = r == FULL)
-
-        o = ops.elemwise.add_bias(at.o_bias, ops.linear.matmul(a, at.o_proj))
-        o = corrected(x, o, w, routes)
-        y = ops.elemwise.residual_add(o, y)
-
-        e = w.mlp
-        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-        experts, weights = ops.linear.moe_route(
-            ops.elemwise.add_bias(e.router_bias, ops.linear.matmul(x, e.router)),
-            e.experts,
-            e.top_k,
-            routing.softmax(),
-        )
-        gate = ops.linear.moe_matmul_select(x, e.gate, experts, e.top_k, bias = e.gate_bias)
-        up = ops.linear.moe_matmul_select(x, e.up, experts, e.top_k, bias = e.up_bias)
-        act = ops.linear.glu(gate, gating.swiglu_alpha(e.swiglu_alpha), up = up, limit = e.swiglu_limit)
-        routed = ops.linear.moe_matmul_select(act, e.down, experts, e.top_k)
-        f = ops.linear.moe_weighted_sum(routed, weights)
-        f = ops.linear.moe_bias_sum(f, e.down_bias, experts, weights)
-        y = ops.elemwise.residual_add(f, y)
+        y = layer(y, inputs, trunk_inputs, m, positions, routes)
         if dr != None:
             tapped = tap(dr, l, y, tapped)
         return (y, tapped)
@@ -402,7 +386,6 @@ def forward(m, inputs):
     y, tapped = inputs.fold_layers(m.layers, (y, None), block)
 
     x = rmsnorm(y, m.final_norm, m.final_norm_eps)
-    hb = None
     if dr != None:
         hb = arm(dr, inputs, tapped, h_block, block_rows(dr))
         x = merge([hb, x])

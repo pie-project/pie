@@ -46,7 +46,7 @@ def attention(n, d, hidden, weights, norms, eps, kv, theta = None, gated = False
     output. `extra` rides along (an indexer, say)."""
     qk_head_dim = d.qk_nope_head_dim + d.qk_rope_head_dim
     v_width = d.heads * d.v_head_dim
-    return struct(
+    s = struct(
         heads = d.heads,
         kv_lora_rank = d.kv_lora_rank,
         qk_nope_head_dim = d.qk_nope_head_dim,
@@ -54,21 +54,20 @@ def attention(n, d, hidden, weights, norms, eps, kv, theta = None, gated = False
         v_head_dim = d.v_head_dim,
         theta = theta,
         sm_scale = f32(1.0 / f32(sqrt(qk_head_dim))),
-        q_a_proj = weight([d.q_lora_rank, hidden], weights),
+        q_a_proj = linear(hidden, d.q_lora_rank, weights),
         q_a_norm = weight([d.q_lora_rank]),
         q_a_norm_eps = eps,
-        q_b_proj = weight([d.heads * qk_head_dim, d.q_lora_rank], weights),
-        kv_a_proj = weight([d.kv_lora_rank + d.qk_rope_head_dim, hidden], weights),
+        q_b_proj = linear(d.q_lora_rank, d.heads * qk_head_dim, weights),
+        kv_a_proj = linear(hidden, d.kv_lora_rank + d.qk_rope_head_dim, weights),
         kv_a_norm = weight([d.kv_lora_rank]),
         kv_a_norm_eps = eps,
-        kv_b_proj = weight([d.heads * (d.qk_nope_head_dim + d.v_head_dim), d.kv_lora_rank],
-            weights,
-        ),
-        gate = weight([v_width, hidden], weights) if gated else None,
-        o_proj = weight([hidden, v_width], weights),
+        kv_b_proj = linear(d.kv_lora_rank, d.heads * (d.qk_nope_head_dim + d.v_head_dim), weights),
+        gate = linear(hidden, v_width, weights) if gated else None,
+        o_proj = linear(v_width, hidden, weights),
         kv = kv,
         **extra
     )
+    return module(s, lambda a, x, inputs, plan: mla_mixer(x, inputs, plan, a))
 
 AT_BLOCK_START = "at_block_start"
 EVERY = "every"
@@ -208,7 +207,7 @@ DIMS = {
 def closes_a_block(l, every):
     return (l + 1) % every == 0
 
-def layout(id, deploy):
+def declare(id, deploy):
     r = roles(deploy, "weights", "experts", exact = True)
     weights, experts = r.weights, r.experts
     if weights != dtype.bf16:
@@ -265,24 +264,24 @@ def layout(id, deploy):
             m = d.moe
             inter = m.inter
             sw = m.shared_inter
-            mlp = struct(
+            mlp_s = struct(
                 routed = True,
-                router = weight([m.experts, hidden], weights),
+                router = linear(hidden, m.experts, weights),
                 bias = weight([m.experts], dtype.f32) if m.bias else None,
-                gate = weight([m.experts, inter, moe_in], experts),
-                up = weight([m.experts, inter, moe_in], experts),
-                down = weight([m.experts, moe_in, inter], experts),
+                gate = expert_bank(m.experts, inter, moe_in, experts),
+                up = expert_bank(m.experts, inter, moe_in, experts),
+                down = expert_bank(m.experts, moe_in, inter, experts),
                 latent = struct(
                     width = m.latent,
-                    down = weight([m.latent, hidden], weights),
+                    down = linear(hidden, m.latent, weights),
                     norm = weight([m.latent], weights) if m.latent_norm else None,
                     norm_eps = d.norm_eps,
-                    up = weight([hidden, m.latent], weights),
+                    up = linear(m.latent, hidden, weights),
                 ) if m.latent != None else None,
                 shared = struct(
-                    gate = weight([sw, hidden], weights),
-                    up = weight([sw, hidden], weights),
-                    down = weight([hidden, sw], weights),
+                    gate = linear(hidden, sw, weights),
+                    up = linear(hidden, sw, weights),
+                    down = linear(sw, hidden, weights),
                     inter = sw,
                 ),
                 experts = m.experts,
@@ -295,17 +294,17 @@ def layout(id, deploy):
             )
         else:
             inter = d.dense_inter
-            mlp = struct(
+            mlp_s = struct(
                 routed = False,
-                gate = weight([inter, hidden], weights),
-                up = weight([inter, hidden], weights),
-                down = weight([hidden, inter], weights),
+                gate = linear(hidden, inter, weights),
+                up = linear(hidden, inter, weights),
+                down = linear(inter, hidden, weights),
                 inter = inter,
                 beta = d.situ_beta,
                 up_cap = d.situ_cap,
             )
         lora_a, lora_b = banks(hidden)
-        return struct(
+        s = struct(
             res_blend = blend(n, "res_norm", "res_proj") if blend_at(l) else None,
             mlp_res = blend(n, "mlp_res_norm", "mlp_res_proj") if d.attn_res == EVERY else None,
             mixer = mixer,
@@ -313,10 +312,11 @@ def layout(id, deploy):
             mixer_norm_eps = d.norm_eps,
             mlp_norm = norm("mlp_norm", hidden),
             mlp_norm_eps = d.norm_eps,
-            mlp = mlp,
+            mlp = module(mlp_s, lambda f, x: run_mlp(x, f)),
             lora_a = lora_a,
             lora_b = lora_b,
         )
+        return module(s, layer_fwd)
 
     return struct(
         hidden = hidden,
@@ -324,8 +324,8 @@ def layout(id, deploy):
         res_block = d.res_block,
         mla_heads = a.heads,
         kv_lora_rank = a.kv_lora_rank,
-        embed = weight([d.vocab, hidden], weights),
-        head = weight([d.vocab, hidden], weights),
+        embed = embed(d.vocab, hidden, weights),
+        head = linear(hidden, d.vocab, weights),
         layers = [layer(l) for l in range(d.layers)],
         final_norm = weight([hidden], weights),
         final_norm_eps = d.norm_eps,
@@ -362,18 +362,19 @@ def configured(m, at):
         config(at + "attn_res_block_size", m.res_block),
     ]
 
-def safetensors_format(m, layout):
-    """`layout`'s format, recognized by its embedding."""
-    return format(
+def safetensors_lens(m, layout):
+    """`layout`'s lens, recognized by its embedding."""
+    return lens(
         layout.name,
+        map = [],
         recognizes = lambda c: has(layout.trunk + "embed_tokens.weight"),
-        read = lambda reads: huggingface(m, reads, layout),
         states = configured(m, layout.config),
+        extra = lambda reads, m: huggingface(reads, m, layout),
     )
 
-def formats(m):
-    return [safetensors_format(m, layout) for layout in LAYOUTS] + [
-        format("gguf", recognizes = lambda c: has(GGUF_EMBED), read = lambda reads: gguf(m, reads)),
+def lenses(m):
+    return [safetensors_lens(m, layout) for layout in LAYOUTS] + [
+        lens("gguf", map = [], recognizes = lambda c: has(GGUF_EMBED), extra = gguf),
     ]
 
 def blk(l, leaf):
@@ -385,7 +386,7 @@ def lifted(w):
     dims[w.cut_axis] = -1
     return dims
 
-def huggingface(m, reads, layout):
+def huggingface(reads, m, layout):
     trunk = layout.trunk
     reads.read(m.embed, trunk + "embed_tokens.weight")
     reads.read(m.final_norm, trunk + "norm.weight")
@@ -428,9 +429,9 @@ def huggingface(m, reads, layout):
             stem = n("block_sparse_moe.experts.{}.{}".format(e, what))
             return stem + ".weight_packed" if has(stem + ".weight_packed") else stem + ".weight"
 
-        expert_bank(reads, f.gate, [leg(e, "w1") for e in range(f.experts)])
-        expert_bank(reads, f.up, [leg(e, "w3") for e in range(f.experts)])
-        expert_bank(reads, f.down, [leg(e, "w2") for e in range(f.experts)])
+        read_expert_bank(reads, f.gate, [leg(e, "w1") for e in range(f.experts)])
+        read_expert_bank(reads, f.up, [leg(e, "w3") for e in range(f.experts)])
+        read_expert_bank(reads, f.down, [leg(e, "w2") for e in range(f.experts)])
         # one shared expert (`shared_expert.`) or several folded into one
         # wider MLP (`shared_experts.`)
         s = f.shared
@@ -468,7 +469,7 @@ def read_kda(reads, n, k):
     reads.read(k.o_norm, n("self_attn.o_norm.weight"))
     reads.read(k.o_proj, n("self_attn.o_proj.weight"))
 
-def expert_bank(reads, w, names):
+def read_expert_bank(reads, w, names):
     if w.dtype == dtype.mxfp4 and names[0].endswith(".weight_packed"):
         packed_bank(reads, w, names)
         return
@@ -507,7 +508,7 @@ def packed_bank(reads, w, names):
         tensor(scales_name(w.name), scales, encoding(dtype.e8m0), shape = counted, scaling = w),
     ])
 
-def gguf(m, reads):
+def gguf(reads, m):
     reads.read(m.embed, GGUF_EMBED)
     reads.read(m.final_norm, "output_norm.weight")
     reads.read(m.head, "output.weight")
@@ -587,8 +588,8 @@ def attend(x, q_nope, q_pe, pages, plan, a, selection = None):
         )
 
     if a.gate != None:
-        o = ops.elemwise.gate_sigmoid_mul(o, ops.linear.matmul(x, a.gate))
-    return ops.linear.matmul(o, a.o_proj)
+        o = ops.elemwise.gate_sigmoid_mul(o, a.gate(x))
+    return a.o_proj(o)
 
 def arm(decode, q_nope, plan, q_pe, selection, pages, a):
     """One arm's rows absorbed, scored and absorbed back out."""
@@ -600,53 +601,54 @@ def arm(decode, q_nope, plan, q_pe, selection, pages, a):
 def opens_block(m, l):
     return l % m.res_block == 0
 
+def layer_fwd(w, l, carried, m, inputs, plan, every, routes):
+    y, blocks = carried
+
+    # The sublayer input: under `every`, a blend of the closed blocks and
+    # the running prefix sum `y`; under `at_block_start`, `y` itself,
+    # re-blended where a block opens.
+    h = y
+    b = w.res_blend
+    if b != None:
+        if every:
+            if blocks:
+                h = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
+        else:
+            y = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
+            blocks = blocks + [y]
+            h = y
+
+    # Where a block opens the prefix sum is banked and restarts from this
+    # layer's attention output.
+    fresh = False
+    if every and opens_block(m, l):
+        blocks = blocks + [y]
+        fresh = True
+
+    x = rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
+    o = w.mixer(x, inputs, plan) if w.mixer.mla else run_kda(x, inputs, w.mixer)
+    o = corrected(x, o, w, routes)
+    y = o if fresh else ops.elemwise.residual_add(o, y)
+
+    r = w.mlp_res
+    h = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
+    x = rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
+    y = ops.elemwise.residual_add(w.mlp(x), y)
+    return (y, blocks)
+
 def forward(m, inputs):
     # a slice of KDA layers alone (kimik3-tiny) has no latent cache to plan
     has_mla = any([w.mixer.mla for w in m.layers])
     plan = plans(inputs, m.mla_heads, m.kv_lora_rank) if has_mla else None
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     every = m.attn_res == "every"
     routes = inputs.adapter_routes()
 
-    def block(l, w, carried):
-        y, blocks = carried
-
-        # The sublayer input: under `every`, a blend of the closed blocks and
-        # the running prefix sum `y`; under `at_block_start`, `y` itself,
-        # re-blended where a block opens.
-        h = y
-        b = w.res_blend
-        if b != None:
-            if every:
-                if blocks:
-                    h = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
-            else:
-                y = ops.elemwise.res_blend(y, blocks, b.norm, b.norm_eps, b.proj)
-                blocks = blocks + [y]
-                h = y
-
-        # Where a block opens the prefix sum is banked and restarts from this
-        # layer's attention output.
-        fresh = False
-        if every and opens_block(m, l):
-            blocks = blocks + [y]
-            fresh = True
-
-        x = rmsnorm(h, w.mixer_norm, w.mixer_norm_eps)
-        if w.mixer.mla:
-            o = mla_mixer(x, inputs, plan, w.mixer)
-        else:
-            o = run_kda(x, inputs, w.mixer)
-        o = corrected(x, o, w, routes)
-        y = o if fresh else ops.elemwise.residual_add(o, y)
-
-        r = w.mlp_res
-        h = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj) if r != None and blocks else y
-        x = rmsnorm(h, w.mlp_norm, w.mlp_norm_eps)
-        y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
-        return (y, blocks)
-
-    y, blocks = inputs.fold_layers(m.layers, (y, []), block)
+    y, blocks = inputs.fold_layers(
+        m.layers,
+        (y, []),
+        lambda l, layer, carried: layer(l, carried, m, inputs, plan, every, routes),
+    )
     r = m.output_res
     if r != None and blocks:
         y = ops.elemwise.res_blend(y, blocks, r.norm, r.norm_eps, r.proj)
@@ -654,12 +656,12 @@ def forward(m, inputs):
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 
-def mlp(x, f):
+def run_mlp(x, f):
     if not f.routed:
-        gate, up = ops.linear.matmul(x, f.gate), ops.linear.matmul(x, f.up)
+        gate, up = f.gate(x), f.up(x)
         act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-        return ops.linear.matmul(act, f.down)
-    logits = ops.linear.matmul(x, f.router)
+        return f.down(act)
+    logits = f.router(x)
     if f.bias != None:
         routes, weights = ops.linear.moe_route(
             logits,
@@ -676,7 +678,7 @@ def mlp(x, f):
             routing.sigmoid(renormalize = f.renorm, scaling = f.routed_scaling),
         )
     lat = f.latent
-    z = ops.linear.matmul(x, lat.down) if lat != None else x
+    z = lat.down(x) if lat != None else x
     gate = ops.linear.moe_matmul_select(z, f.gate, routes, f.top_k)
     up = ops.linear.moe_matmul_select(z, f.up, routes, f.top_k)
     act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
@@ -686,27 +688,26 @@ def mlp(x, f):
     )
     if lat != None:
         r = rmsnorm(routed, lat.norm, lat.norm_eps) if lat.norm != None else routed
-        routed = ops.linear.matmul(r, lat.up)
+        routed = lat.up(r)
     s = f.shared
-    gate, up = ops.linear.matmul(x, s.gate), ops.linear.matmul(x, s.up)
+    gate, up = s.gate(x), s.up(x)
     act = ops.linear.glu(gate, gating.situ(f.beta, up_cap = f.up_cap), up = up)
-    return ops.elemwise.residual_add(ops.linear.matmul(act, s.down), routed)
+    return ops.elemwise.residual_add(s.down(act), routed)
 
 def mla_mixer(x, inputs, plan, a):
     """Latent attention over every cached key, its rope part unrotated."""
     pages = inputs.kv(a.kv)
     write_page = inputs.write_page(a.kv)
     write_offset = inputs.write_offset(a.kv)
-    q_a = ops.linear.matmul(x, a.q_a_proj)
-    q_a = rmsnorm(q_a, a.q_a_norm, a.q_a_norm_eps)
+    q_a = rmsnorm(a.q_a_proj(x), a.q_a_norm, a.q_a_norm_eps)
     kv_c, k_pe = ops.attn.mla_latents(
-        ops.linear.matmul(x, a.kv_a_proj),
+        a.kv_a_proj(x),
         a.kv_a_norm,
         a.kv_a_norm_eps,
         a.kv_lora_rank,
     )
     q_nope, q_pe = ops.attn.mla_split_q_b(
-        ops.linear.matmul(q_a, a.q_b_proj),
+        a.q_b_proj(q_a),
         a.heads,
         a.qk_nope_head_dim,
         a.qk_rope_head_dim,

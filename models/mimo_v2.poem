@@ -97,7 +97,109 @@ DIMS = {
 WINDOWED = 0
 FULL = 1
 
-def layout(id, deploy):
+def mimo_mlp(l, d, weights, experts):
+    hidden = d.hidden
+    if l in d.dense:
+        di = d.dense_inter
+        s = struct(
+            routed = False,
+            inter = di,
+            gate = linear(hidden, di, weights),
+            up = linear(hidden, di, weights),
+            down = linear(di, hidden, weights),
+        )
+        def dense_fwd(s, x):
+            gate, up = s.gate(x), s.up(x)
+            return s.down(ops.linear.glu(gate, gating.swiglu(), up = up))
+        return module(s, dense_fwd)
+    iw = d.inter
+    s = struct(
+        routed = True,
+        experts = d.experts,
+        top_k = d.top_k,
+        inter = iw,
+        router = linear(hidden, d.experts),
+        bias = weight([d.experts], dtype.f32),
+        gate = expert_bank(d.experts, iw, hidden, experts),
+        up = expert_bank(d.experts, iw, hidden, experts),
+        down = expert_bank(d.experts, hidden, iw, experts),
+    )
+    def routed_fwd(s, x):
+        routes, weights = ops.linear.moe_route(
+            s.router(x),
+            s.experts,
+            s.top_k,
+            routing.sigmoid(renormalize = True, scaling = 1.0),
+            bias = s.bias,
+        )
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, s.top_k)
+        act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, s.top_k))
+        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, s.top_k), weights)
+    return module(s, routed_fwd)
+
+def mimo_layer(l, d, weights, experts, unpadded, kv_dt):
+    hidden = d.hidden
+    q_w = d.q_heads * PADDED
+    reading = FULL if l in d.full else WINDOWED
+    kv_heads = d.full_kv_heads if reading == FULL else d.window_kv_heads
+    kv_w = kv_heads * PADDED
+    q_qk = d.q_heads * d.qk_head_dim
+    kv_kv = kv_heads * (d.qk_head_dim + d.v_head_dim)
+    lora_a, lora_b = banks(hidden)
+    s = struct(
+        attn = struct(
+            reading = reading,
+            kv_heads = kv_heads,
+            theta = d.full_theta if reading == FULL else d.window_theta,
+            qkv = linear(hidden, q_qk + kv_kv if unpadded else q_w + 2 * kv_w, weights),
+            o_proj = linear(d.q_heads * d.v_head_dim, hidden),
+            sinks = weight([d.q_heads]) if reading == WINDOWED else None,
+            # Keys and values, each head laid PADDED wide; the split
+            # cutting them out says the widths before the zeros.
+            kv = state([tokens, 2, kv_heads, PADDED], kv_dt),
+        ),
+        attn_norm = weight([hidden]),
+        attn_norm_eps = d.norm_eps,
+        mlp_norm = weight([hidden]),
+        mlp_norm_eps = d.norm_eps,
+        mlp = mimo_mlp(l, d, weights, experts),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, y, inputs, m, positions, routes):
+        d = m.head_dim
+        at = s.attn
+        r = at.reading
+        win = m.window if r == WINDOWED else None
+        kv_heads = at.kv_heads
+        pages = inputs.kv(at.kv)
+
+        x = rmsnorm(y, s.attn_norm, s.attn_norm_eps)
+        packed = at.qkv(x)
+        if m.unpadded:
+            q, k, v = ops.gather.split_qkv_padded(packed, m.q_heads, kv_heads, m.qk_head_dim, m.v_head_dim, d)
+        else:
+            q, k, v = ops.gather.split_qkv(packed, m.q_heads * d, kv_heads * d)
+        v = v * f32(m.value_scale)
+        q, k = ops.elemwise.rope(q, positions, d, at.theta, rotary.partial(m.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(at.kv), inputs.write_offset(at.kv))
+
+        # Each lane by its kind; a layer with sinks folds them in, one
+        # without reads its scores out.
+        a = ops.attn.attend(q, inputs, at.kv, m.q_heads, kv_heads, d, m.sm_scale, window = win,
+                            sinks = at.sinks, mask = True, scores = at.sinks == None)
+
+        # Each head's values are its first half; the padding after them is
+        # cut off before the output projection reads them.
+        a, _ = ops.gather.split_q_gate(a, m.v_head_dim)
+        o = corrected(x, at.o_proj(a), s, routes)
+        y = ops.elemwise.residual_add(o, y)
+
+        x = rmsnorm(y, s.mlp_norm, s.mlp_norm_eps)
+        return ops.elemwise.residual_add(s.mlp(x), y)
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     if deploy.drafter != None:
         fail("{} drafts with nothing, not {}".format(id, deploy.drafter))
     d = DIMS[id]
@@ -109,82 +211,20 @@ def layout(id, deploy):
         fail("the output projection reads a padded head's first half, its values")
     r = roles(deploy, "weights", "experts", exact = True)
     weights, experts = r.weights, r.experts
-    dense = compute(weights)
     # The release's FP8 qkv kept as stored, its heads 192 (values 128) wide:
     # the attention prologue lays them 256 wide.
     unpadded = weights in [dtype.e4m3g128a8, dtype.bf16]
     hidden = d.hidden
-    q_w = d.q_heads * PADDED
-
-    def layer(l):
-        norm = lambda s: weight([hidden])
-        reading = FULL if l in d.full else WINDOWED
-        kv_heads = d.full_kv_heads if reading == FULL else d.window_kv_heads
-        kv_w = kv_heads * PADDED
-        q_qk = d.q_heads * d.qk_head_dim
-        kv_kv = kv_heads * (d.qk_head_dim + d.v_head_dim)
-        lora_a, lora_b = banks(hidden)
-        if l in d.dense:
-            di = d.dense_inter
-            mlp = struct(
-                routed = False,
-                inter = di,
-                gate = weight([di, hidden], weights),
-                up = weight([di, hidden], weights),
-                down = weight([hidden, di], weights),
-            )
-        else:
-            iw = d.inter
-            mlp = struct(
-                routed = True,
-                experts = d.experts,
-                top_k = d.top_k,
-                inter = iw,
-                router = weight([d.experts, hidden]),
-                bias = weight([d.experts], dtype.f32),
-                gate = weight([d.experts, iw, hidden], experts),
-                up = weight([d.experts, iw, hidden], experts),
-                down = weight([d.experts, hidden, iw], experts),
-            )
-        return struct(
-            attn = struct(
-                reading = reading,
-                kv_heads = kv_heads,
-                theta = d.full_theta if reading == FULL else d.window_theta,
-                qkv = weight([q_qk + kv_kv if unpadded else q_w + 2 * kv_w, hidden], weights),
-                o_proj = weight([hidden, d.q_heads * d.v_head_dim]),
-                sinks = weight([d.q_heads]) if reading == WINDOWED else None,
-                # Keys and values, each head laid PADDED wide; the split
-                # cutting them out says the widths before the zeros.
-                kv = state([tokens, 2, kv_heads, PADDED], deploy.kv),
-            ),
-            attn_norm = norm("attn_norm"),
-            attn_norm_eps = d.norm_eps,
-            mlp_norm = norm("mlp_norm"),
-            mlp_norm_eps = d.norm_eps,
-            mlp = mlp,
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        full_kv_heads = d.full_kv_heads,
-        unpadded = unpadded,
-        window_kv_heads = d.window_kv_heads,
-        head_dim = PADDED,
-        qk_head_dim = d.qk_head_dim,
-        v_head_dim = d.v_head_dim,
-        rotary_dim = d.rotary_dim,
-        window = d.window,
-        value_scale = d.value_scale,
-        sm_scale = f32(1.0 / f32(sqrt(d.qk_head_dim))),
-        shards = d.shards,
-        embed = weight([d.vocab, hidden]),
-        head = weight([d.vocab, hidden]),
-        layers = [layer(l) for l in range(d.layers)],
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads,
+        full_kv_heads = d.full_kv_heads, unpadded = unpadded,
+        window_kv_heads = d.window_kv_heads, head_dim = PADDED,
+        qk_head_dim = d.qk_head_dim, v_head_dim = d.v_head_dim,
+        rotary_dim = d.rotary_dim, window = d.window, value_scale = d.value_scale,
+        sm_scale = f32(1.0 / f32(sqrt(d.qk_head_dim))), shards = d.shards,
+        embed = embed(d.vocab, hidden),
+        head = linear(hidden, d.vocab),
+        layers = [mimo_layer(l, d, weights, experts, unpadded, deploy.kv) for l in range(d.layers)],
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
     )
@@ -220,11 +260,11 @@ def kept_legs(reads, w, names):
     one = len(names) == 1
     kept_read(reads, w, codes[0] if one else concat(0, codes), factors[0] if one else concat(0, factors), w.shape[0])
 
-def formats(m):
-    return [format(
+def lenses(m):
+    return [lens(
         "huggingface",
         recognizes = lambda checkpoint: has("model.layers.0.self_attn.qkv_proj.weight"),
-        read = lambda reads: huggingface(m, reads),
+        extra = huggingface,
         states = configured(m),
     )]
 
@@ -248,7 +288,7 @@ def configured(m):
         stated.append(config("n_routed_experts", routed[0].experts))
     return stated
 
-def huggingface(m, reads):
+def huggingface(reads, m):
     reads.read(m.embed, "model.embed_tokens.weight")
     reads.read(m.final_norm, "model.norm.weight")
     reads.read(m.head, "lm_head.weight")
@@ -276,8 +316,8 @@ def huggingface(m, reads):
         reads.read(f.router, n("mlp.gate.weight"))
         reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
         expert = lambda e, leg: n("mlp.experts.{}.{}_proj".format(e, leg))
-        for w, leg in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
-            packed_bank(reads, w, [expert(e, leg) for e in range(f.experts)])
+        for bank, leg in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
+            packed_bank(reads, bank, [expert(e, leg) for e in range(f.experts)])
 
 def readable(reads, w, name, rows = None, chunks = 0):
     """The tensor `name` (its `rows` = (start, count), if given) at `w`'s
@@ -360,60 +400,8 @@ def packed_bank(reads, w, stems):
 
 def forward(m, inputs):
     positions = inputs.positions()
-    d = m.head_dim
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     routes = inputs.adapter_routes()
-
-    def block(l, w, y):
-        at = w.attn
-        r = at.reading
-        win = m.window if r == WINDOWED else None
-        kv_heads = at.kv_heads
-        pages = inputs.kv(at.kv)
-
-        x = rmsnorm(y, w.attn_norm, w.attn_norm_eps)
-        packed = ops.linear.matmul(x, at.qkv)
-        if m.unpadded:
-            q, k, v = ops.gather.split_qkv_padded(packed, m.q_heads, kv_heads, m.qk_head_dim, m.v_head_dim, d)
-        else:
-            q, k, v = ops.gather.split_qkv(packed, m.q_heads * d, kv_heads * d)
-        v = v * f32(m.value_scale)
-        q, k = ops.elemwise.rope(q, positions, d, at.theta, rotary.partial(m.rotary_dim), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(at.kv), inputs.write_offset(at.kv))
-
-        # Each lane by its kind; a layer with sinks folds them in, one
-        # without reads its scores out.
-        a = ops.attn.attend(q, inputs, at.kv, m.q_heads, kv_heads, d, m.sm_scale, window = win,
-                            sinks = at.sinks, mask = True, scores = at.sinks == None)
-
-        # Each head's values are its first half; the padding after them is
-        # cut off before the output projection reads them.
-        a, _ = ops.gather.split_q_gate(a, m.v_head_dim)
-        o = ops.linear.matmul(a, at.o_proj)
-        o = corrected(x, o, w, routes)
-        y = ops.elemwise.residual_add(o, y)
-
-        x = rmsnorm(y, w.mlp_norm, w.mlp_norm_eps)
-        return ops.elemwise.residual_add(mlp(x, w.mlp), y)
-
-    y = inputs.fold_layers(m.layers, y, block)
-
-    x = rmsnorm(y, m.final_norm, m.final_norm_eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
+    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, positions, routes))
+    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.final_norm_eps), inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
-
-def mlp(x, f):
-    if not f.routed:
-        gate, up = ops.linear.matmul(x, f.gate), ops.linear.matmul(x, f.up)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up)
-        return ops.linear.matmul(act, f.down)
-    routes, weights = ops.linear.moe_route(
-        ops.linear.matmul(x, f.router),
-        f.experts,
-        f.top_k,
-        routing.sigmoid(renormalize = True, scaling = 1.0),
-        bias = f.bias,
-    )
-    gate = ops.linear.moe_matmul_select(x, f.gate, routes, f.top_k)
-    act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, f.up, routes, f.top_k))
-    return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, f.down, routes, f.top_k), weights)

@@ -25,25 +25,31 @@ DEPLOYMENTS = [
 # eighteen pre-norm encoder layers attending within windows, and the dense
 # Qwen3 the encoder's rows are spoken into.
 
-def linear(out, in_, banks, bias = True):
-    return struct(
-        w = weight([out, in_], banks),
+def affine(in_, out, banks, bias = True):
+    s = struct(
+        w = linear(in_, out, banks),
         bias = weight([out]) if bias else None,
     )
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+    return module(s, forward)
 
 def norm(c):
-    return struct(
+    s = struct(
         weight = weight([c], dtype.bf16),
         bias = weight([c], dtype.bf16),
     )
+    return module(s, lambda s, x, eps: ops.elemwise.layernorm(x, s.weight, s.bias, eps))
 
 TAPS3 = 9
 
 def strided_conv(c_out, c_in):
-    return struct(
+    s = struct(
         w = weight([c_out, c_in * TAPS3], dtype.bf16),
         bias = weight([c_out], dtype.f32),
     )
+    return module(s, lambda s, x, grid: ops.conv.conv3d(x, grid, s.w, s.bias, conv([3, 3], [2, 2], [1, 1]), None))
 
 AUDIO = struct(
     mels = 128,
@@ -71,32 +77,47 @@ TEXT = struct(
     layers = 28,
 )
 
+def tower_layer(a, dense):
+    w = a.width
+    s = struct(
+        attn_norm = norm(w),
+        q = affine(w, w, dense),
+        k = affine(w, w, dense),
+        v = affine(w, w, dense),
+        out = [linear(w // a.heads, w, dense) for _ in range(a.heads)],
+        out_bias = weight([w], dense),
+        mlp_norm = norm(w),
+        fc1 = affine(w, a.inter, dense),
+        fc2 = affine(a.inter, w, dense),
+    )
+    def layer_fwd(s, y, grid, a):
+        n = s.attn_norm(y, a.eps)
+        q = heads(s.q(n), a.head_dim, a.heads)
+        k = heads(s.k(n), a.head_dim, a.heads)
+        v = heads(s.v(n), a.head_dim, a.heads)
+        o = None
+        for h in range(a.heads):
+            each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), a.sm_scale)
+            part = s.out[h](each)
+            o = part if o == None else ops.elemwise.residual_add(part, o)
+        y = ops.elemwise.add(ops.elemwise.add_bias(s.out_bias, o), y)
+        n = s.mlp_norm(y, a.eps)
+        f = s.fc2(ops.elemwise.gelu(s.fc1(n), False))
+        return ops.elemwise.add(f, y)
+    return module(s, layer_fwd)
+
 def tower(a):
     w = a.width
     dense = dtype.bf16
-
-    def layer(l):
-        return struct(
-            attn_norm = norm(w),
-            q = linear(w, w, dense),
-            k = linear(w, w, dense),
-            v = linear(w, w, dense),
-            out = [weight([w, w // a.heads], dense) for h in range(a.heads)],
-            out_bias = weight([w], dense),
-            mlp_norm = norm(w),
-            fc1 = linear(a.inter, w, dense),
-            fc2 = linear(w, a.inter, dense),
-        )
-
     return struct(
         conv1 = strided_conv(a.channels, 1),
         conv2 = strided_conv(a.channels, a.channels),
         conv3 = strided_conv(a.channels, a.channels),
-        conv_out = weight([w, a.channels * a.bands], dense),
-        layers = [layer(l) for l in range(a.layers)],
+        conv_out = linear(a.channels * a.bands, w, dense),
+        layers = [tower_layer(a, dense) for _ in range(a.layers)],
         norm_out = norm(w),
-        proj1 = linear(w, w, dense),
-        proj2 = linear(a.out, w, dense),
+        proj1 = affine(w, w, dense),
+        proj2 = affine(w, a.out, dense),
         head_dim = w // a.heads,
         heads = a.heads,
         width = w,
@@ -106,27 +127,41 @@ def tower(a):
         sm_scale = f32(1.0 / f32(sqrt(w // a.heads))),
     )
 
+def thinker_layer(c, banks):
+    hidden, hd, inter = c.hidden, c.head_dim, c.inter
+    s = struct(
+        attn_norm = weight([hidden]),
+        q = linear(hidden, c.q_heads * hd, banks),
+        k = linear(hidden, c.kv_heads * hd, banks),
+        v = linear(hidden, c.kv_heads * hd, banks),
+        o = linear(c.q_heads * hd, hidden, banks),
+        q_norm = weight([hd]),
+        k_norm = weight([hd]),
+        mlp_norm = weight([hidden]),
+        gate = linear(hidden, inter, banks),
+        up = linear(hidden, inter, banks),
+        down = linear(inter, hidden, banks),
+        kv = state([tokens, 2, c.kv_heads, hd], dtype.bf16),
+    )
+    def layer_fwd(s, y, arm, t, positions):
+        hd = t.head_dim
+        x = rmsnorm(y, s.attn_norm, t.eps)
+        q = rmsnorm_per_head(s.q(x), s.q_norm, hd, t.eps)
+        k = rmsnorm_per_head(s.k(x), s.k_norm, hd, t.eps)
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, t.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.attend(q, arm, s.kv, t.q_heads, t.kv_heads, hd, t.sm_scale)
+        y = ops.elemwise.residual_add(s.o(o), y)
+        x = rmsnorm(y, s.mlp_norm, t.eps)
+        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return ops.elemwise.residual_add(f, y)
+    return module(s, layer_fwd)
+
 def thinker(c, banks):
     """The dense Qwen3 the transcript is written by: pre-norm attention with
     q and k normed per head, a SwiGLU MLP, the final norm and its head."""
     hidden, hd, inter = c.hidden, c.head_dim, c.inter
-
-    def layer(l):
-        return struct(
-            attn_norm = weight([hidden]),
-            q = weight([c.q_heads * hd, hidden], banks),
-            k = weight([c.kv_heads * hd, hidden], banks),
-            v = weight([c.kv_heads * hd, hidden], banks),
-            o = weight([hidden, c.q_heads * hd], banks),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            gate = weight([inter, hidden], banks),
-            up = weight([inter, hidden], banks),
-            down = weight([hidden, inter], banks),
-            kv = state([tokens, 2, c.kv_heads, hd], dtype.bf16),
-        )
-
     return struct(
         hidden = hidden,
         vocab = c.vocab,
@@ -137,13 +172,13 @@ def thinker(c, banks):
         theta = c.theta,
         eps = c.eps,
         sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = weight([c.vocab, hidden], banks),
-        layers = [layer(l) for l in range(c.layers)],
+        embed = embed(c.vocab, hidden, banks),
+        layers = [thinker_layer(c, banks) for _ in range(c.layers)],
         norm = weight([hidden]),
-        head = weight([c.vocab, hidden], banks),
+        head = linear(hidden, c.vocab, banks),
     )
 
-def layout(id, deploy):
+def declare(id, deploy):
     return struct(
         audio_out = AUDIO.out,
         audio = tower(AUDIO),
@@ -222,29 +257,21 @@ def read_tower(reads, a):
         for h, part in enumerate(w.out):
             reads.read_expr(part, src(out).slice(1, h * hd, hd))
 
-def formats(m):
-    return [format(
-        "transformers",
-        recognizes = lambda checkpoint: has(TOWER + "conv_out.weight"),
-        read = lambda reads: read(m, reads),
-    )]
-
-def read(m, reads):
+def read(reads, m):
     read_tower(reads, m.audio)
     mapped(reads, m.text, under("thinker.", THINKER_ROWS))
+
+LENSES = [
+    lens(
+        "transformers",
+        recognizes = lambda checkpoint: has(TOWER + "conv_out.weight"),
+        extra = read,
+    ),
+]
 
 # The forward of Qwen3-ASR, three readings: the convolutions over one clip
 # of log-mel frames, the encoder over windows of their rows, and the Qwen3
 # that reads the encoder's rows in place of its audio tokens' embeddings.
-
-def run_linear(w, x):
-    y = ops.linear.matmul(x, w.w)
-    if w.bias == None:
-        return y
-    return ops.elemwise.add_bias(w.bias, y)
-
-def run_norm(x, n, eps):
-    return ops.elemwise.layernorm(x, n.weight, n.bias, eps)
 
 def heads(x, width, count):
     out = []
@@ -269,10 +296,10 @@ def convolve(arm, a):
     grid = arm.grid()
     x = arm.input("mel", dtype.bf16, "voxel", 1)
     for c in [a.conv1, a.conv2, a.conv3]:
-        x, grid = ops.conv.conv3d(x, grid, c.w, c.bias, conv([3, 3], [2, 2], [1, 1]), None)
+        x, grid = c(x, grid)
         x = ops.elemwise.gelu(x, False)
     x, grid = ops.conv.pixel_unshuffle(x, grid, [1, a.bands, 1])
-    y = ops.linear.matmul(x, a.conv_out)
+    y = a.conv_out(x)
     output("features", y, grid = grid)
     return y
 
@@ -280,22 +307,10 @@ def encode(arm, a):
     """Windows of time steps, one a frame of the clip, through the encoder."""
     grid = arm.grid()
     y = arm.input("rows", dtype.bf16, "voxel", a.width)
-    for w in a.layers:
-        n = run_norm(y, w.attn_norm, a.eps)
-        q = heads(run_linear(w.q, n), a.head_dim, a.heads)
-        k = heads(run_linear(w.k, n), a.head_dim, a.heads)
-        v = heads(run_linear(w.v, n), a.head_dim, a.heads)
-        o = None
-        for h in range(a.heads):
-            each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), a.sm_scale)
-            part = ops.linear.matmul(each, w.out[h])
-            o = part if o == None else ops.elemwise.residual_add(part, o)
-        y = ops.elemwise.add(ops.elemwise.add_bias(w.out_bias, o), y)
-        n = run_norm(y, w.mlp_norm, a.eps)
-        f = run_linear(w.fc2, ops.elemwise.gelu(run_linear(w.fc1, n), False))
-        y = ops.elemwise.add(f, y)
-    y = run_norm(y, a.norm_out, a.eps)
-    y = run_linear(a.proj2, ops.elemwise.gelu(run_linear(a.proj1, y), False))
+    for layer in a.layers:
+        y = layer(y, grid, a)
+    y = a.norm_out(y, a.eps)
+    y = a.proj2(ops.elemwise.gelu(a.proj1(y), False))
     output("hidden", y, grid = grid)
     return y
 
@@ -303,27 +318,11 @@ def text(arm, m):
     """The transcript's Qwen3: the encoder's rows in place of the audio
     tokens' embeddings, pre-norm layers of full attention, the head."""
     t = m.text
-    hd = t.head_dim
     positions = arm.positions()
     audio = switch_is("stream", "audio")
-    y = ops.gather.embed(arm.tokens(), t.embed, t.vocab)
+    y = t.embed(arm.tokens())
     y = merge([arm.on(audio).input("audio", dtype.bf16, "row", m.audio_out), y.on(~audio)])
-
-    def layer(l, w, y):
-        x = rmsnorm(y, w.attn_norm, t.eps)
-        q = rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, t.eps)
-        k = rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, t.eps)
-        v = ops.linear.matmul(x, w.v)
-        q, k = ops.elemwise.rope(q, positions, hd, t.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
-        o = ops.attn.attend(q, arm, w.kv, t.q_heads, t.kv_heads, hd, t.sm_scale)
-        y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = rmsnorm(y, w.mlp_norm, t.eps)
-        gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
-        f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
-        return ops.elemwise.residual_add(f, y)
-
-    y = arm.fold_layers(t.layers, y, layer)
+    y = arm.fold_layers(t.layers, y, lambda l, layer, y: layer(y, arm, t, positions))
     x = rmsnorm(y, t.norm, t.eps)
     x = ops.gather.gather_rows(x, arm.readout_rows())
     logits = ops.linear.lm_head(x, t.head)

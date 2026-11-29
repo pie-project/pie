@@ -93,27 +93,27 @@ def mix_of(w):
         return struct(embed = dtype.bf16, head = dtype.bf16, proj = MX8, experts = NV4, index = MX8)
     return struct(embed = w, head = w, proj = w, experts = w, index = None)
 
-def attention(n, d, proj, dense, kv):
-    """The attention named by `n`, its projections at `proj`, its keys and
-    values the state `kv`."""
+def attention(d, proj, kv):
+    """Attention with projections at `proj`, its keys and values the state
+    `kv`."""
     hd = d.head_dim
     return struct(
         rotary_dim = d.rotary_dim,
         theta = d.theta,
         sm_scale = f32(1.0 / f32(sqrt(hd))),
-        q_proj = weight([d.q_heads * hd, d.hidden], proj),
-        k_proj = weight([d.kv_heads * hd, d.hidden], proj),
-        v_proj = weight([d.kv_heads * hd, d.hidden], proj),
-        o_proj = weight([d.hidden, d.q_heads * hd], proj),
+        q_proj = linear(d.hidden, d.q_heads * hd, proj),
+        k_proj = linear(d.hidden, d.kv_heads * hd, proj),
+        v_proj = linear(d.hidden, d.kv_heads * hd, proj),
+        o_proj = linear(d.q_heads * hd, d.hidden, proj),
         q_norm = weight([hd]),
         k_norm = weight([hd]),
         norm_eps = d.norm_eps,
         kv = kv,
     )
 
-def indexer(n, d, dense, keys, proj = None):
-    """The block indexer named by `n`: `heads` queries, one per kv head, and
-    one key a token, the state `keys`; its projections at `proj`, or `dense`."""
+def indexer(d, dense, keys, proj = None):
+    """Block indexer: `heads` queries, one per kv head, and one key a token,
+    the state `keys`; its projections at `proj`, or `dense`."""
     ix = d.indexer
     proj = proj or dense
     return struct(
@@ -122,8 +122,8 @@ def indexer(n, d, dense, keys, proj = None):
         block = ix.block,
         top_k = ix.top_k,
         norm_eps = d.norm_eps,
-        q_proj = weight([ix.heads * ix.head_dim, d.hidden], proj),
-        k_proj = weight([ix.head_dim, d.hidden], proj),
+        q_proj = linear(d.hidden, ix.heads * ix.head_dim, proj),
+        k_proj = linear(d.hidden, ix.head_dim, proj),
         q_norm = weight([ix.head_dim]),
         k_norm = weight([ix.head_dim]),
         keys = keys,
@@ -132,23 +132,23 @@ def indexer(n, d, dense, keys, proj = None):
 def mlp(d, inter, proj):
     """A clamped SwiGLU-OAI MLP `inter` wide."""
     return struct(
-        gate = weight([inter, d.hidden], proj),
-        up = weight([inter, d.hidden], proj),
-        down = weight([d.hidden, inter], proj),
+        gate = linear(d.hidden, inter, proj),
+        up = linear(d.hidden, inter, proj),
+        down = linear(inter, d.hidden, proj),
         inter = inter,
         limit = d.swiglu_limit,
         alpha = d.swiglu_alpha,
     )
 
-def routed(n, d, mix, dense):
+def routed(d, mix):
     """`d.top_k` of `d.experts` experts, sigmoid-routed with a correction
     bias, beside the one shared expert."""
     return struct(
-        router = weight([d.experts, d.hidden]),
+        router = linear(d.hidden, d.experts),
         bias = weight([d.experts], dtype.f32),
-        gate = weight([d.experts, d.inter, d.hidden], mix.experts),
-        up = weight([d.experts, d.inter, d.hidden], mix.experts),
-        down = weight([d.experts, d.hidden, d.inter], mix.experts),
+        gate = expert_bank(d.experts, d.inter, d.hidden, mix.experts),
+        up = expert_bank(d.experts, d.inter, d.hidden, mix.experts),
+        down = expert_bank(d.experts, d.hidden, d.inter, mix.experts),
         shared = mlp(d, d.shared_inter, mix.proj),
         experts = d.experts,
         top_k = d.top_k,
@@ -158,7 +158,15 @@ def routed(n, d, mix, dense):
         alpha = d.swiglu_alpha,
     )
 
-def layout(id, deploy):
+def layer_fwd(w, y, inputs, m):
+    x = rmsnorm_plus_one(y, w.attn_norm, m.norm_eps)
+    o = attn_mixer(x, inputs, m, w.attn, w.indexer)
+    y = ops.elemwise.residual_add(o, y)
+    x = rmsnorm_plus_one(y, w.mlp_norm, m.norm_eps)
+    f = moe(x, w.mlp) if w.mlp != None else swiglu_oai(x, w.dense)
+    return ops.elemwise.residual_add(f, y)
+
+def declare(id, deploy):
     mixed = deploy.weights == [MX8, NV4]
     if not mixed and (len(deploy.weights) != 1 or deploy.weights[0] not in [dtype.bf16, dtype.u4g64, MX8]) or deploy.parts or deploy.drafter != None:
         fail("{} does not ship {}".format(id, deploy))
@@ -175,16 +183,15 @@ def layout(id, deploy):
     index_keys = lambda: state([tokens, d.indexer.head_dim], dtype.bf16)
 
     def layer(l):
-        n = lambda s: "layer.{}.{}".format(l, s)
         sparse = l >= d.dense_layers
-        return struct(
+        return module(struct(
             attn_norm = weight([d.hidden]),
-            attn = attention(n, d, mix.proj, dense, kv()),
-            indexer = indexer(n, d, dense, index_keys(), mix.index) if sparse else None,
+            attn = attention(d, mix.proj, kv()),
+            indexer = indexer(d, dense, index_keys(), mix.index) if sparse else None,
             mlp_norm = weight([d.hidden]),
-            mlp = routed(n, d, mix, dense) if sparse else None,
+            mlp = routed(d, mix) if sparse else None,
             dense = None if sparse else mlp(d, d.dense_inter, mix.proj),
-        )
+        ), layer_fwd)
 
     return struct(
         hidden = d.hidden,
@@ -193,8 +200,8 @@ def layout(id, deploy):
         kv_heads = d.kv_heads,
         head_dim = d.head_dim,
         norm_eps = d.norm_eps,
-        embed = weight([d.vocab, d.hidden], mix.embed),
-        head = weight([d.vocab, d.hidden], mix.head),
+        embed = embed(d.vocab, d.hidden, mix.embed),
+        head = linear(d.hidden, d.vocab, mix.head),
         final_norm = weight([d.hidden]),
         layers = [layer(l) for l in range(d.layers)],
     )
@@ -210,7 +217,7 @@ def lifted(w):
     dims[w.cut_axis] = -1
     return dims
 
-def expert_bank(reads, w, names):
+def read_expert_bank(reads, w, names):
     """The planes `names`, stacked on the leading axis, read as the bank `w`."""
     read = logical(stored(names[0]))
     reads.read_expr(w, concat(0, [src(n) for n in names]).transmute(lifted(w), raw(read)))
@@ -218,16 +225,16 @@ def expert_bank(reads, w, names):
 def at(l, leaf):
     return "language_model.model.layers.{}.{}".format(l, leaf)
 
-def formats(m):
-    return [format(
+def lenses(m):
+    return [lens(
         "huggingface",
         recognizes = lambda c: has("language_model.model.embed_tokens.weight"),
-        read = lambda reads: read(m, reads),
+        extra = read,
         # a release turning its rope at another base is another model's
         states = [config("text_config.rope_theta", m.layers[0].attn.theta)],
     )]
 
-def read(m, reads):
+def read(reads, m):
     reads.read(m.embed, "language_model.model.embed_tokens.weight")
     reads.read(m.final_norm, "language_model.model.norm.weight")
     reads.read(m.head, "language_model.lm_head.weight")
@@ -272,7 +279,7 @@ def read(m, reads):
                 # MiniMax-M3.1-Flash's NVFP4 experts read at this deployment's dtype: widened first
                 land(reads, b, concat(0, [nvfp4_packed_widened(reads, stem).transmute([1] + b.shape[1:], raw(dtype.bf16)) for stem in stems]))
             else:
-                expert_bank(reads, b, [stem + ".weight" for stem in stems])
+                read_expert_bank(reads, b, [stem + ".weight" for stem in stems])
         read_mlp(reads, f.shared, lambda leaf: moe("shared_experts." + leaf))
 
 def read_mlp(reads, f, n):
@@ -286,25 +293,16 @@ def read_mlp(reads, f, n):
 # its sixteen blocks, the row's own among them; a dense layer's read every key.
 
 def forward(m, inputs):
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
-
-    def block(l, w, y):
-        x = rmsnorm_plus_one(y, w.attn_norm, m.norm_eps)
-        o = attn_mixer(x, inputs, m, w.attn, w.indexer)
-        y = ops.elemwise.residual_add(o, y)
-        x = rmsnorm_plus_one(y, w.mlp_norm, m.norm_eps)
-        f = moe(x, w.mlp) if w.mlp != None else swiglu_oai(x, w.dense)
-        return ops.elemwise.residual_add(f, y)
-
-    y = inputs.fold_layers(m.layers, y, block)
+    y = m.embed(inputs.tokens())
+    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m))
     x = rmsnorm_plus_one(y, m.final_norm, m.norm_eps)
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
 
 def swiglu_oai(x, f):
-    gate, up = ops.linear.matmul(x, f.gate), ops.linear.matmul(x, f.up)
+    gate, up = f.gate(x), f.up(x)
     act = ops.linear.glu(gate, gating.swiglu_alpha(f.alpha), up = up, limit = f.limit)
-    return ops.linear.matmul(act, f.down)
+    return f.down(act)
 
 def moe(x, f):
     """The routed experts, scaled, beside the shared expert."""
@@ -325,8 +323,8 @@ def select_blocks(x, inputs, a, ix):
     """Each row's blocks, `ix.top_k` for each kv head."""
     keys = inputs.kv(ix.keys)
     positions = inputs.positions()
-    q = ops.linear.matmul(x, ix.q_proj)
-    k = ops.linear.matmul(x, ix.k_proj)
+    q = ix.q_proj(x)
+    k = ix.k_proj(x)
     q = rmsnorm_per_head_plus_one(q, ix.q_norm, ix.head_dim, ix.norm_eps)
     k = rmsnorm_per_head_plus_one(k, ix.k_norm, ix.head_dim, ix.norm_eps)
     q, k = ops.elemwise.rope(q, positions, ix.head_dim, a.theta, rotary.partial(a.rotary_dim), k = k)
@@ -336,9 +334,9 @@ def select_blocks(x, inputs, a, ix):
 def attn_mixer(x, inputs, m, a, ix):
     pages = inputs.kv(a.kv)
     d = m.head_dim
-    q = ops.linear.matmul(x, a.q_proj)
-    k = ops.linear.matmul(x, a.k_proj)
-    v = ops.linear.matmul(x, a.v_proj)
+    q = a.q_proj(x)
+    k = a.k_proj(x)
+    v = a.v_proj(x)
     q = rmsnorm_per_head_plus_one(q, a.q_norm, d, a.norm_eps)
     k = rmsnorm_per_head_plus_one(k, a.k_norm, d, a.norm_eps)
     q, k = ops.elemwise.rope(q, inputs.positions(), d, a.theta, rotary.partial(a.rotary_dim), k = k)
@@ -349,4 +347,4 @@ def attn_mixer(x, inputs, m, a, ix):
     selection = select_blocks(x, inputs, a, ix) if ix != None else None
     o = ops.attn.attend(q, inputs, a.kv, m.q_heads, m.kv_heads, d, a.sm_scale, mask = True,
                         selection = selection, ratio = ix.block if ix != None else None, per_head = True, scores = True)
-    return ops.linear.matmul(o, a.o_proj)
+    return a.o_proj(o)

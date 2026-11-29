@@ -2,7 +2,7 @@
 # its diffusion transformer alone.
 
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "attend", "biased", "chunks", "linear", "run_linear")
+load("//lib/dit.poem", "attend", "biased", "chunks", "run_linear", dit_linear = "linear")
 load("//lib/qwen3_encoder.poem", "QWEN3_4B", "encoder", "qwen3_encode", "te_read")
 load("//lib/vae.poem", "flux_vae", "vae_decode", "vae_encode", "vae_read")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
@@ -67,26 +67,84 @@ DIMS = {
 def block(d, modulated, banks):
     dim, hd, inter = d.dim, d.head_dim, d.inter
     norm = lambda s, width: weight([width])
-    return struct(
-        ada = linear(MOD_SLICES * dim, ADALN_DIM, banks) if modulated else None,
+    s = struct(
+        ada = dit_linear(MOD_SLICES * dim, ADALN_DIM, banks) if modulated else None,
         attn_norm1 = norm("attn_norm1", dim),
         attn_norm2 = norm("attn_norm2", dim),
         ffn_norm1 = norm("ffn_norm1", dim),
         ffn_norm2 = norm("ffn_norm2", dim),
         attn = struct(
-            q = weight([dim, dim], banks),
-            k = weight([dim, dim], banks),
-            v = weight([dim, dim], banks),
+            q = linear(dim, dim, banks),
+            k = linear(dim, dim, banks),
+            v = linear(dim, dim, banks),
             q_norm = norm("q_norm", hd),
             k_norm = norm("k_norm", hd),
-            out = weight([dim, dim], banks),
+            out = linear(dim, dim, banks),
         ),
         mlp = struct(
-            gate = weight([inter, dim], banks),
-            up = weight([inter, dim], banks),
-            down = weight([dim, inter], banks),
+            gate = linear(dim, inter, banks),
+            up = linear(dim, inter, banks),
+            down = linear(inter, dim, banks),
         ),
     )
+    def block_fwd(s, x, mods, m, g, tap):
+        """The block's output, and the value at `tap` if it names one of its
+        first block's intermediates."""
+        d = m.dims
+        hd = d.head_dim
+        hit = [None]
+
+        def at(name, v):
+            if tap == name:
+                hit[0] = v
+
+        h = rmsnorm(x, s.attn_norm1, NORM_EPS)
+        if mods != None:
+            h = ops.elemwise.modulate(h, mods[0].scale_msa, mods[1], "scale")
+        q, k, v = s.attn.q(h), s.attn.k(h), s.attn.v(h)
+
+        def turn(x, gain):
+            return ops.elemwise.rope_axes(
+                rmsnorm_per_head(x, gain, hd, NORM_EPS),
+                g.positions,
+                d.rope_dims,
+                [ROPE_THETA] * 4,
+                "interleaved",
+                hd,
+                hd,
+            )
+
+        q = turn(q, s.attn.q_norm)
+        k = turn(k, s.attn.k_norm)
+        at("b0.q", q)
+        at("b0.k", k)
+        at("b0.v", v)
+        o = attend(q, k, v, g, g, hd, m.sm_scale, g.mask)
+        at("b0.attn", o)
+        o = s.attn.out(o)
+        at("b0.out", o)
+        o = rmsnorm(o, s.attn_norm2, NORM_EPS)
+        at("b0.norm2", o)
+        if mods != None:
+            x = ops.elemwise.gated_residual_add(x, mods[0].gate_msa, o, mods[1])
+        else:
+            x = ops.elemwise.residual_add(o, x)
+        at("b0.res1", x)
+
+        h = rmsnorm(x, s.ffn_norm1, NORM_EPS)
+        if mods != None:
+            h = ops.elemwise.modulate(h, mods[0].scale_mlp, mods[1], "scale")
+        f = s.mlp.down(ops.linear.glu(s.mlp.gate(h), gating.swiglu(), up = s.mlp.up(h)))
+        at("b0.ffn", f)
+        f = rmsnorm(f, s.ffn_norm2, NORM_EPS)
+        at("b0.ffn_norm2", f)
+        if mods != None:
+            out = ops.elemwise.gated_residual_add(x, mods[0].gate_mlp, f, mods[1])
+        else:
+            out = ops.elemwise.residual_add(f, x)
+        at("b0.res2", out)
+        return (out, hit[0])
+    return module(s, block_fwd)
 
 # The latent's shift, which the VAE's diffusers config states and no
 # checkpoint tensor holds.
@@ -98,7 +156,7 @@ def vae_latent():
         scale = weight([CHANNELS], values = [SCALING_FACTOR] * CHANNELS),
     )
 
-def layout(id, deploy):
+def declare(id, deploy):
     banks = roles(deploy, "banks", exact = True).banks
     d = DIMS[id]
     if d.rope_dims[0] + d.rope_dims[1] + d.rope_dims[2] + d.rope_dims[3] != d.head_dim or d.heads * d.head_dim != d.dim:
@@ -117,13 +175,13 @@ def layout(id, deploy):
         t_freq_dim = T_FREQ_DIM,
         rope_axes = ROPE_AXES,
         dit = struct(
-            x_embed = linear(dim, PATCH_FEATURES, banks),
+            x_embed = dit_linear(dim, PATCH_FEATURES, banks),
             cap_norm = weight([d.cap_width]),
-            cap_embed = linear(dim, d.cap_width, banks),
-            cap_pad_mod = weight([2 * dim, 1]),
-            x_pad_mod = weight([2 * dim, 1]),
-            t_mlp0 = linear(T_MID, T_FREQ_DIM, banks),
-            t_mlp1 = linear(ADALN_DIM, T_MID, banks),
+            cap_embed = dit_linear(dim, d.cap_width, banks),
+            cap_pad_mod = linear(1, 2 * dim),
+            x_pad_mod = linear(1, 2 * dim),
+            t_mlp0 = dit_linear(T_MID, T_FREQ_DIM, banks),
+            t_mlp1 = dit_linear(ADALN_DIM, T_MID, banks),
             t_flip = weight([1], dtype.f32, values = [T_FLIP]),
             one = weight([1], dtype.f32, values = [1.0]),
             # Every rope position is offset by the origin 1 down the time axis.
@@ -131,8 +189,8 @@ def layout(id, deploy):
             noise_refiner = blocks("noise", d.refiner_layers, True),
             context_refiner = blocks("context", d.refiner_layers, False),
             layers = blocks("layer", d.joint_layers, True),
-            final_ada = linear(dim, ADALN_DIM, banks),
-            final_linear = linear(PATCH_FEATURES, dim, banks),
+            final_ada = dit_linear(dim, ADALN_DIM, banks),
+            final_linear = dit_linear(PATCH_FEATURES, dim, banks),
         ),
         te = encoder(QWEN3_4B, TE_LAYERS, banks, dtype.bf16) if turbo else None,
         vae = flux_vae(CHANNELS, CHANNELS, vae_latent) if turbo else None,
@@ -170,18 +228,18 @@ def generative(m):
 DIFFUSERS = "a diffusers pipeline (`dit.`/`te.` prefixes)"
 BARE = "a bare transformer state_dict"
 
-def formats(m):
+def lenses(m):
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [format(DIFFUSERS, recognizes = pipeline, read = lambda reads: read(m, reads, "dit."))]
+    out = [lens(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
     if m.te == None:
-        out.append(format(
+        out.append(lens(
             BARE,
             recognizes = lambda checkpoint: not pipeline(checkpoint),
-            read = lambda reads: read(m, reads, ""),
+            extra = lambda reads, m: read(reads, m, ""),
         ))
     return out
 
-def read(m, reads, prefix):
+def read(reads, m, prefix):
     dit(reads, m.dit, prefix)
     if m.te != None:
         te_read(reads, m.te, "te.model.")
@@ -303,9 +361,9 @@ def refine(ctx, m, positions, pad):
     c = ctx.input("context", dtype.bf16, "row", d.cap_width, rows = CAPTION_ROWS)
     c = rmsnorm(c, dit.cap_norm, NORM_EPS)
     c = run_linear(dit.cap_embed, c)
-    c = ops.elemwise.modulate(c, ops.linear.matmul(pad, dit.cap_pad_mod), None, "scale_shift")
+    c = ops.elemwise.modulate(c, dit.cap_pad_mod(pad), None, "scale_shift")
     geom = struct(positions = positions, perm = ctx.row_permutation(), csr = ctx.lane_indptr(), mask = unmasked())
-    return ctx.fold_layers(dit.context_refiner, c, lambda l, b, c: run_block(c, b, None, m, geom, "")[0])
+    return ctx.fold_layers(dit.context_refiner, c, lambda l, b, c: b(c, None, m, geom, "")[0])
 
 def adaln(mods, dim):
     scale_msa, gate_msa, scale_mlp, gate_mlp = chunks(mods, [dim, dim, dim, dim])
@@ -379,7 +437,7 @@ def denoise(arm, m):
     if tap == "latents":
         return tapped_velocity(x, context)
     x = run_linear(dit.x_embed, x)
-    x = ops.elemwise.modulate(x, ops.linear.matmul(x_pad, dit.x_pad_mod), None, "scale_shift")
+    x = ops.elemwise.modulate(x, dit.x_pad_mod(x_pad), None, "scale_shift")
     if tap == "x_linear":
         return tapped_velocity(x, context)
     if tap == "x_embed":
@@ -394,7 +452,7 @@ def denoise(arm, m):
             if tap == "scaled0":
                 h = ops.elemwise.modulate(h, mods.scale_msa, img_lanes, "scale")
             return stop(h)
-        x, hit = run_block(x, b, (mods, img_lanes), m, own, tap if l == 0 else "")
+        x, hit = b(x, (mods, img_lanes), m, own, tap if l == 0 else "")
         if hit != None:
             return stop(hit)
         if tap == "refiner{}".format(l):
@@ -411,7 +469,7 @@ def denoise(arm, m):
         if type(u) == "struct":
             return u
         mods = adaln(run_linear(b.ada, temb), d.dim)
-        u = run_block(u, b, (mods, lanes), m, joint, "")[0]
+        u = b(u, (mods, lanes), m, joint, "")[0]
         if tap == "layer{}".format(l):
             return struct(tapped = tapped_velocity(u.on(image), u.on(~image)))
         return u
@@ -433,65 +491,6 @@ def denoise(arm, m):
     velocity = ops.conv.unpatchify(ops.elemwise.mul_scalar(-1.0, v), tgrid, PATCH_BOX, grid)
     output("velocity", velocity)
     return velocity
-
-def run_block(x, b, mods, m, g, tap):
-    """The block's output, and the value at `tap` if it names one of its
-    first block's intermediates."""
-    d = m.dims
-    dim, hd = d.dim, d.head_dim
-    hit = [None]
-
-    def at(name, v):
-        if tap == name:
-            hit[0] = v
-
-    h = rmsnorm(x, b.attn_norm1, NORM_EPS)
-    if mods != None:
-        h = ops.elemwise.modulate(h, mods[0].scale_msa, mods[1], "scale")
-    q, k, v = ops.linear.matmul(h, b.attn.q), ops.linear.matmul(h, b.attn.k), ops.linear.matmul(h, b.attn.v)
-
-    def turn(x, gain):
-        return ops.elemwise.rope_axes(
-            rmsnorm_per_head(x, gain, hd, NORM_EPS),
-            g.positions,
-            d.rope_dims,
-            [ROPE_THETA] * 4,
-            "interleaved",
-            hd,
-            hd,
-        )
-
-    q = turn(q, b.attn.q_norm)
-    k = turn(k, b.attn.k_norm)
-    at("b0.q", q)
-    at("b0.k", k)
-    at("b0.v", v)
-    o = attend(q, k, v, g, g, hd, m.sm_scale, g.mask)
-    at("b0.attn", o)
-    o = ops.linear.matmul(o, b.attn.out)
-    at("b0.out", o)
-    o = rmsnorm(o, b.attn_norm2, NORM_EPS)
-    at("b0.norm2", o)
-    if mods != None:
-        x = ops.elemwise.gated_residual_add(x, mods[0].gate_msa, o, mods[1])
-    else:
-        x = ops.elemwise.residual_add(o, x)
-    at("b0.res1", x)
-
-    h = rmsnorm(x, b.ffn_norm1, NORM_EPS)
-    if mods != None:
-        h = ops.elemwise.modulate(h, mods[0].scale_mlp, mods[1], "scale")
-    gate, up = ops.linear.matmul(h, b.mlp.gate), ops.linear.matmul(h, b.mlp.up)
-    f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), b.mlp.down)
-    at("b0.ffn", f)
-    f = rmsnorm(f, b.ffn_norm2, NORM_EPS)
-    at("b0.ffn_norm2", f)
-    if mods != None:
-        out = ops.elemwise.gated_residual_add(x, mods[0].gate_mlp, f, mods[1])
-    else:
-        out = ops.elemwise.residual_add(f, x)
-    at("b0.res2", out)
-    return (out, hit[0])
 
 def decode(arm, m):
     grid = arm.grid()

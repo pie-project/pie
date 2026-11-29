@@ -212,7 +212,7 @@ def gated_attn(d, w, kv, t = UNTURNED):
     """Gated attention over `d`'s heads, its projections at `w` (stored
     against `t`'s turns), its keys and values the state `kv`."""
     hd = d.head_dim
-    return struct(
+    s = struct(
         rotary_dim = d.rotary_dim,
         theta = d.theta,
         sm_scale = f32(1.0 / f32(sqrt(hd))),
@@ -226,6 +226,7 @@ def gated_attn(d, w, kv, t = UNTURNED):
         k_norm_eps = d.norm_eps,
         kv = kv,
     )
+    return module(s, lambda a, x, inputs, m, lanes: attn_mixer(x, inputs, m, lanes, a))
 
 def gdn(d, proj, ba, dense, conv_state, delta_state, t):
     """A GDN mixer: its projections at `proj` (stored against `t`'s turns),
@@ -233,7 +234,7 @@ def gdn(d, proj, ba, dense, conv_state, delta_state, t):
     k_w = d.k_heads * d.k_dim
     v_w = d.v_heads * d.v_dim
     qkv = 2 * k_w + v_w
-    return struct(
+    s = struct(
         k_heads = d.k_heads,
         v_heads = d.v_heads,
         k_dim = d.k_dim,
@@ -242,8 +243,8 @@ def gdn(d, proj, ba, dense, conv_state, delta_state, t):
         conv_kernel = d.conv_kernel,
         in_qkv = t.hidden(weight([qkv, d.hidden], proj)),
         in_z = t.hidden(weight([v_w, d.hidden], proj)),
-        in_b = weight([d.v_heads, d.hidden], ba),
-        in_a = weight([d.v_heads, d.hidden], ba),
+        in_b = linear(d.hidden, d.v_heads, ba),
+        in_a = linear(d.hidden, d.v_heads, ba),
         conv = weight([qkv, d.conv_kernel]),
         dt_bias = weight([d.v_heads]),
         a_log = weight([d.v_heads], dtype.f32),
@@ -253,6 +254,7 @@ def gdn(d, proj, ba, dense, conv_state, delta_state, t):
         conv_state = conv_state,
         delta_state = delta_state,
     )
+    return module(s, lambda g, x, inputs: gdn_mixer(x, inputs, g))
 
 def media(id, deploy):
     """How a still is spoken: framed by the processor's resize, cut into
@@ -491,7 +493,7 @@ def modelopt_mix(weights):
         return None
     return struct(experts = weights[1], mlp = dtype.nvfp4, proj = weights[2])
 
-def layout(id, deploy):
+def declare(id, deploy):
     mix = modelopt_mix(deploy.weights)
     if len(deploy.weights) != 1 and mix == None:
         fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(id, deploy.weights))
@@ -560,7 +562,7 @@ def layout(id, deploy):
             mlp = routed(n, hidden, d.mlp, experts, mlp_at, gate)
         else:
             mlp = dense_mlp(mlp_at, hidden, d.mlp.inter, "layer.{}".format(l), t)
-        return struct(
+        s = struct(
             attn = attn,
             gdn = delta,
             mixer_norm = norm("mixer_norm", hidden),
@@ -571,6 +573,7 @@ def layout(id, deploy):
             lora_a = lora_a,
             lora_b = lora_b,
         )
+        return module(s, layer_fwd)
 
     visual = tower(d.tower, hidden, dense) if d.tower != None else None
 
@@ -586,8 +589,8 @@ def layout(id, deploy):
                 hidden = weight([hidden]),
                 eps = d.norm_eps,
             ) if d.draft == "mtp" else None,
-            fc_embed = weight([hidden, hidden], w),
-            fc_hidden = weight([hidden, hidden], w),
+            fc_embed = linear(hidden, hidden, w),
+            fc_hidden = linear(hidden, hidden, w),
             mixer_norm = weight([hidden]),
             mixer_norm_eps = d.norm_eps,
             attn = gated_attn(d, w, kv()),
@@ -604,10 +607,10 @@ def layout(id, deploy):
 
     # Ternary-Bonsai's token embedding is gathered whole, which no ternary
     # kernel does: it is served decoded.
-    embed = t.hidden(weight([d.vocab, hidden], dense if bonsai else table))
+    emb = t.hidden(weight([d.vocab, hidden], dense)) if bonsai else embed(d.vocab, hidden, table)
     head = None
     if not d.tied:
-        head = t.hidden(weight([d.vocab, hidden], head_at))
+        head = t.hidden(weight([d.vocab, hidden], head_at)) if bonsai else linear(hidden, d.vocab, head_at)
     return struct(
         hidden = hidden,
         vocab = d.vocab,
@@ -618,7 +621,7 @@ def layout(id, deploy):
         # The native 262144 tokens a deployment's YaRN stretches (the cards:
         # factor 4 toward a million).
         rope = yarn(deploy, 262144),
-        embed = embed,
+        embed = emb,
         head = head,
         layers = [layer(l) for l in range(d.layers)],
         final_norm = weight([hidden]),
@@ -671,13 +674,14 @@ LAYOUTS = [
 # time, and each expert apart.
 NEXT_QKVZ = "model.layers.0.linear_attn.in_proj_qkvz.weight"
 
-def safetensors_format(layout, read, states = []):
-    """`layout`'s format, recognized by its embedding: `read(reads, layout)`."""
-    return format(
+def safetensors_lens(layout, states = None):
+    """`layout`'s lens, recognized by its embedding: `safetensors(reads, m, layout)`."""
+    return lens(
         layout.name,
+        map = [],
         recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight") and not has(NEXT_QKVZ),
-        read = lambda reads: read(reads, layout),
         states = states,
+        extra = lambda reads, m: safetensors(reads, m, layout),
     )
 
 def read_attn(reads, a, n, norm):
@@ -726,33 +730,32 @@ SIGN_WIDTHS_KEY = "prism.hadamard.sign_widths"
 SIGN_VALUES_KEY = "prism.hadamard.sign_values"
 GDN_V_GROUPED_KEY = "prism.hadamard.gdn_v_grouped"
 
-def formats(m):
+def lenses(m):
     if m.bonsai != None:
-        return [format(
+        return [lens(
             "gguf",
+            map = [],
             recognizes = lambda checkpoint: attribute_value(SIGN_VALUES_KEY) != None,
-            read = lambda reads: gguf(m, reads),
+            extra = gguf,
         )]
     arch = text_attribute("general.architecture") or ""
     return [
-        safetensors_format(
-            layout,
-            lambda reads, layout: safetensors(m, reads, layout),
-            configured(m, layout.config),
-        )
+        safetensors_lens(layout, configured(m, layout.config))
         for layout in LAYOUTS
     ] + [
-        format(
+        lens(
             "qwen3_next",
+            map = [],
             recognizes = lambda checkpoint: has(NEXT_QKVZ),
-            read = lambda reads: qwen3_next(m, reads),
             states = configured_next(m),
+            extra = qwen3_next,
         ),
-        format(
+        lens(
             "gguf",
+            map = [],
             recognizes = lambda checkpoint: text_attribute("general.architecture") != None,
-            read = lambda reads: gguf(m, reads),
             states = attributed(m, arch),
+            extra = gguf,
         ),
     ]
 
@@ -815,7 +818,7 @@ def next_gdn(reads, g, n):
     reads.read(g.norm, n("linear_attn.norm.weight"))
     read_weight(reads, g.out_proj, n("linear_attn.out_proj.weight"), quantized = "read")
 
-def qwen3_next(m, reads):
+def qwen3_next(reads, m):
     if m.tower != None or m.mtp != None:
         fail("Qwen3-Next ships no vision tower, and its draft head is not read here")
     norm = lambda name: src(name)
@@ -867,7 +870,7 @@ def held(names):
         shape("` or `".join(names))
     return name
 
-def safetensors(m, reads, layout):
+def safetensors(reads, m, layout):
     norm = norm_of(layout)
     reads.read(m.embed, layout.trunk + "embed_tokens.weight")
     reads.read_expr(m.final_norm, norm(layout.trunk + "norm.weight"))
@@ -937,7 +940,7 @@ def v_head_reorder_rows(prefix, heads, width, k_heads, rep):
         idx.extend(range(base, base + width))
     return idx
 
-def gguf(m, reads):
+def gguf(reads, m):
     if m.tower != None:
         fail("this deployment declares a vision tower and no GGUF spelling of one is settled; import it from the safetensors checkpoint")
     if m.mtp != None:
@@ -1105,6 +1108,19 @@ def run_moe(x, f):
     shared = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), f.shared_down)
     return ops.linear.moe_sigmoid_gate_add(routed, shared, ops.linear.matmul(x, f.shared_gate))
 
+def layer_fwd(w, l, carried, m, inputs, trunk_inputs, dr, routes):
+    y, fused = carried
+    x = rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
+    o = w.attn(x, inputs, m, trunk_inputs) if w.attn != None else w.gdn(x, inputs)
+    o = corrected(x, o, w, routes)
+    y = ops.elemwise.residual_add(o, y)
+
+    x = rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
+    y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
+    if dr != None:
+        fused = tap(dr, l, y, fused)
+    return (y, fused)
+
 def forward(m, inputs):
     dr = m.dflash
     if dr != None:
@@ -1126,23 +1142,11 @@ def forward(m, inputs):
 
     routes = inputs.adapter_routes()
 
-    def block(l, w, carried):
-        y, fused = carried
-        x = rmsnorm_plus_one(y, w.mixer_norm, w.mixer_norm_eps)
-        if w.attn != None:
-            o = attn_mixer(x, inputs, m, trunk_inputs, w.attn)
-        else:
-            o = gdn_mixer(x, inputs, w.gdn)
-        o = corrected(x, o, w, routes)
-        y = ops.elemwise.residual_add(o, y)
-
-        x = rmsnorm_plus_one(y, w.mlp_norm, w.mlp_norm_eps)
-        y = ops.elemwise.residual_add(mlp(x, w.mlp), y)
-        if dr != None:
-            fused = tap(dr, l, y, fused)
-        return (y, fused)
-
-    y, fused = inputs.fold_layers(m.layers, (y, None), block)
+    y, fused = inputs.fold_layers(
+        m.layers,
+        (y, None),
+        lambda l, layer, carried: layer(l, carried, m, inputs, trunk_inputs, dr, routes),
+    )
 
     x = rmsnorm_plus_one(y, m.final_norm, m.final_norm_eps)
     head = m.embed if m.head == None else m.head
@@ -1179,7 +1183,7 @@ def draft(m, inputs, x, logits, head):
         pre = mtp.pre_fc
         e = rmsnorm_plus_one(e, pre.embedding, pre.eps)
         hidden = rmsnorm_plus_one(hidden, pre.hidden, pre.eps)
-    dy = ops.elemwise.residual_add(ops.linear.matmul(e, mtp.fc_embed), ops.linear.matmul(hidden, mtp.fc_hidden))
+    dy = ops.elemwise.residual_add(mtp.fc_embed(e), mtp.fc_hidden(hidden))
 
     nx = rmsnorm_plus_one(dy, mtp.mixer_norm, mtp.mixer_norm_eps)
     a = mtp.attn
@@ -1238,7 +1242,7 @@ def gdn_mixer(x, inputs, g):
     qkv = ops.linear.matmul(x, g.in_qkv)
     z = ops.linear.matmul(x, g.in_z)
     # The gates read each v head's beta and alpha side by side.
-    ba = ops.gather.concat_cols([ops.linear.matmul(x, g.in_b), ops.linear.matmul(x, g.in_a)])
+    ba = ops.gather.concat_cols([g.in_b(x), g.in_a(x)])
 
     def run_gdn(chunked, qkv, z, ba):
         qkv = ops.ssm.causal_conv1d(qkv, g.conv, conv_state, g.conv_kernel, chunked = chunked)

@@ -81,7 +81,70 @@ def full(l):
     """The full-attention (and NoPE) layers: every fourth, from the second."""
     return l % 4 == 1
 
-def layout(id, deploy):
+WINDOWED = 0
+FULL = 1
+
+def spark_layer(l, d, w, routed, kv):
+    hidden, hd, pooled, iw = d.hidden, d.head_dim, d.pooled, d.inter
+    q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
+    lora_a, lora_b = banks(hidden)
+    bank = w if l in d.dense_experts else routed
+    s = struct(
+        full = full(l),
+        # q, k, v and the output gate `g`, each a projection of the normed row.
+        q = linear(hidden, q_w, w),
+        k = linear(hidden, kv_w, w),
+        v = linear(hidden, kv_w, w),
+        g = linear(hidden, q_w, w),
+        o_proj = linear(q_w, hidden, w),
+        kv = kv,
+        attn_norm = weight([hidden]),
+        attn_gate = weight([hidden], dtype.f32),
+        pre_ffw_norm = weight([hidden]),
+        # `1 + w` as stored bf16: the scale a post norm's input takes.
+        post_ffw_scale = weight([hidden]),
+        ffw_gate = weight([hidden], dtype.f32),
+        router = linear(hidden, d.experts),
+        router_bias = weight([d.experts], dtype.f32),
+        pool = linear(hidden, pooled, w),
+        pool_norm = weight([pooled]),
+        gate = expert_bank(d.experts, iw, pooled, bank),
+        up = expert_bank(d.experts, iw, pooled, bank),
+        down = expert_bank(d.experts, pooled, iw, bank),
+        expert_scale = weight([pooled]),
+        unpool = linear(pooled, hidden, w),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, l, carried, inputs, m, positions, windows, routes):
+        d = m.head_dim
+        y, normed = carried
+        win = windows[FULL if s.full else WINDOWED]
+        pages = inputs.kv(s.kv)
+
+        q, k, v = s.q(normed), s.k(normed), s.v(normed)
+        gate = s.g(normed)
+        q = rmsnorm_no_scale(q, d, m.norm_eps)
+        k = rmsnorm_no_scale(k, d, m.norm_eps)
+        if not s.full:
+            q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+
+        # Each lane by its kind; a full layer's scores are read out.
+        a = ops.attn.attend(q, inputs, s.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = s.full)
+
+        # Each head normed, then gated, in one pass.
+        a = rmsnorm_gated(a, gate, None, d, m.norm_eps, "sigmoid")
+        o = corrected(normed, s.o_proj(a), s, routes)
+        y, x = ops.elemwise.norm_gate(o, None, y, s.attn_gate, m.post_norm_eps, m.gate_temperature, (s.pre_ffw_norm, m.norm_eps))
+
+        f = moe(m, s, x)
+        last = l + 1 == len(m.layers)
+        after = (m.final_norm, m.final_norm_eps) if last else (m.layers[l + 1].attn_norm, m.norm_eps)
+        return ops.elemwise.norm_gate(f, s.post_ffw_scale, y, s.ffw_gate, m.post_norm_eps, m.gate_temperature, after, not last)
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     mlx4 = deploy.weights == [dtype.u4g64]
     if deploy.weights not in [[dtype.bf16, dtype.nvfp4], [dtype.bf16, dtype.nvfp4a4], [dtype.bf16, dtype.mxfp4], [dtype.bf16]] and not mlx4:
         fail("{} stores its weights bf16 with NVFP4 or MXFP4 experts, or every weight mlx's 4-bit, not {}".format(id, deploy.weights))
@@ -90,68 +153,20 @@ def layout(id, deploy):
         d = dims(layers = deploy.layers or d.layers, experts = deploy.experts or d.experts)
     w = dtype.u4g64 if mlx4 else dtype.bf16
     routed = deploy.weights[1] if len(deploy.weights) > 1 else w
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
-    pooled = d.pooled
-    iw = d.inter
-
-    def layer(l):
-        norm = lambda s, dim: weight([dim])
-        lora_a, lora_b = banks(hidden)
-        bank = w if l in d.dense_experts else routed
-        return struct(
-            full = full(l),
-            # q, k, v and the output gate `g`, each a projection of the
-            # normed row.
-            q = weight([q_w, hidden], w),
-            k = weight([kv_w, hidden], w),
-            v = weight([kv_w, hidden], w),
-            g = weight([q_w, hidden], w),
-            o_proj = weight([hidden, q_w], w),
-            kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            attn_norm = norm("attn_norm", hidden),
-            attn_gate = weight([hidden], dtype.f32),
-            pre_ffw_norm = norm("pre_ffw_norm", hidden),
-            # `1 + w` as stored bf16: the scale a post norm's input takes.
-            post_ffw_scale = norm("post_ffw_scale", hidden),
-            ffw_gate = weight([hidden], dtype.f32),
-            router = weight([d.experts, hidden]),
-            router_bias = weight([d.experts], dtype.f32),
-            pool = weight([pooled, hidden], w),
-            pool_norm = norm("pool_norm", pooled),
-            gate = weight([d.experts, iw, pooled], bank),
-            up = weight([d.experts, iw, pooled], bank),
-            down = weight([d.experts, pooled, iw], bank),
-            expert_scale = norm("expert_scale", pooled),
-            unpool = weight([hidden, pooled], w),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
+    hidden, hd = d.hidden, d.head_dim
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        window = d.window,
-        theta = d.theta,
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
+        head_dim = hd, window = d.window, theta = d.theta,
         sm_scale = f32(f32(d.qk_scale) / f32(sqrt(hd))),
-        norm_eps = d.norm_eps,
-        post_norm_eps = d.post_norm_eps,
-        gate_temperature = d.gate_temperature,
-        softcap = d.softcap,
-        output_multiplier = d.output_multiplier,
-        experts = d.experts,
-        top_k = d.top_k,
-        inter = iw,
-        embed = weight([d.vocab, hidden], w),
+        norm_eps = d.norm_eps, post_norm_eps = d.post_norm_eps,
+        gate_temperature = d.gate_temperature, softcap = d.softcap,
+        output_multiplier = d.output_multiplier, experts = d.experts,
+        top_k = d.top_k, inter = d.inter,
+        embed = embed(d.vocab, hidden, w),
         # bf16 in mlx's 4-bit cut too: mlx-lm casts the head's input to the
         # head weight's dtype, a quantized head's uint32 codes
-        lm_head = weight([d.vocab, hidden], dtype.bf16 if mlx4 else w),
-        layers = [layer(l) for l in range(d.layers)],
+        lm_head = linear(hidden, d.vocab, dtype.bf16 if mlx4 else w),
+        layers = [spark_layer(l, d, w, routed, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for l in range(d.layers)],
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
     )
@@ -164,10 +179,7 @@ def layout(id, deploy):
 
 TRUNK = "model.language_model."
 
-def formats(m):
-    return [format("huggingface", read = lambda reads: huggingface(m, reads))]
-
-def huggingface(m, reads):
+def huggingface(reads, m):
     at = lambda leaf: TRUNK + leaf
     reads.read(m.embed, at("embed_tokens.weight"))
     # The head's input multiplier folded into the final norm's weight.
@@ -211,6 +223,10 @@ def huggingface(m, reads):
             stacked_bank(reads, join([w.gate, w.up], joined(w.gate.name).name, axis = 1), gate_up, legs = 2)
             stacked_bank(reads, w.down, down)
 
+LENSES = [
+    lens("huggingface", extra = huggingface),
+]
+
 def quark_bank(reads, w, planes):
     """A bank `[experts, rows, cols]` from one plane an expert: bf16 rows
     stacked, or MXFP4 codes with their exponents."""
@@ -236,71 +252,33 @@ def quark_bank(reads, w, planes):
 # fourth layer full and unrotated), sublayer outputs normed and joined to the
 # stream through a residual gate, and a mixture of experts at a pooled width.
 
-WINDOWED = 0
-FULL = 1
-
 def moe(m, w, x):
     """The routed experts at the pooled width: routed on the row, the row
     pooled down and normed, each route's output normed under its scale, the
     routes weighed and summed, and the sum unpooled."""
-    logits = ops.linear.matmul(x, w.router)
     routes, weights = ops.linear.moe_route(
-        logits,
+        w.router(x),
         m.experts,
         m.top_k,
         routing.sigmoid(renormalize = True, scaling = 1.0),
         bias = w.router_bias,
     )
-    h = rmsnorm_plus_one(ops.linear.matmul(x, w.pool), w.pool_norm, m.norm_eps)
+    h = rmsnorm_plus_one(w.pool(x), w.pool_norm, m.norm_eps)
 
     gate = ops.linear.moe_matmul_select(h, w.gate, routes, m.top_k)
     act = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(h, w.up, routes, m.top_k))
     out = ops.elemwise.norm_gate(ops.linear.moe_matmul_select(act, w.down, routes, m.top_k), w.expert_scale, None, None, m.post_norm_eps, 1.0)
-    return ops.linear.matmul(ops.linear.moe_weighted_sum(out, weights), w.unpool)
+    return w.unpool(ops.linear.moe_weighted_sum(out, weights))
 
 def forward(m, inputs):
-    d = m.head_dim
     windows = [m.window, None]
     positions = inputs.positions()
-
-    y = rmsnorm_no_scale(
-        ops.gather.embed(inputs.tokens(), m.embed, m.vocab),
-        m.hidden,
-        m.norm_eps,
-    )
+    y = rmsnorm_no_scale(m.embed(inputs.tokens()), m.hidden, m.norm_eps)
     routes = inputs.adapter_routes()
 
     # Each residual gate lands the norm the next sublayer reads beside the
     # stream: the attention's, the experts', the next layer's or the head's.
-    def block(l, w, carried):
-        y, normed = carried
-        reading = FULL if w.full else WINDOWED
-        win = windows[reading]
-        pages = inputs.kv(w.kv)
-
-        q, k, v = ops.linear.matmul(normed, w.q), ops.linear.matmul(normed, w.k), ops.linear.matmul(normed, w.v)
-        gate = ops.linear.matmul(normed, w.g)
-        q = rmsnorm_no_scale(q, d, m.norm_eps)
-        k = rmsnorm_no_scale(k, d, m.norm_eps)
-        if not w.full:
-            q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
-
-        # Each lane by its kind; a full layer's scores are read out.
-        a = ops.attn.attend(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = w.full)
-
-        # Each head normed, then gated, in one pass.
-        a = rmsnorm_gated(a, gate, None, d, m.norm_eps, "sigmoid")
-        o = ops.linear.matmul(a, w.o_proj)
-        o = corrected(normed, o, w, routes)
-        y, x = ops.elemwise.norm_gate(o, None, y, w.attn_gate, m.post_norm_eps, m.gate_temperature, (w.pre_ffw_norm, m.norm_eps))
-
-        f = moe(m, w, x)
-        last = l + 1 == len(m.layers)
-        after = (m.final_norm, m.final_norm_eps) if last else (m.layers[l + 1].attn_norm, m.norm_eps)
-        return ops.elemwise.norm_gate(f, w.post_ffw_scale, y, w.ffw_gate, m.post_norm_eps, m.gate_temperature, after, not last)
-
     first = rmsnorm_plus_one(y, m.layers[0].attn_norm, m.norm_eps)
-    _, x = inputs.fold_layers(m.layers, (y, first), block)
+    _, x = inputs.fold_layers(m.layers, (y, first), lambda l, layer, carried: layer(l, carried, inputs, m, positions, windows, routes))
     x = ops.gather.gather_rows(x, inputs.readout_rows())
     output("logits", ops.attn.logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))

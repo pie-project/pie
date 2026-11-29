@@ -1,7 +1,6 @@
 # Muse Glimmer 30B, and its eight-layer miniature, which reads the first
 # eight layers of the whole model's checkpoint.
 
-load("//pie/codec.poem", "mapped")
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_plus_one")
 
@@ -51,63 +50,78 @@ DIMS = {
     "muse-glimmer-30b-mini-l8": dims(layers = 8),
 }
 
-def layout(id, deploy):
+WINDOWED = 0
+FULL = 1
+
+def glimmer_layer(l, d, proj, kv):
+    hidden, hd, iw = d.hidden, d.head_dim, d.inter
+    q_w, kv_w = d.q_heads * hd, d.kv_heads * hd
+    lora_a, lora_b = banks(hidden)
+    s = struct(
+        full = l % d.full_every == d.full_every - 1,
+        q = linear(hidden, q_w, proj),
+        k = linear(hidden, kv_w, proj),
+        v = linear(hidden, kv_w, proj),
+        gate = linear(hidden, q_w, proj),
+        o_proj = linear(q_w, hidden, proj),
+        kv = kv,
+        attn_norm = weight([hidden]),
+        attn_norm_eps = d.norm_eps,
+        post_attn_norm = weight([hidden]),
+        post_attn_norm_eps = d.post_norm_eps,
+        pre_ffw_norm = weight([hidden]),
+        pre_ffw_norm_eps = d.norm_eps,
+        post_ffw_norm = weight([hidden]),
+        post_ffw_norm_eps = d.post_norm_eps,
+        mlp = struct(
+            gate = linear(hidden, iw, proj),
+            up = linear(hidden, iw, proj),
+        ),
+        inter = iw,
+        down = linear(iw, hidden, proj),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, y, inputs, m, positions, windows, routes):
+        d = m.head_dim
+        win = windows[FULL if s.full else WINDOWED]
+        normed = rmsnorm_plus_one(y, s.attn_norm, s.attn_norm_eps)
+        pages = inputs.kv(s.kv)
+
+        q, k, v = s.q(normed), s.k(normed), s.v(normed)
+        q = rmsnorm_no_scale(q, d, m.norm_eps)
+        k = rmsnorm_no_scale(k, d, m.norm_eps)
+        if not s.full:
+            q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+
+        # Each lane by its kind; a full layer's scores are read out.
+        a = ops.attn.attend(q, inputs, s.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = s.full)
+
+        o = s.o_proj(ops.elemwise.gate_sigmoid_mul(a, s.gate(normed)))
+        o = corrected(normed, o, s, routes)
+
+        y = ops.elemwise.residual_add(rmsnorm_plus_one(o, s.post_attn_norm, s.post_attn_norm_eps), y)
+        mlp_in = rmsnorm_plus_one(y, s.pre_ffw_norm, s.pre_ffw_norm_eps)
+        gate, up = s.mlp.gate(mlp_in), s.mlp.up(mlp_in)
+        act = ops.linear.glu(gate, gating.swiglu(), up = up)
+        return ops.elemwise.residual_add(rmsnorm_plus_one(s.down(act), s.post_ffw_norm, s.post_ffw_norm_eps), y)
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     w = roles(deploy, "w", exact = True).w
     d = DIMS[id]
     if deploy.layers:
         d = dims(layers = deploy.layers)
-    proj = w
-    hidden = d.hidden
-    hd = d.head_dim
-    q_w = d.q_heads * hd
-    kv_w = d.kv_heads * hd
-    iw = d.inter
-
-    def layer(l):
-        norm = lambda s: weight([hidden])
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            full = l % d.full_every == d.full_every - 1,
-            q = weight([q_w, hidden], proj),
-            k = weight([kv_w, hidden], proj),
-            v = weight([kv_w, hidden], proj),
-            gate = weight([q_w, hidden], proj),
-            o_proj = weight([hidden, q_w], proj),
-            kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            attn_norm = norm("attn_norm"),
-            attn_norm_eps = d.norm_eps,
-            post_attn_norm = norm("post_attn_norm"),
-            post_attn_norm_eps = d.post_norm_eps,
-            pre_ffw_norm = norm("pre_ffw_norm"),
-            pre_ffw_norm_eps = d.norm_eps,
-            post_ffw_norm = norm("post_ffw_norm"),
-            post_ffw_norm_eps = d.post_norm_eps,
-            mlp = struct(
-                gate = weight([iw, hidden], proj),
-                up = weight([iw, hidden], proj),
-            ),
-            inter = iw,
-            down = weight([hidden, iw], proj),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
-    lm_head = weight([d.vocab, hidden], proj)
+    hidden, hd = d.hidden, d.head_dim
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        window = d.window,
-        theta = d.theta,
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
+        head_dim = hd, window = d.window, theta = d.theta,
         sm_scale = f32(f32(d.qk_scale) / f32(sqrt(hd))),
-        norm_eps = d.norm_eps,
-        softcap = d.softcap,
-        output_multiplier = d.output_multiplier,
-        embed = weight([d.vocab, hidden], w),
-        lm_head = lm_head,
-        layers = [layer(l) for l in range(d.layers)],
+        norm_eps = d.norm_eps, softcap = d.softcap, output_multiplier = d.output_multiplier,
+        embed = embed(d.vocab, hidden, w),
+        lm_head = linear(hidden, d.vocab, w),
+        layers = [glimmer_layer(l, d, w, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for l in range(d.layers)],
         final_norm = weight([hidden]),
         final_norm_eps = d.norm_eps,
     )
@@ -115,97 +129,45 @@ def layout(id, deploy):
 # How a Muse Glimmer checkpoint is laid out: transformers' names, the text
 # model under `model.language_model.`, and mlx_lm's, under `language_model.model.`.
 
-LAYOUTS = {
-    "huggingface": struct(trunk = "model.language_model.", lm_head = "lm_head.weight"),
-    "mlx_lm": struct(trunk = "language_model.model.", lm_head = "language_model.lm_head.weight"),
-}
-
-def formats(m):
-    return [safetensors_format(m, "huggingface"), safetensors_format(m, "mlx_lm")]
-
-def safetensors_format(m, name):
-    layout = LAYOUTS[name]
-    return format(
+def glimmer_lens(name, trunk, lm_head):
+    t = lambda leaf: trunk + leaf
+    n = lambda leaf: t("layers.{l}." + leaf)
+    return lens(
         name,
-        recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight"),
-        read = lambda reads: mapped(reads, m, rows(layout), quantized = "read"),
+        recognizes = lambda checkpoint: has(trunk + "embed_tokens.weight"),
+        quantized = "read",
+        map = [
+            (t("embed_tokens.weight"), "embed"),
+            (t("norm.weight"), "final_norm"),
+            (lm_head, "lm_head"),
+            (n("input_layernorm.weight"), "layers.{l}.attn_norm"),
+            (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm"),
+            (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm"),
+            (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm"),
+            (n("self_attn.q_proj.weight"), "layers.{l}.q"),
+            (n("self_attn.k_proj.weight"), "layers.{l}.k"),
+            (n("self_attn.v_proj.weight"), "layers.{l}.v"),
+            (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
+            (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
+            (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
+            (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
+            (n("mlp.down_proj.weight"), "layers.{l}.down"),
+        ],
     )
 
-def rows(layout):
-    """The checkpoint's names, under `layout`'s prefixes, mapped onto the
-    layout's."""
-    t = lambda leaf: layout.trunk + leaf
-    n = lambda leaf: t("layers.{l}." + leaf)
-    return [
-        (t("embed_tokens.weight"), "embed"),
-        (t("norm.weight"), "final_norm"),
-        (layout.lm_head, "lm_head"),
-        (n("input_layernorm.weight"), "layers.{l}.attn_norm"),
-        (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm"),
-        (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm"),
-        (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm"),
-        (n("self_attn.q_proj.weight"), "layers.{l}.q"),
-        (n("self_attn.k_proj.weight"), "layers.{l}.k"),
-        (n("self_attn.v_proj.weight"), "layers.{l}.v"),
-        (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
-        (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
-        (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
-        (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
-        (n("mlp.down_proj.weight"), "layers.{l}.down"),
-    ]
+LENSES = [
+    glimmer_lens("huggingface", "model.language_model.", "lm_head.weight"),
+    glimmer_lens("mlx_lm", "language_model.model.", "language_model.lm_head.weight"),
+]
 
 # The forward of Muse Glimmer: sandwich-normed gated attention over a sliding
 # window, every fourth layer over the whole context, then a SwiGLU MLP.
 
-WINDOWED = 0
-FULL = 1
-
 def forward(m, inputs):
-    d = m.head_dim
     windows = [m.window, None]
     positions = inputs.positions()
-
-    y = rmsnorm_no_scale(
-        ops.gather.embed(inputs.tokens(), m.embed, m.vocab),
-        m.hidden,
-        m.norm_eps,
-    )
+    y = rmsnorm_no_scale(m.embed(inputs.tokens()), m.hidden, m.norm_eps)
     routes = inputs.adapter_routes()
-
-    def block(l, w, y):
-        reading = FULL if w.full else WINDOWED
-        win = windows[reading]
-        normed = rmsnorm_plus_one(y, w.attn_norm, w.attn_norm_eps)
-        pages = inputs.kv(w.kv)
-
-        q, k, v = ops.linear.matmul(normed, w.q), ops.linear.matmul(normed, w.k), ops.linear.matmul(normed, w.v)
-        q = rmsnorm_no_scale(q, d, m.norm_eps)
-        k = rmsnorm_no_scale(k, d, m.norm_eps)
-        if not w.full:
-            q, k = ops.elemwise.rope(q, positions, d, m.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(w.kv), inputs.write_offset(w.kv))
-
-        # Each lane by its kind; a full layer's scores are read out.
-        a = ops.attn.attend(q, inputs, w.kv, m.q_heads, m.kv_heads, d, m.sm_scale, window = win, mask = True, scores = w.full)
-
-        gate = ops.linear.matmul(normed, w.gate)
-        o = ops.linear.matmul(ops.elemwise.gate_sigmoid_mul(a, gate), w.o_proj)
-        o = corrected(normed, o, w, routes)
-
-        y = ops.elemwise.residual_add(
-            rmsnorm_plus_one(o, w.post_attn_norm, w.post_attn_norm_eps),
-            y,
-        )
-        mlp_in = rmsnorm_plus_one(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
-        gate, up = ops.linear.matmul(mlp_in, w.mlp.gate), ops.linear.matmul(mlp_in, w.mlp.up)
-        act = ops.linear.glu(gate, gating.swiglu(), up = up)
-        f = ops.linear.matmul(act, w.down)
-        return ops.elemwise.residual_add(
-            rmsnorm_plus_one(f, w.post_ffw_norm, w.post_ffw_norm_eps),
-            y,
-        )
-
-    y = inputs.fold_layers(m.layers, y, block)
-    x = rmsnorm(y, m.final_norm, m.final_norm_eps) * m.output_multiplier
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
+    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, positions, windows, routes))
+    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.final_norm_eps) * m.output_multiplier, inputs.readout_rows())
     output("logits", ops.attn.logit_softcap(ops.linear.lm_head(x, m.lm_head), m.softcap))

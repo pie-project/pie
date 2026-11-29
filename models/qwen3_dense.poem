@@ -7,7 +7,6 @@
 # A u4g64 row also reads an AWQ or GPTQ int4 export (Qwen/Qwen3-8B-AWQ), its
 # codes moved as they are.
 
-load("//pie/codec.poem", "mapped")
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/blocks.poem", "attention", "swiglu")
 load("//lib/rope.poem", "yarn")
@@ -105,77 +104,71 @@ DIMS = {
 # it, modelopt's NVFP4), its tables and norms bf16.
 RELEASED = [dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4]
 
-def layout(id, deploy):
+def qwen3_layer(d, proj, kv):
+    hidden, hd = d.hidden, d.head_dim
+    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
+    lora_a, lora_b = banks(hidden)
+    s = struct(
+        attn_norm = weight([hidden]),
+        q = linear(hidden, q_width, proj),
+        k = linear(hidden, kv_width, proj),
+        v = linear(hidden, kv_width, proj),
+        o = linear(q_width, hidden, proj),
+        q_norm = weight([hd]),
+        k_norm = weight([hd]),
+        mlp_norm = weight([hidden]),
+        gate = linear(hidden, d.inter, proj),
+        up = linear(hidden, d.inter, proj),
+        down = linear(d.inter, hidden, proj),
+        kv = kv,
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, y, inputs, m, positions, scaling, routes):
+        x = rmsnorm(y, s.attn_norm, m.eps)
+        o = attention(x, inputs, m, s, positions, scaling = scaling, qk_norm = "head")
+        y = ops.elemwise.residual_add(corrected(x, o, s, routes), y)
+        x = rmsnorm(y, s.mlp_norm, m.eps)
+        return ops.elemwise.residual_add(swiglu(x, s), y)
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     if deploy.parts or (deploy.drafter != None and (id != "qwen3-8b" or deploy.drafter != "mtp")):
         fail("{} ships no drafter and no parts".format(id))
     proj = roles(deploy, "proj", exact = True).proj
     w = dtype.bf16 if proj in RELEASED else proj
     d = DIMS[id]
-    dense = compute(w)
     hidden, hd = d.hidden, d.head_dim
+    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
     # A layer's keys and values, two planes of its kv heads a token.
     kv = lambda: state([tokens, 2, d.kv_heads, hd], deploy.kv)
-
-    def layer(l):
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            attn_norm = weight([hidden]),
-            q = weight([d.q_heads * hd, hidden], proj),
-            k = weight([d.kv_heads * hd, hidden], proj),
-            v = weight([d.kv_heads * hd, hidden], proj),
-            o = weight([hidden, d.q_heads * hd], proj),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            gate = weight([d.inter, hidden], proj),
-            up = weight([d.inter, hidden], proj),
-            down = weight([hidden, d.inter], proj),
-            kv = kv(),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
 
     mtp = None
     if deploy.drafter == "mtp":
         mtp = struct(
-            depth = 4,
-            taps = [1, 17, 32],
-            embed = weight([d.vocab, hidden]),
-            fc = [weight([hidden, hidden], w) for _ in range(3)],
-            input_norm = weight([hidden]),
-            hidden_norm = weight([hidden]),
-            q_embed = weight([d.q_heads * hd, hidden], w),
-            q_hidden = weight([d.q_heads * hd, hidden], w),
-            k_embed = weight([d.kv_heads * hd, hidden], w),
-            k_hidden = weight([d.kv_heads * hd, hidden], w),
-            v_embed = weight([d.kv_heads * hd, hidden], w),
-            v_hidden = weight([d.kv_heads * hd, hidden], w),
-            o = weight([hidden, d.q_heads * hd], w),
-            mlp_norm = weight([hidden]),
-            gate = weight([d.inter, hidden], w),
-            up = weight([d.inter, hidden], w),
-            down = weight([hidden, d.inter], w),
-            norm = weight([hidden]),
-            head = weight([d.vocab, hidden]),
-            kv = kv(),
+            depth = 4, taps = [1, 17, 32],
+            embed = embed(d.vocab, hidden),
+            fc = [linear(hidden, hidden, w) for _ in range(3)],
+            input_norm = weight([hidden]), hidden_norm = weight([hidden]),
+            q_embed = linear(hidden, q_width, w), q_hidden = linear(hidden, q_width, w),
+            k_embed = linear(hidden, kv_width, w), k_hidden = linear(hidden, kv_width, w),
+            v_embed = linear(hidden, kv_width, w), v_hidden = linear(hidden, kv_width, w),
+            o = linear(q_width, hidden, w), mlp_norm = weight([hidden]),
+            gate = linear(hidden, d.inter, w), up = linear(hidden, d.inter, w),
+            down = linear(d.inter, hidden, w), norm = weight([hidden]),
+            head = linear(hidden, d.vocab), kv = kv(),
         )
 
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        inter = d.inter,
-        theta = d.theta,
-        eps = d.norm_eps,
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
+        head_dim = hd, inter = d.inter, theta = d.theta, eps = d.norm_eps,
         # Qwen3's native context, which YaRN stretches (its card: factor 4
         # over 32768 tokens).
         rope = yarn(deploy, 32768),
         sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = weight([d.vocab, hidden]),
-        head = None if d.tied else weight([d.vocab, hidden]),
-        layers = [layer(l) for l in range(d.layers)],
+        embed = embed(d.vocab, hidden),
+        head = None if d.tied else linear(hidden, d.vocab),
+        layers = [qwen3_layer(d, proj, kv()) for _ in range(d.layers)],
         final_norm = weight([hidden]),
         mtp = mtp,
         # A deployment drafting by itself keeps the rows a draft layer's
@@ -189,65 +182,50 @@ def layout(id, deploy):
 # a row: RedHatAI's *-FP8-dynamic) or as modelopt exports it in NVFP4;
 # recognized by its per-head q norm and checked against its config.
 
-def configured(m):
-    return [
-        config("hidden_size", m.hidden),
-        config("vocab_size", m.vocab),
-        config("num_attention_heads", m.q_heads),
-        config("num_key_value_heads", m.kv_heads),
-        config("head_dim", m.head_dim),
-        config("num_hidden_layers", len(m.layers)),
-        config("intermediate_size", m.inter),
-        config("rms_norm_eps", m.eps),
-        config("rope_theta", m.theta),
-    ]
+def read_mtp(reads, m):
+    if m.mtp == None:
+        return
+    mtp = m.mtp
+    reads.read(mtp.embed, "mtp.embed.weight")
+    for i in range(3):
+        reads.read(mtp.fc[i], "mtp.fc.{}.weight".format(i))
+    for k in ["input_norm", "hidden_norm", "q_embed", "q_hidden", "k_embed", "k_hidden",
+              "v_embed", "v_hidden", "o", "mlp_norm", "gate", "up", "down", "norm", "head"]:
+        reads.read(getattr(mtp, k), "mtp.{}.weight".format(k))
 
-def read_checkpoint(reads, m):
-    mapped(reads, m, TRANSFORMERS)
-    if m.mtp != None:
-        mtp = m.mtp
-        reads.read(mtp.embed, "mtp.embed.weight")
-        for i in range(3):
-            reads.read(mtp.fc[i], "mtp.fc.{}.weight".format(i))
-        reads.read(mtp.input_norm, "mtp.input_norm.weight")
-        reads.read(mtp.hidden_norm, "mtp.hidden_norm.weight")
-        reads.read(mtp.q_embed, "mtp.q_embed.weight")
-        reads.read(mtp.q_hidden, "mtp.q_hidden.weight")
-        reads.read(mtp.k_embed, "mtp.k_embed.weight")
-        reads.read(mtp.k_hidden, "mtp.k_hidden.weight")
-        reads.read(mtp.v_embed, "mtp.v_embed.weight")
-        reads.read(mtp.v_hidden, "mtp.v_hidden.weight")
-        reads.read(mtp.o, "mtp.o.weight")
-        reads.read(mtp.mlp_norm, "mtp.mlp_norm.weight")
-        reads.read(mtp.gate, "mtp.gate.weight")
-        reads.read(mtp.up, "mtp.up.weight")
-        reads.read(mtp.down, "mtp.down.weight")
-        reads.read(mtp.norm, "mtp.norm.weight")
-        reads.read(mtp.head, "mtp.head.weight")
-
-def formats(m):
-    return [format(
+LENSES = [
+    lens(
         "transformers",
         recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_norm.weight") and not has("model.layers.0.mlp.experts.0.down_proj.weight"),
-        read = lambda reads: read_checkpoint(reads, m),
-        states = configured(m),
-    )]
-
-TRANSFORMERS = [
-    ("model.embed_tokens.weight", "embed"),
-    ("model.norm.weight", "final_norm"),
-    ("lm_head.weight", "head"),
-    ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-    ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-    ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-    ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-    ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-    ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-    ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
-    ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
-    ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.gate"),
-    ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.up"),
-    ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.down"),
+        states = {
+            "hidden_size": "hidden",
+            "vocab_size": "vocab",
+            "num_attention_heads": "q_heads",
+            "num_key_value_heads": "kv_heads",
+            "head_dim": "head_dim",
+            "num_hidden_layers": "len(layers)",
+            "intermediate_size": "inter",
+            "rms_norm_eps": "eps",
+            "rope_theta": "theta",
+        },
+        map = [
+            ("model.embed_tokens.weight", "embed"),
+            ("model.norm.weight", "final_norm"),
+            ("lm_head.weight", "head"),
+            ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
+            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
+            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
+            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
+            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
+            ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
+            ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.gate"),
+            ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.up"),
+            ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.down"),
+        ],
+        extra = read_mtp,
+    ),
 ]
 
 # The forward of Qwen 3 (dense): pre-norm layers of full attention, its q and
@@ -258,29 +236,22 @@ TRANSFORMERS = [
 def tap(mtp, layer, y, fused):
     if mtp == None or layer not in mtp.taps:
         return fused
-    part = ops.linear.matmul(y.on(fact.drafts()), mtp.fc[mtp.taps.index(layer)])
-    if fused == None:
-        return part
-    return ops.elemwise.residual_add(part, fused)
+    part = mtp.fc[mtp.taps.index(layer)](y.on(fact.drafts()))
+    return part if fused == None else ops.elemwise.residual_add(part, fused)
 
 def forward(m, inputs):
     positions = inputs.positions()
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     routes = inputs.adapter_routes()
     scaling = rope_scaling(m.rope)
 
-    def block(l, w, carried):
+    def block(l, layer, carried):
         y, fused = carried
-        x = rmsnorm(y, w.attn_norm, m.eps)
-        o = attention(x, inputs, m, w, positions, scaling = scaling, qk_norm = "head")
-        y = ops.elemwise.residual_add(corrected(x, o, w, routes), y)
-        x = rmsnorm(y, w.mlp_norm, m.eps)
-        y = ops.elemwise.residual_add(swiglu(x, w), y)
+        y = layer(y, inputs, m, positions, scaling, routes)
         return (y, tap(m.mtp, l, y, fused))
 
     y, fused = inputs.fold_layers(m.layers, (y, None), block)
-    x = rmsnorm(y, m.final_norm, m.eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
+    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.eps), inputs.readout_rows())
     logits = ops.linear.lm_head(x, m.embed if m.head == None else m.head)
     if m.mtp != None:
         draft(m, inputs, fused, logits, scaling)
@@ -299,21 +270,17 @@ def draft(m, inputs, fused, logits, scaling):
     input_mtp = inputs.on(fact.drafts())
     plan_mtp = ops.attn.plan_prefill(input_mtp, m.q_heads, m.kv_heads, m.head_dim, None)
     dpos = inputs.positions().on(fact.drafts())
-    dlogits = logits.on(fact.drafts())
-
-    token = ops.sampling.argmax([dlogits])
-    e = ops.gather.embed(token, mtp.embed, m.vocab)
-    e = rmsnorm(e, mtp.input_norm, m.eps)
+    token = ops.sampling.argmax([logits.on(fact.drafts())])
+    e = rmsnorm(mtp.embed(token), mtp.input_norm, m.eps)
     h = rmsnorm(fused, mtp.hidden_norm, m.eps)
-    q = ops.elemwise.residual_add(ops.linear.matmul(e, mtp.q_embed), ops.linear.matmul(h, mtp.q_hidden))
-    k = ops.elemwise.residual_add(ops.linear.matmul(e, mtp.k_embed), ops.linear.matmul(h, mtp.k_hidden))
-    v = ops.elemwise.residual_add(ops.linear.matmul(e, mtp.v_embed), ops.linear.matmul(h, mtp.v_hidden))
+    q = ops.elemwise.residual_add(mtp.q_embed(e), mtp.q_hidden(h))
+    k = ops.elemwise.residual_add(mtp.k_embed(e), mtp.k_hidden(h))
+    v = ops.elemwise.residual_add(mtp.v_embed(e), mtp.v_hidden(h))
     q, k = ops.elemwise.rope(q, dpos, m.head_dim, m.theta, rotary.full(), k = k, scaling = scaling)
     ops.attn.kv_append(k, v, mtp.kv)
     o = ops.attn.prefill(q, plan_mtp, mtp.kv, None, m.head_dim, m.kv_heads, m.sm_scale)
-    r1 = ops.elemwise.residual_add(ops.linear.matmul(o, mtp.o), fused)
-    mlp_in = rmsnorm(r1, mtp.mlp_norm, m.eps)
-    r2 = ops.elemwise.residual_add(swiglu(mlp_in, mtp), r1)
+    r1 = ops.elemwise.residual_add(mtp.o(o), fused)
+    r2 = ops.elemwise.residual_add(swiglu(rmsnorm(r1, mtp.mlp_norm, m.eps), mtp), r1)
     normed = rmsnorm(r2, mtp.norm, m.eps)
     proposal = ops.linear.lm_head(ops.gather.gather_rows(normed, input_mtp.readout_rows()), mtp.head)
     output("mtp.logits", proposal)

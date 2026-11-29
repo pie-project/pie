@@ -29,11 +29,15 @@ DEPLOYMENTS = [
 # 3072 codes, each of the predictor's fifteen 2048-code books, then a zero
 # row a seed row embeds as.
 
-def linear(out, in_, banks, bias = True):
-    return struct(
-        w = weight([out, in_], banks),
+def affine(in_, out, banks, bias = True):
+    s = struct(
+        w = linear(in_, out, banks),
         bias = weight([out]) if bias else None,
     )
+    def forward(s, x):
+        y = s.w(x)
+        return y if s.bias == None else ops.elemwise.add_bias(s.bias, y)
+    return module(s, forward)
 
 TALKER = struct(hidden = 1024, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 3072, theta = 1000000.0, eps = 1e-6, layers = 28)
 PREDICTOR = struct(hidden = 1024, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 3072, theta = 1000000.0, eps = 1e-6, layers = 5)
@@ -66,27 +70,41 @@ CODES = struct(talker = 3072, books = 15, book = 2048)
 # is even, as a bf16 row lands in whole words on Vulkan.
 HEADS = 16
 
+def stack_layer(c, banks):
+    hidden, hd, inter = c.hidden, c.head_dim, c.inter
+    s = struct(
+        attn_norm = weight([hidden]),
+        q = linear(hidden, c.q_heads * hd, banks),
+        k = linear(hidden, c.kv_heads * hd, banks),
+        v = linear(hidden, c.kv_heads * hd, banks),
+        o = linear(c.q_heads * hd, hidden, banks),
+        q_norm = weight([hd]),
+        k_norm = weight([hd]),
+        mlp_norm = weight([hidden]),
+        gate = linear(hidden, inter, banks),
+        up = linear(hidden, inter, banks),
+        down = linear(inter, hidden, banks),
+        kv = state([tokens, 2, c.kv_heads, hd], dtype.bf16),
+    )
+    def layer_fwd(s, y, arm, st, positions):
+        hd = st.head_dim
+        x = rmsnorm(y, s.attn_norm, st.eps)
+        q = rmsnorm_per_head(s.q(x), s.q_norm, hd, st.eps)
+        k = rmsnorm_per_head(s.k(x), s.k_norm, hd, st.eps)
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, st.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.attend(q, arm, s.kv, st.q_heads, st.kv_heads, hd, st.sm_scale)
+        y = ops.elemwise.residual_add(s.o(o), y)
+        x = rmsnorm(y, s.mlp_norm, st.eps)
+        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return ops.elemwise.residual_add(f, y)
+    return module(s, layer_fwd)
+
 def stack(c, banks):
     """A dense Qwen3 stack of config `c`: pre-norm attention with q and k normed per head, a SwiGLU MLP, and the
     stack's final norm."""
     hidden, hd, inter = c.hidden, c.head_dim, c.inter
-
-    def layer(l):
-        return struct(
-            attn_norm = weight([hidden]),
-            q = weight([c.q_heads * hd, hidden], banks),
-            k = weight([c.kv_heads * hd, hidden], banks),
-            v = weight([c.kv_heads * hd, hidden], banks),
-            o = weight([hidden, c.q_heads * hd], banks),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            gate = weight([inter, hidden], banks),
-            up = weight([inter, hidden], banks),
-            down = weight([hidden, inter], banks),
-            kv = state([tokens, 2, c.kv_heads, hd], dtype.bf16),
-        )
-
     return struct(
         hidden = hidden,
         q_heads = c.q_heads,
@@ -96,7 +114,7 @@ def stack(c, banks):
         theta = c.theta,
         eps = c.eps,
         sm_scale = f32(1.0 / f32(sqrt(hd))),
-        layers = [layer(l) for l in range(c.layers)],
+        layers = [stack_layer(c, banks) for _ in range(c.layers)],
         norm = weight([hidden]),
     )
 
@@ -108,81 +126,116 @@ def causal_conv(c_out, c_in, taps, depthwise = False):
     )
 
 def snake(c):
-    return struct(alpha = weight([c], dtype.f32), beta = weight([c], dtype.f32))
+    s = struct(alpha = weight([c], dtype.f32), beta = weight([c], dtype.f32))
+    return module(s, lambda s, x: ops.elemwise.snake(x, s.alpha, s.beta))
+
+def codec_layer(c, dense):
+    hd = c.head_dim
+    s = struct(
+        attn_norm = weight([c.hidden], dense),
+        q = linear(c.hidden, c.heads * hd, dense),
+        k = linear(c.hidden, c.heads * hd, dense),
+        v = linear(c.hidden, c.heads * hd, dense),
+        o = linear(c.heads * hd, c.hidden, dense),
+        mlp_norm = weight([c.hidden], dense),
+        gate = linear(c.hidden, c.inter, dense),
+        up = linear(c.hidden, c.inter, dense),
+        down = linear(c.inter, c.hidden, dense),
+        kv = state([tokens, 2, c.heads, hd], dense),
+    )
+    def layer_fwd(s, y, arm, d, positions):
+        hd = d.head_dim
+        x = rmsnorm(y, s.attn_norm, d.eps)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.attend(q, arm, s.kv, d.heads, d.heads, hd, d.sm_scale, window = d.window)
+        y = ops.elemwise.residual_add(s.o(o), y)
+        x = rmsnorm(y, s.mlp_norm, d.eps)
+        f = s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+        return ops.elemwise.residual_add(f, y)
+    return module(s, layer_fwd)
+
+def codec_upsampler(c, u, dense):
+    s = struct(
+        r = c.up[u],
+        w = linear(c.pre, c.up[u] * c.pre, dense),
+        bias = weight([c.up[u] * c.pre], dense),
+        dw = causal_conv(c.pre, c.pre, 7, depthwise = True),
+        norm = weight([c.pre], dense),
+        norm_bias = weight([c.pre], dense),
+        fc1 = linear(c.pre, 4 * c.pre, dense),
+        fc1_bias = weight([4 * c.pre], dense),
+        fc2 = linear(4 * c.pre, c.pre, dense),
+        # The bias negated, which the layer scale standardizes against.
+        fc2_bias = weight([c.pre], dense),
+        gamma = weight([c.pre], dense),
+    )
+    def forward(s, x, grid):
+        x = ops.elemwise.add_bias(s.bias, s.w(x))
+        x, grid = ops.conv.pixel_shuffle(x, grid, [s.r, 1, 1])
+        h = run_causal_conv(x, grid, s.dw, 7, depthwise = True)
+        h = ops.elemwise.layernorm(h, s.norm, s.norm_bias, 1e-6)
+        h = ops.elemwise.add_bias(s.fc1_bias, s.fc1(h))
+        h = ops.elemwise.gelu(h, False)
+        h = ops.elemwise.standardize(s.fc2(h), s.fc2_bias, s.gamma)
+        return (ops.elemwise.add(x, h), grid)
+    return module(s, forward)
+
+def codec_block(c, i, dense):
+    c_in = c.width // [1, 2, 4, 8][i]
+    c_out = c_in // 2
+    r = c.rates[i]
+    s = struct(
+        r = r,
+        snake = snake(c_in),
+        up = causal_conv(r * c_out, c_in, 2),
+        units = [
+            struct(
+                dilation = d,
+                snake1 = snake(c_out),
+                conv1 = causal_conv(c_out, c_out, 7),
+                snake2 = snake(c_out),
+                conv2 = linear(c_out, c_out, dense),
+                conv2_bias = weight([c_out], dense),
+            )
+            for d in [1, 3, 9]
+        ],
+    )
+    def forward(s, x, grid):
+        x = s.snake(x)
+        x = run_causal_conv(x, grid, s.up, 2)
+        x, grid = ops.conv.pixel_shuffle(x, grid, [s.r, 1, 1])
+        for unit in s.units:
+            h = unit.snake1(ops.elemwise.copy(x))
+            h = run_causal_conv(h, grid, unit.conv1, 7, dilation = unit.dilation)
+            h = unit.snake2(h)
+            h = ops.elemwise.add_bias(unit.conv2_bias, unit.conv2(h))
+            x = ops.elemwise.add(x, h)
+        return (x, grid)
+    return module(s, forward)
 
 def codec_decoder():
     c = CODEC
     dense = dtype.bf16
     hd = c.head_dim
-
-    def layer(l):
-        return struct(
-            attn_norm = weight([c.hidden], dense),
-            q = weight([c.heads * hd, c.hidden], dense),
-            k = weight([c.heads * hd, c.hidden], dense),
-            v = weight([c.heads * hd, c.hidden], dense),
-            o = weight([c.hidden, c.heads * hd], dense),
-            mlp_norm = weight([c.hidden], dense),
-            gate = weight([c.inter, c.hidden], dense),
-            up = weight([c.inter, c.hidden], dense),
-            down = weight([c.hidden, c.inter], dense),
-            kv = state([tokens, 2, c.heads, hd], dense),
-        )
-
-    def upsampler(u):
-        return struct(
-            r = c.up[u],
-            w = weight([c.up[u] * c.pre, c.pre], dense),
-            bias = weight([c.up[u] * c.pre], dense),
-            dw = causal_conv(c.pre, c.pre, 7, depthwise = True),
-            norm = weight([c.pre], dense),
-            norm_bias = weight([c.pre], dense),
-            fc1 = weight([4 * c.pre, c.pre], dense),
-            fc1_bias = weight([4 * c.pre], dense),
-            fc2 = weight([c.pre, 4 * c.pre], dense),
-            # The bias negated, which the layer scale standardizes against.
-            fc2_bias = weight([c.pre], dense),
-            gamma = weight([c.pre], dense),
-        )
-
-    def block(i):
-        c_in = c.width // [1, 2, 4, 8][i]
-        c_out = c_in // 2
-        r = c.rates[i]
-        return struct(
-            r = r,
-            snake = snake(c_in),
-            up = causal_conv(r * c_out, c_in, 2),
-            units = [
-                struct(
-                    dilation = d,
-                    snake1 = snake(c_out),
-                    conv1 = causal_conv(c_out, c_out, 7),
-                    snake2 = snake(c_out),
-                    conv2 = weight([c_out, c_out], dense),
-                    conv2_bias = weight([c_out], dense),
-                )
-                for d in [1, 3, 9]
-            ],
-        )
-
     last = c.width // 16
     return struct(
         books = c.books,
         book = c.book,
-        codes = weight([c.books * c.book, c.dim], dense),
-        project = weight([2 * c.latent, c.dim], dense),
-        pre = weight([c.pre, 3 * c.latent], dense),
+        codes = embed(c.books * c.book, c.dim, dense),
+        project = linear(c.dim, 2 * c.latent, dense),
+        pre = linear(3 * c.latent, c.pre, dense),
         pre_bias = weight([c.pre], dense),
-        input = weight([c.hidden, c.pre], dense),
+        input = linear(c.pre, c.hidden, dense),
         input_bias = weight([c.hidden], dense),
-        layers = [layer(l) for l in range(c.layers)],
+        layers = [codec_layer(c, dense) for _ in range(c.layers)],
         norm = weight([c.hidden], dense),
-        output = weight([c.pre, c.hidden], dense),
+        output = linear(c.hidden, c.pre, dense),
         output_bias = weight([c.pre], dense),
-        upsamplers = [upsampler(u) for u in range(len(c.up))],
+        upsamplers = [codec_upsampler(c, u, dense) for u in range(len(c.up))],
         first = causal_conv(c.width, c.pre, 7),
-        blocks = [block(i) for i in range(len(c.rates))],
+        blocks = [codec_block(c, i, dense) for i in range(len(c.rates))],
         snake = snake(last),
         # The audio and a zero channel beside it: a bf16 row lands in whole
         # words on Vulkan.
@@ -214,24 +267,24 @@ def route(codes):
         values += [1.0 if j == b else 0.0 for j in range(HEADS)]
     return values
 
-def layout(id, deploy):
+def declare(id, deploy):
     w = roles(deploy, "talker", "predictor")
     banks, per_book = w.talker, w.predictor
     codes = CODES.talker + CODES.books * CODES.book + 1
     return struct(
         text_vocab = TEXT.vocab,
-        text_embed = weight([TEXT.vocab, TEXT.width], banks),
-        text_fc1 = linear(TEXT.width, TEXT.width, banks),
-        text_fc2 = linear(TALKER.hidden, TEXT.width, banks),
+        text_embed = embed(TEXT.vocab, TEXT.width, banks),
+        text_fc1 = affine(TEXT.width, TEXT.width, banks),
+        text_fc2 = affine(TEXT.width, TALKER.hidden, banks),
         codes = codes,
         talker_codes = CODES.talker,
         book = CODES.book,
         # Dense: the talker sums a frame's codes off it by their weights.
-        codec_embed = weight([codes, TALKER.hidden]),
+        codec_embed = embed(codes, TALKER.hidden),
         talker = stack(TALKER, banks),
         predictor = stack(PREDICTOR, per_book),
-        talker_head = weight([CODES.talker, TALKER.hidden]),
-        books_head = weight([HEADS, CODES.book, PREDICTOR.hidden], per_book),
+        talker_head = linear(TALKER.hidden, CODES.talker),
+        books_head = expert_bank(HEADS, CODES.book, PREDICTOR.hidden, per_book),
         route = weight([codes, HEADS], values = route(codes)),
         codec = codec_decoder(),
     )
@@ -273,14 +326,7 @@ def under(prefix, rows):
         out.append((names, path))
     return out
 
-def formats(m):
-    return [format(
-        "transformers",
-        recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight"),
-        read = lambda reads: read(m, reads),
-    )]
-
-def read(m, reads):
+def read(reads, m):
     reads.read(m.text_embed, "talker.model.text_embedding.weight")
     read_linear(reads, m.text_fc1, "talker.text_projection.linear_fc1")
     read_linear(reads, m.text_fc2, "talker.text_projection.linear_fc2")
@@ -297,6 +343,14 @@ def read(m, reads):
     mapped(reads, m.talker, under("talker.model.", STACK))
     mapped(reads, m.predictor, under("talker.code_predictor.model.", STACK))
     read_codec(reads, m.codec)
+
+LENSES = [
+    lens(
+        "transformers",
+        recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight"),
+        extra = read,
+    ),
+]
 
 def read_causal_conv(reads, c, stem, shape):
     reads.read_expr(c.w, as_plane(stem + ".weight", shape))
@@ -419,12 +473,6 @@ def read_codec(reads, d):
 # The forward of Qwen3-TTS: the talker, the code predictor, the codec's
 # quantizer, prenet and decoder, each its own reading.
 
-def run_linear(w, x):
-    y = ops.linear.matmul(x, w.w)
-    if w.bias == None:
-        return y
-    return ops.elemwise.add_bias(w.bias, y)
-
 def forward(m, inputs):
     switch("reading", ["talker", "predictor", "codec.quantize", "codec.prenet", "codec.decode"])
     reading = lambda name: inputs.on(switch_is("reading", name))
@@ -437,24 +485,8 @@ def forward(m, inputs):
 def run_stack(arm, s, y):
     """`y` through the dense Qwen3 stack `s`, attending over `arm`'s KV, then
     its final norm."""
-    hd = s.head_dim
     positions = arm.positions()
-
-    def layer(l, w, y):
-        x = rmsnorm(y, w.attn_norm, s.eps)
-        q = rmsnorm_per_head(ops.linear.matmul(x, w.q), w.q_norm, hd, s.eps)
-        k = rmsnorm_per_head(ops.linear.matmul(x, w.k), w.k_norm, hd, s.eps)
-        v = ops.linear.matmul(x, w.v)
-        q, k = ops.elemwise.rope(q, positions, hd, s.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
-        o = ops.attn.attend(q, arm, w.kv, s.q_heads, s.kv_heads, hd, s.sm_scale)
-        y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = rmsnorm(y, w.mlp_norm, s.eps)
-        gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
-        f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
-        return ops.elemwise.residual_add(f, y)
-
-    y = arm.fold_layers(s.layers, y, layer)
+    y = arm.fold_layers(s.layers, y, lambda l, layer, y: layer(y, arm, s, positions))
     return rmsnorm(y, s.norm, s.eps)
 
 def talk(arm, m):
@@ -462,14 +494,14 @@ def talk(arm, m):
     codes it states summed off the codec table by their weights; read out as
     the first codebook's logits beside the normed hidden itself."""
     t = m.talker
-    text = ops.gather.embed(arm.tokens(), m.text_embed, m.text_vocab)
-    text = run_linear(m.text_fc2, ops.elemwise.silu(run_linear(m.text_fc1, text)))
+    text = m.text_embed(arm.tokens())
+    text = m.text_fc2(ops.elemwise.silu(m.text_fc1(text)))
     codes = arm.input("codes", dtype.i32, "row", CODEC.books)
     weights = arm.input("code_weights", dtype.f32, "row", CODEC.books)
     y = ops.elemwise.add(text, ops.gather.embed_weighted(codes, weights, m.codec_embed, m.codes))
     y = run_stack(arm, t, y)
     y = ops.gather.gather_rows(y, arm.readout_rows())
-    said = ops.gather.concat_cols([ops.linear.matmul(y, m.talker_head), y])
+    said = ops.gather.concat_cols([m.talker_head(y), y])
     output("hidden", said)
     return said
 
@@ -478,7 +510,7 @@ def predict(arm, m):
     the table's zero row, then a code a row, each read out by the next
     book's head."""
     p = m.predictor
-    y = ops.gather.embed(arm.tokens(), m.codec_embed, m.codes)
+    y = m.codec_embed(arm.tokens())
     y = ops.elemwise.add(y, arm.input("seed", dtype.bf16, "row", p.hidden))
     route = ops.gather.embed(arm.tokens(), m.route, m.codes)
     y = run_stack(arm, p, y)
@@ -492,8 +524,7 @@ def quantize(arm, d):
     """Each code's row of its book, projected both ways: the first book's
     projection, then the other books'. A frame's latent is its first code's
     first half plus the sum of the other codes' second halves."""
-    y = ops.gather.embed(arm.tokens(), d.codes, d.books * d.book)
-    y = ops.linear.matmul(y, d.project)
+    y = d.project(d.codes(arm.tokens()))
     y = ops.gather.gather_rows(y, arm.readout_rows())
     output("hidden", y)
     return y
@@ -501,28 +532,12 @@ def quantize(arm, d):
 def prenet(arm, d):
     """A frame a row, each beside the two before it (the causal conv's
     taps), through the input projection and the sliding window transformer."""
-    hd = d.head_dim
     positions = arm.positions()
-    y = ops.elemwise.add_bias(d.pre_bias, ops.linear.matmul(arm.input("taps", dtype.bf16, "row", 3 * d.latent), d.pre))
-    y = ops.elemwise.add_bias(d.input_bias, ops.linear.matmul(y, d.input))
-
-    def layer(l, w, y):
-        x = rmsnorm(y, w.attn_norm, d.eps)
-        q = ops.linear.matmul(x, w.q)
-        k = ops.linear.matmul(x, w.k)
-        v = ops.linear.matmul(x, w.v)
-        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(w.kv), arm.write_page(w.kv), arm.write_offset(w.kv))
-        o = ops.attn.attend(q, arm, w.kv, d.heads, d.heads, hd, d.sm_scale, window = d.window)
-        y = ops.elemwise.residual_add(ops.linear.matmul(o, w.o), y)
-        x = rmsnorm(y, w.mlp_norm, d.eps)
-        gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
-        f = ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
-        return ops.elemwise.residual_add(f, y)
-
-    y = arm.fold_layers(d.layers, y, layer)
+    y = ops.elemwise.add_bias(d.pre_bias, d.pre(arm.input("taps", dtype.bf16, "row", 3 * d.latent)))
+    y = ops.elemwise.add_bias(d.input_bias, d.input(y))
+    y = arm.fold_layers(d.layers, y, lambda l, layer, y: layer(y, arm, d, positions))
     y = rmsnorm(y, d.norm, d.eps)
-    y = ops.elemwise.add_bias(d.output_bias, ops.linear.matmul(y, d.output))
+    y = ops.elemwise.add_bias(d.output_bias, d.output(y))
     y = ops.gather.gather_rows(y, arm.readout_rows())
     output("hidden", y)
     return y
@@ -531,9 +546,6 @@ def run_causal_conv(x, grid, c, taps, dilation = 1, depthwise = False):
     shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", dilation = dilation, depthwise = depthwise)
     return ops.conv.conv3d(x, grid, c.w, c.bias, shape, None)[0]
 
-def run_snake(x, s):
-    return ops.elemwise.snake(x, s.alpha, s.beta)
-
 def decode(arm, d):
     """A clip of the transformer's frames, time along its frames, up to
     24 kHz: each transposed conv a causal conv into the rate's phases, then
@@ -541,26 +553,11 @@ def decode(arm, d):
     grid = arm.grid()
     x = arm.input("frames", dtype.bf16, "voxel", d.width)
     for u in d.upsamplers:
-        x = ops.elemwise.add_bias(u.bias, ops.linear.matmul(x, u.w))
-        x, grid = ops.conv.pixel_shuffle(x, grid, [u.r, 1, 1])
-        h = run_causal_conv(x, grid, u.dw, 7, depthwise = True)
-        h = ops.elemwise.layernorm(h, u.norm, u.norm_bias, 1e-6)
-        h = ops.elemwise.add_bias(u.fc1_bias, ops.linear.matmul(h, u.fc1))
-        h = ops.elemwise.gelu(h, False)
-        h = ops.elemwise.standardize(ops.linear.matmul(h, u.fc2), u.fc2_bias, u.gamma)
-        x = ops.elemwise.add(x, h)
+        x, grid = u(x, grid)
     x = run_causal_conv(x, grid, d.first, 7)
     for b in d.blocks:
-        x = run_snake(x, b.snake)
-        x = run_causal_conv(x, grid, b.up, 2)
-        x, grid = ops.conv.pixel_shuffle(x, grid, [b.r, 1, 1])
-        for unit in b.units:
-            h = run_snake(ops.elemwise.copy(x), unit.snake1)
-            h = run_causal_conv(h, grid, unit.conv1, 7, dilation = unit.dilation)
-            h = run_snake(h, unit.snake2)
-            h = ops.elemwise.add_bias(unit.conv2_bias, ops.linear.matmul(h, unit.conv2))
-            x = ops.elemwise.add(x, h)
-    x = run_snake(x, d.snake)
+        x, grid = b(x, grid)
+    x = d.snake(x)
     x = run_causal_conv(x, grid, d.last, 7)
     output("audio", x, grid = grid)
     return x

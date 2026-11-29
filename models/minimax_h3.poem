@@ -3,7 +3,7 @@
 # carries no text encoder.
 
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "linear", "reordered", "run_linear")
+load("//lib/dit.poem", "adaln_order", "attend", "biased", "chunks", "reordered", "run_linear", dit_linear = "linear")
 load("//lib/qwen3_encoder.poem", "encoder", "qwen3_encode", "te_read")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_per_head")
 
@@ -86,33 +86,48 @@ DIMS = {
 def attn(d, banks):
     inner = d.heads * d.head_dim
     return struct(
-        qkv = weight([3 * inner, d.dim], banks),
+        qkv = linear(d.dim, 3 * inner, banks),
         q_norm = weight([d.head_dim]),
         k_norm = weight([d.head_dim]),
-        out = weight([d.dim, inner], banks),
+        out = linear(inner, d.dim, banks),
     )
 
-def mlp(prefix, d, banks):
+def mlp(d, banks):
     return struct(
-        fc1 = weight([2 * d.inter, d.dim], banks),
-        fc2 = weight([d.dim, d.inter], banks),
+        fc1 = linear(d.dim, 2 * d.inter, banks),
+        fc2 = linear(d.inter, d.dim, banks),
     )
 
-def block(prefix, d, banks, modulated):
+def refine_fwd(b, x, m, geom):
+    h = rmsnorm(x, b.norm1, NORM_EPS)
+    x = ops.elemwise.residual_add(run_attention(h, b.attn, m, geom, None), x)
+    h = rmsnorm(x, b.norm2, NORM_EPS)
+    return ops.elemwise.residual_add(run_mlp(h, b.mlp, m.dims), x)
+
+def denoise_fwd(b, x, m, sides, lanes, joint, positions):
+    d = m.dims
+    mods = merge([run_linear(b.adaln[MODALITY[s.stream]], s.stemb) for s in sides])
+    attn_ss, attn_gate, mlp_ss, mlp_gate = chunks(mods, [2 * d.dim, d.dim, 2 * d.dim, d.dim])
+    h = ops.elemwise.modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
+    x = ops.elemwise.gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
+    h = ops.elemwise.modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
+    return ops.elemwise.gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
+
+def block(d, banks, modulated):
     """A refiner block, or (`modulated`) a denoiser block with an adaLN
     projection per modality."""
-    return struct(
+    return module(struct(
         norm1 = weight([d.dim]),
         norm2 = weight([d.dim]),
         attn = attn(d, banks),
-        mlp = mlp(prefix + ".mlp", d, banks),
+        mlp = mlp(d, banks),
         adaln = [
-            linear(ADALN_SLICES * d.dim, d.t_dim, banks)
-            for m in range(MODALITIES)
+            dit_linear(ADALN_SLICES * d.dim, d.t_dim, banks)
+            for _ in range(MODALITIES)
         ] if modulated else None,
-    )
+    ), denoise_fwd if modulated else refine_fwd)
 
-def layout(id, deploy):
+def declare(id, deploy):
     banks = roles(deploy, "banks", exact = True).banks
     d = DIMS[id]
     rotary = 6 * d.rope_freqs
@@ -129,18 +144,18 @@ def layout(id, deploy):
         video_features = VIDEO_FEATURES,
         audio_channels = AUDIO_CHANNELS,
         dit = struct(
-            video_patch = linear(dim, VIDEO_FEATURES, banks),
-            audio_patch = linear(dim, AUDIO_CHANNELS, banks),
-            condition = linear(dim, d.text_dim, banks),
-            t_in = linear(d.t_hidden, d.t_freq, banks),
-            t_out = linear(d.t_dim, d.t_hidden, banks),
-            refine = [block("dit.refine.{}".format(i), d, banks, False) for i in range(d.refiners)],
+            video_patch = dit_linear(dim, VIDEO_FEATURES, banks),
+            audio_patch = dit_linear(dim, AUDIO_CHANNELS, banks),
+            condition = dit_linear(dim, d.text_dim, banks),
+            t_in = dit_linear(d.t_hidden, d.t_freq, banks),
+            t_out = dit_linear(d.t_dim, d.t_hidden, banks),
+            refine = [block(d, banks, False) for _ in range(d.refiners)],
             refine_norm = weight([dim]),
-            blocks = [block("dit.block.{}".format(i), d, banks, True) for i in range(d.blocks)],
+            blocks = [block(d, banks, True) for _ in range(d.blocks)],
             final_norm = weight([dim]),
-            final_adaln = linear(FINAL_SLICES * dim, d.t_dim, banks),
-            video_out = linear(VIDEO_FEATURES, dim, banks),
-            audio_out = linear(AUDIO_CHANNELS, dim, banks),
+            final_adaln = dit_linear(FINAL_SLICES * dim, d.t_dim, banks),
+            video_out = dit_linear(VIDEO_FEATURES, dim, banks),
+            audio_out = dit_linear(AUDIO_CHANNELS, dim, banks),
         ),
         te = encoder(TE, TE_LAYERS, banks, deploy.kv) if id == "minimax-h3-fl2va" else None,
         rope = struct(
@@ -185,17 +200,17 @@ def generative(m):
 PIPELINE = "a MiniMax H3 partition (`dit.`/`te.` prefixes)"
 BARE = "a bare transformer state_dict"
 
-def formats(m):
-    out = [format(
+def lenses(m):
+    out = [lens(
         PIPELINE,
         recognizes = lambda checkpoint: has_prefix("dit."),
-        read = lambda reads: read(m, reads, "dit."),
+        extra = lambda reads, m: read(reads, m, "dit."),
     )]
     if m.te == None:
-        out.append(format(
+        out.append(lens(
             BARE,
             recognizes = lambda checkpoint: not has_prefix("dit."),
-            read = lambda reads: read(m, reads, ""),
+            extra = lambda reads, m: read(reads, m, ""),
         ))
     return out
 
@@ -230,7 +245,7 @@ def read_block(reads, m, b, stem):
     reads.read(b.mlp.fc1, stem + ".mlp.fc1.weight")
     reads.read(b.mlp.fc2, stem + ".mlp.fc2.weight")
 
-def read(m, reads, prefix):
+def read(reads, m, prefix):
     d = m.dims
     dit = m.dit
     at = lambda tail: prefix + tail
@@ -294,27 +309,20 @@ def run_attention(x, a, m, g, positions):
             return x
         return ops.elemwise.rope_axes(x, positions, m.rope_dims, [ROPE_THETA] * 4, "neox", m.rotary_dim, hd)
 
-    q, k, v = ops.gather.split_qkv(ops.linear.matmul(x, a.qkv), inner, inner)
+    q, k, v = ops.gather.split_qkv(a.qkv(x), inner, inner)
     q = norm(q, a.q_norm)
     k = norm(k, a.k_norm)
     o = attend(q, k, v, g, g, hd, m.sm_scale, g.mask)
-    return ops.linear.matmul(o, a.out)
+    return a.out(o)
 
 def run_mlp(x, f, d):
-    return ops.linear.matmul(ops.linear.glu(ops.linear.matmul(x, f.fc1), gating.swiglu(), d.inter), f.fc2)
+    return f.fc2(ops.linear.glu(f.fc1(x), gating.swiglu(), d.inter))
 
 def refine(arm, m):
     d = m.dims
     x = run_linear(m.dit.condition, arm.input("context", dtype.bf16, "row", d.text_dim))
     geom = struct(perm = arm.row_permutation(), csr = arm.lane_indptr(), mask = unmasked())
-
-    def block(l, b, x):
-        h = rmsnorm(x, b.norm1, NORM_EPS)
-        x = ops.elemwise.residual_add(run_attention(h, b.attn, m, geom, None), x)
-        h = rmsnorm(x, b.norm2, NORM_EPS)
-        return ops.elemwise.residual_add(run_mlp(h, b.mlp, d), x)
-
-    return rmsnorm(arm.fold_layers(m.dit.refine, x, block), m.dit.refine_norm, NORM_EPS)
+    return rmsnorm(arm.fold_layers(m.dit.refine, x, lambda l, b, x: b(x, m, geom)), m.dit.refine_norm, NORM_EPS)
 
 def column(v, slot, total):
     tail = v if slot == 0 else ops.gather.split_rows(v, slot)[1]
@@ -427,15 +435,7 @@ def denoise(arm, m):
     reference_rows = run_linear(dit.video_patch, patched(reference, "reference", reference.grid(), reference.token_grid(PATCH)))
     x = merge([text_rows, video_rows, audio_rows, reference_rows])
 
-    def block(l, b, x):
-        mods = merge([run_linear(b.adaln[MODALITY[s.stream]], s.stemb) for s in sides])
-        attn_ss, attn_gate, mlp_ss, mlp_gate = chunks(mods, [2 * d.dim, d.dim, 2 * d.dim, d.dim])
-        h = ops.elemwise.modulate(rmsnorm(x, b.norm1, NORM_EPS), attn_ss, lanes, "scale_shift")
-        x = ops.elemwise.gated_residual_add(x, attn_gate, run_attention(h, b.attn, m, joint, positions), lanes)
-        h = ops.elemwise.modulate(rmsnorm(x, b.norm2, NORM_EPS), mlp_ss, lanes, "scale_shift")
-        return ops.elemwise.gated_residual_add(x, mlp_gate, run_mlp(h, b.mlp, d), lanes)
-
-    x = arm.fold_layers(dit.blocks, x, block)
+    x = arm.fold_layers(dit.blocks, x, lambda l, b, x: b(x, m, sides, lanes, joint, positions))
 
     final_mod = merge([run_linear(dit.final_adaln, s.stemb) for s in sides])
     h = ops.elemwise.modulate(rmsnorm(x, dit.final_norm, NORM_EPS), final_mod, lanes, "scale_shift")

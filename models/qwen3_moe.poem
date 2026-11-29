@@ -9,7 +9,6 @@
 # 30B-A3B-2507's, so an import reads it as that unless told `--deployment
 # qwen3-coder-30b-a3b-...`.
 
-load("//pie/codec.poem", "mapped")
 load("//lib/adapters.poem", "banks", "corrected")
 load("//lib/blocks.poem", "attention")
 load("//lib/spoken.poem", "QWEN_STOP")
@@ -111,7 +110,42 @@ DIMS = {
 # A release whose planes a deployment keeps as released, its tables bf16.
 RELEASED = [dtype.e4m3tile128a8, dtype.nvfp4, dtype.nvfp4a4]
 
-def layout(id, deploy):
+def qwen3_moe_layer(d, proj, experts, kv):
+    hidden, hd = d.hidden, d.head_dim
+    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
+    lora_a, lora_b = banks(hidden)
+    s = struct(
+        attn_norm = weight([hidden]),
+        q = linear(hidden, q_width, proj),
+        k = linear(hidden, kv_width, proj),
+        v = linear(hidden, kv_width, proj),
+        o = linear(q_width, hidden, proj),
+        q_norm = weight([hd]),
+        k_norm = weight([hd]),
+        mlp_norm = weight([hidden]),
+        router = linear(hidden, d.experts),
+        gate = expert_bank(d.experts, d.inter, hidden, experts),
+        up = expert_bank(d.experts, d.inter, hidden, experts),
+        down = expert_bank(d.experts, hidden, d.inter, experts),
+        kv = kv,
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+    def layer_fwd(s, y, inputs, m, positions, routes):
+        x = rmsnorm(y, s.attn_norm, m.eps)
+        o = attention(x, inputs, m, s, positions, qk_norm = "head")
+        y = ops.elemwise.residual_add(corrected(x, o, s, routes), y)
+        x = rmsnorm(y, s.mlp_norm, m.eps)
+        experts, weights = ops.linear.moe_route(s.router(x), m.experts, m.top_k, routing.softmax())
+        gate = ops.linear.moe_matmul_select(x, s.gate, experts, m.top_k)
+        hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, experts, m.top_k))
+        return ops.elemwise.residual_add(
+            ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, experts, m.top_k), weights),
+            y,
+        )
+    return module(s, layer_fwd)
+
+def declare(id, deploy):
     r = roles(deploy, "proj", "experts")
     proj, experts = r.proj, r.experts
     if deploy.drafter != None or deploy.parts:
@@ -122,45 +156,14 @@ def layout(id, deploy):
     if deploy.layers or deploy.experts:
         d = dims(d.hidden, deploy.layers or d.layers, d.q_heads, d.kv_heads, deploy.experts or d.experts, d.inter, d.theta)
     hidden, hd = d.hidden, d.head_dim
-    q_width, kv_width = d.q_heads * hd, d.kv_heads * hd
-
-    def layer(l):
-        lora_a, lora_b = banks(hidden)
-        return struct(
-            attn_norm = weight([hidden]),
-            q = weight([q_width, hidden], proj),
-            k = weight([kv_width, hidden], proj),
-            v = weight([kv_width, hidden], proj),
-            o = weight([hidden, q_width], proj),
-            q_norm = weight([hd]),
-            k_norm = weight([hd]),
-            mlp_norm = weight([hidden]),
-            router = weight([d.experts, hidden]),
-            gate = weight([d.experts, d.inter, hidden], experts),
-            up = weight([d.experts, d.inter, hidden], experts),
-            down = weight([d.experts, hidden, d.inter], experts),
-            # Its keys and values, two planes of its kv heads a token.
-            kv = state([tokens, 2, d.kv_heads, hd], deploy.kv),
-            lora_a = lora_a,
-            lora_b = lora_b,
-        )
-
     return struct(
-        hidden = hidden,
-        vocab = d.vocab,
-        q_heads = d.q_heads,
-        kv_heads = d.kv_heads,
-        head_dim = hd,
-        q_width = q_width,
-        experts = d.experts,
-        top_k = d.top_k,
-        inter = d.inter,
-        theta = d.theta,
-        eps = d.norm_eps,
+        hidden = hidden, vocab = d.vocab, q_heads = d.q_heads, kv_heads = d.kv_heads,
+        head_dim = hd, q_width = d.q_heads * hd, experts = d.experts, top_k = d.top_k,
+        inter = d.inter, theta = d.theta, eps = d.norm_eps,
         sm_scale = f32(1.0 / f32(sqrt(hd))),
-        embed = weight([d.vocab, hidden], table),
-        head = weight([d.vocab, hidden], table),
-        layers = [layer(l) for l in range(d.layers)],
+        embed = embed(d.vocab, hidden, table),
+        head = linear(hidden, d.vocab, table),
+        layers = [qwen3_moe_layer(d, proj, experts, state([tokens, 2, d.kv_heads, hd], deploy.kv)) for _ in range(d.layers)],
         final_norm = weight([hidden]),
     )
 
@@ -171,45 +174,41 @@ def layout(id, deploy):
 # recognized by its per-head q norm and its first expert, and checked against
 # its config.
 
-def configured(m):
-    return [
-        config("hidden_size", m.hidden),
-        config("vocab_size", m.vocab),
-        config("num_attention_heads", m.q_heads),
-        config("num_key_value_heads", m.kv_heads),
-        config("head_dim", m.head_dim),
-        config("num_hidden_layers", len(m.layers)),
-        config("moe_intermediate_size", m.inter),
-        config("num_experts", m.experts),
-        config("num_experts_per_tok", m.top_k),
-        config("rms_norm_eps", m.eps),
-        config("rope_theta", m.theta),
-    ]
-
-def formats(m):
-    return [format(
+LENSES = [
+    lens(
         "transformers",
         recognizes = lambda checkpoint: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
-        read = lambda reads: mapped(reads, m, TRANSFORMERS),
-        states = configured(m),
-    )]
-
-TRANSFORMERS = [
-    ("model.embed_tokens.weight", "embed"),
-    ("model.norm.weight", "final_norm"),
-    ("lm_head.weight", "head"),
-    ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
-    ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-    ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-    ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-    ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-    ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
-    ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
-    ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
-    ("model.layers.{l}.mlp.gate.weight", "layers.{l}.router"),
-    ("model.layers.{l}.mlp.experts.{e}.gate_proj.weight", "layers.{l}.gate"),
-    ("model.layers.{l}.mlp.experts.{e}.up_proj.weight", "layers.{l}.up"),
-    ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.down"),
+        states = {
+            "hidden_size": "hidden",
+            "vocab_size": "vocab",
+            "num_attention_heads": "q_heads",
+            "num_key_value_heads": "kv_heads",
+            "head_dim": "head_dim",
+            "num_hidden_layers": "len(layers)",
+            "moe_intermediate_size": "inter",
+            "num_experts": "experts",
+            "num_experts_per_tok": "top_k",
+            "rms_norm_eps": "eps",
+            "rope_theta": "theta",
+        },
+        map = [
+            ("model.embed_tokens.weight", "embed"),
+            ("model.norm.weight", "final_norm"),
+            ("lm_head.weight", "head"),
+            ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm"),
+            ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
+            ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
+            ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
+            ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
+            ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm"),
+            ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm"),
+            ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm"),
+            ("model.layers.{l}.mlp.gate.weight", "layers.{l}.router"),
+            ("model.layers.{l}.mlp.experts.{e}.gate_proj.weight", "layers.{l}.gate"),
+            ("model.layers.{l}.mlp.experts.{e}.up_proj.weight", "layers.{l}.up"),
+            ("model.layers.{l}.mlp.experts.{e}.down_proj.weight", "layers.{l}.down"),
+        ],
+    ),
 ]
 
 # The forward of Qwen 3 MoE: pre-norm layers of full grouped-query attention,
@@ -220,30 +219,8 @@ TRANSFORMERS = [
 
 def forward(m, inputs):
     positions = inputs.positions()
-    y = ops.gather.embed(inputs.tokens(), m.embed, m.vocab)
+    y = m.embed(inputs.tokens())
     routes = inputs.adapter_routes()
-
-    def block(l, w, y):
-        x = rmsnorm(y, w.attn_norm, m.eps)
-        o = attention(x, inputs, m, w, positions, qk_norm = "head")
-        y = ops.elemwise.residual_add(corrected(x, o, w, routes), y)
-        x = rmsnorm(y, w.mlp_norm, m.eps)
-        return ops.elemwise.residual_add(moe(x, m, w), y)
-
-    y = inputs.fold_layers(m.layers, y, block)
-    x = rmsnorm(y, m.final_norm, m.eps)
-    x = ops.gather.gather_rows(x, inputs.readout_rows())
+    y = inputs.fold_layers(m.layers, y, lambda l, layer, y: layer(y, inputs, m, positions, routes))
+    x = ops.gather.gather_rows(rmsnorm(y, m.final_norm, m.eps), inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, m.head))
-
-def moe(x, m, w):
-    """`m.top_k` of `m.experts`, weighted by the router's softmax over them."""
-    experts, weights = ops.linear.moe_route(
-        ops.linear.matmul(x, w.router),
-        m.experts,
-        m.top_k,
-        routing.softmax(),
-    )
-
-    gate = ops.linear.moe_matmul_select(x, w.gate, experts, m.top_k)
-    hidden = ops.linear.glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, w.up, experts, m.top_k))
-    return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, w.down, experts, m.top_k), weights)

@@ -2,7 +2,7 @@
 # of its transformer alone.
 
 load("//lib/spoken.poem", "QWEN_STOP")
-load("//lib/dit.poem", "adaln_order", "attend", "chunks", "linear", "norm_modulate", "reordered")
+load("//lib/dit.poem", "adaln_order", "attend", "chunks", "norm_modulate", "reordered")
 load("//lib/qwen3_encoder.poem", "QWEN3_4B", "encoder", "qwen3_encode", "te_read")
 load("//lib/vae.poem", "conv_head", "convolve", "flux_vae", "read_conv", "vae_conv", "vae_decode", "vae_encode", "vae_read")
 load("//lib/norm.poem", "rmsnorm_per_head")
@@ -108,38 +108,72 @@ MINI_VAE = struct(blocks = [32, 32, 32, 32], layers_per_block = 1, groups = 8)
 def attn(d, banks):
     dim = d.dim
     return struct(
-        q = weight([dim, dim], banks),
-        k = weight([dim, dim], banks),
-        v = weight([dim, dim], banks),
+        q = linear(dim, dim, banks),
+        k = linear(dim, dim, banks),
+        v = linear(dim, dim, banks),
         q_norm = weight([HEAD_DIM]),
         k_norm = weight([HEAD_DIM]),
-        out = weight([dim, dim], banks),
+        out = linear(dim, dim, banks),
     )
 
 def swiglu(d, banks):
-    return struct(
-        linear_in = weight([2 * d.inter, d.dim], banks),
-        linear_out = weight([d.dim, d.inter], banks),
+    s = struct(
+        linear_in = linear(d.dim, 2 * d.inter, banks),
+        linear_out = linear(d.inter, d.dim, banks),
     )
+    def forward(s, x, mods, lanes):
+        h = norm_modulate(x, mods.scale_shift, lanes, NORM_EPS)
+        h = ops.linear.glu(s.linear_in(h), gating.swiglu(), d.inter)
+        return ops.elemwise.gated_residual_add(x, mods.gate, s.linear_out(h), lanes)
+    return module(s, forward)
 
 def side(d, banks):
     return struct(attn = attn(d, banks), ff = swiglu(d, banks))
 
-def single(prefix, d, banks):
+def double_block(d, banks):
+    s = struct(img = side(d, banks), txt = side(d, banks))
+    def forward(s, carried, mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention, hd):
+        txt, img = carried
+        def heads(x, a, mods, lanes, positions):
+            h = norm_modulate(x, mods.scale_shift, lanes, NORM_EPS)
+            q, k, v = a.q(h), a.k(h), a.v(h)
+            return (turn(q, a.q_norm, positions, hd), turn(k, a.k_norm, positions, hd), v)
+        tq, tk, tv = heads(txt, s.txt.attn, mod_txt.attn, lanes_txt, pos_txt)
+        iq, ik, iv = heads(img, s.img.attn, mod_img.attn, lanes_img, pos_img)
+        o = attention(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
+        o_txt, o_img = o.on(text), o.on(~text)
+        txt = ops.elemwise.gated_residual_add(txt, mod_txt.attn.gate, s.txt.attn.out(o_txt), lanes_txt)
+        img = ops.elemwise.gated_residual_add(img, mod_img.attn.gate, s.img.attn.out(o_img), lanes_img)
+        txt = s.txt.ff(txt, mod_txt.mlp, lanes_txt)
+        img = s.img.ff(img, mod_img.mlp, lanes_img)
+        return (txt, img)
+    return module(s, forward)
+
+def single_block(d, banks):
     dim, inter = d.dim, d.inter
-    return struct(
-        in_proj = weight([3 * dim + 2 * inter, dim], banks),
+    s = struct(
+        in_proj = linear(dim, 3 * dim + 2 * inter, banks),
         q_norm = weight([HEAD_DIM]),
         k_norm = weight([HEAD_DIM]),
-        out_attn = weight([dim, dim], banks),
-        out_mlp = weight([dim, inter], banks),
+        out_attn = linear(dim, dim, banks),
+        out_mlp = linear(inter, dim, banks),
     )
+    def forward(s, x, mod_single, lanes, positions, attention, hd):
+        h = norm_modulate(x, mod_single.scale_shift, lanes, NORM_EPS)
+        qkv, mlp = ops.gather.split_rows(s.in_proj(h), 3 * dim)
+        q, k, v = ops.gather.split_qkv(qkv, dim, dim)
+        o = attention(turn(q, s.q_norm, positions, hd), turn(k, s.k_norm, positions, hd), v)
+        a = s.out_attn(o)
+        f = s.out_mlp(ops.linear.glu(mlp, gating.swiglu(), inter))
+        return ops.elemwise.gated_residual_add(x, mod_single.gate, ops.elemwise.residual_add(a, f), lanes)
+    return module(s, forward)
 
 def embedder(d, banks):
-    return struct(
-        linear_1 = weight([d.dim, T_FREQ_DIM], banks),
-        linear_2 = weight([d.dim, d.dim], banks),
+    s = struct(
+        linear_1 = linear(T_FREQ_DIM, d.dim, banks),
+        linear_2 = linear(d.dim, d.dim, banks),
     )
+    return module(s, lambda s, x: s.linear_2(ops.elemwise.silu(s.linear_1(x))))
 
 def vae_latent():
     bn = lambda tail: weight([IN_CHANNELS])
@@ -152,7 +186,7 @@ def vae_latent():
         post_quant_conv = vae_conv(VAE_CHANNELS, VAE_CHANNELS, 1),
     )
 
-def layout(id, deploy):
+def declare(id, deploy):
     banks = roles(deploy, "banks", exact = True).banks
     d = DIMS[id]
     if d.heads * HEAD_DIM != d.dim:
@@ -163,8 +197,8 @@ def layout(id, deploy):
     taps = text.taps
     te = encoder(text.config, taps[-1], banks, dtype.bf16)
     te_context = [
-        weight([dim, text.config.hidden], banks)
-        for i in range(len(taps))
+        linear(text.config.hidden, dim, banks)
+        for _ in range(len(taps))
     ] if text.project else None
     return struct(
         dims = d,
@@ -177,23 +211,17 @@ def layout(id, deploy):
         reference_shift = weight([1], dtype.f32, values = [float(REFERENCE_TIME_STRIDE)]),
         t_freq_dim = T_FREQ_DIM,
         dit = struct(
-            x_embed = weight([dim, IN_CHANNELS], banks),
-            context_embed = weight([dim, d.context_in], banks) if te_context == None else None,
+            x_embed = linear(IN_CHANNELS, dim, banks),
+            context_embed = linear(d.context_in, dim, banks) if te_context == None else None,
             t_embed = embedder(d, banks),
             g_embed = embedder(d, banks) if d.guidance_embeds else None,
-            mod_img = weight([DOUBLE_MOD_SLICES * dim, dim], banks),
-            mod_txt = weight([DOUBLE_MOD_SLICES * dim, dim], banks),
-            mod_single = weight([SINGLE_MOD_SLICES * dim, dim], banks),
-            double = [
-                struct(
-                    img = side(d, banks),
-                    txt = side(d, banks),
-                )
-                for i in range(d.double_blocks)
-            ],
-            single = [single("dit.single.{}".format(i), d, banks) for i in range(d.single_blocks)],
-            norm_out = weight([2 * dim, dim], banks),
-            proj_out = weight([IN_CHANNELS, dim], banks),
+            mod_img = linear(dim, DOUBLE_MOD_SLICES * dim, banks),
+            mod_txt = linear(dim, DOUBLE_MOD_SLICES * dim, banks),
+            mod_single = linear(dim, SINGLE_MOD_SLICES * dim, banks),
+            double = [double_block(d, banks) for _ in range(d.double_blocks)],
+            single = [single_block(d, banks) for _ in range(d.single_blocks)],
+            norm_out = linear(dim, 2 * dim, banks),
+            proj_out = linear(dim, IN_CHANNELS, banks),
         ),
         te = te,
         te_taps = taps,
@@ -258,18 +286,18 @@ DIFFUSERS = "a diffusers pipeline (`dit.`/`te.`/`vae.` prefixes)"
 BARE = "a bare transformer state_dict"
 BN_EPS = 1e-4
 
-def formats(m):
+def lenses(m):
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [format(DIFFUSERS, recognizes = pipeline, read = lambda reads: read(m, reads, "dit."))]
+    out = [lens(DIFFUSERS, recognizes = pipeline, extra = lambda reads, m: read(reads, m, "dit."))]
     if m.te == None and m.vae == None:
-        out.append(format(
+        out.append(lens(
             BARE,
             recognizes = lambda checkpoint: not pipeline(checkpoint),
-            read = lambda reads: read(m, reads, ""),
+            extra = lambda reads, m: read(reads, m, ""),
         ))
     return out
 
-def read(m, reads, prefix):
+def read(reads, m, prefix):
     dit(reads, m.dit, m.dims.dim, prefix)
     if m.te != None:
         te_read(reads, m.te, "te.model.")
@@ -411,7 +439,7 @@ def text(arm, m):
             if last:
                 output("hidden", rows[0] if len(rows) == 1 else ops.gather.concat_cols(rows))
             return
-        part = ops.linear.matmul(y, m.te_context[i])
+        part = m.te_context[i](y)
         total[0] = part if total[0] == None else ops.elemwise.residual_add(part, total[0])
         if last:
             output("hidden", total[0])
@@ -428,9 +456,6 @@ def adaln_double(mods, dim):
 def adaln_single(mods, dim):
     scale_shift, gate = chunks(mods, [2 * dim, dim])
     return struct(scale_shift = scale_shift, gate = gate)
-
-def embed(e, x):
-    return ops.linear.matmul(ops.elemwise.silu(ops.linear.matmul(x, e.linear_1)), e.linear_2)
 
 def turn(x, gain, positions, hd):
     return ops.elemwise.rope_axes(
@@ -473,34 +498,24 @@ def denoise(arm, m):
     def attention(q, k, v):
         return attend(q, k, v, joint, joint, hd, m.sm_scale, group_block_diagonal())
 
-    def heads(x, attn, mods, lanes, positions):
-        h = norm_modulate(x, mods.scale_shift, lanes, NORM_EPS)
-        q, k, v = ops.linear.matmul(h, attn.q), ops.linear.matmul(h, attn.k), ops.linear.matmul(h, attn.v)
-        return (turn(q, attn.q_norm, positions, hd), turn(k, attn.k_norm, positions, hd), v)
-
-    def ff_sublayer(x, ff, mods, lanes):
-        h = norm_modulate(x, mods.scale_shift, lanes, NORM_EPS)
-        h = ops.linear.glu(ops.linear.matmul(h, ff.linear_in), gating.swiglu(), d.inter)
-        return ops.elemwise.gated_residual_add(x, mods.gate, ops.linear.matmul(h, ff.linear_out), lanes)
-
     t = arm.input("timestep", dtype.f32, "lane", 1)
-    temb = embed(dit.t_embed, ops.elemwise.sinusoid(t, m.t_freq_dim, T_MAX_PERIOD, True, 1.0))
+    temb = dit.t_embed(ops.elemwise.sinusoid(t, m.t_freq_dim, T_MAX_PERIOD, True, 1.0))
     if dit.g_embed != None:
         g = arm.input("guidance", dtype.f32, "lane", 1)
-        gemb = embed(dit.g_embed, ops.elemwise.sinusoid(g, m.t_freq_dim, T_MAX_PERIOD, True, GUIDANCE_SCALE))
+        gemb = dit.g_embed(ops.elemwise.sinusoid(g, m.t_freq_dim, T_MAX_PERIOD, True, GUIDANCE_SCALE))
         temb = ops.elemwise.add(temb, gemb)
     stemb = ops.elemwise.silu(temb)
-    mod_txt = ops.linear.matmul(stemb, dit.mod_txt).on(text)
-    mod_img = ops.linear.matmul(stemb, dit.mod_img).on(~text)
+    mod_txt = dit.mod_txt(stemb).on(text)
+    mod_img = dit.mod_img(stemb).on(~text)
     mod_txt = adaln_double(mod_txt, dim)
     mod_img = adaln_double(mod_img, dim)
-    mod_single = adaln_single(ops.linear.matmul(stemb, dit.mod_single), dim)
-    mod_out = ops.linear.matmul(stemb, dit.norm_out)
+    mod_single = adaln_single(dit.mod_single(stemb), dim)
+    mod_out = dit.norm_out(stemb)
     lanes_txt, lanes_img = lanes.on(text), lanes.on(~text)
     pos_txt, pos_img = positions.on(text), positions.on(~text)
 
     if dit.context_embed != None:
-        txt = ops.linear.matmul(txt_in.input("context", dtype.bf16, "row", d.context_in), dit.context_embed)
+        txt = dit.context_embed(txt_in.input("context", dtype.bf16, "row", d.context_in))
     else:
         c = txt_in.input("context", dtype.bf16, "row", dim)
         perm = txt_in.row_permutation()
@@ -508,43 +523,18 @@ def denoise(arm, m):
     patch = [1, m.pack, m.pack]
     grid, tgrid = img_in.grid(), img_in.token_grid(patch)
     latents = img_in.input("latents", dtype.bf16, "voxel", VAE_CHANNELS)
-    img = ops.linear.matmul(ops.conv.patchify(latents, grid, patch, tgrid), dit.x_embed)
+    img = dit.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
-    def double(l, block, carried):
-        txt, img = carried
-        tq, tk, tv = heads(txt, block.txt.attn, mod_txt.attn, lanes_txt, pos_txt)
-        iq, ik, iv = heads(img, block.img.attn, mod_img.attn, lanes_img, pos_img)
-        o = attention(merge([tq, iq]), merge([tk, ik]), merge([tv, iv]))
-        o_txt, o_img = o.on(text), o.on(~text)
-        txt = ops.elemwise.gated_residual_add(
-            txt,
-            mod_txt.attn.gate,
-            ops.linear.matmul(o_txt, block.txt.attn.out),
-            lanes_txt,
-        )
-        img = ops.elemwise.gated_residual_add(
-            img,
-            mod_img.attn.gate,
-            ops.linear.matmul(o_img, block.img.attn.out),
-            lanes_img,
-        )
-        txt = ff_sublayer(txt, block.txt.ff, mod_txt.mlp, lanes_txt)
-        img = ff_sublayer(img, block.img.ff, mod_img.mlp, lanes_img)
-        return (txt, img)
-
-    txt, img = arm.fold_layers(dit.double, (txt, img), double)
-
-    def single(l, block, x):
-        h = norm_modulate(x, mod_single.scale_shift, lanes, NORM_EPS)
-        proj = ops.linear.matmul(h, block.in_proj)
-        qkv, mlp = ops.gather.split_rows(proj, 3 * dim)
-        q, k, v = ops.gather.split_qkv(qkv, dim, dim)
-        o = attention(turn(q, block.q_norm, positions, hd), turn(k, block.k_norm, positions, hd), v)
-        a = ops.linear.matmul(o, block.out_attn)
-        f = ops.linear.matmul(ops.linear.glu(mlp, gating.swiglu(), d.inter), block.out_mlp)
-        return ops.elemwise.gated_residual_add(x, mod_single.gate, ops.elemwise.residual_add(a, f), lanes)
-
-    x = arm.fold_layers(dit.single, merge([txt, img]), single)
+    txt, img = arm.fold_layers(
+        dit.double,
+        (txt, img),
+        lambda l, block, carried: block(carried, mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention, hd),
+    )
+    x = arm.fold_layers(
+        dit.single,
+        merge([txt, img]),
+        lambda l, block, x: block(x, mod_single, lanes, positions, attention, hd),
+    )
 
     img_all = x.on(~text)
     target, _ = img_all.on(image), img_all.on(~image)
@@ -554,7 +544,7 @@ def denoise(arm, m):
     h = norm_modulate(target, mod_out, lanes_target, NORM_EPS)
     image_in = img_in.on(image)
     velocity = ops.conv.unpatchify(
-        ops.linear.matmul(h, dit.proj_out),
+        dit.proj_out(h),
         image_in.token_grid(patch),
         patch,
         image_in.grid(),

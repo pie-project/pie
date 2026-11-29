@@ -984,4 +984,75 @@ mod lb1_tests {
             );
         }
     }
+
+    #[test]
+    fn n2_all_29_packages_preserve_trace_digest() {
+        let expected: &[(&str, &str, u64, usize)] = &[
+            ("deepseek_v4", "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16", 0xe31e91d7965474ac, 1728467),
+            ("dots3_note", "dots3-note-mini-bf16-kv-bf16", 0x2b578618eaa3d587, 231805),
+            ("flux_2", "flux2-mini-bf16-kv-bf16", 0xbb0058097d9e9bbd, 291537),
+            ("gemma_4", "gemma4-sim-bf16-kv-bf16", 0x711bed6d7152dcf0, 73780),
+            ("glm_4", "glm47-mini-bf16-kv-bf16", 0xcd9a671bf4939f9e, 110796),
+            ("glm_5", "glm53-mini-bf16-kv-bf16", 0x745a570318ae77b4, 238688),
+            ("glm_5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16", 0x780a66244f46d61f, 1059557),
+            ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16", 0x62a90db8aef94c52, 117243),
+            ("hunyuan_image_3", "hunyuanimage3-mini-bf16-kv-bf16", 0x959779cd41a16104, 93717),
+            ("hy_4", "hy4-mini-bf16-kv-bf16", 0x1ebfecf26874e25d, 447182),
+            ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16", 0x9750f684b5ea363d, 178892),
+            ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16", 0xbacfe5b2ccf7282a, 407278),
+            ("llama_3", "llama33-70b-mini-l4-bf16-kv-bf16", 0x3ad7fbcf6b3c3c7b, 63121),
+            ("ltx_2", "ltx25-mini-bf16-kv-bf16", 0x5ea2c091142299a1, 510140),
+            ("mimo_v2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16", 0x38baf1df29af64bb, 105440),
+            ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16", 0x2c1dd12c6c28538a, 2439576),
+            ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3", 0x82719cd59fd66835, 1269658),
+            ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16", 0xf193091bbaa145cf, 2227879),
+            ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16", 0x526f704a3d6d945c, 597456),
+            ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16", 0xaf68ebaf9ea16da4, 341139),
+            ("nemotron_h", "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3", 0xda03912d9166bcdd, 99227),
+            ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16", 0x7fefac6c11793dda, 1385263),
+            ("qwen3_dense", "qwen3-sim-bf16-kv-bf16", 0xc34c7eb97130f5f6, 42509),
+            ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16", 0x8d252ca81f530b41, 83714),
+            ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16", 0x9da8629bcb77ed8e, 873991),
+            ("qwen_3", "qwen35-122b-a10b-mini-bf16-kv-bf16", 0xbacc625333f9ca44, 262235),
+            ("qwen_4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16", 0x0b49c260757c3016, 217038),
+            ("wan_2", "wan22-mini-d128-bf16-kv-bf16", 0x4d7f7a6f829518e9, 112525),
+            ("z_image", "z-image-mini-bf16-kv-bf16", 0xd9c63d4c19973730, 201401),
+        ];
+        let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
+        let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
+        w.add("__dummy__", vec![1], ztensor::Leaf::BF16, &[0u8; 2])
+            .expect("add dummy");
+        w.finish().expect("finish dummy ztensor");
+        let empty_src = ztensor::Source::open(&tmp_zt).expect("open dummy ztensor");
+
+        for &(pkg, dep_name, want_hash, want_len) in expected {
+            let dep = deployments()
+                .find(|d| d.package.name() == pkg && d.name == dep_name)
+                .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
+            let trace = dep.trace(Platform::Cuda);
+            let bytes = format!("{trace:?}");
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in bytes.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            assert_eq!(
+                (h, bytes.len()),
+                (want_hash, want_len),
+                "migration changed Trace for `{pkg}/{dep_name}`"
+            );
+            // Also verify LENSES / lenses(m) evaluates without Starlark errors.
+            if let Err(poem::import::Error::Illegible { detail, .. }) =
+                dep.contract(&empty_src, Platform::Cuda)
+            {
+                assert!(
+                    !detail.contains("Traceback")
+                        && !detail.contains("has no attribute")
+                        && !detail.contains("not found"),
+                    "LENSES Starlark error in `{pkg}/{dep_name}`: {detail}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_zt);
+    }
 }

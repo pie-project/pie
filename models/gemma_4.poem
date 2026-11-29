@@ -219,7 +219,7 @@ def modelopt(d, weights):
         return weights[1] in [dtype.nvfp4, dtype.nvfp4a4]
     return weights[1] == dtype.nvfp4
 
-def layout(id, deploy):
+def declare(id, deploy):
     """`id`'s weights as `deploy` stores them: the trunk's at its first
     dtype, the experts' at the second if it has one, DiffusionGemma's
     self-conditioning block's at the third."""
@@ -281,13 +281,13 @@ def layout(id, deploy):
         kv_w = row_heads * head_dim
         iw = d.inter * 2 if d.wide_tail and shared_at(l) else d.inter
         if shared_at(l):
-            attn_banks = struct(shared = True, q_proj = weight([q_w, hidden], proj))
+            attn_banks = struct(shared = True, q_proj = linear(hidden, q_w, proj))
         else:
             attn_banks = struct(
                 shared = False,
-                q = weight([q_w, hidden], proj),
-                k = weight([kv_w, hidden], proj),
-                v = weight([kv_w, hidden], proj),
+                q = linear(hidden, q_w, proj),
+                k = linear(hidden, kv_w, proj),
+                v = linear(hidden, kv_w, proj),
                 k_norm = norm("k_norm", head_dim),
                 k_norm_eps = d.norm_eps,
             )
@@ -297,7 +297,7 @@ def layout(id, deploy):
             moe = struct(
                 router_norm = norm("router_norm", hidden),
                 router_norm_eps = d.norm_eps,
-                router = weight([d.moe.experts, hidden], gate),
+                router = linear(hidden, d.moe.experts, gate),
                 per_expert_scale = weight([d.moe.experts]),
                 pre_ffw_norm_2 = norm("pre_ffw_norm_2", hidden),
                 pre_ffw_norm_2_eps = d.norm_eps,
@@ -305,9 +305,9 @@ def layout(id, deploy):
                 post_ffw_norm_1_eps = d.norm_eps,
                 post_ffw_norm_2 = norm("post_ffw_norm_2", hidden),
                 post_ffw_norm_2_eps = d.norm_eps,
-                gate = weight([d.moe.experts, mi, hidden], xw),
-                up = weight([d.moe.experts, mi, hidden], xw),
-                down = weight([d.moe.experts, hidden, mi], xw),
+                gate = expert_bank(d.moe.experts, mi, hidden, xw),
+                up = expert_bank(d.moe.experts, mi, hidden, xw),
+                down = expert_bank(d.moe.experts, hidden, mi, xw),
                 experts = d.moe.experts,
                 top_k = d.moe.top_k,
                 inter = mi,
@@ -321,7 +321,7 @@ def layout(id, deploy):
                 banks = attn_banks,
                 reading = reading,
             ),
-            o_proj = weight([hidden, q_w], proj),
+            o_proj = linear(q_w, hidden, proj),
             attn_norm = norm("attn_norm", hidden),
             attn_norm_eps = d.norm_eps,
             post_attn_norm = norm("post_attn_norm", hidden),
@@ -330,10 +330,10 @@ def layout(id, deploy):
             pre_ffw_norm_eps = d.norm_eps,
             post_ffw_norm = norm("post_ffw_norm", hidden),
             post_ffw_norm_eps = d.norm_eps,
-            gate = weight([iw, hidden], mlp_at),
-            up = weight([iw, hidden], mlp_at),
+            gate = linear(hidden, iw, mlp_at),
+            up = linear(hidden, iw, mlp_at),
             inter = iw,
-            down = weight([hidden, iw], mlp_at),
+            down = linear(iw, hidden, mlp_at),
             scalar = weight([1]) if d.ple_dim == None else None,
             lora_a = lora_a,
             lora_b = lora_b,
@@ -346,12 +346,11 @@ def layout(id, deploy):
         th = t.hidden
         ti = t.inter
         head_dim = t.hidden // t.heads
-        bank = lambda s, dims: weight(dims)
         vec1 = lambda s, length: weight([length])
 
-        def clip(s, dims):
-            return struct(
-                bank = bank(s, dims),
+        def clip(s, in_dim, out_dim):
+            cs = struct(
+                bank = linear(in_dim, out_dim),
                 clip = struct(
                     in_lo = vec1(s + "_in_lo", 1),
                     in_hi = vec1(s + "_in_hi", 1),
@@ -359,26 +358,28 @@ def layout(id, deploy):
                     out_hi = vec1(s + "_out_hi", 1),
                 ) if t.clipped else None,
             )
+            return module(cs, lambda c, x: clipped(x, c))
 
         def block(l):
             b = lambda s: "block.{}.{}".format(l, s)
-            return struct(
+            bs = struct(
                 attn_norm = vec1(b("attn_norm"), th),
                 post_attn_norm = vec1(b("post_attn_norm"), th),
                 pre_ffw_norm = vec1(b("pre_ffw_norm"), th),
                 post_ffw_norm = vec1(b("post_ffw_norm"), th),
-                q = clip(b("q"), [th, th]),
-                k = clip(b("k"), [th, th]),
-                v = clip(b("v"), [th, th]),
-                o = clip(b("o"), [th, th]),
+                q = clip(b("q"), th, th),
+                k = clip(b("k"), th, th),
+                v = clip(b("v"), th, th),
+                o = clip(b("o"), th, th),
                 q_norm = vec1(b("q_norm"), head_dim),
                 k_norm = vec1(b("k_norm"), head_dim),
-                gate = clip(b("gate"), [ti, th]),
-                up = clip(b("up"), [ti, th]),
-                down = clip(b("down"), [th, ti]),
+                gate = clip(b("gate"), th, ti),
+                up = clip(b("up"), th, ti),
+                down = clip(b("down"), ti, th),
             )
+            return module(bs, tower_block_fwd)
 
-        tower = struct(
+        tower_s = struct(
             hidden = t.hidden,
             heads = t.heads,
             head_dim = head_dim,
@@ -390,12 +391,13 @@ def layout(id, deploy):
             theta = t.theta,
             norm_eps = t.norm_eps,
             sm_scale = t.sm_scale,
-            patch_embed = bank("patch_embed", [th, t.patch_width]),
-            pos_embed = bank("pos_embed", [2 * t.positions, th]),
+            patch_embed = linear(t.patch_width, th),
+            pos_embed = weight([2 * t.positions, th]),
             blocks = [block(l) for l in range(t.depth)],
-            projection = weight([hidden, th], w),
+            projection = linear(th, hidden, w),
             std = struct(bias = vec1("std_bias", th), scale = vec1("std_scale", th)) if t.standardize else None,
         )
+        tower = module(tower_s, lambda t, inputs: run_tower(inputs, t))
 
     # E4B's EAGLE head.
     draft = None
@@ -406,8 +408,8 @@ def layout(id, deploy):
         iw = d.inter
         anorm = lambda s, length: weight([length])
         draft = struct(
-            fc_embed = weight([hidden, hidden], w),
-            fc_hidden = weight([hidden, hidden], w),
+            fc_embed = linear(hidden, hidden, w),
+            fc_hidden = linear(hidden, hidden, w),
             attn_norm = anorm("attn_norm", hidden),
             post_attn_norm = anorm("post_attn_norm", hidden),
             pre_ffw_norm = anorm("pre_ffw_norm", hidden),
@@ -419,19 +421,19 @@ def layout(id, deploy):
                 kv = kv_state(glob),
                 banks = struct(
                     shared = False,
-                    q = weight([q_w, hidden], w),
-                    k = weight([kv_w, hidden], w),
-                    v = weight([kv_w, hidden], w),
+                    q = linear(hidden, q_w, w),
+                    k = linear(hidden, kv_w, w),
+                    v = linear(hidden, kv_w, w),
                     k_norm = anorm("k_norm", hd),
                     k_norm_eps = d.norm_eps,
                 ),
                 reading = GLOBAL,
             ),
-            o_proj = weight([hidden, q_w], w),
-            gate = weight([iw, hidden], w),
-            up = weight([iw, hidden], w),
+            o_proj = linear(q_w, hidden, w),
+            gate = linear(hidden, iw, w),
+            up = linear(hidden, iw, w),
             inter = iw,
-            down = weight([hidden, iw], w),
+            down = linear(iw, hidden, w),
             norm_eps = d.norm_eps,
         )
 
@@ -457,44 +459,44 @@ def layout(id, deploy):
                     q_norm = norm("q_norm", hd),
                     q_norm_eps = d.norm_eps,
                     kv = kvs[last(reading == GLOBAL)],
-                    banks = struct(shared = True, q_proj = weight([q_w, ah], w)),
+                    banks = struct(shared = True, q_proj = linear(ah, q_w, w)),
                     reading = reading,
                 ),
-                o_proj = weight([ah, q_w], w),
+                o_proj = linear(q_w, ah, w),
                 attn_norm = norm("attn_norm", ah),
                 post_attn_norm = norm("post_attn_norm", ah),
                 pre_ffw_norm = norm("pre_ffw_norm", ah),
                 post_ffw_norm = norm("post_ffw_norm", ah),
-                gate = weight([iw, ah], w),
-                up = weight([iw, ah], w),
+                gate = linear(ah, iw, w),
+                up = linear(ah, iw, w),
                 inter = iw,
-                down = weight([ah, iw], w),
+                down = linear(iw, ah, w),
                 scalar = norm("scalar", 1),
             )
 
         assistant = struct(
-            pre = weight([ah, 2 * hidden], w),
-            post = weight([hidden, ah], w),
-            embed = weight([d.vocab, ah], w),
+            pre = linear(2 * hidden, ah, w),
+            post = linear(ah, hidden, w),
+            embed = embed(d.vocab, ah, w),
             norm = weight([ah]),
             norm_eps = d.norm_eps,
             layers = [assistant_layer(l, r) for l, r in enumerate(ASSISTANT_READINGS)],
         )
 
-    embed = weight([d.vocab, hidden], dense if self_cond else w)
+    emb = embed(d.vocab, hidden, dense if self_cond else w)
 
     ple = None
     if d.ple_dim != None:
         p = d.ple_dim
         ple = struct(
             dim = p,
-            model_proj = weight([d.layers * p, hidden], w),
+            model_proj = linear(hidden, d.layers * p, w),
             model_norm = weight([p]),
             model_norm_eps = d.norm_eps,
             per_layer = [struct(
-                table = weight([d.vocab, p], w),
-                gate = weight([p, hidden], w),
-                proj = weight([hidden, p], w),
+                table = embed(d.vocab, p, w),
+                gate = linear(hidden, p, w),
+                proj = linear(p, hidden, w),
                 norm = weight([hidden]),
                 norm_eps = d.norm_eps,
                 scalar = weight([1]),
@@ -508,10 +510,10 @@ def layout(id, deploy):
             taps = SELF_COND_TAPS,
             pre_norm = weight([hidden]),
             norm_eps = d.norm_eps,
-            gate = weight([iw, hidden], sw),
-            up = weight([iw, hidden], sw),
+            gate = linear(hidden, iw, sw),
+            up = linear(hidden, iw, sw),
             inter = iw,
-            down = weight([hidden, iw], sw),
+            down = linear(iw, hidden, sw),
         )
 
     return struct(
@@ -522,7 +524,7 @@ def layout(id, deploy):
         glob = glob,
         tower = tower,
         softcap = d.softcap,
-        embed = embed,
+        embed = emb,
         ple = ple,
         layers = [layer(l) for l in range(d.layers)],
         final_norm = weight([hidden]),
@@ -554,28 +556,30 @@ LAYOUTS = {
     ),
 }
 
-def formats(m):
+def lenses(m):
     if m.self_cond != None:
-        return [format("diffusion", read = lambda reads: safetensors(m, reads, LAYOUTS["diffusion"]))]
+        return [lens("diffusion", map = [], extra = lambda reads, m: safetensors(reads, m, LAYOUTS["diffusion"]))]
     arch = text_attribute("general.architecture") or ""
     return [
-        safetensors_format(m, "transformers"),
-        safetensors_format(m, "mlx_lm"),
-        format(
+        safetensors_lens(m, "transformers"),
+        safetensors_lens(m, "mlx_lm"),
+        lens(
             "gguf",
+            map = [],
             recognizes = lambda checkpoint: text_attribute("general.architecture") != None,
-            read = lambda reads: gguf(m, reads),
             states = attributed(m, arch),
+            extra = gguf,
         ),
     ]
 
-def safetensors_format(m, name):
+def safetensors_lens(m, name):
     layout = LAYOUTS[name]
-    return format(
+    return lens(
         name,
+        map = [],
         recognizes = lambda checkpoint: has(layout.trunk + "embed_tokens.weight"),
-        read = lambda reads: safetensors(m, reads, layout),
         states = configured(m, "text_config."),
+        extra = lambda reads, m: safetensors(reads, m, layout),
     )
 
 def configured(m, at):
@@ -604,7 +608,7 @@ def attributed(m, arch):
         attribute(arch + ".attention.sliding_window", m.sliding.window),
     ]
 
-def safetensors(m, reads, layout):
+def safetensors(reads, m, layout):
     at = lambda leaf: layout.trunk + leaf
     reads.read(m.embed, at("embed_tokens.weight"))
     reads.read(m.final_norm, at("norm.weight"))
@@ -778,7 +782,7 @@ def safetensors(m, reads, layout):
     if m.dflash != None:
         bind_aux(m.dflash, reads, lambda name: src(name).bias(-1.0))
 
-def gguf(m, reads):
+def gguf(reads, m):
     if m.self_cond != None:
         fail("this deployment is a block-diffusion text and no GGUF spelling of its self-conditioning block is settled; import it from the safetensors checkpoint")
     if m.draft != None or m.assistant != None:
@@ -861,11 +865,11 @@ def forward(m, inputs):
     trunk_inputs = inputs.on(~block_rows(dr)) if dr != None else inputs
     positions = trunk_inputs.positions()
 
-    towered = tower(inputs, m.tower) if m.tower != None else None
+    towered = m.tower(inputs) if m.tower != None else None
 
     ids = inputs.tokens()
     root = f32(sqrt(m.hidden))
-    y = ops.gather.embed(ids, m.embed, m.vocab) * root
+    y = m.embed(ids) * root
 
     if towered != None:
         imaged = y.on(fact.has(fact.Media))
@@ -883,9 +887,8 @@ def forward(m, inputs):
             m.vocab,
         ) * root
         normed = rmsnorm(soft, sc.pre_norm, sc.norm_eps)
-        gate, up = ops.linear.matmul(normed, sc.gate), ops.linear.matmul(normed, sc.up)
-        act = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
-        signal = ops.linear.matmul(act, sc.down)
+        act = ops.linear.glu(sc.gate(normed), gating.geglu_tanh(), up = sc.up(normed))
+        signal = sc.down(act)
         den = rmsnorm_no_scale(ops.elemwise.residual_add(den, signal), m.hidden, sc.norm_eps)
         y = merge([den, enc])
 
@@ -897,7 +900,7 @@ def forward(m, inputs):
     relay = None
     if m.ple != None:
         ple = m.ple
-        proj = ops.linear.matmul(y, ple.model_proj) * f32(1.0 / root)
+        proj = ple.model_proj(y) * f32(1.0 / root)
         relay = rmsnorm_per_head(proj, ple.model_norm, ple.dim, ple.model_norm_eps)
 
     routes = inputs.adapter_routes()
@@ -955,19 +958,18 @@ def forward(m, inputs):
             normed, a, layer_routes = attend_readouts(l, w, y)
         else:
             normed, a, layer_routes = attend(l, w, y, all_rows)
-        o = ops.linear.matmul(a, w.o_proj)
+        o = w.o_proj(a)
         o = corrected(normed, o, w, layer_routes)
 
         y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, w.post_attn_norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, w.pre_ffw_norm_eps)
-        gate, up = ops.linear.matmul(mlp_in, w.gate), ops.linear.matmul(mlp_in, w.up)
-        act = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
-        f = ops.linear.matmul(act, w.down)
+        act = ops.linear.glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
+        f = w.down(act)
         if w.moe != None:
             x = w.moe
             h1 = rmsnorm(f, x.post_ffw_norm_1, x.post_ffw_norm_1_eps)
             experts, weights = ops.linear.moe_route(
-                ops.linear.matmul(rmsnorm(y, x.router_norm, x.router_norm_eps), x.router),
+                x.router(rmsnorm(y, x.router_norm, x.router_norm_eps)),
                 x.experts,
                 x.top_k,
                 routing.softmax(),
@@ -986,11 +988,10 @@ def forward(m, inputs):
             ple = m.ple
             lp = ple.per_layer[l]
             layer_ids, layer_relay = (ro.ids, ro.relay) if readouts else (ids, relay)
-            table = ops.gather.embed(layer_ids, lp.table, m.vocab) * f32(sqrt(ple.dim))
+            table = lp.table(layer_ids) * f32(sqrt(ple.dim))
             mixed = ops.elemwise.residual_add(table, ops.gather.select(layer_relay, l, ple.dim)) * FRAC_1_SQRT_2
-            gated = ops.linear.glu(ops.linear.matmul(y, lp.gate), gating.geglu_tanh(), up = mixed)
-            out = ops.linear.matmul(gated, lp.proj)
-            out = rmsnorm(out, lp.norm, lp.norm_eps)
+            gated = ops.linear.glu(lp.gate(y), gating.geglu_tanh(), up = mixed)
+            out = rmsnorm(lp.proj(gated), lp.norm, lp.norm_eps)
             y = ops.elemwise.scale(lp.scalar, ops.elemwise.residual_add(out, y))
 
         if w.scalar != None:
@@ -1041,8 +1042,8 @@ def eagle_draft(m, inputs, x, logits, root):
     dx = x.on(fact.drafts())
     dlogits = logits.on(fact.drafts())
     chosen = ops.sampling.argmax([dlogits])
-    e = ops.gather.embed(chosen, m.embed, m.vocab) * root
-    dy = ops.elemwise.residual_add(ops.linear.matmul(e, a.fc_embed), ops.linear.matmul(dx, a.fc_hidden))
+    e = m.embed(chosen) * root
+    dy = ops.elemwise.residual_add(a.fc_embed(e), a.fc_hidden(dx))
 
     normed = rmsnorm(dy, a.attn_norm, a.norm_eps)
     at = a.attn
@@ -1051,12 +1052,11 @@ def eagle_draft(m, inputs, x, logits, root):
     q = qkv_unfused(normed, inputs.positions(), inputs, m, at, hd, m.glob.kv_heads, at.banks,
                     at.banks.k_norm, at.banks.k_norm_eps, pages)
     o = ops.attn.prefill(q, plan_draft, pages, None, hd, m.glob.kv_heads, at.sm_scale)
-    o = ops.linear.matmul(o, a.o_proj)
+    o = a.o_proj(o)
     dy = ops.elemwise.residual_add(rmsnorm(o, a.post_attn_norm, a.norm_eps), dy)
     mlp_in = rmsnorm(dy, a.pre_ffw_norm, a.norm_eps)
-    gate, up = ops.linear.matmul(mlp_in, a.gate), ops.linear.matmul(mlp_in, a.up)
-    act = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
-    f = ops.linear.matmul(act, a.down)
+    act = ops.linear.glu(a.gate(mlp_in), gating.geglu_tanh(), up = a.up(mlp_in))
+    f = a.down(act)
     dy = ops.elemwise.residual_add(rmsnorm(f, a.post_ffw_norm, a.norm_eps), dy)
 
     draft = ops.attn.logit_softcap(ops.linear.lm_head(rmsnorm(dy, m.final_norm, m.final_norm_eps), m.embed), m.softcap)
@@ -1075,8 +1075,8 @@ def assistant_draft(m, inputs, positions, x, logits, root):
     dx = x.on(fact.drafts())
     dlogits = logits.on(fact.drafts())
     token = ops.sampling.argmax([dlogits])
-    e = ops.gather.embed(token, m.embed, m.vocab) * root
-    y = ops.linear.matmul(ops.gather.concat_cols([e, dx]), a.pre)
+    e = m.embed(token) * root
+    y = a.pre(ops.gather.concat_cols([e, dx]))
     for w in a.layers:
         at = w.attn
         d, kv_heads, win = geometry(m, at.reading)
@@ -1084,12 +1084,11 @@ def assistant_draft(m, inputs, positions, x, logits, root):
         normed = rmsnorm(y, w.attn_norm, a.norm_eps)
         q = q_only(normed, dpos, m, at, d, at.banks.q_proj)
         o = ops.attn.prefill(q, plan_draft[at.reading], pages, win, d, kv_heads, at.sm_scale)
-        o = ops.linear.matmul(o, w.o_proj)
+        o = w.o_proj(o)
         y = ops.elemwise.residual_add(rmsnorm(o, w.post_attn_norm, a.norm_eps), y)
         mlp_in = rmsnorm(y, w.pre_ffw_norm, a.norm_eps)
-        gate, up = ops.linear.matmul(mlp_in, w.gate), ops.linear.matmul(mlp_in, w.up)
-        act = ops.linear.glu(gate, gating.geglu_tanh(), up = up)
-        f = ops.linear.matmul(act, w.down)
+        act = ops.linear.glu(w.gate(mlp_in), gating.geglu_tanh(), up = w.up(mlp_in))
+        f = w.down(act)
         y = ops.elemwise.residual_add(rmsnorm(f, w.post_ffw_norm, a.norm_eps), y)
         y = ops.elemwise.scale(w.scalar, y)
     draft = ops.linear.lm_head(rmsnorm(y, a.norm, a.norm_eps), a.embed)
@@ -1099,44 +1098,47 @@ def assistant_draft(m, inputs, positions, x, logits, root):
 
 def clipped(x, c):
     if c.clip == None:
-        return ops.linear.matmul(x, c.bank)
+        return c.bank(x)
     k = c.clip
     held = ops.elemwise.clamp_learned(ops.elemwise.copy(x), k.in_lo, k.in_hi)
-    return ops.elemwise.clamp_learned(ops.linear.matmul(held, c.bank), k.out_lo, k.out_hi)
+    return ops.elemwise.clamp_learned(c.bank(held), k.out_lo, k.out_hi)
 
-def tower(inputs, t):
+def tower_block_fwd(b, y, t, segments, grid):
     d = t.head_dim
+    n = rmsnorm(y, b.attn_norm, t.norm_eps)
+    q = rmsnorm_per_head(b.q(n), b.q_norm, d, t.norm_eps)
+    k = rmsnorm_per_head(b.k(n), b.k_norm, d, t.norm_eps)
+    v = rmsnorm_no_scale(b.v(n), d, t.norm_eps)
+    q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "split", d), k = k)
+    o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
+    y = ops.elemwise.residual_add(rmsnorm(b.o(o), b.post_attn_norm, t.norm_eps), y)
+
+    n = rmsnorm(y, b.pre_ffw_norm, t.norm_eps)
+    act = ops.linear.glu(b.gate(n), gating.geglu_tanh(), up = b.up(n))
+    return ops.elemwise.residual_add(rmsnorm(b.down(act), b.post_ffw_norm, t.norm_eps), y)
+
+def run_tower(inputs, t):
     x = ops.gather.pixels(inputs.pixels(3 * t.patch * t.patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "hwc", 1)
     segments = inputs.patch_segments()
     grid = inputs.patch_positions()
 
-    y = ops.linear.matmul(x, t.patch_embed)
+    y = t.patch_embed(x)
     ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "axes", t.grid_side)
     pos = ops.gather.embed_weighted(ids, weights, t.pos_embed, t.positions)
     y = ops.elemwise.residual_add(pos, y)
 
     for b in t.blocks:
-        n = rmsnorm(y, b.attn_norm, t.norm_eps)
-        q = rmsnorm_per_head(clipped(n, b.q), b.q_norm, d, t.norm_eps)
-        k = rmsnorm_per_head(clipped(n, b.k), b.k_norm, d, t.norm_eps)
-        v = rmsnorm_no_scale(clipped(n, b.v), d, t.norm_eps)
-        q, k = ops.elemwise.rope(q, grid, d, t.theta, rotary.mrope([0, d // 4, d // 4], "split", d), k = k)
-        o = ops.attn.dense(q, k, v, segments, d, t.sm_scale)
-        y = ops.elemwise.residual_add(rmsnorm(clipped(o, b.o), b.post_attn_norm, t.norm_eps), y)
-
-        n = rmsnorm(y, b.pre_ffw_norm, t.norm_eps)
-        act = ops.linear.glu(clipped(n, b.gate), gating.geglu_tanh(), up = clipped(n, b.up))
-        y = ops.elemwise.residual_add(rmsnorm(clipped(act, b.down), b.post_ffw_norm, t.norm_eps), y)
+        y = b(y, t, segments, grid)
 
     pooled = ops.gather.pool_rows(y, t.pool) * f32(sqrt(t.hidden))
     if t.std != None:
         pooled = ops.elemwise.standardize(pooled, t.std.bias, t.std.scale)
-    return ops.linear.matmul(pooled, t.projection)
+    return t.projection(pooled)
 
 def qkv_unfused(x, pos, inputs, m, at, d, kv_heads, banks, k_norm, k_norm_eps, pages):
     write_page = inputs.write_page(at.kv)
     write_offset = inputs.write_offset(at.kv)
-    q, k, v = ops.linear.matmul(x, banks.q), ops.linear.matmul(x, banks.k), ops.linear.matmul(x, banks.v)
+    q, k, v = banks.q(x), banks.k(x), banks.v(x)
     v = rmsnorm_no_scale(v, d, at.q_norm_eps)
     q = rmsnorm_per_head(q, at.q_norm, d, at.q_norm_eps)
     k = rmsnorm_per_head(k, k_norm, d, k_norm_eps)
@@ -1155,7 +1157,7 @@ def qkv_unfused(x, pos, inputs, m, at, d, kv_heads, banks, k_norm, k_norm_eps, p
     return q
 
 def q_only(x, pos, m, at, d, q_proj):
-    q = rmsnorm_per_head(ops.linear.matmul(x, q_proj), at.q_norm, d, at.q_norm_eps)
+    q = rmsnorm_per_head(q_proj(x), at.q_norm, d, at.q_norm_eps)
     if at.reading == GLOBAL:  # proportional, as above
         return ops.elemwise.rope(q, pos, d, m.glob.theta, rotary.partial(m.glob.rotary_dim, span = d // 2))
     return ops.elemwise.rope(q, pos, d, m.sliding.theta, rotary.partial(d))
