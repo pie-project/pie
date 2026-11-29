@@ -769,9 +769,6 @@ fn cap_loopback_vram(residency: &mut engine::Residency, all_loopback: bool, byte
     {
         residency.device.budget = Some(bytes);
     }
-    if residency.device_kv_budget.is_none() && residency.device_kv_tokens.is_none() {
-        residency.device_kv_budget = Some(1u64 << 30);
-    }
 }
 
 #[cfg(feature = "net")]
@@ -1962,5 +1959,19 @@ mod topology_tests {
         assert!(!all_loopback_endpoints(&remote));
         assert!(!tp_uses_uds_shm(all_loopback_endpoints(&remote)));
         assert_eq!(tp_uses_uds_shm(all_loopback_endpoints(&local)), cfg!(unix));
+    }
+
+    #[test]
+    fn cap_loopback_vram_respects_explicit_budget_without_forcing_small_kv_cap() {
+        let mut unbudgeted = engine::Residency::default();
+        cap_loopback_vram(&mut unbudgeted, true, 8u64 << 30);
+        assert_eq!(unbudgeted.device.budget, Some(8u64 << 30));
+        assert_eq!(unbudgeted.device_kv_budget, None);
+
+        let mut explicit = engine::Residency::default();
+        explicit.device.budget = Some(6u64 << 30);
+        cap_loopback_vram(&mut explicit, true, 8u64 << 30);
+        assert_eq!(explicit.device.budget, Some(6u64 << 30));
+        assert_eq!(explicit.device_kv_budget, None);
     }
 }
