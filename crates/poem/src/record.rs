@@ -37,7 +37,8 @@ primitive!(
     poem_ir::Elemwise,
     poem_ir::Gather,
     poem_ir::Collective,
-    poem_ir::Conv
+    poem_ir::Conv,
+    poem_ir::Extern
 );
 
 /// A value recorded once a trace, by its parts.

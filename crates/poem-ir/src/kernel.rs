@@ -100,10 +100,257 @@ pub struct PatternSpec {
     pub alts: Vec<PatternAlt>,
 }
 
+/// Static 4-lifetime scratch & step-plan buffer requirements declared by a
+/// [`KernelSpec`] or returned by a Layer-2 `PieKernelVtable::plan()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScratchSpec {
+    /// Ephemeral Arena scratch (fixed bytes, live strictly across `cover.span`).
+    #[serde(default)]
+    pub ephemeral_bytes: u64,
+    /// Ephemeral Arena scratch scaled by bucket rows (`rows * ephemeral_per_row_bytes`).
+    #[serde(default)]
+    pub ephemeral_per_row_bytes: u64,
+    /// Persistent zero-initialized slab allocated once at `load()`.
+    #[serde(default)]
+    pub zeroed_bytes: u64,
+    /// Per-step pinned host plan buffer size (written in `prepare()`).
+    #[serde(default)]
+    pub step_plan_host_bytes: u64,
+    /// Per-step device plan buffer size (H2D-copied once per step from host plan).
+    #[serde(default)]
+    pub step_plan_device_bytes: u64,
+    /// Optional deduplication key sharing one `prepare()` + step-plan slab
+    /// across multiple layers (e.g. `"paged_attn_plan"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_plan_key: Option<String>,
+}
+
+impl ScratchSpec {
+    /// Computes total ephemeral Arena scratch bytes for a given bucket ceiling.
+    #[must_use]
+    pub const fn ephemeral_for_rows(&self, max_rows: u32) -> u64 {
+        self.ephemeral_bytes
+            .saturating_add(self.ephemeral_per_row_bytes.saturating_mul(max_rows as u64))
+    }
+
+    /// Returns `true` if all scratch and plan fields are zero/empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ephemeral_bytes == 0
+            && self.ephemeral_per_row_bytes == 0
+            && self.zeroed_bytes == 0
+            && self.step_plan_host_bytes == 0
+            && self.step_plan_device_bytes == 0
+            && self.shared_plan_key.is_none()
+    }
+}
+
+/// Declarative grid/block dimension expression for Layer-1 [`GenericLaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DimExpr {
+    Const(u32),
+    /// `ceil_div(live_rows, div)`
+    LiveRowsCeilDiv(u32),
+    /// `ceil_div(bucket_rows, div)`
+    BucketRowsCeilDiv(u32),
+    /// `ceil_div(cols(slot), div)`
+    ColsCeilDiv { slot: String, div: u32 },
+    /// `ceil_div(attr(name), div)`
+    AttrCeilDiv { name: String, div: u32 },
+    /// `sm_count * mult`
+    SmCountMul(u32),
+}
+
+impl DimExpr {
+    /// Returns `true` if evaluating this dimension depends on host `live_rows`.
+    #[must_use]
+    pub const fn uses_live_rows(&self) -> bool {
+        matches!(self, Self::LiveRowsCeilDiv(_))
+    }
+}
+
+/// Declarative kernel argument expression for Layer-1 [`GenericLaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LaunchArg {
+    /// Read-only device pointer to canonical input slot (`ins[slot]`).
+    InPtr { slot: String, offset_by_window: bool },
+    /// Writable device pointer to canonical output slot (`outs[slot]`).
+    OutPtr { slot: String, offset_by_window: bool },
+    /// Host-side live row count (`u32`), patched in CUDA Graphs via `cuGraphExecKernelNodeSetParams`.
+    LiveRows,
+    /// Captured bucket row ceiling (`u32`).
+    BucketRows,
+    /// Device pointer to runtime-updated `{ offset, live }` window struct.
+    DeviceWindowPtr,
+    /// Bound scalar attribute (`attrs[name]`).
+    Attr { name: String },
+    /// Column width (`u32`) of bound tensor slot.
+    Cols { slot: String },
+    /// Row stride in elements (`u32`) of bound tensor slot.
+    Stride { slot: String },
+    /// Ephemeral Arena scratch pointer for this cover.
+    ScratchPtr,
+    /// Persistent zeroed slab pointer for this cover.
+    ZeroedScratchPtr,
+    /// Null device pointer (`0u64`).
+    NullPtr,
+    /// Constant scalar literals.
+    ConstU32(u32),
+    ConstI32(i32),
+    ConstF32(f32),
+    ConstU64(u64),
+}
+
+impl LaunchArg {
+    /// Returns `true` if this argument changes per-fire and therefore requires
+    /// internal CUDA Graph kernel-node param patching when captured.
+    #[must_use]
+    pub const fn needs_graph_patch(&self) -> bool {
+        matches!(
+            self,
+            Self::LiveRows
+                | Self::InPtr {
+                    offset_by_window: true,
+                    ..
+                }
+                | Self::OutPtr {
+                    offset_by_window: true,
+                    ..
+                }
+        )
+    }
+}
+
+/// One kernel launch pass inside a Layer-1 [`GenericLaunchSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaunchPass {
+    pub entry: String,
+    pub grid: [DimExpr; 3],
+    pub block: [DimExpr; 3],
+    #[serde(default)]
+    pub max_dynamic_smem: u32,
+    #[serde(default)]
+    pub shared_mem_bytes: u32,
+    #[serde(default)]
+    pub args: Vec<LaunchArg>,
+}
+
+/// Layer-1 declarative compiled-binary launch specification (`.cubin`/`.ptx`/
+/// `.fatbin`/`.hsaco`/`.metallib`/`.spv`/`.wgsl`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenericLaunchSpec {
+    /// Path to compiled binary (relative to `optim.star` or resolved absolute path).
+    pub binary: String,
+    /// Embedded binary bytes populated by `$PIE_HOME/kernels/` overlay or `build.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binary_bytes: Vec<u8>,
+    /// One or more sequential kernel launch passes executed on the borrowed stream.
+    pub passes: Vec<LaunchPass>,
+    /// Scratch requirements for this launch sequence.
+    #[serde(default)]
+    pub scratch: ScratchSpec,
+}
+
+/// Layer-1 declarative TPU Mosaic `.mosaic.mlir` `@tpu_custom_call` spec.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MosaicSpec {
+    pub mlir_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mlir_body: String,
+    pub call_target: String,
+    #[serde(default)]
+    pub has_side_effect: bool,
+}
+
+/// One bucket-ceiling dispatch arm inside [`KernelImpl::ByBucketRows`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketArm {
+    /// `Some(n)` matches `bucket_rows <= n`; `None` is `otherwise` (matches all larger buckets).
+    pub max_rows: Option<u32>,
+    pub impl_: Box<KernelImpl>,
+}
+
+/// Backend realization payload attached to a [`KernelSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum KernelImpl {
+    /// Engine built-in kernel dispatched by symbol.
+    #[default]
+    Builtin,
+    /// Layer-1 CUDA `.cubin`/`.ptx`/`.fatbin` launch (`cuModuleLoadData` + `cuLaunchKernelEx`).
+    CudaLaunch(GenericLaunchSpec),
+    /// Layer-1 ROCm `.hsaco` launch.
+    RocmLaunch(GenericLaunchSpec),
+    /// Layer-1 Metal `.metallib` launch.
+    MetalLaunch(GenericLaunchSpec),
+    /// Layer-1 Vulkan/WebGPU `.spv`/`.wgsl` launch.
+    GpuLaunch(GenericLaunchSpec),
+    /// Layer-1 TPU Mosaic `.mosaic.mlir` `@tpu_custom_call`.
+    MosaicCall(MosaicSpec),
+    /// Layer-2 stateful C-ABI `PieKernelVtable` `.so`/`.dylib` or static `rlib` pack.
+    SoPlugin {
+        library: String,
+        entry: String,
+        #[serde(default)]
+        scratch: ScratchSpec,
+    },
+    /// Declarative bucket-range dispatch table (`by_bucket_rows([...])`).
+    ByBucketRows(Vec<BucketArm>),
+}
+
+impl KernelImpl {
+    /// Returns `true` when this impl is an exhaustive `ByBucketRows` table
+    /// (contains an `otherwise` arm with `max_rows == None`).
+    #[must_use]
+    pub fn is_exhaustive_bucket_table(&self) -> bool {
+        match self {
+            Self::ByBucketRows(arms) => arms.iter().any(|a| a.max_rows.is_none()),
+            _ => false,
+        }
+    }
+
+    /// Returns the scratch spec for this realization (non-bucket-dispatched).
+    #[must_use]
+    pub fn scratch(&self) -> ScratchSpec {
+        match self {
+            Self::CudaLaunch(g)
+            | Self::RocmLaunch(g)
+            | Self::MetalLaunch(g)
+            | Self::GpuLaunch(g) => g.scratch.clone(),
+            Self::SoPlugin { scratch, .. } => scratch.clone(),
+            Self::Builtin | Self::MosaicCall(_) | Self::ByBucketRows(_) => ScratchSpec::default(),
+        }
+    }
+
+    /// Returns all unique `shared_plan_key`s declared across this impl (and any bucket arms).
+    pub fn collect_shared_plan_keys<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::CudaLaunch(g)
+            | Self::RocmLaunch(g)
+            | Self::MetalLaunch(g)
+            | Self::GpuLaunch(g) => {
+                if let Some(k) = g.scratch.shared_plan_key.as_deref() {
+                    out.push(k);
+                }
+            }
+            Self::SoPlugin { scratch, .. } => {
+                if let Some(k) = scratch.shared_plan_key.as_deref() {
+                    out.push(k);
+                }
+            }
+            Self::ByBucketRows(arms) => {
+                for arm in arms {
+                    arm.impl_.collect_shared_plan_keys(out);
+                }
+            }
+            Self::Builtin | Self::MosaicCall(_) => {}
+        }
+    }
+}
+
 /// Per-backend kernel realization specification (`kernels/<backend>/optim.star`).
 ///
 /// Pairs a shared [`PatternSpec`] `(symbol, form)` with backend ABI, aliasing,
-/// layout requirements, physical [`TensorReq`]s, and latency estimate.
+/// layout requirements, physical [`TensorReq`]s, scratch budgets, and latency estimate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KernelSpec {
     pub symbol: String,
@@ -115,6 +362,12 @@ pub struct KernelSpec {
     pub abi: BindingAbi,
     pub cost_us: f32,
     pub unconditional: bool,
+    /// Whether this kernel realization is allowed to return `Declined` at runtime.
+    ///
+    /// Covers over `Operation::Extern`, `Operation::Collective`, and weight-dequant
+    /// ops (`BitUnpack`/`CodebookLut`/`MinifloatCast`) MUST have `may_decline == false`.
+    #[serde(default)]
+    pub may_decline: bool,
     pub forbids_aliasing: bool,
     /// Slot-named in-place alias pairs `(out_slot, in_slot)`.
     pub inplace: Vec<(String, String)>,
@@ -122,6 +375,12 @@ pub struct KernelSpec {
     pub layout_reqs: Vec<(String, LayoutReq)>,
     /// Slot-named physical tensor constraints `(slot_name, TensorReq)`.
     pub require: Vec<(String, TensorReq)>,
+    /// Static scratch / step-plan buffer budget declared on this spec.
+    #[serde(default)]
+    pub scratch: ScratchSpec,
+    /// Realization implementation (`Builtin`, Layer-1 launch, Layer-2 `.so`, or `ByBucketRows`).
+    #[serde(default)]
+    pub impl_: KernelImpl,
     /// BLAKE3 hash of the implementation recipe / binary (for TP/EP consensus).
     pub impl_hash: [u8; 32],
 }
@@ -143,10 +402,13 @@ impl KernelSpec {
             abi: BindingAbi::capture_safe(),
             cost_us: 20.0,
             unconditional: false,
+            may_decline: true,
             forbids_aliasing: false,
             inplace: Vec::new(),
             layout_reqs: Vec::new(),
             require: Vec::new(),
+            scratch: ScratchSpec::default(),
+            impl_: KernelImpl::Builtin,
             impl_hash,
         }
     }
@@ -204,7 +466,21 @@ pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> PlanDigest 
                         h.update(&call.digest().to_le_bytes());
                         if let Some(spec) = specs.iter().find(|s| s.symbol == call.symbol) {
                             h.update(&spec.impl_hash);
+                            if let Some(k) = spec.scratch.shared_plan_key.as_deref() {
+                                h.update(&(k.len() as u32).to_le_bytes());
+                                h.update(k.as_bytes());
+                            }
+                            let mut keys = Vec::new();
+                            spec.impl_.collect_shared_plan_keys(&mut keys);
+                            for k in keys {
+                                h.update(&(k.len() as u32).to_le_bytes());
+                                h.update(k.as_bytes());
+                            }
                         }
+                    }
+                    if let Some(k) = cand.scratch.shared_plan_key.as_deref() {
+                        h.update(&(k.len() as u32).to_le_bytes());
+                        h.update(k.as_bytes());
                     }
                 }
                 crate::cover::Binding::SynthRegion(key) => {

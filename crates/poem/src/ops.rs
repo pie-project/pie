@@ -9,6 +9,7 @@ pub mod attn;
 pub mod collective;
 pub mod conv;
 pub mod elemwise;
+pub mod extern_op;
 pub mod gather;
 pub mod linear;
 pub mod sampling;

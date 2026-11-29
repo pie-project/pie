@@ -70,8 +70,41 @@ pub enum RealizeGuard {
     Unconditional,
     /// Applies statically whenever the node's request class satisfies `Guard`.
     StaticFact(Guard),
+    /// Applies for a contiguous range of bucket rows `min_rows..=max_rows`
+    /// (`max_rows == None` denotes the `otherwise` upper arm).
+    BucketRange {
+        min_rows: u32,
+        max_rows: Option<u32>,
+    },
     /// Runtime dispatch guard (e.g., batch-size or token-count heuristic).
     Dynamic { batch_dep: bool },
+}
+
+impl RealizeGuard {
+    /// Returns `true` if this guard can be active for any fire with at most
+    /// `max_rows` rows (used by Dual-Arena carving to skip prefill-only scratch
+    /// inside decode-only `arena_forked`).
+    #[must_use]
+    pub const fn active_within_rows(&self, max_rows: u32) -> bool {
+        match *self {
+            Self::BucketRange { min_rows, .. } => max_rows >= min_rows,
+            Self::Unconditional | Self::StaticFact(_) | Self::Dynamic { .. } => true,
+        }
+    }
+
+    /// Returns `true` if this guard matches a specific bucket ceiling `rows`.
+    #[must_use]
+    pub const fn matches_rows(&self, rows: u32) -> bool {
+        match *self {
+            Self::BucketRange { min_rows, max_rows } => {
+                rows >= min_rows && match max_rows {
+                    Some(hi) => rows <= hi,
+                    None => true,
+                }
+            }
+            Self::Unconditional | Self::StaticFact(_) | Self::Dynamic { .. } => true,
+        }
+    }
 }
 
 /// Static bucket row ceiling frozen into a captured graph (Axiom 4.1).
@@ -417,6 +450,12 @@ pub struct Realization {
     pub guard: RealizeGuard,
     pub mode: ExecCapability,
     pub binding: Binding,
+    /// Whether this realization may decline at runtime and fall back to children.
+    #[serde(default)]
+    pub may_decline: bool,
+    /// Static scratch / step-plan buffer requirements carved into the Arena at `load()`.
+    #[serde(default, skip_serializing_if = "crate::kernel::ScratchSpec::is_empty")]
+    pub scratch: crate::kernel::ScratchSpec,
     /// Output -> input in-place alias pairs permitted by this realization
     /// (empty means this realization forbids in-place aliasing).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -648,21 +687,51 @@ pub fn cover_of_node(covers: &[Cover], node_count: usize) -> Vec<Option<CoverId>
 }
 
 /// Whether `cover`'s same-span `candidates` statically cover every request
-/// class in which any node of `cover.span` can execute (either via an
-/// [`RealizeGuard::Unconditional`] candidate, or via [`RealizeGuard::StaticFact`]
-/// candidates whose union covers the cover's full `ClassSet`).
+/// class and bucket size in which any node of `cover.span` can execute without
+/// declining:
+/// - a non-declining [`RealizeGuard::Unconditional`] candidate, OR
+/// - an exhaustive set of non-declining [`RealizeGuard::BucketRange`] arms
+///   covering `1..=∞` with no gaps (ending in `max_rows: None`), OR
+/// - non-declining [`RealizeGuard::StaticFact`] candidates whose union covers
+///   the cover's full `ClassSet`.
 #[must_use]
 pub fn is_class_total(cover: &Cover, classes: &ClassTable) -> bool {
     if cover
         .candidates
         .iter()
-        .any(|c| matches!(c.guard, RealizeGuard::Unconditional))
+        .any(|c| !c.may_decline && matches!(c.guard, RealizeGuard::Unconditional))
     {
         return true;
     }
+
+    // Exhaustive non-declining BucketRange table (`by_bucket_rows` with `otherwise`).
+    let mut ranges: Vec<(u32, Option<u32>)> = cover
+        .candidates
+        .iter()
+        .filter(|c| !c.may_decline)
+        .filter_map(|c| match c.guard {
+            RealizeGuard::BucketRange { min_rows, max_rows } => Some((min_rows, max_rows)),
+            _ => None,
+        })
+        .collect();
+    if !ranges.is_empty() {
+        ranges.sort_by_key(|&(lo, _)| lo);
+        let mut covered_until: u32 = 0;
+        for (lo, hi) in ranges {
+            if lo > covered_until.saturating_add(1) {
+                break;
+            }
+            match hi {
+                None => return true,
+                Some(end) => covered_until = covered_until.max(end),
+            }
+        }
+    }
+
     let static_guards: Vec<&Guard> = cover
         .candidates
         .iter()
+        .filter(|c| !c.may_decline)
         .filter_map(|c| match &c.guard {
             RealizeGuard::StaticFact(g) => Some(g),
             _ => None,
@@ -1066,6 +1135,8 @@ mod tests {
                 guard: RealizeGuard::Unconditional,
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::SynthRegion(0x1234),
+                may_decline: false,
+                scratch: Default::default(),
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
@@ -1097,6 +1168,8 @@ mod tests {
                 guard: RealizeGuard::Dynamic { batch_dep: true },
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::Pack(BindingId(0)),
+                may_decline: true,
+                scratch: Default::default(),
                 aliases: vec![(ValueId(2), ValueId(1))],
                 layout_reqs: vec![],
                 synth: None,
@@ -1112,6 +1185,8 @@ mod tests {
                 guard: RealizeGuard::StaticFact(Guard::Fact(0)),
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::Pack(BindingId(1)),
+                may_decline: false,
+                scratch: Default::default(),
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
@@ -1122,6 +1197,8 @@ mod tests {
                 guard: RealizeGuard::StaticFact(!Guard::Fact(0)),
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::Pack(BindingId(2)),
+                may_decline: false,
+                scratch: Default::default(),
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
@@ -1130,6 +1207,65 @@ mod tests {
             },
         ];
         assert!(elided_values(&trace, &classes)[2]);
+    }
+
+    #[test]
+    fn exhaustive_bucket_range_cover_elides_intermediates_unless_may_decline() {
+        let mut trace = dummy_trace_with_residual_and_norm();
+        let classes = resolve_classes(&trace).expect("classes");
+
+        // Exhaustive `1..=64` + `65..` with `may_decline = false` elides internal v2.
+        trace.covers = vec![Cover {
+            span: 0..2,
+            children: vec![],
+            ins: vec![ValueId(0), ValueId(1)],
+            outs: vec![ValueId(3)],
+            candidates: vec![
+                Realization {
+                    guard: RealizeGuard::BucketRange {
+                        min_rows: 1,
+                        max_rows: Some(64),
+                    },
+                    mode: ExecCapability::CaptureSafe,
+                    binding: Binding::Pack(BindingId(10)),
+                    may_decline: false,
+                    scratch: Default::default(),
+                    aliases: vec![],
+                    layout_reqs: vec![],
+                    synth: None,
+                    call: None,
+                    cost_us: 2.0,
+                },
+                Realization {
+                    guard: RealizeGuard::BucketRange {
+                        min_rows: 65,
+                        max_rows: None,
+                    },
+                    mode: ExecCapability::CaptureSafe,
+                    binding: Binding::Pack(BindingId(11)),
+                    may_decline: false,
+                    scratch: Default::default(),
+                    aliases: vec![],
+                    layout_reqs: vec![],
+                    synth: None,
+                    call: None,
+                    cost_us: 5.0,
+                },
+            ],
+        }];
+        assert!(elided_values(&trace, &classes)[2]);
+
+        // If either arm may decline, v2 must remain allocated in Arena.
+        trace.covers[0].candidates[1].may_decline = true;
+        assert!(!elided_values(&trace, &classes)[2]);
+
+        // If there is a gap (`1..=32`, `65..`), not bucket-total -> not elided.
+        trace.covers[0].candidates[1].may_decline = false;
+        trace.covers[0].candidates[0].guard = RealizeGuard::BucketRange {
+            min_rows: 1,
+            max_rows: Some(32),
+        };
+        assert!(!elided_values(&trace, &classes)[2]);
     }
 
     #[test]

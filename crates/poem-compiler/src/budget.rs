@@ -271,6 +271,7 @@ impl FamilyCosts {
             poem_ir::Operation::Sampling(_) => self.sampling,
             poem_ir::Operation::Ssm(_) => self.ssm,
             poem_ir::Operation::Conv(_) => self.conv,
+            poem_ir::Operation::Extern(_) => self.linear,
         }
     }
 }

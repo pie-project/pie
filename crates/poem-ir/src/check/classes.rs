@@ -527,7 +527,8 @@ fn writes_cache(op: &Operation) -> bool {
         | Operation::Elemwise(_)
         | Operation::Gather(_)
         | Operation::Collective(_)
-        | Operation::Sampling(_) => false,
+        | Operation::Sampling(_)
+        | Operation::Extern(_) => false,
         Operation::Ssm(op) => !matches!(op, Ssm::DynConv { .. }),
     }
 }

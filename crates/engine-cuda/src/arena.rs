@@ -341,6 +341,7 @@ mod tests {
             placements: Vec::new(),
             spans: Vec::new(),
             live_in: Vec::new(),
+            cover_scratch: Vec::new(),
             bytes,
         };
         let mut arena = Arena::reserve(3000).with_rungs(vec![(256, map(1000)), (1024, map(2000))]);
@@ -363,6 +364,7 @@ mod tests {
             placements: Vec::new(),
             spans: Vec::new(),
             live_in: Vec::new(),
+            cover_scratch: Vec::new(),
             bytes,
         };
         let mut arena = Arena::reserve(3000).with_rungs(vec![
@@ -420,6 +422,7 @@ mod tests {
             placements: vec![lane_value(0), lane_value(laid)],
             spans: vec![None, None],
             live_in: vec![poem_ir::ClassSet::default(); 2],
+            cover_scratch: Vec::new(),
             bytes: 2 * laid,
         };
         let refused = carve(

@@ -4302,6 +4302,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-kernel-abi"
+version = "0.6.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pie-kotlin-core"
 version = "0.6.0"
 dependencies = [

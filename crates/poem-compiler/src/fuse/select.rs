@@ -440,30 +440,95 @@ pub fn annotate_specs_where(
     for cand in chosen {
         let spec = &catalog.specs[cand.spec_idx];
         let remapped: BTreeSet<usize> = cand.matched.iter().map(|&old| cur_pos[old]).collect();
-        let realization = Realization {
-            guard: if spec.unconditional {
-                RealizeGuard::Unconditional
-            } else {
-                RealizeGuard::Dynamic { batch_dep: true }
-            },
-            mode: spec.abi.infer_capability(),
-            binding: Binding::Pack(BindingId(cand.spec_idx as u32)),
-            aliases: cand.aliases,
-            layout_reqs: cand.layout_reqs,
-            synth: None,
-            call: Some(cand.call),
-            cost_us: spec.cost_us,
+        let realizations = build_spec_realizations(spec, cand.spec_idx as u32, &cand);
+        let mut iter = realizations.into_iter();
+        let Some(first) = iter.next() else {
+            continue;
         };
-        if let Some((_, Some(new_pos))) =
-            cluster_and_attach_in_place(&mut trace, &mut uses, &remapped, realization, None)
+        if let Some((cid, maybe_pos)) =
+            cluster_and_attach_in_place(&mut trace, &mut uses, &remapped, first, None)
         {
-            for p in &mut cur_pos {
-                *p = new_pos[*p] as usize;
+            for extra in iter {
+                trace.covers[cid.0 as usize].candidates.push(extra);
+            }
+            if let Some(new_pos) = maybe_pos {
+                for p in &mut cur_pos {
+                    *p = new_pos[*p] as usize;
+                }
             }
         }
     }
 
     trace
+}
+
+/// Converts a backend [`KernelSpec`] into one or more [`Realization`]s (expanding
+/// `KernelImpl::ByBucketRows` into per-arm `RealizeGuard::BucketRange` candidates
+/// so Dual-Arena carving excludes inactive arms and `is_class_total` recognizes
+/// exhaustive bucket tables).
+fn build_spec_realizations(
+    spec: &KernelSpec,
+    spec_idx: u32,
+    cand: &Candidate,
+) -> Vec<Realization> {
+    let mode = spec.abi.infer_capability();
+    if let poem_ir::KernelImpl::ByBucketRows(arms) = &spec.impl_
+        && !arms.is_empty()
+    {
+        let mut prev_hi: u32 = 0;
+        let mut out = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let min_rows = prev_hi.saturating_add(1);
+            if let Some(hi) = arm.max_rows {
+                prev_hi = prev_hi.max(hi);
+            }
+            let arm_scratch = arm.impl_.scratch();
+            let scratch = if arm_scratch.is_empty() {
+                spec.scratch.clone()
+            } else {
+                arm_scratch
+            };
+            out.push(Realization {
+                guard: RealizeGuard::BucketRange {
+                    min_rows,
+                    max_rows: arm.max_rows,
+                },
+                mode,
+                binding: Binding::Pack(BindingId(spec_idx)),
+                may_decline: spec.may_decline,
+                scratch,
+                aliases: cand.aliases.clone(),
+                layout_reqs: cand.layout_reqs.clone(),
+                synth: None,
+                call: Some(cand.call.clone()),
+                cost_us: spec.cost_us,
+            });
+        }
+        return out;
+    }
+
+    let impl_scratch = spec.impl_.scratch();
+    let scratch = if impl_scratch.is_empty() {
+        spec.scratch.clone()
+    } else {
+        impl_scratch
+    };
+    vec![Realization {
+        guard: if spec.unconditional {
+            RealizeGuard::Unconditional
+        } else {
+            RealizeGuard::Dynamic { batch_dep: true }
+        },
+        mode,
+        binding: Binding::Pack(BindingId(spec_idx)),
+        may_decline: spec.may_decline,
+        scratch,
+        aliases: cand.aliases.clone(),
+        layout_reqs: cand.layout_reqs.clone(),
+        synth: None,
+        call: Some(cand.call.clone()),
+        cost_us: spec.cost_us,
+    }]
 }
 
 #[cfg(test)]

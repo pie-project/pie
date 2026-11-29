@@ -231,6 +231,8 @@ mod tests {
                 guard: RealizeGuard::Unconditional,
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::Pack(BindingId(0)),
+                may_decline: false,
+                scratch: Default::default(),
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,

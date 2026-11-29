@@ -679,6 +679,7 @@ mod tests {
             placements: Vec::new(),
             spans: Vec::new(),
             live_in: Vec::new(),
+            cover_scratch: Vec::new(),
             bytes: 0,
         }
     }

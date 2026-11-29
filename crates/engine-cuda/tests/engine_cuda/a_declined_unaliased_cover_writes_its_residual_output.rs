@@ -155,6 +155,8 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
                     // Unbound ID forces `try_pack_cover` to return `Ok(false)`
                     // and descend to primitive ops.
                     binding: Binding::Pack(BindingId(u32::MAX - 1)),
+                    may_decline: true,
+                    scratch: Default::default(),
                     aliases: Vec::new(),
                     layout_reqs: Vec::new(),
                     synth: None,

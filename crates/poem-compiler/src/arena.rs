@@ -1,6 +1,6 @@
 use poem_ir::{
-    ClassSet, ClassTable, Def, Dim, Dtype, Operands, RowAxis, RuntimeInput, StructKind, Trace, Ty,
-    ValueId,
+    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Operands, RowAxis, RuntimeInput, StructKind,
+    Trace, Ty, ValueId,
 };
 
 use crate::budget::Budgets;
@@ -386,11 +386,22 @@ pub struct Extent {
     pub bytes: u64,
 }
 
+/// Ephemeral scratch buffer statically carved in the Arena for one [`Cover`],
+/// live strictly over `cover.span` (reusing dead Arena bytes across layers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverScratchSlot {
+    pub cover: CoverId,
+    pub offset: u64,
+    pub bytes: u64,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArenaMap {
     pub placements: Vec<Placement>,
     pub spans: Vec<Option<Span>>,
     pub live_in: Vec<ClassSet>,
+    pub cover_scratch: Vec<CoverScratchSlot>,
     pub bytes: u64,
 }
 
@@ -415,6 +426,19 @@ impl ArenaMap {
     #[must_use]
     pub fn root(&self, value: ValueId) -> ValueId {
         root(&self.placements, value)
+    }
+
+    /// Returns the statically carved ephemeral Arena scratch extent for `cover`,
+    /// if any candidate active under this Arena's budget requested scratch bytes.
+    #[must_use]
+    pub fn cover_scratch(&self, cover: CoverId) -> Option<Extent> {
+        self.cover_scratch
+            .iter()
+            .find(|s| s.cover == cover)
+            .map(|s| Extent {
+                offset: s.offset,
+                bytes: s.bytes,
+            })
     }
 
     #[must_use]
@@ -672,35 +696,98 @@ fn carve_filtered(
     }
 
     let stacks = stacks(trace, &placements);
+    let cover_scratch_init = collect_cover_scratch(trace, budgets, classes, active);
     let mut conservative = placements.clone();
+    let mut scratch_blind = cover_scratch_init.clone();
     let blind = place(
         &mut conservative,
+        &mut scratch_blind,
         &spans,
         &live_in,
         &stacks,
         conc,
         Columns::PerValue,
     );
+    let mut scratch_shared = cover_scratch_init;
     let shared = place(
         &mut placements,
+        &mut scratch_shared,
         &spans,
         &live_in,
         &stacks,
         conc,
         Columns::Shared,
     );
-    let (placements, bytes) = if shared < blind {
-        (placements, shared)
+    let (placements, cover_scratch, bytes) = if shared < blind {
+        (placements, scratch_shared, shared)
     } else {
-        (conservative, blind)
+        (conservative, scratch_blind, blind)
     };
 
     Ok(ArenaMap {
         placements,
         spans,
         live_in,
+        cover_scratch,
         bytes,
     })
+}
+
+/// Collects ephemeral Arena scratch requirements for every [`poem_ir::Cover`]
+/// active under `budgets.tokens.max_tokens` (and optional `active` class set).
+///
+/// For `arena_forked` (`narrow` budget), `RealizeGuard::BucketRange` arms whose
+/// `min_rows > budgets.tokens.max_tokens` are automatically excluded, keeping
+/// prefill-only scratch out of decode-only Arenas.
+fn collect_cover_scratch(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    active: Option<&ClassSet>,
+) -> Vec<CoverScratchSlot> {
+    let max_rows = budgets.tokens.max_tokens;
+    let mut out = Vec::new();
+    for (ci, cover) in trace.covers.iter().enumerate() {
+        if cover.span.is_empty() {
+            continue;
+        }
+        if let Some(active_set) = active {
+            let mut cover_classes = ClassSet::default();
+            for j in cover.span.start..cover.span.end {
+                if let Some(mask) = classes.node_mask.get(j as usize) {
+                    widen(&mut cover_classes, mask);
+                }
+            }
+            if !cover_classes.is_empty() && cover_classes.disjoint(active_set) {
+                continue;
+            }
+        }
+        let mut max_bytes = 0u64;
+        for cand in &cover.candidates {
+            if !cand.guard.active_within_rows(max_rows) {
+                continue;
+            }
+            let arm_rows = match cand.guard {
+                poem_ir::RealizeGuard::BucketRange {
+                    max_rows: Some(hi), ..
+                } => max_rows.min(hi),
+                _ => max_rows,
+            };
+            max_bytes = max_bytes.max(cand.scratch.ephemeral_for_rows(arm_rows));
+        }
+        if max_bytes > 0 {
+            out.push(CoverScratchSlot {
+                cover: CoverId(ci as u32),
+                offset: 0,
+                bytes: max_bytes,
+                span: Span {
+                    first: cover.span.start,
+                    last: cover.span.end.saturating_sub(1),
+                },
+            });
+        }
+    }
+    out
 }
 
 fn rectangles(
@@ -1256,6 +1343,7 @@ fn pitch_and_bytes(slot: &Placement) -> Option<(RowExpr, u64, Dtype, u64)> {
 
 fn place(
     placements: &mut [Placement],
+    cover_scratch: &mut [CoverScratchSlot],
     spans: &[Option<Span>],
     live_in: &[ClassSet],
     stacks: &[Vec<usize>],
@@ -1298,6 +1386,7 @@ fn place(
                 span: spans[stack[0]].expect("`spans` answers every arena slot"),
                 classes: ClassSet::default(),
                 members: Vec::with_capacity(stack.len()),
+                scratch_slot: None,
             };
             for (layer, id) in stack.iter().enumerate() {
                 let span = spans[*id].expect("`spans` answers every arena slot");
@@ -1310,6 +1399,26 @@ fn place(
         })
         .collect();
     columns.extend(gather(placements, live_in, &order, mode));
+    // Add per-cover ephemeral scratch slots (sorted largest first so big
+    // scratch allocations pack tightly and non-overlapping layers reuse offsets).
+    let mut scratch_cols: Vec<Column> = cover_scratch
+        .iter()
+        .enumerate()
+        .map(|(si, slot)| Column {
+            size: align(slot.bytes),
+            span: slot.span,
+            classes: ClassSet::default(),
+            members: Vec::new(),
+            scratch_slot: Some(si),
+        })
+        .collect();
+    scratch_cols.sort_by(|a, b| {
+        b.size
+            .cmp(&a.size)
+            .then(a.span.first.cmp(&b.span.first))
+            .then(a.scratch_slot.cmp(&b.scratch_slot))
+    });
+    columns.extend(scratch_cols);
 
     const BUCKET: u32 = 256;
     const MAX_BUCKETS_PER_SPAN: usize = 4;
@@ -1358,11 +1467,15 @@ fn place(
             }
             at = at.max(*to);
         }
-        for (id, within) in &column.members {
-            let Placement::Arena { offset, .. } = &mut placements[*id] else {
-                unreachable!("only arena placements are gathered into columns")
-            };
-            *offset = at + within;
+        if let Some(si) = column.scratch_slot {
+            cover_scratch[si].offset = at;
+        } else {
+            for (id, within) in &column.members {
+                let Placement::Arena { offset, .. } = &mut placements[*id] else {
+                    unreachable!("only arena placements are gathered into columns")
+                };
+                *offset = at + within;
+            }
         }
         let idx = placed.len();
         placed.push((at, column.size, reach));
@@ -1393,6 +1506,8 @@ struct Column {
     classes: ClassSet,
     /// Each slot, and where it sits inside the column.
     members: Vec<(usize, u64)>,
+    /// When `Some(si)`, this column places `cover_scratch[si]` rather than SSA values.
+    scratch_slot: Option<usize>,
 }
 
 fn gather(
@@ -1433,6 +1548,7 @@ fn gather(
                     span: *span,
                     classes: classes.clone(),
                     members: vec![(*id, 0)],
+                    scratch_slot: None,
                 });
                 if mode == Columns::Shared
                     && let Some(p) = pitch
@@ -1646,6 +1762,8 @@ mod tests {
                 guard: RealizeGuard::Unconditional,
                 mode: ExecCapability::CaptureSafe,
                 binding: Binding::SynthRegion(0x9999),
+                may_decline: false,
+                scratch: Default::default(),
                 aliases: vec![],
                 layout_reqs: vec![],
                 synth: None,
@@ -1672,5 +1790,93 @@ mod tests {
         assert_eq!(covered.placements[z.0 as usize], Placement::Elided);
         assert_eq!(covered.placements[z.0 as usize].bytes(), 0);
         assert!(covered.placements[out.0 as usize].bytes() > 0);
+    }
+
+    #[test]
+    fn dual_arena_carves_bucket_scoped_cover_scratch_and_reuses_across_layers() {
+        use poem_ir::{Binding, BindingId, Cover, ExecCapability, Realization, RealizeGuard};
+        let mut b = Build::new();
+        let inp = b.input(64);
+        let x = b.op(inp, 64, Guard::Always);
+        let y = b.op(x, 64, Guard::Always);
+        let z = b.op(y, 64, Guard::Always);
+        b.out(z);
+
+        // Two sequential non-overlapping covers (node 1 and node 2), each with
+        // decode arm (1..=64 -> 4 KiB) and prefill arm (65.. -> 1 MiB).
+        for (ci, (in_v, out_v)) in [(x, y), (y, z)].into_iter().enumerate() {
+            let n = (ci + 1) as u32;
+            b.trace.covers.push(Cover {
+                span: n..(n + 1),
+                children: vec![],
+                ins: vec![in_v],
+                outs: vec![out_v],
+                candidates: vec![
+                    Realization {
+                        guard: RealizeGuard::BucketRange {
+                            min_rows: 1,
+                            max_rows: Some(64),
+                        },
+                        mode: ExecCapability::CaptureSafe,
+                        binding: Binding::Pack(BindingId(0)),
+                        may_decline: false,
+                        scratch: poem_ir::ScratchSpec {
+                            ephemeral_bytes: 4096,
+                            ..Default::default()
+                        },
+                        aliases: vec![],
+                        layout_reqs: vec![],
+                        synth: None,
+                        call: None,
+                        cost_us: 1.0,
+                    },
+                    Realization {
+                        guard: RealizeGuard::BucketRange {
+                            min_rows: 65,
+                            max_rows: None,
+                        },
+                        mode: ExecCapability::CaptureSafe,
+                        binding: Binding::Pack(BindingId(1)),
+                        may_decline: false,
+                        scratch: poem_ir::ScratchSpec {
+                            ephemeral_bytes: 1024 * 1024,
+                            ..Default::default()
+                        },
+                        aliases: vec![],
+                        layout_reqs: vec![],
+                        synth: None,
+                        call: None,
+                        cost_us: 4.0,
+                    },
+                ],
+            });
+        }
+
+        let classes = resolve_classes(&b.trace).expect("classes");
+        let regions = region::coalesce(&b.trace, &classes).expect("regions");
+        let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
+
+        // Full prefill arena (max_tokens = 256): allocates 1 MiB scratch, reused across both covers!
+        let mut prefill_budget = budget();
+        prefill_budget.tokens.max_tokens = 256;
+        let full = carve(&b.trace, &prefill_budget, &classes, &conc).expect("full");
+        let s0 = full.cover_scratch(CoverId(0)).expect("cover 0 scratch");
+        let s1 = full.cover_scratch(CoverId(1)).expect("cover 1 scratch");
+        assert_eq!(s0.bytes, 1024 * 1024);
+        assert_eq!(s1.bytes, 1024 * 1024);
+        assert_eq!(s0.offset, s1.offset, "non-overlapping covers must reuse Arena scratch");
+
+        // Decode-only arena (max_tokens = 64): skips the 1 MiB prefill arm completely!
+        let mut decode_budget = budget();
+        decode_budget.tokens.max_tokens = 64;
+        decode_budget.tokens.max_lanes = 64;
+        decode_budget.tokens.buckets.retain(|&b| b <= 64);
+        let narrow = carve(&b.trace, &decode_budget, &classes, &conc).expect("narrow");
+        let d0 = narrow.cover_scratch(CoverId(0)).expect("decode cover 0 scratch");
+        let d1 = narrow.cover_scratch(CoverId(1)).expect("decode cover 1 scratch");
+        assert_eq!(d0.bytes, 4096);
+        assert_eq!(d1.bytes, 4096);
+        assert_eq!(d0.offset, d1.offset);
+        assert!(narrow.bytes < 1024 * 1024, "decode arena must not allocate prefill scratch");
     }
 }

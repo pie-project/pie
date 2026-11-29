@@ -35,7 +35,7 @@ mod fixture;
 
 use poem_ir::{Operation, Trace};
 
-pub use arena::{ArenaMap, Concurrency, Extent, FireRows, Placement, RowExpr, Span};
+pub use arena::{ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span};
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
     VoxelLadder, fit_frame_slots, state_slots, voxels_within,
@@ -85,6 +85,7 @@ pub fn compile_axes_with_order(
 ) -> Result<CompiledModel, Error> {
     accept(trace, budgets, profile)?;
     let analysis = analysis::analyze(trace)?;
+    zero_cliff::enforce_cover_safety_gates(trace, &analysis.classes)?;
     temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order)
 }
 

@@ -28,14 +28,17 @@ pub use fact::{
 };
 pub use guard::Guard;
 pub use kernel::{
-    KernelSpec, KernelStage, PatternAlt, PatternSpec, PlanDigest, TensorReq, plan_consensus_digest,
+    BucketArm, DimExpr, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
+    LaunchPass, MosaicSpec, PatternAlt, PatternSpec, PlanDigest, ScratchSpec, TensorReq,
+    plan_consensus_digest,
 };
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, GateActivation,
+    ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, Extern, ExternOp,
+    GateActivation,
     GatedResidualAddMatch, Gather, GdnGatesMatch, GluAct, GluMatch, GridRule, IndexScore,
     LayernormMatch, Linear, MropeForm, NormAxis, NormGateMatch, NormGateNext, NormWeight,
     Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResBlendMatch,

@@ -252,6 +252,7 @@ fn payload(op: &Operation) -> usize {
         Operation::Sampling(op) => address(op),
         Operation::Ssm(op) => address(op),
         Operation::Conv(op) => address(op),
+        Operation::Extern(op) => address(op),
     }
 }
 

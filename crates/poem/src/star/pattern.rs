@@ -450,6 +450,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = 0)] priority: i32,
         #[starlark(default = "pre")] stage: &str,
         #[starlark(default = false)] unconditional: bool,
+        #[starlark(default = NoneOr::None)] may_decline: NoneOr<bool>,
         #[starlark(default = false)] forbids_aliasing: bool,
         #[starlark(default = NoneOr::None)] abi: NoneOr<UnpackList<String>>,
         #[starlark(default = UnpackFloat(20.0))] cost_us: UnpackFloat,
@@ -493,6 +494,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
+        let may_decline = may_decline.into_option().unwrap_or(!unconditional);
         let impl_hash = *blake3::hash(format!("{target}:{symbol}:{form}").as_bytes()).as_bytes();
         COLLECTED_SPECS.with(|list| {
             list.borrow_mut().push(KernelSpec {
@@ -504,10 +506,13 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 abi,
                 cost_us: cost_us.0 as f32,
                 unconditional,
+                may_decline,
                 forbids_aliasing,
                 inplace,
                 layout_reqs,
                 require,
+                scratch: poem_ir::ScratchSpec::default(),
+                impl_: poem_ir::KernelImpl::Builtin,
                 impl_hash,
             });
         });

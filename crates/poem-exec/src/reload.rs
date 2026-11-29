@@ -265,7 +265,16 @@ pub fn schedule_hash(
                     h.write_u8(2);
                     h.write_u8(u8::from(*batch_dep));
                 }
+                RealizeGuard::BucketRange { min_rows, max_rows } => {
+                    h.write_u8(3);
+                    h.write_u32(*min_rows);
+                    h.write_u32(max_rows.unwrap_or(u32::MAX));
+                }
             }
+            h.write_u8(u8::from(cand.may_decline));
+            h.write_u64(cand.scratch.ephemeral_bytes);
+            h.write_u64(cand.scratch.ephemeral_per_row_bytes);
+            h.write_u64(cand.scratch.zeroed_bytes);
             h.write_u8(cand.mode as u8);
             match cand.binding {
                 Binding::Pack(id) => {
@@ -442,6 +451,8 @@ mod tests {
                     guard: RealizeGuard::Unconditional,
                     mode: ExecCapability::CaptureSafe,
                     binding: Binding::Pack(BindingId(0)),
+                    may_decline: false,
+                    scratch: Default::default(),
                     aliases: vec![],
                     layout_reqs: vec![(1, r)],
                     synth: None,
@@ -509,6 +520,7 @@ mod tests {
             }],
             spans: vec![None],
             live_in: vec![],
+            cover_scratch: vec![],
             bytes,
         }
     }
@@ -580,6 +592,8 @@ mod tests {
             guard: RealizeGuard::Unconditional,
             mode: ExecCapability::CaptureSafe,
             binding: Binding::SynthRegion(0xdead_beef),
+            may_decline: false,
+            scratch: Default::default(),
             aliases: vec![],
             layout_reqs: vec![],
             synth: None,
