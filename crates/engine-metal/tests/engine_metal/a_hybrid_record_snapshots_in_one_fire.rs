@@ -5,7 +5,7 @@ use engine::frame::Shell as FrameShell;
 use engine_metal::Lane;
 use engine_metal::serve::{Seated, StepView};
 use engine_metal::store::layout::{FIXED, RING, WINDOWS};
-use poem_ir::{CacheRow, Operation, ops::Attn};
+use poem_ir::{CacheRow, Def, Operands, Operation, ops::Attn};
 
 use super::a_scattered_pool_serves_the_same_logits::{Load, close, fixture_from, word};
 
@@ -26,7 +26,20 @@ fn a_hybrid_record_snapshots_in_one_fire() {
         .trace(name, &deploy, name, poem::Platform::Metal)
         .unwrap();
     const WINDOW: u32 = 8;
-    for row in &mut trace.caches {
+    // Only rows a numbered layer reads are windowed; an unread cache row
+    // stays full.
+    let mut numbered = vec![false; trace.caches.len()];
+    let mut inputs = Vec::new();
+    for node in trace.nodes.iter().filter(|node| node.layer.is_some()) {
+        inputs.clear();
+        node.op.inputs(&mut inputs);
+        for value in &inputs {
+            if let Some(Def::Cache(row)) = trace.values.get(value.0 as usize).map(|v| &v.def) {
+                numbered[*row as usize] = true;
+            }
+        }
+    }
+    for (row, _) in trace.caches.iter_mut().zip(&numbered).filter(|(_, n)| **n) {
         if let CacheRow::Kv { window, .. } = row {
             *window = Some(WINDOW);
         }

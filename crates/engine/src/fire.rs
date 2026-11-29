@@ -467,7 +467,7 @@ impl Lane {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if !self.positions.is_empty() && self.positions.len() != self.tokens.len() {
             return Err(Error::Invalid(format!(
                 "lane in slot {} has {} positions for {} tokens",
@@ -536,7 +536,7 @@ impl Lane {
     /// that serves them as ring + buffer; the buffer starts at or below the
     /// lane's folded index after the fire; on a hybrid the rs fold is the
     /// same fold.
-    fn validate_window(&self, serves: Serves) -> Result<()> {
+    fn validate_window(&self, serves: Serves<'_>) -> Result<()> {
         let Some(window) = &self.window else {
             return Ok(());
         };
@@ -584,7 +584,7 @@ impl Lane {
         Ok(())
     }
 
-    fn validate_chunk_refs(&self, serves: Serves) -> Result<()> {
+    fn validate_chunk_refs(&self, serves: Serves<'_>) -> Result<()> {
         if self.tables.is_empty()
             && matches!(self.record, LaneRecord::Unstated)
             && self.slot_copies.is_empty()
@@ -593,9 +593,10 @@ impl Lane {
         {
             return Ok(());
         }
-        if !serves.chunks {
+        let Some(facts) = serves.chunks else {
             return Err(Error::unsupported("engine", CHUNK_REFS_WITHOUT_CHUNKS));
-        }
+        };
+        self.validate_snapshot_chunks(facts)?;
         let shapes = self
             .tables
             .iter()
@@ -783,34 +784,34 @@ const RS_VERBS_WITHOUT_DEVICE_HALF: &str =
     "Lane::rs beyond RsVerb::Fold: this engine has no device half for it";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Serves {
+pub struct Serves<'a> {
     pub rs_verbs: bool,
     pub adapter_attachments: bool,
     pub rs_snapshots: u32,
-    /// The engine has loaded: it states [`crate::chunk::ChunkFacts`] and
-    /// reads a lane's slot tables.
-    pub chunks: bool,
+    /// The engine has loaded: the [`ChunkFacts`] it states, against which
+    /// it reads a lane's slot tables and snapshot records.
+    pub chunks: Option<&'a ChunkFacts>,
     /// The engine serves windowed layers as ring + buffer
     /// ([`crate::Capabilities::windowed_state`]): it reads [`Lane::window`].
     pub windowed_state: bool,
 }
 
-impl Serves {
-    pub const NONE: Serves = Serves {
+impl<'a> Serves<'a> {
+    pub const NONE: Serves<'a> = Serves {
         rs_verbs: false,
         adapter_attachments: false,
         rs_snapshots: 0,
-        chunks: false,
+        chunks: None,
         windowed_state: false,
     };
 
     #[must_use]
-    pub fn of(caps: &crate::Capabilities) -> Serves {
+    pub fn of(caps: &'a crate::Capabilities) -> Serves<'a> {
         Serves {
             rs_verbs: caps.rs_verbs,
             adapter_attachments: caps.adapter_attachments,
             rs_snapshots: caps.rs_snapshots,
-            chunks: true,
+            chunks: Some(&caps.chunks),
             windowed_state: caps.windowed_state,
         }
     }
@@ -1454,7 +1455,7 @@ impl Step {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if self.lanes.is_empty() {
             return Err(Error::Invalid("a fire carries no lanes".into()));
         }
@@ -1585,20 +1586,12 @@ impl FrameSubmission {
         self.validate_for(Serves::NONE)
     }
 
-    pub fn validate_for(&self, serves: Serves) -> Result<()> {
+    pub fn validate_for(&self, serves: Serves<'_>) -> Result<()> {
         if self.steps.is_empty() {
             return Err(Error::Invalid("a frame carries no steps".into()));
         }
         for step in &self.steps {
             step.validate_for(serves)?;
-        }
-        Ok(())
-    }
-
-    /// Checks the snapshot destinations against the load's record shapes.
-    pub fn validate_snapshots(&self, facts: &ChunkFacts) -> Result<()> {
-        for lane in self.steps.iter().flat_map(|step| &step.lanes) {
-            lane.validate_snapshot_chunks(facts)?;
         }
         Ok(())
     }
@@ -1737,10 +1730,11 @@ mod tests {
 
     #[test]
     fn a_lane_folds_its_windowed_and_recurrent_layers_once() {
+        let facts = ChunkFacts::default();
         let serves = Serves {
             windowed_state: true,
             rs_verbs: true,
-            chunks: true,
+            chunks: Some(&facts),
             ..Serves::NONE
         };
         let fold = WindowFold {
