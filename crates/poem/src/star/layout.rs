@@ -35,6 +35,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] dtype: Option<Value<'v>>,
         #[starlark(require = named)] values: Option<UnpackList<UnpackFloat>>,
     ) -> anyhow::Result<WeightValue> {
+        crate::star::module::require_declare("weight")?;
         let stated = match dtype.filter(|d| !d.is_none()) {
             Some(dtype) => precision(dtype)?,
             None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {

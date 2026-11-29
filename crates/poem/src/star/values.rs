@@ -221,6 +221,14 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             },
         ))
     }
+    /// Reuse this weight as a callable linear projection (`matmul`) sharing
+    /// the exact same underlying object and canonical path.
+    fn as_linear<'v>(this: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+        Ok(heap.alloc(crate::star::module::Module {
+            state: this,
+            forward: heap.alloc(crate::star::module::BuiltinForward::Linear),
+        }))
+    }
 }
 
 /// The rows a forward branches onto.
@@ -260,10 +268,16 @@ pub fn predicate<'v>(value: Value<'v>) -> anyhow::Result<Predicate> {
         .ok_or_else(|| anyhow::anyhow!("a fact was wanted, not {}", value.get_type()))
 }
 
-/// The weight `value` is.
+/// The weight `value` is (either a plain [`WeightValue`] or a weight-backed
+/// Stage-0 [`Module`]).
 pub fn weight<'v>(value: Value<'v>) -> anyhow::Result<Weight> {
-    value
-        .downcast_ref::<WeightValue>()
-        .map(|w| w.0.clone())
-        .ok_or_else(|| anyhow::anyhow!("a weight was wanted, not {}", value.get_type()))
+    if let Some(w) = value.downcast_ref::<WeightValue>() {
+        return Ok(w.0.clone());
+    }
+    if let Some(m) = crate::star::module::Module::from_value(value)
+        && let Some(w) = m.state.downcast_ref::<WeightValue>()
+    {
+        return Ok(w.0.clone());
+    }
+    anyhow::bail!("a weight was wanted, not {}", value.get_type())
 }

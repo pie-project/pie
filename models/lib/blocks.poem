@@ -35,3 +35,14 @@ def swiglu(x, w):
     """The SwiGLU MLP through `w.gate`, `w.up` and `w.down`."""
     gate, up = ops.linear.matmul(x, w.gate), ops.linear.matmul(x, w.up)
     return ops.linear.matmul(ops.linear.glu(gate, gating.swiglu(), up = up), w.down)
+
+def swiglu_module(hidden, inter, dt):
+    """Composable Stage-0 SwiGLU MLP (`module(s, forward)`)."""
+    s = struct(
+        gate = linear(hidden, inter, dt),
+        up = linear(hidden, inter, dt),
+        down = linear(inter, hidden, dt),
+    )
+    def forward(s, x):
+        return s.down(ops.linear.glu(s.gate(x), gating.swiglu(), up = s.up(x)))
+    return module(s, forward)

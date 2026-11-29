@@ -11,12 +11,24 @@ use starlark::values::structs::{AllocStruct, StructRef};
 use starlark::values::tuple::{AllocTuple, TupleRef};
 use starlark::values::{Heap, Value as Star, ValueLike};
 
+use crate::star::module::{DeferredLeaf, LeafKind, Module};
 use crate::star::state::StateValue;
 use crate::star::values::WeightValue;
+
+/// A canonical multi-path alias recorded when the same weight, leaf, or state
+/// is visited at a second path during `paths::named`'s pre-order walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasOf {
+    pub path: String,
+    pub canonical: String,
+}
 
 thread_local! {
     /// While set, each renaming: a weight's stated name and its path.
     pub(crate) static RENAMED: RefCell<Option<Vec<(String, String)>>> =
+        const { RefCell::new(None) };
+    /// While set, each canonical alias discovered during `paths::named`.
+    pub(crate) static ALIASES: RefCell<Option<Vec<AliasOf>>> =
         const { RefCell::new(None) };
 }
 
@@ -29,10 +41,36 @@ pub fn renamed<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, String)>) {
     (out, log)
 }
 
-/// What makes two weights one: the object, or a name a Rust caller stated.
+/// `f`, and every canonical multi-path alias discovered during `paths::named`.
+pub fn aliases<R>(f: impl FnOnce() -> R) -> (R, Vec<AliasOf>) {
+    ALIASES.with(|a| *a.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let log = ALIASES.with(|a| a.borrow_mut().take()).unwrap_or_default();
+    (out, log)
+}
+
+fn record_alias(path: &str, canonical: &str) {
+    if path == canonical {
+        return;
+    }
+    ALIASES.with(|a| {
+        if let Some(log) = a.borrow_mut().as_mut() {
+            if !log.iter().any(|entry| entry.path == path && entry.canonical == canonical) {
+                log.push(AliasOf {
+                    path: path.to_string(),
+                    canonical: canonical.to_string(),
+                });
+            }
+        }
+    });
+}
+
+/// What makes two weights one: the object, a deferred leaf identity, or a name
+/// a Rust caller stated.
 #[derive(PartialEq, Eq, Hash)]
 enum Same {
     Object(u64),
+    Leaf(u64),
     Stated(String),
 }
 
@@ -51,19 +89,31 @@ fn same(w: &crate::Weight, origin: u64) -> Same {
     }
 }
 
-/// The layout `m` with each weight named by its path in it. A weight met at
-/// two paths (a head tied to its embedding) is one weight: the first path
-/// names it. A turned weight's signs go by the name their own path gives.
+enum Item<'a> {
+    Weight(&'a crate::Weight),
+    Leaf(&'a DeferredLeaf),
+}
+
+/// The layout `m` with each weight named by its path in it, and every
+/// [`DeferredLeaf`] materialized into a callable [`Module`] at its canonical
+/// path. A weight, leaf, or state met at two paths (a head tied to its
+/// embedding, or shared KV state) is one object: the first pre-order path
+/// owns the canonical name and subsequent visits record an [`AliasOf`].
 pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>> {
     let mut seen = HashMap::new();
     let mut states = HashMap::new();
+    let mut err: Option<anyhow::Error> = None;
     walk(
         heap,
         m,
         "",
-        &mut |v, w, path| {
-            seen.entry(same(w, origin(v)))
-                .or_insert_with(|| path.to_string());
+        &mut |v, item, path| {
+            let key = match item {
+                Item::Weight(w) => same(w, origin(v)),
+                Item::Leaf(leaf) => Same::Leaf(leaf.leaf_id),
+            };
+            let canonical = seen.entry(key).or_insert_with(|| path.to_string());
+            record_alias(path, canonical);
             v
         },
         &mut states,
@@ -73,28 +123,60 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
         heap,
         m,
         "",
-        &mut |v, w, path| {
-            let name = seen[&same(w, origin(v))].clone();
-            RENAMED.with(|r| {
-                if let Some(log) = r.borrow_mut().as_mut() {
-                    log.push((w.name.clone(), name.clone()));
+        &mut |v, item, path| match item {
+            Item::Weight(w) => {
+                let name = seen[&same(w, origin(v))].clone();
+                RENAMED.with(|r| {
+                    if let Some(log) = r.borrow_mut().as_mut() {
+                        log.push((w.name.clone(), name.clone()));
+                    }
+                });
+                if name == w.name && w.turn.is_none() {
+                    return v;
                 }
-            });
-            if name == w.name && w.turn.is_none() {
-                return v;
+                let mut renamed = w.clone();
+                renamed.name = name;
+                if let Some(t) = renamed.turn.as_deref_mut() {
+                    match seen.get(&same(&t.signs, t.origin)) {
+                        Some(signs) => t.signs.name = signs.clone(),
+                        None => stray = Some(path.to_string()),
+                    }
+                }
+                heap.alloc(WeightValue(renamed))
             }
-            let mut renamed = w.clone();
-            renamed.name = name;
-            if let Some(t) = renamed.turn.as_deref_mut() {
-                match seen.get(&same(&t.signs, t.origin)) {
-                    Some(signs) => t.signs.name = signs.clone(),
-                    None => stray = Some(path.to_string()),
+            Item::Leaf(leaf) => {
+                let name = seen[&Same::Leaf(leaf.leaf_id)].clone();
+                RENAMED.with(|r| {
+                    if let Some(log) = r.borrow_mut().as_mut() {
+                        log.push((String::new(), name.clone()));
+                    }
+                });
+                match leaf.materialize(name) {
+                    Ok(w) => {
+                        let wv = heap.alloc(WeightValue(w));
+                        if matches!(leaf.kind, LeafKind::ExpertBank { .. }) && !leaf.as_linear {
+                            wv
+                        } else {
+                            heap.alloc(Module {
+                                state: wv,
+                                forward: leaf.forward_fn(heap),
+                            })
+                        }
+                    }
+                    Err(e) => {
+                        if err.is_none() {
+                            err = Some(e);
+                        }
+                        v
+                    }
                 }
             }
-            heap.alloc(WeightValue(renamed))
         },
         &mut states,
     );
+    if let Some(e) = err {
+        return Err(e);
+    }
     match stray {
         Some(path) => anyhow::bail!("`{path}` is turned by signs its layout does not hold"),
         None => Ok(m),
@@ -109,24 +191,36 @@ fn at(path: &str, part: &str) -> String {
     }
 }
 
-/// `v` with each weight in it what `weight` makes of it at its path, and
-/// each state named by its path (the first, where one is met at two).
+/// `v` with each weight and deferred leaf materialized at its path, each
+/// `Module` traversed transparently through its `state`, and each state named
+/// by its first pre-order path.
 fn walk<'v>(
     heap: Heap<'v>,
     v: Star<'v>,
     path: &str,
-    weight: &mut dyn FnMut(Star<'v>, &crate::Weight, &str) -> Star<'v>,
+    visit: &mut dyn FnMut(Star<'v>, Item<'_>, &str) -> Star<'v>,
     states: &mut HashMap<u64, String>,
 ) -> Star<'v> {
     if let Some(w) = v.downcast_ref::<WeightValue>() {
-        return weight(v, &w.0, path);
+        return visit(v, Item::Weight(&w.0), path);
+    }
+    if let Some(d) = v.downcast_ref::<DeferredLeaf>() {
+        return visit(v, Item::Leaf(d), path);
+    }
+    if let Some(m) = Module::from_value(v) {
+        let state = walk(heap, m.state, path, visit, states);
+        return heap.alloc(Module {
+            state,
+            forward: m.forward,
+        });
     }
     if let Some(s) = v.downcast_ref::<StateValue>() {
         let mut named = s.0.clone();
-        named.name = states
+        let canonical = states
             .entry(origin(v))
-            .or_insert_with(|| path.to_string())
-            .clone();
+            .or_insert_with(|| path.to_string());
+        record_alias(path, canonical);
+        named.name = canonical.clone();
         return heap.alloc(StateValue(named));
     }
     if let Some(s) = StructRef::from_value(v) {
@@ -134,7 +228,7 @@ fn walk<'v>(
             .iter()
             .map(|(k, x)| {
                 let k = k.as_str().to_string();
-                let x = walk(heap, x, &at(path, &k), weight, states);
+                let x = walk(heap, x, &at(path, &k), visit, states);
                 (k, x)
             })
             .collect();
@@ -144,7 +238,7 @@ fn walk<'v>(
         let items: Vec<Star<'v>> = l
             .iter()
             .enumerate()
-            .map(|(i, x)| walk(heap, x, &at(path, &i.to_string()), weight, states))
+            .map(|(i, x)| walk(heap, x, &at(path, &i.to_string()), visit, states))
             .collect();
         return heap.alloc(AllocList(items));
     }
@@ -152,7 +246,7 @@ fn walk<'v>(
         let items: Vec<Star<'v>> = t
             .iter()
             .enumerate()
-            .map(|(i, x)| walk(heap, x, &at(path, &i.to_string()), weight, states))
+            .map(|(i, x)| walk(heap, x, &at(path, &i.to_string()), visit, states))
             .collect();
         return heap.alloc(AllocTuple(items));
     }
@@ -161,7 +255,7 @@ fn walk<'v>(
             .iter()
             .map(|(k, x)| {
                 let part = k.unpack_str().map_or_else(|| k.to_string(), str::to_string);
-                (k, walk(heap, x, &at(path, &part), weight, states))
+                (k, walk(heap, x, &at(path, &part), visit, states))
             })
             .collect();
         return heap.alloc(AllocDict(items));
@@ -176,6 +270,8 @@ pub(crate) fn stated<'v>(m: Star<'v>) -> Vec<crate::Weight> {
             if w.0.values.is_some() && !out.iter().any(|o| o.name == w.0.name) {
                 out.push(w.0.clone());
             }
+        } else if let Some(m) = Module::from_value(v) {
+            gather(m.state, out);
         } else if let Some(s) = StructRef::from_value(v) {
             s.iter().for_each(|(_, x)| gather(x, out));
         } else if let Some(l) = ListRef::from_value(v) {

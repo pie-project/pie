@@ -24,6 +24,7 @@ fn globals() -> &'static Globals {
         base()
             .with(crate::star::manifest::manifest)
             .with(crate::star::layout::layout)
+            .with(crate::star::module::globals)
             .with(crate::star::state::globals)
             .with(crate::star::generative::generative)
             .with(crate::star::forward::forward)
@@ -141,6 +142,15 @@ impl Package {
         self.entry(name)?
             .ok_or_else(|| anyhow::anyhow!("the package `{}` defines no `{name}`", self.name))
     }
+
+    /// A symbol exported by the built-in `//pie/codec.poem` module (e.g., `mapped`).
+    pub(crate) fn codec_symbol(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
+        self.modules
+            .get(CODEC.0)
+            .ok_or_else(|| anyhow::anyhow!("codec module `{}` missing", CODEC.0))?
+            .get(name)
+            .map_err(|e| anyhow::anyhow!("codec symbol `{name}` missing: {e}"))
+    }
 }
 
 fn freeze(
@@ -190,6 +200,7 @@ fn freeze(
     let globals = globals();
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
         {
+            let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::TopLevel);
             let mut eval = Evaluator::new(&module);
             eval.set_loader(&loader);
             eval.eval_module(ast, globals)

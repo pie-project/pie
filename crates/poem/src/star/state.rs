@@ -220,6 +220,7 @@ fn declare(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
         #[starlark(require = pos)] dtype: Star<'v>,
     ) -> anyhow::Result<StateValue> {
+        crate::star::module::require_declare("state")?;
         let (dtype, rows) = if let Some(d) = dtype.downcast_ref::<DtypeValue>() {
             (d.0, None)
         } else if let Some(r) = dtype.downcast_ref::<RowFormat>() {
@@ -315,6 +316,8 @@ pub(crate) fn declared(m: Star<'_>) -> Vec<StateDecl> {
             if !out.iter().any(|o| o.name == s.0.name) {
                 out.push(s.0.clone());
             }
+        } else if let Some(m) = crate::star::module::Module::from_value(v) {
+            gather(m.state, out);
         } else if let Some(s) = StructRef::from_value(v) {
             s.iter().for_each(|(_, x)| gather(x, out));
         } else if let Some(l) = ListRef::from_value(v) {

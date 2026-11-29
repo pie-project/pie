@@ -10,6 +10,7 @@ mod forward;
 mod generative;
 mod layout;
 mod manifest;
+mod module;
 mod ops;
 mod ops_by_hand;
 mod package;
@@ -20,6 +21,6 @@ mod values;
 
 pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};
 pub use package::Package;
-pub use paths::renamed;
+pub use paths::{AliasOf, aliases, renamed};
 pub use run::{Deploy, ImageSpec};
 pub use values::{precision_word, word};

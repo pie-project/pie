@@ -662,6 +662,43 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         ])))
     }
 
+    /// A declarative checkpoint lens: maps checkpoint tensor patterns `map`
+    /// onto layout paths via `//pie/codec.poem`'s `mapped`, optionally guarded
+    /// by `recognizes(checkpoint)`, asserting `states` (a list of `config`/
+    /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
+    /// optionally calling `extra(reads, m)` for bespoke tails.
+    fn lens<'v>(
+        #[starlark(require = pos)] name: &str,
+        #[starlark(require = named, default = UnpackList::default())] map: UnpackList<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] recognizes: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = "refuse")] quantized: &str,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let recognizes = match recognizes {
+            NoneOr::Other(f) => f,
+            NoneOr::None => Value::new_none(),
+        };
+        let states = match states {
+            NoneOr::Other(v) => v,
+            NoneOr::None => Value::new_none(),
+        };
+        let extra = match extra {
+            NoneOr::Other(f) => f,
+            NoneOr::None => Value::new_none(),
+        };
+        Ok(heap.alloc(AllocStruct([
+            ("__lens__", Value::new_bool(true)),
+            ("name", heap.alloc(name)),
+            ("map", heap.alloc(map.items)),
+            ("recognizes", recognizes),
+            ("states", states),
+            ("extra", extra),
+            ("quantized", heap.alloc(quantized)),
+        ])))
+    }
+
     /// The checkpoint's attribute `key` as Starlark spells it (a bool,
     /// number, text, or a list of them), or `None`.
     fn attribute_value<'v>(
@@ -723,13 +760,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         let legs = legs
             .items
             .iter()
-            .map(|leg| {
-                leg.downcast_ref::<crate::star::values::WeightValue>()
-                    .map(|w| resolved(w.0.clone()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("a join's leg is a weight, not {}", leg.get_type())
-                    })
-            })
+            .map(|leg| crate::star::values::weight(*leg).map(resolved))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::Weight::joined_along(name, &legs, Some(axis))
             .map(crate::star::values::WeightValue)

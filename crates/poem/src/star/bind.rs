@@ -642,6 +642,7 @@ fn call<'v>(
     args: &Arguments<'v, '_>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Star<'v>> {
+    crate::star::module::require_forward(spelled).map_err(starlark::Error::new_other)?;
     let heap = eval.heap();
     let fail = |why: String| starlark::Error::new_other(anyhow::anyhow!("{why}"));
     let mut given: Vec<Option<Star<'v>>> = vec![None; op.params.len()];

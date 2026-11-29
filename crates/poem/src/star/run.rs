@@ -143,18 +143,24 @@ impl Package {
         module: &Module<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Star<'v>> {
-        let layout = module
-            .heap()
-            .access_owned_frozen_value(&self.required("layout")?);
+        let layout_entry = match self.entry("declare")? {
+            Some(d) => d,
+            None => self.required("layout")?,
+        };
+        let layout = module.heap().access_owned_frozen_value(&layout_entry);
         let heap = module.heap();
         let compute = deploy
             .weights
             .first()
             .and_then(|stated| crate::compute_dtype(stated.dtype));
+        let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::Declare);
         let before = crate::star::layout::COMPUTE.with(|c| c.replace(compute));
         let m = eval.eval_function(layout, &[heap.alloc(id), deploy.alloc(heap)], &[]);
+        let res = m
+            .map_err(error)
+            .and_then(|m| crate::star::paths::named(heap, m));
         crate::star::layout::COMPUTE.with(|c| c.set(before));
-        crate::star::paths::named(heap, m.map_err(error)?)
+        res
     }
 
     /// What `id`'s deployment `deploy` states of itself as a generative
@@ -369,6 +375,7 @@ impl ForwardHybrid for Model<'_, '_, '_> {
     }
 
     fn forward(&self, inputs: Input) {
+        let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::Forward);
         let mut eval = self.eval.borrow_mut();
         let handle = hold_input(inputs);
         let heap = eval.heap();
@@ -508,21 +515,38 @@ impl Package {
             let m = self
                 .layout(id, deploy, &module, &mut eval)
                 .map_err(|e| illegible(format!("{e:#}")))?;
+            let _stage =
+                crate::star::module::StageGuard::enter(crate::star::module::Stage::Formats);
             let stated = crate::star::paths::stated(m)
                 .iter()
                 .map(crate::import::stated)
                 .collect::<Result<Vec<_>, _>>()?;
-            let formats = self
-                .required("formats")
-                .map_err(|e| illegible(format!("{e:#}")))?;
-            let formats = heap.access_owned_frozen_value(&formats);
-            let listed = eval
-                .eval_function(formats, &[m], &[])
-                .map_err(|e| illegible(format!("{e}")))?;
+            let listed = if let Some(lenses_fn) =
+                self.entry("lenses").map_err(|e| illegible(format!("{e:#}")))?
+            {
+                let lenses_fn = heap.access_owned_frozen_value(&lenses_fn);
+                eval.eval_function(lenses_fn, &[m], &[])
+                    .map_err(|e| illegible(format!("{e}")))?
+            } else if let Some(lenses_val) =
+                self.entry("LENSES").map_err(|e| illegible(format!("{e:#}")))?
+            {
+                heap.access_owned_frozen_value(&lenses_val)
+            } else {
+                let formats = self
+                    .required("formats")
+                    .map_err(|e| illegible(format!("{e:#}")))?;
+                let formats = heap.access_owned_frozen_value(&formats);
+                eval.eval_function(formats, &[m], &[])
+                    .map_err(|e| illegible(format!("{e}")))?
+            };
             let listed: Vec<Star<'_>> = listed
                 .iterate(heap)
-                .map_err(|e| illegible(format!("`formats` returned no list: {e}")))?
+                .map_err(|e| illegible(format!("`formats`/`LENSES` returned no list: {e}")))?
                 .collect();
+            let mapped_fn = self
+                .codec_symbol("mapped")
+                .map(|v| heap.access_owned_frozen_value(&v))
+                .map_err(|e| illegible(format!("{e:#}")))?;
 
             let eval = RefCell::new(eval);
             let mut built = Vec::new();
@@ -534,46 +558,55 @@ impl Package {
                         .flatten()
                         .ok_or_else(|| illegible(format!("a format states no `{name}`")))
                 };
+                let is_lens = format
+                    .get_attr("__lens__", heap)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.to_bool());
                 let name: String = field("name")?
                     .unpack_str()
                     .ok_or_else(|| illegible("a format's name is text".to_string()))?
                     .to_string();
-                let read = field("read")?;
                 let recognizes = field("recognizes")?;
-                let states: Vec<crate::import::format::Stated> = field("states")?
-                    .iterate(heap)
-                    .map_err(|e| illegible(format!("{e}")))?
-                    .map(|s| {
-                        s.downcast_ref::<crate::star::formats::StatedValue>()
-                            .map(|s| s.0.clone())
-                            .ok_or_else(|| {
-                                illegible(format!(
-                                    "a format states {}, not a stated value",
-                                    s.get_type()
-                                ))
-                            })
-                    })
-                    .collect::<Result<_, _>>()?;
+                let states = resolve_states(m, field("states")?, heap, &illegible)?;
                 let eval = &eval;
                 let stated = &stated;
                 let said = name.clone();
+                let read_spec: Result<Star<'_>, (Star<'_>, Star<'_>, Star<'_>)> = if is_lens {
+                    Err((field("map")?, field("extra")?, field("quantized")?))
+                } else {
+                    Ok(field("read")?)
+                };
                 let reads =
                     move || -> Result<checkpoint::contract::ModelContract, crate::import::Error> {
                         crate::star::formats::READS.with(|r| r.borrow_mut().clear());
                         crate::star::formats::missed();
-                        eval.borrow_mut()
-                            .eval_function(
-                                read,
-                                &[heap.alloc(crate::star::formats::ReadsHandle)],
-                                &[],
-                            )
-                            .map_err(|e| match crate::star::formats::missed() {
-                                Some(name) => crate::import::Error::Missing(name),
-                                None => crate::import::Error::Illegible {
-                                    name: said.clone(),
-                                    detail: format!("{e}"),
-                                },
-                            })?;
+                        let reads_handle = heap.alloc(crate::star::formats::ReadsHandle);
+                        let eval_res = match read_spec {
+                            Ok(read) => eval.borrow_mut().eval_function(read, &[reads_handle], &[]),
+                            Err((map, extra, quantized)) => {
+                                let mut ev = eval.borrow_mut();
+                                let mut r = Ok(Star::new_none());
+                                if !map.is_none() && map.length().unwrap_or(0) > 0 {
+                                    r = ev.eval_function(
+                                        mapped_fn,
+                                        &[reads_handle, m, map],
+                                        &[("quantized", quantized)],
+                                    );
+                                }
+                                if r.is_ok() && !extra.is_none() {
+                                    r = ev.eval_function(extra, &[reads_handle, m], &[]);
+                                }
+                                r
+                            }
+                        };
+                        eval_res.map_err(|e| match crate::star::formats::missed() {
+                            Some(name) => crate::import::Error::Missing(name),
+                            None => crate::import::Error::Illegible {
+                                name: said.clone(),
+                                detail: format!("{e}"),
+                            },
+                        })?;
                         let reads = crate::star::formats::READS
                             .with(|r| std::mem::take(&mut *r.borrow_mut()));
                         let tiled = crate::star::formats::TILED.with(|t| t.borrow().clone());
@@ -609,5 +642,84 @@ impl Package {
             }
             Ok(then(built))
         })
+    }
+}
+
+/// Resolves a format or lens's `states` specification into [`Stated`] entries:
+/// supports `None`, a list of `config(...)`/`attribute(...)` `StatedValue`s, or
+/// a declarative dict `{config_key: number | "attr.path" | "len(attr.path)"}`.
+fn resolve_states<'v>(
+    m: Star<'v>,
+    raw: Star<'v>,
+    heap: Heap<'v>,
+    illegible: &impl Fn(String) -> crate::import::Error,
+) -> Result<Vec<crate::import::format::Stated>, crate::import::Error> {
+    if raw.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Some(dict) = starlark::values::dict::DictRef::from_value(raw) {
+        let mut out = Vec::new();
+        for (k, v) in dict.iter() {
+            let key = k
+                .unpack_str()
+                .ok_or_else(|| illegible("lens `states` dict keys must be strings".into()))?;
+            let resolved = if let Some(path) = v.unpack_str() {
+                eval_attr_expr(m, path, heap, illegible)?
+            } else {
+                v
+            };
+            let num = <starlark::values::float::UnpackFloat as starlark::values::UnpackValue>::unpack_value_opt(resolved)
+                .map(|f| f.0)
+                .ok_or_else(|| {
+                    illegible(format!(
+                        "lens `states[{key:?}]` resolved to {}, expected a number",
+                        resolved.get_type()
+                    ))
+                })?;
+            out.push(crate::import::format::config(key, num));
+        }
+        return Ok(out);
+    }
+    raw.iterate(heap)
+        .map_err(|e| illegible(format!("{e}")))?
+        .map(|s| {
+            s.downcast_ref::<crate::star::formats::StatedValue>()
+                .map(|s| s.0.clone())
+                .ok_or_else(|| {
+                    illegible(format!(
+                        "a format states {}, not a stated value",
+                        s.get_type()
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// Evaluates a simple layout path expression like `"hidden"`, `"rope.factor"`,
+/// or `"len(layers)"` against `m` for declarative `LENSES` `states` dicts.
+fn eval_attr_expr<'v>(
+    m: Star<'v>,
+    expr: &str,
+    heap: Heap<'v>,
+    illegible: &impl Fn(String) -> crate::import::Error,
+) -> Result<Star<'v>, crate::import::Error> {
+    let (take_len, path) = match expr.strip_prefix("len(").and_then(|s| s.strip_suffix(')')) {
+        Some(inner) => (true, inner.trim()),
+        None => (false, expr.trim()),
+    };
+    let mut cur = m;
+    for part in path.split('.') {
+        cur = cur
+            .get_attr(part, heap)
+            .map_err(|e| illegible(format!("{e}")))?
+            .ok_or_else(|| illegible(format!("lens state path `{expr}` has no `{part}`")))?;
+    }
+    if take_len {
+        let n = cur
+            .length()
+            .map_err(|e| illegible(format!("lens state `len({path})`: {e}")))?;
+        Ok(heap.alloc(n))
+    } else {
+        Ok(cur)
     }
 }
