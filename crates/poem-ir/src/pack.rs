@@ -109,6 +109,87 @@ pub struct PackBinding {
     pub payload: Option<PackPayload>,
 }
 
+/// Pass-entry regime predicate for a `.piepack` [`RegimeSplit`] arm.
+///
+/// Expresses strictly pass-entry query geometry (`lane.tokens`) and request
+/// flags (`Builtin`). `lane.kv_len` is intentionally excluded so mixed-`kv_len`
+/// decode batches never trigger `sealed_declines` CUDA Graph misses.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RegimePred {
+    /// Whole-batch / unconditional regime (matches all rows).
+    All,
+    /// `lane.tokens == n` (e.g., `TokensEq(1)` for single-token decode).
+    TokensEq(u32),
+    /// `lane.tokens > n` (e.g., `TokensGt(1)` for multi-token prefill/chunked).
+    TokensGt(u32),
+    /// `lane.tokens <= n`.
+    TokensLe(u32),
+    /// Built-in pass-entry request flag (`Scores`, `Drafts`, `Fresh`, `Media`, `Adapted`, `Masked`).
+    Has(crate::Builtin),
+    /// Logical negation of a predicate.
+    Not(Box<RegimePred>),
+    /// Logical conjunction of predicates.
+    And(Vec<RegimePred>),
+}
+
+impl RegimePred {
+    /// Collects all `lane.tokens` scalar cutpoints referenced by this predicate.
+    pub fn collect_token_cutpoints(&self, out: &mut Vec<u32>) {
+        match self {
+            RegimePred::TokensEq(n) => {
+                if *n > 0 {
+                    out.push(*n - 1);
+                }
+                out.push(*n);
+            }
+            RegimePred::TokensGt(n) | RegimePred::TokensLe(n) => out.push(*n),
+            RegimePred::Not(inner) => inner.collect_token_cutpoints(out),
+            RegimePred::And(terms) => {
+                for t in terms {
+                    t.collect_token_cutpoints(out);
+                }
+            }
+            RegimePred::All | RegimePred::Has(_) => {}
+        }
+    }
+}
+
+/// Host/prepare kernel kind hoisted into `Phase::Prepare` by a [`RegimeArm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PrepareKind {
+    AttnPlanDecode,
+    AttnPlanPrefill,
+    Custom,
+}
+
+/// Declarative `Phase::Prepare` specification attached to a [`RegimeArm`],
+/// hoisted and deduplicated into `ScheduleSeat`s.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrepareSpec {
+    pub symbol: String,
+    pub kind: PrepareKind,
+}
+
+/// One guarded specialization arm inside a `.piepack` [`RegimeSplit`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegimeArm {
+    pub pred: RegimePred,
+    pub binding: BindingId,
+    pub prepare: Option<PrepareSpec>,
+}
+
+/// Declarative `.piepack` regime split for a canonical op (`ops.scan.gated_delta`,
+/// `ops.attn.paged`, etc.), desugared before `classes`/seriation into
+/// `Guard + Def::Merge` arms with a mandatory whole-batch fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegimeSplit {
+    pub op_name: String,
+    pub arms: Vec<RegimeArm>,
+    /// Mandatory regime-free whole-batch realization executed if the PQ-Tree
+    /// withdraws the split on a heterogeneous batch.
+    pub whole_batch_fallback: BindingId,
+}
+
 /// A compiled target-specific `.piepack` binding table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Piepack {
@@ -117,6 +198,9 @@ pub struct Piepack {
     pub target: String,
     /// Dense table indexed by `BindingId::0`.
     pub bindings: Vec<PackBinding>,
+    /// Pre-analysis regime splits desugared to `Guard + Def::Merge` (Poem v3.5 §2).
+    #[serde(default)]
+    pub regime_splits: Vec<RegimeSplit>,
 }
 
 /// Errors decoding or verifying a `.piepack` byte buffer.
@@ -136,6 +220,7 @@ pub enum PackError {
         declared: ExecCapability,
         inferred: ExecCapability,
     },
+    InvalidRegimeSplit(String),
 }
 
 impl fmt::Display for PackError {
@@ -161,6 +246,7 @@ impl fmt::Display for PackError {
                 "piepack binding {} declared capability {declared:?} but its ABI infers {inferred:?}",
                 binding.0
             ),
+            PackError::InvalidRegimeSplit(why) => write!(f, "invalid piepack regime split: {why}"),
         }
     }
 }
@@ -175,7 +261,55 @@ impl Piepack {
             schema_version: SCHEMA_VERSION,
             target: target.into(),
             bindings: Vec::new(),
+            regime_splits: Vec::new(),
         }
+    }
+
+    /// Validates all [`RegimeSplit`] entries:
+    /// 1. Every `whole_batch_fallback` and every arm `binding` must exist in `self.bindings`.
+    /// 2. Every split must have at least one arm.
+    /// 3. Distinct `lane.tokens` intervals across all splits must not exceed
+    ///    [`crate::MAX_SCALAR_INTERVALS`] (`4`).
+    pub fn validate_regime_splits(&self) -> Result<(), PackError> {
+        let mut cutpoints = Vec::new();
+        for split in &self.regime_splits {
+            if split.arms.is_empty() {
+                return Err(PackError::InvalidRegimeSplit(format!(
+                    "regime split for `{}` has no arms",
+                    split.op_name
+                )));
+            }
+            if self.get(split.whole_batch_fallback).is_none() {
+                return Err(PackError::InvalidRegimeSplit(format!(
+                    "regime split for `{}` references unknown whole_batch_fallback binding {}",
+                    split.op_name, split.whole_batch_fallback.0
+                )));
+            }
+            for (i, arm) in split.arms.iter().enumerate() {
+                if self.get(arm.binding).is_none() {
+                    return Err(PackError::InvalidRegimeSplit(format!(
+                        "regime split for `{}` arm {i} references unknown binding {}",
+                        split.op_name, arm.binding.0
+                    )));
+                }
+                arm.pred.collect_token_cutpoints(&mut cutpoints);
+            }
+        }
+        cutpoints.sort_unstable();
+        cutpoints.dedup();
+        let intervals = if cutpoints.is_empty() {
+            0
+        } else {
+            cutpoints.len() + 1
+        };
+        if intervals > crate::MAX_SCALAR_INTERVALS {
+            return Err(PackError::InvalidRegimeSplit(format!(
+                "active regime splits require {intervals} token intervals (cutpoints {cutpoints:?}), \
+                 exceeding MAX_SCALAR_INTERVALS = {}",
+                crate::MAX_SCALAR_INTERVALS
+            )));
+        }
+        Ok(())
     }
 
     /// Appends a binding with an explicit typed [`BindingAbi`], automatically
@@ -322,6 +456,7 @@ impl Piepack {
                 });
             }
         }
+        self.validate_regime_splits()?;
         let payload = postcard::to_allocvec(self).map_err(|e| PackError::Decode(e.to_string()))?;
         let digest = PackDigest(*blake3::hash(&payload).as_bytes());
         let mut out = Vec::with_capacity(MAGIC.len() + 32 + payload.len());
@@ -371,6 +506,7 @@ impl Piepack {
                 });
             }
         }
+        pack.validate_regime_splits()?;
         Ok((pack, actual))
     }
 }

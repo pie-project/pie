@@ -15,6 +15,7 @@ pub mod lowering;
 pub mod pack;
 mod pq;
 pub mod prefetch;
+pub mod regime;
 mod region;
 pub mod rs;
 pub mod shard;
@@ -311,6 +312,68 @@ pub fn arena_rung(
     narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(tokens);
     narrow.tokens.buckets.retain(|&rows| rows <= tokens);
     arena::carve(trace, &narrow, &compiled.classes, concurrency)
+}
+
+/// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
+/// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
+#[must_use]
+pub fn decode_classes(trace: &Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
+    let mut out = poem_ir::ClassSet::default();
+    let single_bit = trace
+        .facts
+        .table
+        .iter()
+        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
+    let scalar_decode_bit = trace
+        .facts
+        .scalar_axes
+        .iter()
+        .find(|a| {
+            a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
+        })
+        .and_then(|_| {
+            trace.facts.table.iter().position(|f| {
+                *f == poem_ir::Fact::ScalarInterval {
+                    field: poem_ir::ScalarField::LaneTokens,
+                    index: 0,
+                }
+            })
+        });
+    for (ci, class) in classes.classes.iter().enumerate() {
+        let is_decode = class.words.iter().all(|&w| {
+            single_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
+                || scalar_decode_bit.is_some_and(|b| (w & (1u64 << b)) != 0)
+        });
+        if is_decode {
+            out.insert(ci);
+        }
+    }
+    out
+}
+
+/// Carve a decode-only Arena rung (`active_classes ⊆ decoding`) that allocates
+/// `0 B` for intermediates live exclusively in chunked/prefill regime arms.
+pub fn arena_decode_rung(
+    trace: &Trace,
+    budgets: &Budgets,
+    compiled: &CompiledModel,
+    lanes: u32,
+) -> Result<ArenaMap, Error> {
+    let serial = arena::Concurrency::sequential(&compiled.regions, trace.nodes.len());
+    let concurrency = if compiled.arena_forked.is_some() {
+        &serial
+    } else {
+        &compiled.concurrency
+    };
+    let mut narrow = budgets.clone();
+    narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(lanes);
+    narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(lanes);
+    narrow.tokens.buckets.retain(|&rows| rows <= lanes);
+    let active = decode_classes(trace, &compiled.classes);
+    if active.is_empty() {
+        return arena::carve(trace, &narrow, &compiled.classes, concurrency);
+    }
+    arena::carve_for_classes(trace, &narrow, &compiled.classes, concurrency, &active)
 }
 
 #[cfg(test)]

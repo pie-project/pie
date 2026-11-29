@@ -628,12 +628,43 @@ pub(crate) fn carve(
     classes: &ClassTable,
     conc: &Concurrency,
 ) -> Result<ArenaMap, Error> {
+    carve_filtered(trace, budgets, classes, conc, None)
+}
+
+/// Carve an Arena map restricted strictly to `active` classes (e.g., decode-only
+/// classes `active ⊆ decoding`): any intermediate buffer live exclusively in
+/// inactive classes (such as chunked prefill arms) is skipped (`0 B` allocated).
+pub(crate) fn carve_for_classes(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    active: &ClassSet,
+) -> Result<ArenaMap, Error> {
+    carve_filtered(trace, budgets, classes, conc, Some(active))
+}
+
+fn carve_filtered(
+    trace: &Trace,
+    budgets: &Budgets,
+    classes: &ClassTable,
+    conc: &Concurrency,
+    active: Option<&ClassSet>,
+) -> Result<ArenaMap, Error> {
     let mut placements = rectangles(trace, budgets, classes)?;
     fold_in_place(trace, classes, &mut placements)?;
     fold_merges(trace, &mut placements)?;
     flatten(&mut placements);
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
+    if let Some(active) = active {
+        for ((placement, span), live) in placements.iter_mut().zip(&mut spans).zip(&live_in) {
+            if live.disjoint(active) && placement.is_arena() {
+                *placement = Placement::Elided;
+                *span = None;
+            }
+        }
+    }
 
     let stacks = stacks(trace, &placements);
     let mut conservative = placements.clone();

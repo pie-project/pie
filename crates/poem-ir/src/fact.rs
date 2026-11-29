@@ -47,6 +47,56 @@ impl Builtin {
     }
 }
 
+/// Hard cap on distinct partitioned intervals per scalar regime axis across all
+/// active `.piepack`s (bounds `ClassTable` cardinality well below `MAX_CLASSES = 256`).
+pub const MAX_SCALAR_INTERVALS: usize = 4;
+
+/// Pass-entry scalar query geometry field partitionable by a `.piepack`
+/// `RegimeSplit` (`kv_len` is intentionally excluded so mixed-`kv_len` decode
+/// batches never trigger `sealed_declines` CUDA Graph misses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ScalarField {
+    /// Number of query tokens carried by this lane in the current fire.
+    LaneTokens,
+}
+
+impl ScalarField {
+    #[must_use]
+    pub fn value(self, request: &Request) -> u32 {
+        match self {
+            ScalarField::LaneTokens => request.query_len(),
+        }
+    }
+}
+
+/// Partitioned scalar axis over `cutpoints` (strictly ascending, `len < MAX_SCALAR_INTERVALS`):
+/// defines `cutpoints.len() + 1` mutually-exclusive intervals:
+/// - interval `0`: `val <= cutpoints[0]`
+/// - interval `i`: `cutpoints[i - 1] < val <= cutpoints[i]`
+/// - interval `K`: `val > cutpoints[K - 1]`
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ScalarAxis {
+    pub field: ScalarField,
+    pub cutpoints: Vec<u32>,
+}
+
+impl ScalarAxis {
+    #[must_use]
+    pub fn intervals(&self) -> usize {
+        self.cutpoints.len() + 1
+    }
+
+    #[must_use]
+    pub fn interval_of(&self, value: u32) -> u8 {
+        for (i, &cut) in self.cutpoints.iter().enumerate() {
+            if value <= cut {
+                return i as u8;
+            }
+        }
+        self.cutpoints.len() as u8
+    }
+}
+
 /// One fact a trace branches on, holding one bit of a request's word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Fact {
@@ -55,6 +105,11 @@ pub enum Fact {
     Switch {
         name: String,
         value: String,
+    },
+    /// Mutually-exclusive interval `index` of a partitioned [`ScalarAxis`].
+    ScalarInterval {
+        field: ScalarField,
+        index: u8,
     },
 }
 
@@ -83,6 +138,9 @@ pub struct Facts {
     /// states no head.
     #[serde(default)]
     pub draft_depth: Option<u32>,
+    /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
+    #[serde(default)]
+    pub scalar_axes: Vec<ScalarAxis>,
 }
 
 impl Facts {
@@ -209,6 +267,51 @@ impl Facts {
             .or_else(|| self.declared(name).map(SwitchDecl::default_value))
     }
 
+    /// Register ordered cutpoints for a partitioned [`ScalarAxis`], returning
+    /// one mutually-exclusive [`Guard`] per interval (`cutpoints.len() + 1 <= MAX_SCALAR_INTERVALS`).
+    pub fn register_scalar_cutpoints(
+        &mut self,
+        field: ScalarField,
+        cutpoints: &[u32],
+    ) -> Result<Vec<Guard>, String> {
+        let mut sorted: Vec<u32> = cutpoints.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let intervals = sorted.len() + 1;
+        if intervals > MAX_SCALAR_INTERVALS {
+            return Err(format!(
+                "scalar axis {field:?} requests {intervals} intervals (cutpoints {sorted:?}), \
+                 exceeding MAX_SCALAR_INTERVALS = {MAX_SCALAR_INTERVALS}"
+            ));
+        }
+        if let Some(existing) = self.scalar_axes.iter_mut().find(|a| a.field == field) {
+            existing.cutpoints.extend(sorted);
+            existing.cutpoints.sort_unstable();
+            existing.cutpoints.dedup();
+            if existing.intervals() > MAX_SCALAR_INTERVALS {
+                return Err(format!(
+                    "merged scalar axis {field:?} has {} intervals, exceeding {MAX_SCALAR_INTERVALS}",
+                    existing.intervals()
+                ));
+            }
+        } else {
+            self.scalar_axes.push(ScalarAxis {
+                field,
+                cutpoints: sorted,
+            });
+        }
+        let n = self
+            .scalar_axes
+            .iter()
+            .find(|a| a.field == field)
+            .map_or(1, ScalarAxis::intervals);
+        let mut guards = Vec::with_capacity(n);
+        for index in 0..n as u8 {
+            guards.push(self.bit_of(Fact::ScalarInterval { field, index }));
+        }
+        Ok(guards)
+    }
+
     /// The word a request's rows are classified by.
     #[must_use]
     pub fn word(&self, request: &Request) -> u64 {
@@ -216,6 +319,11 @@ impl Facts {
             let holds = match fact {
                 Fact::Builtin(builtin) => builtin.holds(request),
                 Fact::Switch { name, value } => self.value_of(request, name) == Some(value),
+                Fact::ScalarInterval { field, index } => self
+                    .scalar_axes
+                    .iter()
+                    .find(|a| a.field == *field)
+                    .is_some_and(|a| a.interval_of(field.value(request)) == *index),
             };
             word | (u64::from(holds) << bit)
         })
@@ -232,7 +340,7 @@ impl Facts {
     #[must_use]
     pub fn defaults(&self, word: u64) -> bool {
         self.table.iter().enumerate().all(|(bit, fact)| match fact {
-            Fact::Builtin(_) => true,
+            Fact::Builtin(_) | Fact::ScalarInterval { .. } => true,
             Fact::Switch { name, value } => {
                 (word & (1 << bit) != 0)
                     == (self.declared(name).map(SwitchDecl::default_value) == Some(value))

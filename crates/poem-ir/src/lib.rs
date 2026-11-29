@@ -22,8 +22,13 @@ pub use cover::{
     ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard, RegionRead, RowSource,
     SynthSite,
 };
-pub use pack::{PackBinding, PackDigest, PackError, PackPayload, Piepack, SpecExtract};
-pub use fact::{Builtin, Fact, Facts, SwitchDecl};
+pub use pack::{
+    PackBinding, PackDigest, PackError, PackPayload, Piepack, PrepareKind, PrepareSpec, RegimeArm,
+    RegimePred, RegimeSplit, SpecExtract,
+};
+pub use fact::{
+    Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl,
+};
 pub use guard::Guard;
 pub use operands::{Operands, Part, Slot};
 pub use ops::{

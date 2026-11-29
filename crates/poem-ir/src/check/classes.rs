@@ -228,7 +228,7 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
         }
     }
 
-    let switch_masks: Vec<(u64, bool)> = trace
+    let mut switch_masks: Vec<(u64, bool)> = trace
         .facts
         .switches
         .iter()
@@ -245,6 +245,21 @@ pub fn resolve_classes(trace: &Trace) -> Result<ClassTable, Vec<Fault>> {
             (present > 0).then_some((mask, present == decl.values.len()))
         })
         .collect();
+    // Partitioned `ScalarAxis` intervals are strictly 1-hot (K + 1 states, never 2^K).
+    for axis in &trace.facts.scalar_axes {
+        let mut mask = 0u64;
+        for (bit, fact) in trace.facts.table.iter().enumerate() {
+            if bit < facts
+                && matches!(fact, crate::Fact::ScalarInterval { field, .. } if *field == axis.field)
+            {
+                mask |= 1u64 << bit;
+            }
+        }
+        let present = mask.count_ones() as usize;
+        if present > 0 {
+            switch_masks.push((mask, present == axis.intervals()));
+        }
+    }
 
     let mut classes: Vec<Class> = Vec::new();
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
