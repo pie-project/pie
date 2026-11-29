@@ -703,10 +703,13 @@ impl Shell {
         }
         let tuning = kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
             .with_family(device.family());
-        let rules = poem_compiler::fuse::flags::on(&chip, &crate::FUSIONS);
-        let pack = poem_compiler::fuse::cover::compile_pack("metal", rules.iter().copied());
+        let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
         let boot = Boot {
-            trace: poem_compiler::fuse::cover::annotate_rules(boot.trace, rules, &pack),
+            trace: poem_compiler::fuse::select::annotate_specs(
+                boot.trace,
+                &catalog,
+                &std::collections::BTreeMap::new(),
+            ),
             ..boot
         };
         // What the device holds for this process before the load places

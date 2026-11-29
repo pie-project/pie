@@ -1,21 +1,21 @@
-use poem_ir::{Binding, Fault, Platform};
+use std::collections::BTreeMap;
 
-/// Every rule run over every catalog trace leaves a trace whose values are
-/// each written by the op that claims them, read only after it, and whose
-/// laminar cover tree verifies cleanly.
+use poem_ir::{Fault, Platform};
+
+/// Every built-in pattern run over every catalog trace leaves a trace whose
+/// values are each written by the op that claims them, read only after it, and
+/// whose laminar cover tree verifies cleanly.
 #[test]
 fn every_fused_trace_keeps_its_order() {
-    let rules = poem_compiler::fuse::rules::all();
-    let cuda_pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
-    let metal_pack = poem_compiler::fuse::cover::compile_pack("metal", rules.iter());
+    let catalog = poem_compiler::kernels::all_catalog();
     let mut broken = Vec::new();
     for deployment in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits())
     {
-        for (platform, pack) in [(Platform::Cuda, &cuda_pack), (Platform::Metal, &metal_pack)] {
-            let fused = poem_compiler::fuse::cover::annotate_rules(
+        for platform in [Platform::Cuda, Platform::Metal] {
+            let fused = poem_compiler::fuse::select::annotate_specs(
                 deployment.trace(platform),
-                rules.iter(),
-                pack,
+                &catalog,
+                &BTreeMap::new(),
             );
             if let Err(e) = poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()) {
                 broken.push(format!("{} on {platform:?}: laminar {e}", deployment.name));
@@ -91,10 +91,9 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             .unwrap_or_else(|| panic!("the catalog states {deployment}"))
             .trace(Platform::Cuda);
         let layers = count(&trace, unfused);
-        let rules = poem_compiler::fuse::rules::forming(kernels);
-        let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
-        let sym_id = pack.by_symbol(landed).map(|b| b.id);
-        let fused = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+        let catalog = poem_compiler::kernels::catalog_for_symbols(kernels);
+        let fused =
+            poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(layers > 0, "{deployment}: {unfused}");
         let covered = fused
             .covers
@@ -102,7 +101,7 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             .filter(|c| {
                 c.candidates
                     .iter()
-                    .any(|cand| sym_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
+                    .any(|cand| cand.call.as_ref().is_some_and(|b| b.symbol == landed))
             })
             .count();
         assert_eq!(

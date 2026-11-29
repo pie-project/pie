@@ -438,8 +438,8 @@ impl<B: Serve> Serve for Named<B> {
 
     type Stamps = ();
 
-    fn fusions() -> &'static [poem_compiler::fuse::Rule] {
-        B::fusions()
+    fn kernel_target() -> &'static str {
+        B::kernel_target()
     }
 
     const MAX_BUFFER_SOURCE: &'static str = B::MAX_BUFFER_SOURCE;

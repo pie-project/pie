@@ -1,16 +1,20 @@
-use poem_ir::{Binding, Linear, Operation, Piepack, Platform, RouteScore, Trace};
+use std::collections::BTreeMap;
+
+use poem_ir::{Linear, Operation, Platform, RouteScore, Trace};
+
+fn has_route_cover(c: &poem_ir::Cover) -> bool {
+    c.candidates
+        .iter()
+        .any(|cand| cand.call.as_ref().is_some_and(|b| b.symbol == "fused.matmul_moe_route"))
+}
 
 /// The routes a trace picks off its logits by score (uncovered), its hashed
 /// ones, and its covered router products.
-fn routes(trace: &Trace, pack: &Piepack) -> (usize, usize, usize) {
-    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
+fn routes(trace: &Trace) -> (usize, usize, usize) {
     let mut covered_nodes = vec![false; trace.nodes.len()];
     let mut fused = 0usize;
     for c in &trace.covers {
-        if c.candidates
-            .iter()
-            .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
-        {
+        if has_route_cover(c) {
             fused += 1;
             for i in c.span.start..c.span.end {
                 covered_nodes[i as usize] = true;
@@ -40,9 +44,7 @@ fn routes(trace: &Trace, pack: &Piepack) -> (usize, usize, usize) {
 
 #[test]
 fn a_router_product_and_its_pick_fuse() {
-    let rules = poem_compiler::fuse::rules::forming(&["fused.matmul_moe_route"]);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
-    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
+    let catalog = poem_compiler::kernels::catalog_for_symbols(&["fused.matmul_moe_route"]);
     let mut hashed_kept = 0;
     let mut widest = 0;
     for package in ["deepseek_v4", "qwen3_moe", "kimi_k3"] {
@@ -51,10 +53,11 @@ fn a_router_product_and_its_pick_fuse() {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {
                 continue;
             };
-            let (scored, hashed, _) = routes(&trace, &pack);
-            let fused = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+            let (scored, hashed, _) = routes(&trace);
+            let fused =
+                poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
             assert_eq!(
-                routes(&fused, &pack),
+                routes(&fused),
                 (0, hashed, scored),
                 "{}: every scored route forms a cover, no hashed one",
                 d.name
@@ -66,11 +69,7 @@ fn a_router_product_and_its_pick_fuse() {
             widest = fused
                 .covers
                 .iter()
-                .filter(|c| {
-                    c.candidates
-                        .iter()
-                        .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
-                })
+                .filter(|c| has_route_cover(c))
                 .filter_map(|c| {
                     fused.nodes[c.span.start as usize..c.span.end as usize]
                         .iter()

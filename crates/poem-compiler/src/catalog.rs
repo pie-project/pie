@@ -1006,7 +1006,6 @@ mod lb1_tests {
             .expect("add dummy");
         w.finish().expect("finish dummy ztensor");
         let empty_src = ztensor::Source::open(&tmp_zt).expect("open dummy ztensor");
-        let empty_pack = poem_ir::Piepack::new("cuda");
 
         for &(pkg, dep_name) in deployments_list {
             let dep = deployments()
@@ -1014,7 +1013,7 @@ mod lb1_tests {
                 .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
             let mut trace = dep.trace(Platform::Cuda);
             poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
-            crate::regime::desugar_with_defaults(&mut trace, &empty_pack)
+            crate::regime::desugar_with_defaults(&mut trace, &[])
                 .unwrap_or_else(|e| panic!("regime desugar `{pkg}`: {e:?}"));
             poem_ir::check(&trace)
                 .unwrap_or_else(|e| panic!("desugared trace check `{pkg}`: {e:?}"));

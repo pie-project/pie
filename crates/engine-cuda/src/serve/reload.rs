@@ -1,4 +1,4 @@
-//! Step-boundary `.piepack` hot-swap on a live [`Shell`] (Poem 3.0 Phase 4).
+//! Step-boundary kernel plan hot-swap on a live [`Shell`].
 //!
 //! Enforces every continual-synthesis safety invariant before mutating any live
 //! shard state:
@@ -7,7 +7,7 @@
 //! 3. Identical per-param weight `LayoutReq` & bounded Arena footprint
 //!    (`poem_exec::reload::validate_reload`) — no mid-flight weight repacking
 //!    or VRAM reallocation.
-//! 4. Atomic swap of `(pack, trace, compiled, regions, derived metadata, rungs)`
+//! 4. Atomic swap of `(specs, trace, compiled, regions, derived metadata, rungs)`
 //!    followed by selective re-arming of ONLY `plan.buckets_to_rearm` via
 //!    [`Shell::rearm_bucket`].
 
@@ -15,7 +15,7 @@ use poem_compiler::CompiledModel;
 use poem_exec::reload::{
     LoadedPackState, ReloadPlan, param_layouts_of, schedule_hash, validate_reload,
 };
-use poem_ir::{Piepack, Trace};
+use poem_ir::{KernelSpec, Trace};
 
 use crate::error::{Fault, Result};
 use crate::exports::{
@@ -26,17 +26,17 @@ use crate::exports::{
 use super::Shell;
 
 impl Shell {
-    /// Atomically hot-swaps this shard's active `.piepack`, annotated `Trace`,
-    /// `CompiledModel`, and synthesized [`crate::synth::Regions`] at a step
-    /// boundary.
+    /// Atomically hot-swaps this shard's active [`KernelSpec`] table, annotated
+    /// `Trace`, `CompiledModel`, and synthesized [`crate::synth::Regions`] at a
+    /// step boundary.
     ///
     /// If any invariant is violated (airborne work in flight, invalid laminar
     /// covers, changed weight `LayoutReq`, Arena growth past the existing
     /// reservation, or incompatible region/stream topology), returns `Err`
     /// without modifying `self`.
-    pub fn reload_piepack(
+    pub fn reload_plan(
         &mut self,
-        proposed_pack: Piepack,
+        proposed_specs: Vec<KernelSpec>,
         proposed_trace: Trace,
         proposed_compiled: CompiledModel,
         proposed_regions: crate::synth::Regions,
@@ -47,7 +47,7 @@ impl Shell {
         if self.airborne.count() > 0 {
             return Err(Fault::Unbound {
                 what: format!(
-                    "ReloadPiepack refused: {} frame(s) still airborne (reload must occur at a step boundary)",
+                    "ReloadPlan refused: {} frame(s) still airborne (reload must occur at a step boundary)",
                     self.airborne.count()
                 ),
             });
@@ -56,12 +56,12 @@ impl Shell {
         // 2. Structural & laminar Cover validation.
         poem_ir::cover::verify_laminar(&proposed_trace.covers, proposed_trace.nodes.len())
             .map_err(|why| Fault::Unbound {
-                what: format!("ReloadPiepack refused: invalid laminar cover tree: {why}"),
+                what: format!("ReloadPlan refused: invalid laminar cover tree: {why}"),
             })?;
         if proposed_trace.params.len() != self.trace.params.len() {
             return Err(Fault::Unbound {
                 what: format!(
-                    "ReloadPiepack refused: param count changed ({} -> {})",
+                    "ReloadPlan refused: param count changed ({} -> {})",
                     self.trace.params.len(),
                     proposed_trace.params.len()
                 ),
@@ -70,7 +70,7 @@ impl Shell {
         if proposed_compiled.classes.classes.len() != self.compiled.classes.classes.len() {
             return Err(Fault::Unbound {
                 what: format!(
-                    "ReloadPiepack refused: request class count changed ({} -> {})",
+                    "ReloadPlan refused: request class count changed ({} -> {})",
                     self.compiled.classes.classes.len(),
                     proposed_compiled.classes.classes.len()
                 ),
@@ -81,7 +81,7 @@ impl Shell {
         {
             return Err(Fault::Unbound {
                 what: format!(
-                    "ReloadPiepack refused: stream/event topology grew ({}/{} -> {}/{})",
+                    "ReloadPlan refused: stream/event topology grew ({}/{} -> {}/{})",
                     self.compiled.streams.streams,
                     self.compiled.streams.events,
                     proposed_compiled.streams.streams,
@@ -91,9 +91,7 @@ impl Shell {
         }
 
         // 3. Validate LayoutReq invariance, Arena ceiling, and full schedule plan.
-        let current_digest = self.pack.digest().map_err(|why| Fault::Unbound {
-            what: format!("ReloadPiepack failed to digest active pack: {why}"),
-        })?;
+        let current_digest = self.plan_digest();
         let current_schedule_hash = schedule_hash(
             current_digest,
             &self.trace,
@@ -127,7 +125,7 @@ impl Shell {
         let plan = validate_reload(
             &current,
             &proposed_trace,
-            &proposed_pack,
+            &proposed_specs,
             &proposed_compiled.arena,
             proposed_compiled.arena_forked.as_ref(),
             proposed_regions_fp,
@@ -145,7 +143,7 @@ impl Shell {
         if let Some(value) = feeds.unlanded.first() {
             return Err(Fault::Unbound {
                 what: format!(
-                    "ReloadPiepack refused: value {} is an unlanded runtime input merge",
+                    "ReloadPlan refused: value {} is an unlanded runtime input merge",
                     value.0
                 ),
             });
@@ -162,7 +160,7 @@ impl Shell {
         // 5. Stage the new schedule transactionally: park existing armed CUDA
         //    Graph bodies and swap every field while retaining the previous
         //    state so any re-arm failure rolls back cleanly to 100% pre-reload.
-        let old_pack = std::mem::replace(&mut self.pack, proposed_pack);
+        let old_specs = std::mem::replace(&mut self.specs, proposed_specs);
         let old_trace = std::mem::replace(&mut self.trace, proposed_trace);
         let old_compiled = std::mem::replace(&mut self.compiled, proposed_compiled);
         let old_regions = std::mem::replace(&mut self.regions, proposed_regions);
@@ -185,7 +183,7 @@ impl Shell {
         for &bucket in &plan.buckets_to_rearm {
             if let Err(fault) = self.rearm_bucket(bucket) {
                 let _ = self.device.synchronize();
-                self.pack = old_pack;
+                self.specs = old_specs;
                 self.trace = old_trace;
                 self.compiled = old_compiled;
                 self.regions = old_regions;
@@ -205,7 +203,7 @@ impl Shell {
                 tracing::warn!(
                     bucket,
                     error = %fault,
-                    "ReloadPiepack re-arm failed; rolled back atomically to previous schedule"
+                    "ReloadPlan re-arm failed; rolled back atomically to previous schedule"
                 );
                 return Err(fault);
             }
@@ -217,7 +215,7 @@ impl Shell {
             digest = %plan.cover_fingerprint,
             rearmed = ?plan.buckets_to_rearm,
             arena_bytes = plan.new_arena_bytes,
-            "ReloadPiepack committed at step boundary"
+            "ReloadPlan committed at step boundary"
         );
         Ok(plan)
     }

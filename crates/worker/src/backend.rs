@@ -166,7 +166,6 @@ fn device_boot(
     knobs.work_queues = std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")
         .ok()
         .and_then(|word| word.trim().parse::<u32>().ok());
-    knobs.piepack = std::env::var_os("PIE_PACK").map(std::path::PathBuf::from);
     // ROCm's queue masks, as the process started HIP with them: a sampler's
     // blocks are laid over the units its queues run on.
     let var = |name: &str| std::env::var(name).ok();

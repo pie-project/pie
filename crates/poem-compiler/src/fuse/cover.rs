@@ -1,84 +1,24 @@
-//! Non-destructive Contiguous Laminar `Cover` Matcher, Topological Clusterer,
-//! and `.piepack` AOT Builder (Poem 3.0 Axiom 1 & Axiom 4.3).
+//! Non-destructive Contiguous Laminar `Cover` Clustering and `poem-loop`
+//! Anchor/Chain Annotation (`N6.0`).
 //!
-//! Unlike legacy destructive `fuse::fuse` (which replaces primitive ops with
-//! black-box `Operation::Fused` nodes), this module:
-//! 1. Keeps every mathematical primitive intact in `Trace::nodes`.
-//! 2. Topologically clusters each convex match into a strictly contiguous
-//!    `Range<u32>` slice in `Trace::nodes` (updating `Def::Op` and existing
-//!    `Cover::span`s without breaking data/cache/alias dependencies).
-//! 3. Attaches a laminar tree of [`poem_ir::Cover`]s (`A ∩ B = ∅`, `A ⊆ B`,
-//!    or `B ⊆ A`), supporting both same-span multi-candidate priority lists
-//!    (e.g., `[MoeMega, MoeExperts]`) and nested partial-span fallbacks
-//!    (e.g., `MoeSelectGlu` inside `MoeMega`).
-//! 4. Compiles backend rules into a flat, digest-verified [`Piepack`] so shards
-//!    load active kernel bindings with zero Starlark runtime.
+//! Keeps every mathematical primitive intact in `Trace::nodes`, topologically
+//! clusters convex matches into strictly contiguous `Range<u32>` slices, and
+//! maintains a laminar tree of [`poem_ir::Cover`]s (`A ∩ B = ∅`, `A ⊆ B`, or
+//! `B ⊆ A`). Static `.star` patterns are matched via [`super::select::annotate_specs`];
+//! `poem-loop` contraction epilogues and row chains attach via [`annotate_anchors`]
+//! and [`annotate_chains`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use poem_ir::{
-    Binding, BindingAbi, Cover, CoverId, Def, ExecCapability, LayoutReq, Operands, Piepack,
-    Realization, RealizeGuard, RegionRead, SynthSite, Trace, ValueId,
+    Binding, Cover, CoverId, Def, ExecCapability, LayoutReq, Operands, Realization, RealizeGuard,
+    RegionRead, SynthSite, Trace, ValueId,
 };
 
 use super::anchor;
-use super::bound;
 use super::chain::{self, Serves};
 use super::search::{self, Uses};
-use super::{Match, ORDER, Rule};
-
-/// Compiles a target's registered [`Rule`] set into a flat, digest-verified
-/// [`Piepack`] binding table (AOT, zero Starlark on shards).
-#[must_use]
-pub fn compile_pack<'r>(target: &str, rules: impl IntoIterator<Item = &'r Rule>) -> Piepack {
-    let mut pack = Piepack::new(target);
-    let mut seen = BTreeSet::new();
-    for rule in rules {
-        if !seen.insert(rule.kernel) {
-            continue;
-        }
-        let op_sig: Vec<String> = rule
-            .shapes
-            .first()
-            .map(|s| {
-                s.template
-                    .trace
-                    .nodes
-                    .iter()
-                    .map(|n| n.op.name().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let forbids_aliasing = matches!(
-            rule.kernel,
-            "fused.residual_add_rmsnorm_matmul"
-                | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
-                | "fused.lse_sink"
-                | "fused.region"
-                | "fused.anchored"
-                | "fused.epilogue"
-        );
-        let layout_reqs = if rule.kernel.starts_with("fused.embed_") {
-            vec![(1u8, LayoutReq::DeviceResident)]
-        } else {
-            Vec::new()
-        };
-        let unconditional = is_unconditional_pack_rule(rule.kernel);
-        let cost_us = crate::FamilyCosts::default().custom;
-        let _id = pack.push_binding_with_payload(
-            rule.kernel,
-            BindingAbi::capture_safe(),
-            cost_us,
-            layout_reqs,
-            op_sig,
-            forbids_aliasing,
-            unconditional,
-            None,
-        );
-    }
-    pack
-}
 
 /// Built-in single-op / pure-math lowering covers that never dynamically
 /// decline at runtime, allowing [`poem_ir::cover::elided_values`] to elide
@@ -384,172 +324,6 @@ fn boundary_io(trace: &Trace, uses: &Uses, span: &Range<u32>) -> (Vec<ValueId>, 
     (ins, outs)
 }
 
-/// Non-destructively annotates `trace` with laminar [`Cover`]s for all matches
-/// of `rules`, binding each [`Realization`] into `pack` via [`Binding::Pack`].
-///
-/// Unlike [`super::fuse`], NO primitive nodes are deleted or replaced in
-/// `trace.nodes`. Matches of larger rules (e.g. `moe_mega`) and smaller rules
-/// (e.g. `moe_select_glu`) naturally form nested laminar trees!
-#[must_use]
-pub fn annotate_rules<'r>(
-    mut trace: Trace,
-    rules: impl IntoIterator<Item = &'r Rule>,
-    pack: &Piepack,
-) -> Trace {
-    let rank = |rule: &&Rule| {
-        ORDER
-            .iter()
-            .position(|at| *at == (rule.kernel, rule.form))
-            .unwrap_or(usize::MAX)
-    };
-    let mut ordered: Vec<&Rule> = rules.into_iter().collect();
-    ordered.sort_by_key(rank);
-
-    let mut uses = Uses::of(&trace);
-    for rule in ordered {
-        let Some(pack_binding) = pack.by_symbol(rule.kernel) else {
-            continue;
-        };
-        let mut at = 0usize;
-        while at < trace.nodes.len() {
-            let found = rule.shapes.iter().enumerate().find_map(|(alt, shape)| {
-                search::matched(&trace, &uses, rule, shape, at).map(|b| (alt, shape, b))
-            });
-            match found {
-                Some((alt, shape, binding)) => {
-                    let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
-                    let already_attached = trace.covers.iter().any(|c| {
-                        let c_len = (c.span.end - c.span.start) as usize;
-                        c_len == matched.len()
-                            && (c.span.start..c.span.end).all(|j| matched.contains(&(j as usize)))
-                            && c.candidates
-                                .iter()
-                                .any(|cand| cand.binding == Binding::Pack(pack_binding.id))
-                    });
-                    if already_attached {
-                        at += 1;
-                        continue;
-                    }
-                    // If any node of `matched` is already claimed by an
-                    // existing `Unconditional` cover (such as a `SynthAnchored`
-                    // or `SynthRegion` cover), do not attach an overlapping or
-                    // wrapping rule over it.
-                    let covered_unconditionally = trace.covers.iter().any(|c| {
-                        matched
-                            .iter()
-                            .any(|&j| (j as u32) >= c.span.start && (j as u32) < c.span.end)
-                            && c.candidates
-                                .iter()
-                                .any(|cand| matches!(cand.guard, RealizeGuard::Unconditional))
-                    });
-                    if covered_unconditionally {
-                        at += 1;
-                        continue;
-                    }
-                    let mut aliases = Vec::new();
-                    if !pack_binding.forbids_aliasing {
-                        // Derive boundary-preserving in-place aliases directly from
-                        // the intact primitive ops in `matched` (Axiom 1).
-                        let mut internal_defs: BTreeSet<ValueId> = BTreeSet::new();
-                        let mut outs_buf = Vec::new();
-                        let mut alias_root: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-                        let mut node_aliases = Vec::new();
-                        for &m in &matched {
-                            outs_buf.clear();
-                            trace.nodes[m].op.outputs(&mut outs_buf);
-                            internal_defs.extend(outs_buf.iter().copied());
-                            node_aliases.clear();
-                            trace.nodes[m].op.aliases(&mut node_aliases);
-                            for &(out, into) in &node_aliases {
-                                let root = alias_root.get(&into).copied().unwrap_or(into);
-                                alias_root.insert(out, root);
-                            }
-                        }
-                        for (out, root) in alias_root {
-                            if !internal_defs.contains(&root) {
-                                aliases.push((out, root));
-                            }
-                        }
-                        // Pure-math ungated `residual_add` (`Cast, Cast, Add, Cast`)
-                        // has no primitive `op.aliases()`, so derive `(y_out, y)`
-                        // when `y` is an arena tensor with no readers past the
-                        // matched span (earlier pre-block reads like pre-attn
-                        // rmsnorm have already finished before `matched`),
-                        // keeping 0 B arena overhead and avoiding D2D/Metal
-                        // copies on residual streams.
-                        let ordered_m: Vec<usize> = matched.iter().copied().collect();
-                        let first_m = ordered_m[0];
-                        for w in ordered_m.windows(4) {
-                            let slice = [
-                                trace.nodes[w[0]].clone(),
-                                trace.nodes[w[1]].clone(),
-                                trace.nodes[w[2]].clone(),
-                                trace.nodes[w[3]].clone(),
-                            ];
-                            if let Some((_, y, y_out)) = poem_ir::decode_residual_add(&slice)
-                                && !internal_defs.contains(&y)
-                                && matches!(
-                                    trace.values[y.0 as usize].def,
-                                    Def::Op(_) | Def::Merge(_)
-                                )
-                                && trace.values[y.0 as usize].ty == trace.values[y_out.0 as usize].ty
-                                && !uses.held[y.0 as usize]
-                                && uses.readers[y.0 as usize]
-                                    .iter()
-                                    .all(|&r| matched.contains(&(r as usize)) || (r as usize) < first_m)
-                                && !aliases.iter().any(|&(o, _)| o == y_out)
-                            {
-                                aliases.push((y_out, y));
-                            }
-                        }
-                    }
-                    let call = bound::bind_call(
-                        rule,
-                        alt,
-                        &Match {
-                            trace: &trace,
-                            shape,
-                            binding: &binding,
-                        },
-                    );
-                    let realization = Realization {
-                        guard: if pack_binding.unconditional {
-                            RealizeGuard::Unconditional
-                        } else {
-                            RealizeGuard::Dynamic { batch_dep: true }
-                        },
-                        mode: pack_binding.abi.infer_capability(),
-                        binding: Binding::Pack(pack_binding.id),
-                        aliases,
-                        layout_reqs: pack_binding.layout_reqs.clone(),
-                        synth: None,
-                        call: Some(call),
-                        cost_us: pack_binding.cost_us,
-                    };
-                    let first = *matched.first().unwrap_or(&at);
-                    let permuted = matches!(
-                        cluster_and_attach_in_place(
-                            &mut trace,
-                            &mut uses,
-                            &matched,
-                            realization,
-                            None,
-                        ),
-                        Some((_, Some(_)))
-                    );
-                    if permuted && first < at {
-                        at = first;
-                    } else {
-                        at += 1;
-                    }
-                }
-                None => at += 1,
-            }
-        }
-    }
-    trace
-}
-
 /// Non-destructive `Cover` companion to [`anchor::fold`]: clusters each
 /// contraction+epilogue (or landed epilogue) into a contiguous laminar
 /// [`Cover`] with [`Binding::SynthAnchored`] or [`Binding::SynthEpilogue`] and
@@ -734,144 +508,9 @@ pub fn annotate_chains(
     (trace, regions)
 }
 
-/// Matches custom bindings from an external `.star`-compiled [`Piepack`]
-/// (those carrying a [`poem_ir::PackPayload`]) against `trace.nodes`,
-/// clustering and attaching non-destructive [`Cover`] realizations typed by
-/// M5 [`BindingAbi`]. External bindings take priority over built-in rules on
-/// identical spans.
-#[must_use]
-pub fn annotate_pack(mut trace: Trace, pack: &Piepack) -> Trace {
-    let mut uses = Uses::of(&trace);
-    for binding in &pack.bindings {
-        if binding.payload.is_none() || binding.op_signature.is_empty() {
-            continue;
-        }
-        let pat_len = binding.op_signature.len();
-        let mode = binding.abi.infer_capability();
-        let mut i = 0usize;
-        while i + pat_len <= trace.nodes.len() {
-            let matches_sig = (0..pat_len)
-                .all(|j| trace.nodes[i + j].op.name() == binding.op_signature[j]);
-            if !matches_sig {
-                i += 1;
-                continue;
-            }
-            let same_context = (1..pat_len).all(|j| {
-                trace.nodes[i + j].guard == trace.nodes[i].guard
-                    && trace.nodes[i + j].layer == trace.nodes[i].layer
-            });
-            if !same_context {
-                i += 1;
-                continue;
-            }
-            // Verify dataflow connectedness for multi-op patterns (supports
-            // DAG diamonds/merges like `Cast(x), Cast(y) -> Add -> Cast -> Rmsnorm`).
-            if pat_len > 1 {
-                let mut def_at: BTreeMap<ValueId, usize> = BTreeMap::new();
-                let mut buf = Vec::new();
-                let mut adj: Vec<Vec<usize>> = vec![Vec::new(); pat_len];
-                for j in 0..pat_len {
-                    buf.clear();
-                    trace.nodes[i + j].op.inputs(&mut buf);
-                    for v in &buf {
-                        if let Some(&src) = def_at.get(v) {
-                            adj[src].push(j);
-                            adj[j].push(src);
-                        }
-                    }
-                    buf.clear();
-                    trace.nodes[i + j].op.outputs(&mut buf);
-                    for v in &buf {
-                        def_at.insert(*v, j);
-                    }
-                }
-                let mut seen = vec![false; pat_len];
-                let mut stack = vec![0usize];
-                seen[0] = true;
-                while let Some(u) = stack.pop() {
-                    for &w in &adj[u] {
-                        if !seen[w] {
-                            seen[w] = true;
-                            stack.push(w);
-                        }
-                    }
-                }
-                if !seen.into_iter().all(|s| s) {
-                    i += 1;
-                    continue;
-                }
-            }
-            let span = (i as u32)..((i + pat_len) as u32);
-            let (ins, outs) = boundary_io(&trace, &uses, &span);
-            if ins.is_empty() || outs.is_empty() {
-                i += 1;
-                continue;
-            }
-            if let Some(poem_ir::PackPayload::CudaRowBody {
-                arity: Some((want_ins, want_outs)),
-                ..
-            }) = &binding.payload
-                && (ins.len() as u32 != *want_ins || outs.len() as u32 != *want_outs)
-            {
-                i += 1;
-                continue;
-            }
-            let width = outs
-                .first()
-                .and_then(|v| match &trace.values[v.0 as usize].ty {
-                    poem_ir::Ty::Tensor { shape, .. } => shape.last().and_then(|d| match d {
-                        poem_ir::Dim::Const(w) => u32::try_from(*w).ok(),
-                        _ => None,
-                    }),
-                    poem_ir::Ty::Struct(_) => None,
-                })
-                .unwrap_or(0);
-            let synth = matches!(binding.payload, Some(poem_ir::PackPayload::CudaRowBody { .. }))
-                .then_some(SynthSite {
-                    reads: Vec::new(),
-                    width,
-                    cache: None,
-                });
-            let realization = Realization {
-                guard: if binding.unconditional {
-                    RealizeGuard::Unconditional
-                } else {
-                    RealizeGuard::Dynamic { batch_dep: false }
-                },
-                mode,
-                binding: Binding::Pack(binding.id),
-                aliases: Vec::new(),
-                layout_reqs: binding.layout_reqs.clone(),
-                synth,
-                call: None,
-                cost_us: binding.cost_us,
-            };
-            let matched: BTreeSet<usize> = (i..i + pat_len).collect();
-            if let Some((cid, _)) =
-                cluster_and_attach_in_place(&mut trace, &mut uses, &matched, realization.clone(), Some((ins, outs)))
-            {
-                // Ensure external pack binding is tried FIRST if this span already had candidates.
-                let cands = &mut trace.covers[cid.0 as usize].candidates;
-                if cands.len() > 1
-                    && let Some(pos) = cands.iter().position(|c| *c == realization)
-                    && pos > 0
-                {
-                    let r = cands.remove(pos);
-                    cands.insert(0, r);
-                }
-                i += pat_len;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    trace
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuse::rules;
     use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 
     struct ResidualNormModel;
@@ -936,12 +575,11 @@ mod tests {
             ]
         );
 
-        let rule_list = vec![rules::residual_add_rmsnorm()];
-        let pack = compile_pack("cuda-sm89", &rule_list);
-        assert_eq!(pack.bindings.len(), 1);
-        assert_eq!(pack.bindings[0].symbol, "fused.residual_add_rmsnorm");
+        let catalog = crate::kernels::catalog_for_symbols(&["fused.residual_add_rmsnorm"]);
+        assert_eq!(catalog.specs.len(), 1);
+        assert_eq!(catalog.specs[0].symbol, "fused.residual_add_rmsnorm");
 
-        trace = annotate_rules(trace, &rule_list, &pack);
+        trace = crate::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
 
         // 1. Primitive mathematical ops are 100% preserved.
         assert_eq!(trace.nodes.len(), 16);
@@ -949,7 +587,7 @@ mod tests {
         assert_eq!(trace.covers[0].span, 1..16);
         assert_eq!(
             trace.covers[0].candidates[0].binding,
-            Binding::Pack(pack.bindings[0].id)
+            Binding::Pack(poem_ir::BindingId(0))
         );
         assert_eq!(
             poem_ir::cover::verify_laminar(&trace.covers, trace.nodes.len()),
@@ -1029,70 +667,6 @@ mod tests {
         assert_eq!(
             poem_ir::cover::top_level_covers(&trace.covers),
             vec![parent_id]
-        );
-    }
-
-    #[test]
-    fn bound_call_populates_every_rule_cover_across_all_29_packages_deterministically() {
-        let all_rules = rules::all();
-        let pack = compile_pack("cuda", all_rules.iter());
-        let mut total_covers = 0usize;
-        let mut seen_symbols = BTreeSet::new();
-
-        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments() {
-            let name = row.package.name();
-            smallest_by_pkg
-                .entry(name)
-                .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
-                    {
-                        *cur = row;
-                    }
-                })
-                .or_insert(row);
-        }
-        for row in smallest_by_pkg.into_values() {
-            let base = row.trace(Platform::Cuda);
-            let fused_a = annotate_rules(base.clone(), all_rules.iter(), &pack);
-            let fused_b = annotate_rules(base, all_rules.iter(), &pack);
-            assert_eq!(
-                poem_ir::cover::covers_digest(&fused_a),
-                poem_ir::cover::covers_digest(&fused_b),
-                "{}: BoundCall digest must be deterministic",
-                row.name
-            );
-            for cover in &fused_a.covers {
-                for cand in &cover.candidates {
-                    if let Binding::Pack(bid) = cand.binding {
-                        let expected_sym = &pack.get(bid).expect("pack binding").symbol;
-                        let call = cand.call.as_ref().unwrap_or_else(|| {
-                            panic!("{}: missing BoundCall for {expected_sym}", row.name)
-                        });
-                        assert_eq!(call.symbol.as_str(), expected_sym.as_str());
-                        for &v in call.ins.iter().flatten().chain(call.outs.iter().flatten()) {
-                            assert!(
-                                (v.0 as usize) < fused_a.values.len(),
-                                "{}: out-of-range ValueId {v:?} in {}",
-                                row.name,
-                                call.symbol
-                            );
-                        }
-                        seen_symbols.insert(call.symbol.clone());
-                        total_covers += 1;
-                    }
-                }
-            }
-        }
-        assert!(
-            total_covers > 500,
-            "expected >500 bound covers across 29 packages, got {total_covers}"
-        );
-        assert!(
-            seen_symbols.len() >= 30,
-            "expected >=30 distinct symbols exercised, got {}",
-            seen_symbols.len()
         );
     }
 }

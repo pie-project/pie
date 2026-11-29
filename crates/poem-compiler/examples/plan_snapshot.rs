@@ -184,7 +184,7 @@ fn main() {
 
 /// Every item of one catalog row, on every platform.
 fn snapshot(row: &poem_compiler::catalog::Deployment, out: &mut Out) {
-    let rules = fuse::rules::all();
+    let catalog = poem_compiler::kernels::all_catalog();
     for platform in PLATFORMS {
         let at = format!("{}@{}", row.name, platform.backend());
         let trace = match row.try_trace(platform) {
@@ -206,8 +206,7 @@ fn snapshot(row: &poem_compiler::catalog::Deployment, out: &mut Out) {
                 &compile_axes(&trace, &budgets, profile),
             );
         }
-        let pack = fuse::cover::compile_pack("cuda", rules.iter());
-        let fused = fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+        let fused = fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         out.debug(
             &format!("{at}/plan.fused"),
             &compile_axes(&fused, &budgets_of(&fused), &DeviceProfile::default()),

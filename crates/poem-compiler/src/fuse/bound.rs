@@ -13,7 +13,7 @@ use poem_ir::{
     NormAxis, NormWeight, Operation, ReduceAxis, RouteScore, Ssm, Turn, ValueId, Yarn,
 };
 
-use super::{Match, Rule};
+use super::Match;
 
 fn opt_u32(v: Option<u32>) -> BoundAttr {
     v.map_or(BoundAttr::None, BoundAttr::U32)
@@ -250,12 +250,6 @@ fn build(
         outs: outs.into_boxed_slice(),
         attrs: attrs.into_boxed_slice(),
     }
-}
-
-/// Builds the canonical [`BoundCall`] for a matched [`Rule`] alternative.
-pub(super) fn bind_call(rule: &Rule, alt: usize, m: &Match) -> BoundCall {
-    bind_call_builtin(rule.kernel, rule.form, alt, m)
-        .unwrap_or_else(|| panic!("unhandled cover symbol in bind_call: `{}`", rule.kernel))
 }
 
 /// Builds the canonical [`BoundCall`] for any of the 61 built-in fusion

@@ -159,8 +159,20 @@ pub fn overlay_user_dir(
     patterns: &mut Vec<PatternSpec>,
     specs: &mut Vec<KernelSpec>,
 ) {
+    let _ = try_overlay_user_dir(dir, target, patterns, specs);
+}
+
+/// Like [`overlay_user_dir`], returning an error if any drop-in `.star` fails
+/// to read or evaluate.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn try_overlay_user_dir(
+    dir: &std::path::Path,
+    target: &str,
+    patterns: &mut Vec<PatternSpec>,
+    specs: &mut Vec<KernelSpec>,
+) -> Result<(), String> {
     if !dir.is_dir() {
-        return;
+        return Ok(());
     }
     let mut pat_idx: BTreeMap<(String, String), usize> = patterns
         .iter()
@@ -184,19 +196,18 @@ pub fn overlay_user_dir(
             .collect();
         files.sort();
         for path in files {
-            let Ok(src) = std::fs::read_to_string(&path) else {
-                continue;
-            };
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let fname = path.file_name().unwrap().to_string_lossy();
-            if let Ok(user_pats) = poem::star::pattern::eval_pattern_source(&fname, &src, &[]) {
-                for p in user_pats {
-                    let key = (p.symbol.clone(), p.form.clone());
-                    if let Some(&idx) = pat_idx.get(&key) {
-                        patterns[idx] = p;
-                    } else {
-                        pat_idx.insert(key, patterns.len());
-                        patterns.push(p);
-                    }
+            let user_pats = poem::star::pattern::eval_pattern_source(&fname, &src, &[])
+                .map_err(|e| format!("{}: {e:#}", path.display()))?;
+            for p in user_pats {
+                let key = (p.symbol.clone(), p.form.clone());
+                if let Some(&idx) = pat_idx.get(&key) {
+                    patterns[idx] = p;
+                } else {
+                    pat_idx.insert(key, patterns.len());
+                    patterns.push(p);
                 }
             }
         }
@@ -228,25 +239,25 @@ pub fn overlay_user_dir(
     }
     optim_files.sort();
     for path in optim_files {
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            continue;
-        };
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
-        if let Ok(user_specs) = poem::star::pattern::eval_optim_source(&fname, &src) {
-            for s in user_specs {
-                if s.target != canonical_target && s.target != target && s.target != "any" {
-                    continue;
-                }
-                let key = (s.symbol.clone(), s.form.clone());
-                if let Some(&idx) = spec_idx.get(&key) {
-                    specs[idx] = s;
-                } else {
-                    spec_idx.insert(key, specs.len());
-                    specs.push(s);
-                }
+        let user_specs = poem::star::pattern::eval_optim_source(&fname, &src)
+            .map_err(|e| format!("{}: {e:#}", path.display()))?;
+        for s in user_specs {
+            if s.target != canonical_target && s.target != target && s.target != "any" {
+                continue;
+            }
+            let key = (s.symbol.clone(), s.form.clone());
+            if let Some(&idx) = spec_idx.get(&key) {
+                specs[idx] = s;
+            } else {
+                spec_idx.insert(key, specs.len());
+                specs.push(s);
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -267,105 +278,57 @@ mod tests {
     }
 
     #[test]
-    fn star_catalog_matches_legacy_rules_across_all_29_packages() {
-        use std::collections::BTreeMap;
+    fn star_catalog_annotates_laminar_bound_calls_across_all_29_packages() {
+        use std::collections::{BTreeMap, BTreeSet};
 
-        // Compare real backend catalogs (`cuda`, `metal`, `gpu`, `xla`) against
-        // the exact legacy `rules.rs` rule lists for each backend across all 29
-        // model packages!
-        let mut by_pkg = BTreeMap::new();
+        let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
         for row in crate::catalog::deployments() {
-            by_pkg
-                .entry(row.package.name().to_owned())
+            let name = row.package.name();
+            smallest_by_pkg
+                .entry(name)
+                .and_modify(|cur| {
+                    if row.model.layers < cur.model.layers
+                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                    {
+                        *cur = row;
+                    }
+                })
                 .or_insert(row);
         }
-        assert!(by_pkg.len() >= 25, "expected all model packages, got {}", by_pkg.len());
+        assert!(smallest_by_pkg.len() >= 25);
 
-        let legacy_all = crate::fuse::rules::all();
-        let xla_matmul_glu = crate::fuse::rules::matmul_glu(&[poem_ir::GluAct::GegluTanh]);
-        let summarize = |t: &poem_ir::Trace| -> BTreeMap<String, usize> {
-            let mut m = BTreeMap::new();
-            for c in &t.covers {
-                for cand in &c.candidates {
-                    if let Some(call) = &cand.call {
-                        *m.entry(call.symbol.clone()).or_default() += 1;
-                    }
-                }
-            }
-            m
-        };
-
-        let mut diffs = Vec::new();
-        for target in ["cuda", "metal", "gpu", "xla"] {
-            let star_cat = builtin_catalog(target);
-            let spec_keys: Vec<(&str, &str)> = star_cat
-                .specs
-                .iter()
-                .map(|s| (s.symbol.as_str(), s.form.as_str()))
-                .collect();
-            let mut legacy_rules: Vec<&crate::fuse::Rule> = legacy_all
-                .iter()
-                .filter(|r| {
-                    spec_keys
-                        .iter()
-                        .any(|&(sym, form)| sym == r.kernel() && form == r.form_name())
-                })
-                .collect();
-            if spec_keys.contains(&("fused.matmul_glu", "geglu_tanh")) {
-                legacy_rules.push(&xla_matmul_glu);
-            }
-            let legacy_pack = crate::fuse::cover::compile_pack(target, legacy_rules.iter().copied());
-
-            for (pkg, row) in &by_pkg {
-                let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
-                    continue;
-                };
-                let old = crate::fuse::cover::annotate_rules(
-                    base.clone(),
-                    legacy_rules.iter().copied(),
-                    &legacy_pack,
-                );
-                let new =
-                    crate::fuse::select::annotate_specs(base, &star_cat, &BTreeMap::new());
-                assert_eq!(
-                    poem_ir::cover::verify_laminar(&new.covers, new.nodes.len()),
-                    Ok(()),
-                    "{target}/{pkg}: non-laminar covers from star catalog"
-                );
-                let old_s = summarize(&old);
-                let new_s = summarize(&new);
-                if old_s != new_s {
-                    // Allow ONLY the 4 verified maximal-munch improvements over sequential rules.rs:
-                    // 1. muse_spark: `norm_gate` now fuses all 124 `next` rmsnorms (`-124 rmsnorm`).
-                    // 2. gpt_oss / ltx_2: `moe_bias_sum` (6 ops) beats `residual_add` (4 ops).
-                    // 3. z_image: `modulate` (9 ops) beats `matmul_split_rows` (2 ops).
-                    // 4. deepseek_v4: same-symbol self-nesting eliminated on `pool_attention` (`76 -> 38`).
-                    let expected_improvement = (pkg == "muse_spark"
-                        && target != "gpu"
-                        && old_s.get("fused.rmsnorm").copied().unwrap_or(0)
-                            == new_s.get("fused.rmsnorm").copied().unwrap_or(0) + 124)
-                        || ((pkg == "gpt_oss" || pkg == "ltx_2")
-                            && new_s.get("fused.moe_bias_sum").copied().unwrap_or(0) > 0)
-                        || (pkg == "z_image"
-                            && target == "cuda"
-                            && new_s.get("fused.modulate").copied().unwrap_or(0) == 67)
-                        || (pkg == "deepseek_v4"
-                            && target == "cuda"
-                            && new_s.get("fused.pool_attention").copied().unwrap_or(0) == 38);
-                    if !expected_improvement {
-                        diffs.push(format!(
-                            "[{target}] {pkg} ({}):\n  legacy={old_s:?}\n  star  ={new_s:?}",
-                            row.name
-                        ));
+        let all_cat = all_catalog();
+        let mut total_covers = 0usize;
+        let mut seen_symbols = BTreeSet::new();
+        for row in smallest_by_pkg.into_values() {
+            let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
+                continue;
+            };
+            let fused_a = crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
+            let fused_b = crate::fuse::select::annotate_specs(base, &all_cat, &BTreeMap::new());
+            assert_eq!(
+                poem_ir::cover::verify_laminar(&fused_a.covers, fused_a.nodes.len()),
+                Ok(()),
+                "{}: non-laminar covers",
+                row.name
+            );
+            assert_eq!(
+                poem_ir::cover::covers_digest(&fused_a),
+                poem_ir::cover::covers_digest(&fused_b),
+                "{}: BoundCall digest must be deterministic",
+                row.name
+            );
+            for cover in &fused_a.covers {
+                for cand in &cover.candidates {
+                    if let poem_ir::Binding::Pack(_) = cand.binding {
+                        let call = cand.call.as_ref().expect("BoundCall populated");
+                        seen_symbols.insert(call.symbol.clone());
+                        total_covers += 1;
                     }
                 }
             }
         }
-        assert!(
-            diffs.is_empty(),
-            "star catalog diverged on {} backend/package pair(s):\n{}",
-            diffs.len(),
-            diffs.join("\n")
-        );
+        assert!(total_covers > 500, "expected >500 covers, got {total_covers}");
+        assert!(seen_symbols.len() >= 30, "expected >=30 distinct symbols, got {}", seen_symbols.len());
     }
 }

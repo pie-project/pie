@@ -248,23 +248,13 @@ fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
     let engine = crate::chip::Engine::of(chip);
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let profile = poem_compiler::DeviceProfile::of(chip, sms, &crate::EXCLUSIVE, grouped);
-    #[cfg(not(feature = "rocm"))]
-    let rules = crate::fusions(chip);
-    #[cfg(not(feature = "rocm"))]
-    let residual_rules = crate::residual_norms(chip, profile.synth_regions);
-    #[cfg(feature = "rocm")]
-    let rules = poem_compiler::fuse::flags::on(chip, &crate::FUSIONS);
-    #[cfg(not(feature = "rocm"))]
-    let pack = poem_compiler::fuse::cover::compile_pack(
-        "cuda",
-        rules.iter().copied().chain(residual_rules.iter().copied()),
-    );
-    #[cfg(feature = "rocm")]
-    let pack = poem_compiler::fuse::cover::compile_pack("rocm", rules.iter().copied());
-    let trace = poem_compiler::fuse::cover::annotate_rules(
+    let catalog = poem_compiler::fuse::flags::on(chip, &crate::catalog());
+    let empty = std::collections::BTreeMap::new();
+    let trace = poem_compiler::fuse::select::annotate_specs_where(
         row.trace(poem::Platform::Cuda),
-        rules,
-        &pack,
+        &catalog,
+        |spec| spec.stage == poem_ir::KernelStage::Pre,
+        &empty,
     );
     #[cfg(not(feature = "rocm"))]
     let trace = {
@@ -272,7 +262,22 @@ fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
         crate::narrow::gdn_out_bf16(trace, || tuning.ssm_gdn_out_bf16())
     };
     #[cfg(not(feature = "rocm"))]
-    let trace = poem_compiler::fuse::cover::annotate_rules(trace, residual_rules, &pack);
+    let trace = if !profile.synth_regions {
+        poem_compiler::fuse::select::annotate_specs_where(
+            trace,
+            &catalog,
+            |spec| spec.stage == poem_ir::KernelStage::PostAnchor,
+            &empty,
+        )
+    } else {
+        trace
+    };
+    let trace = poem_compiler::fuse::select::annotate_specs_where(
+        trace,
+        &catalog,
+        |spec| spec.stage == poem_ir::KernelStage::PostChain,
+        &empty,
+    );
     let slots = *LANES.iter().max().expect("lanes") as u32;
     let mut budget = poem_compiler::Budget::new(slots, CONTEXT);
     budget.buckets = crate::api::lattice(

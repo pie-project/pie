@@ -117,29 +117,28 @@ fn a_declined_mega_moe_answers_what_its_legs_answer() {
     }
     // A backend whose fusions hold no mega-MoE (ROCm) never forms one, so
     // it has no declined one to answer for.
-    if !engine_cuda::FUSIONS
+    if !engine_cuda::specs()
         .iter()
-        .any(|rule| rule.kernel() == "fused.moe_mega")
+        .any(|spec| spec.symbol == "fused.moe_mega")
     {
         eprintln!("skipping: this backend forms no `fused.moe_mega`");
         return;
     }
+    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let empty = std::collections::BTreeMap::new();
     for name in ROWS {
         let row = poem_compiler::catalog::deployment(name)
             .unwrap_or_else(|| panic!("`{name}` is listed"));
         let trace = row.trace(Platform::Cuda);
-        let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
-        let fused = poem_compiler::fuse::cover::annotate_rules(
-            trace.clone(),
-            engine_cuda::FUSIONS.iter(),
-            &pack,
-        );
-        let mega_id = pack.by_symbol("fused.moe_mega").map(|b| b.id);
+        let fused = poem_compiler::fuse::select::annotate_specs(trace.clone(), &catalog, &empty);
         assert!(
-            fused.covers.iter().any(|c| c
-                .candidates
-                .iter()
-                .any(|cand| mega_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+            fused.covers.iter().any(|c| c.candidates.iter().any(|cand| {
+                matches!(cand.binding, Binding::Pack(_))
+                    && cand
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.symbol == "fused.moe_mega")
+            })),
             "{name}: the mega-MoE cover forms"
         );
         let dir = std::env::temp_dir().join(format!(

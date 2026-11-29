@@ -1,12 +1,12 @@
+use std::collections::BTreeMap;
+
 use poem::Value;
 use poem::ops::{attn, elemwise, gather, linear, ssm};
 use poem::pattern::{Pattern, template};
-use poem_compiler::fuse::rules;
-use poem_ir::{Binding, GluAct, Operands, Piepack, Trace, Turn};
+use poem_ir::{GluAct, Operands, Trace, Turn};
 
 struct Covered {
     trace: Trace,
-    pack: Piepack,
 }
 
 impl Covered {
@@ -25,18 +25,17 @@ impl Covered {
     }
 }
 
-/// `trace` with every rule, in every form, that forms one of `kernels` annotated.
+/// `trace` with every built-in pattern, in every form, that forms one of `kernels` annotated.
 fn fuse(trace: Trace, kernels: &[&str]) -> Covered {
-    let rules = rules::forming(kernels);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
-    let trace = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
-    Covered { trace, pack }
+    let catalog = poem_compiler::kernels::catalog_for_symbols(kernels);
+    let trace = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
+    Covered { trace }
 }
 
-fn fuse_rules(trace: Trace, rules: &[&poem_compiler::fuse::Rule]) -> Covered {
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter().copied());
-    let trace = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter().copied(), &pack);
-    Covered { trace, pack }
+fn fuse_forms(trace: Trace, forms: &[(&str, &str)]) -> Covered {
+    let catalog = poem_compiler::kernels::catalog_for_forms(forms);
+    let trace = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
+    Covered { trace }
 }
 
 fn trace(build: impl FnOnce(&Pattern)) -> Trace {
@@ -58,10 +57,7 @@ fn ops(covered: &Covered) -> Vec<String> {
             let sym = cover
                 .candidates
                 .first()
-                .and_then(|cand| match cand.binding {
-                    Binding::Pack(id) => covered.pack.get(id).map(|b| b.symbol.clone()),
-                    _ => None,
-                })
+                .and_then(|cand| cand.call.as_ref().map(|b| b.symbol.clone()))
                 .unwrap_or_default();
             out.push(sym);
             at = cover.span.end;
@@ -297,12 +293,14 @@ fn qwen_qkv_write(p: &Pattern) {
 /// prologues stay apart under it.
 #[test]
 fn the_padded_qkv_rule_folds_neither_qwens_nor_gemmas_prologue() {
-    let rule = poem_compiler::fuse::rules::qkv_fused_padded();
     for (what, apart) in [
         ("qwen", trace(qwen_qkv_write)),
         ("gemma", trace(|p| qkv_write(p, 1e-6, 1e-6))),
     ] {
-        let fused = fuse_rules(apart.clone(), &[&rule]);
+        let fused = fuse_forms(
+            apart.clone(),
+            &[("fused.qkv_fused_qknorm_rope_vnorm_write", "padded")],
+        );
         assert_eq!(ops(&fused), raw_ops(&apart), "{what}: no op folds");
     }
 }
@@ -559,9 +557,11 @@ fn qwens_attention_prologue_lands_as_one_fused_op() {
         elemwise::silu(&q);
         elemwise::silu(&gate);
     });
-    let rule = rules::q_gate_norm_rope_append(rules::Intermediates::Unwritten);
     assert_eq!(
-        ops(&fuse_rules(t, &[&rule])),
+        ops(&fuse_forms(
+            t,
+            &[("fused.q_gate_norm_rope_append", "unwritten")]
+        )),
         [
             "fused.q_gate_norm_rope_append",
             "elemwise.act",
@@ -1045,10 +1045,7 @@ fn deepseeks_compressor_lands_its_state_write_too() {
 
 #[test]
 fn every_rule_states_its_pattern_with_widths_it_can_hold() {
-    // The patterns are recorded on first use; a split past its row (the
-    // matmul-split rule's sentinel width once overflowed in debug builds and
-    // wrapped in release) refuses here.
-    assert!(!rules::all().is_empty());
+    assert!(!poem_compiler::kernels::builtin_patterns().is_empty());
 }
 
 #[test]

@@ -227,15 +227,20 @@ fn a_fused_geglu_reads_its_affine_bank_as_planes() {
     }
     let fixture = fixture();
 
-    let rule = poem_compiler::fuse::rules::matmul_glu(&[poem_ir::GluAct::GegluTanh]);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", [&rule]);
-    let glu_id = pack.by_symbol("fused.matmul_glu").map(|b| b.id);
-    let fused = poem_compiler::fuse::cover::annotate_rules(fixture.trace.clone(), [&rule], &pack);
+    let catalog = poem_compiler::kernels::catalog_for_forms(&[("fused.matmul_glu", "geglu_tanh")]);
+    let fused = poem_compiler::fuse::select::annotate_specs(
+        fixture.trace.clone(),
+        &catalog,
+        &std::collections::BTreeMap::new(),
+    );
     assert!(
-        fused.covers.iter().any(|c| c
-            .candidates
-            .iter()
-            .any(|cand| glu_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+        fused.covers.iter().any(|c| c.candidates.iter().any(|cand| {
+            matches!(cand.binding, Binding::Pack(_))
+                && cand
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.symbol == "fused.matmul_glu")
+        })),
         "the gate-up matmul and the geglu over it form one cover"
     );
 

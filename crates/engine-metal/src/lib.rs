@@ -71,68 +71,41 @@ pub use store::Pools;
 pub use weights::{AdapterPlane, BankSeat, Weights};
 pub use window::{Copies, Gathered, GatheredTable, Window, Windows};
 
-/// The fusions this backend implements: the compiler runs these rules alone.
-pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
-    std::sync::LazyLock::new(|| {
-        use poem_compiler::fuse::rules;
-        vec![
-            rules::residual_add_rmsnorm(),
-            rules::residual_add(),
-            rules::matmul_swiglu_matmul(),
-            rules::softcap(),
-            rules::mla_latents_rope(),
-            rules::mla_latents(),
-            rules::hc_mix(),
-            rules::hc_inject(),
-            rules::clamp(),
-            rules::standardize(),
-            rules::snake(),
-            rules::ple_gate(),
-            rules::hc_rmsnorm_f32(),
-            rules::hc_gates(),
-            rules::hc_collapse(),
-            rules::hc_fold(),
-            rules::merge_lse(),
-            rules::index_layernorm_rope(),
-            rules::index_rope(),
-            rules::gate_sigmoid_mul(),
-            rules::hadamard(),
-            rules::relu2(),
-            rules::moe_sigmoid_gate_add(),
-            rules::modulate(),
-            rules::moe_bias_sum(),
-            rules::add_bias(),
-            rules::gdn_gates(),
-            rules::glu(),
-            rules::layernorm(),
-            rules::rmsnorm_gated(),
-            rules::norm_gate(),
-            rules::res_blend(),
-            rules::rmsnorm(),
-        ]
-    });
+/// The built-in kernel specs this backend implements (`kernels/metal/optim.star`).
+#[must_use]
+pub fn specs() -> &'static [poem_ir::KernelSpec] {
+    poem_compiler::kernels::builtin_specs("metal")
+}
+
+/// The compiled kernel catalog for Metal (built-ins + `$PIE_HOME/kernels/` overlay).
+#[must_use]
+pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
+    poem_compiler::kernels::load_catalog("metal")
+}
 
 #[cfg(test)]
 mod tests {
-    /// Every cover symbol this backend's rules form on a catalog deployment is
+    /// Every cover symbol this backend's catalog forms on a catalog deployment is
     /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
-        let pack = poem_compiler::fuse::cover::compile_pack("metal", super::FUSIONS.iter());
+        let catalog = super::catalog();
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
             };
-            let covered =
-                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let covered = poem_compiler::fuse::select::annotate_specs(
+                trace,
+                &catalog,
+                &std::collections::BTreeMap::new(),
+            );
             for cover in &covered.covers {
                 for cand in &cover.candidates {
-                    if let poem_ir::Binding::Pack(id) = cand.binding
-                        && let Some(binding) = pack.get(id)
-                        && crate::dispatch::refuses_symbol(&binding.symbol)
+                    if let Some(call) = &cand.call
+                        && crate::dispatch::refuses_symbol(&call.symbol)
                     {
-                        refused.insert(format!("{}: {}", row.name, binding.symbol));
+                        refused.insert(format!("{}: {}", row.name, call.symbol));
                     }
                 }
             }
@@ -147,7 +120,7 @@ mod tests {
     ///    must alias `y_out` in-place onto `y` (0 copies per layer).
     #[test]
     fn metal_mxfp4_compiles_and_qwen3_residual_stream_is_in_place() {
-        let pack = poem_compiler::fuse::cover::compile_pack("metal", super::FUSIONS.iter());
+        let catalog = super::catalog();
 
         let budget = poem_compiler::Budget {
             max_tokens: 64,
@@ -160,8 +133,11 @@ mod tests {
             .find(|r| r.name == "dsv41-flash-mini-bf16-mxfp4-kv-bf16")
             .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 in catalog");
         let trace = dsv41.trace(poem_ir::Platform::Metal);
-        let covered =
-            poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+        let covered = poem_compiler::fuse::select::annotate_specs(
+            trace,
+            &catalog,
+            &std::collections::BTreeMap::new(),
+        );
         poem_compiler::compile(&covered, &budget, &profile)
             .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover");
 
@@ -170,8 +146,11 @@ mod tests {
             .find(|r| r.name == "qwen3-0.6b-bf16-kv-bf16")
             .expect("qwen3-0.6b-bf16-kv-bf16 in catalog");
         let qtrace = qwen.trace(poem_ir::Platform::Metal);
-        let qcovered =
-            poem_compiler::fuse::cover::annotate_rules(qtrace, super::FUSIONS.iter(), &pack);
+        let qcovered = poem_compiler::fuse::select::annotate_specs(
+            qtrace,
+            &catalog,
+            &std::collections::BTreeMap::new(),
+        );
         let qcompiled = poem_compiler::compile(&qcovered, &budget, &profile)
             .expect("qwen3-0.6b-bf16-kv-bf16 compiles on Metal");
         let aliases = poem_ir::cover::effective_aliases(&qcovered, &qcompiled.classes);
@@ -180,7 +159,9 @@ mod tests {
             .iter()
             .filter(|c| {
                 c.candidates.iter().any(|cand| {
-                    matches!(cand.binding, poem_ir::Binding::Pack(id) if pack.get(id).is_some_and(|b| b.symbol == "fused.residual_add_rmsnorm"))
+                    cand.call
+                        .as_ref()
+                        .is_some_and(|b| b.symbol == "fused.residual_add_rmsnorm")
                 })
             })
             .collect();

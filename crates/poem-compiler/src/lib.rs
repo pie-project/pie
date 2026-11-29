@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod arena;
 pub mod branch;
 pub mod budget;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod catalog;
 pub mod chunk;
 pub mod compiled;

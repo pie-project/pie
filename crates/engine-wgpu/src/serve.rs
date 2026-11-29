@@ -60,8 +60,8 @@ impl Serve for Api {
 
     type Stamps = crate::device::Stamps;
 
-    fn fusions() -> &'static [poem_compiler::fuse::Rule] {
-        &crate::FUSIONS
+    fn kernel_target() -> &'static str {
+        "wgpu"
     }
 
     const MAX_BUFFER_SOURCE: &'static str = "the least of wgpu::Limits::max_buffer_size, \

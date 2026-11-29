@@ -305,17 +305,22 @@ fn check(name: &str, mega_takes: bool, device: &str) {
         }
     };
     let trace = row.trace(Platform::Cuda);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
-    let fused =
-        poem_compiler::fuse::cover::annotate_rules(trace.clone(), engine_cuda::FUSIONS.iter(), &pack);
+    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let fused = poem_compiler::fuse::select::annotate_specs(
+        trace.clone(),
+        &catalog,
+        &std::collections::BTreeMap::new(),
+    );
     let formed = |sym: &str| {
-        let Some(b) = pack.by_symbol(sym) else {
-            return 0u64;
-        };
         fused
             .covers
             .iter()
-            .filter(|c| c.candidates.iter().any(|cand| cand.binding == Binding::Pack(b.id)))
+            .filter(|c| {
+                c.candidates.iter().any(|cand| {
+                    matches!(cand.binding, Binding::Pack(_))
+                        && cand.call.as_ref().is_some_and(|call| call.symbol == sym)
+                })
+            })
             .count() as u64
     };
     let routers = formed("fused.matmul_moe_route");

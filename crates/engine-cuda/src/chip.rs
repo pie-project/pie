@@ -121,7 +121,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .add::<PrefillLatticeFrom>()
         .add::<PrefillLatticeSteps>()
         .add::<FireLanes>();
-    poem_compiler::fuse::flags::register(&mut r, &crate::FUSIONS);
+    poem_compiler::fuse::flags::register(&mut r, crate::specs());
     // The residual norms run as generated row kernels where they are on
     // (`residual_norms` then forms no hand residual norm).
     #[cfg(not(feature = "rocm"))]
@@ -730,10 +730,13 @@ mod tests {
                 ..poem_compiler::DeviceProfile::default()
             }
         );
-        let on = poem_compiler::fuse::flags::on(&registry().defaults(), &crate::FUSIONS);
+        let on = poem_compiler::fuse::flags::on(
+            &registry().defaults(),
+            &poem_compiler::kernels::builtin_catalog(crate::KERNEL_TARGET),
+        );
         assert_eq!(
-            on.len(),
-            crate::FUSIONS.len(),
+            on.specs.len(),
+            crate::specs().len(),
             "every fusion is on by default"
         );
     }
@@ -1197,10 +1200,13 @@ mod hip {
                 ..poem_compiler::DeviceProfile::default()
             }
         );
-        let on = poem_compiler::fuse::flags::on(&registry().defaults(), &crate::FUSIONS);
+        let on = poem_compiler::fuse::flags::on(
+            &registry().defaults(),
+            &poem_compiler::kernels::builtin_catalog(crate::KERNEL_TARGET),
+        );
         assert_eq!(
-            on.len(),
-            crate::FUSIONS.len(),
+            on.specs.len(),
+            crate::specs().len(),
             "every fusion is on by default"
         );
     }

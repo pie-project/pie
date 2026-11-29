@@ -205,7 +205,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .add::<PrefillFloor>()
         .add::<PadRowSteps>()
         .add::<PadHalfRungs>();
-    poem_compiler::fuse::flags::register(&mut r, &crate::FUSIONS);
+    poem_compiler::fuse::flags::register(&mut r, crate::specs());
     poem_compiler::costs::register(&mut r, 2);
     r
 });

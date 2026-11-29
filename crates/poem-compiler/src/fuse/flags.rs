@@ -3,9 +3,10 @@
 //! flags only for the rules it holds, so a profile can turn one off but never
 //! on a fusion the backend lacks.
 
+use poem_ir::KernelSpec;
 use profile::{Profile, Registry};
 
-use super::Rule;
+use super::select::CompiledCatalog;
 
 macro_rules! flags {
     ($($ty:ident = $id:literal => $kernel:literal,)*) => {
@@ -19,17 +20,19 @@ macro_rules! flags {
         /// Every flag as `(profile id, fused kernel)`.
         pub const ALL: &[(&str, &str)] = &[$(($id, $kernel)),*];
 
-        /// Register a flag, on by default, for each fused op `rules` form.
-        pub fn register(registry: &mut Registry, rules: &[Rule]) {
-            for rule in rules {
-                assert!(
-                    ALL.iter().any(|(_, k)| *k == rule.kernel()),
-                    "`{}` has no `fuse.*` flag",
-                    rule.kernel()
-                );
+        /// Register a flag, on by default, for each built-in fused op `specs` hold.
+        pub fn register(registry: &mut Registry, specs: &[KernelSpec]) {
+            for spec in specs {
+                if spec.symbol.starts_with("fused.") {
+                    assert!(
+                        ALL.iter().any(|(_, k)| *k == spec.symbol.as_str()),
+                        "`{}` has no `fuse.*` flag",
+                        spec.symbol
+                    );
+                }
             }
             $(
-                if rules.iter().any(|rule| rule.kernel() == $kernel) {
+                if specs.iter().any(|spec| spec.symbol == $kernel) {
                     registry.add_defaulting::<$ty>("true");
                 }
             )*
@@ -101,17 +104,20 @@ flags! {
     HcPre = "fuse.hc_pre" => "fused.hc_pre",
 }
 
-/// The rules of `rules` whose flag `profile` turns on: what
-/// [`super::fuse`] runs for this load.
+/// Filters `catalog` to specs whose `fuse.*` flag is enabled in `profile`
+/// (user drop-in symbols outside [`ALL`] stay enabled by default).
 #[must_use]
-pub fn on<'r>(profile: &Profile, rules: &'r [Rule]) -> Vec<&'r Rule> {
-    rules
-        .iter()
-        .filter(|rule| {
-            ALL.iter()
-                .any(|(id, kernel)| *kernel == rule.kernel() && profile.flag(id) == Some(true))
-        })
-        .collect()
+pub fn on(profile: &Profile, catalog: &CompiledCatalog) -> CompiledCatalog {
+    catalog.filtered(|spec| is_enabled(profile, &spec.symbol))
+}
+
+/// Returns `true` when `symbol` is enabled under `profile`.
+#[must_use]
+pub fn is_enabled(profile: &Profile, symbol: &str) -> bool {
+    match ALL.iter().find(|(_, kernel)| *kernel == symbol) {
+        Some((id, _)) => profile.flag(id) == Some(true),
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -119,17 +125,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_rule_has_a_flag_and_every_flag_a_rule() {
-        let rules: Vec<&str> = super::super::rules::all()
+    fn every_pattern_has_a_flag_and_every_flag_a_pattern() {
+        let pats: Vec<&str> = crate::kernels::builtin_patterns()
             .iter()
-            .map(Rule::kernel)
+            .map(|p| p.symbol.as_str())
             .collect();
         let flagged: Vec<&str> = ALL.iter().map(|(_, k)| *k).collect();
-        for k in &rules {
-            assert!(flagged.contains(k), "rule `{k}` has no `fuse.*` flag");
+        for k in &pats {
+            assert!(flagged.contains(k), "pattern `{k}` has no `fuse.*` flag");
         }
         for k in &flagged {
-            assert!(rules.contains(k), "flag for `{k}` names no rule");
+            assert!(pats.contains(k), "flag for `{k}` names no built-in pattern");
         }
         for (id, kernel) in ALL {
             assert_eq!(id.strip_prefix("fuse."), kernel.rsplit('.').next());
@@ -142,11 +148,19 @@ mod tests {
 
     #[test]
     fn a_backend_registers_what_it_ships_and_a_profile_may_turn_it_off() {
-        use super::super::rules;
-        let held = [rules::residual_add_rmsnorm(), rules::matmul_swiglu_matmul()];
+        let cat = crate::kernels::catalog_for_symbols(&[
+            "fused.residual_add_rmsnorm",
+            "fused.matmul_swiglu_matmul",
+        ]);
         let mut r = Registry::new("toy", &[], &["rows"]);
-        register(&mut r, &held);
-        let labels = |p: &Profile| on(p, &held).iter().map(|r| r.kernel()).collect::<Vec<_>>();
+        register(&mut r, &cat.specs);
+        let labels = |p: &Profile| {
+            on(p, &cat)
+                .specs
+                .into_iter()
+                .map(|s| s.symbol)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             labels(&r.defaults()),
             ["fused.residual_add_rmsnorm", "fused.matmul_swiglu_matmul"]

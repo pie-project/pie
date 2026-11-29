@@ -102,8 +102,8 @@ pub struct Shell {
     compiled: CompiledModel,
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: crate::synth::Regions,
-    /// The loaded `.piepack` binding table for non-destructive `Cover` dispatch.
-    pack: poem_ir::Piepack,
+    /// Active [`poem_ir::KernelSpec`] table for non-destructive `Cover` dispatch and plan consensus.
+    specs: Vec<poem_ir::KernelSpec>,
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,

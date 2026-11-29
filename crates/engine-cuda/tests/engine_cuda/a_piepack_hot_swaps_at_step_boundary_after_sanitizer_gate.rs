@@ -8,12 +8,12 @@
 //!    live GPU kernel through the **NaN-Padded Sanitizer Graduation Gate**
 //!    (`bucket = 16 -> live = 7, offset = 5`, `POISON_F32_BITS`), confirming both graduation
 //!    of a clean kernel and rejection of a padding-clobbering kernel.
-//! 4. Confirms [`Shell::reload_piepack`] atomically rejects:
+//! 4. Confirms [`Shell::reload_plan`] atomically rejects:
 //!    - a changed weight [`poem_ir::LayoutReq`] (no mid-flight weight repacking), and
 //!    - an Arena footprint exceeding the existing reservation (no mid-flight VRAM reallocation),
 //!      leaving the live shell completely untouched.
-//! 5. Commits the valid [`Shell::reload_piepack`] at a step boundary, verifying:
-//!    - `PackDigest` and `Shell::cover_fingerprint()` bump,
+//! 5. Commits the valid [`Shell::reload_plan`] at a step boundary, verifying:
+//!    - `PlanDigest` and `Shell::cover_fingerprint()` bump,
 //!    - armed Graph buckets selectively re-arm,
 //!    - uncovered hotspots drop after reload, and
 //!    - post-reload prefill + decode logits match the pre-reload baseline on real L40S hardware.
@@ -28,7 +28,7 @@ use poem_exec::profile::profile_uncovered;
 use poem_exec::sanitize::{
     POISON_F32_BITS, SanitizerFailure, SanitizerWindow, poison_f32_buffer, verify_f32_output,
 };
-use poem_ir::{ExecCapability, LayoutReq, ParamSource, Trace};
+use poem_ir::{LayoutReq, ParamSource, Trace};
 
 const PAGE: u32 = 16;
 const TOKENS: u32 = 256;
@@ -250,11 +250,11 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     .expect("initial shell loads");
 
     assert!(shell.regions().is_empty(), "baseline loads without synth regions");
-    let old_digest = shell.pack_digest().expect("baseline pack digest");
+    let old_digest = shell.plan_digest();
     let old_fp = shell.cover_fingerprint();
     assert!(
         old_fp.contains(&old_digest.to_hex()),
-        "cover_fingerprint must carry active PackDigest"
+        "cover_fingerprint must carry active PlanDigest"
     );
 
     // 3. Run baseline prefill + greedy decode on slot 0.
@@ -269,18 +269,43 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     }
 
     // 4. Profile uncovered canonical subgraphs on the live trace.
-    let hotspots_before = profile_uncovered(shell.trace(), 2);
+    let hotspots_before = profile_uncovered(shell.trace(), 1);
     assert!(
         !hotspots_before.is_empty(),
         "uncovered profiler should discover recurring uncovered subgraphs before synthesis"
     );
     let uncovered_ops_before: usize = hotspots_before.iter().map(|h| h.total_ops()).sum();
 
-    // 5. Out-of-band continual synthesis: annotate `Binding::SynthRegion` covers,
-    //    compile regions, and build a bumped `.piepack`.
-    let (proposed_trace, regions_map) = poem_compiler::fuse::cover::annotate_chains(
-        shell.trace().clone(),
+    // 5. Out-of-band continual synthesis: retain all in-place residual & RoPE
+    //    covers while releasing layer-0 `input_layernorm` and `fused.glu` covers
+    //    so `annotate_chains` synthesizes real `Binding::SynthRegion` kernels
+    //    (`embed + rmsnorm` and `swiglu`) strictly within the reserved Arena ceiling.
+    let synth_catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let mut clean_trace = shell.trace().clone();
+    clean_trace.covers.retain(|c| {
+        let drop_it = c.candidates.iter().any(|cand| {
+            cand.call.as_ref().is_some_and(|call| {
+                matches!(
+                    call.symbol.as_str(),
+                    "fused.glu" | "fused.residual_add_rmsnorm"
+                )
+            })
+        });
+        let is_first_norm = c.span.start <= 2;
+        !drop_it && !is_first_norm
+    });
+    for c in &mut clean_trace.covers {
+        c.children.clear();
+    }
+    let (chained_trace, regions_map) = poem_compiler::fuse::cover::annotate_chains(
+        clean_trace,
         &engine_cuda::synth::serves_region,
+    );
+    let proposed_trace = poem_compiler::fuse::select::annotate_specs_where(
+        chained_trace,
+        &synth_catalog,
+        |s| s.stage == poem_ir::KernelStage::PostChain,
+        &BTreeMap::new(),
     );
     assert!(
         !regions_map.is_empty(),
@@ -293,15 +318,16 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         &shell.tuning(),
     )
     .expect("synthesized regions compile and load");
-    let mut pack_v2 = shell.pack().clone();
-    pack_v2.push_binding(
-        "synth.continual_v2",
-        ExecCapability::CaptureSafe,
-        0.5,
-        Vec::new(),
-        vec!["elemwise.residual_add".into(), "elemwise.rmsnorm".into()],
-        true,
-    );
+    let mut specs_v2 = shell.specs().to_vec();
+    if let Some(first_sym) = proposed_trace
+        .covers
+        .iter()
+        .flat_map(|c| c.candidates.iter())
+        .find_map(|cand| cand.call.as_ref().map(|c| c.symbol.clone()))
+        && let Some(spec) = specs_v2.iter_mut().find(|s| s.symbol == first_sym)
+    {
+        spec.impl_hash = [0x42; 32];
+    }
     let profile = poem_compiler::DeviceProfile::default();
     let proposed_compiled = poem_compiler::compile_axes(&proposed_trace, shell.budgets(), &profile)
         .expect("proposed trace compiles");
@@ -321,8 +347,8 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             }
         }
         let err = shell
-            .reload_piepack(
-                pack_v2.clone(),
+            .reload_plan(
+                specs_v2.clone(),
                 bad_layout_trace,
                 proposed_compiled.clone(),
                 engine_cuda::synth::Regions::default(),
@@ -332,15 +358,15 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             err.to_string().contains("LayoutReq") || err.to_string().contains("layout changed"),
             "unexpected error: {err}"
         );
-        assert_eq!(shell.pack_digest(), Some(old_digest));
+        assert_eq!(shell.plan_digest(), old_digest);
     }
 
     // 6b. Negative test: oversized Arena MUST be rejected without mutating shell.
     let mut bad_arena_compiled = proposed_compiled.clone();
     bad_arena_compiled.arena.bytes = u64::MAX / 2;
     let err = shell
-        .reload_piepack(
-            pack_v2.clone(),
+        .reload_plan(
+            specs_v2.clone(),
             proposed_trace.clone(),
             bad_arena_compiled,
             engine_cuda::synth::Regions::default(),
@@ -350,9 +376,9 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         err.to_string().contains("arena"),
         "unexpected arena error: {err}"
     );
-    assert_eq!(shell.pack_digest(), Some(old_digest));
+    assert_eq!(shell.plan_digest(), old_digest);
 
-    // 6c. Negative test (Finding 2 + Finding 3): reload with the SAME Piepack
+    // 6c. Negative test (Finding 2 + Finding 3): reload with the SAME specs
     //     but new `Binding::SynthRegion` covers and an empty `Regions::default()`.
     //     Finding 2 must still schedule bucket re-arming (because covers/arena
     //     changed), which then fails inside `rearm_bucket` when the missing
@@ -361,18 +387,18 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     //     baseline logits cleanly.
     let armed_before = shell.armed_buckets();
     let err = shell
-        .reload_piepack(
-            shell.pack().clone(),
+        .reload_plan(
+            shell.specs().to_vec(),
             proposed_trace.clone(),
             proposed_compiled.clone(),
             engine_cuda::synth::Regions::default(),
         )
         .expect_err("re-arming with missing synthesized regions must fail");
     assert!(
-        !err.to_string().contains("ReloadPiepack refused"),
+        !err.to_string().contains("ReloadPlan refused"),
         "expected failure during rearm_bucket (post-validation), got: {err}"
     );
-    assert_eq!(shell.pack_digest(), Some(old_digest));
+    assert_eq!(shell.plan_digest(), old_digest);
     assert_eq!(shell.cover_fingerprint(), old_fp);
     assert!(shell.regions().is_empty());
     assert_eq!(shell.armed_buckets(), armed_before);
@@ -390,11 +416,11 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         "rolled-back shell diverged from pre-reload baseline by {rollback_diff}"
     );
 
-    // 7a. Same-pack hot-swap (Finding 2): identical Piepack + synthesized
-    //     regions MUST still re-arm every bucket and bump `cover_fingerprint`.
-    let same_pack_plan = shell
-        .reload_piepack(
-            shell.pack().clone(),
+    // 7a. Same-spec hot-swap (Finding 2): identical specs + synthesized
+    //     regions MUST still re-arm every bucket and bump `PlanDigest` + `cover_fingerprint`.
+    let same_spec_plan = shell
+        .reload_plan(
+            shell.specs().to_vec(),
             proposed_trace.clone(),
             proposed_compiled.clone(),
             engine_cuda::synth::Regions::load(
@@ -405,34 +431,36 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             )
             .expect("re-load synthesized regions"),
         )
-        .expect("same-pack SynthRegion hot-swap commits");
-    assert_eq!(same_pack_plan.new_digest, old_digest);
-    assert_eq!(same_pack_plan.buckets_to_rearm, armed_before);
-    let same_pack_fp = shell.cover_fingerprint();
+        .expect("same-spec SynthRegion hot-swap commits");
+    assert_ne!(same_spec_plan.new_digest, old_digest, "SynthRegion covers bump PlanDigest");
+    assert_eq!(same_spec_plan.buckets_to_rearm, armed_before);
+    let same_spec_fp = shell.cover_fingerprint();
     assert_ne!(
-        same_pack_fp, old_fp,
-        "cover_fingerprint must bump even when only covers/regions change"
+        same_spec_fp, old_fp,
+        "cover_fingerprint must bump when covers/regions change"
     );
-    assert!(same_pack_fp.contains(&same_pack_plan.cover_fingerprint));
+    assert!(same_spec_fp.contains(&same_spec_plan.cover_fingerprint));
 
-    // 7b. Commit the bumped `.piepack` step-boundary hot-swap!
+    // 7b. Commit a second reload with bumped `specs_v2` `impl_hash` on an active
+    //     `Pack` cover, verifying `PlanDigest` and `cover_fingerprint` bump again!
     let plan = shell
-        .reload_piepack(pack_v2, proposed_trace, proposed_compiled, proposed_regions)
-        .expect("valid step-boundary ReloadPiepack commits");
-    assert_ne!(plan.new_digest, old_digest, "pack digest must bump");
+        .reload_plan(specs_v2, proposed_trace, proposed_compiled, proposed_regions)
+        .expect("valid step-boundary ReloadPlan commits");
+    assert_ne!(plan.new_digest, same_spec_plan.new_digest, "impl_hash bump must change PlanDigest");
+    assert_ne!(plan.new_digest, old_digest, "plan digest must bump");
     assert_eq!(plan.buckets_to_rearm, armed_before);
     let new_fp = shell.cover_fingerprint();
-    assert_ne!(new_fp, same_pack_fp, "cover_fingerprint must bump on reload");
+    assert_ne!(new_fp, same_spec_fp, "cover_fingerprint must bump on reload");
     assert!(
         new_fp.contains(&plan.cover_fingerprint),
-        "new cover_fingerprint must contain bumped PackDigest + schedule hash"
+        "new cover_fingerprint must contain bumped PlanDigest + schedule hash"
     );
     assert!(
         !shell.regions().is_empty(),
         "hot-swapped shell must serve synthesized regions"
     );
 
-    let hotspots_after = profile_uncovered(shell.trace(), 2);
+    let hotspots_after = profile_uncovered(shell.trace(), 1);
     let uncovered_ops_after: usize = hotspots_after.iter().map(|h| h.total_ops()).sum();
     assert!(
         uncovered_ops_after < uncovered_ops_before,

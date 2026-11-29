@@ -27,9 +27,8 @@ use poem_exec::sanitize::{
     POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output,
 };
 use poem_ir::{
-    Binding, BindingAbi, BucketRows, Cover, DeviceWindowPtr, ExecCapability,
-    HostLiveRows, PackError, ParamSource, Piepack, Realization, RealizeGuard,
-    RowSource, Trace,
+    Binding, BindingAbi, BindingId, BucketRows, Cover, DeviceWindowPtr, ExecCapability,
+    HostLiveRows, KernelSpec, ParamSource, Realization, RealizeGuard, RowSource, Trace,
 };
 
 const CEILING: u32 = 256;
@@ -175,31 +174,15 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     // 1. Real CUDA Graph capture (bucket=16) + replay (live=7, offset=5) sanitizer gate.
     run_captured_graph_sanitizer_gate();
 
-    // 2. HostLiveRows ABI infers EagerOnly and rejects forged CaptureSafe packs.
-    let mut pack = Piepack::new("cuda-sm89");
-    let eager_bid = pack.push_binding_with_abi(
-        "custom.host_live_residual_norm",
-        BindingAbi::from_params([
-            RowSource::TensorOrScalar,
-            RowSource::TensorOrScalar,
-            RowSource::HostLiveRows,
-        ]),
-        0.5,
-        Vec::new(),
-        vec!["elemwise.residual_add".into(), "elemwise.rmsnorm".into()],
-        false,
-    );
-    assert_eq!(pack.get(eager_bid).unwrap().mode, ExecCapability::EagerOnly);
-    let mut forged = pack.clone();
-    forged.bindings[eager_bid.0 as usize].mode = ExecCapability::CaptureSafe;
-    assert!(matches!(
-        forged.encode(),
-        Err(PackError::CapabilityMismatch {
-            declared: ExecCapability::CaptureSafe,
-            inferred: ExecCapability::EagerOnly,
-            ..
-        })
-    ));
+    // 2. HostLiveRows ABI infers EagerOnly on KernelSpec.
+    let mut eager_spec = KernelSpec::builtin("cuda", "custom.host_live_residual_norm", "");
+    eager_spec.abi = BindingAbi::from_params([
+        RowSource::TensorOrScalar,
+        RowSource::TensorOrScalar,
+        RowSource::HostLiveRows,
+    ]);
+    assert_eq!(eager_spec.abi.infer_capability(), ExecCapability::EagerOnly);
+    let eager_bid = BindingId(0);
 
     // 3. Unconditional EagerOnly cover forces its compiled region eager_only=true
     //    (excluded from CUDA Graph capture), while Dynamic EagerOnly on a live
@@ -221,7 +204,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
         outs: Vec::new(),
         candidates: vec![Realization {
             guard: RealizeGuard::Unconditional,
-            mode: pack.get(eager_bid).unwrap().abi.infer_capability(),
+            mode: eager_spec.abi.infer_capability(),
             binding: Binding::Pack(eager_bid),
             aliases: Vec::new(),
             layout_reqs: Vec::new(),
@@ -320,11 +303,11 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     assert_eq!(max_diff, 0.0, "post-fallback logits must match baseline");
 
     // 4. Zero new eager regions on Qwen3-8B and Qwen3-30B-A3B under standard CUDA fusions.
-    let cuda_pack =
-        poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
+    let cuda_catalog = poem_compiler::kernels::builtin_catalog("cuda");
+    let empty = std::collections::BTreeMap::new();
     for model in ["qwen3-8b", "qwen3-30b-a3b"] {
         let t = poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
-        let t = poem_compiler::fuse::cover::annotate_rules(t, engine_cuda::FUSIONS.iter(), &cuda_pack);
+        let t = poem_compiler::fuse::select::annotate_specs(t, &cuda_catalog, &empty);
         let (t, _) =
             poem_compiler::fuse::cover::annotate_chains(t, &engine_cuda::synth::serves_region);
         let compiled = poem_compiler::compile_axes(

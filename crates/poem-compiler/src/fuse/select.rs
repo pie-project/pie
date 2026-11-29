@@ -283,11 +283,23 @@ fn derive_safe_aliases(
 /// and bottom-up (`Innermost -> Outermost`) topological clustering over `trace`.
 #[must_use]
 pub fn annotate_specs(
-    mut trace: Trace,
+    trace: Trace,
     catalog: &CompiledCatalog,
     locked_benefits: &BTreeMap<String, i64>,
 ) -> Trace {
-    if catalog.specs.is_empty() {
+    annotate_specs_where(trace, catalog, |_| true, locked_benefits)
+}
+
+/// Like [`annotate_specs`], running only specs matching `include` while keeping
+/// every `Binding::Pack(BindingId(spec_idx))` aligned to `catalog.specs`.
+#[must_use]
+pub fn annotate_specs_where(
+    mut trace: Trace,
+    catalog: &CompiledCatalog,
+    include: impl Fn(&KernelSpec) -> bool,
+    locked_benefits: &BTreeMap<String, i64>,
+) -> Trace {
+    if !catalog.specs.iter().any(&include) {
         return trace;
     }
     let views = ViewLayout::analyze(&trace);
@@ -323,6 +335,9 @@ pub fn annotate_specs(
         for &aid in alt_ids {
             let ca = &catalog.alts[aid];
             let spec = &catalog.specs[ca.spec_idx];
+            if !include(spec) {
+                continue;
+            }
             let pat = &catalog.patterns[ca.pat_idx];
             let alt_spec = &pat.alts[ca.alt_idx as usize];
             let alt_reqs = &alt_spec.require;

@@ -110,7 +110,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .add::<AneMinRows>()
         .add::<AneMinColumns>()
         .add::<KeepAliveSpin>();
-    poem_compiler::fuse::flags::register(&mut r, &crate::FUSIONS);
+    poem_compiler::fuse::flags::register(&mut r, crate::specs());
     // Metal forks no side streams: one queue serves every region.
     poem_compiler::costs::register(&mut r, 0);
     r

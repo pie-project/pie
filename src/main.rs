@@ -59,10 +59,10 @@ enum Command {
         cmd: ops::profile::ProfileCmd,
     },
 
-    /// Compile or inspect `.piepack` kernel packs (`.star` -> `.piepack` AOT).
-    Pack {
+    /// Inspect built-in kernel catalogs or validate drop-in `.star` manifests.
+    Kernel {
         #[command(subcommand)]
-        cmd: ops::pack::PackCmd,
+        cmd: ops::kernel::KernelCmd,
     },
 
     /// Measure this machine's device and write its profile.
@@ -182,8 +182,8 @@ async fn run() -> anyhow::Result<ExitCode> {
         Command::Profile { cmd } => {
             tokio::task::spawn_blocking(move || ops::profile::run(cmd)).await??
         }
-        Command::Pack { cmd } => {
-            tokio::task::spawn_blocking(move || ops::pack::run(cmd)).await??
+        Command::Kernel { cmd } => {
+            tokio::task::spawn_blocking(move || ops::kernel::run(cmd)).await??
         }
         Command::Tune(args) => tokio::task::spawn_blocking(move || ops::tune::run(args)).await??,
     };

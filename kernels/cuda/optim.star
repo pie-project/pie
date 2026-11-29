@@ -18,11 +18,11 @@ for sym, form, uncond, no_alias in [
     ("fused.mla_prefill_expanded", "", False, False),
     ("fused.norm_rope_pair", "", False, False),
     ("fused.index_topk_rope", "", False, False),
-    ("fused.hc_prenorm_project", "", True, False),
-    ("fused.hc_gates_norm", "", True, False),
-    ("fused.res_blend_rmsnorm", "", True, False),
-    ("fused.hc_fold_pre", "", True, False),
-    ("fused.hc_pre", "", True, False),
+    ("fused.hc_prenorm_project", "", False, False),
+    ("fused.hc_gates_norm", "", False, False),
+    ("fused.res_blend_rmsnorm", "", False, False),
+    ("fused.hc_fold_pre", "", False, False),
+    ("fused.hc_pre", "", False, False),
     ("fused.mla_latents_rope", "", False, False),
     ("fused.mla_latents", "", False, False),
     ("fused.merge_lse", "", False, False),
@@ -40,11 +40,14 @@ for sym, form, uncond, no_alias in [
     )
 
 # Stage "post_anchor": runs after `annotate_anchors` and before `annotate_chains`.
+# `unconditional = False` because `residual_rmsnorm` declines when `!rows_vec`
+# or `width <= 256`, descending to its unconditional `PostChain` children
+# (`fused.residual_add` + `fused.rmsnorm`).
 optim(
     symbol = "fused.residual_add_rmsnorm",
     target = TARGET,
     stage = "post_anchor",
-    unconditional = True,
+    unconditional = False,
     inplace = {"y_out": "y"},
 )
 

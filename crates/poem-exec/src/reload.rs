@@ -17,13 +17,16 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use poem_compiler::arena::{ArenaMap, Placement};
-use poem_ir::{Binding, Def, Guard, LayoutReq, PackDigest, Piepack, RealizeGuard, Trace};
+use poem_ir::{
+    Binding, Def, Guard, KernelSpec, LayoutReq, PlanDigest, RealizeGuard, Trace,
+    plan_consensus_digest,
+};
 
-/// Snapshot of a currently loaded shard's `.piepack` + schedule state.
+/// Snapshot of a currently loaded shard's execution plan + schedule state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPackState {
-    pub digest: PackDigest,
-    /// Deterministic digest of `(pack_digest, trace.covers, arena, arena_forked, regions_fingerprint)`.
+    pub digest: PlanDigest,
+    /// Deterministic digest of `(plan_digest, trace.covers, arena, arena_forked, regions_fingerprint)`.
     pub schedule_hash: u64,
     pub arena_bytes: u64,
     /// Per-parameter weight layout requirements active on the loaded shard.
@@ -35,10 +38,10 @@ pub struct LoadedPackState {
 /// Proposed reload plan evaluated at a step boundary before committing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReloadPlan {
-    pub new_digest: PackDigest,
+    pub new_digest: PlanDigest,
     pub new_schedule_hash: u64,
     pub new_arena_bytes: u64,
-    /// Buckets that must be recaptured (empty iff pack, covers, regions, and arena layout are all unchanged).
+    /// Buckets that must be recaptured (empty iff plan, covers, regions, and arena layout are all unchanged).
     pub buckets_to_rearm: Vec<u32>,
     /// New `NumericsClass.cover_fingerprint` to install on the shard.
     pub cover_fingerprint: String,
@@ -225,14 +228,14 @@ fn hash_arena(h: &mut Fnv64, arena: &ArenaMap) {
 /// digest so armed CUDA Graphs re-arm and `cover_fingerprint` invalidates.
 #[must_use]
 pub fn schedule_hash(
-    pack_digest: PackDigest,
+    plan_digest: PlanDigest,
     trace: &Trace,
     arena: &ArenaMap,
     arena_forked: Option<&ArenaMap>,
     regions_fingerprint: u64,
 ) -> u64 {
     let mut h = Fnv64::new();
-    h.write_bytes(&pack_digest.0);
+    h.write_bytes(&plan_digest.0);
     h.write_u64(regions_fingerprint);
     h.write_u64(trace.covers.len() as u64);
     for cover in &trace.covers {
@@ -323,19 +326,17 @@ pub fn schedule_hash(
     h.0
 }
 
-/// Validates a step-boundary `ReloadPiepack` transition from `current` to
-/// `(proposed_trace, proposed_pack, proposed_arena, proposed_arena_forked, proposed_regions_fingerprint)`.
+/// Validates a step-boundary schedule reload transition from `current` to
+/// `(proposed_trace, proposed_specs, proposed_arena, proposed_arena_forked, proposed_regions_fingerprint)`.
 pub fn validate_reload(
     current: &LoadedPackState,
     proposed_trace: &Trace,
-    proposed_pack: &Piepack,
+    proposed_specs: &[KernelSpec],
     proposed_arena: &ArenaMap,
     proposed_arena_forked: Option<&ArenaMap>,
     proposed_regions_fingerprint: u64,
 ) -> Result<ReloadPlan, ReloadError> {
-    let new_digest = proposed_pack
-        .digest()
-        .map_err(|e| ReloadError::PackEncode(e.to_string()))?;
+    let new_digest = plan_consensus_digest(proposed_trace, proposed_specs);
 
     // Invariant 1: Identical weight LayoutReq across all params (checking every
     // cover candidate so a later cover on the same param cannot shadow an
@@ -425,7 +426,7 @@ mod tests {
         RealizeGuard, RuntimeInput, Ty, ValueDecl, ValueId,
     };
 
-    fn trace_with_layout(req: Option<LayoutReq>) -> Trace {
+    fn trace_with_layout(req: Option<LayoutReq>, sym: &str) -> Trace {
         let ty = Ty::Tensor {
             shape: vec![Dim::Tokens, Dim::Const(64)],
             dtype: Dtype::Bf16,
@@ -444,7 +445,13 @@ mod tests {
                     aliases: vec![],
                     layout_reqs: vec![(1, r)],
                     synth: None,
-                    call: None,
+                    call: Some(poem_ir::BoundCall {
+                        symbol: sym.to_string(),
+                        alt: 0,
+                        ins: Box::new([Some(ValueId(0)), Some(ValueId(1))]),
+                        outs: Box::new([Some(ValueId(2))]),
+                        attrs: Box::new([]),
+                    }),
                     cost_us: 1.0,
                 }],
             });
@@ -508,19 +515,11 @@ mod tests {
 
     #[test]
     fn reload_enforces_layout_arena_and_fingerprint_invariants() {
-        let mut pack_v1 = Piepack::new("cuda-sm89");
-        pack_v1.push_binding(
-            "fused.v1",
-            ExecCapability::CaptureSafe,
-            2.0,
-            vec![(1, LayoutReq::DeviceResident)],
-            vec![],
-            false,
-        );
-        let d1 = pack_v1.digest().unwrap();
-        let t_ok = trace_with_layout(Some(LayoutReq::DeviceResident));
+        let specs_v1 = vec![KernelSpec::builtin("cuda", "fused.v1", "")];
+        let t_ok_v1 = trace_with_layout(Some(LayoutReq::DeviceResident), "fused.v1");
+        let d1 = plan_consensus_digest(&t_ok_v1, &specs_v1);
         let arena_v1 = dummy_arena(4096, 0);
-        let sched_v1 = schedule_hash(d1, &t_ok, &arena_v1, None, 0);
+        let sched_v1 = schedule_hash(d1, &t_ok_v1, &arena_v1, None, 0);
 
         let current = LoadedPackState {
             digest: d1,
@@ -530,20 +529,13 @@ mod tests {
             armed_buckets: vec![1, 4, 16],
         };
 
-        let mut pack_v2 = Piepack::new("cuda-sm89");
-        pack_v2.push_binding(
-            "fused.v2_faster",
-            ExecCapability::CaptureSafe,
-            1.2,
-            vec![(1, LayoutReq::DeviceResident)],
-            vec![],
-            false,
-        );
+        let specs_v2 = vec![KernelSpec::builtin("cuda", "fused.v2_faster", "")];
+        let t_ok_v2 = trace_with_layout(Some(LayoutReq::DeviceResident), "fused.v2_faster");
 
         // 1. Valid hot-swap (same LayoutReq, arena <= 4096).
         let arena_v2 = dummy_arena(3072, 0);
         let plan =
-            validate_reload(&current, &t_ok, &pack_v2, &arena_v2, None, 0).expect("valid reload");
+            validate_reload(&current, &t_ok_v2, &specs_v2, &arena_v2, None, 0).expect("valid reload");
         assert_ne!(plan.new_digest, d1);
         assert_ne!(plan.new_schedule_hash, sched_v1);
         assert_eq!(plan.buckets_to_rearm, vec![1, 4, 16]);
@@ -551,30 +543,22 @@ mod tests {
 
         // 2. Arena growth rejected.
         let arena_big = dummy_arena(8192, 0);
-        let err = validate_reload(&current, &t_ok, &pack_v2, &arena_big, None, 0)
+        let err = validate_reload(&current, &t_ok_v2, &specs_v2, &arena_big, None, 0)
             .expect_err("arena exceeded");
         assert!(matches!(err, ReloadError::ArenaExceeded { .. }));
 
         // 3. LayoutReq change rejected (mid-flight weight repack forbidden).
-        let t_bad_layout = trace_with_layout(Some(LayoutReq::U4g64Tiled));
-        let err = validate_reload(&current, &t_bad_layout, &pack_v2, &arena_v2, None, 0)
+        let t_bad_layout = trace_with_layout(Some(LayoutReq::U4g64Tiled), "fused.v2_faster");
+        let err = validate_reload(&current, &t_bad_layout, &specs_v2, &arena_v2, None, 0)
             .expect_err("layout change refused");
         assert!(matches!(err, ReloadError::LayoutReqChanged { param: 0, .. }));
     }
 
     #[test]
-    fn reload_rearms_when_covers_regions_or_arena_change_with_same_pack() {
-        let mut pack = Piepack::new("cuda-sm89");
-        pack.push_binding(
-            "fused.v1",
-            ExecCapability::CaptureSafe,
-            2.0,
-            vec![(1, LayoutReq::DeviceResident)],
-            vec![],
-            false,
-        );
-        let d = pack.digest().unwrap();
-        let t_base = trace_with_layout(Some(LayoutReq::DeviceResident));
+    fn reload_rearms_when_covers_regions_or_arena_change_with_same_specs() {
+        let specs = vec![KernelSpec::builtin("cuda", "fused.v1", "")];
+        let t_base = trace_with_layout(Some(LayoutReq::DeviceResident), "fused.v1");
+        let d = plan_consensus_digest(&t_base, &specs);
         let arena_base = dummy_arena(4096, 0);
         let sched_base = schedule_hash(d, &t_base, &arena_base, None, 0);
 
@@ -586,11 +570,11 @@ mod tests {
             armed_buckets: vec![1, 8],
         };
 
-        // No-op reload (same pack, same covers, same arena, same regions): zero re-arms.
-        let noop = validate_reload(&current, &t_base, &pack, &arena_base, None, 0).unwrap();
+        // No-op reload (same specs, same covers, same arena, same regions): zero re-arms.
+        let noop = validate_reload(&current, &t_base, &specs, &arena_base, None, 0).unwrap();
         assert!(noop.buckets_to_rearm.is_empty());
 
-        // Same pack, but a SynthRegion candidate was added to `trace.covers`: MUST re-arm & bump fp.
+        // Same specs, but a SynthRegion candidate was added to `trace.covers`: MUST re-arm & bump fp.
         let mut t_synth = t_base.clone();
         t_synth.covers[0].candidates.push(Realization {
             guard: RealizeGuard::Unconditional,
@@ -602,21 +586,20 @@ mod tests {
             call: None,
             cost_us: 0.5,
         });
-        let synth_plan = validate_reload(&current, &t_synth, &pack, &arena_base, None, 0).unwrap();
-        assert_eq!(synth_plan.new_digest, d);
+        let synth_plan = validate_reload(&current, &t_synth, &specs, &arena_base, None, 0).unwrap();
         assert_eq!(synth_plan.buckets_to_rearm, vec![1, 8]);
         assert_ne!(synth_plan.cover_fingerprint, noop.cover_fingerprint);
 
-        // Same pack + same covers, but Arena placement offset changed: MUST re-arm & bump fp.
+        // Same specs + same covers, but Arena placement offset changed: MUST re-arm & bump fp.
         let arena_shifted = dummy_arena(4096, 256);
         let shifted_plan =
-            validate_reload(&current, &t_base, &pack, &arena_shifted, None, 0).unwrap();
+            validate_reload(&current, &t_base, &specs, &arena_shifted, None, 0).unwrap();
         assert_eq!(shifted_plan.new_digest, d);
         assert_eq!(shifted_plan.buckets_to_rearm, vec![1, 8]);
         assert_ne!(shifted_plan.cover_fingerprint, noop.cover_fingerprint);
 
-        // Same pack + same covers + same arena, but synthesized Regions changed: MUST re-arm & bump fp.
-        let reg_plan = validate_reload(&current, &t_base, &pack, &arena_base, None, 42).unwrap();
+        // Same specs + same covers + same arena, but synthesized Regions changed: MUST re-arm & bump fp.
+        let reg_plan = validate_reload(&current, &t_base, &specs, &arena_base, None, 42).unwrap();
         assert_eq!(reg_plan.new_digest, d);
         assert_eq!(reg_plan.buckets_to_rearm, vec![1, 8]);
         assert_ne!(reg_plan.cover_fingerprint, noop.cover_fingerprint);

@@ -7,10 +7,10 @@ pub mod generative;
 pub mod import;
 pub mod numpy;
 pub mod ops;
-pub mod pack_star;
 pub mod pattern;
 mod record;
 pub mod rope;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(
     unsafe_code,
     reason = "starlark 0.14's `ProvidesStaticType` derive emits an `unsafe impl`"
@@ -23,10 +23,10 @@ pub use forward::*;
 pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, Def, Dim, Dtype, Elemwise, GateActivation, Gather,
-    GeomKind, Guard, IndexScore, InputAxis, Linear, MropeForm, Operands, Operation, PackDigest,
-    PackPayload, Param, ParamSource, Piepack, PixelOrder, Platform, RaggedMask, RopeForm,
-    RuntimeInput, Sampling, Selection, Shard, SpecExtract, TapKind, Trace, Ty, ValueId,
-    VoxelSegment, resolve_classes,
+    GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm, Operands,
+    Operation, Param, ParamSource, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform,
+    RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Shard, TapKind, TensorReq, Trace, Ty,
+    ValueId, VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};
 

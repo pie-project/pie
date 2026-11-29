@@ -693,10 +693,12 @@ fn plan_of(deployment: &str, text: &str, cores: Option<u32>) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let profile = crate::chip::registry().load_user(text, "plan").ok()?;
     let row = poem_compiler::catalog::deployment(deployment)?;
-    let rules = poem_compiler::fuse::flags::on(&profile, &crate::FUSIONS);
-    let pack = poem_compiler::fuse::cover::compile_pack("metal", rules.iter().copied());
-    let trace =
-        poem_compiler::fuse::cover::annotate_rules(row.trace(poem::Platform::Metal), rules, &pack);
+    let catalog = poem_compiler::fuse::flags::on(&profile, &crate::catalog());
+    let trace = poem_compiler::fuse::select::annotate_specs(
+        row.trace(poem::Platform::Metal),
+        &catalog,
+        &std::collections::BTreeMap::new(),
+    );
     let slots = *LANES.iter().max().expect("lanes") as u32;
     let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(slots, CONTEXT));
     if let Some(ladder) = patch_ladder(&trace) {

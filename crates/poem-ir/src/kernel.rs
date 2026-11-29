@@ -152,13 +152,42 @@ impl KernelSpec {
     }
 }
 
+/// 32-byte BLAKE3 consensus digest of a post-`CoverSelect` execution plan
+/// (`[(cover.span, symbol, call.digest, spec.impl_hash)]`).
+///
+/// Replaces `.piepack` `PackDigest`: homogeneous TP/EP ranks compare
+/// `PlanDigest` so disk drift OR driver/SM capability filtering mismatches are
+/// detected before launching collectives, while heterogeneous PP stages remain
+/// independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PlanDigest(pub [u8; 32]);
+
+impl PlanDigest {
+    /// Hex-encoded digest string (64 lowercase hex characters).
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl std::fmt::Display for PlanDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
 /// Post-`CoverSelect` TP/EP execution-plan consensus digest (`BLAKE3`).
 ///
-/// Hashes `[(cover.span, symbol, impl_hash)]` across the selected covers of a
-/// trace so homogeneous TP/EP ranks detect disk drift or SM/capability filtering
-/// divergence before launching collectives.
+/// Hashes `[(cover.span, symbol, call.digest, impl_hash)]` across the selected
+/// covers of a trace so homogeneous TP/EP ranks detect disk drift or
+/// SM/capability filtering divergence before launching collectives.
 #[must_use]
-pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> [u8; 32] {
+pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> PlanDigest {
     let mut h = blake3::Hasher::new();
     h.update(&(trace.covers.len() as u32).to_le_bytes());
     for cover in &trace.covers {
@@ -166,15 +195,32 @@ pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> [u8; 32] {
         h.update(&cover.span.end.to_le_bytes());
         h.update(&(cover.candidates.len() as u32).to_le_bytes());
         for cand in &cover.candidates {
-            if let Some(call) = &cand.call {
-                h.update(&(call.symbol.len() as u32).to_le_bytes());
-                h.update(call.symbol.as_bytes());
-                h.update(&call.digest().to_le_bytes());
-                if let Some(spec) = specs.iter().find(|s| s.symbol == call.symbol) {
-                    h.update(&spec.impl_hash);
+            match cand.binding {
+                crate::cover::Binding::Pack(_) => {
+                    h.update(&[1]);
+                    if let Some(call) = &cand.call {
+                        h.update(&(call.symbol.len() as u32).to_le_bytes());
+                        h.update(call.symbol.as_bytes());
+                        h.update(&call.digest().to_le_bytes());
+                        if let Some(spec) = specs.iter().find(|s| s.symbol == call.symbol) {
+                            h.update(&spec.impl_hash);
+                        }
+                    }
+                }
+                crate::cover::Binding::SynthRegion(key) => {
+                    h.update(&[2]);
+                    h.update(&key.to_le_bytes());
+                }
+                crate::cover::Binding::SynthAnchored(key) => {
+                    h.update(&[3]);
+                    h.update(&key.to_le_bytes());
+                }
+                crate::cover::Binding::SynthEpilogue(key) => {
+                    h.update(&[4]);
+                    h.update(&key.to_le_bytes());
                 }
             }
         }
     }
-    *h.finalize().as_bytes()
+    PlanDigest(*h.finalize().as_bytes())
 }

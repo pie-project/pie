@@ -4,8 +4,8 @@
 //! - `Binding::SynthRegion(key)` -> synthesized row kernel (`Run::region`)
 //! - `Binding::SynthAnchored(key)` -> contraction + epilogue (`Run::anchored`)
 //! - `Binding::SynthEpilogue(key)` -> landed-product epilogue (`Run::epilogue`)
-//! - `Binding::Pack(binding_id)` -> resolves `symbol` in `Run::piepack()` and
-//!   dispatches the exact CUDA/ROCm kernel directly from `cand.call`.
+//! - `Binding::Pack(_)` -> dispatches the exact CUDA/ROCm kernel directly
+//!   from `cand.call` (`BoundCall`).
 //!
 //! Returning `Ok(false)` lets `poem_exec::fire::walk` automatically descend
 //! the laminar `Cover` tree to child covers and/or uncovered primitive leaves.
@@ -48,23 +48,7 @@ impl Run<'_> {
             // Axiom 4.1: never execute an EagerOnly (HostLiveRows) realization
             // inside a captured CUDA Graph; fall back to the next CaptureSafe
             // candidate or descend the laminar tree.
-            let effective_mode = match cand.binding {
-                Binding::Pack(binding_id) => self
-                    .piepack()
-                    .and_then(|p| p.get(binding_id))
-                    .map_or(cand.mode, |b| {
-                        let abi_mode = b.abi.infer_capability();
-                        if matches!(cand.mode, poem_ir::ExecCapability::EagerOnly)
-                            || matches!(abi_mode, poem_ir::ExecCapability::EagerOnly)
-                        {
-                            poem_ir::ExecCapability::EagerOnly
-                        } else {
-                            poem_ir::ExecCapability::CaptureSafe
-                        }
-                    }),
-                _ => cand.mode,
-            };
-            if capturing && effective_mode == poem_ir::ExecCapability::EagerOnly {
+            if capturing && cand.mode == poem_ir::ExecCapability::EagerOnly {
                 continue;
             }
             match cand.binding {
@@ -105,41 +89,12 @@ impl Run<'_> {
                     self.walked(&nodes[0]);
                     return Ok(true);
                 }
-                Binding::Pack(binding_id) => {
-                    let binding = self.piepack().and_then(|p| p.get(binding_id));
-                    match binding.and_then(|b| b.payload.as_ref()) {
-                        Some(poem_ir::PackPayload::CudaRowBody { .. }) => {
-                            let width = cand.synth.as_ref().map_or(0u32, |s| s.width);
-                            let key = crate::synth::pack_body_key(binding_id, cover.span.start);
-                            let ran = if cover.outs.first().is_some_and(|out| self.lane_shaped(*out))
-                            {
-                                self.unseated(|| {
-                                    self.region(&cover.ins, &[], width, key, &cover.outs)
-                                })
-                            } else {
-                                self.region(&cover.ins, &[], width, key, &cover.outs)
-                            };
-                            ran.map_err(crate::error::kernel)?;
-                            self.walked(&nodes[0]);
-                            return Ok(true);
-                        }
-                        Some(poem_ir::PackPayload::BuiltinSymbol(sym)) => {
-                            if let Some(call) = cand.call.as_ref()
-                                && self.try_pack_cover(sym.as_str(), call, nodes)?
-                            {
-                                self.walked(&nodes[0]);
-                                return Ok(true);
-                            }
-                        }
-                        None => {
-                            if let Some(call) = cand.call.as_ref()
-                                && let Some(sym) = binding.map(|b| b.symbol.as_str())
-                                && self.try_pack_cover(sym, call, nodes)?
-                            {
-                                self.walked(&nodes[0]);
-                                return Ok(true);
-                            }
-                        }
+                Binding::Pack(_) => {
+                    if let Some(call) = cand.call.as_ref()
+                        && self.try_pack_cover(call.symbol.as_str(), call, nodes)?
+                    {
+                        self.walked(&nodes[0]);
+                        return Ok(true);
                     }
                 }
                 _ => {}

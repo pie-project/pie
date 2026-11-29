@@ -53,158 +53,40 @@ pub const EXCLUSIVE: [&str; 0] = [];
 
 pub const GROUPED: [&str; 1] = ["linear.lora_correct"];
 
-/// The fusions this backend implements: the compiler runs these rules alone,
-/// so each forms only fused ops this backend's dispatch fires. A rule it does
-/// not hold (`matmul_swiglu_matmul`, which Metal splits across engines)
-/// leaves its primitives alone here.
+/// Kernel catalog target name for this build (`"cuda"` or `"rocm"`).
 #[cfg(not(feature = "rocm"))]
-pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
-    std::sync::LazyLock::new(|| {
-        use poem_compiler::fuse::rules;
-        vec![
-            rules::qkv_fused_padded(),
-            rules::residual_add_rmsnorm(),
-            rules::residual_add(),
-            rules::moe_mega(),
-            rules::moe_experts(),
-            rules::moe_select_glu(),
-            rules::matmul_moe_route(),
-            rules::matmul_split_rows(),
-            rules::norm_rope_last_append_rows(),
-            rules::lse_sink(),
-            rules::pool_attention(),
-            rules::pool_compress(),
-            rules::mla_prefill_expanded(),
-            rules::norm_rope_pair(),
-            rules::index_topk_rope(),
-            rules::hc_prenorm_project(),
-            rules::hc_gates_norm(),
-            rules::res_blend_rmsnorm(),
-            rules::hc_fold_pre(),
-            rules::hc_pre(),
-            rules::softcap(),
-            rules::mla_latents_rope(),
-            rules::mla_latents(),
-            rules::hc_mix(),
-            rules::hc_inject(),
-            rules::clamp(),
-            rules::standardize(),
-            rules::snake(),
-            rules::ple_gate(),
-            rules::hc_rmsnorm_f32(),
-            rules::hc_gates(),
-            rules::hc_collapse(),
-            rules::hc_fold(),
-            rules::merge_lse(),
-            rules::index_layernorm_rope(),
-            rules::index_rope(),
-            rules::gate_sigmoid_mul(),
-            rules::relu2(),
-            rules::moe_sigmoid_gate_add(),
-            rules::modulate(),
-            rules::moe_bias_sum(),
-            rules::add_bias(),
-            rules::gdn_gates(),
-            rules::glu(),
-            rules::layernorm(),
-            rules::rmsnorm_gated(),
-            rules::norm_gate(),
-            rules::res_blend(),
-            rules::rmsnorm(),
-        ]
-    });
+pub const KERNEL_TARGET: &str = "cuda";
 #[cfg(feature = "rocm")]
-pub static FUSIONS: std::sync::LazyLock<Vec<poem_compiler::fuse::Rule>> =
-    std::sync::LazyLock::new(|| {
-        use poem_compiler::fuse::rules::{self, Intermediates, Rotated};
-        use poem_ir::GluAct;
-        vec![
-            rules::qkv_fused_qknorm_rope_vnorm_write(),
-            rules::rmsnorm_residual_add(),
-            rules::residual_add_rmsnorm_matmul(),
-            rules::residual_add_rmsnorm_matmul_swiglu_matmul(),
-            rules::residual_add_rmsnorm(),
-            rules::residual_add(),
-            rules::matmul_glu(&[GluAct::GegluTanh]),
-            rules::matmul_softcap(),
-            rules::softcap(),
-            rules::mla_latents_rope(),
-            rules::mla_latents(),
-            rules::hc_mix(),
-            rules::hc_inject(),
-            rules::clamp(),
-            rules::standardize(),
-            rules::ple_gate(),
-            rules::hc_rmsnorm_f32(),
-            rules::hc_gates(),
-            rules::hc_collapse(),
-            rules::hc_fold(),
-            rules::merge_lse(),
-            rules::index_layernorm_rope(),
-            rules::index_rope(),
-            rules::gate_sigmoid_mul(),
-            rules::relu2(),
-            rules::moe_sigmoid_gate_add(),
-            rules::modulate(),
-            rules::moe_bias_sum(),
-            rules::add_bias(),
-            rules::gdn_gates(),
-            rules::glu(),
-            rules::layernorm(),
-            rules::rmsnorm_gated(),
-            rules::norm_gate(),
-            rules::res_blend(),
-            rules::matmul_bias(),
-            rules::matmul_swiglu_matmul(),
-            rules::moe_experts(),
-            rules::norm_rope(Rotated::First),
-            rules::hc_norm_project(),
-            rules::gdn_step(),
-            rules::q_gate_norm_rope_append(Intermediates::Written),
-            rules::rmsnorm(),
-        ]
-    });
+pub const KERNEL_TARGET: &str = "rocm";
+
+/// Built-in [`poem_ir::KernelSpec`]s compiled from `kernels/{cuda,rocm}/optim.star`.
+#[must_use]
+pub fn specs() -> &'static [poem_ir::KernelSpec] {
+    poem_compiler::kernels::builtin_specs(KERNEL_TARGET)
+}
+
+/// Loads the compiled kernel catalog for this backend (built-in static specs +
+/// optional `$PIE_HOME/kernels/` native overlay).
+#[must_use]
+pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
+    poem_compiler::kernels::load_catalog(KERNEL_TARGET)
+}
 
 /// The hand rules CUDA does not hold: every site one forms folds into a
 /// generated row kernel or an anchored region instead.
 #[cfg(not(feature = "rocm"))]
 #[must_use]
-pub fn retired() -> Vec<poem_compiler::fuse::Rule> {
-    use poem_compiler::fuse::rules;
-    vec![
-        rules::norm_rope(rules::Rotated::Last),
-        rules::norm_rope(rules::Rotated::First),
-        rules::matmul_glu(&[poem_ir::GluAct::GegluTanh, poem_ir::GluAct::Swiglu]),
-        rules::matmul_softcap(),
-        rules::matmul_bias(),
-        rules::qkv_fused_qknorm_rope_vnorm_write(),
-        rules::norm_rope_last_append(),
-        rules::q_gate_norm_rope_append(rules::Intermediates::Unwritten),
+pub fn retired_forms() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("fused.norm_rope", "last"),
+        ("fused.norm_rope", "first"),
+        ("fused.matmul_glu", ""),
+        ("fused.matmul_softcap", ""),
+        ("fused.matmul_bias", ""),
+        ("fused.qkv_fused_qknorm_rope_vnorm_write", ""),
+        ("fused.norm_rope_last_append", ""),
+        ("fused.q_gate_norm_rope_append", "unwritten"),
     ]
-}
-
-#[cfg(not(feature = "rocm"))]
-const RESIDUAL_NORM: &str = "fused.residual_add_rmsnorm";
-
-#[cfg(not(feature = "rocm"))]
-#[must_use]
-pub fn fusions(chip: &profile::Profile) -> Vec<&'static poem_compiler::fuse::Rule> {
-    poem_compiler::fuse::flags::on(chip, &FUSIONS)
-        .into_iter()
-        .filter(|rule| rule.kernel() != RESIDUAL_NORM)
-        .collect()
-}
-
-#[cfg(not(feature = "rocm"))]
-#[must_use]
-pub fn residual_norms(
-    chip: &profile::Profile,
-    synth_regions: bool,
-) -> Vec<&'static poem_compiler::fuse::Rule> {
-    poem_compiler::fuse::flags::on(chip, &FUSIONS)
-        .into_iter()
-        .filter(|rule| !synth_regions && rule.kernel() == RESIDUAL_NORM)
-        .collect()
 }
 
 /// What `op` reads of a seat's rows: the seat table's entry for its name,
@@ -284,9 +166,9 @@ mod tests {
             .filter(|name| !Operation::names_an_op(name))
             .collect();
         assert!(stale.is_empty(), "named by no op: {stale:?}");
-        let unhandled: Vec<&str> = super::FUSIONS
+        let unhandled: Vec<&str> = super::specs()
             .iter()
-            .map(poem_compiler::fuse::Rule::kernel)
+            .map(|spec| spec.symbol.as_str())
             .filter(|sym| super::dispatch::refuses_symbol(sym))
             .collect();
         assert!(unhandled.is_empty(), "unhandled fusion cover: {unhandled:?}");
@@ -327,37 +209,34 @@ mod tests {
             matches!(&t.values[v.0 as usize].ty,
                 Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(n)) if n % 8 != 0))
         };
-        let retired = super::retired();
-        let live_pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
+        let live_catalog = poem_compiler::kernels::builtin_catalog("cuda");
+        let retired: Vec<(&str, poem_compiler::fuse::select::CompiledCatalog)> =
+            super::retired_forms()
+                .iter()
+                .map(|&(sym, form)| (sym, poem_compiler::kernels::catalog_for_forms(&[(sym, form)])))
+                .collect();
+        let empty = std::collections::BTreeMap::new();
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
             let covered =
-                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &live_pack);
+                poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
             let (anchored, _) = crate::synth::annotate_anchors(covered.clone());
             let (folded, _) =
                 poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
-            for rule in &retired {
-                let kernel = rule.kernel();
-                let r_pack = poem_compiler::fuse::cover::compile_pack("cuda", [rule]);
-                let Some(rb) = r_pack.by_symbol(kernel) else {
-                    continue;
-                };
-                // Count uncovered sites matched by `rule` (excluding sites already covered by
-                // live covers or synthesized regions/anchors).
+            for (kernel, r_cat) in &retired {
                 let count_uncovered = |t: &Trace| {
-                    let probe = poem_compiler::fuse::cover::annotate_rules(t.clone(), [rule], &r_pack);
+                    let probe = poem_compiler::fuse::select::annotate_specs(t.clone(), r_cat, &empty);
                     let mut held = (0usize, 0usize);
                     for c in &probe.covers {
-                        if !c
-                            .candidates
-                            .iter()
-                            .any(|cand| cand.binding == poem_ir::Binding::Pack(rb.id))
-                        {
+                        if !c.candidates.iter().any(|cand| {
+                            cand.call
+                                .as_ref()
+                                .is_some_and(|call| call.symbol == *kernel)
+                        }) {
                             continue;
                         }
-                        // Check if any existing synth/live cover already covers this span.
                         let already_synth = t.covers.iter().any(|existing| {
                             existing.span.start <= c.span.start && c.span.end <= existing.span.end
                         });
@@ -367,7 +246,7 @@ mod tests {
                         let (fused_ok, thin) = match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
                             Some(Operation::Linear(Linear::Matmul { act, w, y, .. }))
                                 if matches!(
-                                    kernel,
+                                    *kernel,
                                     "fused.matmul_bias" | "fused.matmul_softcap" | "fused.matmul_glu"
                                 ) =>
                             {
@@ -384,7 +263,7 @@ mod tests {
                 };
                 let (here, _) = count_uncovered(&covered);
                 let (left, thin) = count_uncovered(&folded);
-                let held = census.entry(kernel).or_default();
+                let held = census.entry(*kernel).or_default();
                 held.0 += here;
                 held.1 += usize::from(here > 0);
                 held.2 += thin;
@@ -411,26 +290,21 @@ mod tests {
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let platform = poem_ir::Platform::Cuda;
-        #[cfg(not(feature = "rocm"))]
-        let target = "cuda";
-        #[cfg(feature = "rocm")]
-        let target = "rocm";
-        let pack = poem_compiler::fuse::cover::compile_pack(target, super::FUSIONS.iter());
+        let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
+        let empty = std::collections::BTreeMap::new();
         let whole = poem_compiler::catalog::deployments()
             .filter_map(|row| Some((row.name.clone(), row.try_trace(platform).ok()?)));
         let split = poem_compiler::catalog::traced_splits(platform).map(|(row, t)| (row.name, t));
         for (name, trace) in whole.chain(split) {
             #[cfg(feature = "rocm")]
             let trace = crate::split_arm::split_into_arms(trace);
-            let covered =
-                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
             for cover in &covered.covers {
                 for cand in &cover.candidates {
-                    if let poem_ir::Binding::Pack(id) = cand.binding
-                        && let Some(binding) = pack.get(id)
-                        && crate::dispatch::refuses_symbol(&binding.symbol)
+                    if let Some(call) = cand.call.as_ref()
+                        && crate::dispatch::refuses_symbol(&call.symbol)
                     {
-                        refused.insert(format!("{name}: {}", binding.symbol));
+                        refused.insert(format!("{name}: {}", call.symbol));
                     }
                 }
             }
@@ -447,7 +321,8 @@ mod tests {
     #[test]
     fn every_catalog_rmsnorm_site_is_covered_on_cuda() {
         let platform = poem_ir::Platform::Cuda;
-        let pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
+        let catalog = poem_compiler::kernels::builtin_catalog("cuda");
+        let empty = std::collections::BTreeMap::new();
         let mut uncovered = Vec::new();
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
@@ -458,8 +333,7 @@ mod tests {
             let Ok(trace) = row.try_trace(platform) else {
                 continue;
             };
-            let covered =
-                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
             let mut i = 0usize;
             while i < covered.nodes.len() {
                 let matched = poem_ir::decode_rmsnorm_ops_prefix(&covered.nodes[i..])
@@ -527,13 +401,13 @@ mod tests {
         let (mut wrong, mut held, mut planned, mut unplanned) =
             (Vec::new(), 0usize, 0usize, Vec::new());
         let profile = poem_compiler::DeviceProfile::default();
-        let pack = poem_compiler::fuse::cover::compile_pack("cuda", super::FUSIONS.iter());
+        let catalog = poem_compiler::kernels::builtin_catalog("cuda");
+        let empty = std::collections::BTreeMap::new();
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let covered =
-                poem_compiler::fuse::cover::annotate_rules(trace, super::FUSIONS.iter(), &pack);
+            let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
             let (anchored, _) = crate::synth::annotate_anchors(covered);
             let (folded, _) =
                 poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);

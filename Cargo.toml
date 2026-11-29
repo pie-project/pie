@@ -191,6 +191,7 @@ worker = { path = "crates/worker", default-features = false, features = ["standa
 runtime = { path = "crates/runtime" }
 profile = { package = "pie-profile", path = "crates/profile" }
 poem = { package = "pie-poem", path = "crates/poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
 checkpoint = { path = "crates/checkpoint" }
 ztensor = { workspace = true }
 tokenizer = { path = "crates/tokenizer" }

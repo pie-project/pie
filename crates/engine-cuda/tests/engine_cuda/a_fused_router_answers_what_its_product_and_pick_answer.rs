@@ -147,18 +147,24 @@ fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
     let trace = row.trace(Platform::Cuda);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", engine_cuda::FUSIONS.iter());
-    let route_id = pack.by_symbol("fused.matmul_moe_route").map(|b| b.id);
-    let formed =
-        poem_compiler::fuse::cover::annotate_rules(trace.clone(), engine_cuda::FUSIONS.iter(), &pack)
-        .covers
-        .iter()
-        .filter(|c| {
-            c.candidates
-                .iter()
-                .any(|cand| route_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
+    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let formed = poem_compiler::fuse::select::annotate_specs(
+        trace.clone(),
+        &catalog,
+        &std::collections::BTreeMap::new(),
+    )
+    .covers
+    .iter()
+    .filter(|c| {
+        c.candidates.iter().any(|cand| {
+            matches!(cand.binding, Binding::Pack(_))
+                && cand
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.symbol == "fused.matmul_moe_route")
         })
-        .count();
+    })
+    .count();
     assert!(formed > 0, "{name}: no router folds");
 
     let dir = std::env::temp_dir().join(format!(

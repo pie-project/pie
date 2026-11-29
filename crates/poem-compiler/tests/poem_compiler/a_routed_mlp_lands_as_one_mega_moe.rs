@@ -1,4 +1,6 @@
-use poem_ir::{Binding, Linear, Operation, Piepack, Platform};
+use std::collections::BTreeMap;
+
+use poem_ir::{Linear, Operation, Platform};
 
 /// How a mega-MoE folds its routes: the weights first (the GLU takes them,
 /// the shared row added) or the weighted sum.
@@ -8,16 +10,18 @@ enum Fold {
     Weighted,
 }
 
-fn folds(trace: &poem_ir::Trace, pack: &Piepack) -> Vec<Fold> {
-    let mega_id = pack.by_symbol("fused.moe_mega").map(|b| b.id);
+fn has_sym(cover: &poem_ir::Cover, sym: &str) -> bool {
+    cover
+        .candidates
+        .iter()
+        .any(|cand| cand.call.as_ref().is_some_and(|c| c.symbol == sym))
+}
+
+fn folds(trace: &poem_ir::Trace) -> Vec<Fold> {
     trace
         .covers
         .iter()
-        .filter(|c| {
-            c.candidates
-                .iter()
-                .any(|cand| mega_id.is_some_and(|id| cand.binding == Binding::Pack(id)))
-        })
+        .filter(|c| has_sym(c, "fused.moe_mega"))
         .map(|c| {
             let slice = &trace.nodes[c.span.start as usize..c.span.end as usize];
             let (glu_len, glu) = poem_ir::decode_glu_prefix(&slice[1..], &trace.values)
@@ -51,12 +55,11 @@ fn folds(trace: &poem_ir::Trace, pack: &Piepack) -> Vec<Fold> {
 /// ahead of the grouped experts that would take it otherwise; and the trace checks.
 #[test]
 fn a_routed_mlp_lands_as_one_mega_moe() {
-    let rules = poem_compiler::fuse::rules::forming(&[
+    let catalog = poem_compiler::kernels::catalog_for_symbols(&[
         "fused.moe_mega",
         "fused.moe_experts",
         "fused.moe_select_glu",
     ]);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
     for (deployment, fold) in [
         (
             "dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16",
@@ -77,9 +80,9 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
             .iter()
             .filter(|node| matches!(node.op, Operation::Linear(Linear::MoeCombine { .. })))
             .count();
-        let fused = poem_compiler::fuse::cover::annotate_rules(trace, rules.iter(), &pack);
+        let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(layers > 0, "{deployment}: a routed MLP");
-        let landed = folds(&fused, &pack);
+        let landed = folds(&fused);
         assert_eq!(landed.len(), layers, "{deployment}: every routed MLP");
         assert!(
             landed.iter().all(|f| *f == fold),
@@ -95,26 +98,22 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
 /// bf16 rows, GLM's NVFP4 against NVFP4) is left to the grouped experts.
 #[test]
 fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
-    let rules = poem_compiler::fuse::rules::forming(&["fused.moe_mega", "fused.moe_experts"]);
-    let pack = poem_compiler::fuse::cover::compile_pack("cuda", rules.iter());
-    let experts_id = pack.by_symbol("fused.moe_experts").map(|b| b.id);
+    let catalog =
+        poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
     for deployment in [
         "dsv4-flash-bf16-mxfp4-kv-bf16",
         "glm47-bf16-nvfp4a4-nvfp4-kv-bf16",
     ] {
         let row = poem_compiler::catalog::deployment(deployment)
             .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let fused = poem_compiler::fuse::cover::annotate_rules(
+        let fused = poem_compiler::fuse::select::annotate_specs(
             row.trace(Platform::Cuda),
-            rules.iter(),
-            &pack,
+            &catalog,
+            &BTreeMap::new(),
         );
-        assert!(folds(&fused, &pack).is_empty(), "{deployment}");
+        assert!(folds(&fused).is_empty(), "{deployment}");
         assert!(
-            fused.covers.iter().any(|c| c
-                .candidates
-                .iter()
-                .any(|cand| experts_id.is_some_and(|id| cand.binding == Binding::Pack(id)))),
+            fused.covers.iter().any(|c| has_sym(c, "fused.moe_experts")),
             "{deployment}"
         );
     }

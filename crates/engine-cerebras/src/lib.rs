@@ -41,4 +41,4 @@ pub fn open_engine(
 }
 
 /// The fusions this backend implements: none.
-pub static FUSIONS: [poem_compiler::fuse::Rule; 0] = [];
+pub static FUSIONS: [poem_ir::KernelSpec; 0] = [];

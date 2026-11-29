@@ -219,14 +219,15 @@ fn assert_old_tuning(
         "{device}"
     );
     assert_eq!(
-        poem_compiler::fuse::flags::on(&profile, &engine_metal::FUSIONS)
-            .iter()
-            .map(|rule| rule.kernel())
+        poem_compiler::fuse::flags::on(&profile, &engine_metal::catalog())
+            .specs
+            .into_iter()
+            .map(|s| s.symbol)
             .collect::<Vec<_>>(),
         // A checked-in profile turns no fusion off.
-        engine_metal::FUSIONS
+        engine_metal::specs()
             .iter()
-            .map(|rule| rule.kernel())
+            .map(|s| s.symbol.clone())
             .collect::<Vec<_>>(),
         "{device}"
     );

@@ -8,7 +8,7 @@ pub mod guard;
 pub mod kernel;
 pub mod operands;
 pub mod ops;
-pub mod pack;
+pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
@@ -23,15 +23,16 @@ pub use cover::{
     DeviceWindowPtr, ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard,
     RegionRead, RowSource, SynthSite,
 };
-pub use pack::{
-    PackBinding, PackDigest, PackError, PackPayload, Piepack, PrepareKind, PrepareSpec, RegimeArm,
-    RegimePred, RegimeSplit, SpecExtract,
-};
 pub use fact::{
     Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl,
 };
 pub use guard::Guard;
-pub use kernel::{KernelSpec, KernelStage, PatternAlt, PatternSpec, TensorReq, plan_consensus_digest};
+pub use kernel::{
+    KernelSpec, KernelStage, PatternAlt, PatternSpec, PlanDigest, TensorReq, plan_consensus_digest,
+};
+pub use regime::{
+    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
+};
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, GateActivation,

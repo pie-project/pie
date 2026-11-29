@@ -21,8 +21,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use poem_ir::{
-    Binding, Cover, Def, Facts, Guard, Node, Operands, Piepack, PrepareSpec, Realization,
-    RealizeGuard, RegimePred, ScalarField, Trace, ValueDecl, ValueId,
+    Binding, Cover, Def, Facts, Guard, KernelSpec, Node, Operands, PrepareSpec, Realization,
+    RealizeGuard, RegimePred, RegimeSplit, ScalarField, Trace, ValueDecl, ValueId,
+    validate_regime_splits,
 };
 
 use crate::error::Error;
@@ -107,58 +108,30 @@ pub fn default_token_regime_splits() -> Vec<poem_ir::RegimeSplit> {
         .collect()
 }
 
-/// Merges `pack.regime_splits` with [`default_token_regime_splits`] (preserving
-/// any explicit `.piepack` split for an op name) and desugars `trace`.
+/// Merges `extra_splits` with [`default_token_regime_splits`] (preserving
+/// any explicit split for an op name) and desugars `trace`.
 pub fn desugar_with_defaults(
     trace: &mut Trace,
-    pack: &Piepack,
+    extra_splits: &[RegimeSplit],
 ) -> Result<RegimeDesugarReport, Error> {
-    if !pack.regime_splits.is_empty() {
-        pack.validate_regime_splits()
+    if !extra_splits.is_empty() {
+        validate_regime_splits(extra_splits)
             .map_err(|_| Error::TooManyFacts { facts: 21 })?;
     }
-    let mut effective = pack.clone();
-    let step_id = effective.push_binding(
-        "builtin.regime.step",
-        poem_ir::ExecCapability::CaptureSafe,
-        1.0,
-        Vec::new(),
-        Vec::new(),
-        false,
-    );
-    let chunked_id = effective.push_binding(
-        "builtin.regime.chunked",
-        poem_ir::ExecCapability::CaptureSafe,
-        1.0,
-        Vec::new(),
-        Vec::new(),
-        false,
-    );
-    let mut seen: BTreeSet<String> = effective
-        .regime_splits
-        .iter()
-        .map(|s| s.op_name.clone())
-        .collect();
+    let mut effective: Vec<RegimeSplit> = extra_splits.to_vec();
+    let mut seen: BTreeSet<String> = effective.iter().map(|s| s.op_name.clone()).collect();
     // Only add built-in splits for ops actually present in `trace` so traces
     // without SSM/ngram/pool/paged ops do not gain unused fact bits.
     let present: BTreeSet<&str> = trace.nodes.iter().map(|n| n.op.name()).collect();
-    for mut split in default_token_regime_splits() {
+    for split in default_token_regime_splits() {
         if present.contains(split.op_name.as_str()) && seen.insert(split.op_name.clone()) {
-            for arm in &mut split.arms {
-                arm.binding = if arm.binding.0 == 0 {
-                    step_id
-                } else {
-                    chunked_id
-                };
-            }
-            split.whole_batch_fallback = chunked_id;
-            effective.regime_splits.push(split);
+            effective.push(split);
         }
     }
-    if effective.regime_splits.is_empty() {
+    if effective.is_empty() {
         return Ok(RegimeDesugarReport::default());
     }
-    desugar_regime_splits(trace, &effective)
+    desugar_regime_splits(trace, &effective, &[])
 }
 
 /// Lowers a [`RegimePred`] into a [`Guard`] over `facts`'s partitioned
@@ -220,24 +193,24 @@ fn pred_to_guard(pred: &RegimePred, facts: &mut Facts, token_guards: &[Guard]) -
     }
 }
 
-/// Pre-analysis pass: desugars `.piepack` [`poem_ir::RegimeSplit`]s into
+/// Pre-analysis pass: desugars [`poem_ir::RegimeSplit`]s into
 /// `Guard + Def::Merge` before `classes` and PQ-Tree seriation.
 pub fn desugar_regime_splits(
     trace: &mut Trace,
-    pack: &Piepack,
+    splits: &[RegimeSplit],
+    specs: &[KernelSpec],
 ) -> Result<RegimeDesugarReport, Error> {
-    if pack.regime_splits.is_empty() {
+    if splits.is_empty() {
         return Ok(RegimeDesugarReport::default());
     }
-    pack.validate_regime_splits()
-        .map_err(|_| Error::TooManyFacts { facts: 21 })?;
+    validate_regime_splits(splits).map_err(|_| Error::TooManyFacts { facts: 21 })?;
 
     // 1. Collect all `lane.tokens` cutpoints. When the only cutpoint is `1` and
     //    no `ScalarAxis` is already registered, reuse `Builtin::SingleToken` to
     //    keep ClassTable cardinality minimal; otherwise register a partitioned
     //    `ScalarAxis` (`<= 4` intervals).
     let mut cutpoints = Vec::new();
-    for split in &pack.regime_splits {
+    for split in splits {
         for arm in &split.arms {
             arm.pred.collect_token_cutpoints(&mut cutpoints);
         }
@@ -259,8 +232,7 @@ pub fn desugar_regime_splits(
             .map_err(|_| Error::TooManyFacts { facts: 21 })?
     };
 
-    let split_by_op: HashMap<&str, &poem_ir::RegimeSplit> = pack
-        .regime_splits
+    let split_by_op: HashMap<&str, &RegimeSplit> = splits
         .iter()
         .map(|s| (s.op_name.as_str(), s))
         .collect();
@@ -426,33 +398,33 @@ pub fn desugar_regime_splits(
             });
             report.arm_nodes_created += 1;
 
-            // Attach laminar Cover carrying specialized arm binding + whole-batch fallback
-            // (skip synthetic built-in regime placeholders so native dispatch & rule covers match).
+            // Attach laminar Cover carrying specialized arm spec + whole-batch fallback
+            // when `specs` provides explicit kernel bindings for the arm.
             let mut candidates = Vec::with_capacity(2);
-            if let Some(b) = pack.get(arm.binding)
+            if let Some(b) = specs.get(arm.binding.0 as usize)
                 && !b.symbol.starts_with("builtin.regime.")
             {
                 candidates.push(Realization {
                     binding: Binding::Pack(arm.binding),
                     guard: RealizeGuard::StaticFact(arm_guard.clone()),
-                    mode: b.mode,
+                    mode: b.abi.infer_capability(),
                     aliases: Vec::new(),
-                    layout_reqs: b.layout_reqs.clone(),
+                    layout_reqs: Vec::new(),
                     synth: None,
                     call: None,
                     cost_us: b.cost_us,
                 });
             }
             if arm.binding != split.whole_batch_fallback
-                && let Some(fb) = pack.get(split.whole_batch_fallback)
+                && let Some(fb) = specs.get(split.whole_batch_fallback.0 as usize)
                 && !fb.symbol.starts_with("builtin.regime.")
             {
                 candidates.push(Realization {
                     binding: Binding::Pack(split.whole_batch_fallback),
                     guard: RealizeGuard::Unconditional,
-                    mode: fb.mode,
+                    mode: fb.abi.infer_capability(),
                     aliases: Vec::new(),
-                    layout_reqs: fb.layout_reqs.clone(),
+                    layout_reqs: Vec::new(),
                     synth: None,
                     call: None,
                     cost_us: fb.cost_us,
@@ -536,99 +508,48 @@ mod tests {
     use super::*;
     use crate::budget::{Budget, Budgets, DeviceProfile};
     use crate::fixture::Build;
-    use poem_ir::{BindingAbi, PackError, PrepareKind, RegimeArm, RegimeSplit};
+    use poem_ir::{BindingId, PrepareKind, RegimeArm, RegimeSplit};
 
     #[test]
-    fn scalar_axis_produces_k_plus_1_mutually_exclusive_classes_and_validates_piepack() {
-        // 1. Validate MAX_SCALAR_INTERVALS = 4 and mandatory whole_batch_fallback!
-        let mut bad_pack = Piepack::new("cuda-sm89");
-        let b0 = bad_pack.push_binding_with_abi(
-            "gdn.decode",
-            BindingAbi::capture_safe(),
-            5.0,
-            Vec::new(),
-            vec!["elemwise.cast".into()],
-            false,
-        );
-        bad_pack.regime_splits.push(RegimeSplit {
+    fn scalar_axis_produces_k_plus_1_mutually_exclusive_classes_and_validates_splits() {
+        let b0 = BindingId(0);
+        // Exceeding 4 intervals (cutpoints [1, 4, 16, 64] = 5 intervals) -> rejected!
+        let bad_splits = vec![RegimeSplit {
             op_name: "elemwise.cast".into(),
-            arms: vec![RegimeArm {
-                pred: RegimePred::TokensEq(1),
-                binding: b0,
-                prepare: None,
-            }],
-            whole_batch_fallback: poem_ir::BindingId(99), // missing!
-        });
+            arms: vec![
+                RegimeArm { pred: RegimePred::TokensLe(1), binding: b0, prepare: None },
+                RegimeArm { pred: RegimePred::TokensLe(4), binding: b0, prepare: None },
+                RegimeArm { pred: RegimePred::TokensLe(16), binding: b0, prepare: None },
+                RegimeArm { pred: RegimePred::TokensLe(64), binding: b0, prepare: None },
+                RegimeArm { pred: RegimePred::TokensGt(64), binding: b0, prepare: None },
+            ],
+            whole_batch_fallback: b0,
+        }];
         assert!(
-            matches!(
-                bad_pack.validate_regime_splits(),
-                Err(PackError::InvalidRegimeSplit(_))
-            ),
-            "missing whole_batch_fallback must be rejected at piepack load time"
-        );
-
-        // 2. Exceeding 4 intervals (cutpoints [1, 4, 16, 64] = 5 intervals) -> rejected!
-        bad_pack.regime_splits[0].whole_batch_fallback = b0;
-        bad_pack.regime_splits[0].arms = vec![
-            RegimeArm { pred: RegimePred::TokensLe(1), binding: b0, prepare: None },
-            RegimeArm { pred: RegimePred::TokensLe(4), binding: b0, prepare: None },
-            RegimeArm { pred: RegimePred::TokensLe(16), binding: b0, prepare: None },
-            RegimeArm { pred: RegimePred::TokensLe(64), binding: b0, prepare: None },
-            RegimeArm { pred: RegimePred::TokensGt(64), binding: b0, prepare: None },
-        ];
-        assert!(
-            matches!(
-                bad_pack.validate_regime_splits(),
-                Err(PackError::InvalidRegimeSplit(_))
-            ),
+            validate_regime_splits(&bad_splits).is_err(),
             "5 token intervals must exceed MAX_SCALAR_INTERVALS = 4"
         );
     }
 
     #[test]
     fn regime_split_desugars_to_guard_merge_zero_copy_arena_and_zero_byte_decode_rung() {
-        // Build a minimal trace with an unsplit op plus a chunked-only
-        // intermediate to prove:
-        // (a) desugaring emits Guard + Def::Merge and compiles cleanly through `compile(...)`,
-        // (b) `arena.rs` coalesces decode/prefill arms into 1 shared Arena slot (`0 B` copy),
-        // (c) `arena_decode_rung` skips chunked-only buffers (`0 B` decode Arena overhead).
         let mut b = Build::new();
         let x = b.input(64);
         let y = b.op(x, 64, Guard::Always);
         b.out(y);
         let mut trace = b.trace;
 
-        let mut pack = Piepack::new("cuda-sm89");
-        let b_dec = pack.push_binding_with_abi(
-            "attn.paged_decode",
-            BindingAbi::capture_safe(),
-            8.0,
-            Vec::new(),
-            vec!["elemwise.cast".into()],
-            false,
-        );
-        let b_pre = pack.push_binding_with_abi(
-            "attn.paged_prefill",
-            BindingAbi::capture_safe(),
-            20.0,
-            Vec::new(),
-            vec!["elemwise.cast".into()],
-            false,
-        );
-        let b_all = pack.push_binding_with_abi(
-            "attn.paged_whole_batch",
-            BindingAbi::capture_safe(),
-            25.0,
-            Vec::new(),
-            vec!["elemwise.cast".into()],
-            false,
-        );
-        pack.regime_splits.push(RegimeSplit {
+        let specs = vec![
+            KernelSpec::builtin("cuda", "attn.paged_decode", ""),
+            KernelSpec::builtin("cuda", "attn.paged_prefill", ""),
+            KernelSpec::builtin("cuda", "attn.paged_whole_batch", ""),
+        ];
+        let splits = vec![RegimeSplit {
             op_name: trace.nodes[0].op.name().to_string(),
             arms: vec![
                 RegimeArm {
                     pred: RegimePred::TokensLe(1),
-                    binding: b_dec,
+                    binding: BindingId(0),
                     prepare: Some(PrepareSpec {
                         symbol: "@cuda.attn_plan_decode".into(),
                         kind: PrepareKind::AttnPlanDecode,
@@ -636,17 +557,17 @@ mod tests {
                 },
                 RegimeArm {
                     pred: RegimePred::TokensGt(1),
-                    binding: b_pre,
+                    binding: BindingId(1),
                     prepare: Some(PrepareSpec {
                         symbol: "@cuda.attn_plan_prefill".into(),
                         kind: PrepareKind::AttnPlanPrefill,
                     }),
                 },
             ],
-            whole_batch_fallback: b_all,
-        });
+            whole_batch_fallback: BindingId(2),
+        }];
 
-        let rep = desugar_regime_splits(&mut trace, &pack).expect("desugar succeeds");
+        let rep = desugar_regime_splits(&mut trace, &splits, &specs).expect("desugar succeeds");
         assert_eq!(rep.expanded_nodes, 1);
         assert_eq!(rep.arm_nodes_created, 2);
         assert_eq!(rep.merges_created, 1);

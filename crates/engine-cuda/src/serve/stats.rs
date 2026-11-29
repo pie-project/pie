@@ -54,16 +54,16 @@ impl Shell {
         &self.budgets
     }
 
-    /// Currently loaded `.piepack` binding table.
+    /// Currently active [`poem_ir::KernelSpec`] table on this shard.
     #[must_use]
-    pub fn pack(&self) -> &poem_ir::Piepack {
-        &self.pack
+    pub fn specs(&self) -> &[poem_ir::KernelSpec] {
+        &self.specs
     }
 
-    /// Content digest of the currently loaded `.piepack`.
+    /// Post-`CoverSelect` consensus digest of the active kernel realization plan.
     #[must_use]
-    pub fn pack_digest(&self) -> Option<poem_ir::PackDigest> {
-        self.pack.digest().ok()
+    pub fn plan_digest(&self) -> poem_ir::PlanDigest {
+        poem_ir::plan_consensus_digest(&self.trace, &self.specs)
     }
 
     /// Token buckets currently holding at least one armed CUDA Graph body.
@@ -77,9 +77,9 @@ impl Shell {
     /// libraries' code ([`crate::stored::Keys`]; the device a part of its
     /// own, as `pie tune export` finds a device's covers by), the guest emitter's
     /// version, the decode products' kernels as picked (their routes' table),
-    /// and the active `.piepack` content digest (`pack`). Not the lanes and
-    /// tokens a fire spans: the cover is timed over a lone lane's one-row
-    /// decode frames, and both follow the memory a load finds.
+    /// and the active post-`CoverSelect` kernel plan digest (`plan`). Not the
+    /// lanes and tokens a fire spans: the cover is timed over a lone lane's
+    /// one-row decode frames, and both follow the memory a load finds.
     #[must_use]
     pub fn cover_fingerprint(&self) -> String {
         let routes = self
@@ -87,21 +87,17 @@ impl Shell {
             .ctx()
             .routes()
             .map_or(0, |routes| routes.fingerprint());
-        let pack_sched = match self.pack.digest() {
-            Ok(digest) => {
-                let sched = poem_exec::reload::schedule_hash(
-                    digest,
-                    &self.trace,
-                    &self.compiled.arena,
-                    self.compiled.arena_forked.as_ref(),
-                    self.regions.fingerprint(),
-                );
-                format!("{}:{sched:016x}", digest.to_hex())
-            }
-            Err(_) => "none".to_string(),
-        };
+        let digest = self.plan_digest();
+        let sched = poem_exec::reload::schedule_hash(
+            digest,
+            &self.trace,
+            &self.compiled.arena,
+            self.compiled.arena_forked.as_ref(),
+            self.regions.fingerprint(),
+        );
+        let plan_sched = format!("{}:{sched:016x}", digest.to_hex());
         format!(
-            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}|pack {pack_sched}",
+            "cuda|{}|kernels {}|emitter {}|routes {routes:#010x}|pack {plan_sched}",
             profile::rates::Now::on(&self.keys),
             self.keys.codes_said(),
             eta_compiler::codegen::cuda::CUDA_GENERATED_EMITTER_VERSION,

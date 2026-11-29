@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use poem::pattern::{Attr, Template};
 use poem_ir::{Def, Operands, Operation, Trace, ValueId};
 
-use super::{Match, Rule};
+use super::Match;
 use crate::tree::{self, Tree};
 
 const UNCLAIMED: u32 = u32::MAX;
@@ -343,10 +343,6 @@ pub(super) fn matched_with(
         ok
     });
     found
-}
-
-pub(super) fn matched(trace: &Trace, uses: &Uses, rule: &Rule, shape: &Shape, at: usize) -> Option<Binding> {
-    matched_with(trace, uses, shape, at, |m| (rule.when)(m))
 }
 
 #[allow(clippy::too_many_arguments)]

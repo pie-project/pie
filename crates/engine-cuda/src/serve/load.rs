@@ -219,126 +219,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
 
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let mut profile = DeviceProfile::of(&chip, device.device().num_sm, &crate::EXCLUSIVE, grouped);
-    #[cfg(not(feature = "rocm"))]
-    let mut kernels = crate::fusions(&chip);
-    #[cfg(feature = "rocm")]
-    let mut kernels = poem_compiler::fuse::flags::on(&chip, &crate::FUSIONS);
+    let mut catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
     if !boot.knobs.diagnostics.fuse_chains {
-        // Keep single-op M9 pure-math lowerings so `fuse-chains=off` with
-        // `synth_regions=false` still executes every model without multi-op
-        // fusion chains.
-        kernels.retain(|rule| {
-            matches!(
-                rule.kernel(),
-                "fused.residual_add"
-                    | "fused.add_bias"
-                    | "fused.gdn_gates"
-                    | "fused.glu"
-                    | "fused.layernorm"
-                    | "fused.rmsnorm_gated"
-                    | "fused.rmsnorm"
-                    | "fused.norm_gate"
-                    | "fused.res_blend"
-                    | "fused.modulate"
-                    | "fused.moe_bias_sum"
-                    | "fused.moe_sigmoid_gate_add"
-                    | "fused.relu2"
-                    | "fused.softcap"
-                    | "fused.mla_latents_rope"
-                    | "fused.mla_latents"
-                    | "fused.hc_mix"
-                    | "fused.hc_inject"
-                    | "fused.clamp"
-                    | "fused.standardize"
-                    | "fused.snake"
-                    | "fused.ple_gate"
-                    | "fused.hc_rmsnorm_f32"
-                    | "fused.hc_gates"
-                    | "fused.hc_collapse"
-                    | "fused.hc_fold"
-                    | "fused.merge_lse"
-                    | "fused.index_layernorm_rope"
-                    | "fused.index_rope"
-                    | "fused.gate_sigmoid_mul"
-                    | "fused.hadamard"
-            )
+        // Keep single-op pure-math leaf lowerings so `fuse-chains=off` with
+        // `synth_regions=false` executes without multi-op fusion chains.
+        catalog = catalog.filtered(|spec| {
+            spec.stage == poem_ir::KernelStage::PostChain && spec.unconditional
         });
     }
     #[cfg(feature = "rocm")]
     {
         boot.trace = crate::split_arm::split_into_arms(boot.trace.clone());
     }
-    #[cfg(not(feature = "rocm"))]
-    let residual_rules = if boot.knobs.diagnostics.fuse_chains {
-        crate::residual_norms(&chip, profile.synth_regions)
-    } else {
-        Vec::new()
-    };
-    #[cfg(not(feature = "rocm"))]
-    let default_pack = poem_compiler::fuse::cover::compile_pack(
-        "cuda",
-        kernels.iter().copied().chain(residual_rules.iter().copied()),
-    );
-    #[cfg(feature = "rocm")]
-    let default_pack = poem_compiler::fuse::cover::compile_pack("rocm", kernels.iter().copied());
-    // Axiom 4.3 (M8): load an optional external AOT-compiled `.piepack` from
-    // `boot.knobs.piepack` with zero Starlark runtime; external bindings take
-    // priority ahead of the default Rust-rule pack.
-    let pack = if let Some(ext_path) = &boot.knobs.piepack {
-        let bytes = std::fs::read(ext_path).map_err(|why| Fault::Unbound {
-            what: format!(
-                "piepack={}: failed to read external .piepack: {why}",
-                ext_path.display()
-            ),
-        })?;
-        let (ext_pack, digest) = poem_ir::Piepack::decode(&bytes).map_err(|why| Fault::Unbound {
-            what: format!(
-                "piepack={}: invalid .piepack: {why}",
-                ext_path.display()
-            ),
-        })?;
-        tracing::info!(
-            path = %ext_path.display(),
-            target = %ext_pack.target,
-            digest = %digest,
-            bindings = ext_pack.bindings.len(),
-            "loaded external .piepack (zero Starlark runtime)"
-        );
-        ext_pack.merge_prepend(&default_pack)
-    } else {
-        default_pack
-    };
-    let (leaf_kernels, multi_kernels): (Vec<_>, Vec<_>) = kernels.into_iter().partition(|rule| {
-        matches!(
-            rule.kernel(),
-            "fused.rmsnorm"
-                | "fused.rmsnorm_gated"
-                | "fused.layernorm"
-                | "fused.norm_gate"
-                | "fused.res_blend"
-                | "fused.residual_add"
-                | "fused.glu"
-                | "fused.add_bias"
-                | "fused.modulate"
-                | "fused.moe_bias_sum"
-                | "fused.moe_sigmoid_gate_add"
-                | "fused.relu2"
-                | "fused.softcap"
-                | "fused.clamp"
-                | "fused.standardize"
-                | "fused.snake"
-                | "fused.ple_gate"
-                | "fused.hadamard"
-                | "fused.gate_sigmoid_mul"
-                | "fused.hc_rmsnorm_f32"
-                | "fused.hc_gates"
-                | "fused.hc_collapse"
-                | "fused.hc_fold"
-                | "fused.hc_mix"
-                | "fused.hc_inject"
-        )
-    });
-    let rep = poem_compiler::regime::desugar_with_defaults(&mut boot.trace, &pack)?;
+    let rep = poem_compiler::regime::desugar_with_defaults(&mut boot.trace, &[])?;
     if rep.expanded_nodes > 0 {
         tracing::info!(
             expanded_nodes = rep.expanded_nodes,
@@ -348,8 +241,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             "desugared RegimeSplits to Guard + Def::Merge"
         );
     }
-    boot.trace = poem_compiler::fuse::cover::annotate_pack(boot.trace.clone(), &pack);
-    boot.trace = poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), multi_kernels, &pack);
+    let locked_benefits = std::collections::BTreeMap::new();
+    boot.trace = poem_compiler::fuse::select::annotate_specs_where(
+        boot.trace.clone(),
+        &catalog,
+        |spec| spec.stage == poem_ir::KernelStage::Pre,
+        &locked_benefits,
+    );
     #[cfg(not(feature = "rocm"))]
     {
         let tuning = kernels_cuda::tuning::Tuning::of(&chip);
@@ -387,9 +285,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     profile.synth_anchors = false;
     #[cfg(not(feature = "rocm"))]
-    if !residual_rules.is_empty() {
-        boot.trace =
-            poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), residual_rules, &pack);
+    if !profile.synth_regions {
+        boot.trace = poem_compiler::fuse::select::annotate_specs_where(
+            boot.trace.clone(),
+            &catalog,
+            |spec| spec.stage == poem_ir::KernelStage::PostAnchor,
+            &locked_benefits,
+        );
     }
     // `compiler.synth_regions`: each chain of elementwise and row ops the row
     // skeleton serves annotated as one `Binding::SynthRegion` cover while
@@ -405,14 +307,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     } else {
         std::collections::BTreeMap::new()
     };
-    // Attach single-op M9 algebraic fallback covers AFTER synth_anchors and
+    // Attach post-chain leaf algebraic fallbacks AFTER synth_anchors and
     // synth_regions so larger synthesized regions/epilogues claim them first
     // while every remaining standalone op gets an Unconditional fast kernel
     // with 0 B F32 intermediates.
-    if !leaf_kernels.is_empty() {
-        boot.trace =
-            poem_compiler::fuse::cover::annotate_rules(boot.trace.clone(), leaf_kernels, &pack);
-    }
+    boot.trace = poem_compiler::fuse::select::annotate_specs_where(
+        boot.trace.clone(),
+        &catalog,
+        |spec| spec.stage == poem_ir::KernelStage::PostChain,
+        &locked_benefits,
+    );
+    let specs = catalog.specs;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
@@ -861,7 +766,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         profile,
         regions,
         anchored,
-        pack,
+        specs,
         keys,
         products,
         landing,
@@ -894,7 +799,7 @@ impl Shell {
             profile,
             regions: folded,
             anchored,
-            pack,
+            specs,
             keys,
             products,
             landing,
@@ -916,12 +821,11 @@ impl Shell {
         );
         // Every generated kernel compiled and loaded now, before a fire can
         // ask for one.
-        let regions = crate::synth::Regions::load_with_pack(
+        let regions = crate::synth::Regions::load(
             &boot.trace,
             &folded,
             &anchored,
             &device.ctx().tuning(),
-            Some(&pack),
         )?;
         let (free_before, device_total) = crate::store::device_memory()?;
         crate::device::held::heap_mark();
@@ -1210,7 +1114,9 @@ impl Shell {
                     .filter(|c| c.span.start >= region.nodes.start && c.span.end <= region.nodes.end)
                     .flat_map(|c| c.candidates.iter())
                     .filter_map(|cand| match cand.binding {
-                        poem_ir::Binding::Pack(id) => pack.get(id).map(|b| b.symbol.as_str()),
+                        poem_ir::Binding::Pack(_) => {
+                            cand.call.as_ref().map(|c| c.symbol.as_str())
+                        }
                         _ => None,
                     })
                     .collect();
@@ -1623,7 +1529,7 @@ impl Shell {
             trace: boot.trace,
             compiled,
             regions,
-            pack,
+            specs,
             ep: None,
             keys,
             products,
@@ -2144,8 +2050,8 @@ pub(super) struct Baked {
     pub(super) regions: std::collections::BTreeMap<u64, poem_loop::Region>,
     /// The anchored region each `fused.anchored` of the trace names, by key.
     pub(super) anchored: std::collections::BTreeMap<u64, poem_loop::Anchored>,
-    /// The compiled `.piepack` binding table active on this shard.
-    pub(super) pack: poem_ir::Piepack,
+    /// The active [`poem_ir::KernelSpec`] table on this shard.
+    pub(super) specs: Vec<poem_ir::KernelSpec>,
     /// The budget asked before the card cut its tokens at the asked lanes.
     /// What this load's stored measurements are keyed by.
     pub(super) keys: crate::stored::Keys,
