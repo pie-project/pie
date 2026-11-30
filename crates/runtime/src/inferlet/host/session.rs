@@ -80,7 +80,12 @@ async fn deliver(process_id: process::ProcessId, event: &ProcessEvent, what: &st
     if let Ok(Some(client_id)) = process::get_client_id(process_id).await
         && let Err(err) = server::send_event(client_id, process_id, event)
     {
-        tracing::warn!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        if server::session_closed(client_id) {
+            // Its client left (a disconnect, a cancel): no one to tell.
+            tracing::debug!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        } else {
+            tracing::warn!(client_id, process_id = %process_id, error = %err, "{what} delivery failed");
+        }
     }
 }
 
