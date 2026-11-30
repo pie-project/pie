@@ -1019,6 +1019,15 @@ fn tp_group_platform(kinds: &[String]) -> Result<poem_ir::Platform> {
     }
 }
 
+/// Same-node Metal TP: every rank metal, one process each, on the UDS
+/// coordinator (`Shm`), so one shared-memory slab serves the group's
+/// collectives on the GPU ([`CommTransportKind::MetalShm`]).
+#[cfg(feature = "net")]
+fn same_node_metal_shm(endpoints: &[String], transport: comm::CommTransportKind, kinds: &[String]) -> bool {
+    let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
+    transport == comm::CommTransportKind::Shm && distinct_procs && kinds.iter().all(|k| k == "metal")
+}
+
 #[cfg(feature = "net")]
 fn same_node_cuda_ipc(endpoints: &[String], all_loopback: bool, kinds: &[String]) -> bool {
     let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
@@ -1685,12 +1694,21 @@ pub(crate) fn create_gpu_tp_shard_group(
     let auth = comm_auth(auth_token.as_ref());
     let effective_tp_transport = if same_node_cuda_ipc(tp_shards, all_loopback, &rank_kinds) {
         CommTransportKind::CudaIpc
+    } else if same_node_metal_shm(tp_shards, tp_transport, &rank_kinds) {
+        CommTransportKind::MetalShm
     } else {
         tp_transport
     };
+    // A GPU collective takes the TP channel; host overlay feedback rides its
+    // own channel: CUDA IPC's in its slab, Metal's over the host bridge.
+    let overlay_transport = match effective_tp_transport {
+        CommTransportKind::CudaIpc => Some(CommTransportKind::CudaIpc),
+        CommTransportKind::MetalShm => Some(CommTransportKind::Tcp),
+        _ => None,
+    };
 
     let mut tp_coords = vec![tp_coord];
-    let tp_overlay_addr = if effective_tp_transport == CommTransportKind::CudaIpc {
+    let tp_overlay_addr = if overlay_transport.is_some() {
         let (ov_coord, addr) = bind_tcp_coord(None, None, 0, CommId(200), tp, auth_token.as_ref(), "GPU TP overlay")?;
         tp_coords.push(ov_coord);
         Some(addr)
@@ -1711,13 +1729,13 @@ pub(crate) fn create_gpu_tp_shard_group(
             peers: all_other_peers(tp, t, &tp_addr_str),
             auth: auth.clone(),
         });
-        if let Some(ov_addr) = &tp_overlay_addr {
+        if let (Some(ov_addr), Some(ov_transport)) = (&tp_overlay_addr, overlay_transport) {
             push_overlay_channel(
                 &mut comm_cfg.channels,
                 tp,
                 t,
                 all_other_peers(tp, t, ov_addr),
-                CommTransportKind::CudaIpc,
+                ov_transport,
                 &auth,
             );
         }
@@ -2021,6 +2039,20 @@ mod topology_tests {
         let mixed = platform(&["metal", "cuda"]).unwrap_err().to_string();
         assert!(mixed.contains("share one backend"), "{mixed}");
         assert!(platform(&["vulkan", "vulkan"]).is_err());
+    }
+
+    /// Metal ranks on one host take the GPU collective (`MetalShm`) on the UDS
+    /// coordinator; across hosts, or with a rank of another backend, they don't.
+    #[cfg(feature = "net")]
+    #[test]
+    fn same_node_metal_ranks_take_the_metal_shm_collective() {
+        use comm::CommTransportKind::{Shm, Tcp};
+        let eps = |e: &[&str]| e.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let local = eps(&["local", "127.0.0.1:9100"]);
+        assert!(same_node_metal_shm(&local, Shm, &eps(&["metal", "metal"])));
+        assert!(!same_node_metal_shm(&local, Tcp, &eps(&["metal", "metal"])));
+        assert!(!same_node_metal_shm(&local, Shm, &eps(&["metal", "cuda"])));
+        assert!(!same_node_metal_shm(&eps(&["local", "local"]), Shm, &eps(&["metal", "metal"])));
     }
 
     #[test]
