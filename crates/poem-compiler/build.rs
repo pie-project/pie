@@ -1,12 +1,12 @@
-//! Compile-time Starlark kernel catalog generator (`N6.0`).
+//! Compile-time `.poem` kernel catalog generator (v6).
 //!
-//! Evaluates `kernels/patterns/*.star` and `kernels/<backend>/optim.star`
-//! during `cargo build` and emits `OUT_DIR/builtin_kernels.rs` with static
-//! `PatternSpec` and `KernelSpec` tables — zero `.piepack` format on disk,
-//! zero native cold-boot Starlark overhead, and zero Starlark dependency on
-//! `wasm32`.
+//! Evaluates `kernels/patterns/*.poem` and `kernels/<backend>/**/*.poem`
+//! during `cargo build`, embeds device kernel sources (`.cu`, `.hip`, `.metal`,
+//! `.slang`, `.wgsl`, `.csl`), and emits `OUT_DIR/builtin_kernels.rs` with
+//! static `PatternSpec` and `KernelSpec` tables — zero `.star`, zero `.piepack`,
+//! zero Starlark dependency on `wasm32`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,16 +14,33 @@ use std::path::{Path, PathBuf};
 use poem_ir::{KernelSpec, PatternSpec};
 
 const PATTERN_FILES: &[&str] = &[
-    "norm.star",
-    "elemwise.star",
-    "hc.star",
-    "linear.star",
-    "moe.star",
-    "attn.star",
-    "ssm.star",
+    "norm.poem",
+    "elemwise.poem",
+    "hc.poem",
+    "linear.poem",
+    "moe.poem",
+    "attn.poem",
+    "ssm.poem",
 ];
 
-const BACKENDS: &[&str] = &["cuda", "rocm", "metal", "gpu", "xla"];
+const BACKENDS: &[&str] = &["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
+
+const SOURCE_EXTS: &[&str] = &["cu", "cuh", "hip", "h", "metal", "slang", "wgsl", "csl"];
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            walk_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
 
 fn collect_libs(models_lib_dir: &Path) -> Vec<(String, String)> {
     let mut libs = Vec::new();
@@ -66,7 +83,7 @@ fn main() {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    // 1. Evaluate all shared `kernels/patterns/*.star` files.
+    // 1. Evaluate all shared `kernels/patterns/*.poem` files.
     let mut patterns: Vec<PatternSpec> = Vec::new();
     for file in PATTERN_FILES {
         let path = patterns_dir.join(file);
@@ -78,8 +95,7 @@ fn main() {
         patterns.append(&mut evaluated);
     }
 
-    // Verify no duplicate `(symbol, form)` entries across pattern files.
-    let mut seen_pats = std::collections::BTreeSet::new();
+    let mut seen_pats = BTreeSet::new();
     for p in &patterns {
         assert!(
             seen_pats.insert((p.symbol.as_str(), p.form.as_str())),
@@ -89,43 +105,80 @@ fn main() {
         );
     }
 
-    // 2. Evaluate all backend `kernels/<backend>/optim.star` files.
+    // 2. Evaluate all backend `kernels/<backend>/**/*.poem` manifests and collect
+    //    embedded kernel source assets (`.cu`, `.hip`, `.metal`, `.slang`, `.csl`).
     let mut backend_specs: BTreeMap<&str, Vec<KernelSpec>> = BTreeMap::new();
+    let mut embedded_sources: Vec<(String, PathBuf)> = Vec::new();
     for &target in BACKENDS {
-        let path = kernels_dir.join(target).join("optim.star");
-        println!("cargo:rerun-if-changed={}", path.display());
-        let src = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let specs = poem::star::pattern::eval_optim_source(&format!("{target}/optim.star"), &src)
-            .unwrap_or_else(|e| panic!("failed to evaluate {}: {e}", path.display()));
-        for s in &specs {
-            assert!(
-                seen_pats.contains(&(s.symbol.as_str(), s.form.as_str()))
-                    || seen_pats.contains(&(s.symbol.as_str(), "")),
-                "{target}/optim.star references unknown pattern ({:?}, {:?})",
-                s.symbol,
-                s.form
-            );
+        let target_dir = kernels_dir.join(target);
+        println!("cargo:rerun-if-changed={}", target_dir.display());
+        let mut all_files = Vec::new();
+        walk_files(&target_dir, &mut all_files);
+
+        let mut specs_for_target: Vec<KernelSpec> = Vec::new();
+        let mut spec_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
+
+        for path in all_files {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let rel = path
+                .strip_prefix(&kernels_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext == "poem" {
+                let src = fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                let evaluated = poem::star::pattern::eval_manifest_source(&rel, &src, &lib_refs)
+                    .unwrap_or_else(|e| panic!("failed to evaluate {rel}: {e}"));
+                for s in evaluated {
+                    if s.symbol.starts_with("fused.") {
+                        assert!(
+                            seen_pats.contains(&(s.symbol.as_str(), s.form.as_str()))
+                                || seen_pats.contains(&(s.symbol.as_str(), "")),
+                            "{rel} references unknown pattern ({:?}, {:?})",
+                            s.symbol,
+                            s.form
+                        );
+                    }
+                    let key = (s.symbol.clone(), s.form.clone());
+                    if let Some(&idx) = spec_idx.get(&key) {
+                        specs_for_target[idx] = s;
+                    } else {
+                        spec_idx.insert(key, specs_for_target.len());
+                        specs_for_target.push(s);
+                    }
+                }
+            } else if SOURCE_EXTS.contains(&ext) {
+                embedded_sources.push((rel, path));
+            }
         }
-        backend_specs.insert(target, specs);
+        backend_specs.insert(target, specs_for_target);
     }
 
-    // 3. Emit pre-compiled static tables into `OUT_DIR` (embedded via `include_bytes!`).
-    //    MessagePack (`to_vec_named`) preserves exact IEEE-754 f32 NaN sentinel
-    //    payloads (`Attr::F32_BASE`, `Attr::ANY_F32`) and `skip_serializing_if`.
+    // 3. Emit pre-compiled static tables into `OUT_DIR`.
     let pat_bytes = rmp_serde::to_vec_named(&patterns).expect("encode builtin patterns");
     fs::write(out_dir.join("builtin_patterns.bin"), &pat_bytes)
         .expect("write builtin_patterns.bin");
 
     let mut generated = String::from(
-        "// Auto-generated by crates/poem-compiler/build.rs from kernels/**/*.star.\n\
+        "// Auto-generated by crates/poem-compiler/build.rs from kernels/**/*.poem.\n\
          // Do not edit by hand.\n\n\
          pub(crate) const BUILTIN_PATTERNS_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/builtin_patterns.bin\"));\n\n",
     );
 
-    generated.push_str("#[cfg(not(target_arch = \"wasm32\"))]\npub(crate) const BUILTIN_MODEL_LIBS: &[(&str, &str)] = &[\n");
+    generated.push_str(
+        "#[cfg(not(target_arch = \"wasm32\"))]\npub(crate) const BUILTIN_MODEL_LIBS: &[(&str, &str)] = &[\n",
+    );
     for (name, src) in &libs_owned {
         generated.push_str(&format!("    ({name:?}, {src:?}),\n"));
+    }
+    generated.push_str("];\n\n");
+
+    generated.push_str("pub(crate) const BUILTIN_KERNEL_SOURCES: &[(&str, &str)] = &[\n");
+    for (rel, path) in &embedded_sources {
+        let abs = path.to_string_lossy();
+        generated.push_str(&format!("    ({rel:?}, include_str!({abs:?})),\n"));
     }
     generated.push_str("];\n\n");
 
@@ -139,6 +192,5 @@ fn main() {
         ));
     }
 
-    fs::write(out_dir.join("builtin_kernels.rs"), generated)
-        .expect("write builtin_kernels.rs");
+    fs::write(out_dir.join("builtin_kernels.rs"), generated).expect("write builtin_kernels.rs");
 }

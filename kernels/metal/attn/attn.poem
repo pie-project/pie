@@ -1,0 +1,30 @@
+# Metal Attention Kernel Manifest (`kernels/metal/attn/attn.poem`).
+# Uses `load()`-time `configure(call, dev)` to compute `MTLFunctionConstantValues`
+# (`constants`) and multi-slot `threadgroup_mem` (`v6 §4.3`).
+
+def _metal_paged_sdpa(call, dev):
+    hd = call.attr("head_dim", 128)
+    qh = call.attr("q_heads", 32)
+    kvh = call.attr("kv_heads", 8)
+    if hd <= 0 or qh % kvh != 0:
+        return None
+    gqa = qh // kvh
+    causal = call.attr("causal", True)
+    return launch(
+        source = "sdpa_paged_mma.metal",
+        entry = "sdpa_paged_bf16",
+        constants = {0: hd, 1: gqa, 2: causal},
+        threadgroup_mem = [hd * 64 * 2, 128 * 4],
+        grid = [call.bucket_rows, kvh, 1],
+        block = [128, 1, 1],
+        args = [IN("q"), KV_PAGES("kv"), SEQ_KV_META, OUT("out"), ATTR("sm_scale"), WINDOW],
+    )
+
+kernel(
+    "attn.paged",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_paged_sdpa),
+    ],
+)

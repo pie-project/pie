@@ -1,4 +1,4 @@
-# CUDA backend optimization manifest (`kernels/cuda/optim.star`).
+# CUDA backend optimization manifest (`kernels/cuda/cuda.poem`).
 # Compiled at `cargo build` time by `crates/poem-compiler/build.rs` into static
 # Rust `KernelSpec` tables (`OUT_DIR/builtin_kernels.rs`) — zero `.piepack`.
 
@@ -98,7 +98,6 @@ for sym, inplace in [
     ("fused.rmsnorm_gated", None),
     ("fused.norm_gate", None),
     ("fused.res_blend", None),
-    ("fused.rmsnorm", None),
 ]:
     optim(
         symbol = sym,

@@ -16,9 +16,11 @@ use poem_ir::{Attn, IndexScore, RouteScore, Turn};
 #[cfg(feature = "rocm")]
 use poem_ir::Ssm;
 use poem_ir::{
-    ActQuant, Binding, BoundCall, Cover, Elemwise, GateActivation, GluAct, Linear, Node, NormAxis,
-    NormWeight, Operation, Trace, ValueId,
+    ActQuant, Binding, BoundCall, Cover, Elemwise, GateActivation, GluAct, Linear, Node, Operation,
+    Trace, ValueId,
 };
+#[cfg(not(feature = "rocm"))]
+use poem_ir::{NormAxis, NormWeight};
 
 #[cfg(not(feature = "rocm"))]
 use super::custom::{
@@ -2024,33 +2026,8 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
-            "fused.rmsnorm" => {
-                let weight = match (call.opt_in(1), call.attr(0).as_bool()) {
-                    (None, _) => NormWeight::None,
-                    (Some(w), false) => NormWeight::Scale(w),
-                    (Some(w), true) => NormWeight::PlusOne(w),
-                };
-                let axis = match (call.attr(2).as_str(), call.attr(3).as_opt_u32()) {
-                    ("row", _) => NormAxis::Row,
-                    ("per_head", Some(d)) => NormAxis::Head(d),
-                    ("grouped", Some(d)) => NormAxis::Group(d),
-                    _ => return Ok(false),
-                };
-                let m = poem_ir::RmsnormMatch {
-                    x: call.req_in(0),
-                    weight,
-                    axis,
-                    eps: call.attr(1).as_f32(),
-                    y: call.req_out(0),
-                };
-                if self.lane_shaped(m.y) {
-                    self.unseated(|| self.rmsnorm_op(&m))
-                } else {
-                    self.rmsnorm_op(&m)
-                }
-                .map_err(crate::error::kernel)?;
-                return Ok(true);
-            }
+            // `fused.rmsnorm` is served exclusively by `kernels/cuda/elemwise/{elemwise.poem,norm.cu}`
+            // via Tier-1 `PoemConfigure` + NVRTC JIT (Phase K1).
             "fused.norm_gate" => {
                 let next = match (call.opt_in(4), call.attr(2).as_opt_f32(), call.opt_out(1)) {
                     (Some(weight), Some(eps), Some(y)) => Some(poem_ir::NormGateNext {

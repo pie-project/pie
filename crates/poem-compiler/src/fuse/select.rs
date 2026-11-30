@@ -613,7 +613,7 @@ optim(
 )
 "#;
         let patterns = poem::star::pattern::eval_pattern_source(
-            "norm.star",
+            "norm.poem",
             pat_src,
             &[
                 ("//lib/elemwise.poem", elemwise_lib),
@@ -621,7 +621,7 @@ optim(
             ],
         )
         .expect("eval patterns");
-        let specs = poem::star::pattern::eval_optim_source("optim.star", optim_src)
+        let specs = poem::star::pattern::eval_optim_source("optim.poem", optim_src)
             .expect("eval optim");
         let catalog = CompiledCatalog::compile(patterns, specs);
 

@@ -1,11 +1,12 @@
-//! Declarative kernel pattern & backend optimization specifications (N6.0).
+//! Declarative kernel pattern & backend optimization specifications (v6).
 //!
-//! Replaces `.piepack` binary serialization with static Rust `PatternSpec` and
-//! `KernelSpec` tables generated at compile time by `build.rs` from
-//! `kernels/patterns/*.star` and `kernels/<backend>/optim.star`, overlaid at
-//! startup with user drop-ins under `$PIE_HOME/kernels/`.
-//!
-//! Zero Starlark runtime dependency in `poem-ir` (100% `wasm32`-clean).
+//! Built-in `kernels/patterns/*.poem` and `kernels/<backend>/<domain>/<domain>.poem`
+//! are compiled at `cargo build` time into static Rust `PatternSpec` and
+//! `KernelSpec` tables — zero `.piepack`, zero `.star`, zero `DimExpr` AST, and
+//! zero Starlark runtime dependency on `wasm32`. On native targets,
+//! `configure(call, dev)` runs at model `load()` time to compute concrete
+//! template entry names, launch geometry, shared memory, Metal function
+//! constants, and `step_prepare` plans.
 
 use serde::{Deserialize, Serialize};
 
@@ -145,52 +146,59 @@ impl ScratchSpec {
     }
 }
 
-/// Declarative grid/block dimension expression for Layer-1 [`GenericLaunchSpec`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DimExpr {
-    Const(u32),
-    /// `ceil_div(live_rows, div)`
-    LiveRowsCeilDiv(u32),
-    /// `ceil_div(bucket_rows, div)`
-    BucketRowsCeilDiv(u32),
-    /// `ceil_div(cols(slot), div)`
-    ColsCeilDiv { slot: String, div: u32 },
-    /// `ceil_div(attr(name), div)`
-    AttrCeilDiv { name: String, div: u32 },
-    /// `sm_count * mult`
-    SmCountMul(u32),
+/// Metal `[[function_constant(n)]]` specialization constant value produced by
+/// `configure(call, dev)` at model `load()` time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ConstantValue {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    U64(u64),
 }
 
-impl DimExpr {
-    /// Returns `true` if evaluating this dimension depends on host `live_rows`.
-    #[must_use]
-    pub const fn uses_live_rows(&self) -> bool {
-        matches!(self, Self::LiveRowsCeilDiv(_))
-    }
+/// Declarative variant filter value in `when = {...}` guards inside
+/// `kernels/<backend>/<domain>/<domain>.poem`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WhenValue {
+    Dtype(Dtype),
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Str(String),
 }
 
-/// Declarative kernel argument expression for Layer-1 [`GenericLaunchSpec`].
+/// Declarative kernel argument expression for Tier-1 [`LaunchPass`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LaunchArg {
-    /// Read-only device pointer to canonical input slot (`ins[slot]`).
+    /// Read-only device pointer to canonical input slot (`IN(slot)`).
     InPtr { slot: String, offset_by_window: bool },
-    /// Writable device pointer to canonical output slot (`outs[slot]`).
+    /// Read-only auxiliary device pointer to a multi-plane input slot (`IN_AUX(slot)` — e.g. quant scales).
+    InAuxPtr { slot: String, index: u8 },
+    /// Writable device pointer to canonical output slot (`OUT(slot)`).
     OutPtr { slot: String, offset_by_window: bool },
+    /// Paged KV cache plane pointer (`KV_PAGES(slot)` — plane 0 = K, plane 1 = V).
+    KvPages { slot: String, plane: u8 },
+    /// Unified per-step sequence KV metadata buffer (`SEQ_KV_META`).
+    SeqKvMeta,
+    /// Shared per-step device plan slab populated once per step by `step_prepare` (`STEP_PLAN`).
+    StepPlan,
     /// Host-side live row count (`u32`), patched in CUDA Graphs via `cuGraphExecKernelNodeSetParams`.
     LiveRows,
     /// Captured bucket row ceiling (`u32`).
     BucketRows,
-    /// Device pointer to runtime-updated `{ offset, live }` window struct.
+    /// Device pointer to runtime-updated `{ live_rows, row_offset, lanes, lane_offset }` window struct (`WINDOW`).
     DeviceWindowPtr,
-    /// Bound scalar attribute (`attrs[name]`).
+    /// Bound scalar attribute (`ATTR(name)`).
     Attr { name: String },
-    /// Column width (`u32`) of bound tensor slot.
+    /// Column width (`u32`) of bound tensor slot (`COLS(slot)`).
     Cols { slot: String },
-    /// Row stride in elements (`u32`) of bound tensor slot.
+    /// Row stride in elements (`u32`) of bound tensor slot (`STRIDE(slot)`).
     Stride { slot: String },
-    /// Ephemeral Arena scratch pointer for this cover.
+    /// Ephemeral Arena scratch pointer for this cover (`SCRATCH`).
     ScratchPtr,
-    /// Persistent zeroed slab pointer for this cover.
+    /// Persistent zeroed slab pointer for this cover (`ZEROED_SCRATCH`).
     ZeroedScratchPtr,
     /// Null device pointer (`0u64`).
     NullPtr,
@@ -221,29 +229,137 @@ impl LaunchArg {
     }
 }
 
-/// One kernel launch pass inside a Layer-1 [`GenericLaunchSpec`].
+/// One concrete kernel launch pass produced by `configure(call, dev)` at `load()`
+/// time (or AOT-materialized for `wasm32`). All dimensions, shared memory sizes,
+/// Metal function constants, and template entry symbols are concrete values —
+/// zero `DimExpr` AST.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchPass {
-    pub entry: String,
-    pub grid: [DimExpr; 3],
-    pub block: [DimExpr; 3],
+    /// Kernel source file (`.cu`/`.hip`/`.metal`/`.slang`/`.csl`) or prebuilt
+    /// binary path relative to the enclosing `.poem` manifest.
     #[serde(default)]
-    pub max_dynamic_smem: u32,
+    pub source: String,
+    /// Entry symbol name or C++ template instantiation (e.g. `"w8a16_wgmma_bf16<64, 128>"`).
+    pub entry: String,
+    /// Concrete launch grid `[gx, gy, gz]`.
+    pub grid: [u32; 3],
+    /// Concrete threadblock/workgroup size `[bx, by, bz]`.
+    pub block: [u32; 3],
+    /// Dynamic shared memory bytes (`smem`).
     #[serde(default)]
     pub shared_mem_bytes: u32,
+    /// Maximum opt-in dynamic shared memory bytes (`cuFuncSetAttribute`).
+    #[serde(default)]
+    pub max_dynamic_smem: u32,
+    /// Whether NVRTC should compile with the architecture-accelerated `a` suffix
+    /// (`sm_90a`, `sm_100a`, ...) for generation-specific instructions (`wgmma`, `tcgen05`).
+    #[serde(default)]
+    pub arch_accelerated: bool,
+    /// Metal `[[function_constant(n)]]` specialization dictionary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<(u32, ConstantValue)>,
+    /// Metal multi-slot `[[threadgroup(i)]]` memory byte sizes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threadgroup_mem: Vec<u32>,
+    /// Ordered kernel parameter bindings.
     #[serde(default)]
     pub args: Vec<LaunchArg>,
+}
+
+/// Engine-native vendor BLAS GEMM pass (`blas_gemm(...)`) composable inside
+/// Tier-1 multi-pass plans alongside custom `launch(...)` passes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlasGemmPass {
+    pub a: String,
+    pub b: String,
+    pub out: String,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    #[serde(default = "default_one_f32")]
+    pub alpha: f32,
+    #[serde(default)]
+    pub beta: f32,
+}
+
+const fn default_one_f32() -> f32 {
+    1.0
+}
+
+/// One step-shared device planner pass (`step_prepare = launch(key = ..., ...)`).
+///
+/// Executed strictly **once per step** per unique `key` immediately after the
+/// engine uploads `SeqKvMetaBuf`, populating the shared `STEP_PLAN` device slab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPrepareSpec {
+    pub key: String,
+    pub plan_bytes: u64,
+    pub pass: LaunchPass,
+}
+
+/// One pass operation in a concrete Tier-1 launch plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PassOp {
+    Launch(LaunchPass),
+    BlasGemm(BlasGemmPass),
+}
+
+/// Fully concrete Tier-1 launch plan returned by `configure(call, dev)` at
+/// model `load()` time (or AOT-materialized for `wasm32`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConcreteLaunchPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_prepare: Option<StepPrepareSpec>,
+    #[serde(default)]
+    pub passes: Vec<PassOp>,
+    #[serde(default)]
+    pub scratch_bytes: u64,
+    #[serde(default)]
+    pub zeroed_bytes: u64,
+}
+
+/// One `(when, configure)` variant declared inside a `<domain>.poem` `kernel(...)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigureVariant {
+    #[serde(default)]
+    pub when: Vec<(String, WhenValue)>,
+    /// Function name inside `manifest_source` evaluated as `configure(call, dev)`.
+    pub configure_fn: String,
+}
+
+/// Load-time `.poem` functional launch specification (`v6 §2.1`).
+///
+/// At model `load()` time, the engine invokes the first matching variant's
+/// `configure(call, dev)` function to compute concrete entry symbols, grids,
+/// shared memory, Metal function constants, and `step_prepare` plans. Returning
+/// `None` cleanly declines at load time and descends the laminar cover tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoemConfigureSpec {
+    /// Logical manifest path (e.g. `"cuda/elemwise/elemwise.poem"`).
+    pub manifest_path: String,
+    /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `$PIE_HOME/kernels/`).
+    pub manifest_source: String,
+    /// Relative directory inside `kernels/` (e.g. `"cuda/elemwise"`) for resolving `source = "norm.cu"`.
+    pub base_dir: String,
+    /// Ordered `(when, configure)` variants tried at `load()` time.
+    pub variants: Vec<ConfigureVariant>,
+    /// Transitional flag allowing fallback to engine built-in during Phases K1–K2 (removed in K3).
+    #[serde(default)]
+    pub builtin_fallback: bool,
 }
 
 /// Layer-1 declarative compiled-binary launch specification (`.cubin`/`.ptx`/
 /// `.fatbin`/`.hsaco`/`.metallib`/`.spv`/`.wgsl`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenericLaunchSpec {
-    /// Path to compiled binary (relative to `optim.star` or resolved absolute path).
+    /// Path to compiled binary or source (relative to `.poem` manifest or absolute path).
     pub binary: String,
     /// Embedded binary bytes populated by `$PIE_HOME/kernels/` overlay or `build.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub binary_bytes: Vec<u8>,
+    /// Optional per-step deduplicated device planner pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_prepare: Option<StepPrepareSpec>,
     /// One or more sequential kernel launch passes executed on the borrowed stream.
     pub passes: Vec<LaunchPass>,
     /// Scratch requirements for this launch sequence.
@@ -273,20 +389,24 @@ pub struct BucketArm {
 /// Backend realization payload attached to a [`KernelSpec`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum KernelImpl {
-    /// Engine built-in kernel dispatched by symbol.
+    /// Engine built-in kernel dispatched by symbol (transitional; removed in Phase K3).
     #[default]
     Builtin,
-    /// Layer-1 CUDA `.cubin`/`.ptx`/`.fatbin` launch (`cuModuleLoadData` + `cuLaunchKernelEx`).
+    /// Tier-1 `.poem` `load()`-time functional launch specification (`configure(call, dev)`).
+    PoemConfigure(PoemConfigureSpec),
+    /// Concrete materialized Tier-1 launch plan (AOT `wasm32` or direct launch).
+    Launch(ConcreteLaunchPlan),
+    /// Layer-1 CUDA `.cubin`/`.ptx`/`.fatbin`/`.cu` launch.
     CudaLaunch(GenericLaunchSpec),
-    /// Layer-1 ROCm `.hsaco` launch.
+    /// Layer-1 ROCm `.hsaco`/`.hip` launch.
     RocmLaunch(GenericLaunchSpec),
-    /// Layer-1 Metal `.metallib` launch.
+    /// Layer-1 Metal `.metallib`/`.metal` launch.
     MetalLaunch(GenericLaunchSpec),
     /// Layer-1 Vulkan/WebGPU `.spv`/`.wgsl` launch.
     GpuLaunch(GenericLaunchSpec),
     /// Layer-1 TPU Mosaic `.mosaic.mlir` `@tpu_custom_call`.
     MosaicCall(MosaicSpec),
-    /// Layer-2 stateful C-ABI `PieKernelVtable` `.so`/`.dylib` or static `rlib` pack.
+    /// Tier-2 stateful C-ABI `PieKernelVtable` `.so`/`.dylib` escape hatch.
     SoPlugin {
         library: String,
         entry: String,
@@ -316,8 +436,18 @@ impl KernelImpl {
             | Self::RocmLaunch(g)
             | Self::MetalLaunch(g)
             | Self::GpuLaunch(g) => g.scratch.clone(),
+            Self::Launch(plan) => ScratchSpec {
+                ephemeral_bytes: plan.scratch_bytes,
+                zeroed_bytes: plan.zeroed_bytes,
+                step_plan_device_bytes: plan.step_prepare.as_ref().map_or(0, |s| s.plan_bytes),
+                shared_plan_key: plan.step_prepare.as_ref().map(|s| s.key.clone()),
+                ..ScratchSpec::default()
+            },
             Self::SoPlugin { scratch, .. } => scratch.clone(),
-            Self::Builtin | Self::MosaicCall(_) | Self::ByBucketRows(_) => ScratchSpec::default(),
+            Self::Builtin
+            | Self::PoemConfigure(_)
+            | Self::MosaicCall(_)
+            | Self::ByBucketRows(_) => ScratchSpec::default(),
         }
     }
 
@@ -331,6 +461,14 @@ impl KernelImpl {
                 if let Some(k) = g.scratch.shared_plan_key.as_deref() {
                     out.push(k);
                 }
+                if let Some(sp) = g.step_prepare.as_ref() {
+                    out.push(sp.key.as_str());
+                }
+            }
+            Self::Launch(plan) => {
+                if let Some(sp) = plan.step_prepare.as_ref() {
+                    out.push(sp.key.as_str());
+                }
             }
             Self::SoPlugin { scratch, .. } => {
                 if let Some(k) = scratch.shared_plan_key.as_deref() {
@@ -342,7 +480,7 @@ impl KernelImpl {
                     arm.impl_.collect_shared_plan_keys(out);
                 }
             }
-            Self::Builtin | Self::MosaicCall(_) => {}
+            Self::Builtin | Self::PoemConfigure(_) | Self::MosaicCall(_) => {}
         }
     }
 }

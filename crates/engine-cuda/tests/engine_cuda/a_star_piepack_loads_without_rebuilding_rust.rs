@@ -136,11 +136,11 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
     std::fs::create_dir_all(kernels_dir.join("patterns")).expect("mkdir patterns");
     std::fs::create_dir_all(kernels_dir.join("cuda")).expect("mkdir cuda");
     std::fs::write(
-        kernels_dir.join("patterns/custom_res_norm.star"),
+        kernels_dir.join("patterns/custom_res_norm.poem"),
         USER_PATTERN_STAR,
     )
-    .expect("write pattern star");
-    std::fs::write(kernels_dir.join("cuda/optim.star"), USER_OPTIM_STAR).expect("write optim star");
+    .expect("write pattern poem");
+    std::fs::write(kernels_dir.join("cuda/optim.poem"), USER_OPTIM_STAR).expect("write optim poem");
 
     // 1. Overlay user `.star` drop-ins onto the built-in static catalog (zero Rust rebuild).
     let mut patterns = poem_compiler::kernels::builtin_patterns().to_vec();

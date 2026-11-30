@@ -1,4 +1,4 @@
-# Metal backend optimization manifest (`kernels/metal/optim.star`).
+# Metal backend optimization manifest (`kernels/metal/metal.poem`).
 
 TARGET = "metal"
 

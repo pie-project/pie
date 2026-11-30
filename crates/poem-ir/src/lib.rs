@@ -28,9 +28,10 @@ pub use fact::{
 };
 pub use guard::Guard;
 pub use kernel::{
-    BucketArm, DimExpr, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
-    LaunchPass, MosaicSpec, PatternAlt, PatternSpec, PlanDigest, ScratchSpec, TensorReq,
-    plan_consensus_digest,
+    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureVariant, ConstantValue,
+    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MosaicSpec,
+    PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, StepPrepareSpec,
+    TensorReq, WhenValue, plan_consensus_digest,
 };
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,

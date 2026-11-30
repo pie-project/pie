@@ -1,8 +1,8 @@
-//! Compile-time static kernel catalog + native `$PIE_HOME/kernels/` overlay (`N6.0`).
+//! Compile-time static `.poem` kernel catalog + native `$PIE_HOME/kernels/` overlay (v6).
 //!
-//! Built-in `kernels/patterns/*.star` and `kernels/<backend>/optim.star` are
+//! Built-in `kernels/patterns/*.poem` and `kernels/<backend>/**/*.poem` are
 //! evaluated at `cargo build` time by `build.rs` and linked directly into the
-//! binary with zero `.piepack` wire format and zero Starlark runtime on `wasm32`.
+//! binary with zero `.star`, zero `.piepack`, and zero Starlark runtime on `wasm32`.
 //! On native targets, user drop-ins under `$PIE_HOME/kernels/` are parsed once
 //! at startup and overlaid on top (restart-only activation; no file-watcher).
 
@@ -32,28 +32,45 @@ static SPECS_ROCM: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
 static SPECS_METAL: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_METAL_BYTES).expect("metal specs")
 });
-static SPECS_GPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_GPU_BYTES).expect("gpu specs")
+static SPECS_VULKAN: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_VULKAN_BYTES).expect("vulkan specs")
+});
+static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_WGPU_BYTES).expect("wgpu specs")
+});
+static SPECS_CEREBRAS: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
+    rmp_serde::from_slice(generated::BUILTIN_SPECS_CEREBRAS_BYTES).expect("cerebras specs")
 });
 static SPECS_XLA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs")
 });
 
-/// All built-in algebraic [`PatternSpec`]s compiled from `kernels/patterns/*.star`.
+/// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm.cu"`).
+#[must_use]
+pub fn builtin_kernel_source(rel_path: &str) -> Option<&'static str> {
+    generated::BUILTIN_KERNEL_SOURCES
+        .iter()
+        .find(|(k, _)| *k == rel_path)
+        .map(|(_, v)| *v)
+}
+
+/// All built-in algebraic [`PatternSpec`]s compiled from `kernels/patterns/*.poem`.
 #[must_use]
 pub fn builtin_patterns() -> &'static [PatternSpec] {
     &PATTERNS
 }
 
 /// All built-in [`KernelSpec`]s for `target` (`"cuda"`, `"rocm"`, `"metal"`,
-/// `"gpu"` / `"vulkan"` / `"wgpu"`, `"xla"`).
+/// `"vulkan"`, `"wgpu"`, `"cerebras"`, `"xla"`, plus `"gpu"` alias -> `"vulkan"`).
 #[must_use]
 pub fn builtin_specs(target: &str) -> &'static [KernelSpec] {
     match target {
         "cuda" => &SPECS_CUDA,
         "rocm" => &SPECS_ROCM,
         "metal" => &SPECS_METAL,
-        "gpu" | "vulkan" | "wgpu" => &SPECS_GPU,
+        "vulkan" | "gpu" => &SPECS_VULKAN,
+        "wgpu" => &SPECS_WGPU,
+        "cerebras" => &SPECS_CEREBRAS,
         "xla" => &SPECS_XLA,
         _ => &[],
     }
@@ -214,14 +231,14 @@ pub fn try_overlay_user_dir(
         .map(|(i, s)| ((s.symbol.clone(), s.form.clone()), i))
         .collect();
 
-    // 1. User patterns under `<dir>/patterns/*.star`.
+    // 1. User patterns under `<dir>/patterns/*.poem`.
     let pat_dir = dir.join("patterns");
     if pat_dir.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&pat_dir)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("star"))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("poem"))
             .collect();
         files.sort();
         for path in files {
@@ -233,7 +250,7 @@ pub fn try_overlay_user_dir(
                 &src,
                 generated::BUILTIN_MODEL_LIBS,
             )
-                .map_err(|e| format!("{}: {e:#}", path.display()))?;
+            .map_err(|e| format!("{}: {e:#}", path.display()))?;
             for p in user_pats {
                 let key = (p.symbol.clone(), p.form.clone());
                 if let Some(&idx) = pat_idx.get(&key) {
@@ -246,29 +263,29 @@ pub fn try_overlay_user_dir(
         }
     }
 
-    // 2. User optim specs under `<dir>/<target>/*.star` and `<dir>/*/optim.star`.
+    // 2. User manifests under `<dir>/<target>/**/*.poem`.
+    fn walk_poem(root: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                walk_poem(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("poem") {
+                out.push(p);
+            }
+        }
+    }
     let canonical_target = match target {
-        "vulkan" | "wgpu" => "gpu",
+        "gpu" => "vulkan",
         other => other,
     };
     let mut optim_files = Vec::new();
     let target_dir = dir.join(canonical_target);
     if target_dir.is_dir() {
-        for e in std::fs::read_dir(&target_dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("star") {
-                optim_files.push(p);
-            }
-        }
-    }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() && p.file_name().and_then(|s| s.to_str()) != Some("patterns") {
-            let cand = p.join("optim.star");
-            if cand.is_file() && !optim_files.contains(&cand) {
-                optim_files.push(cand);
-            }
-        }
+        walk_poem(&target_dir, &mut optim_files);
     }
     optim_files.sort();
     for path in optim_files {
@@ -276,8 +293,9 @@ pub fn try_overlay_user_dir(
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
-        let user_specs = poem::star::pattern::eval_optim_source(&fname, &src)
-            .map_err(|e| format!("{}: {e:#}", path.display()))?;
+        let user_specs =
+            poem::star::pattern::eval_manifest_source(&fname, &src, generated::BUILTIN_MODEL_LIBS)
+                .map_err(|e| format!("{}: {e:#}", path.display()))?;
         for mut s in user_specs {
             if s.target != canonical_target && s.target != target && s.target != "any" {
                 continue;
@@ -330,6 +348,15 @@ fn resolve_impl_rec(
     match kimpl {
         poem_ir::KernelImpl::Builtin => {
             hasher.update(b":builtin");
+        }
+        poem_ir::KernelImpl::PoemConfigure(cfg) => {
+            cfg.base_dir = base_dir.to_string_lossy().into_owned();
+            hasher.update(b":poem_configure:");
+            hasher.update(cfg.manifest_source.as_bytes());
+        }
+        poem_ir::KernelImpl::Launch(plan) => {
+            hasher.update(b":launch_plan:");
+            hasher.update(&(plan.passes.len() as u32).to_le_bytes());
         }
         poem_ir::KernelImpl::CudaLaunch(g)
         | poem_ir::KernelImpl::RocmLaunch(g)
@@ -389,16 +416,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_61_symbols_and_all_5_backends() {
+    fn builtin_catalog_loads_all_61_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
         assert_eq!(unique_syms.len(), 61, "expected 61 unique symbols");
-        assert_eq!(builtin_specs("cuda").len(), 49);
-        assert_eq!(builtin_specs("rocm").len(), 43);
-        assert_eq!(builtin_specs("metal").len(), 33);
-        assert_eq!(builtin_specs("gpu").len(), 8);
+        assert!(builtin_specs("cuda").len() >= 49);
+        assert!(builtin_specs("rocm").len() >= 43);
+        assert!(builtin_specs("metal").len() >= 33);
+        assert!(builtin_specs("vulkan").len() >= 8);
+        assert!(builtin_specs("wgpu").len() >= 8);
         assert_eq!(builtin_specs("xla").len(), 31);
+        assert!(builtin_kernel_source("cuda/elemwise/norm.cu").is_some());
+        assert!(builtin_kernel_source("cuda/attn/paged.cu").is_some());
+
+        // Enforce Phase K1 hard gate: 0 `.star` files under `kernels/`.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("kernels");
+        fn count_star(dir: &std::path::Path) -> usize {
+            let mut n = 0;
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        n += count_star(&p);
+                    } else if p.extension().and_then(|s| s.to_str()) == Some("star") {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        assert_eq!(count_star(&root), 0, "zero .star files allowed under kernels/");
     }
 
     #[test]

@@ -29,11 +29,11 @@ use pie_kernel_abi::{
 };
 use poem_exec::KernelError;
 use poem_ir::{
-    Binding, BoundAttr, BoundCall, CoverId, Dtype, ExecCapability, GenericLaunchSpec, KernelImpl,
-    KernelSpec, PatternSpec, Realization, Trace,
+    Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, CoverId, Dtype, ExecCapability,
+    GenericLaunchSpec, KernelImpl, KernelSpec, PatternSpec, PoemConfigureSpec, Realization, Trace,
 };
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-use poem_ir::{DimExpr, LaunchArg, ValueId};
+use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
 /// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
 fn blas_handle(ctx: &kernels_cuda::Ctx, op: &'static str) -> *mut c_void {
@@ -52,12 +52,17 @@ use crate::device::alloc::{Buffer, Pinned};
 use crate::error::{Fault, Result};
 use crate::run::Run;
 
-/// Static device metadata copied once at `load()` into [`PieBackendHandles`].
+/// Static device metadata copied once at `load()` into [`PieBackendHandles`]
+/// and `DevSnapshot` for `configure(call, dev)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeviceMeta {
     pub ordinal: i32,
     pub sm_count: u32,
     pub sm_arch: u32,
+    pub sm_major: u32,
+    pub sm_minor: u32,
+    pub max_smem: u32,
+    pub max_smem_optin: u32,
 }
 
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
@@ -115,14 +120,20 @@ impl Drop for PlanState {
     }
 }
 
-/// Runtime container of all loaded Layer-1 binaries and Layer-2 `.so`/static
-/// plugins for one loaded [`crate::serve::Shell`].
+/// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
+/// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
 pub struct LoadedPacks {
     specs: Vec<KernelSpec>,
     slots: HashMap<String, SlotNames>,
     registry: PluginRegistry,
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     modules: HashMap<String, LoadedModule>,
+    /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows)`.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    configured_plans: std::sync::Mutex<HashMap<(u32, u32), Option<ConcreteLaunchPlan>>>,
+    /// Step-prepare keys already launched during the current step (cleared at `prepare_step`).
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    prepared_step_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
     zeroed_slabs: HashMap<usize, Buffer>,
     /// Deduplicated per-step host/device plan slabs keyed by `shared_plan_key`.
@@ -147,6 +158,10 @@ impl Default for LoadedPacks {
             registry: PluginRegistry::new(),
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
             modules: HashMap::new(),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            configured_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
@@ -156,10 +171,11 @@ impl Default for LoadedPacks {
 }
 
 impl LoadedPacks {
-    /// Loads every Layer-1 binary and Layer-2 `.so` plugin referenced by
-    /// `trace.covers` once at `load()`, allocates all persistent `ZeroedSlab`
-    /// and deduplicated `shared_plan_key` step-plan buffers, runs Phase-1
-    /// `plan()` and the `cudaStreamCaptureModeGlobal` capture-policing gate!
+    /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
+    /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
+    /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
+    /// step-plan buffers, runs Phase-1 `plan()` and the
+    /// `cudaStreamCaptureModeGlobal` capture-policing gate!
     pub fn load(
         device: &Context,
         trace: &Trace,
@@ -167,11 +183,17 @@ impl LoadedPacks {
         specs: &[KernelSpec],
     ) -> Result<Self> {
         let (cc_major, cc_minor) = device.capability();
+        let dev_props = device.device();
+        let sm_major = u32::try_from(cc_major).unwrap_or(0);
+        let sm_minor = u32::try_from(cc_minor).unwrap_or(0);
         let meta = DeviceMeta {
             ordinal: device.ordinal(),
-            sm_count: device.device().num_sm,
-            sm_arch: u32::try_from(cc_major).unwrap_or(0) * 10
-                + u32::try_from(cc_minor).unwrap_or(0),
+            sm_count: dev_props.num_sm,
+            sm_arch: sm_major * 10 + sm_minor,
+            sm_major,
+            sm_minor,
+            max_smem: dev_props.max_smem_per_sm,
+            max_smem_optin: dev_props.max_smem_per_block_optin,
         };
         let mut packs = Self {
             specs: specs.to_vec(),
@@ -179,6 +201,10 @@ impl LoadedPacks {
             registry: PluginRegistry::new(),
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
             modules: HashMap::new(),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            configured_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
@@ -220,7 +246,8 @@ impl LoadedPacks {
             packs.prepare_impl_at_load(spec_idx, spec, &spec.impl_)?;
         }
 
-        // Phase-1 `plan()` + Capture-Policing Gate for every cover backed by a Layer-2 `.so` plugin.
+        // Phase-1 `plan()` + Capture-Policing Gate for Layer-2 `.so` plugins,
+        // and load-time `configure(call, dev)` + NVRTC JIT for v6 `.poem` specs.
         for (ci, cover) in trace.covers.iter().enumerate() {
             for cand in &cover.candidates {
                 let Binding::Pack(bid) = cand.binding else {
@@ -233,6 +260,10 @@ impl LoadedPacks {
                     continue;
                 };
                 packs.plan_cover_so_plugins(device, ci as u32, cand, spec, call, &spec.impl_)?;
+                #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+                if let KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
+                    packs.preload_poem_configure_cover(trace, bid.0 as usize, call, cfg)?;
+                }
             }
         }
 
@@ -264,7 +295,7 @@ impl LoadedPacks {
         kimpl: &KernelImpl,
     ) -> Result<()> {
         match kimpl {
-            KernelImpl::Builtin => Ok(()),
+            KernelImpl::Builtin | KernelImpl::PoemConfigure(_) | KernelImpl::Launch(_) => Ok(()),
             KernelImpl::ByBucketRows(arms) => {
                 for arm in arms {
                     self.prepare_impl_at_load(spec_idx, spec, &arm.impl_)?;
@@ -594,6 +625,10 @@ impl LoadedPacks {
         lanes: u32,
         stream: *mut c_void,
     ) -> Result<()> {
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        if let Ok(mut keys) = self.prepared_step_keys.lock() {
+            keys.clear();
+        }
         for slab in self.step_plans.values() {
             let Some(plugin) = self.registry.get(&slab.plugin_key) else {
                 continue;
@@ -705,6 +740,50 @@ impl LoadedPacks {
                 }
                 Ok(None)
             }
+            KernelImpl::PoemConfigure(cfg) => self
+                .dispatch_poem_configure(run, cover_id, bid.0 as usize, spec, call, cfg, rows)
+                .map(Some),
+            KernelImpl::Launch(plan) => {
+                let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+                let first_out_rows = call.outs.iter().flatten().next().map(|&v| run.tensor(v).rows);
+                let stage_ptr = if lane_shaped {
+                    0
+                } else {
+                    match run.ctx().stage() {
+                        kernels_cuda::ArgValue::Ptr(p) => p,
+                        _ => 0,
+                    }
+                };
+                let span = run.window().span();
+                let live_rows = if lane_shaped {
+                    first_out_rows.unwrap_or(rows).max(1)
+                } else if span.rows > 0 {
+                    span.rows
+                } else {
+                    rows.max(1)
+                };
+                let bucket_rows = if lane_shaped {
+                    live_rows
+                } else if stage_ptr != 0 {
+                    first_out_rows.unwrap_or(run.ctx().pad().bucket).max(live_rows)
+                } else {
+                    run.ctx().pad().bucket.max(live_rows)
+                };
+                self.dispatch_concrete_plan(
+                    run,
+                    cover_id,
+                    bid.0 as usize,
+                    spec,
+                    call,
+                    "",
+                    plan,
+                    lane_shaped,
+                    stage_ptr,
+                    live_rows,
+                    bucket_rows,
+                )
+                .map(Some)
+            }
             KernelImpl::CudaLaunch(g) => self
                 .dispatch_cuda_launch(run, cover_id, bid.0 as usize, spec, call, g, rows)
                 .map(Some),
@@ -713,6 +792,516 @@ impl LoadedPacks {
                 .map(Some),
             _ => Ok(Some(false)),
         }
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn preload_poem_configure_cover(
+        &mut self,
+        trace: &Trace,
+        spec_idx: usize,
+        call: &BoundCall,
+        cfg: &PoemConfigureSpec,
+    ) -> Result<()> {
+        let slots = self.slots.get(&call.symbol).cloned();
+        let dev_snap = dev_snapshot(&self.device);
+        // Probe representative bucket rungs at load() so every template
+        // instantiation, CUDA source module, zeroed slab, and step_prepare slab
+        // is JIT-compiled and allocated once up-front before CUDA Graph capture.
+        let mut by_unit: HashMap<(String, bool), Vec<(String, u32)>> = HashMap::new();
+        let mut max_zeroed = 0u64;
+        let mut step_preps: HashMap<String, u64> = HashMap::new();
+
+        for &probe_rows in &[1u32, 16, 64, 256, 1024] {
+            let call_snap = build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+            let plan = poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                .map_err(|e| Fault::Unsupported(format!("configure() failed for `{}`: {e}", call.symbol)))?;
+            let Some(plan) = plan else {
+                continue;
+            };
+            max_zeroed = max_zeroed.max(plan.zeroed_bytes);
+            if let Some(prep) = &plan.step_prepare {
+                let rel = join_kernel_source(&cfg.base_dir, &prep.pass.source);
+                let smem = prep.pass.max_dynamic_smem.max(prep.pass.shared_mem_bytes);
+                by_unit
+                    .entry((rel, prep.pass.arch_accelerated))
+                    .or_default()
+                    .push((prep.pass.entry.clone(), smem));
+                let cur = step_preps.entry(prep.key.clone()).or_insert(0);
+                *cur = (*cur).max(prep.plan_bytes);
+            }
+            for op in &plan.passes {
+                if let PassOp::Launch(pass) = op {
+                    let rel = join_kernel_source(&cfg.base_dir, &pass.source);
+                    let smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
+                    by_unit
+                        .entry((rel, pass.arch_accelerated))
+                        .or_default()
+                        .push((pass.entry.clone(), smem));
+                }
+            }
+        }
+
+        if max_zeroed > 0 {
+            self.ensure_zeroed_slab(spec_idx, max_zeroed)?;
+        }
+        for (key, dev_bytes) in step_preps {
+            if dev_bytes > 0 {
+                self.ensure_step_plan_slab(&key, "", 0, dev_bytes as usize)?;
+            }
+        }
+        for ((rel_path, arch_accelerated), entries) in by_unit {
+            self.load_poem_cuda_source(&rel_path, arch_accelerated, &entries)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn load_poem_cuda_source(
+        &mut self,
+        rel_path: &str,
+        arch_accelerated: bool,
+        entries: &[(String, u32)],
+    ) -> Result<()> {
+        use crate::device::dr;
+        let mod_key = poem_module_key(rel_path, arch_accelerated);
+
+        // Merge with any previously requested entries for this source unit so
+        // every template instantiation lives in the same loaded CUmodule.
+        let mut merged: HashMap<String, u32> = HashMap::new();
+        if let Some(existing) = self.modules.get(&mod_key) {
+            if entries.iter().all(|(e, _)| existing.funcs.contains_key(e)) {
+                return Ok(());
+            }
+            for k in existing.funcs.keys() {
+                merged.insert(k.clone(), 0);
+            }
+        }
+        for (e, smem) in entries {
+            let slot = merged.entry(e.clone()).or_insert(0);
+            *slot = (*slot).max(*smem);
+        }
+        let mut entry_names: Vec<String> = merged.keys().cloned().collect();
+        entry_names.sort();
+        let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
+
+        let source_text = resolve_cuda_source_text(rel_path)?;
+        let target_arch =
+            crate::jit::gpu_arch_flag(self.device.sm_major, self.device.sm_minor, arch_accelerated);
+        let unit = crate::jit::compile_nvrtc(
+            rel_path,
+            &source_text,
+            &target_arch,
+            &[],
+            &[],
+            &wanted_refs,
+        )
+        .map_err(|e| Fault::Unsupported(format!("NVRTC compile error for `{rel_path}`: {e}")))?;
+
+        let mut module: dr::CUmodule = core::ptr::null_mut();
+        // SAFETY: `unit.cubin` is a valid CUBIN ELF compiled by NVRTC and this thread holds the CUDA context.
+        let code = unsafe { dr::cuModuleLoadData(&raw mut module, unit.cubin.as_ptr().cast()) };
+        if code != dr::CUresult::CUDA_SUCCESS {
+            return Err(Fault::Device {
+                call: "cuModuleLoadData(poem)",
+                code: code as i32,
+            });
+        }
+
+        let mut funcs = HashMap::with_capacity(entry_names.len());
+        for entry in &entry_names {
+            let mangled = unit
+                .lowered_names
+                .get(entry)
+                .map_or(entry.as_str(), String::as_str);
+            let c_entry = CString::new(mangled).map_err(|_| {
+                Fault::Unsupported(format!("invalid lowered entry `{mangled}` for `{entry}`"))
+            })?;
+            let mut func: dr::CUfunction = core::ptr::null_mut();
+            // SAFETY: `module` is live and `c_entry` is NUL-terminated.
+            let fcode =
+                unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
+            if fcode != dr::CUresult::CUDA_SUCCESS {
+                // SAFETY: unloading newly loaded module on error.
+                unsafe {
+                    let _ = dr::cuModuleUnload(module);
+                }
+                return Err(Fault::Device {
+                    call: "cuModuleGetFunction(poem)",
+                    code: fcode as i32,
+                });
+            }
+            let smem = merged.get(entry).copied().unwrap_or(0);
+            if smem > 48 * 1024 {
+                // SAFETY: `func` is a live CUfunction handle.
+                let acode = unsafe {
+                    dr::cuFuncSetAttribute(
+                        func,
+                        dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        smem as i32,
+                    )
+                };
+                if acode != dr::CUresult::CUDA_SUCCESS {
+                    // SAFETY: unloading newly loaded module on error.
+                    unsafe {
+                        let _ = dr::cuModuleUnload(module);
+                    }
+                    return Err(Fault::Device {
+                        call: "cuFuncSetAttribute(poem)",
+                        code: acode as i32,
+                    });
+                }
+            }
+            funcs.insert(entry.clone(), func);
+        }
+
+        self.modules.insert(mod_key, LoadedModule { module, funcs });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_poem_configure(
+        &self,
+        run: &mut Run<'_>,
+        cover_id: CoverId,
+        spec_idx: usize,
+        spec: &KernelSpec,
+        call: &BoundCall,
+        cfg: &PoemConfigureSpec,
+        rows: u32,
+    ) -> std::result::Result<bool, KernelError> {
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        {
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let first_out_rows = call.outs.iter().flatten().next().map(|&v| run.tensor(v).rows);
+            let stage_ptr = if lane_shaped {
+                0
+            } else {
+                match run.ctx().stage() {
+                    kernels_cuda::ArgValue::Ptr(p) => p,
+                    _ => 0,
+                }
+            };
+            let span = run.window().span();
+            let live_rows = if lane_shaped {
+                first_out_rows.unwrap_or(rows).max(1)
+            } else if span.rows > 0 {
+                span.rows
+            } else {
+                rows.max(1)
+            };
+            let bucket_rows = if lane_shaped {
+                live_rows
+            } else if stage_ptr != 0 {
+                first_out_rows.unwrap_or(run.ctx().pad().bucket).max(live_rows)
+            } else {
+                run.ctx().pad().bucket.max(live_rows)
+            };
+
+            let cache_key = (cover_id.0, bucket_rows);
+            let cached = self
+                .configured_plans
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            let plan_opt = match cached {
+                Some(existing) => existing,
+                None => {
+                    let slots = self.slots.get(&call.symbol);
+                    let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows);
+                    let dev_snap = dev_snapshot(&self.device);
+                    let computed =
+                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                            .map_err(|e| KernelError::Backend {
+                                op: "poem_configure",
+                                detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                            })?;
+                    if let Ok(mut g) = self.configured_plans.lock() {
+                        g.insert(cache_key, computed.clone());
+                    }
+                    computed
+                }
+            };
+            let Some(plan) = plan_opt else {
+                return Ok(false);
+            };
+            self.dispatch_concrete_plan(
+                run,
+                cover_id,
+                spec_idx,
+                spec,
+                call,
+                &cfg.base_dir,
+                &plan,
+                lane_shaped,
+                stage_ptr,
+                live_rows,
+                bucket_rows,
+            )
+        }
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        {
+            let _ = (run, cover_id, spec_idx, spec, call, cfg, rows);
+            Ok(false)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_concrete_plan(
+        &self,
+        run: &mut Run<'_>,
+        cover_id: CoverId,
+        spec_idx: usize,
+        spec: &KernelSpec,
+        call: &BoundCall,
+        base_dir: &str,
+        plan: &ConcreteLaunchPlan,
+        lane_shaped: bool,
+        stage_ptr: u64,
+        live_rows: u32,
+        bucket_rows: u32,
+    ) -> std::result::Result<bool, KernelError> {
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        {
+            let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
+                let ptr = self
+                    .step_plans
+                    .get(&prep.key)
+                    .and_then(|s| s.device.as_ref())
+                    .map_or(0, Buffer::ptr);
+                let should_run = self
+                    .prepared_step_keys
+                    .lock()
+                    .map(|mut keys| keys.insert(prep.key.clone()))
+                    .unwrap_or(true);
+                if should_run {
+                    self.launch_one_pass(
+                        run,
+                        cover_id,
+                        spec_idx,
+                        spec,
+                        call,
+                        base_dir,
+                        &prep.pass,
+                        lane_shaped,
+                        stage_ptr,
+                        live_rows,
+                        bucket_rows,
+                        ptr,
+                    )?;
+                }
+                ptr
+            } else {
+                0
+            };
+
+            for op in &plan.passes {
+                match op {
+                    PassOp::Launch(pass) => {
+                        self.launch_one_pass(
+                            run,
+                            cover_id,
+                            spec_idx,
+                            spec,
+                            call,
+                            base_dir,
+                            pass,
+                            lane_shaped,
+                            stage_ptr,
+                            live_rows,
+                            bucket_rows,
+                            step_plan_ptr,
+                        )?;
+                    }
+                    PassOp::BlasGemm(bg) => {
+                        return Err(KernelError::Backend {
+                            op: "blas_gemm",
+                            detail: format!(
+                                "blas_gemm({}, {}, {} -> {}x{}x{}) not yet wired in K1",
+                                bg.a, bg.b, bg.out, bg.m, bg.n, bg.k
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(true)
+        }
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        {
+            let _ = (
+                run,
+                cover_id,
+                spec_idx,
+                spec,
+                call,
+                base_dir,
+                plan,
+                lane_shaped,
+                stage_ptr,
+                live_rows,
+                bucket_rows,
+            );
+            Ok(false)
+        }
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_one_pass(
+        &self,
+        run: &mut Run<'_>,
+        cover_id: CoverId,
+        spec_idx: usize,
+        spec: &KernelSpec,
+        call: &BoundCall,
+        base_dir: &str,
+        pass: &LaunchPass,
+        lane_shaped: bool,
+        stage_ptr: u64,
+        live_rows: u32,
+        bucket_rows: u32,
+        step_plan_ptr: u64,
+    ) -> std::result::Result<(), KernelError> {
+        use crate::device::dr;
+        use crate::device::graph::{PatchParam, PatchableKernelNode};
+
+        let rel_path = join_kernel_source(base_dir, &pass.source);
+        let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
+        let Some(loaded) = self.modules.get(&mod_key) else {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "NVRTC module `{rel_path}` (key `{mod_key}`) was not preloaded at load()"
+                ),
+            });
+        };
+        let Some(&func) = loaded.funcs.get(&pass.entry) else {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!("entry `{}` not found in module `{rel_path}`", pass.entry),
+            });
+        };
+        if crate::sizing::active() {
+            return Ok(());
+        }
+
+        let slots = self.slots.get(&call.symbol);
+        let stream = run.ctx().stream();
+        let capturing = crate::device::alloc::is_capturing(stream);
+        let span = run.window().span();
+        let offset_rows = if lane_shaped { 0 } else { span.row_offset };
+        let (scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
+        let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
+
+        let uses_device_window = stage_ptr != 0
+            && pass
+                .args
+                .iter()
+                .any(|a| matches!(a, LaunchArg::DeviceWindowPtr));
+        let needs_patch = capturing
+            && !lane_shaped
+            && !uses_device_window
+            && pass.args.iter().any(LaunchArg::needs_graph_patch);
+
+        let mut arg_words: Vec<u64> = Vec::with_capacity(pass.args.len());
+        let mut patch_params: Vec<PatchParam> = if needs_patch {
+            Vec::with_capacity(pass.args.len())
+        } else {
+            Vec::new()
+        };
+
+        for arg in &pass.args {
+            let (word, pparam) = eval_launch_arg(
+                arg,
+                run,
+                call,
+                slots,
+                lane_shaped,
+                stage_ptr,
+                offset_rows,
+                live_rows,
+                bucket_rows,
+                scratch_ptr,
+                zeroed_ptr,
+                step_plan_ptr,
+            )?;
+            arg_words.push(word);
+            if needs_patch {
+                patch_params.push(pparam);
+            }
+        }
+
+        let mut ptrs: Vec<*mut c_void> = arg_words
+            .iter_mut()
+            .map(|w| (w as *mut u64).cast::<c_void>())
+            .collect();
+
+        let before_nodes = if needs_patch {
+            crate::device::graph::capture_graph_nodes(stream).map(|(_, n)| n)
+        } else {
+            None
+        };
+
+        let grid = pass.grid;
+        let block = pass.block;
+        let config = dr::CUlaunchConfig {
+            gridDimX: grid[0].max(1),
+            gridDimY: grid[1].max(1),
+            gridDimZ: grid[2].max(1),
+            blockDimX: block[0].max(1),
+            blockDimY: block[1].max(1),
+            blockDimZ: block[2].max(1),
+            sharedMemBytes: pass.shared_mem_bytes,
+            hStream: stream.cast(),
+            attrs: core::ptr::null_mut(),
+            numAttrs: 0,
+        };
+        // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
+        // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.
+        let code = unsafe {
+            dr::cuLaunchKernelEx(
+                &raw const config,
+                func,
+                ptrs.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        };
+        if code != dr::CUresult::CUDA_SUCCESS {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "cuLaunchKernelEx(`{}` for `{}`) failed with CUresult {:?}",
+                    pass.entry, spec.symbol, code
+                ),
+            });
+        }
+
+        if let Some(prev) = before_nodes
+            && let Some((_, after)) = crate::device::graph::capture_graph_nodes(stream)
+        {
+            for node in after {
+                if !prev.contains(&node) {
+                    let mut nty = dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                    // SAFETY: `node` came from `cuGraphGetNodes` on the active capture graph.
+                    let ok_ty = unsafe { dr::cuGraphNodeGetType(node, &raw mut nty) }
+                        == dr::CUresult::CUDA_SUCCESS
+                        && nty == dr::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL;
+                    if !ok_ty {
+                        continue;
+                    }
+                    crate::device::graph::record_patchable_kernel_node(PatchableKernelNode {
+                        node: node.cast(),
+                        func: func.cast(),
+                        grid_live_div: [0, 0, 0],
+                        grid_fixed: grid,
+                        block,
+                        shared_mem_bytes: pass.shared_mem_bytes,
+                        params: patch_params.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -737,11 +1326,23 @@ impl LoadedPacks {
                     detail: format!("CUDA module `{}` was not loaded at load()", g.binary),
                 });
             };
+            if crate::sizing::active() {
+                return Ok(true);
+            }
             let slots = self.slots.get(&call.symbol);
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let stage_ptr = if lane_shaped {
+                0
+            } else {
+                match run.ctx().stage() {
+                    kernels_cuda::ArgValue::Ptr(p) => p,
+                    _ => 0,
+                }
+            };
             let span = run.window().span();
-            let offset_rows = span.row_offset;
+            let offset_rows = if lane_shaped { 0 } else { span.row_offset };
             let live_rows = if span.rows > 0 { span.rows } else { rows };
             let bucket_rows = run.ctx().pad().bucket.max(live_rows);
             let (scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
@@ -758,68 +1359,10 @@ impl LoadedPacks {
                     });
                 };
 
-                let grid = [
-                    eval_dim(
-                        &pass.grid[0],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                    eval_dim(
-                        &pass.grid[1],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                    eval_dim(
-                        &pass.grid[2],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                ];
-                let block = [
-                    eval_dim(
-                        &pass.block[0],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                    eval_dim(
-                        &pass.block[1],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                    eval_dim(
-                        &pass.block[2],
-                        live_rows,
-                        bucket_rows,
-                        self.device.sm_count,
-                        run,
-                        call,
-                        slots,
-                    ),
-                ];
-
-                let needs_patch = capturing
-                    && (pass.grid.iter().any(DimExpr::uses_live_rows)
-                        || pass.args.iter().any(LaunchArg::needs_graph_patch));
+                let grid = pass.grid;
+                let block = pass.block;
+                let needs_patch =
+                    capturing && pass.args.iter().any(LaunchArg::needs_graph_patch);
 
                 let mut arg_words: Vec<u64> = Vec::with_capacity(pass.args.len());
                 let mut patch_params: Vec<PatchParam> = if needs_patch {
@@ -834,11 +1377,14 @@ impl LoadedPacks {
                         run,
                         call,
                         slots,
+                        lane_shaped,
+                        stage_ptr,
                         offset_rows,
                         live_rows,
                         bucket_rows,
                         scratch_ptr,
                         zeroed_ptr,
+                        0,
                     )?;
                     arg_words.push(word);
                     if needs_patch {
@@ -905,16 +1451,11 @@ impl LoadedPacks {
                             if !ok_ty {
                                 continue;
                             }
-                            let grid_live_div = [
-                                live_div_of(&pass.grid[0]),
-                                live_div_of(&pass.grid[1]),
-                                live_div_of(&pass.grid[2]),
-                            ];
                             crate::device::graph::record_patchable_kernel_node(
                                 PatchableKernelNode {
                                     node: node.cast(),
                                     func: func.cast(),
-                                    grid_live_div,
+                                    grid_live_div: [0, 0, 0],
                                     grid_fixed: grid,
                                     block,
                                     shared_mem_bytes: pass.shared_mem_bytes,
@@ -1225,11 +1766,198 @@ fn encode_attrs(attrs: &[BoundAttr]) -> Vec<PieAttr> {
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-fn live_div_of(expr: &DimExpr) -> u32 {
-    match *expr {
-        DimExpr::LiveRowsCeilDiv(d) => d.max(1),
-        _ => 0,
+fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
+    poem::star::pattern::DevSnapshot {
+        target: "cuda".to_owned(),
+        sm_major: meta.sm_major,
+        sm_minor: meta.sm_minor,
+        sm_count: meta.sm_count,
+        max_smem: meta.max_smem,
+        max_smem_optin: meta.max_smem_optin,
+        ipc_p2p: false,
+        ..Default::default()
     }
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
+    if shape.is_empty() {
+        return 0;
+    }
+    if matches!(shape[0], poem_ir::Dim::Const(_)) {
+        match shape.last() {
+            Some(poem_ir::Dim::Const(c)) => u32::try_from(*c).unwrap_or(0),
+            _ => 0,
+        }
+    } else {
+        let prod: u64 = shape[1..]
+            .iter()
+            .filter_map(|d| match d {
+                poem_ir::Dim::Const(c) => Some(*c),
+                _ => None,
+            })
+            .product();
+        u32::try_from(prod).unwrap_or(0)
+    }
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn build_call_snapshot_from_trace(
+    trace: &Trace,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+) -> poem::star::pattern::CallSnapshot {
+    let mut snap = poem::star::pattern::CallSnapshot {
+        symbol: call.symbol.clone(),
+        bucket_rows: bucket_rows.max(1),
+        ..Default::default()
+    };
+    for (idx, opt_vid) in call.ins.iter().enumerate() {
+        let Some(vid) = opt_vid else {
+            continue;
+        };
+        let name = slots
+            .and_then(|s| s.ins.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        if let Some(decl) = trace.values.get(vid.0 as usize)
+            && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
+        {
+            let w = shape_cols(shape);
+            snap.dtypes.insert(name.clone(), *dtype);
+            snap.cols.insert(name.clone(), w);
+            snap.strides.insert(name, w);
+        } else {
+            snap.cols.entry(name).or_insert(0);
+        }
+    }
+    for (idx, opt_vid) in call.outs.iter().enumerate() {
+        let Some(vid) = opt_vid else {
+            continue;
+        };
+        let name = slots
+            .and_then(|s| s.outs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("out{idx}"));
+        if let Some(decl) = trace.values.get(vid.0 as usize)
+            && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
+        {
+            let w = shape_cols(shape);
+            snap.dtypes.entry(name.clone()).or_insert(*dtype);
+            snap.cols.entry(name.clone()).or_insert(w);
+            snap.strides.entry(name).or_insert(w);
+        } else {
+            snap.cols.entry(name).or_insert(0);
+        }
+    }
+    for (idx, val) in call.attrs.iter().enumerate() {
+        let name = slots
+            .and_then(|s| s.attrs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        snap.attrs.insert(name, val.clone());
+    }
+    snap
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn build_call_snapshot_from_run(
+    run: &Run<'_>,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+) -> poem::star::pattern::CallSnapshot {
+    let mut snap = poem::star::pattern::CallSnapshot {
+        symbol: call.symbol.clone(),
+        bucket_rows: bucket_rows.max(1),
+        ..Default::default()
+    };
+    for (idx, opt_vid) in call.ins.iter().enumerate() {
+        let Some(vid) = opt_vid else {
+            continue;
+        };
+        let name = slots
+            .and_then(|s| s.ins.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        if run.resolvable(*vid) {
+            let t = run.tensor(*vid);
+            snap.dtypes.insert(name.clone(), t.dtype);
+            snap.cols.insert(name.clone(), t.width);
+            snap.strides.insert(name, t.width);
+        } else {
+            snap.cols.entry(name).or_insert(0);
+        }
+    }
+    for (idx, opt_vid) in call.outs.iter().enumerate() {
+        let Some(vid) = opt_vid else {
+            continue;
+        };
+        let name = slots
+            .and_then(|s| s.outs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("out{idx}"));
+        if run.resolvable(*vid) {
+            let t = run.tensor(*vid);
+            snap.dtypes.entry(name.clone()).or_insert(t.dtype);
+            snap.cols.entry(name.clone()).or_insert(t.width);
+            snap.strides.entry(name).or_insert(t.width);
+        } else {
+            snap.cols.entry(name).or_insert(0);
+        }
+    }
+    for (idx, val) in call.attrs.iter().enumerate() {
+        let name = slots
+            .and_then(|s| s.attrs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        snap.attrs.insert(name, val.clone());
+    }
+    snap
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn join_kernel_source(base_dir: &str, source: &str) -> String {
+    if base_dir.is_empty() || source.starts_with('/') || source.contains('/') {
+        source.to_owned()
+    } else {
+        format!("{base_dir}/{source}")
+    }
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
+    format!("poem:{rel_path}:accel={arch_accelerated}")
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
+    if let Some(pie_home) = std::env::var_os("PIE_HOME") {
+        let overlay = std::path::PathBuf::from(pie_home)
+            .join("kernels")
+            .join(rel_path);
+        if overlay.is_file() {
+            return std::fs::read_to_string(&overlay).map_err(|e| {
+                Fault::Unsupported(format!(
+                    "failed to read user overlay kernel `{}`: {e}",
+                    overlay.display()
+                ))
+            });
+        }
+    }
+    if let Some(embedded) = poem_compiler::kernels::builtin_kernel_source(rel_path) {
+        return Ok(embedded.to_owned());
+    }
+    let direct = Path::new(rel_path);
+    if direct.is_file() {
+        return std::fs::read_to_string(direct).map_err(|e| {
+            Fault::Unsupported(format!("failed to read CUDA source `{rel_path}`: {e}"))
+        });
+    }
+    Err(Fault::Unsupported(format!(
+        "CUDA kernel source `{rel_path}` not found in built-in catalog or $PIE_HOME/kernels/"
+    )))
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -1269,47 +1997,20 @@ fn find_attr<'a>(
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-fn eval_dim(
-    expr: &DimExpr,
-    live_rows: u32,
-    bucket_rows: u32,
-    sm_count: u32,
-    run: &Run<'_>,
-    call: &BoundCall,
-    slots: Option<&SlotNames>,
-) -> u32 {
-    match expr {
-        DimExpr::Const(c) => *c,
-        DimExpr::LiveRowsCeilDiv(d) => live_rows.max(1).div_ceil((*d).max(1)),
-        DimExpr::BucketRowsCeilDiv(d) => bucket_rows.max(1).div_ceil((*d).max(1)),
-        DimExpr::ColsCeilDiv { slot, div } => {
-            let cols = find_any_slot(call, slots, slot).map_or(1, |v| run.tensor(v).width);
-            cols.max(1).div_ceil((*div).max(1))
-        }
-        DimExpr::AttrCeilDiv { name, div } => {
-            let val = match find_attr(call, slots, name) {
-                Some(BoundAttr::U32(n)) => *n,
-                Some(BoundAttr::I32(n)) => u32::try_from(*n).unwrap_or(1),
-                _ => 1,
-            };
-            val.max(1).div_ceil((*div).max(1))
-        }
-        DimExpr::SmCountMul(m) => sm_count.max(1).saturating_mul((*m).max(1)),
-    }
-}
-
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
     arg: &LaunchArg,
     run: &Run<'_>,
     call: &BoundCall,
     slots: Option<&SlotNames>,
+    lane_shaped: bool,
+    stage_ptr: u64,
     offset_rows: u32,
     live_rows: u32,
     bucket_rows: u32,
     scratch_ptr: u64,
     zeroed_ptr: u64,
+    step_plan_ptr: u64,
 ) -> std::result::Result<(u64, crate::device::graph::PatchParam), KernelError> {
     use crate::device::graph::PatchParam;
     match arg {
@@ -1320,7 +2021,7 @@ fn eval_launch_arg(
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
             };
-            if *offset_by_window {
+            if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
                 let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
                 let row_bytes = u64::from(t.width) * bpe;
@@ -1336,6 +2037,10 @@ fn eval_launch_arg(
                 let t = run.tensor(vid);
                 Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
             }
+        }
+        LaunchArg::InAuxPtr { slot, index } => {
+            let _ = (slot, index);
+            Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())))
         }
         LaunchArg::OutPtr {
             slot,
@@ -1344,7 +2049,7 @@ fn eval_launch_arg(
             let Some(vid) = find_out_slot(call, slots, slot) else {
                 return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
             };
-            if *offset_by_window {
+            if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
                 let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
                 let row_bytes = u64::from(t.width) * bpe;
@@ -1361,12 +2066,21 @@ fn eval_launch_arg(
                 Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
             }
         }
+        LaunchArg::KvPages { slot, plane } => {
+            let _ = (slot, plane);
+            Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())))
+        }
+        LaunchArg::SeqKvMeta => Ok((0, PatchParam::Fixed8(0u64.to_le_bytes()))),
+        LaunchArg::StepPlan => Ok((
+            step_plan_ptr,
+            PatchParam::Fixed8(step_plan_ptr.to_le_bytes()),
+        )),
         LaunchArg::LiveRows => Ok((u64::from(live_rows), PatchParam::LiveRows)),
         LaunchArg::BucketRows => Ok((
             u64::from(bucket_rows),
             PatchParam::Fixed4(bucket_rows.to_le_bytes()),
         )),
-        LaunchArg::DeviceWindowPtr => Ok((0, PatchParam::Fixed8(0u64.to_le_bytes()))),
+        LaunchArg::DeviceWindowPtr => Ok((stage_ptr, PatchParam::Fixed8(stage_ptr.to_le_bytes()))),
         LaunchArg::Attr { name } => match find_attr(call, slots, name) {
             Some(BoundAttr::U32(v)) => Ok((u64::from(*v), PatchParam::Fixed4(v.to_le_bytes()))),
             Some(BoundAttr::I32(v)) => {

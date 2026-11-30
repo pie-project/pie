@@ -1,4 +1,4 @@
-# XLA / TPU backend optimization manifest (`kernels/xla/optim.star`).
+# XLA / TPU backend optimization manifest (`kernels/xla/xla.poem`).
 
 TARGET = "xla"
 

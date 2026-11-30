@@ -1,8 +1,8 @@
-# Portable GPU backend optimization manifest (`kernels/gpu/optim.star`),
+# Portable GPU backend optimization manifest (`kernels/wgpu/wgpu.poem`),
 # shared by `engine-vulkan` and `engine-wgpu` (including `wasm32` browser builds
 # linked with zero Starlark runtime).
 
-TARGET = "gpu"
+TARGET = "wgpu"
 
 for sym, inplace in [
     ("fused.gdn_gates", None),

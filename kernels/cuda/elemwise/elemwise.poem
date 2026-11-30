@@ -1,0 +1,49 @@
+# CUDA Elementwise Kernel Manifest (`kernels/cuda/elemwise/elemwise.poem`).
+# Phase K1: `fused.rmsnorm` migrated to load-time `configure(call, dev)` +
+# runtime NVRTC JIT of `norm.cu`.
+
+def _rmsnorm_bf16(call, dev):
+    width = call.cols("x")
+    hd_attr = call.attr("head_dim")
+    head_dim = width if hd_attr == None else hd_attr
+    if head_dim <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    has_weight = 1 if call.has("weight") else 0
+    weight_width = call.cols("weight") if has_weight else head_dim
+    weight_is_f32 = 1 if (has_weight and call.dtype("weight") == dtype.f32) else 0
+    eps = call.attr("eps", 1e-5)
+
+    vecs = (head_dim + 7) // 8
+    block_x = 32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256))
+    return launch(
+        source = "norm.cu",
+        entry = "pie_rmsnorm_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("x"),
+            IN("weight", offset = False) if has_weight else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            width,
+            head_dim,
+            weight_width,
+            eps,
+            plus_one,
+            has_weight,
+            weight_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rmsnorm_bf16),
+    ],
+)

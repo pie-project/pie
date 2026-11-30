@@ -1,0 +1,75 @@
+# CUDA Attention Kernel Manifest (`kernels/cuda/attn/attn.poem`).
+# Phase K1: `attn.paged` (Decode, Ragged Prefill, Sliding Window) with
+# step-shared bounded 1-CTA binary-search `step_prepare` planner (`v6 §2.3`).
+
+def _cuda_paged_attn(call, dev):
+    hd = call.attr("head_dim", 128)
+    qh = call.attr("q_heads", 32)
+    kvh = call.attr("kv_heads", 8)
+    if hd <= 0 or hd > 512 or qh % kvh != 0:
+        return None
+    window_len = call.attr("window", 0)
+    causal = 1 if call.attr("causal", True) else 0
+    sm_scale = call.attr("sm_scale", 0.08838835)
+    softcap = call.attr("softcap", 0.0)
+    max_lanes = call.attr("max_lanes", 256)
+    max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
+    max_splits = 16
+    plan_bytes = 16 + max_work_items * 32
+    scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
+
+    prep = launch(
+        key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
+        source = "paged.cu",
+        entry = "pie_paged_step_prepare",
+        grid = [1, 1, 1],
+        block = [256, 1, 1],
+        plan_bytes = plan_bytes,
+        args = [SEQ_KV_META, STEP_PLAN, max_work_items, window_len, causal, max_splits, NULL_PTR],
+    )
+    work = launch(
+        source = "paged.cu",
+        entry = "pie_paged_attn_bf16",
+        grid = [max_work_items, qh, 1],
+        block = [64 if hd <= 64 else 128, 1, 1],
+        args = [
+            IN("q"),
+            KV_K("kv"),
+            KV_V("kv"),
+            SEQ_KV_META,
+            STEP_PLAN,
+            IN("sinks", offset = False) if call.has("sinks") else NULL_PTR,
+            SCRATCH,
+            OUT("out"),
+            call.bucket_rows,
+            qh,
+            kvh,
+            hd,
+            u64_val(0),
+            u64_val(0),
+            sm_scale,
+            softcap,
+            max_splits,
+        ],
+    )
+    merge = launch(
+        source = "paged.cu",
+        entry = "pie_paged_merge_bf16",
+        grid = [call.bucket_rows, qh, 1],
+        block = [64 if hd <= 64 else 128, 1, 1],
+        args = [STEP_PLAN, SCRATCH, OUT("out"), call.bucket_rows, qh, hd, max_splits],
+    )
+    return plan(
+        step_prepare = prep,
+        passes = [work, merge],
+        scratch_bytes = scratch_bytes,
+    )
+
+kernel(
+    "attn.paged",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _cuda_paged_attn),
+    ],
+)

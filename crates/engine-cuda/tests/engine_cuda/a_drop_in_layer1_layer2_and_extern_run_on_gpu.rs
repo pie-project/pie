@@ -323,7 +323,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
     std::fs::create_dir_all(&cuda_dir).expect("mkdir kernels/cuda");
     std::fs::write(cuda_dir.join("add_bf16_rows.ptx"), ADD_BF16_PTX).expect("write ptx");
     std::fs::write(
-        cuda_dir.join("optim.star"),
+        cuda_dir.join("optim.poem"),
         r#"
 optim(
     symbol = "fused.residual_add",
@@ -339,16 +339,16 @@ optim(
         (4, cuda_launch(
             binary = file("add_bf16_rows.ptx"),
             entry = "add_bf16_rows",
-            grid = (live_rows_div(1), 1, 1),
-            block = (128, 1, 1),
+            grid = [4, 1, 1],
+            block = [128, 1, 1],
             args = [offset_ptr("x"), offset_ptr("y"), mut_offset_ptr("y_out"), live_rows(), cols("x")],
             scratch = scratch(ephemeral = 256),
         )),
         (OTHERWISE, cuda_launch(
             binary = file("add_bf16_rows.ptx"),
             entry = "add_bf16_rows",
-            grid = (live_rows_div(1), 1, 1),
-            block = (256, 1, 1),
+            grid = [256, 1, 1],
+            block = [256, 1, 1],
             args = [offset_ptr("x"), offset_ptr("y"), mut_offset_ptr("y_out"), live_rows(), cols("x")],
             scratch = scratch(ephemeral = 4096),
         )),
@@ -356,7 +356,7 @@ optim(
 )
 "#,
     )
-    .expect("write optim.star");
+    .expect("write optim.poem");
 
     // Load Shell under `$PIE_HOME` with CUDA Graphs ARMED so internal
     // `cuGraphExecKernelNodeSetParams_v2` patching executes across replay sizes!

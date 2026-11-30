@@ -1,9 +1,12 @@
-//! Starlark Pattern-by-Tracing (`pattern_def`) and backend optimization specs
-//! (`optim`, `req`) for `kernels/patterns/*.star` and `kernels/<backend>/optim.star`.
+//! Starlark Pattern-by-Tracing (`pattern_def`) and v6 `.poem` kernel manifests
+//! (`kernel`, `variant`, `launch`, `plan`, `blas_gemm`, `optim`, `req`) for
+//! `kernels/patterns/*.poem` and `kernels/<backend>/<domain>/<domain>.poem`.
 //!
-//! Evaluated at compile time by `build.rs` (producing static Rust `KernelSpec`
-//! and `PatternSpec` tables with zero runtime Starlark dependency on `wasm32`)
-//! and at native startup for `$PIE_HOME/kernels/` user drop-ins.
+//! Evaluated at compile time by `build.rs` (producing static Rust `PatternSpec`
+//! and `KernelSpec` tables with zero runtime Starlark dependency on `wasm32`)
+//! and at native model `load()` time to run `configure(call, dev)` and compute
+//! concrete template symbols, launch geometry, shared memory, Metal function
+//! constants, and `step_prepare` plans — zero `.star`, zero `DimExpr`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -13,9 +16,10 @@ use std::sync::LazyLock;
 
 use allocative::Allocative;
 use poem_ir::{
-    BindingAbi, BucketArm, Dim, DimExpr, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec,
-    KernelStage, LaunchArg, LaunchPass, LayoutReq, MosaicSpec, PatternAlt, PatternSpec, RowSource,
-    ScratchSpec, StructKind, TensorReq,
+    BindingAbi, BlasGemmPass, BoundAttr, BucketArm, ConcreteLaunchPlan, ConfigureVariant,
+    ConstantValue, Dim, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
+    LaunchPass, LayoutReq, MosaicSpec, PassOp, PatternAlt, PatternSpec, PoemConfigureSpec,
+    RowSource, ScratchSpec, StepPrepareSpec, StructKind, TensorReq, WhenValue,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module};
@@ -26,7 +30,7 @@ use starlark::values::dict::UnpackDictEntries;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::UnpackList;
 use starlark::values::none::{NoneOr, NoneType};
-use starlark::values::{NoSerialize, StarlarkValue, Value as Star, ValueLike};
+use starlark::values::{Heap, NoSerialize, StarlarkValue, Value as Star, ValueLike};
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::declare::Precision;
@@ -34,10 +38,19 @@ use crate::pattern::Pattern;
 use crate::star::forward::{CacheHandle, TRAIL, ValueHandle, held, hold};
 use crate::star::values::{DtypeValue, PrecisionValue, WeightValue};
 
+#[derive(Default)]
+struct ManifestCtx {
+    path: String,
+    source: String,
+    base_dir: String,
+    default_target: String,
+}
+
 thread_local! {
     static ACTIVE_PATTERN: RefCell<Option<Rc<Pattern>>> = const { RefCell::new(None) };
     static COLLECTED_PATTERNS: RefCell<Vec<PatternSpec>> = const { RefCell::new(Vec::new()) };
     static COLLECTED_SPECS: RefCell<Vec<KernelSpec>> = const { RefCell::new(Vec::new()) };
+    static MANIFEST_CTX: RefCell<ManifestCtx> = RefCell::new(ManifestCtx::default());
 }
 
 fn with_active<R>(f: impl FnOnce(&Pattern) -> R) -> anyhow::Result<R> {
@@ -311,17 +324,174 @@ impl fmt::Display for ScratchSpecValue {
 #[starlark_value(type = "scratch_spec")]
 impl<'v> StarlarkValue<'v> for ScratchSpecValue {}
 
-/// Declarative grid/block dimension expression (`DimExpr`).
-#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct DimExprValue(#[allocative(skip)] pub DimExpr);
-starlark_simple_value!(DimExprValue);
-impl fmt::Display for DimExprValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
+/// Concrete call-site snapshot passed as `call` into `configure(call, dev)` at `load()` time.
+#[derive(Debug, Clone, Default)]
+pub struct CallSnapshot {
+    pub symbol: String,
+    pub alt: u32,
+    pub bucket_rows: u32,
+    pub cols: HashMap<String, u32>,
+    pub strides: HashMap<String, u32>,
+    pub dtypes: HashMap<String, Dtype>,
+    pub attrs: HashMap<String, BoundAttr>,
+}
+
+/// Concrete device-capability snapshot passed as `dev` into `configure(call, dev)` at `load()` time.
+#[derive(Debug, Clone)]
+pub struct DevSnapshot {
+    pub target: String,
+    pub sm_major: u32,
+    pub sm_minor: u32,
+    pub sm_count: u32,
+    pub max_smem: u32,
+    pub max_smem_optin: u32,
+    pub ipc_p2p: bool,
+    pub max_storage_buffers: u32,
+}
+
+impl Default for DevSnapshot {
+    fn default() -> Self {
+        Self {
+            target: "cuda".to_owned(),
+            sm_major: 8,
+            sm_minor: 0,
+            sm_count: 108,
+            max_smem: 49152,
+            max_smem_optin: 101376,
+            ipc_p2p: false,
+            max_storage_buffers: 8,
+        }
     }
 }
-#[starlark_value(type = "dim_expr")]
-impl<'v> StarlarkValue<'v> for DimExprValue {}
+
+/// Starlark `call` handle exposed to `configure(call, dev)`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct CallInfoValue(#[allocative(skip)] pub CallSnapshot);
+starlark_simple_value!(CallInfoValue);
+impl fmt::Display for CallInfoValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "call({}, rows={})", self.0.symbol, self.0.bucket_rows)
+    }
+}
+#[starlark_value(type = "call_info")]
+impl<'v> StarlarkValue<'v> for CallInfoValue {
+    fn get_methods() -> Option<&'static Methods> {
+        static RES: starlark::environment::MethodsStatic =
+            starlark::environment::MethodsStatic::new("call_info", call_info_methods);
+        Some(RES.methods())
+    }
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Star<'v>> {
+        match attribute {
+            "bucket_rows" => Some(heap.alloc(self.0.bucket_rows as i32)),
+            "alt" => Some(heap.alloc(self.0.alt as i32)),
+            "symbol" => Some(heap.alloc(self.0.symbol.as_str())),
+            _ => None,
+        }
+    }
+    fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
+        matches!(attribute, "bucket_rows" | "alt" | "symbol")
+    }
+}
+
+#[starlark_module]
+fn call_info_methods(builder: &mut MethodsBuilder) {
+    fn cols(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<i32> {
+        this.0
+            .cols
+            .get(slot)
+            .copied()
+            .map(|v| v as i32)
+            .ok_or_else(|| anyhow::anyhow!("call.cols: unknown slot `{slot}`"))
+    }
+    fn stride(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<i32> {
+        let s = this
+            .0
+            .strides
+            .get(slot)
+            .or_else(|| this.0.cols.get(slot))
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("call.stride: unknown slot `{slot}`"))?;
+        Ok(s as i32)
+    }
+    fn dtype(
+        this: &CallInfoValue,
+        #[starlark(require = pos)] slot: &str,
+    ) -> anyhow::Result<DtypeValue> {
+        this.0
+            .dtypes
+            .get(slot)
+            .copied()
+            .map(DtypeValue)
+            .ok_or_else(|| anyhow::anyhow!("call.dtype: unknown slot `{slot}`"))
+    }
+    fn has(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<bool> {
+        Ok(this.0.cols.contains_key(slot)
+            || this.0.dtypes.contains_key(slot)
+            || this.0.attrs.contains_key(slot))
+    }
+    fn attr<'v>(
+        this: &CallInfoValue,
+        #[starlark(require = pos)] name: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Star<'v>>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Star<'v>> {
+        if let Some(a) = this.0.attrs.get(name) {
+            return Ok(match a {
+                BoundAttr::Bool(b) => Star::new_bool(*b),
+                BoundAttr::U32(u) => heap.alloc(*u as i32),
+                BoundAttr::I32(i) => heap.alloc(*i),
+                BoundAttr::F32(f) => heap.alloc(f64::from(*f)),
+                BoundAttr::Str(s) => heap.alloc(s.as_str()),
+                BoundAttr::None => Star::new_none(),
+            });
+        }
+        match default {
+            NoneOr::Other(v) => Ok(v),
+            NoneOr::None => Ok(Star::new_none()),
+        }
+    }
+}
+
+/// Starlark `dev` handle exposed to `configure(call, dev)`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct DevInfoValue(#[allocative(skip)] pub DevSnapshot);
+starlark_simple_value!(DevInfoValue);
+impl fmt::Display for DevInfoValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "dev({}, sm={}{})", self.0.target, self.0.sm_major, self.0.sm_minor)
+    }
+}
+#[starlark_value(type = "dev_info")]
+impl<'v> StarlarkValue<'v> for DevInfoValue {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Star<'v>> {
+        match attribute {
+            "target" => Some(heap.alloc(self.0.target.as_str())),
+            "sm_major" => Some(heap.alloc(self.0.sm_major as i32)),
+            "sm_minor" => Some(heap.alloc(self.0.sm_minor as i32)),
+            "sm" => Some(heap.alloc((self.0.sm_major * 10 + self.0.sm_minor) as i32)),
+            "sm_count" => Some(heap.alloc(self.0.sm_count as i32)),
+            "max_smem" => Some(heap.alloc(self.0.max_smem as i32)),
+            "max_smem_optin" => Some(heap.alloc(self.0.max_smem_optin as i32)),
+            "ipc_p2p" => Some(Star::new_bool(self.0.ipc_p2p)),
+            "max_storage_buffers" => Some(heap.alloc(self.0.max_storage_buffers as i32)),
+            _ => None,
+        }
+    }
+    fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
+        matches!(
+            attribute,
+            "target"
+                | "sm_major"
+                | "sm_minor"
+                | "sm"
+                | "sm_count"
+                | "max_smem"
+                | "max_smem_optin"
+                | "ipc_p2p"
+                | "max_storage_buffers"
+        )
+    }
+}
 
 /// Declarative kernel launch argument expression (`LaunchArg`).
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
@@ -335,20 +505,64 @@ impl fmt::Display for LaunchArgValue {
 #[starlark_value(type = "launch_arg")]
 impl<'v> StarlarkValue<'v> for LaunchArgValue {}
 
-/// One declarative launch pass (`LaunchPass`) inside a multi-pass Layer-1 kernel.
+/// One concrete launch pass (`LaunchPass`) with optional `step_prepare` metadata
+/// and scratch sizes, returned by `launch(...)` in `.poem` manifests.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct LaunchPassValue(#[allocative(skip)] pub LaunchPass);
+pub struct LaunchPassValue {
+    #[allocative(skip)]
+    pub pass: LaunchPass,
+    #[allocative(skip)]
+    pub step_key: Option<String>,
+    pub plan_bytes: u64,
+    pub scratch_bytes: u64,
+    pub zeroed_bytes: u64,
+}
 starlark_simple_value!(LaunchPassValue);
 impl fmt::Display for LaunchPassValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.0)
+        write!(f, "launch({}:{})", self.pass.source, self.pass.entry)
     }
 }
 #[starlark_value(type = "launch_pass")]
 impl<'v> StarlarkValue<'v> for LaunchPassValue {}
 
-/// Declarative backend realization (`KernelImpl`) constructed by `cuda_launch`,
-/// `so_plugin`, `wgsl_launch`, `spv_launch`, `mosaic_call`, or `by_bucket_rows`.
+/// Engine-native vendor BLAS GEMM pass (`blas_gemm(...)`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct BlasGemmPassValue(#[allocative(skip)] pub BlasGemmPass);
+starlark_simple_value!(BlasGemmPassValue);
+impl fmt::Display for BlasGemmPassValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "blas_gemm({}x{}x{})", self.0.m, self.0.n, self.0.k)
+    }
+}
+#[starlark_value(type = "blas_gemm_pass")]
+impl<'v> StarlarkValue<'v> for BlasGemmPassValue {}
+
+/// Multi-pass concrete launch plan (`plan(step_prepare=..., passes=[...])`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct ConcretePlanValue(#[allocative(skip)] pub ConcreteLaunchPlan);
+starlark_simple_value!(ConcretePlanValue);
+impl fmt::Display for ConcretePlanValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "plan(passes={})", self.0.passes.len())
+    }
+}
+#[starlark_value(type = "concrete_plan")]
+impl<'v> StarlarkValue<'v> for ConcretePlanValue {}
+
+/// One `(when, configure)` variant inside `kernel(..., variants = [...])`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct VariantValue(#[allocative(skip)] pub ConfigureVariant);
+starlark_simple_value!(VariantValue);
+impl fmt::Display for VariantValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "variant({})", self.0.configure_fn)
+    }
+}
+#[starlark_value(type = "kernel_variant")]
+impl<'v> StarlarkValue<'v> for VariantValue {}
+
+/// Declarative backend realization (`KernelImpl`).
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct KernelImplValue(#[allocative(skip)] pub KernelImpl);
 starlark_simple_value!(KernelImplValue);
@@ -360,54 +574,33 @@ impl fmt::Display for KernelImplValue {
 #[starlark_value(type = "kernel_impl")]
 impl<'v> StarlarkValue<'v> for KernelImplValue {}
 
-fn unpack_dim_expr<'v>(v: Star<'v>) -> anyhow::Result<DimExpr> {
-    if let Some(d) = v.downcast_ref::<DimExprValue>() {
-        return Ok(d.0.clone());
-    }
+fn unpack_u32<'v>(v: Star<'v>) -> anyhow::Result<u32> {
     if let Some(n) = v.unpack_i32() {
-        return Ok(DimExpr::Const(
-            u32::try_from(n).map_err(|_| anyhow::anyhow!("dim must be >= 0"))?,
-        ));
+        return u32::try_from(n).map_err(|_| anyhow::anyhow!("dim must be >= 0, got {n}"));
     }
-    anyhow::bail!("expected int or dim expr, got {}", v.get_type())
+    anyhow::bail!("expected concrete int for grid/block dim, got {}", v.get_type())
 }
 
-fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[DimExpr; 3]> {
+fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[u32; 3]> {
     if let Some(tup) = starlark::values::tuple::TupleRef::from_value(v) {
         let items = tup.content();
         return match items.len() {
-            1 => Ok([unpack_dim_expr(items[0])?, DimExpr::Const(1), DimExpr::Const(1)]),
-            2 => Ok([
-                unpack_dim_expr(items[0])?,
-                unpack_dim_expr(items[1])?,
-                DimExpr::Const(1),
-            ]),
-            3 => Ok([
-                unpack_dim_expr(items[0])?,
-                unpack_dim_expr(items[1])?,
-                unpack_dim_expr(items[2])?,
-            ]),
+            1 => Ok([unpack_u32(items[0])?, 1, 1]),
+            2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, 1]),
+            3 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, unpack_u32(items[2])?]),
             n => anyhow::bail!("grid/block tuple must have 1..=3 dims, got {n}"),
         };
     }
     if let Some(list) = starlark::values::list::ListRef::from_value(v) {
         let items = list.content();
         return match items.len() {
-            1 => Ok([unpack_dim_expr(items[0])?, DimExpr::Const(1), DimExpr::Const(1)]),
-            2 => Ok([
-                unpack_dim_expr(items[0])?,
-                unpack_dim_expr(items[1])?,
-                DimExpr::Const(1),
-            ]),
-            3 => Ok([
-                unpack_dim_expr(items[0])?,
-                unpack_dim_expr(items[1])?,
-                unpack_dim_expr(items[2])?,
-            ]),
+            1 => Ok([unpack_u32(items[0])?, 1, 1]),
+            2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, 1]),
+            3 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, unpack_u32(items[2])?]),
             n => anyhow::bail!("grid/block list must have 1..=3 dims, got {n}"),
         };
     }
-    Ok([unpack_dim_expr(v)?, DimExpr::Const(1), DimExpr::Const(1)])
+    Ok([unpack_u32(v)?, 1, 1])
 }
 
 fn unpack_launch_args<'v>(args: NoneOr<UnpackList<Star<'v>>>) -> anyhow::Result<Vec<LaunchArg>> {
@@ -417,12 +610,124 @@ fn unpack_launch_args<'v>(args: NoneOr<UnpackList<Star<'v>>>) -> anyhow::Result<
             .items
             .into_iter()
             .map(|v| {
-                v.downcast_ref::<LaunchArgValue>()
-                    .map(|a| a.0.clone())
-                    .ok_or_else(|| anyhow::anyhow!("launch arg must be a LaunchArg helper, got {}", v.get_type()))
+                if let Some(a) = v.downcast_ref::<LaunchArgValue>() {
+                    return Ok(a.0.clone());
+                }
+                if let Some(b) = v.unpack_bool() {
+                    return Ok(LaunchArg::ConstU32(u32::from(b)));
+                }
+                if let Some(n) = v.unpack_i32() {
+                    return Ok(if n >= 0 {
+                        LaunchArg::ConstU32(n as u32)
+                    } else {
+                        LaunchArg::ConstI32(n)
+                    });
+                }
+                if let Some(f) = v.downcast_ref::<starlark::values::float::StarlarkFloat>() {
+                    return Ok(LaunchArg::ConstF32(f.0 as f32));
+                }
+                if let Some(s) = v.unpack_str() {
+                    return match s {
+                        "__WINDOW__" => Ok(LaunchArg::DeviceWindowPtr),
+                        "__SEQ_KV_META__" => Ok(LaunchArg::SeqKvMeta),
+                        "__STEP_PLAN__" => Ok(LaunchArg::StepPlan),
+                        "__SCRATCH__" => Ok(LaunchArg::ScratchPtr),
+                        "__ZEROED_SCRATCH__" => Ok(LaunchArg::ZeroedScratchPtr),
+                        "__LIVE_ROWS__" => Ok(LaunchArg::LiveRows),
+                        "__BUCKET_ROWS__" => Ok(LaunchArg::BucketRows),
+                        "__NULL__" => Ok(LaunchArg::NullPtr),
+                        other => anyhow::bail!("unexpected string launch arg `{other}`"),
+                    };
+                }
+                anyhow::bail!(
+                    "launch arg must be a LaunchArg helper or scalar literal, got {}",
+                    v.get_type()
+                )
             })
             .collect(),
     }
+}
+
+fn unpack_constants<'v>(
+    constants: NoneOr<UnpackDictEntries<i32, Star<'v>>>,
+) -> anyhow::Result<Vec<(u32, ConstantValue)>> {
+    let NoneOr::Other(dict) = constants else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(dict.entries.len());
+    for (idx, val) in dict.entries {
+        let idx = u32::try_from(idx).map_err(|_| anyhow::anyhow!("negative constant index {idx}"))?;
+        let cv = if let Some(b) = val.unpack_bool() {
+            ConstantValue::Bool(b)
+        } else if let Some(n) = val.unpack_i32() {
+            if n >= 0 {
+                ConstantValue::U32(n as u32)
+            } else {
+                ConstantValue::I32(n)
+            }
+        } else if let Some(f) = val.downcast_ref::<starlark::values::float::StarlarkFloat>() {
+            ConstantValue::F32(f.0 as f32)
+        } else {
+            anyhow::bail!(
+                "Metal function constant[{idx}] must be bool/int/float, got {}",
+                val.get_type()
+            );
+        };
+        out.push((idx, cv));
+    }
+    Ok(out)
+}
+
+fn unpack_when<'v>(
+    when: NoneOr<UnpackDictEntries<String, Star<'v>>>,
+) -> anyhow::Result<Vec<(String, WhenValue)>> {
+    let NoneOr::Other(dict) = when else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(dict.entries.len());
+    for (k, val) in dict.entries {
+        let wv = if let Some(d) = val.downcast_ref::<DtypeValue>() {
+            WhenValue::Dtype(d.0)
+        } else if let Some(p) = val.downcast_ref::<PrecisionValue>() {
+            WhenValue::Dtype(p.0.dtype)
+        } else if let Some(b) = val.unpack_bool() {
+            WhenValue::Bool(b)
+        } else if let Some(n) = val.unpack_i32() {
+            if n >= 0 {
+                WhenValue::U32(n as u32)
+            } else {
+                WhenValue::I32(n)
+            }
+        } else if let Some(f) = val.downcast_ref::<starlark::values::float::StarlarkFloat>() {
+            WhenValue::F32(f.0 as f32)
+        } else if let Some(s) = val.unpack_str() {
+            WhenValue::Str(s.to_owned())
+        } else {
+            anyhow::bail!("unsupported `when[{k}]` value type `{}`", val.get_type());
+        };
+        out.push((k, wv));
+    }
+    Ok(out)
+}
+
+fn unpack_fn_name<'v>(v: Star<'v>) -> anyhow::Result<String> {
+    if let Some(s) = v.unpack_str() {
+        return Ok(s.to_owned());
+    }
+    if v.get_type() == "function" {
+        let repr = v.to_repr();
+        let trimmed = repr
+            .strip_prefix("<function ")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(&repr);
+        let name = trimmed.rsplit('.').next().unwrap_or(trimmed);
+        return Ok(name.to_owned());
+    }
+    anyhow::bail!(
+        "`configure` must be a function or function name string, got {} ({})",
+        v.get_type(),
+        v.to_repr()
+    )
 }
 
 fn unpack_scratch<'v>(v: NoneOr<Star<'v>>) -> anyhow::Result<ScratchSpec> {
@@ -453,8 +758,8 @@ fn build_generic_launch<'v>(
             .into_iter()
             .map(|v| {
                 v.downcast_ref::<LaunchPassValue>()
-                    .map(|p| p.0.clone())
-                    .ok_or_else(|| anyhow::anyhow!("`passes` element must be `launch_pass(...)`"))
+                    .map(|p| p.pass.clone())
+                    .ok_or_else(|| anyhow::anyhow!("`passes` element must be `launch(...)`"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?,
         NoneOr::None => {
@@ -464,18 +769,22 @@ fn build_generic_launch<'v>(
                 .to_owned();
             let grid = match grid {
                 NoneOr::Other(g) => unpack_dim3(g)?,
-                NoneOr::None => [DimExpr::LiveRowsCeilDiv(1), DimExpr::Const(1), DimExpr::Const(1)],
+                NoneOr::None => [1, 1, 1],
             };
             let block = match block {
                 NoneOr::Other(b) => unpack_dim3(b)?,
-                NoneOr::None => [DimExpr::Const(256), DimExpr::Const(1), DimExpr::Const(1)],
+                NoneOr::None => [256, 1, 1],
             };
             vec![LaunchPass {
+                source: binary.to_owned(),
                 entry,
                 grid,
                 block,
                 max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
                 shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+                arch_accelerated: false,
+                constants: Vec::new(),
+                threadgroup_mem: Vec::new(),
                 args: unpack_launch_args(args)?,
             }]
         }
@@ -483,6 +792,7 @@ fn build_generic_launch<'v>(
     Ok(GenericLaunchSpec {
         binary: binary.to_owned(),
         binary_bytes: Vec::new(),
+        step_prepare: None,
         passes: pass_list,
         scratch,
     })
@@ -578,33 +888,87 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
 
-    // ---- DimExpr helpers ----
-    fn live_rows_div(#[starlark(default = 1)] div: i32) -> anyhow::Result<DimExprValue> {
-        Ok(DimExprValue(DimExpr::LiveRowsCeilDiv(u32::try_from(div)?.max(1))))
-    }
-    fn bucket_rows_div(#[starlark(default = 1)] div: i32) -> anyhow::Result<DimExprValue> {
-        Ok(DimExprValue(DimExpr::BucketRowsCeilDiv(u32::try_from(div)?.max(1))))
-    }
-    fn cols_div(
+    const WINDOW: &str = "__WINDOW__";
+    const SEQ_KV_META: &str = "__SEQ_KV_META__";
+    const STEP_PLAN: &str = "__STEP_PLAN__";
+    const SCRATCH: &str = "__SCRATCH__";
+    const ZEROED_SCRATCH: &str = "__ZEROED_SCRATCH__";
+    const LIVE_ROWS: &str = "__LIVE_ROWS__";
+    const BUCKET_ROWS_ARG: &str = "__BUCKET_ROWS__";
+    const NULL_PTR: &str = "__NULL__";
+
+    // ---- Uppercase v6 Tier-1 LaunchArg helpers (§4.3) ----
+    #[allow(non_snake_case)]
+    fn IN(
         #[starlark(require = pos)] slot: &str,
-        #[starlark(default = 1)] div: i32,
-    ) -> anyhow::Result<DimExprValue> {
-        Ok(DimExprValue(DimExpr::ColsCeilDiv {
+        #[starlark(default = true)] offset: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::InPtr {
             slot: slot.to_owned(),
-            div: u32::try_from(div)?.max(1),
+            offset_by_window: offset,
         }))
     }
-    fn attr_div(
-        #[starlark(require = pos)] name: &str,
-        #[starlark(default = 1)] div: i32,
-    ) -> anyhow::Result<DimExprValue> {
-        Ok(DimExprValue(DimExpr::AttrCeilDiv {
+    #[allow(non_snake_case)]
+    fn IN_AUX(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = 0)] index: i32,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::InAuxPtr {
+            slot: slot.to_owned(),
+            index: u8::try_from(index)?,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn OUT(
+        #[starlark(default = "out")] slot: &str,
+        #[starlark(default = true)] offset: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::OutPtr {
+            slot: slot.to_owned(),
+            offset_by_window: offset,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn KV_PAGES(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = 0)] plane: i32,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::KvPages {
+            slot: slot.to_owned(),
+            plane: u8::try_from(plane)?,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn KV_K(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::KvPages {
+            slot: slot.to_owned(),
+            plane: 0,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn KV_V(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::KvPages {
+            slot: slot.to_owned(),
+            plane: 1,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn ATTR(#[starlark(require = pos)] name: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Attr {
             name: name.to_owned(),
-            div: u32::try_from(div)?.max(1),
         }))
     }
-    fn sm_mul(#[starlark(default = 1)] mult: i32) -> anyhow::Result<DimExprValue> {
-        Ok(DimExprValue(DimExpr::SmCountMul(u32::try_from(mult)?.max(1))))
+    #[allow(non_snake_case)]
+    fn COLS(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Cols {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn STRIDE(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Stride {
+            slot: slot.to_owned(),
+        }))
     }
 
     // ---- LaunchArg helpers ----
@@ -678,7 +1042,279 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         Ok(LaunchArgValue(LaunchArg::ConstU64(u64::try_from(v)?)))
     }
 
-    // ---- LaunchPass & KernelImpl constructors ----
+    // ---- Concrete v6 Tier-1 launch / plan / blas_gemm / variant / kernel constructors ----
+    fn launch<'v>(
+        #[starlark(require = named, default = "")] source: &str,
+        #[starlark(require = named)] entry: &str,
+        #[starlark(require = named)] grid: Star<'v>,
+        #[starlark(require = named)] block: Star<'v>,
+        #[starlark(require = named, default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(require = named, default = 0)] smem: i32,
+        #[starlark(require = named, default = 0)] shared_mem_bytes: i32,
+        #[starlark(require = named, default = 0)] max_dynamic_smem: i32,
+        #[starlark(require = named, default = false)] arch_accelerated: bool,
+        #[starlark(require = named, default = NoneOr::None)] constants: NoneOr<
+            UnpackDictEntries<i32, Star<'v>>,
+        >,
+        #[starlark(require = named, default = NoneOr::None)] threadgroup_mem: NoneOr<
+            UnpackList<i32>,
+        >,
+        #[starlark(require = named, default = 0)] scratch_bytes: i32,
+        #[starlark(require = named, default = 0)] zeroed_bytes: i32,
+        #[starlark(require = named, default = NoneOr::None)] key: NoneOr<String>,
+        #[starlark(require = named, default = 0)] plan_bytes: i32,
+    ) -> anyhow::Result<LaunchPassValue> {
+        let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
+        let tg_mem = match threadgroup_mem {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(list) => list
+                .items
+                .into_iter()
+                .map(|n| u32::try_from(n).map_err(|_| anyhow::anyhow!("negative threadgroup_mem")))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        Ok(LaunchPassValue {
+            pass: LaunchPass {
+                source: source.to_owned(),
+                entry: entry.to_owned(),
+                grid: unpack_dim3(grid)?,
+                block: unpack_dim3(block)?,
+                shared_mem_bytes: smem_u32,
+                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
+                arch_accelerated,
+                constants: unpack_constants(constants)?,
+                threadgroup_mem: tg_mem,
+                args: unpack_launch_args(args)?,
+            },
+            step_key: key.into_option(),
+            plan_bytes: u64::try_from(plan_bytes).unwrap_or(0),
+            scratch_bytes: u64::try_from(scratch_bytes).unwrap_or(0),
+            zeroed_bytes: u64::try_from(zeroed_bytes).unwrap_or(0),
+        })
+    }
+
+    fn blas_gemm(
+        a: &str,
+        b: &str,
+        out: &str,
+        m: i32,
+        n: i32,
+        k: i32,
+        #[starlark(default = UnpackFloat(1.0))] alpha: UnpackFloat,
+        #[starlark(default = UnpackFloat(0.0))] beta: UnpackFloat,
+    ) -> anyhow::Result<BlasGemmPassValue> {
+        Ok(BlasGemmPassValue(BlasGemmPass {
+            a: a.to_owned(),
+            b: b.to_owned(),
+            out: out.to_owned(),
+            m: u32::try_from(m)?,
+            n: u32::try_from(n)?,
+            k: u32::try_from(k)?,
+            alpha: alpha.0 as f32,
+            beta: beta.0 as f32,
+        }))
+    }
+
+    fn plan<'v>(
+        passes: UnpackList<Star<'v>>,
+        #[starlark(default = NoneOr::None)] step_prepare: NoneOr<Star<'v>>,
+        #[starlark(default = 0)] scratch_bytes: i32,
+        #[starlark(default = 0)] zeroed_bytes: i32,
+    ) -> anyhow::Result<ConcretePlanValue> {
+        let mut out_passes = Vec::with_capacity(passes.items.len());
+        let mut total_scratch = u64::try_from(scratch_bytes).unwrap_or(0);
+        let mut total_zeroed = u64::try_from(zeroed_bytes).unwrap_or(0);
+        for item in passes.items {
+            if let Some(lp) = item.downcast_ref::<LaunchPassValue>() {
+                total_scratch = total_scratch.max(lp.scratch_bytes);
+                total_zeroed = total_zeroed.max(lp.zeroed_bytes);
+                out_passes.push(PassOp::Launch(lp.pass.clone()));
+            } else if let Some(bg) = item.downcast_ref::<BlasGemmPassValue>() {
+                out_passes.push(PassOp::BlasGemm(bg.0.clone()));
+            } else {
+                anyhow::bail!(
+                    "`plan(passes=[...])` items must be `launch(...)` or `blas_gemm(...)`, got {}",
+                    item.get_type()
+                );
+            }
+        }
+        let step_prepare = match step_prepare {
+            NoneOr::None => None,
+            NoneOr::Other(v) => {
+                let lp = v
+                    .downcast_ref::<LaunchPassValue>()
+                    .ok_or_else(|| anyhow::anyhow!("`step_prepare` must be `launch(key=..., ...)`"))?;
+                let key = lp
+                    .step_key
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("`step_prepare` launch requires `key = ...`"))?;
+                Some(StepPrepareSpec {
+                    key,
+                    plan_bytes: lp.plan_bytes,
+                    pass: lp.pass.clone(),
+                })
+            }
+        };
+        Ok(ConcretePlanValue(ConcreteLaunchPlan {
+            step_prepare,
+            passes: out_passes,
+            scratch_bytes: total_scratch,
+            zeroed_bytes: total_zeroed,
+        }))
+    }
+
+    fn variant<'v>(
+        #[starlark(require = named, default = NoneOr::None)] when: NoneOr<
+            UnpackDictEntries<String, Star<'v>>,
+        >,
+        #[starlark(require = named)] configure: Star<'v>,
+    ) -> anyhow::Result<VariantValue> {
+        Ok(VariantValue(ConfigureVariant {
+            when: unpack_when(when)?,
+            configure_fn: unpack_fn_name(configure)?,
+        }))
+    }
+
+    fn kernel<'v>(
+        #[starlark(require = pos)] symbol: &str,
+        #[starlark(default = NoneOr::None)] pattern: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] target: NoneOr<&str>,
+        #[starlark(default = "")] form: &str,
+        #[starlark(default = 0)] priority: i32,
+        #[starlark(default = "pre")] stage: &str,
+        #[starlark(default = false)] unconditional: bool,
+        #[starlark(default = NoneOr::None)] may_decline: NoneOr<bool>,
+        #[starlark(default = false)] forbids_aliasing: bool,
+        #[starlark(default = NoneOr::None)] abi: NoneOr<UnpackList<String>>,
+        #[starlark(default = UnpackFloat(20.0))] cost_us: UnpackFloat,
+        #[starlark(default = NoneOr::None)] inplace: NoneOr<UnpackDictEntries<String, String>>,
+        #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
+        #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
+        #[starlark(default = NoneOr::None)] variants: NoneOr<UnpackList<Star<'v>>>,
+        #[starlark(default = false)] builtin: bool,
+        #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<NoneType> {
+        let _ = pattern;
+        let stage = parse_stage(stage)?;
+        let abi = match abi {
+            NoneOr::None => BindingAbi::capture_safe(),
+            NoneOr::Other(tokens) => BindingAbi::from_params(
+                tokens
+                    .items
+                    .iter()
+                    .map(|t| parse_row_source(t))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            ),
+        };
+        let inplace = match inplace {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d.entries,
+        };
+        let layout_reqs = match layout {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d
+                .entries
+                .into_iter()
+                .map(|(slot, tok)| Ok((slot, parse_layout_req(&tok)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let require = match require {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(d) => d
+                .entries
+                .into_iter()
+                .map(|(slot, val)| {
+                    let r = val
+                        .downcast_ref::<TensorReqValue>()
+                        .ok_or_else(|| anyhow::anyhow!("`require[{slot}]` must be `req(...)`"))?;
+                    Ok((slot, r.0.clone()))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+
+        let (ctx_path, ctx_src, ctx_base, ctx_target) = MANIFEST_CTX.with(|c| {
+            let b = c.borrow();
+            (
+                b.path.clone(),
+                b.source.clone(),
+                b.base_dir.clone(),
+                b.default_target.clone(),
+            )
+        });
+        let target_str = target
+            .into_option()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if ctx_target.is_empty() {
+                    "cuda".to_owned()
+                } else {
+                    ctx_target
+                }
+            });
+
+        let impl_ = if let NoneOr::Other(v) = r#impl {
+            v.downcast_ref::<KernelImplValue>()
+                .ok_or_else(|| anyhow::anyhow!("`impl` must be a kernel impl constructor"))?
+                .0
+                .clone()
+        } else if let NoneOr::Other(vlist) = variants {
+            let parsed = vlist
+                .items
+                .into_iter()
+                .map(|v| {
+                    v.downcast_ref::<VariantValue>()
+                        .map(|vv| vv.0.clone())
+                        .ok_or_else(|| anyhow::anyhow!("`variants` item must be `variant(...)`"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            KernelImpl::PoemConfigure(PoemConfigureSpec {
+                manifest_path: ctx_path,
+                manifest_source: ctx_src.clone(),
+                base_dir: ctx_base,
+                variants: parsed,
+                builtin_fallback: builtin,
+            })
+        } else {
+            KernelImpl::Builtin
+        };
+
+        let may_decline = may_decline
+            .into_option()
+            .unwrap_or(!(unconditional || impl_.is_exhaustive_bucket_table()));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(target_str.as_bytes());
+        hasher.update(b":");
+        hasher.update(symbol.as_bytes());
+        hasher.update(b":");
+        hasher.update(form.as_bytes());
+        hasher.update(b":");
+        hasher.update(ctx_src.as_bytes());
+        let impl_hash = *hasher.finalize().as_bytes();
+
+        COLLECTED_SPECS.with(|list| {
+            list.borrow_mut().push(KernelSpec {
+                symbol: symbol.to_owned(),
+                form: form.to_owned(),
+                target: target_str,
+                priority: u32::try_from(priority).unwrap_or(0),
+                stage,
+                abi,
+                cost_us: cost_us.0 as f32,
+                unconditional,
+                may_decline,
+                forbids_aliasing,
+                inplace,
+                layout_reqs,
+                require,
+                scratch: impl_.scratch(),
+                impl_,
+                impl_hash,
+            });
+        });
+        Ok(NoneType)
+    }
+
+    // ---- Legacy pass constructor (concrete [u32; 3] dims, zero DimExpr) ----
     fn launch_pass<'v>(
         entry: &str,
         grid: Star<'v>,
@@ -687,14 +1323,24 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = 0)] max_dynamic_smem: i32,
         #[starlark(default = 0)] shared_mem_bytes: i32,
     ) -> anyhow::Result<LaunchPassValue> {
-        Ok(LaunchPassValue(LaunchPass {
-            entry: entry.to_owned(),
-            grid: unpack_dim3(grid)?,
-            block: unpack_dim3(block)?,
-            max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
-            shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
-            args: unpack_launch_args(args)?,
-        }))
+        Ok(LaunchPassValue {
+            pass: LaunchPass {
+                source: String::new(),
+                entry: entry.to_owned(),
+                grid: unpack_dim3(grid)?,
+                block: unpack_dim3(block)?,
+                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
+                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+                arch_accelerated: false,
+                constants: Vec::new(),
+                threadgroup_mem: Vec::new(),
+                args: unpack_launch_args(args)?,
+            },
+            step_key: None,
+            plan_bytes: 0,
+            scratch_bytes: 0,
+            zeroed_bytes: 0,
+        })
     }
 
     fn cuda_launch<'v>(
@@ -1131,22 +1777,235 @@ pub fn eval_pattern_source(
     Ok(collected)
 }
 
-/// Evaluates a Starlark backend optimization manifest (`kernels/<backend>/optim.star`),
+/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`),
 /// returning all declared [`KernelSpec`]s.
 pub fn eval_optim_source(filename: &str, source: &str) -> anyhow::Result<Vec<KernelSpec>> {
+    eval_manifest_source(filename, source, &[])
+}
+
+/// Evaluates a backend kernel manifest (`kernels/<backend>/<domain>/<domain>.poem`)
+/// with optional `//lib/*.poem` libraries available for `load(...)`.
+pub fn eval_manifest_source(
+    filename: &str,
+    source: &str,
+    libs: &[(&str, &str)],
+) -> anyhow::Result<Vec<KernelSpec>> {
     let globals = pattern_eval_globals();
-    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let base_dir = std::path::Path::new(filename)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let default_target = filename
+        .split('/')
+        .next()
+        .filter(|s| {
+            matches!(
+                *s,
+                "cuda" | "rocm" | "metal" | "vulkan" | "wgpu" | "gpu" | "cerebras" | "xla"
+            )
+        })
+        .unwrap_or("cuda")
+        .to_owned();
+
+    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
+    let mut frozen_libs: BTreeMap<String, FrozenModule> = BTreeMap::new();
     let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
         .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
+    for load in ast.loads() {
+        if let Some(&dep_src) = lib_sources.get(load.module_id) {
+            let dep_ast = AstModule::parse(load.module_id, dep_src.to_owned(), &star_dialect())
+                .map_err(|e| anyhow::anyhow!("{}: {e}", load.module_id))?;
+            let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
+                {
+                    let mut eval = Evaluator::new(&module);
+                    eval.eval_module(dep_ast, globals)
+                        .map_err(|e| anyhow::anyhow!("{}: {e:?}", load.module_id))?;
+                }
+                module
+                    .freeze_named(starlark::values::FrozenHeapName::User(Box::new(
+                        load.module_id.to_owned(),
+                    )))
+                    .map_err(|e| anyhow::anyhow!("{}: {e:?}", load.module_id))
+            })?;
+            frozen_libs.insert(load.module_id.to_owned(), frozen);
+        }
+    }
+
+    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let prev_ctx = MANIFEST_CTX.with(|c| {
+        std::mem::replace(
+            &mut *c.borrow_mut(),
+            ManifestCtx {
+                path: filename.to_owned(),
+                source: source.to_owned(),
+                base_dir,
+                default_target,
+            },
+        )
+    });
+
     let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
+        let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let loader = ReturnFileLoader {
+            modules: &loader_map,
+        };
         let mut eval = Evaluator::new(&module);
+        eval.set_loader(&loader);
         eval.eval_module(ast, globals)
             .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
         Ok(())
     });
+
+    MANIFEST_CTX.with(|c| *c.borrow_mut() = prev_ctx);
     let collected = COLLECTED_SPECS.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev));
     eval_res?;
     Ok(collected)
+}
+
+/// Checks whether a variant's `when = {...}` predicate matches `(call, dev)`.
+#[must_use]
+pub fn when_matches(when: &[(String, WhenValue)], call: &CallSnapshot, dev: &DevSnapshot) -> bool {
+    for (key, expected) in when {
+        if let Some(slot) = key.strip_suffix(".dtype") {
+            let WhenValue::Dtype(want) = expected else {
+                return false;
+            };
+            if call.dtypes.get(slot) != Some(want) {
+                return false;
+            }
+            continue;
+        }
+        match key.as_str() {
+            "sm_major" => {
+                if !matches!(expected, WhenValue::U32(v) if *v == dev.sm_major) {
+                    return false;
+                }
+            }
+            "sm_minor" => {
+                if !matches!(expected, WhenValue::U32(v) if *v == dev.sm_minor) {
+                    return false;
+                }
+            }
+            "sm" => {
+                let sm = dev.sm_major * 10 + dev.sm_minor;
+                if !matches!(expected, WhenValue::U32(v) if *v == sm) {
+                    return false;
+                }
+            }
+            "ipc_p2p" => {
+                if !matches!(expected, WhenValue::Bool(b) if *b == dev.ipc_p2p) {
+                    return false;
+                }
+            }
+            "target" => {
+                if !matches!(expected, WhenValue::Str(s) if s == &dev.target) {
+                    return false;
+                }
+            }
+            attr_name => {
+                let Some(actual) = call.attrs.get(attr_name) else {
+                    return false;
+                };
+                let ok = match (actual, expected) {
+                    (BoundAttr::Bool(a), WhenValue::Bool(b)) => a == b,
+                    (BoundAttr::U32(a), WhenValue::U32(b)) => a == b,
+                    (BoundAttr::I32(a), WhenValue::I32(b)) => a == b,
+                    (BoundAttr::I32(a), WhenValue::U32(b)) => *a >= 0 && (*a as u32) == *b,
+                    (BoundAttr::F32(a), WhenValue::F32(b)) => (a - b).abs() <= 1e-6,
+                    (BoundAttr::Str(a), WhenValue::Str(b)) => a == b,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates `configure(call, dev)` variants of a [`PoemConfigureSpec`] at
+/// model `load()` time, returning `Ok(Some(plan))` for the first matching
+/// variant that returns a concrete `launch(...)` or `plan(...)`, or `Ok(None)`
+/// if all matching variants decline cleanly.
+pub fn eval_configure_variants(
+    spec: &PoemConfigureSpec,
+    call: &CallSnapshot,
+    dev: &DevSnapshot,
+) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+    let matching: Vec<&ConfigureVariant> = spec
+        .variants
+        .iter()
+        .filter(|v| when_matches(&v.when, call, dev))
+        .collect();
+    if matching.is_empty() {
+        return Ok(None);
+    }
+
+    let globals = pattern_eval_globals();
+    let ast = AstModule::parse(
+        &spec.manifest_path,
+        spec.manifest_source.clone(),
+        &star_dialect(),
+    )
+    .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+
+    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+        let mut eval = Evaluator::new(&module);
+        eval.eval_module(ast, globals)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+
+        let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
+        let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
+        module.set("__pie_call", call_val);
+        module.set("__pie_dev", dev_val);
+
+        for var in matching {
+            let invoke_src = format!("{}(__pie_call, __pie_dev)", var.configure_fn);
+            let invoke_ast = AstModule::parse(
+                &spec.manifest_path,
+                invoke_src,
+                &star_dialect(),
+            )
+            .map_err(|e| anyhow::anyhow!("{}: invalid configure fn `{}`: {e}", spec.manifest_path, var.configure_fn))?;
+            let out = eval
+                .eval_module(invoke_ast, globals)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: `{}()` failed: {e}",
+                        spec.manifest_path,
+                        var.configure_fn
+                    )
+                })?;
+            if out.is_none() {
+                continue;
+            }
+            if let Some(lp) = out.downcast_ref::<LaunchPassValue>() {
+                return Ok(Some(ConcreteLaunchPlan {
+                    step_prepare: None,
+                    passes: vec![PassOp::Launch(lp.pass.clone())],
+                    scratch_bytes: lp.scratch_bytes,
+                    zeroed_bytes: lp.zeroed_bytes,
+                }));
+            }
+            if let Some(cp) = out.downcast_ref::<ConcretePlanValue>() {
+                return Ok(Some(cp.0.clone()));
+            }
+            anyhow::bail!(
+                "{}: `{}()` must return `launch(...)`, `plan(...)`, or `None`, got {}",
+                spec.manifest_path,
+                var.configure_fn,
+                out.get_type()
+            );
+        }
+        Ok(None)
+    });
+    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
+    result
 }
 
 #[cfg(test)]
@@ -1154,7 +2013,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn star_pattern_traces_real_poem_norm_lib_and_captures_consts() {
+    fn poem_pattern_traces_real_poem_norm_lib_and_captures_consts() {
         let elemwise_lib = include_str!("../../../../models/lib/elemwise.poem");
         let norm_lib = include_str!("../../../../models/lib/norm.poem");
         let pat_src = r#"
@@ -1180,7 +2039,7 @@ pattern_def(
 )
 "#;
         let specs = eval_pattern_source(
-            "norm.star",
+            "norm.poem",
             pat_src,
             &[
                 ("//lib/elemwise.poem", elemwise_lib),
@@ -1200,65 +2059,153 @@ pattern_def(
     }
 
     #[test]
-    fn star_optim_declares_tensor_reqs_inplace_and_layout() {
-        let src = r#"
-optim(
-    symbol = "fused.residual_add_rmsnorm",
-    target = "cuda",
-    unconditional = True,
-    inplace = {"y_out": "y"},
-    require = {"x": req(dtype = dtype.bf16, contiguous = True, align_cols = 16, max_cols = 8192)},
+    fn poem_configure_computes_cuda_template_and_declines_wrong_sm() {
+        let manifest = r#"
+def _w8a16_sm90(call, dev):
+    if dev.sm_major != 9:
+        return None
+    smem = 49152
+    if smem > dev.max_smem_optin:
+        return None
+    m, n, k = call.bucket_rows, call.cols("w"), call.cols("x")
+    return launch(
+        source = "gemm_w8a16_sm90.cu",
+        entry = "w8a16_wgmma_bf16<64, 128>",
+        grid = [(m + 63) // 64, (n + 127) // 128, 1],
+        block = [128, 1, 1],
+        smem = smem,
+        arch_accelerated = True,
+        args = [IN("x"), IN("w"), IN_AUX("w"), OUT(), k, n, WINDOW],
+    )
+
+kernel(
+    "matmul",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16, "sm_major": 9}, configure = _w8a16_sm90),
+    ],
 )
 "#;
-        let specs = eval_optim_source("optim.star", src).expect("eval optim");
+        let specs = eval_optim_source("cuda/linear/linear.poem", manifest).expect("eval manifest");
         assert_eq!(specs.len(), 1);
-        assert!(specs[0].unconditional);
-        assert_eq!(specs[0].inplace, vec![("y_out".into(), "y".into())]);
-        assert_eq!(specs[0].require.len(), 1);
-        assert_eq!(specs[0].require[0].1.dtype, Some(Dtype::Bf16));
-        assert_eq!(specs[0].require[0].1.max_cols, Some(8192));
+        let KernelImpl::PoemConfigure(cfg) = &specs[0].impl_ else {
+            panic!("expected PoemConfigure");
+        };
+
+        let mut call = CallSnapshot {
+            symbol: "matmul".into(),
+            bucket_rows: 130,
+            ..Default::default()
+        };
+        call.cols.insert("x".into(), 4096);
+        call.cols.insert("w".into(), 1024);
+        call.dtypes.insert("x".into(), Dtype::Bf16);
+
+        // SM 8.9 (L40S): cleanly declines at load time!
+        let l40s = DevSnapshot {
+            sm_major: 8,
+            sm_minor: 9,
+            ..Default::default()
+        };
+        assert!(
+            eval_configure_variants(cfg, &call, &l40s)
+                .expect("eval l40s")
+                .is_none()
+        );
+
+        // SM 9.0 (H100): produces concrete template entry & grid!
+        let h100 = DevSnapshot {
+            sm_major: 9,
+            sm_minor: 0,
+            max_smem_optin: 227328,
+            ..Default::default()
+        };
+        let plan = eval_configure_variants(cfg, &call, &h100)
+            .expect("eval h100")
+            .expect("h100 matches");
+        assert_eq!(plan.passes.len(), 1);
+        let PassOp::Launch(p) = &plan.passes[0] else {
+            panic!("expected Launch pass");
+        };
+        assert_eq!(p.source, "gemm_w8a16_sm90.cu");
+        assert_eq!(p.entry, "w8a16_wgmma_bf16<64, 128>");
+        assert_eq!(p.grid, [3, 8, 1]);
+        assert_eq!(p.block, [128, 1, 1]);
+        assert_eq!(p.shared_mem_bytes, 49152);
+        assert!(p.arch_accelerated);
+        assert_eq!(p.args.len(), 7);
+        assert_eq!(p.args[4], LaunchArg::ConstU32(4096));
+        assert_eq!(p.args[5], LaunchArg::ConstU32(1024));
+        assert_eq!(p.args[6], LaunchArg::DeviceWindowPtr);
     }
 
     #[test]
-    fn star_optim_parses_layer1_layer2_and_by_bucket_rows() {
-        let src = r#"
-optim(
-    symbol = "acme.custom_rmsnorm",
-    target = "cuda",
-    impl = by_bucket_rows([
-        (64, cuda_launch(
-            binary = file("decode_norm.ptx"),
-            entry = "decode_norm_kernel",
-            grid = (live_rows_div(1), 1, 1),
-            block = (256, 1, 1),
-            max_dynamic_smem = 65536,
-            args = [offset_ptr("x"), in_ptr("w"), mut_offset_ptr("out"), live_rows(), cols("x"), attr("eps"), scratch_ptr()],
-            scratch = scratch(ephemeral = 4096, zeroed = 256),
-        )),
-        (OTHERWISE, so_plugin(
-            library = file("libprefill_norm.so"),
-            entry = "pie_kernel_prefill_norm",
-            scratch = scratch(ephemeral_per_row = 128, shared_plan_key = "norm_plan"),
-        )),
-    ]),
+    fn poem_configure_supports_metal_constants_threadgroup_and_step_prepare() {
+        let manifest = r#"
+def _metal_paged_sdpa(call, dev):
+    hd = call.attr("head_dim")
+    gqa = call.attr("q_heads") // call.attr("kv_heads")
+    prep = launch(
+        key = "paged_attn_plan",
+        source = "paged.metal",
+        entry = "pie_paged_step_prepare",
+        grid = [1, 1, 1],
+        block = [256, 1, 1],
+        plan_bytes = 65536,
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW],
+    )
+    main = launch(
+        source = "sdpa_paged_mma.metal",
+        entry = "sdpa_paged_bf16",
+        constants = {0: hd, 1: gqa, 2: call.attr("causal")},
+        threadgroup_mem = [hd * 64 * 2, 128 * 4],
+        grid = [call.bucket_rows, call.attr("kv_heads"), 1],
+        block = [128, 1, 1],
+        args = [IN("q"), KV_PAGES("kv"), SEQ_KV_META, STEP_PLAN, OUT(), ATTR("sm_scale"), WINDOW],
+    )
+    return plan(step_prepare = prep, passes = [main])
+
+kernel(
+    "attn.paged",
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _metal_paged_sdpa)],
 )
 "#;
-        let specs = eval_optim_source("optim.star", src).expect("eval optim");
-        assert_eq!(specs.len(), 1);
-        assert!(!specs[0].may_decline, "exhaustive by_bucket_rows defaults to may_decline = false");
-        let KernelImpl::ByBucketRows(arms) = &specs[0].impl_ else {
-            panic!("expected ByBucketRows");
+        let specs = eval_optim_source("metal/attn/attn.poem", manifest).expect("eval metal");
+        let KernelImpl::PoemConfigure(cfg) = &specs[0].impl_ else {
+            panic!("expected PoemConfigure");
         };
-        assert_eq!(arms.len(), 2);
-        assert_eq!(arms[0].max_rows, Some(64));
-        assert_eq!(arms[1].max_rows, None);
-        let KernelImpl::CudaLaunch(g) = arms[0].impl_.as_ref() else {
-            panic!("expected CudaLaunch");
+        let mut call = CallSnapshot {
+            symbol: "attn.paged".into(),
+            bucket_rows: 64,
+            ..Default::default()
         };
-        assert_eq!(g.binary, "decode_norm.ptx");
-        assert_eq!(g.passes[0].max_dynamic_smem, 65536);
-        assert_eq!(g.passes[0].args.len(), 7);
-        assert_eq!(g.scratch.ephemeral_bytes, 4096);
-        assert_eq!(g.scratch.zeroed_bytes, 256);
+        call.dtypes.insert("q".into(), Dtype::Bf16);
+        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        call.attrs.insert("q_heads".into(), BoundAttr::U32(32));
+        call.attrs.insert("kv_heads".into(), BoundAttr::U32(8));
+        call.attrs.insert("causal".into(), BoundAttr::Bool(true));
+
+        let metal_dev = DevSnapshot {
+            target: "metal".into(),
+            ..Default::default()
+        };
+        let plan = eval_configure_variants(cfg, &call, &metal_dev)
+            .expect("eval metal configure")
+            .expect("metal variant matched");
+        let prep = plan.step_prepare.expect("step_prepare present");
+        assert_eq!(prep.key, "paged_attn_plan");
+        assert_eq!(prep.plan_bytes, 65536);
+        let PassOp::Launch(main) = &plan.passes[0] else {
+            panic!("expected main launch");
+        };
+        assert_eq!(main.grid, [64, 8, 1]);
+        assert_eq!(main.threadgroup_mem, vec![128 * 64 * 2, 128 * 4]);
+        assert_eq!(
+            main.constants,
+            vec![
+                (0, ConstantValue::U32(128)),
+                (1, ConstantValue::U32(4)),
+                (2, ConstantValue::Bool(true)),
+            ]
+        );
     }
 }

@@ -135,11 +135,11 @@ pub fn filter_specs_for_gpu_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poem_ir::{DimExpr, LaunchPass, ScratchSpec};
+    use poem_ir::{LaunchPass, ScratchSpec};
 
     #[test]
     fn webgpu_storage_buffer_limit_rejects_oversized_wgsl_kernel_before_arena() {
-        let mut spec = KernelSpec::builtin("gpu", "acme.wide_fusion", "");
+        let mut spec = KernelSpec::builtin("wgpu", "acme.wide_fusion", "");
         let mut args: Vec<LaunchArg> = (0..9)
             .map(|i| LaunchArg::InPtr {
                 slot: format!("in{i}"),
@@ -150,12 +150,17 @@ mod tests {
         let launch = GenericLaunchSpec {
             binary: "wide.wgsl".into(),
             binary_bytes: b"@compute @workgroup_size(64) fn main() {}".to_vec(),
+            step_prepare: None,
             passes: vec![LaunchPass {
+                source: "wide.wgsl".into(),
                 entry: "main".into(),
-                grid: [DimExpr::LiveRowsCeilDiv(1), DimExpr::Const(1), DimExpr::Const(1)],
-                block: [DimExpr::Const(64), DimExpr::Const(1), DimExpr::Const(1)],
+                grid: [1, 1, 1],
+                block: [64, 1, 1],
                 max_dynamic_smem: 0,
                 shared_mem_bytes: 0,
+                arch_accelerated: false,
+                constants: Vec::new(),
+                threadgroup_mem: Vec::new(),
                 args,
             }],
             scratch: ScratchSpec::default(),
@@ -180,6 +185,7 @@ mod tests {
         let ok = GenericLaunchSpec {
             binary: "norm.spv".into(),
             binary_bytes: bytes,
+            step_prepare: None,
             passes: vec![],
             scratch: ScratchSpec::default(),
         };
@@ -188,6 +194,7 @@ mod tests {
         let bad = GenericLaunchSpec {
             binary: "norm.spv".into(),
             binary_bytes: b"not spirv".to_vec(),
+            step_prepare: None,
             passes: vec![],
             scratch: ScratchSpec::default(),
         };

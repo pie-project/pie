@@ -67,6 +67,7 @@ pattern_def(
     ],
     ins = ["x", "weight"],
     outs = ["y"],
+    attrs = ["plus_one", "eps", "axis", "head_dim"],
     priority = 20,
 )
 

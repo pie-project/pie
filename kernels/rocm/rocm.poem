@@ -1,4 +1,4 @@
-# ROCm backend optimization manifest (`kernels/rocm/optim.star`).
+# ROCm backend optimization manifest (`kernels/rocm/rocm.poem`).
 
 TARGET = "rocm"
 
