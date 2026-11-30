@@ -796,6 +796,33 @@ fn cap_loopback_vram(
     }
 }
 
+/// The per-rank device budget loopback ranks take when none is stated.
+/// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
+/// ranks share one unified pool, so each takes its share of the capacity the
+/// device states.
+fn loopback_rank_default_budget(platform: poem_ir::Platform, local_ranks: u32, unified: Option<u64>) -> u64 {
+    const DISCRETE_SHARE: u64 = 8u64 << 30;
+    match (platform, unified) {
+        (poem_ir::Platform::Metal, Some(capacity)) if capacity > 0 => capacity / u64::from(local_ranks.max(1)),
+        _ => DISCRETE_SHARE,
+    }
+}
+
+/// The unified memory the GPU states it can hold: the operator's wired
+/// limit if set, else Metal's recommended working set. `None` off Metal.
+fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
+    if platform != poem_ir::Platform::Metal {
+        return None;
+    }
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        let ctx = engine_metal::device::Context::bind().ok()?;
+        Some(engine_metal::device::ctx::wired_limit().unwrap_or_else(|| ctx.recommended_working_set()))
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    None
+}
+
 #[cfg(feature = "net")]
 fn peer_endpoint(rank: u32, address: &str) -> comm::PeerEndpoint {
     comm::PeerEndpoint {
@@ -1606,7 +1633,6 @@ pub(crate) fn create_gpu_tp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(tp_shards, "--tp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(tp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, 8u64 << 30);
 
     let (tp_coord, tp_transport, tp_addr_str) = if tp_uses_uds_shm(all_loopback) {
         #[cfg(unix)]
@@ -1670,6 +1696,8 @@ pub(crate) fn create_gpu_tp_shard_group(
     )?;
 
     let platform = tp_group_platform(&rank_kinds)?;
+    let default_cap = loopback_rank_default_budget(platform, tp, unified_device_capacity(platform));
+    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, default_cap);
     let mut stage_res = residency;
     stage_res.disk_kv_budget = Some(0);
     if platform == poem_ir::Platform::Metal {
@@ -2063,6 +2091,29 @@ mod topology_tests {
         assert!(!all_loopback_endpoints(&remote));
         assert!(!tp_uses_uds_shm(all_loopback_endpoints(&remote)));
         assert_eq!(tp_uses_uds_shm(all_loopback_endpoints(&local)), cfg!(unix));
+    }
+
+    /// Metal loopback ranks with no stated budget split the device's unified
+    /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
+    /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
+    #[test]
+    fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
+        use poem_ir::Platform::{Cuda, Metal};
+        let gib = 1u64 << 30;
+        assert_eq!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)), 24 * gib);
+        assert!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)) > 8_900_000_000);
+        assert_eq!(loopback_rank_default_budget(Cuda, 2, Some(48 * gib)), 8 * gib);
+        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), 8 * gib);
+        assert_eq!(loopback_rank_default_budget(Metal, 2, None), 8 * gib);
+
+        // An explicit --budget-device stands.
+        let mut explicit = engine::Residency::default();
+        explicit.device.budget = Some(10 * gib);
+        cap_loopback_vram(&mut explicit, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        assert_eq!(explicit.device.budget, Some(10 * gib));
+        let mut unstated = engine::Residency::default();
+        cap_loopback_vram(&mut unstated, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        assert_eq!(unstated.device.budget, Some(24 * gib));
     }
 
     #[test]
