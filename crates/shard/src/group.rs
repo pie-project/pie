@@ -1259,6 +1259,7 @@ impl ShardGroup {
         self.submit_wave(0, frame)
     }
 
+    #[inline]
     pub fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
         if self.spec.is_solo() {
             let ticket = self.eta_shard_mut().submit(frame)?;

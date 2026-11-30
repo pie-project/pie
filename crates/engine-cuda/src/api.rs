@@ -1867,6 +1867,7 @@ impl Cuda {
     }
 
     /// `submission` fired; its completion told the sink where `announce`.
+    #[inline]
     fn fire_step(
         &mut self,
         submission: &Step,

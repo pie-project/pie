@@ -95,6 +95,7 @@ impl Wave {
     }
 
     /// Stages the wave's tables at `base`, in a carried pair's state.
+    #[inline]
     pub(super) fn fly(&mut self, context: &Context, base: u64) -> Result<()> {
         let lanes = self.pull.len();
         if lanes == 0 {
@@ -148,6 +149,7 @@ impl Wave {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn land(&mut self, context: &Context) -> Result<()> {
         let lanes = self.pull.len();
         if lanes == 0 {

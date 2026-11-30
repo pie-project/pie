@@ -481,6 +481,7 @@ macro_rules! impl_device_driver_for_engine {
                     c.expect_fire(step);
                 }
             }
+            #[inline]
             fn submit(
                 &mut self,
                 frame_id: $crate::fire::FrameId,

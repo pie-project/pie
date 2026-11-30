@@ -778,6 +778,7 @@ pub(crate) struct HeldGate {
 impl<'c> Run<'c> {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
+    #[inline]
     pub fn new(
         ctx: &'c Ctx,
         values: &'c [ValueDecl],

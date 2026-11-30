@@ -245,6 +245,7 @@ fn readout_extent(rows: u32, bucket: u32, readouts: usize) -> u64 {
 impl Shell {
     /// Prepares a step: its lanes' pages, records and tables, ahead of its
     /// fire.
+    #[inline]
     fn prepare_step<'a>(&mut self, step: StepView<'a>) -> Result<Prepared<'a>> {
         let StepView {
             lanes,

@@ -787,6 +787,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         })
     }
 
+    #[inline]
     fn fire_local(
         &mut self,
         client_frame_id: engine::fire::FrameId,
