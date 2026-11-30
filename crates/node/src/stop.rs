@@ -28,6 +28,37 @@ pub fn request_stop(pid: u32) -> bool {
     }
 }
 
+/// Ends this process at once with `code`, after flushing stdout and stderr:
+/// no destructors, no runtime shutdown, and on Windows no DLL detach (a
+/// driver's detach could wait on a lock a wedged thread holds), as `_exit`.
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: `_exit` ends the process; nothing after it runs.
+        unsafe {
+            libc::_exit(code)
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: terminating the current process ends it here; the pseudo
+        // handle needs no closing.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                code as u32,
+            )
+        };
+    }
+    #[allow(unreachable_code)]
+    std::process::exit(code)
+}
+
 /// Resolves when another process asks this one to stop ([`request_stop`]).
 /// Windows only; on Unix the request arrives as `SIGTERM`, so this never
 /// resolves there.
