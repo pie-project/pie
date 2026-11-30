@@ -95,6 +95,7 @@ pub struct Shard {
     bridge: Arc<Mutex<EventBridge>>,
     fire_facts: Mutex<HashMap<ProgramId, FireFacts>>,
     latest_live_tallies: Mutex<Vec<(String, u64)>>,
+    is_local: bool,
     piggyback_channels: bool,
     pending_inbound: Mutex<Vec<(InstanceId, u32, Vec<u8>)>>,
 }
@@ -112,6 +113,7 @@ impl Shard {
         bridge: Arc<Mutex<EventBridge>>,
         piggyback_channels: bool,
     ) -> Self {
+        let is_local = matches!(transport, Transport::Local(_));
         Self {
             transport: Mutex::new(transport),
             kind_static,
@@ -121,6 +123,7 @@ impl Shard {
             bridge,
             fire_facts: Mutex::new(HashMap::new()),
             latest_live_tallies: Mutex::new(Vec::new()),
+            is_local,
             piggyback_channels,
             pending_inbound: Mutex::new(Vec::new()),
         }
@@ -237,6 +240,12 @@ impl Shard {
 
     #[must_use]
     pub fn live_tallies_snapshot(&self) -> Vec<(String, u64)> {
+        // Local shards hold the engine's live atomic counters directly; read them
+        // fresh instead of returning a cached FireAck snapshot that can lag behind
+        // asynchronous step completions or solo submit() calls.
+        if self.is_local {
+            return self.live().snapshot();
+        }
         let cached = self.latest_live_tallies.lock().unwrap();
         if !cached.is_empty() {
             return cached.clone();

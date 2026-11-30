@@ -26,6 +26,10 @@ use engine::{
 use crate::Shard;
 
 pub const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_arch = "wasm32"))]
+const LIVE_TALLY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(not(target_arch = "wasm32"))]
+const LIVE_TALLY_CHECK_STRIDE: u64 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainReport {
@@ -198,6 +202,10 @@ pub struct ShardGroup {
     comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>>,
     has_gpu_overlay: bool,
     next_frame_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    fires_since_tally: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_tally_log: std::time::Instant,
 }
 
 impl ShardGroup {
@@ -216,6 +224,10 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators: Arc::new(Mutex::new(Vec::new())),
             has_gpu_overlay: false, next_frame_id: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            fires_since_tally: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_tally_log: std::time::Instant::now(),
         }
     }
 
@@ -342,6 +354,10 @@ impl ShardGroup {
             #[cfg(not(target_arch = "wasm32"))]
             comm_coordinators,
             has_gpu_overlay, next_frame_id: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            fires_since_tally: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_tally_log: std::time::Instant::now(),
         })
     }
 
@@ -391,6 +407,39 @@ impl ShardGroup {
             out.insert(id, (sh.kind().to_string(), sh.live_tallies_snapshot()));
         }
         Ok(out)
+    }
+
+    /// Emits one `tracing::info!` `"shard serving live tallies"` record per
+    /// shard (both solo `P = 1` and multi-shard groups) and returns the
+    /// captured snapshots. Safe to call on demand or at shutdown.
+    pub fn log_live_tallies(&self) -> Result<BTreeMap<u32, ShardLiveSnapshot>> {
+        let all = self.per_shard_live()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        for (&shard_id, (kind, tallies)) in &all {
+            let get = |name: &str| tallies.iter().find(|(k, _)| k == name).map_or(0, |(_, v)| *v);
+            let pp_stage = self.spec.member(shard_id).map_or(0, |m| m.coord.pp_stage);
+            tracing::info!(
+                shard_id, pp_stage, backend = %kind,
+                unrecorded = get("unrecorded"), eager = get("eager"), compiled = get("compiled"),
+                built_in_fire = get("built_in_fire"), bound_in_fire = get("bound_in_fire"),
+                fires_folds = get("fires_folds"), fires_buffers = get("fires_buffers"), host_syncs = get("host_syncs"),
+                "shard serving live tallies"
+            );
+        }
+        Ok(all)
+    }
+
+    fn maybe_log_periodic_tallies(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fires_since_tally = self.fires_since_tally.wrapping_add(1);
+            if self.fires_since_tally & (LIVE_TALLY_CHECK_STRIDE - 1) == 0
+                && self.last_tally_log.elapsed() >= LIVE_TALLY_LOG_INTERVAL
+            {
+                self.last_tally_log = std::time::Instant::now();
+                let _ = self.log_live_tallies();
+            }
+        }
     }
 
     fn eta_shard(&self) -> &Shard { self.shards.get(&self.spec.eta_owner().shard_id).expect("eta_owner shard") }
@@ -468,6 +517,7 @@ impl ShardGroup {
     pub fn fire_wave(&mut self, cohort: CohortId, mut packet: FramePacket) -> Result<WaveResult> {
         let wave_slot = self.spec.wave_slot_for(cohort);
         packet.wave_slot = wave_slot;
+        self.maybe_log_periodic_tallies();
 
         if self.shards.len() > 1 && !self.has_gpu_overlay && packet.steps.len() > 1 && packet.steps.iter().any(|sp| !sp.step.attachments.is_empty()) {
             let (frame_id, eta_async, orig_barrier) = (
@@ -690,7 +740,11 @@ impl ShardGroup {
     pub fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket> { self.submit_wave(0, frame) }
 
     pub fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
-        if self.spec.is_solo() { return self.eta_shard_mut().submit(frame); }
+        if self.spec.is_solo() {
+            let ticket = self.eta_shard_mut().submit(frame)?;
+            self.maybe_log_periodic_tallies();
+            return Ok(ticket);
+        }
         let frame_id = FrameId(self.next_frame_id);
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         let page_size = self.eta_shard().page_size();
@@ -837,21 +891,11 @@ impl ShardGroup {
 impl Drop for ShardGroup {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if !std::thread::panicking() && self.shards.len() > 1
+        if !std::thread::panicking()
+            && !self.shards.is_empty()
             && self.events.lock().is_ok_and(|ev| ev.faults.is_empty())
-            && let Ok(all) = self.per_shard_live()
         {
-            for (shard_id, (kind, tallies)) in all {
-                let get = |name: &str| tallies.iter().find(|(k, _)| k == name).map_or(0, |(_, v)| *v);
-                let pp_stage = self.spec.member(shard_id).map_or(0, |m| m.coord.pp_stage);
-                tracing::info!(
-                    shard_id, pp_stage, backend = %kind,
-                    unrecorded = get("unrecorded"), eager = get("eager"), compiled = get("compiled"),
-                    built_in_fire = get("built_in_fire"), bound_in_fire = get("bound_in_fire"),
-                    fires_folds = get("fires_folds"), fires_buffers = get("fires_buffers"), host_syncs = get("host_syncs"),
-                    "shard serving live tallies"
-                );
-            }
+            let _ = self.log_live_tallies();
         }
     }
 }
@@ -1068,5 +1112,95 @@ mod tests {
         assert_eq!(buf.len(), MAX_BUFFERED_EVENTS);
         assert_eq!(buf.front().unwrap().2, vec![1000 - MAX_BUFFERED_EVENTS as u32]);
         assert_eq!(buf.back().unwrap().2, vec![999]);
+    }
+
+    /// Regression test: solo (`P = 1`) `ShardGroup` must emit `"shard serving live tallies"`
+    /// both on explicit request (`log_live_tallies`) and on normal drop, reading fresh live
+    /// counters from local shards so `P = 1` serving gates can never pass vacuously.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn solo_shard_group_emits_serving_live_tallies_on_request_and_drop() {
+        use engine::live::{Live, Tally};
+
+        struct LiveBackend(Live);
+        impl engine::wire::Backend for LiveBackend {
+            fn kind(&self) -> &str { "cuda" }
+            fn live(&self) -> Live { self.0.clone() }
+            fn open(&mut self, _: ShardLoadPlan) -> Result<ShardFacts> {
+                Err(Error::unsupported("cuda", "open"))
+            }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                Ok(engine::wire::ApplyAck { results: vec![ApplyResult::Unit; m.len()] })
+            }
+            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+                Ok(FrameAck {
+                    frame_id: p.frame_id,
+                    steps: vec![FireTicket::default(); p.steps.len()],
+                    refused: Vec::new(),
+                    live_tallies: Vec::new(),
+                })
+            }
+            fn set_event_sink(&mut self, _: engine::wire::EventSink) {}
+        }
+
+        #[derive(Default)]
+        struct FieldCapture(BTreeMap<String, String>);
+        impl tracing::field::Visit for FieldCapture {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_string(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+
+        struct CaptureSubscriber(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut cap = FieldCapture::default();
+                event.record(&mut cap);
+                if cap.0.get("message").is_some_and(|m| m.contains("shard serving live tallies")) {
+                    self.0.lock().unwrap().push(cap.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let live = Live::armed();
+        live.tally(Tally::FiresFolds, 7);
+        live.tally(Tally::Eager, 2);
+        live.tally(Tally::Unrecorded, 1);
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sub = CaptureSubscriber(Arc::clone(&captured));
+        tracing::subscriber::with_default(sub, || {
+            let group = ShardGroup::solo(Shard::local(Box::new(LiveBackend(live.clone()))));
+            let snap = group.log_live_tallies().unwrap();
+            assert_eq!(snap.len(), 1);
+            assert_eq!(snap[&0].0, "cuda");
+            // Increment live counters again before Drop to confirm Local reads fresh atomics.
+            live.tally(Tally::FiresFolds, 5);
+            drop(group);
+        });
+
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 2, "expected one tally event on request and one on drop: {events:?}");
+        assert_eq!(events[0].get("shard_id").map(String::as_str), Some("0"));
+        assert_eq!(events[0].get("fires_folds").map(String::as_str), Some("7"));
+        assert_eq!(events[0].get("eager").map(String::as_str), Some("2"));
+        assert_eq!(events[0].get("unrecorded").map(String::as_str), Some("1"));
+        assert_eq!(events[1].get("fires_folds").map(String::as_str), Some("12"));
+        assert_eq!(events[1].get("eager").map(String::as_str), Some("2"));
+        assert_eq!(events[1].get("unrecorded").map(String::as_str), Some("1"));
     }
 }
