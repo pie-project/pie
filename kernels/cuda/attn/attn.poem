@@ -22,14 +22,17 @@ def _cuda_paged_attn(call, dev):
     else:
         max_work_items = max(call.bucket_rows + eff_lanes, call.bucket_rows * 4)
     plan_bytes = 16 + max_work_items * 32
-    scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1) + call.bucket_rows * kvh) * 4
-
     group = qh // kvh
     use_gqa = (hd == 64 or hd == 128) and (group == 1 or group == 2 or group == 4 or group == 8)
     use_warp = (hd == 64 or hd == 128) and not use_gqa
     work_entry = "pie_paged_attn_bf16_gqa_d{}_g{}".format(hd, group) if use_gqa else ("pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16")
     work_grid_y = kvh if use_gqa else qh
     work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else (64 if hd <= 64 else 128))
+    # Fixed 65536-word (256 KiB) zero-initialized prefix at offset 0 of `SCRATCH`
+    # for `use_gqa` atomic split-KV counters so `partial_o` from a larger bucket
+    # never overlaps `split_counters` of a smaller bucket (`paged.cu`).
+    split_counter_floats = 65536 if use_gqa else 0
+    scratch_bytes = (split_counter_floats + call.bucket_rows * qh * max_splits * (hd + 1)) * 4
 
     prep = launch(
         key = "paged_attn_plan_w{}_c{}".format(window_len, causal),

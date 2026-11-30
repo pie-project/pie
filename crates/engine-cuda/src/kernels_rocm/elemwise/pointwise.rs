@@ -119,6 +119,63 @@ pub fn scale(ctx: &Ctx, s: Tensor, x: &mut Tensor) -> Result<(), Error> {
 
 const ACTIVATION_UNIT: &str = "elemwise/pointwise.hip";
 
+/// Fills every element of `y` with `value` (cast from `f32` to `y.dtype`).
+pub fn fill(ctx: &Ctx, value: f32, y: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.fill";
+    let t = dtype_dispatch!(OP, y.dtype, {
+        F32 => "float",
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        I32 => "::pie::i32",
+        U32 => "::pie::u32",
+        I64 => "long long",
+    });
+    let sweep = elementwise(OP, *y)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            ACTIVATION_UNIT,
+            &format!("::pie::elemwise::fill<{t}, {}>", sweep.index()),
+        ))
+        .apply(sweep.launch),
+        &[
+            y.arg(),
+            value.arg(),
+            sweep.count(),
+            stated(OP, y.width)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+/// Writes the column index `0..y.width` into every row of `y`.
+pub fn iota(ctx: &Ctx, y: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.iota";
+    let t = dtype_dispatch!(OP, y.dtype, {
+        F32 => "float",
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        I32 => "::pie::i32",
+        U32 => "::pie::u32",
+        I64 => "long long",
+    });
+    let sweep = elementwise(OP, *y)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            ACTIVATION_UNIT,
+            &format!("::pie::elemwise::iota<{t}, {}>", sweep.index()),
+        ))
+        .apply(sweep.launch),
+        &[
+            y.arg(),
+            sweep.count(),
+            stated(OP, y.width)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 const BLOCK: u32 = 256;
 
 pub fn silu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {

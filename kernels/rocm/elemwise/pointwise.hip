@@ -61,4 +61,30 @@ __global__ void activation(const T* __restrict__ x, T* __restrict__ o, I n, i32 
     });
 }
 
+// o[at] = value, over `n` elements in `width`-wide rows.
+template <class T, class I>
+__global__ void fill(T* __restrict__ o, float value, I n, i32 width,
+                     const u32* __restrict__ win) {
+    const T v = from_f32<T>(value);
+    sweep(n, [&](I i) {
+        const long long at = flat_at(win, i, width);
+        if (at < 0) return false;
+        o[at] = v;
+        return true;
+    });
+}
+
+// o[at] = column index `i % width` in `0..width`.
+template <class T, class I>
+__global__ void iota(T* __restrict__ o, I n, i32 width,
+                     const u32* __restrict__ win) {
+    sweep(n, [&](I i) {
+        const long long at = flat_at(win, i, width);
+        if (at < 0) return false;
+        const u32 c = static_cast<u32>(i % static_cast<I>(width));
+        o[at] = from_f32<T>(static_cast<float>(c));
+        return true;
+    });
+}
+
 }  // namespace pie::elemwise

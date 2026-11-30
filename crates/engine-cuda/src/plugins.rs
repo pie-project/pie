@@ -69,10 +69,10 @@ pub struct DeviceMeta {
 /// name into positional `BoundCall` indices.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
-struct SlotNames {
-    ins: Vec<String>,
-    outs: Vec<String>,
-    attrs: Vec<String>,
+pub(crate) struct SlotNames {
+    pub(crate) ins: Vec<String>,
+    pub(crate) outs: Vec<String>,
+    pub(crate) attrs: Vec<String>,
 }
 
 /// Loaded CUDA driver module + resolved `CUfunction` handles for one Layer-1 binary.
@@ -388,6 +388,32 @@ impl LoadedPacks {
                 );
                 let rel_path = join_kernel_source(&cfg.base_dir, src);
                 packs.load_poem_cuda_source(&rel_path, false, &entries)?;
+                // Pre-allocate the eager `PieSeqKvMeta` ring and fire-wide
+                // per-table slots at `load()` before `SERVING` locks device
+                // allocations.
+                let meta_bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                if let Ok(mut ring) = packs.seq_kv_meta_eager.lock() {
+                    const RING_SLOTS: usize = 16;
+                    while ring.len() < RING_SLOTS {
+                        ring.push(SeqKvMetaSlot {
+                            host: Pinned::mapped(meta_bytes)?,
+                            device: Buffer::zeroed(meta_bytes)?,
+                            last_meta: None,
+                        });
+                    }
+                }
+                if let Ok(mut map) = packs.seq_kv_meta_fire.lock() {
+                    for (idx, row) in trace.caches.iter().enumerate() {
+                        if matches!(row, poem_ir::CacheRow::Kv { .. }) {
+                            let table = idx as u32;
+                            map.entry(table).or_insert(SeqKvMetaSlot {
+                                host: Pinned::mapped(meta_bytes)?,
+                                device: Buffer::zeroed(meta_bytes)?,
+                                last_meta: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -859,6 +885,9 @@ impl LoadedPacks {
                 let slot = match map.entry(*table) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
+                        if crate::device::alloc::is_serving() {
+                            continue;
+                        }
                         let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
                         e.insert(SeqKvMetaSlot {
                             host: Pinned::mapped(bytes)?,
@@ -987,34 +1016,29 @@ impl LoadedPacks {
 
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
+            let serving = crate::device::alloc::is_serving();
 
             // Ensure per-step plan slab and scratch slab exist (pre-allocated during
-            // `sizing::active()` so graph capture performs zero `cuMemAlloc`).
+            // `sizing::active()` so graph capture and post-load serving perform zero
+            // `cuMemAlloc`). Key the backing slab by `prep.key` (one stream-ordered
+            // buffer shared across windows/stages) while keeping `prepared_step_keys`
+            // deduplication scoped per `(window, stage, capture_epoch)`.
             if let Some(prep) = &plan.step_prepare {
-                let gathered = run.window().gathered.is_some();
-                let slab_key = format!(
-                    "{}@lo{}_l{}_g{}_s{}",
-                    prep.key,
-                    span.lane_offset,
-                    span.lanes,
-                    u8::from(gathered),
-                    u8::from(stage_ptr != 0)
-                );
                 let need = prep.plan_bytes.max(64) as usize;
                 let mut map = self.dynamic_step_plans.lock().map_err(|_| KernelError::Backend {
                     op: "attn.paged",
                     detail: "dynamic_step_plans mutex poisoned".into(),
                 })?;
-                let needs_alloc = map.get(&slab_key).is_none_or(|b| b.bytes() < need);
+                let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
                 if needs_alloc {
-                    if capturing {
+                    if capturing || serving {
                         return Ok(false);
                     }
                     let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
                         op: "attn.paged",
                         detail: format!("alloc step_plan failed: {e}"),
                     })?;
-                    if let Some(old) = map.insert(slab_key, buf)
+                    if let Some(old) = map.insert(prep.key.clone(), buf)
                         && let Ok(mut retired) = self.retired_slabs.lock()
                     {
                         retired.push(old);
@@ -1029,7 +1053,7 @@ impl LoadedPacks {
                 })?;
                 let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
                 if needs_alloc {
-                    if capturing {
+                    if capturing || serving {
                         return Ok(false);
                     }
                     let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
@@ -1098,6 +1122,9 @@ impl LoadedPacks {
                 })?;
                 const RING_SLOTS: usize = 16;
                 if ring.len() < RING_SLOTS {
+                    if serving {
+                        return Ok(false);
+                    }
                     let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
                     while ring.len() < RING_SLOTS {
                         ring.push(SeqKvMetaSlot {
@@ -1614,19 +1641,11 @@ impl LoadedPacks {
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
-                let slab_key = format!(
-                    "{}@lo{}_l{}_g{}_s{}",
-                    prep.key,
-                    span.lane_offset,
-                    span.lanes,
-                    u8::from(gathered),
-                    u8::from(stage_ptr != 0)
-                );
                 let ptr = self
                     .dynamic_step_plans
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(&slab_key).map(Buffer::ptr))
+                    .and_then(|m| m.get(&prep.key).map(Buffer::ptr))
                     .or_else(|| {
                         self.step_plans
                             .get(&prep.key)
@@ -1634,12 +1653,19 @@ impl LoadedPacks {
                             .map(Buffer::ptr)
                     })
                     .unwrap_or(0);
-                // Scope deduplication to the active `Graph::capture` epoch so a
-                // warmup pass (`epoch == 0`) followed by a capture pass
-                // (`epoch > 0`) in the same `enqueue()` never elides
-                // `step_prepare` from the recorded graph.
+                // Scope deduplication to `(prep.key, window, stage, capture_epoch)` so
+                // distinct windows and a warmup pass (`epoch == 0`) followed by a capture
+                // pass (`epoch > 0`) in the same `enqueue()` never elide `step_prepare`.
                 let capture_epoch = crate::device::graph::active_capture_epoch();
-                let dedup_key = format!("{slab_key}@c{capture_epoch}");
+                let dedup_key = format!(
+                    "{}@lo{}_l{}_g{}_s{}@c{}",
+                    prep.key,
+                    span.lane_offset,
+                    span.lanes,
+                    u8::from(gathered),
+                    u8::from(stage_ptr != 0),
+                    capture_epoch
+                );
                 let should_run = self
                     .prepared_step_keys
                     .lock()
@@ -2450,7 +2476,7 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
     }
 }
 
-#[cfg(feature = "device")]
+#[cfg(any(feature = "device", test))]
 fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     if shape.is_empty() {
         return 0;
@@ -2472,8 +2498,8 @@ fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     }
 }
 
-#[cfg(feature = "device")]
-fn build_call_snapshot_from_trace(
+#[cfg(any(feature = "device", test))]
+pub(crate) fn build_call_snapshot_from_trace(
     trace: &Trace,
     call: &BoundCall,
     slots: Option<&SlotNames>,

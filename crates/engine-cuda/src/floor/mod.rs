@@ -1198,7 +1198,12 @@ pub fn dispatch_fill(
         ];
         launch_1d(ctx, "floor_fill_op", u64::from(rows) * u64::from(cols), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::fill(ctx, value, &mut dst)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, y, value);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.fill" })
@@ -1225,7 +1230,12 @@ pub fn dispatch_iota(
         ];
         launch_1d(ctx, "floor_iota_op", u64::from(rows) * u64::from(cols), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::iota(ctx, &mut dst)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, y);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.iota" })
@@ -1551,5 +1561,68 @@ mod tests {
                 assert!(cos >= 0.9995, "Gate B bf16 rmsnorm failed row {r}: cos={cos}");
             }
         }
+    }
+
+    /// Regression for Bug C (ROCm `elemwise.fill` and `elemwise.iota`): verify
+    /// `floor::dispatch_fill` and `floor::dispatch_iota` dispatch through
+    /// `kernels_rocm::elemwise::pointwise` (`elemwise/pointwise.hip`) rather than
+    /// returning `Error::Unsupported` for all supported dtypes.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rocm_floor_fill_and_iota_dispatch_without_unsupported() {
+        let hip_src = include_str!("../../../../kernels/rocm/elemwise/pointwise.hip");
+        assert!(hip_src.contains("void fill("), "pointwise.hip missing `fill`");
+        assert!(hip_src.contains("void iota("), "pointwise.hip missing `iota`");
+
+        crate::sizing::begin();
+        // SAFETY: sizing dry-walk (`sizing::active()`) only resolves the unit/symbol.
+        let ctx = unsafe { crate::kernels_cuda::jit::Ctx::on(core::ptr::null_mut()) };
+        let res: Result<(), String> = (|| {
+            for dt in [
+                dtype::Dtype::F32,
+                dtype::Dtype::Bf16,
+                dtype::Dtype::F16,
+                dtype::Dtype::I32,
+                dtype::Dtype::U32,
+                dtype::Dtype::I64,
+            ] {
+                let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+                match dispatch_fill(&ctx, t, 1.0) {
+                    Ok(()) => {}
+                    Err(crate::kernels_cuda::Error::Unsupported { op }) => {
+                        return Err(format!("rocm dispatch_fill({dt:?}) returned Unsupported({op})"));
+                    }
+                    Err(crate::kernels_cuda::Error::Backend { detail, .. }) => {
+                        assert!(
+                            detail.contains("elemwise/pointwise.hip")
+                                && detail.contains("::pie::elemwise::fill<"),
+                            "unexpected ROCm fill backend error for {dt:?}: {detail}"
+                        );
+                    }
+                    Err(other) => {
+                        return Err(format!("unexpected rocm dispatch_fill({dt:?}) error: {other:?}"));
+                    }
+                }
+                match dispatch_iota(&ctx, t) {
+                    Ok(()) => {}
+                    Err(crate::kernels_cuda::Error::Unsupported { op }) => {
+                        return Err(format!("rocm dispatch_iota({dt:?}) returned Unsupported({op})"));
+                    }
+                    Err(crate::kernels_cuda::Error::Backend { detail, .. }) => {
+                        assert!(
+                            detail.contains("elemwise/pointwise.hip")
+                                && detail.contains("::pie::elemwise::iota<"),
+                            "unexpected ROCm iota backend error for {dt:?}: {detail}"
+                        );
+                    }
+                    Err(other) => {
+                        return Err(format!("unexpected rocm dispatch_iota({dt:?}) error: {other:?}"));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _fp = crate::sizing::end();
+        res.expect("ROCm floor fill/iota must dispatch through pointwise.hip");
     }
 }

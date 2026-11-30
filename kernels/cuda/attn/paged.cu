@@ -551,6 +551,12 @@ extern "C" __global__ void pie_paged_attn_bf16_warp(
 
 namespace pie::attn {
 
+// Fixed zero-initialized counter prefix at offset 0 of `partial_buf` for the
+// in-kernel atomic split-KV merge (`use_gqa`). Keeping counters at a fixed
+// bucket-independent prefix ensures a larger bucket's `partial_o` never
+// overlaps a smaller bucket's `split_counters`.
+constexpr size_t kSplitCounterFloats = 65536u;
+
 // Compile-time specialized 4-warp (128-thread) KV-parallel + GQA-shared paged
 // attention body. Template-parameterizing `GROUP` and `ELEMS` guarantees every
 // `q_reg`, `acc_reg`, `m_max`, and `l_sum` stays 100% in GPU registers with
@@ -810,8 +816,8 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
                     reinterpret_cast<uint32_t*>(orow)[lane] = *reinterpret_cast<const uint32_t*>(out2);
                 }
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf;
-                float* partial_lse = partial_buf
+                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * head_dim;
                 const uint32_t scratch_row = item.q_row - item._pad0;
                 const size_t slot =
@@ -832,9 +838,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
     if (item.num_splits > 1u && item.split_idx < max_splits_cap) {
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        float* partial_o = partial_buf;
-        float* partial_lse = partial_buf + total_slots * head_dim;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
+        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_lse = partial_o + total_slots * head_dim;
         __threadfence();
         __shared__ uint32_t s_is_last;
         if (threadIdx.x == 0u) {
@@ -1112,8 +1118,8 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                 for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                 reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf;
-                float* partial_lse = partial_buf
+                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                 const uint32_t scratch_row = item.q_row - item._pad0;
                 const size_t slot =
@@ -1175,8 +1181,8 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                     reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
                 } else if (item.split_idx < max_splits_cap) {
-                    float* partial_o = partial_buf;
-                    float* partial_lse = partial_buf
+                    float* partial_o = partial_buf + kSplitCounterFloats;
+                    float* partial_lse = partial_o
                         + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                     const uint32_t scratch_row = item.q_row - item._pad0;
                     const size_t slot =
@@ -1199,9 +1205,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         __syncthreads();
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        float* partial_o = partial_buf;
-        float* partial_lse = partial_buf + total_slots * 128u;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
+        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_lse = partial_o + total_slots * 128u;
         __threadfence();
         __shared__ uint32_t s_is_last;
         if (threadIdx.x == 0u) {

@@ -33,6 +33,13 @@ pub fn loading_from_here() {
     SERVING.set(false);
 }
 
+/// Returns whether this thread has transitioned into post-load serving where
+/// fresh device allocations are forbidden.
+#[must_use]
+pub fn is_serving() -> bool {
+    SERVING.get()
+}
+
 /// `f` on this thread as a load's, not a serving step's: a reload of the
 /// weights, a shell made or let go. What it makes is the load's own.
 pub fn as_load<R>(f: impl FnOnce() -> R) -> R {

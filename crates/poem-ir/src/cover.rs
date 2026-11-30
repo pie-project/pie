@@ -810,13 +810,14 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
         }
         // Any value explicitly bound as an output in a realization's `BoundCall`
         // may be written unconditionally by the fused kernel (e.g. `fused.hc_gates`
-        // writes `(x, post_mix, comb_mix)` even when one output is unread
-        // downstream), so it must keep an Arena slot unless aliased in-place.
+        // or in-place `fused.residual_add_rmsnorm` writing `y_out`), so it must
+        // keep an Arena slot (in-place aliased outputs still share their input's
+        // slot at 0 extra bytes rather than being left `Placement::Elided`).
         let mut call_outs: Vec<ValueId> = Vec::new();
         for cand in &cover.candidates {
             if let Some(call) = &cand.call {
                 for v in call.outs.iter().flatten() {
-                    if !cand.aliases.iter().any(|&(out, _)| out == *v) && !call_outs.contains(v) {
+                    if !call_outs.contains(v) {
                         call_outs.push(*v);
                     }
                 }
@@ -1368,12 +1369,13 @@ mod tests {
             "non-aliased dead BoundCall output must keep an arena slot"
         );
 
-        // When v2 IS in-place aliased onto v1 (e.g. residual_add_rmsnorm last layer),
-        // it may still be elided so backends fold directly into v1.
+        // Even when v2 is in-place aliased onto v1 (e.g. residual_add_rmsnorm last layer),
+        // it must keep an Arena slot (aliased onto v1 at 0 extra bytes) so `run.tensor(v2)`
+        // resolves to v1's device pointer instead of panicking on `Placement::Elided`.
         trace.covers[0].candidates[0].aliases = vec![(ValueId(2), ValueId(1))];
         assert!(
-            elided_values(&trace, &classes)[2],
-            "aliased dead BoundCall output remains elidable"
+            !elided_values(&trace, &classes)[2],
+            "aliased BoundCall output must keep an arena slot so in-place alias resolves"
         );
     }
 }

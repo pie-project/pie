@@ -377,6 +377,112 @@ mod tests {
             res_norm_covers >= 28,
             "Qwen3-0.6B on ROCm must annotate >= 28 fused.residual_add_rmsnorm covers (got {res_norm_covers})"
         );
+
+        // Regression for Bug A (no BoundCall input/output elided) and Bug B
+        // (`BoundAttr::None` returns default in Starlark `call.attr(name, default)`):
+        // verify across Qwen3-0.6B, Qwen3-micro-text, Qwen3.5-tiny, Nemotron3-nano-mini,
+        // and MiMo-26-flash-mini that EVERY annotated cover has zero elided BoundCall
+        // values and EVERY PoemConfigure cover evaluates cleanly without Starlark errors.
+        let mut slots_map: std::collections::HashMap<String, crate::plugins::SlotNames> =
+            std::collections::HashMap::new();
+        for p in &catalog.patterns {
+            slots_map
+                .entry(p.symbol.clone())
+                .or_insert_with(|| crate::plugins::SlotNames {
+                    ins: p.ins.clone(),
+                    outs: p.outs.clone(),
+                    attrs: p.attrs.clone(),
+                });
+        }
+        let dev = poem::star::pattern::DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+        };
+        let deployments = [
+            "qwen3-0.6b-bf16-kv-bf16",
+            "qwen3-micro-text-bf16-kv-bf16",
+            "qwen35-tiny-bf16-kv-bf16",
+            "nemotron3-nano-mini-bf16-kv-bf16",
+            "mimo26-flash-mini-bf16-kv-bf16",
+        ];
+        for name in deployments {
+            let Some(dep) = poem_compiler::catalog::deployment(name) else {
+                continue;
+            };
+            let tr = crate::split_arm::split_into_arms(dep.trace(poem_ir::Platform::Cuda));
+            let tr = poem_compiler::fuse::select::annotate_specs_where(
+                tr,
+                &catalog,
+                |spec| spec.stage == poem_ir::KernelStage::Pre,
+                &empty,
+            );
+            let tr = poem_compiler::fuse::select::annotate_specs_where(
+                tr,
+                &catalog,
+                |spec| spec.stage == poem_ir::KernelStage::PostAnchor && spec.unconditional,
+                &empty,
+            );
+            let tr = poem_compiler::fuse::select::annotate_specs_where(
+                tr,
+                &catalog,
+                |spec| spec.stage == poem_ir::KernelStage::PostChain,
+                &empty,
+            );
+            let classes = poem_ir::check::classes::resolve_classes(&tr)
+                .unwrap_or_else(|e| panic!("{name}: classes: {e:?}"));
+            let elided = poem_ir::cover::elided_values(&tr, &classes);
+            let mut qkv_configured = 0usize;
+            for cover in &tr.covers {
+                for cand in &cover.candidates {
+                    let Some(call) = cand.call.as_ref() else {
+                        continue;
+                    };
+                    for &vid in call.ins.iter().flatten().chain(call.outs.iter().flatten()) {
+                        assert!(
+                            !elided[vid.0 as usize],
+                            "{name}: BoundCall `{}` references elided ValueId({}) (would panic at run.rs:2236)",
+                            call.symbol,
+                            vid.0
+                        );
+                    }
+                    let poem_ir::Binding::Pack(bid) = cand.binding else {
+                        continue;
+                    };
+                    let Some(spec) = catalog.specs.get(bid.0 as usize) else {
+                        continue;
+                    };
+                    if let poem_ir::KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
+                        let snap = crate::plugins::build_call_snapshot_from_trace(
+                            &tr,
+                            call,
+                            slots_map.get(&call.symbol),
+                            1,
+                        );
+                        let plan = poem::star::pattern::eval_configure_variants(cfg, &snap, &dev)
+                            .unwrap_or_else(|e| {
+                                panic!("{name}: configure() failed for `{}`: {e}", call.symbol)
+                            });
+                        if call.symbol == "fused.qkv_fused_qknorm_rope_vnorm_write"
+                            && plan.is_some()
+                        {
+                            qkv_configured += 1;
+                        }
+                    }
+                }
+            }
+            if name == "qwen3-0.6b-bf16-kv-bf16" {
+                assert!(
+                    qkv_configured >= 28,
+                    "Qwen3-0.6B on ROCm must configure >= 28 qkv_fused covers (got {qkv_configured})"
+                );
+            }
+        }
     }
 
     /// Every RMSNorm site across every catalog deployment is claimed by a CUDA

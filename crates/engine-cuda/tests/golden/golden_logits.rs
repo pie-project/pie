@@ -385,8 +385,13 @@ fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) 
             continue;
         }
         // Any older hash key for this same model & artifact kind (`.zt` vs
-        // `.serving.zt`) is superseded immediately; preserve the sibling kind
-        // since `golden_experts` opens both `.zt` and `.serving.zt` together.
+        // `.serving.zt`) is superseded immediately; stale `.floats.zt` scratch
+        // files from interrupted imports are also removed; preserve the sibling
+        // kind since `golden_experts` opens both `.zt` and `.serving.zt` together.
+        if name.ends_with(".floats.zt") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let same_kind = name.ends_with(".serving.zt") == keep_serving;
         if name.starts_with(&prefix) && same_kind {
             let _ = std::fs::remove_file(&path);
@@ -484,6 +489,9 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
             let _ = std::fs::remove_file(dir.join(format!("{model}-{key:016x}.floats.zt")));
         }
     }
+    // Enforce `PIE_GOLDEN_MAX_GB` AFTER the new container exists on disk (and on
+    // cache hit), so `keep_bytes` includes the newly written file's actual size.
+    prune_fixtures_dir(&dir, model, &file_name, fixtures_max_bytes());
     let source = ztensor::Source::open(&container).expect("the fixture opens");
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .expect("a container of the plan's own planes is read by the plan's own names");
@@ -4252,5 +4260,26 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
         "creating `.serving.zt` must not prune sibling `.zt` for the same model"
     );
     assert!(serving_qwen.exists(), "active `.serving.zt` must remain");
+
+    // Enforcing the cap AFTER writing a new larger fixture must evict oldest
+    // entries so total size (including the newly written file) stays <= cap,
+    // and must remove any leftover `.floats.zt` scratch files.
+    let stale_floats = dir.join("dsv4-00000000000000dd.floats.zt");
+    std::fs::write(&stale_floats, vec![6u8; 4096]).unwrap();
+    let big_new = dir.join("nemotron-00000000000000ee.zt");
+    std::fs::write(&big_new, vec![7u8; 6144]).unwrap();
+    prune_fixtures_dir(&dir, "nemotron", "nemotron-00000000000000ee.zt", 8192);
+    assert!(!stale_floats.exists(), "leftover `.floats.zt` must be pruned");
+    assert!(big_new.exists(), "active fixture must never be evicted");
+    let remaining_bytes: u64 = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    assert!(
+        remaining_bytes <= 8192,
+        "post-write cap must keep total <= 8192 bytes (got {remaining_bytes})"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
