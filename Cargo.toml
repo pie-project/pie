@@ -255,6 +255,6 @@ lto = "thin"
 strip = "symbols"
 
 [profile.dist]
-inherits = "release"
+inherits = "release-min"
 lto = "fat"
 codegen-units = 1
