@@ -573,8 +573,29 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
 
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
         let mut results = Vec::with_capacity(mutations.len());
+        let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
-            results.push(self.apply_one(m)?);
+            match m {
+                ShardMutation::RegisterProgram { reg, prewarm_only: true } => {
+                    prewarm_batch.push(reg);
+                }
+                other => {
+                    if !prewarm_batch.is_empty() {
+                        self.driver.bind_thread()?;
+                        let count = prewarm_batch.len();
+                        self.driver.prewarm_programs(&prewarm_batch)?;
+                        prewarm_batch.clear();
+                        results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
+                    }
+                    results.push(self.apply_one(other)?);
+                }
+            }
+        }
+        if !prewarm_batch.is_empty() {
+            self.driver.bind_thread()?;
+            let count = prewarm_batch.len();
+            self.driver.prewarm_programs(&prewarm_batch)?;
+            results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
         }
         Ok(ApplyAck { results })
     }
@@ -879,5 +900,50 @@ mod tests {
         let idx = arm_boot_activation_rung(&mut drv, &rungs, false, 1, None).unwrap();
         assert_eq!(idx, 1);
         assert_eq!(drv.attempted, vec![(32, 512), (32, 128)]);
+    }
+
+    #[test]
+    fn apply_coalesces_consecutive_prewarm_program_mutations_into_single_batch() {
+        struct PrewarmBatchDriver {
+            batch_sizes: Arc<Mutex<Vec<usize>>>,
+        }
+        impl DeviceDriver for PrewarmBatchDriver {
+            fn kind(&self) -> &'static str {
+                "cpu"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("cpu", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::unsupported("cpu", "submit"))
+            }
+            fn prewarm_programs(&mut self, regs: &[engine::ProgramRegistration]) -> Result<()> {
+                self.batch_sizes.lock().unwrap().push(regs.len());
+                Ok(())
+            }
+        }
+        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+        let mut core = ShardCore::new(PrewarmBatchDriver {
+            batch_sizes: Arc::clone(&batch_sizes),
+        });
+        let dummy_reg = engine::ProgramRegistration::default();
+        let ack = core
+            .apply(vec![
+                ShardMutation::RegisterProgram {
+                    reg: dummy_reg.clone(),
+                    prewarm_only: true,
+                },
+                ShardMutation::RegisterProgram {
+                    reg: dummy_reg.clone(),
+                    prewarm_only: true,
+                },
+                ShardMutation::RegisterProgram {
+                    reg: dummy_reg,
+                    prewarm_only: true,
+                },
+            ])
+            .expect("coalesced prewarm apply");
+        assert_eq!(ack.results.len(), 3);
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
     }
 }
