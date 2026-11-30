@@ -59,16 +59,15 @@ pub enum Qmm {
     },
 }
 
+/// The first input row and tile height of each MPP matmul band, in order.
+pub const MPP_ROW_BANDS: [(u32, u32); 4] = [(1, 8), (9, 16), (17, 24), (25, 32)];
+
 /// The MPP matmul's `(row tile, column tile)` for `rows` rows: what the
 /// dense and the routed kernels both stamp.
 #[must_use]
 pub fn mpp_tile(rows: u32) -> (u32, u32) {
-    let bm = match rows {
-        0..=8 => 8,
-        9..=16 => 16,
-        17..=24 => 24,
-        _ => 32,
-    };
+    let band = MPP_ROW_BANDS.partition_point(|&(start, _)| start <= rows);
+    let (_, bm) = MPP_ROW_BANDS[band.saturating_sub(1)];
     (bm, if bm == 8 { 64 } else { 128 })
 }
 
