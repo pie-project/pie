@@ -31,6 +31,56 @@ const LIVE_TALLY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_s
 #[cfg(not(target_arch = "wasm32"))]
 const LIVE_TALLY_CHECK_STRIDE: u64 = 256;
 
+#[cfg(not(target_arch = "wasm32"))]
+type FatalFaultHook = Arc<dyn Fn(String) + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static FATAL_FAULT_HOOKS: std::sync::OnceLock<Mutex<Vec<(u64, FatalFaultHook)>>> =
+    std::sync::OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// RAII guard unregistering a process-level fatal shard fault hook on drop.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FatalFaultGuard(u64);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for FatalFaultGuard {
+    fn drop(&mut self) {
+        if let Some(hooks) = FATAL_FAULT_HOOKS.get()
+            && let Ok(mut g) = hooks.lock()
+        {
+            g.retain(|(id, _)| *id != self.0);
+        }
+    }
+}
+
+/// Registers a callback invoked when any multi-shard `ShardGroup` observes a
+/// fatal shard disconnect/fault, enabling the coordinator (`pie serve`) to
+/// flush in-flight client error frames within [`DRAIN_GRACE`] and exit non-zero
+/// so its supervisor warm-restarts the replica (Rev 7 §3.4.3).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn on_fatal_shard_fault(hook: FatalFaultHook) -> FatalFaultGuard {
+    let id = NEXT_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hooks = FATAL_FAULT_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = hooks.lock() {
+        g.push((id, hook));
+    }
+    FatalFaultGuard(id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn notify_fatal_shard_fault(reason: String) {
+    let snapshot: Vec<FatalFaultHook> = FATAL_FAULT_HOOKS
+        .get()
+        .and_then(|hooks| hooks.lock().ok())
+        .map(|g| g.iter().map(|(_, h)| Arc::clone(h)).collect())
+        .unwrap_or_default();
+    for hook in snapshot {
+        hook(reason.clone());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainReport {
     pub reason: String,
@@ -266,9 +316,12 @@ impl ShardGroup {
             let coords_ref = Arc::clone(&comm_coordinators);
             shard.set_event_sink(Arc::new(move |ev| {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let ShardEvent::Fault(reason) = &ev {
+                let fatal_msg = if let ShardEvent::Fault(reason) = &ev {
                     for coord in coords_ref.lock().unwrap().iter() { coord.abort(reason); }
-                }
+                    Some(format!("shard {shard_id} (pp={pp_stage} tp={tp_rank}) faulted: {reason}"))
+                } else {
+                    None
+                };
                 let cb = {
                     let mut g = ev_ref.lock().unwrap();
                     match &ev {
@@ -325,6 +378,10 @@ impl ShardGroup {
                     Some(PendingCallback::Capacity(s, a)) => s(a),
                     Some(PendingCallback::Tap(s, t)) => s(t),
                     None => {}
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(msg) = fatal_msg {
+                    notify_fatal_shard_fault(msg);
                 }
             }));
         }
@@ -1093,6 +1150,12 @@ mod tests {
         assert!(settled.lock().unwrap().is_empty());
 
         // Simulate Stage 1 (Eta owner) dying mid-step.
+        let fatal_msgs = Arc::new(Mutex::new(Vec::new()));
+        let fatal_cb = Arc::clone(&fatal_msgs);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _fatal_guard = on_fatal_shard_fault(Arc::new(move |msg| {
+            fatal_cb.lock().unwrap().push(msg);
+        }));
         let trigger = sink_slot.lock().unwrap().clone().expect("stage 1 event sink");
         trigger(ShardEvent::Fault("peer SIGKILL".into()));
 
@@ -1101,6 +1164,12 @@ mod tests {
         assert_eq!(got[0].0, engine::StepDone { frame: FrameId(7), step: 0 });
         assert_eq!(got[0].1.faulted.len(), 2, "both lanes marked lost");
         assert!(got[0].1.faulted[0].reason.contains("peer SIGKILL"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fmsgs = fatal_msgs.lock().unwrap();
+            assert_eq!(fmsgs.len(), 1, "coordinator fatal-fault hook must fire on shard death");
+            assert!(fmsgs[0].contains("peer SIGKILL"), "unexpected fatal msg: {:?}", fmsgs);
+        }
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub mod standalone;
 pub mod translate;
 pub mod weights;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use shard::group::{DRAIN_GRACE, FatalFaultGuard, on_fatal_shard_fault};
+
 #[cfg(feature = "net")]
 pub mod http;
 #[cfg(feature = "net")]

@@ -118,6 +118,42 @@ impl Ctx {
         tracing::info!("{}: stopped cleanly", self.name);
         ExitCode::SUCCESS
     }
+
+    /// Runs until either an OS shutdown signal arrives (clean exit 0) or a fatal
+    /// shard fault fires (flushes client error frames within `DRAIN_GRACE` and
+    /// exits non-zero so a supervisor warm-restarts the replica, Rev 7 §3.4.3).
+    pub async fn run_until_signal_or_fault(
+        self,
+        mut fault_rx: tokio::sync::oneshot::Receiver<String>,
+        on_signal: impl Future<Output = ()>,
+        on_fault: impl Future<Output = ()>,
+    ) -> ExitCode {
+        tokio::select! {
+            () = wait_for_signal() => {
+                tracing::info!("{}: shutdown signal received, draining", self.name);
+                on_signal.await;
+                tracing::info!("{}: stopped cleanly", self.name);
+                ExitCode::SUCCESS
+            }
+            res = &mut fault_rx => {
+                let reason = res.unwrap_or_else(|_| "fatal shard fault".into());
+                tracing::error!(
+                    reason = %reason,
+                    grace_secs = server::DRAIN_GRACE.as_secs(),
+                    "{}: fatal shard fault; flushing client error frames and exiting non-zero for supervisor warm restart",
+                    self.name
+                );
+                if tokio::time::timeout(server::DRAIN_GRACE, on_fault).await.is_err() {
+                    tracing::error!(
+                        "{}: fatal-fault teardown exceeded DRAIN_GRACE; forcing non-zero exit",
+                        self.name
+                    );
+                    std::process::exit(2);
+                }
+                ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 fn init_observability(log_level: &str) {

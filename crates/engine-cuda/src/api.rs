@@ -998,6 +998,11 @@ impl Engine for Cuda {
                 .read_out_rows(&mut step.settled, &step.readout)
                 .map_err(fault)?;
         }
+        if let Some(reason) = self.gpu_comm.as_deref().and_then(comm::GpuComm::abort_reason) {
+            return Err(Error::Disconnected(format!(
+                "gpu collective peer faulted: {reason}"
+            )));
+        }
         for (receipt, step) in ticket.steps.iter_mut().zip(&settled) {
             receipt.readouts = readouts_of(step);
         }
@@ -1745,6 +1750,11 @@ impl Cuda {
                  part new; reload them again before anything fires"
                     .into(),
             ));
+        }
+        if let Some(reason) = self.gpu_comm.as_deref().and_then(comm::GpuComm::abort_reason) {
+            return Err(Error::Disconnected(format!(
+                "gpu collective peer faulted: {reason}"
+            )));
         }
         let submitted = self.submit_frame(frame_id, frame);
         if submitted

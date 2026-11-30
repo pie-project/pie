@@ -228,7 +228,23 @@ impl Shell {
         // Its settle event comes back as the step lands.
         let event = event.landing();
         let told = done.clone();
+        let gpu_comm = self.gpu_comm.clone();
         let posted = self.device.host_fn(Box::new(move || {
+            if let Some(reason) = gpu_comm.as_deref().and_then(comm::GpuComm::abort_reason) {
+                if let Some(done) = done {
+                    (done.sink)(
+                        done.at,
+                        engine::StepOutcome::lost(
+                            lanes,
+                            format!("gpu collective peer faulted: {reason}"),
+                        ),
+                    );
+                }
+                drop(event);
+                drop(slot);
+                airborne.leave();
+                return;
+            }
             // Read before the event goes back: its tap is the next step's then.
             let mut outcome = if reports.is_empty() {
                 engine::StepOutcome::committed()

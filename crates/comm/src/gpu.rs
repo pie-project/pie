@@ -141,6 +141,22 @@ impl GpuComm {
         self.channels.contains_key(&comm)
     }
 
+    /// Returns a human-readable reason if any underlying GPU IPC channel has
+    /// observed a peer disconnect/abort and unblocked its waiting streams.
+    /// Zero-lock single atomic load on the healthy fast path.
+    #[must_use]
+    pub fn abort_reason(&self) -> Option<String> {
+        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        for (_, ch) in self.channels.values() {
+            if let GpuChannel::CudaIpc(t) = ch
+                && let Some(reason) = t.abort_reason()
+            {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
     #[must_use]
     pub fn transport_kind(&self) -> CommTransportKind {
         self.channels
@@ -391,7 +407,9 @@ impl GpuComm {
 mod cuda_impl {
     use core::ffi::{c_char, c_int, c_uint, c_void};
     use std::ffi::CString;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use cudarc::driver::sys as dr;
     use cudarc::nccl::sys as nccl;
@@ -401,7 +419,7 @@ mod cuda_impl {
     use super::{DevicePtr, StreamHandle};
     use crate::bridge::parse_transport_addr;
     use crate::handshake::CommHandshake;
-    use crate::host::HostClient;
+    use crate::host::{FaultWatcherCloser, HostClient};
     use crate::{
         CollectiveBackend, CommAuth, CommChannelConfig, CommError, CommResult, CommTransportKind,
         ReduceOp,
@@ -615,6 +633,35 @@ DONE:
         }
     }
 
+    struct IpcAbortState {
+        aborted: AtomicBool,
+        stopped: AtomicBool,
+        reason: Mutex<Option<String>>,
+    }
+
+    impl IpcAbortState {
+        fn new() -> Self {
+            Self {
+                aborted: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                reason: Mutex::new(None),
+            }
+        }
+
+        fn reason(&self) -> Option<String> {
+            if !self.aborted.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(
+                self.reason
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "CUDA IPC peer aborted".into()),
+            )
+        }
+    }
+
     pub(super) struct CudaIpcTransport {
         rank: u32,
         world: u32,
@@ -625,6 +672,10 @@ DONE:
         fn_reduce_f32: dr::CUfunction,
         fn_reduce_bf16: dr::CUfunction,
         fn_reduce_f16: dr::CUfunction,
+        abort_state: Arc<IpcAbortState>,
+        watch_closer: Option<FaultWatcherCloser>,
+        watch_thread: Option<std::thread::JoinHandle<()>>,
+        fault_after_ready: bool,
     }
 
     // SAFETY: device pointers, IPC handles, and loaded CUmodule/CUfunction handles are
@@ -635,8 +686,16 @@ DONE:
 
     impl Drop for CudaIpcTransport {
         fn drop(&mut self) {
+            self.abort_state.stopped.store(true, Ordering::Release);
+            if let Some(closer) = self.watch_closer.take() {
+                closer.close();
+            }
+            if let Some(handle) = self.watch_thread.take() {
+                let _ = handle.join();
+            }
             let _dev = DeviceGuard::push_best_effort(self.device_ordinal);
-            // SAFETY: best-effort cleanup of resources owned by this transport.
+            // SAFETY: best-effort cleanup of resources owned by this transport;
+            // the watcher/abort-pump thread has already exited above.
             unsafe {
                 for (r, &ptr) in self.peer_ptrs.iter().take(self.world as usize).enumerate() {
                     if r as u32 != self.rank && ptr != 0 {
@@ -650,6 +709,17 @@ DONE:
     }
 
     impl CudaIpcTransport {
+        pub(super) fn abort_reason(&self) -> Option<String> {
+            self.abort_state.reason()
+        }
+
+        fn check_aborted(&self) -> CommResult<()> {
+            if let Some(reason) = self.abort_reason() {
+                return Err(CommError::Disconnected(reason));
+            }
+            Ok(())
+        }
+
         pub(super) fn open(ch: &CommChannelConfig, auth_token: Option<&str>, device_ordinal: i32) -> CommResult<Self> {
             let (world, rank) = (ch.world_size, ch.local_rank);
             if world == 0 || (world as usize) > MAX_IPC_RANKS || rank >= world {
@@ -658,6 +728,10 @@ DONE:
                 )));
             }
             let _dev = DeviceGuard::push(device_ordinal)?;
+            let fault_after_ready = std::env::var("PIE_TEST_IPC_FAULT_AFTER_READY_RANK")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(rank);
             let mut this = Self {
                 rank, world, device_ordinal,
                 local_ptr: core::ptr::null_mut(),
@@ -666,6 +740,10 @@ DONE:
                 fn_reduce_f32: core::ptr::null_mut(),
                 fn_reduce_bf16: core::ptr::null_mut(),
                 fn_reduce_f16: core::ptr::null_mut(),
+                abort_state: Arc::new(IpcAbortState::new()),
+                watch_closer: None,
+                watch_thread: None,
+                fault_after_ready,
             };
 
             // SAFETY: allocating zeroed IPC device slab, exporting handle, and loading PTX module.
@@ -709,6 +787,55 @@ DONE:
                     }
                 }
                 client.barrier(ch.id)?;
+                // Keep the coordinator connection open as a persistent peer-fault watcher
+                // (works identically over TCP and UDS). On sibling EOF or coordinator abort,
+                // unblock any in-flight `cuStreamWaitValue32_v2` in `local_ptr` so the
+                // shard settles and surfaces a structured `Disconnected` error instead of hanging.
+                let (reader, closer) = client.into_fault_watcher()?;
+                let abort_state = Arc::clone(&this.abort_state);
+                let local_base = this.local_ptr as usize as u64;
+                let handle = std::thread::Builder::new()
+                    .name(format!("pie-ipc-watch-r{rank}"))
+                    .spawn(move || {
+                        let reason = reader.wait_for_fault();
+                        if abort_state.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Ok(mut g) = abort_state.reason.lock() {
+                            *g = Some(reason);
+                        }
+                        abort_state.aborted.store(true, Ordering::Release);
+                        let _dev = DeviceGuard::push_best_effort(device_ordinal);
+                        let mut abort_stream: rt::cudaStream_t = core::ptr::null_mut();
+                        // SAFETY: dedicated non-blocking stream used strictly to release stuck
+                        // `cuStreamWaitValue32_v2` waiters on `local_base` until transport Drop.
+                        let created = unsafe {
+                            rt::cudaStreamCreateWithFlags(
+                                &raw mut abort_stream,
+                                rt::cudaStreamNonBlocking,
+                            ) == rt::cudaError::cudaSuccess
+                        };
+                        if !created || abort_stream.is_null() {
+                            return;
+                        }
+                        let stream_h = abort_stream as usize as StreamHandle;
+                        while !abort_state.stopped.load(Ordering::Acquire) {
+                            for base_off in [OFF_READY, OFF_DONE, OFF_OV_READY, OFF_OV_DONE] {
+                                for slot in 0..world {
+                                    let addr = local_base + base_off + u64::from(slot) * (FLAG_STRIDE as u64);
+                                    let _ = stream_write_u32(stream_h, addr, 1);
+                                }
+                            }
+                            // SAFETY: `abort_stream` is valid and owned by this watcher thread.
+                            unsafe { let _ = rt::cudaStreamSynchronize(abort_stream); }
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        // SAFETY: all writes drained above before destroying `abort_stream`.
+                        unsafe { let _ = rt::cudaStreamDestroy(abort_stream); }
+                    })
+                    .map_err(|e| CommError::Transport(format!("spawn pie-ipc-watch: {e}")))?;
+                this.watch_closer = Some(closer);
+                this.watch_thread = Some(handle);
             }
 
             // SAFETY: `local_ptr + OFF_PEERS` holds `PEER_TABLE_BYTES = 64` bytes.
@@ -728,8 +855,16 @@ DONE:
         }
 
         fn barrier_phase(&self, off: u64, stream: StreamHandle) -> CommResult<()> {
+            self.check_aborted()?;
             for p in 0..self.world {
                 if p != self.rank { stream_write_u32(stream, self.flag_addr(p, off, self.rank), 1)?; }
+            }
+            if self.fault_after_ready && off == OFF_READY {
+                // Test-only fault hook: flush the ready write to the peer's slab so the peer
+                // advances into waiting on `OFF_DONE`, then hard-exit without Drop.
+                // SAFETY: `stream` is the caller's live CUDA stream.
+                unsafe { let _ = rt::cudaStreamSynchronize(stream as usize as rt::cudaStream_t); }
+                std::process::exit(99);
             }
             for p in 0..self.world {
                 if p != self.rank {
@@ -867,6 +1002,7 @@ DONE:
         }
 
         pub(super) fn broadcast(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+            self.check_aborted()?;
             if root >= self.world { return Err(CommError::RankOutOfRange { rank: root, world: self.world }); }
             if self.world <= 1 || bytes == 0 { return Ok(()); }
             let mut off = 0usize;
@@ -897,6 +1033,7 @@ DONE:
         }
 
         pub(super) fn send(&self, dst_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+            self.check_aborted()?;
             if dst_rank >= self.world { return Err(CommError::RankOutOfRange { rank: dst_rank, world: self.world }); }
             if bytes == 0 || dst_rank == self.rank { return Ok(()); }
             let mut off = 0usize;
@@ -913,6 +1050,7 @@ DONE:
         }
 
         pub(super) fn recv(&self, src_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+            self.check_aborted()?;
             if src_rank >= self.world { return Err(CommError::RankOutOfRange { rank: src_rank, world: self.world }); }
             if bytes == 0 || src_rank == self.rank { return Ok(()); }
             let mut off = 0usize;
