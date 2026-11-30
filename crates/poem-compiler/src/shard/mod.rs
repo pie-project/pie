@@ -206,7 +206,7 @@ impl Pass {
             let node = self.trace.nodes[at].clone();
             if matches!(
                 &node.op,
-                Operation::Collective(c) if c.comm() == poem_ir::CommId::Tp
+                Operation::Collective(c) if c.is_tp_reduce()
             ) {
                 return Err("the trace already states a tensor-parallel collective".into());
             }
