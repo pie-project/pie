@@ -280,6 +280,47 @@ impl Ops {
         turn: &Turn,
         table: Option<&[f32]>,
     ) -> ValueId {
+        self.rotate_impl(x, turn, table, |_, _| pos)
+    }
+
+    /// Multimodal interleaved M-RoPE rotation (`sections = [s0, s1, s2]`):
+    /// pair `d` uses `pos[1]` when `d % 3 == 1 && d < 3 * s1`, `pos[2]` when
+    /// `d % 3 == 2 && d < 3 * s2`, and `pos[0]` otherwise.
+    pub fn rotate_mrope_interleaved(
+        &mut self,
+        x: ValueId,
+        pos: [ValueId; 3],
+        sections: [u32; 3],
+        turn: &Turn,
+        table: Option<&[f32]>,
+    ) -> ValueId {
+        let [pos_t, pos_h, pos_w] = pos;
+        let [_, s1, s2] = sections;
+        self.rotate_impl(x, turn, table, |ops, pair| {
+            let three = ops.u32(3);
+            let one = ops.u32(1);
+            let two = ops.u32(2);
+            let m = ops.bin(Binary::Rem, pair, three);
+            let m1 = ops.bin(Binary::Eq, m, one);
+            let lim1 = ops.u32(s1.saturating_mul(3));
+            let in1 = ops.bin(Binary::Lt, pair, lim1);
+            let pick_h = ops.bin(Binary::And, m1, in1);
+            let m2 = ops.bin(Binary::Eq, m, two);
+            let lim2 = ops.u32(s2.saturating_mul(3));
+            let in2 = ops.bin(Binary::Lt, pair, lim2);
+            let pick_w = ops.bin(Binary::And, m2, in2);
+            let wt = ops.push(Op::Select(pick_w, pos_w, pos_t));
+            ops.push(Op::Select(pick_h, pos_h, wt))
+        })
+    }
+
+    fn rotate_impl(
+        &mut self,
+        x: ValueId,
+        turn: &Turn,
+        table: Option<&[f32]>,
+        pos_of: impl FnOnce(&mut Self, ValueId) -> ValueId,
+    ) -> ValueId {
         let col = self.push(Op::Column);
         let head = self.u32(turn.head_dim);
         let i = self.bin(Binary::Rem, col, head);
@@ -388,6 +429,7 @@ impl Ops {
             let blend = self.bin(Binary::Add, keep, scaled);
             freq = self.bin(Binary::Mul, freq, blend);
         }
+        let pos = pos_of(self, pair);
         let pos = if turn.inverse {
             self.push(Op::Unary(Unary::Neg, pos))
         } else {

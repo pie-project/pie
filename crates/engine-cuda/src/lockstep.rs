@@ -379,28 +379,6 @@ impl Group {
     /// the others; the last to come maps every rank's EP buffers into the
     /// others. Each rank then lays its layers' placements on its own device.
     fn meet(&self, rank: usize, shell: &mut crate::serve::Shell) -> Result<(), String> {
-        // The spare a rebalance copies an expert through is laid at load, on
-        // the leader's device where the copies run: the widest expert's
-        // planes of any layer.
-        if rank == 0
-            && let Some(rebalancer) = &self.rebalancer
-            && let Some((ep, _)) = shell.rebalance_view()
-        {
-            let widest = ep
-                .layers()
-                .filter_map(|(layer, ..)| {
-                    ep.planes(layer)
-                        .ok()
-                        .map(|planes| planes.iter().map(|plane| plane.slot_bytes).sum::<u64>())
-                })
-                .max()
-                .unwrap_or(0);
-            rebalancer
-                .lock()
-                .expect("lockstep rebalance lock poisoned")
-                .lay_spare(widest)
-                .map_err(|fault| fault.to_string())?;
-        }
         let shape = shell
             .ep_shape()
             .ok_or("the loaded trace dispatches nothing: it is not an expert-parallel rank's")?;
@@ -444,7 +422,31 @@ impl Group {
         drop(wiring);
         let ep =
             crate::ep::EpRank::new(wires, rank as u32, &shape.layers).map_err(|f| f.to_string())?;
-        shell.join_ep(ep)
+        shell.join_ep(ep)?;
+        // The spare a rebalance copies an expert through is laid at load, on
+        // the leader's device where the copies run: the widest expert's
+        // planes of any layer (only known once `join_ep` seats `ep` and its
+        // routed banks).
+        if rank == 0
+            && let Some(rebalancer) = &self.rebalancer
+            && let Some((ep, _)) = shell.rebalance_view()
+        {
+            let widest = ep
+                .layers()
+                .filter_map(|(layer, ..)| {
+                    ep.planes(layer)
+                        .ok()
+                        .map(|planes| planes.iter().map(|plane| plane.slot_bytes).sum::<u64>())
+                })
+                .max()
+                .unwrap_or(0);
+            rebalancer
+                .lock()
+                .expect("lockstep rebalance lock poisoned")
+                .lay_spare(widest)
+                .map_err(|fault| fault.to_string())?;
+        }
+        Ok(())
     }
 
     /// A rank has loaded; the group serves once every rank has.
