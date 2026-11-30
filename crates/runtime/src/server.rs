@@ -665,8 +665,14 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
         SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
         close_session(CLOSED);
-        assert!(sink_closed_by_a_close(CLOSED), "a closed session's sink is a departure");
-        assert!(!sink_closed_by_a_close(OPEN), "an open session's sink closing is a fault");
+        assert!(
+            sink_closed_by_a_close(CLOSED),
+            "a closed session's sink is a departure"
+        );
+        assert!(
+            !sink_closed_by_a_close(OPEN),
+            "an open session's sink closing is a fault"
+        );
         SESSION_OUTBOX.remove(&OPEN);
     }
 
