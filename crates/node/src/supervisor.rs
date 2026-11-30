@@ -498,9 +498,9 @@ async fn terminate_child_group(child: &mut Child, pid: u32, grace: Duration) {
         send_pgid_signal(pid, libc::SIGTERM);
     }
     #[cfg(not(unix))]
-    {
-        let _ = pid;
-        let _ = child.start_kill();
+    if pid > 0 {
+        // The stop event: the child drains as on SIGTERM.
+        crate::stop::request_stop(pid);
     }
 
     if tokio::time::timeout(grace, child.wait()).await.is_ok() {

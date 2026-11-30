@@ -10,6 +10,7 @@
 //!   [`fabric::supervisor::Node`] over Unix domain sockets and TCP.
 
 pub mod pressure;
+pub mod stop;
 pub mod supervisor;
 pub mod watchdog;
 

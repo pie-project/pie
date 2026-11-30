@@ -662,14 +662,9 @@ async fn graceful_stop_children(
     children: &mut [tokio::process::Child],
     grace: std::time::Duration,
 ) {
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
     for child in children.iter() {
         if let Some(pid) = child.id() {
-            // SAFETY: `pid` is a live child process spawned by this orchestrator.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+            node::stop::request_stop(pid);
         }
     }
     let deadline = tokio::time::Instant::now() + grace;

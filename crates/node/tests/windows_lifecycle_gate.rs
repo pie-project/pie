@@ -56,6 +56,12 @@ fn lifecycle_helper_entry() {
             std::fs::write(std::env::var(PID_FILE).unwrap(), leaf.id().to_string()).unwrap();
             std::thread::sleep(Duration::from_secs(120));
         }
+        // A daemon's signal wait: exits 7 when asked to stop.
+        "stoppable" => {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(node::stop::stop_requested());
+            std::process::exit(7);
+        }
         // The leaf: install the watchdog if asked, then outlive the test.
         "leaf" => {
             node::install_parent_death_watchdog_from_env();
@@ -108,4 +114,33 @@ fn a_watchdog_child_dies_with_its_hard_killed_parent() {
 #[test]
 fn an_adopted_child_dies_with_its_hard_killed_parent() {
     leaf_dies_with_killed_middle("middle-job");
+}
+
+/// A stop request reaches a console-less process and it exits on its own
+/// (the drain path), not by termination.
+#[test]
+fn a_stop_request_ends_a_waiting_process_gracefully() {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+        .args(["lifecycle_helper_entry", "--exact", "--nocapture"])
+        .env(ROLE, "stoppable")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    while !node::stop::request_stop(child.id()) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the stop event never appeared");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t1 = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(7), "stopped by something other than the request");
+            break;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(5), "a requested stop did not end the process");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
