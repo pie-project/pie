@@ -108,44 +108,16 @@ fn spawn_child(dir: &Path) -> (ChildGuard, String) {
     }
 }
 
-#[test]
-fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
-    let ckpt = PathBuf::from(CUDA_ZT);
-    if !ckpt.exists() {
-        eprintln!(
-            "skipping single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate: missing {CUDA_ZT}"
-        );
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let shared_cache = tmp.path().join("hip-cache");
-    std::fs::create_dir_all(&shared_cache).unwrap();
-    std::fs::write(tmp.path().join("token"), TOKEN).unwrap();
-
-    // 1. 1-rank oracle on `hip:0`, in this process.
-    let (ref_tokens, ref_logits) = {
-        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
-        let loaded = shard
-            .load(gpu_load_req(
-                "qwen3-0.6b-bf16-kv-bf16",
-                Platform::Cuda,
-                &ckpt,
-                1,
-            ))
-            .expect("load 1-rank");
-        run_teacher_forced(&mut shard, &loaded, None)
-    };
-
-    // 2. Rank 1 in a child process; rank 0 here. Both share `hip:0` and
-    // all-reduce over HipIpc, rendezvousing through one UDS coordinator.
-    let (_child, child_addr) = spawn_child(tmp.path());
+/// Opens a `TP=2` group sharing `hip:0`: rank 0 local, rank 1 the shard-host
+/// child. Both all-reduce over HipIpc, rendezvousing through one UDS coordinator.
+fn open_tp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, ShardGroup) {
+    let (child, child_addr) = spawn_child(dir);
     let policy = HandshakePolicy::open_loopback(CommId::DEFAULT_TP, 2)
         .with_shared_secret("shard-auth", TOKEN.to_string());
-    let tp_coord =
-        HostCoordinator::bind_uds(tmp.path().join("tp.sock"), policy, None).expect("bind UDS");
+    let tp_coord = HostCoordinator::bind_uds(dir.join("tp.sock"), policy, None).expect("bind UDS");
     let tp_addr = comm::format_transport_addr(tp_coord.addr());
 
-    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16-tp2", Platform::Cuda, &ckpt, 1);
+    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16-tp2", Platform::Cuda, ckpt, 1);
     let layer_count =
         poem_ir::GlobalAnalysis::from_trace(&base_req.trace).map_or(0, |ga| ga.decoder_layers);
 
@@ -191,7 +163,7 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
     shards.insert(
         0,
         Shard::local(Box::new(
-            ShardCore::new(open_cuda(&shared_cache)).with_auth_token(TOKEN.to_string()),
+            ShardCore::new(open_cuda(shared_cache)).with_auth_token(TOKEN.to_string()),
         )),
     );
     shards.insert(
@@ -220,6 +192,39 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
     };
     let mut group = ShardGroup::open(&plan, shard_plans, shards).expect("open TP=2 ShardGroup");
     group.attach_comm_coordinators(vec![tp_coord]);
+    (child, group)
+}
+
+#[test]
+fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
+    let ckpt = PathBuf::from(CUDA_ZT);
+    if !ckpt.exists() {
+        eprintln!(
+            "skipping single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate: missing {CUDA_ZT}"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shared_cache = tmp.path().join("hip-cache");
+    std::fs::create_dir_all(&shared_cache).unwrap();
+    std::fs::write(tmp.path().join("token"), TOKEN).unwrap();
+
+    // 1. 1-rank oracle on `hip:0`, in this process.
+    let (ref_tokens, ref_logits) = {
+        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
+        let loaded = shard
+            .load(gpu_load_req(
+                "qwen3-0.6b-bf16-kv-bf16",
+                Platform::Cuda,
+                &ckpt,
+                1,
+            ))
+            .expect("load 1-rank");
+        run_teacher_forced(&mut shard, &loaded, None)
+    };
+
+    // 2. Rank 1 in a child process; rank 0 here.
+    let (_child, mut group) = open_tp2_group(tmp.path(), &ckpt, &shared_cache);
     let loaded = group.loaded().expect("TP=2 loaded");
     let (_, tp_logits) = run_teacher_forced(&mut group, &loaded, Some(&ref_tokens));
     assert_recorded_tallies(
@@ -255,5 +260,197 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
         max_rmse < 3.5e-2 && mean_rmse < 2.0e-2 && matches >= 30,
         "1-GPU ROCm TP=2 logits exceeded tolerance: mean={mean_rmse:.6}, max={max_rmse:.6}, argmax={matches}/{}",
         DECODE_STEPS + 1
+    );
+}
+
+/// Device-wide VRAM in use on card 0, from `rocm-smi`.
+fn vram_used() -> u64 {
+    let out = Command::new("rocm-smi")
+        .args(["--showmeminfo", "vram", "--json"])
+        .output()
+        .expect("run rocm-smi");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let key = "\"VRAM Total Used Memory (B)\": \"";
+    let at = text.find(key).expect("rocm-smi VRAM used field") + key.len();
+    text[at..]
+        .split('"')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("parse VRAM used")
+}
+
+/// SIGKILLs TP rank 1 while a decode step is in flight. Rank 0's settle must
+/// come back as an error (no hang on the HipIpc flag waits), and the VRAM both
+/// ranks held must be released: the child's by its death, rank 0's by the
+/// group's drop.
+#[test]
+fn single_gpu_rocm_tp2_hipipc_killed_rank_faults_without_hang() {
+    use engine::chunk::SlotRole;
+    use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
+
+    const SLACK: u64 = 512 << 20;
+    let ckpt = PathBuf::from(CUDA_ZT);
+    if !ckpt.exists() {
+        eprintln!(
+            "skipping single_gpu_rocm_tp2_hipipc_killed_rank_faults_without_hang: missing {CUDA_ZT}"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shared_cache = tmp.path().join("hip-cache");
+    std::fs::create_dir_all(&shared_cache).unwrap();
+    std::fs::write(tmp.path().join("token"), TOKEN).unwrap();
+
+    // The baseline counts this process's HIP runtime (context, queues and
+    // their save areas), which lives as long as the process does: a clean
+    // 1-rank load and drop first, so only what the faulted group held counts.
+    {
+        let mut solo = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
+        let loaded = solo
+            .load(gpu_load_req(
+                "qwen3-0.6b-bf16-kv-bf16",
+                Platform::Cuda,
+                &ckpt,
+                1,
+            ))
+            .expect("load 1-rank");
+        run_teacher_forced(&mut solo, &loaded, None);
+    }
+    let before = vram_used();
+    let (mut child, mut group) = open_tp2_group(tmp.path(), &ckpt, &shared_cache);
+    let loaded = group.loaded().expect("TP=2 loaded");
+    // A full teacher-forced pass first: every collective is warm and recorded.
+    let (tokens, _) = run_teacher_forced(&mut group, &loaded, None);
+    let held = vram_used();
+    eprintln!("vram before={before} held={held}");
+
+    let decode_word = loaded
+        .caps
+        .facts
+        .table
+        .iter()
+        .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
+        .map_or(0, |bit| 1u64 << bit);
+    let kv_shape = loaded
+        .caps
+        .chunks
+        .shapes
+        .iter()
+        .find(|s| s.role == SlotRole::State)
+        .expect("state shape")
+        .id;
+    // A prefill continuing slot 0 past the teacher-forced pass, at the
+    // deployment's largest prefill rung. Rank 1 receives its half over TLS, so
+    // a SIGKILL sent right after submit lands before or while rank 1 runs it,
+    // with rank 0's stream queued on the collectives' IPC flags. Then a decode
+    // step after the peer's death.
+    const LONG: u32 = 128;
+    let start = (common::PROMPT_TOKENS.len() + DECODE_STEPS) as u32;
+    let pages_total = (start + LONG + 1).div_ceil(common::PAGE_SIZE);
+    let have = start.div_ceil(common::PAGE_SIZE);
+    group
+        .alloc_pages(
+            engine::wire::PageKind::Kv,
+            &(have..pages_total).collect::<Vec<_>>(),
+        )
+        .expect("alloc pages for the long prefill");
+    let last = *tokens.last().unwrap();
+    let step_at = |pos: u32, n: u32, word: u64| {
+        let used = (pos + n).div_ceil(common::PAGE_SIZE);
+        let mut step = Step {
+            lanes: vec![Lane {
+                slot: 0,
+                word,
+                tokens: (0..n)
+                    .map(|i| {
+                        if i == 0 {
+                            last
+                        } else {
+                            (last + i) % 1000 + 100
+                        }
+                    })
+                    .collect(),
+                positions: (pos..pos + n).collect(),
+                kv: KvDelta {
+                    held: pos,
+                    folded: pos,
+                    write_end: pos + n,
+                    readable: pos,
+                    set: 0,
+                },
+                readout: Readout::Last,
+                tables: vec![(kv_shape, (0..used).collect())],
+                ..Lane::default()
+            }],
+            ..Step::default()
+        };
+        let comp = engine::StepComposition::of(&step.lanes);
+        step.shape = Some(loaded.caps.steps.shapes.fire_shape(&comp).expect("rung"));
+        step
+    };
+    let (in_flight, after_death) = (
+        step_at(start, LONG, 0),
+        step_at(start + LONG, 1, decode_word),
+    );
+
+    // The worker owns the group: it submits a step, SIGKILLs rank 1 while that
+    // step is in flight and reaps it, then settles. If that step still
+    // completes, the next step, whose collectives would wait on a dead peer's
+    // IPC flags, must fail. Neither may hang.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let run = |group: &mut ShardGroup, step: Step| -> Result<(), String> {
+            let mut ticket = group
+                .submit(&FrameSubmission { steps: vec![step] })
+                .map_err(|e| e.to_string())?;
+            group.settle_frame(&mut ticket).map_err(|e| e.to_string())
+        };
+        let first = match group.submit(&FrameSubmission {
+            steps: vec![in_flight],
+        }) {
+            Ok(mut ticket) => {
+                child.0.kill().expect("SIGKILL rank 1");
+                let status = child.0.wait().expect("reap rank 1");
+                eprintln!(
+                    "rank 1 exit status: {status}; vram after its death={}",
+                    vram_used()
+                );
+                group.settle_frame(&mut ticket).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let second = if first.is_ok() {
+            Some(run(&mut group, after_death))
+        } else {
+            None
+        };
+        let faults = group.drain_faults();
+        let _ = tx.send((first, second, faults.len()));
+        drop(group);
+        drop(child);
+    });
+    let (first, second, faults) = rx
+        .recv_timeout(Duration::from_secs(120))
+        .unwrap_or_else(|e| panic!("steps after killing TP rank 1: {e:?} (Timeout = hung 120 s)"));
+    eprintln!("killed-rank in_flight={first:?} after_death={second:?} faults_recorded={faults}");
+    assert!(
+        first.is_err() || matches!(second, Some(Err(_))),
+        "a TP step must fault once its peer is dead: in_flight={first:?} after_death={second:?}"
+    );
+
+    let worker_done = Instant::now() + Duration::from_secs(120);
+    while !worker.is_finished() {
+        assert!(
+            Instant::now() < worker_done,
+            "group drop after the fault hung for 120 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    worker.join().expect("worker thread");
+    let after = vram_used();
+    eprintln!("vram before={before} held={held} after={after}");
+    assert!(
+        after <= before + SLACK,
+        "VRAM not reclaimed: before={before} after={after} (slack {SLACK})"
     );
 }
