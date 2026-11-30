@@ -180,6 +180,25 @@ pub(super) struct Arming {
     ballot: Ballot,
     /// When arming began.
     began: std::time::Instant,
+    /// Classes that capture attention scores (`Builtin::Scores`).
+    scored: poem_ir::ClassSet,
+    /// Pass 1 of a measuring boot (`Shell::measuring && !Shell::rearming`):
+    /// scored bodies reuse their plain sibling's measured weight instead of
+    /// firing during the throwaway measurement pass. Pass 2 (`measured_refit`)
+    /// arms every scored body for real before ready.
+    measuring_skip_scored: bool,
+    /// Intermediate route-timing re-arm (`Shell::routes_by_body`) where only
+    /// plain decode bodies are timed.
+    plain_only: bool,
+    /// Plain body `(census_weight, captured_delta)` keyed by
+    /// `(bucket, kind, rs)` for sibling measurement reuse.
+    plain_weights: std::collections::HashMap<(u32, Kind, record::RsBody), (u64, u64)>,
+    /// Scored targets skipped during the Pass 1 measuring pass whose weight
+    /// is synthesized from their plain sibling at `arm_end`.
+    skipped_scored: Vec<(u32, Kind, record::RsBody)>,
+    /// Plain `(bucket, kind, rs)` tuples already armed in this pass, so a
+    /// scored sibling immediately after can capture cold in 1 fire.
+    warmed_plain: std::collections::HashSet<(u32, Kind, record::RsBody)>,
 }
 
 impl Arming {
@@ -263,7 +282,7 @@ impl BodySynth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Decode,
     Prefill,
@@ -324,12 +343,14 @@ impl Shell {
 
     /// Bucket `bucket`'s bodies forgotten and armed again, the other
     /// buckets' kept: a re-arm allowed what the load's own arming took.
-    fn rearm_bucket(&mut self, bucket: u32) -> Result<()> {
+    fn rearm_bucket(&mut self, bucket: u32, plain_only: bool) -> Result<()> {
         self.cache.forget_bodies_at(bucket);
         self.arm_only = Some(bucket);
+        self.arm_plain_only = plain_only;
         self.rearming = true;
         let armed = self.arm_bodies();
         self.rearming = false;
+        self.arm_plain_only = false;
         self.arm_only = None;
         armed
     }
@@ -516,6 +537,21 @@ impl Shell {
             targets.retain(|(at, ..)| *at == bucket);
         }
         let ballot = Ballot::open(&self.device);
+        let scored = engine::load::armed::scored_classes(&self.landing);
+        let want_skip_scored = self.measuring
+            && !self.rearming
+            && !verify
+            && self.arm_only.is_none()
+            && self.ep.is_none()
+            && !scored.is_empty();
+        // Multi-rank groups must agree on skipping scored bodies in Pass 1 so
+        // every rank fires the exact same sequence of collectives.
+        let measuring_skip_scored = if let Some(quiet) = self.device.quiet() {
+            quiet.least(u32::from(want_skip_scored)).unwrap_or(0) == 1
+        } else {
+            !ballot.grouped && want_skip_scored
+        };
+        let plain_only = self.arm_plain_only && !verify && !scored.is_empty();
         // By rows, every kind's fewest first (`lattice_targets`): the
         // allowance running out leaves the largest rungs, stated eager.
         Some(Arming {
@@ -549,6 +585,12 @@ impl Shell {
             began: std::time::Instant::now(),
             profiled: self.budget.buckets.len(),
             ballot,
+            scored,
+            measuring_skip_scored,
+            plain_only,
+            plain_weights: std::collections::HashMap::new(),
+            skipped_scored: Vec::new(),
+            warmed_plain: std::collections::HashSet::new(),
         })
     }
 
@@ -724,10 +766,25 @@ impl Shell {
         if st.dropped.contains(&bucket) {
             return Ok(());
         }
+        let is_scored = target_is_scored(&target, &st.scored);
+        if is_scored && (st.measuring_skip_scored || st.plain_only) {
+            if st.measuring_skip_scored {
+                st.skipped_scored
+                    .push((bucket, target.kind(), treatment.rs));
+            }
+            return Ok(());
+        }
         self.arm_rs = treatment.rs;
         // Past its kind's widest bucket a target captures cold: the top
-        // bucket's fires made what its warm fire would.
-        self.arm_cold = st.narrower(bucket, &target) && !st.verify;
+        // bucket's fires made what its warm fire would. A scored target whose
+        // plain sibling at the same (bucket, kind, rs) already warmed in this
+        // pass also captures cold (its score kernels were pre-loaded at load;
+        // if cold capture ever refuses, `record.rs` falls back to warming).
+        let sibling_warm = is_scored
+            && st
+                .warmed_plain
+                .contains(&(bucket, target.kind(), treatment.rs));
+        self.arm_cold = (st.narrower(bucket, &target) || sibling_warm) && !st.verify;
         // A single rank that is short of room (its allowance spent, or the
         // pool's headroom under a unit's margin) gives back the held capture
         // the user's rule ranks worst while that ranks below this one; where
@@ -891,13 +948,13 @@ impl Shell {
         // them) is the pool's, not the capture's; a flat range, allocated,
         // backs none.
         let pool_grew = self.pools.backed_bytes().saturating_sub(backed_before);
+        let captured_delta = free_before
+            .zip(crate::device::free_bytes())
+            .map(|(before, after)| before.saturating_sub(after).saturating_sub(pool_grew));
         st.took = st
             .took
-            .zip(free_before)
-            .zip(crate::device::free_bytes())
-            .map(|((took, before), after)| {
-                took + before.saturating_sub(after).saturating_sub(pool_grew)
-            });
+            .zip(captured_delta)
+            .map(|(took, delta)| took + delta);
         let key = self.armed_body.take();
         let warmed_ms = began.elapsed().as_secs_f64() * 1000.0;
         let mut golden_ms = (0f64, 0f64);
@@ -969,6 +1026,13 @@ impl Shell {
             if now.bodies > weighed_before.bodies {
                 st.weighed[at].0 += now.bytes.saturating_sub(weighed_before.bytes);
                 st.weighed[at].1 += now.bodies - weighed_before.bodies;
+            }
+            if !is_scored {
+                let sibling_key = (bucket, target.kind(), treatment.rs);
+                st.warmed_plain.insert(sibling_key);
+                st.plain_weights
+                    .entry(sibling_key)
+                    .or_insert((weight, captured_delta.unwrap_or(weight)));
             }
             if let Some(wanted) = super::diag::on().arm_bench.as_deref()
                 && let Some(key) = key.as_ref()
@@ -1099,7 +1163,7 @@ impl Shell {
         self.arm_rs = record::RsBody::Folds;
         // What the walk recorded of each stated step, by treatment and
         // bucket: every composition it walked there held.
-        if !st.verify && self.arm_only.is_none() {
+        if !st.verify && self.arm_only.is_none() && !st.measuring_skip_scored && !st.plain_only {
             let held: std::collections::HashSet<(u32, String, record::RsBody)> = st
                 .held
                 .iter()
@@ -1184,8 +1248,26 @@ impl Shell {
         // The record: written where every rung armed, at what the bodies
         // took and what their captures took; dropped, and said, where a record's
         // allowance armed short of whole.
-        let took = stats.census.bytes as u64;
-        let captured = st.took.unwrap_or(took);
+        let mut took = stats.census.bytes as u64;
+        let mut captured = st.took.unwrap_or(took);
+        if !st.skipped_scored.is_empty() {
+            let mut est_bytes = 0u64;
+            let mut est_captured = 0u64;
+            for &(bucket, kind, rs) in &st.skipped_scored {
+                let (b, c) = estimate_scored_sibling_weight(&st.plain_weights, bucket, kind, rs);
+                est_bytes = est_bytes.saturating_add(b);
+                est_captured = est_captured.saturating_add(c);
+            }
+            took = took.saturating_add(est_bytes);
+            captured = captured.saturating_add(est_captured);
+            tracing::info!(
+                "measuring pass reused plain sibling weights for {} scored body(s) \
+                 (+{} MiB census, +{} MiB capture est.); full arming runs in refit",
+                st.skipped_scored.len(),
+                est_bytes >> 20,
+                est_captured >> 20,
+            );
+        }
         if !st.verify {
             // What this arming took, the allowance a re-arm within the same
             // load starts from ([`Shell::rearm_bodies`]) and a measuring
@@ -1193,12 +1275,15 @@ impl Shell {
             // directory) measures all the same.
             self.bodies_took = captured.max(took);
         }
-        // A re-arm of one bucket (a product's kernel choice) is no
-        // arming of the deployment's: it concludes no record.
+        // A re-arm of one bucket (a product's kernel choice) or Pass 1 of a
+        // measuring boot (where scored bodies reuse plain sibling estimates and
+        // Pass 2 arms the complete lattice) concludes no record.
         let stated = self.cache.stated_eager();
         if let Some(record) = self.bodies_record.as_deref()
             && !st.verify
             && self.arm_only.is_none()
+            && !st.measuring_skip_scored
+            && !st.plain_only
         {
             let measured = super::measured::Measured {
                 bytes: took,
@@ -1430,4 +1515,131 @@ impl core::fmt::Display for Armed {
 /// would leave them walking eagerly for the life of the load.
 fn allowance_spent(bytes: usize, allowance: usize) -> bool {
     bytes > allowance
+}
+
+/// Whether `target` carries any class in `scored` (`Builtin::Scores`).
+fn target_is_scored(target: &BodySynth, scored: &poem_ir::ClassSet) -> bool {
+    if scored.is_empty() {
+        return false;
+    }
+    match target {
+        BodySynth::Decode { class, .. }
+        | BodySynth::Prefill { class, .. }
+        | BodySynth::Tower { class, .. } => scored.contains(*class),
+        BodySynth::Mixed { decode, class, .. } => {
+            scored.contains(*decode) || scored.contains(*class)
+        }
+        BodySynth::Wide { lanes } => lanes.iter().any(|&(class, _)| scored.contains(class)),
+        BodySynth::Idle => false,
+    }
+}
+
+/// Estimates a skipped scored body's `(census_bytes, captured_bytes)` during
+/// Pass 1 of a measuring boot by reusing its plain sibling's measured figures
+/// with 25% conservative headroom (for the extra `score_capture`/`score_pages`
+/// graph nodes) so Pass 2 (`measured_refit`) never under-reserves and evicts a
+/// body. Pass 2 arms every scored body for real and records exact figures.
+fn estimate_scored_sibling_weight(
+    plain: &std::collections::HashMap<(u32, Kind, record::RsBody), (u64, u64)>,
+    bucket: u32,
+    kind: Kind,
+    rs: record::RsBody,
+) -> (u64, u64) {
+    let with_headroom = |(b, c): (u64, u64)| (b.saturating_add(b / 4), c.saturating_add(c / 4));
+    if let Some(&exact) = plain.get(&(bucket, kind, rs)) {
+        return with_headroom(exact);
+    }
+    let avg = |iter: &mut dyn Iterator<Item = (u64, u64)>| -> Option<(u64, u64)> {
+        let mut count = 0u64;
+        let mut sum_b = 0u64;
+        let mut sum_c = 0u64;
+        for (b, c) in iter {
+            count += 1;
+            sum_b = sum_b.saturating_add(b);
+            sum_c = sum_c.saturating_add(c);
+        }
+        (count > 0).then(|| (sum_b / count, sum_c / count))
+    };
+    if let Some(mean) = avg(&mut plain
+        .iter()
+        .filter(|&(&(_, k, r), _)| k == kind && r == rs)
+        .map(|(_, &v)| v))
+    {
+        return with_headroom(mean);
+    }
+    if let Some(mean) = avg(&mut plain
+        .iter()
+        .filter(|&(&(_, k, _), _)| k == kind)
+        .map(|(_, &v)| v))
+    {
+        return with_headroom(mean);
+    }
+    if let Some(mean) = avg(&mut plain.values().copied()) {
+        return with_headroom(mean);
+    }
+    (0, 0)
+}
+
+#[cfg(test)]
+mod scored_measurement_tests {
+    use super::*;
+
+    #[test]
+    fn target_is_scored_identifies_scored_classes() {
+        let mut scored = poem_ir::ClassSet::default();
+        scored.insert(1);
+        scored.insert(3);
+
+        assert!(!target_is_scored(
+            &BodySynth::Decode { lanes: 1, class: 0 },
+            &scored
+        ));
+        assert!(target_is_scored(
+            &BodySynth::Decode { lanes: 1, class: 1 },
+            &scored
+        ));
+        assert!(target_is_scored(
+            &BodySynth::Prefill {
+                class: 3,
+                rows: vec![64],
+            },
+            &scored
+        ));
+        assert!(!target_is_scored(&BodySynth::Idle, &scored));
+    }
+
+    #[test]
+    fn estimate_scored_sibling_reuses_exact_then_kind_then_overall() {
+        let mut plain = std::collections::HashMap::new();
+        plain.insert((1, Kind::Decode, record::RsBody::Folds), (400, 600));
+        plain.insert((32, Kind::Decode, record::RsBody::Folds), (800, 1000));
+        plain.insert((64, Kind::Prefill, record::RsBody::Folds), (1200, 1600));
+
+        // Exact sibling match: 25% headroom on (400, 600) -> (500, 750).
+        assert_eq!(
+            estimate_scored_sibling_weight(&plain, 1, Kind::Decode, record::RsBody::Folds),
+            (500, 750)
+        );
+        // Same (kind, rs) fallback: avg((400, 600), (800, 1000)) = (600, 800) -> (750, 1000).
+        assert_eq!(
+            estimate_scored_sibling_weight(&plain, 16, Kind::Decode, record::RsBody::Folds),
+            (750, 1000)
+        );
+        // Same kind fallback (different rs): same avg (600, 800) -> (750, 1000).
+        assert_eq!(
+            estimate_scored_sibling_weight(&plain, 16, Kind::Decode, record::RsBody::Buffers),
+            (750, 1000)
+        );
+        // Overall fallback when kind has no plain entry: avg(400,800,1200)=800, avg(600,1000,1600)=1066.
+        assert_eq!(
+            estimate_scored_sibling_weight(&plain, 64, Kind::Mixed, record::RsBody::Folds),
+            (1000, 1066 + 1066 / 4)
+        );
+        // Empty map yields (0, 0).
+        let empty = std::collections::HashMap::new();
+        assert_eq!(
+            estimate_scored_sibling_weight(&empty, 1, Kind::Decode, record::RsBody::Folds),
+            (0, 0)
+        );
+    }
 }

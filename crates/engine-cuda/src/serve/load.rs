@@ -857,6 +857,10 @@ impl Shell {
                 crate::device::free_bytes().unwrap_or(0) >> 20
             );
         }
+        // Pre-compile/load score-capture JIT kernels into the disk cache and
+        // process OnceLock in parallel with weight residency (disk read + H2D),
+        // then join unconditionally before refit, sizing, or arming.
+        let score_prewarm = crate::scores::ScorePrewarm::spawn(boot.ordinal, &boot.trace);
         // Rewritten in place by the CUDA build's load-time copies.
         #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut weights = Weights::resident(
@@ -879,6 +883,7 @@ impl Shell {
             boot.knobs.weights_held,
             landing,
         )?;
+        score_prewarm.finish();
         if let Some(measured) = weights.landing() {
             match crate::rates::save_landing(
                 boot.knobs.profiles.as_deref(),
@@ -1536,6 +1541,7 @@ impl Shell {
             arming_at_load: false,
             rearming: false,
             arm_only: None,
+            arm_plain_only: false,
             walked_launches: std::collections::HashMap::new(),
             steps: engine::StepShapes::default(),
             walked: std::collections::HashMap::new(),

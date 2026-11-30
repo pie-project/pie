@@ -31,6 +31,7 @@ impl Shell {
         // A shape is timed by the decode body of its rows: one at rows no
         // decode body carries (a prefill's or a mixed fire's) keeps its
         // stated kernel, unmeasured.
+        let scored = engine::load::armed::scored_classes(&self.landing);
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
@@ -39,6 +40,7 @@ impl Shell {
                 targets
                     .iter()
                     .map(|(bucket, target, treatment)| (*bucket, target, treatment.rs)),
+                &scored,
                 m,
             )
             .is_some()
@@ -53,8 +55,10 @@ impl Shell {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
                 // A product's rows in a body are its bucket's: only that
-                // bucket's bodies change with its kernel.
-                self.rearm_bucket(shape.m)?;
+                // bucket's bodies change with its kernel. Skip scored targets
+                // during candidate sweeps since `time_decode_body` only replays
+                // the plain decode body; the final pass re-arms every body.
+                self.rearm_bucket(shape.m, true)?;
                 let (ns, spread) = self.time_decode_body(shape.m)?;
                 times.push((kernel, ns, spread));
             }
@@ -68,8 +72,12 @@ impl Shell {
         self.device.set_routes(decided);
         let mut buckets: Vec<u32> = wanted.keys().map(|s| s.m).filter(|&m| timable(m)).collect();
         buckets.dedup();
+        // On a measuring boot, `measured_refit` immediately forgets and re-arms
+        // the entire lattice (including scored targets), so we only need to
+        // re-arm scored targets here on non-measuring boots.
+        let plain_only = self.measuring;
         for bucket in buckets {
-            self.rearm_bucket(bucket)?;
+            self.rearm_bucket(bucket, plain_only)?;
         }
         Ok(measured)
     }
@@ -80,6 +88,7 @@ impl Shell {
     /// rounds and their interquartile spread. Every timed fire must replay
     /// the body (none walks eagerly).
     pub(super) fn time_decode_body(&mut self, m: u32) -> Result<(f64, f64)> {
+        let scored = engine::load::armed::scored_classes(&self.landing);
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
@@ -87,6 +96,7 @@ impl Shell {
             targets
                 .iter()
                 .map(|(bucket, target, treatment)| (*bucket, target, treatment.rs)),
+            &scored,
             m,
         )
         .ok_or_else(|| {
@@ -137,6 +147,7 @@ impl Shell {
 /// armed body carries them.
 pub(super) fn timing_target<'a, R: Copy>(
     targets: impl IntoIterator<Item = (u32, &'a BodySynth, R)>,
+    scored: &poem_ir::ClassSet,
     m: u32,
 ) -> Option<(&'a BodySynth, R)> {
     let rows = |target: &BodySynth| target.lanes().0.iter().map(|&(_, rows)| rows).sum::<u32>();
@@ -147,7 +158,19 @@ pub(super) fn timing_target<'a, R: Copy>(
         .collect();
     at.iter()
         .copied()
-        .find(|(target, _)| matches!(target, BodySynth::Decode { .. }))
+        .find(|(target, _)| {
+            matches!(target, BodySynth::Decode { .. }) && !target_is_scored(target, scored)
+        })
+        .or_else(|| {
+            at.iter()
+                .copied()
+                .find(|(target, _)| !target_is_scored(target, scored))
+        })
+        .or_else(|| {
+            at.iter()
+                .copied()
+                .find(|(target, _)| matches!(target, BodySynth::Decode { .. }))
+        })
         .or_else(|| at.first().copied())
 }
 

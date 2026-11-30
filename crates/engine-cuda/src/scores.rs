@@ -23,6 +23,202 @@ use crate::exports::Exports;
 pub const SCORES: &str = "attn.scores";
 pub const SCORE_PAGES: &str = "attn.scores.pages";
 
+#[cfg(all(feature = "device", not(feature = "rocm")))]
+const SCORE_FILE: &str = "attn/score.cu";
+#[cfg(all(feature = "device", feature = "rocm"))]
+const SCORE_FILE: &str = "attn/score.hip";
+
+#[cfg(not(feature = "rocm"))]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+const SCORE_WARPS: u32 = 8;
+#[cfg(feature = "rocm")]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+const SCORE_WARPS: u32 = 4;
+
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+const SCORE_STAMPS: [u32; 4] = [64, 128, 256, 512];
+
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+fn stamp_for(head_dim: u32) -> Option<u32> {
+    SCORE_STAMPS.into_iter().find(|&stamp| head_dim <= stamp)
+}
+
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+fn score_capture_name(stamp: u32, hnd: bool) -> String {
+    let layout = if hnd {
+        "::pie::true_type::value"
+    } else {
+        "::pie::false_type::value"
+    };
+    format!("::pie::attn::score_capture<{stamp}, {SCORE_WARPS}, {layout}>")
+}
+
+/// The JIT kernel instantiations in `SCORE_FILE` that `trace` needs when
+/// serving attention-score capture (deduplicated, preserving encounter order).
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+#[must_use]
+pub(crate) fn score_kernel_names_for_trace(trace: &Trace, hnd: bool) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_unique = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let mut has_pages = false;
+    let mut has_stage_transfer = false;
+    for node in &trace.nodes {
+        match &node.op {
+            Operation::Attn(Attn::ScoreCapture { head_dim, .. }) => {
+                if let Some(stamp) = stamp_for(*head_dim) {
+                    push_unique(score_capture_name(stamp, hnd));
+                }
+            }
+            Operation::Attn(Attn::ScorePages { .. }) => {
+                has_pages = true;
+            }
+            Operation::Collective(Collective::Send { x, .. }) if is_capturing_value(trace, *x) => {
+                has_stage_transfer = true;
+            }
+            Operation::Collective(Collective::Recv { y, .. }) if is_capturing_value(trace, *y) => {
+                has_stage_transfer = true;
+            }
+            Operation::Collective(Collective::AllReduce { buf, .. })
+                if is_capturing_value(trace, *buf) =>
+            {
+                has_stage_transfer = true;
+            }
+            _ => {}
+        }
+    }
+    if has_pages {
+        push_unique("::pie::attn::score_pages".to_string());
+    }
+    if has_stage_transfer {
+        push_unique("::pie::attn::score_gather".to_string());
+        push_unique("::pie::attn::score_scatter".to_string());
+    }
+    names
+}
+
+/// Resolves the static JIT kernel handles for every score-capture kernel in
+/// `trace`.
+#[cfg(feature = "device")]
+#[must_use]
+pub(crate) fn score_kernels_for_trace(
+    trace: &Trace,
+    hnd: bool,
+) -> Vec<&'static kernels_cuda::jit::Kernel> {
+    score_kernel_names_for_trace(trace, hnd)
+        .into_iter()
+        .map(|name| kernels_cuda::jit::kernel(SCORE_FILE, &name))
+        .collect()
+}
+
+/// Load-time helper that pre-compiles and loads `trace`'s score-capture
+/// kernels into the on-disk code-object cache and process `OnceLock` while
+/// weights transfer to the device. Always joined before sizing, arming, or
+/// returning from load (including on error via `Drop`), so no background
+/// thread survives load.
+pub(crate) struct ScorePrewarm {
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScorePrewarm {
+    /// Spawns the prewarm worker when `trace` uses score-capture kernels and a
+    /// device runtime is built in; returns an already-finished guard otherwise.
+    #[allow(unsafe_code)]
+    pub(crate) fn spawn(ordinal: i32, trace: &Trace) -> Self {
+        #[cfg(feature = "device")]
+        {
+            let kernels = score_kernels_for_trace(trace, false);
+            if kernels.is_empty() {
+                return Self { handle: None };
+            }
+            let handle = std::thread::Builder::new()
+                .name("pie-score-prewarm".into())
+                .spawn(move || {
+                    // SAFETY: `ordinal` is the already-bound device for this load.
+                    let status =
+                        unsafe { crate::device::rt::cudaSetDevice(ordinal as core::ffi::c_int) };
+                    if status != crate::device::rt::cudaError::cudaSuccess {
+                        tracing::debug!(
+                            ordinal,
+                            ?status,
+                            "score kernel prewarm skipped: device bind failed"
+                        );
+                        return;
+                    }
+                    for kernel in kernels {
+                        if let Err(why) = kernel.load() {
+                            tracing::debug!(
+                                kernel = kernel.name,
+                                "score kernel prewarm skipped: {why}"
+                            );
+                        }
+                    }
+                })
+                .ok();
+            Self { handle }
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            let _ = (ordinal, trace);
+            Self { handle: None }
+        }
+    }
+
+    /// Waits for the prewarm thread to finish before any sizing or arming work
+    /// begins.
+    pub(crate) fn finish(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ScorePrewarm {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Pre-populates the on-disk JIT code-object cache on `ordinal` with the
+/// standard score-capture instantiations (`score_capture` across head-dim
+/// stamps `64/128/256/512`, `score_pages`, `score_gather`, and `score_scatter`)
+/// so serving boots hit warm code objects with zero cold JIT. Returns the
+/// number of kernels ensured in the cache.
+#[allow(unsafe_code)]
+pub fn prewarm_score_kernels(ordinal: i32, cache_dir: Option<&std::path::Path>) -> Result<usize> {
+    #[cfg(feature = "device")]
+    {
+        if !crate::device::present() {
+            return Ok(0);
+        }
+        kernels_cuda::disk::install(cache_dir);
+        let _device = crate::device::Context::bind(ordinal, None)?;
+        let mut names: Vec<String> = SCORE_STAMPS
+            .into_iter()
+            .map(|stamp| score_capture_name(stamp, false))
+            .collect();
+        names.push("::pie::attn::score_pages".to_string());
+        names.push("::pie::attn::score_gather".to_string());
+        names.push("::pie::attn::score_scatter".to_string());
+        for name in &names {
+            kernels_cuda::jit::kernel(SCORE_FILE, name)
+                .load()
+                .map_err(|why| Fault::from(crate::error::kernel(why)))?;
+        }
+        Ok(names.len())
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (ordinal, cache_dir);
+        Ok(0)
+    }
+}
+
 /// Whether `name` is a capturing lane's row.
 #[must_use]
 pub fn captured(name: &str) -> bool {
@@ -231,5 +427,117 @@ impl CaptureLayout {
             bytes[pages + at * 8..pages + at * 8 + 8].copy_from_slice(&page.to_le_bytes());
         }
         self.tables.stage(stream, 0, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::{Def, Dtype, Facts, Guard, Node, Platform, ValueDecl, ValueId};
+
+    fn empty_trace(name: &str) -> Trace {
+        Trace {
+            name: name.to_string(),
+            platform: Platform::Cuda,
+            params: Vec::new(),
+            caches: Vec::new(),
+            values: Vec::new(),
+            nodes: Vec::new(),
+            outputs: Vec::new(),
+            drafter: None,
+            facts: Facts::default(),
+            inputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn score_kernel_names_for_trace_dedups_stamps_and_adds_helpers() {
+        let mut trace = empty_trace("score-test");
+        let q = ValueId(0);
+        let plan = ValueId(1);
+        let cache = ValueId(2);
+        let out = ValueId(3);
+        let pages = ValueId(4);
+        let capturing_ty = Ty::Tensor {
+            dtype: Dtype::F32,
+            shape: vec![Dim::Capturing, Dim::Const(128)],
+        };
+        for _ in 0..5 {
+            trace.values.push(ValueDecl {
+                ty: capturing_ty.clone(),
+                def: Def::Op(0),
+            });
+        }
+        trace.nodes.push(Node {
+            op: Operation::Attn(Attn::ScoreCapture {
+                q,
+                plan,
+                cache,
+                head_dim: 128,
+                kv_heads: 8,
+                q_heads: 16,
+                sm_scale: 0.125,
+                observe: 1,
+                into: None,
+                scores: out,
+            }),
+            guard: Guard::Always,
+            layer: Some(0),
+        });
+        // Duplicate head_dim=128 should deduplicate to one stamp.
+        trace.nodes.push(Node {
+            op: Operation::Attn(Attn::ScoreCapture {
+                q,
+                plan,
+                cache,
+                head_dim: 128,
+                kv_heads: 8,
+                q_heads: 16,
+                sm_scale: 0.125,
+                observe: 1,
+                into: Some(out),
+                scores: out,
+            }),
+            guard: Guard::Always,
+            layer: Some(1),
+        });
+        // Different head_dim=64 adds a second stamp.
+        trace.nodes.push(Node {
+            op: Operation::Attn(Attn::ScoreCapture {
+                q,
+                plan,
+                cache,
+                head_dim: 64,
+                kv_heads: 8,
+                q_heads: 16,
+                sm_scale: 0.125,
+                observe: 1,
+                into: Some(out),
+                scores: out,
+            }),
+            guard: Guard::Always,
+            layer: Some(2),
+        });
+        trace.nodes.push(Node {
+            op: Operation::Attn(Attn::ScorePages { keys: out, pages }),
+            guard: Guard::Always,
+            layer: None,
+        });
+
+        let names = score_kernel_names_for_trace(&trace, false);
+        assert_eq!(
+            names,
+            vec![
+                score_capture_name(128, false),
+                score_capture_name(64, false),
+                "::pie::attn::score_pages".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn score_kernel_names_empty_for_plain_trace() {
+        let trace = empty_trace("plain");
+        assert!(score_kernel_names_for_trace(&trace, false).is_empty());
     }
 }
