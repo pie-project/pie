@@ -477,6 +477,21 @@ impl Catalog {
             })?;
             return poem::import::own_contract(&source, &trace.params, deploy.tp, trace.platform)
                 .map_err(|error| {
+                    if let poem::import::Error::Missing(ref missing) = error
+                        && ((!stamp.package_digest.is_empty()
+                            && stamp.package_digest != package.digest())
+                            || poem::import::is_older_layout_plane(&source, missing))
+                    {
+                        let model = if stamp.deployment.is_empty() {
+                            trace.name.as_str()
+                        } else {
+                            stamp.deployment.as_str()
+                        };
+                        return format!(
+                            "this package was imported with an older layout; re-import with \
+                             `pie model import --force {model}` ({checkpoint:?} misses `{missing}`)"
+                        );
+                    }
                     format!(
                         "{checkpoint:?} does not hold every plane of {:?}: {error}",
                         trace.name
@@ -1183,5 +1198,102 @@ mod lb1_tests {
             violations.len(),
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn older_layout_artifact_advises_force_reimport() {
+        use checkpoint::file::emit::{self, Object};
+        use checkpoint::serving::Stamp;
+        use std::collections::BTreeMap;
+        use ztensor::Leaf;
+
+        let dep = deployment("qwen3-0.6b-bf16-kv-bf16").expect("qwen3-0.6b-bf16-kv-bf16");
+        let trace = dep.trace(Platform::Cuda);
+        let dir = std::env::temp_dir().join(format!("pie-older-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1a. Pre-plane-rename artifact: holds `layers.0.attn_norm` (no `.w` suffix)
+        //     instead of `layers.0.attn_norm.w`, even with matching package digest.
+        let mut norm_only_trace = trace.clone();
+        norm_only_trace
+            .params
+            .retain(|p| p.name == "layers.0.attn_norm.w");
+        assert!(
+            !norm_only_trace.params.is_empty(),
+            "qwen3-0.6b-bf16-kv-bf16 must have layers.0.attn_norm.w"
+        );
+        let pre_rename = dir.join("pre_rename.zt");
+        let bytes = vec![0u8; 64];
+        let stamp_same = Stamp::of("cuda", &dep.name)
+            .with_package(dep.package.name(), &dep.package.digest());
+        emit::write(
+            &pre_rename,
+            &stamp_same,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf("layers.0.attn_norm", vec![32], Leaf::BF16, &bytes)],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&norm_only_trace, &pre_rename)
+            .expect_err("pre-rename artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`")
+                && err.contains("layers.0.attn_norm.w"),
+            "unexpected pre-rename error: {err}"
+        );
+        // 1b. Full trace also detects the older layout even when an earlier plane misses first.
+        let err = repository()
+            .contract_for(&trace, &pre_rename)
+            .expect_err("full trace on pre-rename artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            "unexpected full-trace pre-rename error: {err}"
+        );
+
+        // 2. Stale package digest artifact (older package revision) also gives the
+        //    clear re-import message.
+        let stale_digest = dir.join("stale_digest.zt");
+        let stamp_old = Stamp::of("cuda", &dep.name)
+            .with_package(dep.package.name(), "0000000000000000");
+        emit::write(
+            &stale_digest,
+            &stamp_old,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf("unrelated", vec![32], Leaf::BF16, &bytes)],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&trace, &stale_digest)
+            .expect_err("stale-digest artifact must be refused");
+        assert!(
+            err.contains("this package was imported with an older layout; re-import with `pie model import --force qwen3-0.6b-bf16-kv-bf16`"),
+            "unexpected stale-digest error: {err}"
+        );
+
+        // 3. Matching digest with an unrelated missing plane keeps the standard error.
+        let corrupt = dir.join("corrupt.zt");
+        emit::write(
+            &corrupt,
+            &stamp_same,
+            &BTreeMap::new(),
+            4096,
+            &[Object::leaf("unrelated", vec![32], Leaf::BF16, &bytes)],
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let err = repository()
+            .contract_for(&trace, &corrupt)
+            .expect_err("corrupt artifact must be refused");
+        assert!(
+            !err.contains("older layout"),
+            "corrupt artifact with current digest must not be misclassified as older layout: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

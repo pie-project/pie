@@ -706,11 +706,28 @@ mod tests {
                 call.dtypes.insert("lse2".into(), Dtype::F32);
                 call.cols.insert("lse1".into(), 4);
                 call.cols.insert("lse2".into(), 4);
+                call.dtypes.insert("alpha".into(), Dtype::F32);
+                call.dtypes.insert("beta".into(), Dtype::F32);
+                call.dtypes.insert("a_log".into(), Dtype::F32);
+                call.dtypes.insert("gates".into(), Dtype::F32);
+                if spec.symbol == "fused.rmsnorm_gated" && matches!(target, "vulkan" | "wgpu") {
+                    call.dtypes.insert("x".into(), Dtype::F32);
+                    call.dtypes.insert("weight".into(), Dtype::F32);
+                }
+                if spec.symbol == "fused.moe_sigmoid_gate_add" {
+                    call.cols.insert("gate".into(), 1);
+                }
+                if spec.symbol == "fused.glu" {
+                    call.dtypes.remove("weights");
+                    call.cols.remove("weights");
+                }
                 call.cols.insert("packed".into(), 768);
                 call.cols.insert("qg".into(), 256);
                 call.cols.insert("kv_a".into(), 576);
+                call.cols.insert("k_pe".into(), 64);
                 call.cols.insert("normed".into(), 512);
                 call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                call.attrs.insert("group_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
                 call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
                 call.attrs.insert("q_width".into(), BoundAttr::U32(512));
@@ -741,6 +758,9 @@ mod tests {
                 call.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+                if spec.symbol == "fused.gate_sigmoid_mul" {
+                    call.attrs.insert("heads".into(), BoundAttr::Bool(false));
+                }
 
                 let dev_sm100 = DevSnapshot {
                     sm_major: 10,
@@ -790,12 +810,26 @@ mod tests {
                         )
                     });
                     match target {
-                        "cuda" | "rocm" => assert!(
-                            src.contains(&pass.entry),
-                            "[{target}] `{}` entry `{}` missing from `{full}`",
-                            spec.symbol,
-                            pass.entry
-                        ),
+                        "cuda" | "rocm" => {
+                            assert!(
+                                src.contains(&pass.entry),
+                                "[{target}] `{}` entry `{}` missing from `{full}`",
+                                spec.symbol,
+                                pass.entry
+                            );
+                            if let Some(param_cnt) =
+                                abi_check::cuda_or_hip_param_count(src, &pass.entry)
+                            {
+                                assert_eq!(
+                                    pass.args.len(),
+                                    param_cnt,
+                                    "[{target}] `{}` entry `{}` in `{full}`: manifest passes {} args, shader takes {param_cnt} params",
+                                    spec.symbol,
+                                    pass.entry,
+                                    pass.args.len()
+                                );
+                            }
+                        }
                         "cerebras" => assert!(
                             src.contains(&format!("fn {}", pass.entry)),
                             "[{target}] `{}` CSL fn `{}` missing from `{full}`",
@@ -817,6 +851,22 @@ mod tests {
                                 spec.symbol,
                                 pass.entry
                             );
+                            if let Some(buf_cnt) =
+                                abi_check::metal_buffer_count(src, &pass.entry, stem)
+                            {
+                                assert_eq!(
+                                    pass.args.len(),
+                                    buf_cnt,
+                                    "[{target}] `{}` MSL entry `{}` in `{full}`: manifest passes {} args, shader declares {buf_cnt} [[buffer(N)]] slots",
+                                    spec.symbol,
+                                    pass.entry,
+                                    pass.args.len()
+                                );
+                            }
+                        }
+                        "vulkan" | "wgpu" => {
+                            assert!(!src.is_empty(), "[{target}] empty source `{full}`");
+                            abi_check::verify_slang_pass_abi(target, &spec.symbol, &full, pass);
                         }
                         _ => assert!(!src.is_empty(), "[{target}] empty source `{full}`"),
                     }
@@ -827,6 +877,24 @@ mod tests {
                 for op in &plan.passes {
                     if let poem_ir::PassOp::Launch(pass) = op {
                         check_pass(pass);
+                    }
+                }
+                // Exercise additional multi-branch variants on Vulkan/wgpu (unscaled, grouped,
+                // learned clamp, split/situ GLU, gated residual_add) so every shader entry's
+                // uniform/storage ABI is verified.
+                if matches!(target, "vulkan" | "wgpu") {
+                    for extra_call in abi_check::extra_gpu_snapshots(&spec.symbol, &call) {
+                        if let Some(extra_plan) = eval_configure_variants(cfg, &extra_call, &dev)
+                            .unwrap_or_else(|e| {
+                                panic!("[{target}] `{}` extra configure() errored: {e}", spec.symbol)
+                            })
+                        {
+                            for op in &extra_plan.passes {
+                                if let poem_ir::PassOp::Launch(pass) = op {
+                                    check_pass(pass);
+                                }
+                            }
+                        }
                     }
                 }
                 total_checked += 1;
@@ -876,32 +944,566 @@ mod tests {
             "collective.all_reduce must match when dev.ipc_p2p == true"
         );
 
-        // Verify WebGPU vs Vulkan capability split: `wgpu` declines when storage buffers < 6.
-        let wgpu_res_norm = builtin_specs("wgpu")
+        // Verify WebGPU vs Vulkan capability split: `wgpu` declines `fused.layernorm`
+        // (4 storage buffers) when `max_storage_buffers < 4`.
+        let wgpu_ln = builtin_specs("wgpu")
             .iter()
-            .find(|s| s.symbol == "fused.residual_add_rmsnorm")
-            .expect("wgpu fused.residual_add_rmsnorm");
-        let KernelImpl::PoemConfigure(cfg) = &wgpu_res_norm.impl_ else {
+            .find(|s| s.symbol == "fused.layernorm")
+            .expect("wgpu fused.layernorm");
+        let KernelImpl::PoemConfigure(cfg) = &wgpu_ln.impl_ else {
             panic!("expected PoemConfigure on wgpu");
         };
         let mut call = CallSnapshot {
-            symbol: "fused.residual_add_rmsnorm".into(),
+            symbol: "fused.layernorm".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         call.dtypes.insert("x".into(), Dtype::Bf16);
+        call.dtypes.insert("weight".into(), Dtype::Bf16);
+        call.dtypes.insert("bias".into(), Dtype::Bf16);
         call.cols.insert("x".into(), 128);
         let constrained_wgpu = DevSnapshot {
             target: "wgpu".into(),
-            max_storage_buffers: 4,
+            max_storage_buffers: 3,
+            max_smem: 16384,
             ..Default::default()
         };
         assert!(
             eval_configure_variants(cfg, &call, &constrained_wgpu)
                 .expect("eval constrained wgpu")
                 .is_none(),
-            "wgpu must decline fused.residual_add_rmsnorm when max_storage_buffers < 6"
+            "wgpu must decline scaled fused.layernorm when max_storage_buffers < 4"
         );
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    mod abi_check {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        use poem::star::pattern::CallSnapshot;
+        use poem_ir::{BoundAttr, LaunchArg, LaunchPass};
+
+        fn strip_c_comments(src: &str) -> String {
+            let bytes = src.as_bytes();
+            let mut out = String::with_capacity(src.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        fn extract_paren_body(s: &str, open_paren: usize) -> Option<&str> {
+            let bytes = s.as_bytes();
+            if bytes.get(open_paren) != Some(&b'(') {
+                return None;
+            }
+            let mut depth = 1usize;
+            let mut i = open_paren + 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            (depth == 0).then(|| &s[open_paren + 1..i - 1])
+        }
+
+        fn expand_object_macro(clean: &str, macro_name: &str) -> Option<String> {
+            let mut lines = clean.lines().peekable();
+            while let Some(line) = lines.next() {
+                let trimmed = line.trim_start();
+                let Some(rest) = trimmed.strip_prefix("#define") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let Some(after_name) = rest.strip_prefix(macro_name) else {
+                    continue;
+                };
+                if after_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '(')
+                {
+                    continue;
+                }
+                let mut body = after_name.trim().to_owned();
+                while body.ends_with('\\') {
+                    body.pop();
+                    body.push(' ');
+                    if let Some(next_line) = lines.next() {
+                        body.push_str(next_line.trim());
+                    } else {
+                        break;
+                    }
+                }
+                return Some(body);
+            }
+            None
+        }
+
+        pub fn cuda_or_hip_param_count(src: &str, entry: &str) -> Option<usize> {
+            let clean = strip_c_comments(src);
+            let needle = format!("void {entry}");
+            let mut search_from = 0usize;
+            while let Some(rel) = clean[search_from..].find(&needle) {
+                let pos = search_from + rel;
+                let after = pos + needle.len();
+                let next_ch = clean[after..].chars().next();
+                search_from = after;
+                if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                // Confirm `__global__` precedes this `void <entry>` within the signature header.
+                let prefix = &clean[pos.saturating_sub(160)..pos];
+                if !prefix.contains("__global__") {
+                    continue;
+                }
+                let paren_rel = clean[after..].find('(')?;
+                let raw_params = extract_paren_body(&clean, after + paren_rel)?.trim();
+                let expanded;
+                let params = if !raw_params.is_empty()
+                    && raw_params != "void"
+                    && raw_params
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    expanded = expand_object_macro(&clean, raw_params)?;
+                    expanded.trim()
+                } else {
+                    raw_params
+                };
+                if params.is_empty() || params == "void" {
+                    return Some(0);
+                }
+                let mut depth = 0i32;
+                let mut count = 1usize;
+                for ch in params.chars() {
+                    match ch {
+                        '(' | '<' | '[' => depth += 1,
+                        ')' | '>' | ']' => depth -= 1,
+                        ',' if depth == 0 => count += 1,
+                        _ => {}
+                    }
+                }
+                return Some(count);
+            }
+            None
+        }
+
+        pub fn metal_buffer_count(src: &str, entry: &str, stem: &str) -> Option<usize> {
+            let clean = strip_c_comments(src);
+            let candidates: Vec<&str> = if entry == stem {
+                vec![entry]
+            } else {
+                vec![entry, stem]
+            };
+            for name in candidates {
+                let needle = format!("void {name}");
+                let mut search_from = 0usize;
+                while let Some(rel) = clean[search_from..].find(&needle) {
+                    let pos = search_from + rel;
+                    let after = pos + needle.len();
+                    search_from = after;
+                    let next_ch = clean[after..].chars().next();
+                    if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let prefix = &clean[pos.saturating_sub(120)..pos];
+                    if !prefix.contains("kernel") {
+                        continue;
+                    }
+                    let paren_rel = clean[after..].find('(')?;
+                    let params = extract_paren_body(&clean, after + paren_rel)?;
+                    let mut slots = BTreeSet::new();
+                    let mut rem = params;
+                    while let Some(bpos) = rem.find("[[buffer(") {
+                        rem = &rem[bpos + "[[buffer(".len()..];
+                        if let Some(end) = rem.find(")]]")
+                            && let Ok(idx) = rem[..end].trim().parse::<u32>()
+                        {
+                            slots.insert(idx);
+                        }
+                    }
+                    if !slots.is_empty() {
+                        return Some(slots.len());
+                    }
+                }
+            }
+            None
+        }
+
+        fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
+            let mut storage = 0usize;
+            let mut scalar_bytes = 0usize;
+            for arg in &pass.args {
+                match arg {
+                    LaunchArg::InPtr { .. }
+                    | LaunchArg::InAuxPtr { .. }
+                    | LaunchArg::OutPtr { .. }
+                    | LaunchArg::KvPages { .. }
+                    | LaunchArg::SeqKvMeta
+                    | LaunchArg::StepPlan
+                    | LaunchArg::ScratchPtr
+                    | LaunchArg::ZeroedScratchPtr
+                    | LaunchArg::NullPtr => storage += 1,
+                    LaunchArg::DeviceWindowPtr
+                    | LaunchArg::LiveRows
+                    | LaunchArg::BucketRows
+                    | LaunchArg::Cols { .. }
+                    | LaunchArg::Stride { .. }
+                    | LaunchArg::ConstU32(_)
+                    | LaunchArg::ConstI32(_)
+                    | LaunchArg::ConstF32(_)
+                    | LaunchArg::ConstU64(_)
+                    | LaunchArg::Attr { .. } => scalar_bytes += 4,
+                }
+            }
+            (storage, scalar_bytes)
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct SlangLayout {
+            storage_bindings: usize,
+            params_bytes: usize,
+            threads: [u32; 3],
+        }
+
+        fn slang_defines_for_entry(slang_src: &str, entry: &str) -> Option<Vec<(String, String)>> {
+            for line in slang_src.lines() {
+                let Some(rest) = line.trim().strip_prefix("// pie:instantiate ") else {
+                    continue;
+                };
+                let mut words = rest.split_whitespace();
+                let name = words.next()?;
+                if name != entry {
+                    continue;
+                }
+                let mut defines = Vec::new();
+                let mut is_baseline = true;
+                for w in words {
+                    let (k, v) = w.split_once('=')?;
+                    if k == "PIE_TIER" {
+                        is_baseline = false;
+                    } else if k != "PIE_TARGET" {
+                        defines.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+                if is_baseline {
+                    return Some(defines);
+                }
+            }
+            None
+        }
+
+        fn try_slangc_reflection(
+            slang_root: &std::path::Path,
+            slang_file: &std::path::Path,
+            target: &str,
+            defines: &[(String, String)],
+        ) -> Option<SlangLayout> {
+            let slangc = std::env::var_os("PIE_SLANGC")
+                .map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "pie-slang-refl-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let out_bin = tmp_dir.join(format!(
+                "{}.{}",
+                slang_file.file_stem()?.to_string_lossy(),
+                if target == "wgpu" { "wgsl" } else { "spv" }
+            ));
+            let refl_json = tmp_dir.join("refl.json");
+            let mut cmd = Command::new(&slangc);
+            cmd.arg("-target")
+                .arg(if target == "wgpu" { "wgsl" } else { "spirv" })
+                .arg("-stage")
+                .arg("compute")
+                .arg("-entry")
+                .arg("main")
+                .arg("-I")
+                .arg(slang_root);
+            if target == "wgpu" {
+                cmd.arg("-DPIE_WGSL=1");
+            } else {
+                cmd.arg("-emit-spirv-directly").arg("-allow-glsl");
+            }
+            for (k, v) in defines {
+                cmd.arg(format!("-D{k}={v}"));
+            }
+            cmd.arg("-reflection-json")
+                .arg(&refl_json)
+                .arg("-o")
+                .arg(&out_bin)
+                .arg(slang_file);
+            let output = cmd.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = std::fs::read_to_string(&refl_json).ok()?;
+            let _ = std::fs::remove_file(&refl_json);
+            let _ = std::fs::remove_file(&out_bin);
+            // Zero-dependency parse of slangc's reflection JSON:
+            // - `"kind": "resource"` counts storage buffer bindings.
+            // - `"kind": "constantBuffer"` / `"parameterBlock"` carries `"size": <N>`
+            //   for the `Params` uniform / push-constant block.
+            // - `"threadGroupSize": [X, Y, Z]` gives `[numthreads]`.
+            let storage_bindings = text.matches("\"kind\": \"resource\"").count();
+            let mut params_bytes = 0usize;
+            for cb_marker in ["\"kind\": \"constantBuffer\"", "\"kind\": \"parameterBlock\""] {
+                if let Some(pos) = text.find(cb_marker) {
+                    let tail = &text[pos..];
+                    if let Some(spos) = tail.find("\"size\":") {
+                        let after = tail[spos + "\"size\":".len()..].trim_start();
+                        let digits: String =
+                            after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(sz) = digits.parse::<usize>() {
+                            params_bytes = sz;
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut threads = [256u32, 1, 1];
+            if let Some(tpos) = text.find("\"threadGroupSize\"") {
+                let tail = &text[tpos..];
+                if let Some(lb) = tail.find('[')
+                    && let Some(rb) = tail[lb + 1..].find(']')
+                {
+                    let dims: Vec<u32> = tail[lb + 1..lb + 1 + rb]
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<u32>().ok())
+                        .collect();
+                    if dims.len() == 3 {
+                        threads = [dims[0], dims[1], dims[2]];
+                    }
+                }
+            }
+            Some(SlangLayout {
+                storage_bindings,
+                params_bytes,
+                threads,
+            })
+        }
+
+        fn try_cpp_slang_layout(
+            slang_root: &std::path::Path,
+            slang_file: &std::path::Path,
+            target: &str,
+            defines: &[(String, String)],
+        ) -> Option<SlangLayout> {
+            let mut pp_out = None;
+            for cc in ["gcc", "clang", "cc"] {
+                let mut cmd = Command::new(cc);
+                cmd.arg("-E")
+                    .arg("-P")
+                    .arg("-x")
+                    .arg("c")
+                    .arg(format!("-I{}", slang_root.display()));
+                if target == "wgpu" {
+                    cmd.arg("-DPIE_WGSL=1");
+                }
+                for (k, v) in defines {
+                    cmd.arg(format!("-D{k}={v}"));
+                }
+                cmd.arg(slang_file);
+                if let Ok(out) = cmd.output()
+                    && out.status.success()
+                {
+                    pp_out = Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                    break;
+                }
+            }
+            let pp = strip_c_comments(&pp_out?);
+
+            // 1. Storage bindings: `[[vk::binding(N)]] StructuredBuffer/RWStructuredBuffer ...;`
+            let mut storage_slots = BTreeSet::new();
+            let mut rem = pp.as_str();
+            while let Some(pos) = rem.find("[[vk::binding(") {
+                rem = &rem[pos + "[[vk::binding(".len()..];
+                let Some(close) = rem.find(")]]") else {
+                    break;
+                };
+                let binding_spec = &rem[..close];
+                let binding_idx = binding_spec
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let after = &rem[close + ")]]".len()..];
+                let decl = after.split(';').next().unwrap_or("");
+                if let Some(idx) = binding_idx
+                    && !decl.contains("ConstantBuffer")
+                {
+                    storage_slots.insert(idx);
+                }
+                rem = after;
+            }
+
+            // 2. Uniform `struct Params { ... }` byte size.
+            let mut params_bytes = 0usize;
+            if let Some(ppos) = pp.find("struct Params") {
+                let after = &pp[ppos + "struct Params".len()..];
+                if let Some(ob) = after.find('{')
+                    && let Some(cb) = after[ob + 1..].find('}')
+                {
+                    let body = &after[ob + 1..ob + 1 + cb];
+                    for stmt in body.split(';') {
+                        let s = stmt.trim();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        let ty = s.split_whitespace().next().unwrap_or("");
+                        let elem = match ty {
+                            "uint4" | "int4" | "float4" => 16,
+                            "uint2" | "int2" | "float2" | "uint64_t" | "int64_t" | "double" => 8,
+                            _ => 4,
+                        };
+                        let arr_mul = if let Some(lb) = s.find('[')
+                            && let Some(rb) = s[lb + 1..].find(']')
+                        {
+                            s[lb + 1..lb + 1 + rb].trim().parse::<usize>().unwrap_or(1)
+                        } else {
+                            1
+                        };
+                        params_bytes += elem * arr_mul;
+                    }
+                }
+            }
+
+            // 3. `[numthreads(X, Y, Z)]`
+            let mut threads = [256u32, 1, 1];
+            if let Some(npos) = pp.find("[numthreads(")
+                && let Some(body) = extract_paren_body(&pp, npos + "[numthreads".len())
+            {
+                let dims: Vec<u32> = body
+                    .split(',')
+                    .filter_map(|d| d.trim().parse::<u32>().ok())
+                    .collect();
+                if dims.len() == 3 {
+                    threads = [dims[0], dims[1], dims[2]];
+                }
+            }
+
+            Some(SlangLayout {
+                storage_bindings: storage_slots.len(),
+                params_bytes,
+                threads,
+            })
+        }
+
+        pub fn verify_slang_pass_abi(
+            target: &str,
+            symbol: &str,
+            full_rel: &str,
+            pass: &LaunchPass,
+        ) {
+            let kernels_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
+            let slang_root = kernels_root.join("include/slang_common");
+            let slang_file = kernels_root.join(full_rel);
+            let slang_src = std::fs::read_to_string(&slang_file).unwrap_or_else(|e| {
+                panic!("[{target}] `{symbol}` cannot read {}: {e}", slang_file.display())
+            });
+            let defines = slang_defines_for_entry(&slang_src, &pass.entry).unwrap_or_else(|| {
+                panic!(
+                    "[{target}] `{symbol}` entry `{}` has no baseline `// pie:instantiate` in `{full_rel}`",
+                    pass.entry
+                )
+            });
+
+            let layout = try_slangc_reflection(&slang_root, &slang_file, target, &defines)
+                .or_else(|| try_cpp_slang_layout(&slang_root, &slang_file, target, &defines))
+                .expect("either `slangc` or a C preprocessor (`gcc`/`clang`/`cc`) must be available for Slang ABI reflection");
+
+            let (pass_storage, pass_scalar_bytes) = pass_gpu_abi(pass);
+            assert_eq!(
+                pass_storage, layout.storage_bindings,
+                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest binds {pass_storage} storage buffers, shader declares {}",
+                pass.entry, layout.storage_bindings
+            );
+            assert_eq!(
+                pass_scalar_bytes, layout.params_bytes,
+                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest packs {pass_scalar_bytes} B scalars, shader Params uniform is {} B",
+                pass.entry, layout.params_bytes
+            );
+            assert_eq!(
+                pass.block, layout.threads,
+                "[{target}] `{symbol}` entry `{}` ({full_rel}): manifest block {:?} != shader [numthreads({:?})]",
+                pass.entry, pass.block, layout.threads
+            );
+        }
+
+        pub fn extra_gpu_snapshots(symbol: &str, base: &CallSnapshot) -> Vec<CallSnapshot> {
+            let mut out = Vec::new();
+            match symbol {
+                "fused.rmsnorm" => {
+                    let mut unscaled = base.clone();
+                    unscaled.dtypes.remove("weight");
+                    unscaled.cols.remove("weight");
+                    out.push(unscaled);
+
+                    let mut grouped = base.clone();
+                    grouped.attrs.insert("axis".into(), BoundAttr::Str("grouped".into()));
+                    grouped.attrs.insert("group_dim".into(), BoundAttr::U32(64));
+                    out.push(grouped);
+                }
+                "fused.layernorm" => {
+                    let mut unscaled = base.clone();
+                    unscaled.dtypes.remove("weight");
+                    unscaled.cols.remove("weight");
+                    unscaled.dtypes.remove("bias");
+                    unscaled.cols.remove("bias");
+                    out.push(unscaled);
+                }
+                "fused.clamp" => {
+                    let mut learned = base.clone();
+                    learned.attrs.remove("lo");
+                    learned.attrs.remove("hi");
+                    learned.dtypes.insert("lo".into(), poem_ir::Dtype::Bf16);
+                    learned.dtypes.insert("hi".into(), poem_ir::Dtype::Bf16);
+                    out.push(learned);
+                }
+                "fused.glu" => {
+                    let mut situ = base.clone();
+                    situ.attrs.insert("act".into(), BoundAttr::Str("situ".into()));
+                    situ.attrs.insert("param".into(), BoundAttr::F32(2.0));
+                    situ.attrs.insert("up_cap".into(), BoundAttr::F32(10.0));
+                    out.push(situ);
+
+                    let mut geglu = base.clone();
+                    geglu.dtypes.remove("packed");
+                    geglu.cols.remove("packed");
+                    geglu.attrs.insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
+                    out.push(geglu);
+                }
+                "fused.residual_add" => {
+                    let mut gated = base.clone();
+                    gated.attrs.insert("gated".into(), BoundAttr::Bool(true));
+                    gated.dtypes.insert("g".into(), poem_ir::Dtype::Bf16);
+                    gated.cols.insert("g".into(), 128);
+                    out.push(gated);
+                }
+                _ => {}
+            }
+            out
+        }
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]

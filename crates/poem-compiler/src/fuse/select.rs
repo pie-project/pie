@@ -364,8 +364,12 @@ pub fn annotate_specs_where(
                 shape: &ca.shape,
                 binding: &binding,
             };
-            let call = bound::bind_call_builtin(&pat.symbol, &pat.form, ca.alt_idx as usize, &m)
-                .unwrap_or_else(|| build_spec_bound_call(pat, ca.alt_idx, &m));
+            let call =
+                match bound::bind_call_builtin(&pat.symbol, &pat.form, ca.alt_idx as usize, &m) {
+                    bound::BindOutcome::Bound(c) => c,
+                    bound::BindOutcome::Declined => continue,
+                    bound::BindOutcome::Unknown => build_spec_bound_call(pat, ca.alt_idx, &m),
+                };
             let aliases = derive_safe_aliases(&trace, &uses, &matched, &m, spec);
             let layout_reqs: Vec<(u8, LayoutReq)> = spec
                 .layout_reqs
@@ -659,5 +663,103 @@ optim(
             "fused.residual_add"
         );
         assert_eq!(parent.candidates[0].aliases.len(), 1);
+    }
+
+    #[test]
+    fn moe_glu_interleaved_casts_binds_without_panic() {
+        struct InterleavedMoEGluModel;
+        impl ForwardHybrid for InterleavedMoEGluModel {
+            fn states(&self) -> StateRows {
+                StateRows::new()
+            }
+            fn forward(&self, inputs: Input) {
+                let gate = inputs.input("gate", Dtype::Bf16, poem_ir::InputAxis::Row, 128, None);
+                let up = inputs.input("up", Dtype::Bf16, poem_ir::InputAxis::Row, 128, None);
+                // Interleaved casts as emitted by MoE / EP staging:
+                //   [Cast(gate), Silu, Cast(up), Mul, Cast]
+                let gf = ops::elemwise::cast(&gate, Dtype::F32);
+                let gated = ops::elemwise::unary(&gf, poem_ir::UnaryOp::Silu);
+                let uf = ops::elemwise::cast(&up, Dtype::F32);
+                let prod = ops::elemwise::mul(&gated, &uf);
+                let y = ops::elemwise::cast(&prod, Dtype::Bf16);
+                poem::output("y", &y, None);
+            }
+        }
+
+        let trace = trace_hybrid("moe_interleaved_glu", &InterleavedMoEGluModel, Platform::Cuda);
+        assert_eq!(trace.nodes.len(), 5);
+        let catalog = CompiledCatalog::compile(
+            crate::kernels::builtin_patterns().to_vec(),
+            crate::kernels::builtin_specs("cuda").to_vec(),
+        );
+        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
+        let cover = fused
+            .covers
+            .iter()
+            .find(|c| {
+                c.candidates
+                    .iter()
+                    .any(|r| r.call.as_ref().is_some_and(|b| b.symbol == "fused.glu"))
+            })
+            .expect("interleaved-cast MoE GLU must bind to fused.glu");
+        assert_eq!(cover.span, 0..5);
+        let call = cover.candidates[0].call.as_ref().expect("bound call");
+        assert!(call.ins[0].is_none(), "unpacked GLU has no packed input");
+        assert!(call.ins[1].is_some(), "gate input bound");
+        assert!(call.ins[2].is_some(), "up input bound");
+        assert!(call.ins[3].is_none(), "unweighted GLU has no weights");
+        assert!(call.outs[0].is_some(), "output bound");
+        assert_eq!(call.attr(0), &BoundAttr::Str("swiglu".into()));
+        assert_eq!(call.attr(4), &BoundAttr::U32(128));
+    }
+
+    #[test]
+    fn unbindable_builtin_match_declines_without_panic() {
+        struct SingleSiluModel;
+        impl ForwardHybrid for SingleSiluModel {
+            fn states(&self) -> StateRows {
+                StateRows::new()
+            }
+            fn forward(&self, inputs: Input) {
+                let x = inputs.input("x", Dtype::F32, poem_ir::InputAxis::Row, 128, None);
+                let y = ops::elemwise::silu(&x);
+                poem::output("y", &y, None);
+            }
+        }
+
+        let pat_src = r#"
+def _bad_glu(p):
+    x = p.rows("x", 128)
+    y = ops.elemwise.silu(x)
+    p.export("y", y)
+
+pattern_def(
+    symbol = "fused.glu",
+    patterns = [_bad_glu],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = [],
+    priority = 100,
+)
+"#;
+        let optim_src = r#"
+optim(
+    symbol = "fused.glu",
+    target = "cuda",
+    unconditional = False,
+)
+"#;
+        let patterns = poem::star::pattern::eval_pattern_source("bad.poem", pat_src, &[])
+            .expect("eval pattern");
+        let specs = poem::star::pattern::eval_optim_source("bad_optim.poem", optim_src)
+            .expect("eval optim");
+        let catalog = CompiledCatalog::compile(patterns, specs);
+
+        let trace = trace_hybrid("unbindable_glu", &SingleSiluModel, Platform::Cuda);
+        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
+        assert!(
+            fused.covers.is_empty(),
+            "unbindable builtin match must decline cleanly rather than panicking"
+        );
     }
 }

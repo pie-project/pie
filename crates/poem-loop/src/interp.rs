@@ -920,9 +920,9 @@ mod tests {
         let xs = [
             -6.5f32, -3.0, -2.5, -1.5, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.0, 6.5,
         ];
-        // Reference erf(x) rounded to f32:
-        let want_erf = [
-            -1.0f32,
+        // Reference erf(x) in f64, cast to f32 for comparison:
+        let want_erf: [f64; 14] = [
+            -1.0,
             -0.999_977_9,
             -0.999_593_05,
             -0.966_105_16,
@@ -946,6 +946,7 @@ mod tests {
         };
         let outs = eval(&region, &[Arg::Row(xs.to_vec())]).expect("eval");
         for (i, (&got, &want)) in outs[0].iter().zip(&want_erf).enumerate() {
+            let want = want as f32;
             assert!(
                 (got - want).abs() <= 1e-6,
                 "erf({}) = {got}, expected {want}",

@@ -1,32 +1,12 @@
 # Vulkan SPIR-V Attention Kernel Manifest (`kernels/vulkan/attn/attn.poem`).
-# Aligned 1:1 with compiled Slang manifest entrypoints in `crates/engine-gpu/src/kernels_slang/`.
-
-def _vk_paged_sdpa(call, dev):
-    hd = call.attr("head_dim", 128)
-    qh = call.attr("q_heads", 32)
-    kvh = call.attr("kv_heads", 8)
-    if hd <= 0 or qh % kvh != 0:
-        return None
-    return launch(
-        source = "../../include/slang_common/attn/sdpa.slang",
-        entry = "attn_sdpa_fold_bf16",
-        grid = [call.bucket_rows, qh, 1],
-        block = [128, 1, 1],
-        smem = 16384,
-        args = [IN("q"), KV_PAGES("kv"), SEQ_KV_META, OUT("out"), WINDOW, qh, kvh, hd, call.attr("sm_scale", 0.08838835)],
-    )
-
-kernel(
-    "attn.paged",
-    target = "vulkan",
-    stage = "pre",
-    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _vk_paged_sdpa)],
-)
+# Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
+# in `kernels/include/slang_common/` (`crates/engine-gpu/src/kernels_slang/`).
 
 def _vk_mla_latents(call, dev):
     total = call.cols("kv_a")
     rank = call.attr("kv_lora_rank", 512)
-    if rank <= 0 or rank >= total:
+    rope = call.cols("k_pe")
+    if rank <= 0 or rank % 2 != 0 or total % 2 != 0 or rope % 2 != 0 or total < rank + rope:
         return None
     return launch(
         source = "../../include/slang_common/attn/mla.slang",
@@ -34,7 +14,7 @@ def _vk_mla_latents(call, dev):
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), WINDOW, total, rank, call.attr("eps", 1e-6)],
+        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), rank, rope, total, call.attr("eps", 1e-6)],
     )
 
 kernel(
@@ -42,26 +22,4 @@ kernel(
     target = "vulkan",
     stage = "pre",
     variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _vk_mla_latents)],
-)
-
-def _vk_mla_decode(call, dev):
-    qh = call.attr("q_heads", 16)
-    rank = call.attr("kv_lora_rank", 512)
-    pe_dim = call.attr("pe_dim", 64)
-    if rank <= 0 or rank > 1024:
-        return None
-    return launch(
-        source = "../../include/slang_common/attn/mla.slang",
-        entry = "attn_mla_paged_bf16",
-        grid = [call.bucket_rows, qh, 1],
-        block = [128, 1, 1],
-        smem = 16384,
-        args = [IN("q_nope"), IN("q_pe"), KV_PAGES("kv"), SEQ_KV_META, OUT("out"), qh, rank, pe_dim, call.attr("sm_scale", 0.125)],
-    )
-
-kernel(
-    "attn.mla",
-    target = "vulkan",
-    stage = "pre",
-    variants = [variant(when = {"q_nope.dtype": dtype.bf16}, configure = _vk_mla_decode)],
 )

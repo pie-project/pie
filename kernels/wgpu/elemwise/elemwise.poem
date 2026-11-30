@@ -1,6 +1,6 @@
 # WebGPU WGSL Elementwise Kernel Manifest (`kernels/wgpu/elemwise/elemwise.poem`).
 # Strictly enforces WebGPU's 8-storage-buffer binding budget (`dev.max_storage_buffers`)
-# and <= 16 KB workgroup shared memory cap, aligned 1:1 with compiled Slang manifest entrypoints.
+# and <= 16 KB workgroup shared memory cap, aligned 1:1 with compiled Slang entrypoints.
 
 WGPU_MAX_WORKGROUP_MEM = 16384
 
@@ -8,22 +8,44 @@ def _wgpu_ok(dev, bufs, smem):
     return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
 
 def _wgpu_rmsnorm_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 1024):
-        return None
     w = call.cols("x")
-    hd = call.attr("head_dim")
-    head_dim = w if hd == None else hd
-    if head_dim <= 0 or w % head_dim != 0:
+    axis_kind = call.attr("axis", "row")
+    gd = call.attr("group_dim")
+    axis_size = w if (axis_kind == "row" or gd == None) else gd
+    if axis_size <= 0 or w % axis_size != 0 or axis_size % 2 != 0:
         return None
-    heads = w // head_dim
-    entry = "elemwise_norm_rms_bf16" if call.has("weight") else "elemwise_norm_rms_unscaled_bf16"
+    heads = w // axis_size
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    if not call.has("weight"):
+        if not _wgpu_ok(dev, 2, 1024):
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/norm.slang",
+            entry = "elemwise_norm_rms_unscaled_bf16",
+            grid = [call.bucket_rows * heads, 1, 1],
+            block = [256, 1, 1],
+            smem = 1024,
+            args = [IN("x"), OUT("y"), eps, axis_size, WINDOW],
+        )
+    if not _wgpu_ok(dev, 3, 1024) or call.dtype("weight") != dtype.bf16:
+        return None
+    if axis_kind == "grouped":
+        return launch(
+            source = "../../include/slang_common/elemwise/norm.slang",
+            entry = "elemwise_norm_rms_grouped_bf16",
+            grid = [call.bucket_rows * heads, 1, 1],
+            block = [256, 1, 1],
+            smem = 1024,
+            args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
+        )
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = entry,
-        grid = [call.bucket_rows, heads, 1],
-        block = [128, 1, 1],
+        entry = "elemwise_norm_rms_bf16",
+        grid = [call.bucket_rows * heads, 1, 1],
+        block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, head_dim, call.attr("eps", 1e-5)],
+        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, WINDOW],
     )
 
 kernel(
@@ -35,15 +57,22 @@ kernel(
 )
 
 def _wgpu_residual_add_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 0):
+    if not _wgpu_ok(dev, 2, 0) or call.attr("gated", False):
         return None
     w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
         entry = "elemwise_pointwise_residual_add_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, w],
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y_out"), n],
     )
 
 kernel(
@@ -55,38 +84,23 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_residual_add_bf16)],
 )
 
-def _wgpu_residual_add_rmsnorm_bf16(call, dev):
-    if not _wgpu_ok(dev, 6, 1024):
-        return None
-    w = call.cols("x")
-    return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_res_blend_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        smem = 1024,
-        args = [IN("x"), IN("y"), IN("weight", offset = False), OUT("y_out"), OUT("out"), WINDOW, w, call.attr("eps", 1e-5)],
-    )
-
-kernel(
-    "fused.residual_add_rmsnorm",
-    target = "wgpu",
-    stage = "post_anchor",
-    unconditional = False,
-    inplace = {"y_out": "y"},
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_residual_add_rmsnorm_bf16)],
-)
-
 def _wgpu_softcap_bf16(call, dev):
-    if not _wgpu_ok(dev, 3, 0):
+    if not _wgpu_ok(dev, 1, 0):
         return None
     w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    n = rows * w
+    groups = (((n + 1) // 2) + 255) // 256
+    fold = (groups + 65534) // 65535
+    row_groups = (groups + fold - 1) // fold
     return launch(
         source = "../../include/slang_common/attn/merge.slang",
         entry = "attn_merge_softcap_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("x"), OUT("y_out"), WINDOW, w, call.attr("cap", 30.0)],
+        grid = [row_groups, fold, 1],
+        block = [256, 1, 1],
+        args = [OUT("y_out"), call.attr("cap", 30.0), n, row_groups],
     )
 
 kernel(
@@ -94,32 +108,40 @@ kernel(
     target = "wgpu",
     stage = "post_chain",
     unconditional = True,
+    inplace = {"y_out": "x"},
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_softcap_bf16)],
 )
 
 def _wgpu_clamp_bf16(call, dev):
     w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
     lo_attr = call.attr("lo")
     hi_attr = call.attr("hi")
     if lo_attr != None and hi_attr != None:
-        if not _wgpu_ok(dev, 3, 0):
+        if not _wgpu_ok(dev, 1, 0):
             return None
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
             entry = "elemwise_pointwise_clamp_bf16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [128, 1, 1],
-            args = [IN("x"), OUT("y"), WINDOW, w, lo_attr, hi_attr],
+            grid = [(lanes + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [OUT("y"), lo_attr, hi_attr, n],
         )
     if call.has("lo") and call.has("hi"):
-        if not _wgpu_ok(dev, 5, 0):
+        if not _wgpu_ok(dev, 3, 0):
             return None
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
             entry = "elemwise_pointwise_clamp_learned_bf16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [128, 1, 1],
-            args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, w],
+            grid = [(lanes + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False), n],
         )
     return None
 
@@ -128,19 +150,23 @@ kernel(
     target = "wgpu",
     stage = "post_chain",
     unconditional = True,
+    inplace = {"y": "x"},
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_clamp_bf16)],
 )
 
 def _wgpu_add_bias_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 0):
+    if not _wgpu_ok(dev, 2, 0):
         return None
     w = call.cols("out")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or w % 2 != 0 or call.dtype("bias") != dtype.bf16:
+        return None
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
         entry = "elemwise_pointwise_add_bias_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, w],
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("y_out"), IN("bias", offset = False), w],
     )
 
 kernel(
@@ -148,22 +174,38 @@ kernel(
     target = "wgpu",
     stage = "post_chain",
     unconditional = True,
+    inplace = {"y_out": "out"},
     variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _wgpu_add_bias_bf16)],
 )
 
 def _wgpu_layernorm_bf16(call, dev):
-    if not _wgpu_ok(dev, 5, 1024):
-        return None
     w = call.cols("x")
-    entry = "elemwise_norm_layernorm_bf16" if call.has("weight") else "elemwise_norm_layernorm_unscaled_bf16"
-    return launch(
-        source = "../../include/slang_common/elemwise/norm.slang",
-        entry = entry,
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        smem = 1024,
-        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, IN("bias", offset = False) if call.has("bias") else NULL_PTR, OUT("y"), WINDOW, w, call.attr("eps", 1e-5)],
-    )
+    if w <= 0 or w % 2 != 0:
+        return None
+    eps = call.attr("eps", 1e-5)
+    if call.has("weight") and call.has("bias"):
+        if not _wgpu_ok(dev, 4, 1024) or call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/norm.slang",
+            entry = "elemwise_norm_layernorm_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 1024,
+            args = [IN("x"), IN("weight", offset = False), IN("bias", offset = False), OUT("y"), eps, w, WINDOW],
+        )
+    if not call.has("weight") and not call.has("bias"):
+        if not _wgpu_ok(dev, 2, 1024):
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/norm.slang",
+            entry = "elemwise_norm_layernorm_unscaled_bf16",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 1024,
+            args = [IN("x"), OUT("y"), eps, w, WINDOW],
+        )
+    return None
 
 kernel(
     "fused.layernorm",
@@ -174,21 +216,23 @@ kernel(
 )
 
 def _wgpu_rmsnorm_gated_bf16(call, dev):
-    if not _wgpu_ok(dev, 5, 1024):
+    if not _wgpu_ok(dev, 4, 1024) or not call.has("weight"):
+        return None
+    if call.dtype("x") != dtype.f32 or call.dtype("weight") != dtype.f32:
         return None
     w = call.cols("x")
-    hd = call.attr("head_dim", w)
-    if hd <= 0 or w % hd != 0:
+    vd = call.attr("head_dim", w)
+    if vd <= 0 or w % vd != 0 or vd % 2 != 0:
         return None
-    heads = w // hd
+    heads = w // vd
     entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
         entry = entry,
-        grid = [call.bucket_rows, heads, 1],
-        block = [128, 1, 1],
+        grid = [call.bucket_rows * heads, 1, 1],
+        block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("gate"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, hd, call.attr("eps", 1e-5)],
+        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, WINDOW],
     )
 
 kernel(
@@ -200,16 +244,22 @@ kernel(
 )
 
 def _wgpu_gate_sigmoid_mul_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 0):
+    if not _wgpu_ok(dev, 2, 0) or call.attr("heads", False):
         return None
     w = call.cols("x")
-    gw = call.cols("gate")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.cols("gate") != w:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
         entry = "elemwise_pointwise_sigmoid_mul_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("x"), IN("gate"), OUT("y"), WINDOW, w, gw, call.attr("scale", 1.0)],
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("gate"), n],
     )
 
 kernel(
@@ -217,22 +267,26 @@ kernel(
     target = "wgpu",
     stage = "pre",
     unconditional = True,
+    inplace = {"y": "x"},
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_gate_sigmoid_mul_bf16)],
 )
 
 def _wgpu_glu_bf16(call, dev):
-    if not _wgpu_ok(dev, 4, 0):
+    if not _wgpu_ok(dev, 2, 0) or call.has("weights") or call.attr("limit") != None:
         return None
     inter = call.attr("inter", call.cols("y"))
-    if inter <= 0:
+    rows = call.bucket_rows * call.fan
+    if inter <= 0 or inter % 2 != 0 or rows <= 0:
         return None
-    return launch(
-        source = "../../include/slang_common/linear/glu.slang",
-        entry = "linear_glu_swiglu_bf16",
-        grid = [call.bucket_rows * call.fan, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],
-    )
+    if call.has("packed") and call.attr("act", "swiglu") == "swiglu":
+        return launch(
+            source = "../../include/slang_common/linear/glu.slang",
+            entry = "linear_glu_swiglu_bf16",
+            grid = [((inter // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("packed"), OUT("y"), inter],
+        )
+    return None
 
 kernel(
     "fused.glu",

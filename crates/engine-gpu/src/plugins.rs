@@ -22,7 +22,7 @@ pub enum ShaderFormat {
 }
 
 /// Counts the number of storage buffer bindings required by one Layer-1 compute
-/// shader pass (`InPtr`, `OutPtr`, `ScratchPtr`, `ZeroedScratchPtr`).
+/// shader pass (`InPtr`, `OutPtr`, `NullPtr`, `ScratchPtr`, `ZeroedScratchPtr`).
 #[must_use]
 pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
     pass.args
@@ -31,7 +31,11 @@ pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
             matches!(
                 a,
                 LaunchArg::InPtr { .. }
+                    | LaunchArg::InAuxPtr { .. }
                     | LaunchArg::OutPtr { .. }
+                    | LaunchArg::KvPages { .. }
+                    | LaunchArg::SeqKvMeta
+                    | LaunchArg::NullPtr
                     | LaunchArg::ScratchPtr
                     | LaunchArg::ZeroedScratchPtr
             )
@@ -150,8 +154,12 @@ fn intern_static(s: &str) -> &'static str {
 /// Converts a materialized [`LaunchPass`] into a portable GPU [`crate::kernels_slang::encode::Fire`].
 #[must_use]
 pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encode::Fire {
+    let rel = pass
+        .source
+        .split_once("slang_common/")
+        .map_or(pass.source.as_str(), |(_, rest)| rest);
     crate::kernels_slang::encode::Fire {
-        file: intern_static(&pass.source),
+        file: intern_static(rel),
         entrypoint: intern_static(&pass.entry),
         tier: crate::kernels_slang::encode::Tier::Baseline,
         groups: [pass.grid[0].max(1), pass.grid[1].max(1), pass.grid[2].max(1)],
@@ -159,16 +167,19 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type SlotNames = (Vec<String>, Vec<String>, Vec<String>);
+
 /// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `engine-vulkan`
 /// and `engine-wgpu` (zero Starlark runtime on `wasm32`).
 pub struct LoadedGpuPacks {
     target: &'static str,
     specs: Vec<KernelSpec>,
     #[cfg(not(target_arch = "wasm32"))]
-    slots: std::collections::HashMap<String, (Vec<String>, Vec<String>, Vec<String>)>,
+    slots: std::collections::HashMap<String, SlotNames>,
     #[cfg(not(target_arch = "wasm32"))]
     plans: std::sync::Mutex<
-        std::collections::HashMap<(usize, u32), Option<poem_ir::ConcreteLaunchPlan>>,
+        std::collections::HashMap<(usize, u32, u64), Option<poem_ir::ConcreteLaunchPlan>>,
     >,
     #[allow(dead_code)]
     max_storage_buffers: u32,
@@ -240,7 +251,33 @@ impl LoadedGpuPacks {
             };
 
             let bucket_rows = rows.max(1);
-            let cache_key = (spec_idx, bucket_rows);
+            let slots = self.slots.get(&call.symbol);
+            let find_in = |name: &str| {
+                let idx = slots
+                    .and_then(|s| s.0.iter().position(|n| n == name))
+                    .or_else(|| name.parse::<usize>().ok())?;
+                call.ins.get(idx).copied().flatten()
+            };
+            let find_out = |name: &str| {
+                let idx = slots
+                    .and_then(|s| s.1.iter().position(|n| n == name))
+                    .or_else(|| name.parse::<usize>().ok())?;
+                call.outs.get(idx).copied().flatten()
+            };
+            // In-place Slang shaders mutate the output buffer directly; if the
+            // arena did not alias `out_slot` onto `in_slot` (because `in_slot`
+            // has another consumer), decline so `custom.rs` copies first.
+            for (out_slot, in_slot) in &spec.inplace {
+                if let (Some(o_vid), Some(i_vid)) = (find_out(out_slot), find_in(in_slot))
+                    && run.tensor(o_vid).buf != run.tensor(i_vid).buf
+                {
+                    return Ok(false);
+                }
+            }
+
+            let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows);
+            let snap_key = fingerprint_call_snapshot(&call_snap);
+            let cache_key = (spec_idx, bucket_rows, snap_key);
             let cached = self
                 .plans
                 .lock()
@@ -249,8 +286,6 @@ impl LoadedGpuPacks {
             let plan_opt = match cached {
                 Some(existing) => existing,
                 None => {
-                    let slots = self.slots.get(&call.symbol);
-                    let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows);
                     let dev_snap = poem::star::pattern::DevSnapshot {
                         target: self.target.to_owned(),
                         max_smem: self.max_workgroup_mem,
@@ -284,19 +319,6 @@ impl LoadedGpuPacks {
                 }
             }
 
-            let slots = self.slots.get(&call.symbol);
-            let find_in = |name: &str| {
-                let idx = slots
-                    .and_then(|s| s.0.iter().position(|n| n == name))
-                    .or_else(|| name.parse::<usize>().ok())?;
-                call.ins.get(idx).copied().flatten()
-            };
-            let find_out = |name: &str| {
-                let idx = slots
-                    .and_then(|s| s.1.iter().position(|n| n == name))
-                    .or_else(|| name.parse::<usize>().ok())?;
-                call.outs.get(idx).copied().flatten()
-            };
             for op in &plan.passes {
                 match op {
                     poem_ir::PassOp::Launch(pass) => {
@@ -340,7 +362,7 @@ impl LoadedGpuPacks {
 fn build_gpu_call_snapshot<B: crate::backend::Backend>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&(Vec<String>, Vec<String>, Vec<String>)>,
+    slots: Option<&SlotNames>,
     bucket_rows: u32,
 ) -> poem::star::pattern::CallSnapshot {
     let mut snap = poem::star::pattern::CallSnapshot {
@@ -387,11 +409,55 @@ fn build_gpu_call_snapshot<B: crate::backend::Backend>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    snap.symbol.hash(&mut h);
+    snap.bucket_rows.hash(&mut h);
+    snap.fan.hash(&mut h);
+    for (k, v) in &snap.dtypes {
+        k.hash(&mut h);
+        core::mem::discriminant(v).hash(&mut h);
+    }
+    for (k, v) in &snap.cols {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
+    for (k, v) in &snap.attrs {
+        k.hash(&mut h);
+        match v {
+            poem_ir::BoundAttr::None => 0u8.hash(&mut h),
+            poem_ir::BoundAttr::Bool(b) => {
+                1u8.hash(&mut h);
+                b.hash(&mut h);
+            }
+            poem_ir::BoundAttr::U32(u) => {
+                2u8.hash(&mut h);
+                u.hash(&mut h);
+            }
+            poem_ir::BoundAttr::I32(i) => {
+                3u8.hash(&mut h);
+                i.hash(&mut h);
+            }
+            poem_ir::BoundAttr::F32(f) => {
+                4u8.hash(&mut h);
+                f.to_bits().hash(&mut h);
+            }
+            poem_ir::BoundAttr::Str(s) => {
+                5u8.hash(&mut h);
+                s.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn eval_gpu_arg<B: crate::backend::Backend>(
     arg: &LaunchArg,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
-    slots: Option<&(Vec<String>, Vec<String>, Vec<String>)>,
+    slots: Option<&SlotNames>,
     live_rows: u32,
 ) -> Result<crate::kernels_slang::encode::ArgValue, poem_exec::KernelError> {
     use crate::kernels_slang::encode::ArgValue;
@@ -414,8 +480,12 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
         call.attrs.get(idx)
     };
     match arg {
-        LaunchArg::InPtr { slot, .. } => match find_in(slot) {
-            Some(vid) => Ok(run.tensor(vid).arg()),
+        LaunchArg::InPtr {
+            slot,
+            offset_by_window,
+        } => match find_in(slot) {
+            Some(vid) if *offset_by_window => Ok(run.tensor(vid).arg()),
+            Some(vid) => Ok(run.uncut(vid).arg()),
             None => run.ctx.absent().map_err(crate::error::kernel),
         },
         LaunchArg::InAuxPtr { slot, index } => match find_in(slot) {
@@ -469,9 +539,8 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
             }
             run.ctx.absent().map_err(crate::error::kernel)
         }
-        LaunchArg::DeviceWindowPtr | LaunchArg::LiveRows | LaunchArg::BucketRows => {
-            Ok(ArgValue::U32(live_rows))
-        }
+        LaunchArg::DeviceWindowPtr => Ok(ArgValue::U32(0)),
+        LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
         LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
             let w = find_in(slot)
                 .or_else(|| find_out(slot))
