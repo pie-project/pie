@@ -927,7 +927,7 @@ fn open_gpu_endpoints(
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     auth_token: Option<&String>,
-    cuda_only_local: bool,
+    tp_local: bool,
     remote_fallback_budgets: impl Fn() -> engine::Budgets,
 ) -> Result<OpenedEndpoints> {
     use shard::remote::RemoteConnectConfig;
@@ -950,22 +950,11 @@ fn open_gpu_endpoints(
                 overrides,
                 None,
             )?;
-            let allowed = if cuda_only_local {
-                platform == poem_ir::Platform::Cuda
-            } else {
-                matches!(
-                    platform,
-                    poem_ir::Platform::Cuda
-                        | poem_ir::Platform::Metal
-                        | poem_ir::Platform::Vulkan
-                        | poem_ir::Platform::Wgpu
-                )
-            };
-            if !allowed {
+            if !local_gpu_rank_allowed(platform, tp_local) {
                 anyhow::bail!(
                     "{flag} local GPU stage requires {}",
-                    if cuda_only_local {
-                        "cuda"
+                    if tp_local {
+                        "cuda or metal"
                     } else {
                         "cuda, metal, vulkan, or wgpu"
                     }
@@ -994,6 +983,40 @@ fn open_gpu_endpoints(
         }
     }
     Ok(OpenedEndpoints { shards, kinds, budgets })
+}
+
+/// Whether a local engine on `platform` may serve a stage of a GPU group:
+/// a tensor-parallel rank (`tp_local`) needs a backend with a TP collective
+/// (cuda, metal); a pipeline stage takes any GPU backend.
+#[cfg(feature = "net")]
+fn local_gpu_rank_allowed(platform: poem_ir::Platform, tp_local: bool) -> bool {
+    use poem_ir::Platform;
+    if tp_local {
+        matches!(platform, Platform::Cuda | Platform::Metal)
+    } else {
+        matches!(
+            platform,
+            Platform::Cuda | Platform::Metal | Platform::Vulkan | Platform::Wgpu
+        )
+    }
+}
+
+/// The one platform a tensor-parallel group's ranks share: its ranks walk
+/// one sharded trace and reduce over one collective, so a group whose ranks
+/// state different backends is refused by name.
+#[cfg(feature = "net")]
+fn tp_group_platform(kinds: &[String]) -> Result<poem_ir::Platform> {
+    let first = kinds.first().map(String::as_str).unwrap_or("cuda");
+    if let Some(other) = kinds.iter().find(|k| k.as_str() != first) {
+        anyhow::bail!("--tp-shards ranks must share one backend: {first} and {other}");
+    }
+    match first {
+        "cuda" => Ok(poem_ir::Platform::Cuda),
+        "metal" => Ok(poem_ir::Platform::Metal),
+        other => {
+            anyhow::bail!("--tp-shards rank backend {other} has no tensor-parallel collective")
+        }
+    }
 }
 
 #[cfg(feature = "net")]
@@ -1637,8 +1660,12 @@ pub(crate) fn create_gpu_tp_shard_group(
         engine::Budgets::default,
     )?;
 
+    let platform = tp_group_platform(&rank_kinds)?;
     let mut stage_res = residency;
     stage_res.disk_kv_budget = Some(0);
+    if platform == poem_ir::Platform::Metal {
+        stage_res.host_kv_budget = None;
+    }
     let mut tp_overrides = overrides.clone();
     tp_overrides.tp = Some(tp);
     let base_req = load_request(
@@ -1646,7 +1673,7 @@ pub(crate) fn create_gpu_tp_shard_group(
         cache_dir,
         rank_budgets[0].clone(),
         stage_res,
-        poem_ir::Platform::Cuda,
+        platform,
         frames_in_flight,
         &tp_overrides,
     )?;
@@ -1973,6 +2000,27 @@ mod topology_tests {
     fn topology_rejects_zero_tp() {
         let err = calculate_topology(4, 0).unwrap_err().to_string();
         assert!(err.contains("must be > 0"), "got: {err}");
+    }
+
+    /// A Metal rank serves a tensor-parallel group (`--tp-shards local,...`),
+    /// once refused as "requires cuda"; a backend with no TP collective, and a
+    /// group mixing backends, stay refused by name.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_metal_rank_serves_a_tensor_parallel_group() {
+        use poem_ir::Platform;
+        assert!(local_gpu_rank_allowed(Platform::Metal, true));
+        assert!(local_gpu_rank_allowed(Platform::Cuda, true));
+        assert!(!local_gpu_rank_allowed(Platform::Vulkan, true));
+        assert!(local_gpu_rank_allowed(Platform::Vulkan, false));
+
+        let kinds = |ks: &[&str]| ks.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let platform = |ks: &[&str]| tp_group_platform(&kinds(ks));
+        assert_eq!(platform(&["metal", "metal"]).unwrap(), Platform::Metal);
+        assert_eq!(platform(&["cuda", "cuda"]).unwrap(), Platform::Cuda);
+        let mixed = platform(&["metal", "cuda"]).unwrap_err().to_string();
+        assert!(mixed.contains("share one backend"), "{mixed}");
+        assert!(platform(&["vulkan", "vulkan"]).is_err());
     }
 
     #[test]
