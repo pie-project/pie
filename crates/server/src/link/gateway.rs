@@ -615,7 +615,12 @@ async fn message_router(client_id: ClientId, routes: Arc<Mutex<TurnRoutes>>) {
         let msgs = match runtime::server::recv_messages(client_id, 200, 64).await {
             Ok(msgs) => msgs,
             Err(e) => {
-                tracing::warn!(error = %e, "runtime recv failed; router stopping");
+                if runtime::server::session_closed(client_id) {
+                    // The session closed under the router (a client that left).
+                    tracing::debug!(error = %e, "runtime recv failed; router stopping");
+                } else {
+                    tracing::warn!(error = %e, "runtime recv failed; router stopping");
+                }
                 return;
             }
         };

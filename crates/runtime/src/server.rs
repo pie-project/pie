@@ -324,11 +324,11 @@ impl Session {
     }
 }
 
-/// Whether a session's outbox is gone because the session was closed
+/// Whether session `client_id` was closed, so its outbox is gone
 /// ([`close_session`], its cleanup, a boot's reset): every close takes the
 /// outbox out of [`SESSION_OUTBOX`], so a closed sink whose outbox is still
 /// filed there is not a close but a fault.
-fn sink_closed_by_a_close(client_id: ClientId) -> bool {
+pub fn session_closed(client_id: ClientId) -> bool {
     !SESSION_OUTBOX.contains_key(&client_id)
 }
 
@@ -429,7 +429,7 @@ impl Session {
 
     async fn send(&self, msg: WireServerMessage) {
         if self.out_tx.send(msg).await.is_err() {
-            if sink_closed_by_a_close(self.id) {
+            if session_closed(self.id) {
                 // The client went (a disconnect, a cancel, a drain): what
                 // its session still had to say has no one to hear it.
                 tracing::debug!("inproc session sink closed for client {}", self.id);
@@ -666,11 +666,11 @@ mod tests {
         SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
         close_session(CLOSED);
         assert!(
-            sink_closed_by_a_close(CLOSED),
+            session_closed(CLOSED),
             "a closed session's sink is a departure"
         );
         assert!(
-            !sink_closed_by_a_close(OPEN),
+            !session_closed(OPEN),
             "an open session's sink closing is a fault"
         );
         SESSION_OUTBOX.remove(&OPEN);
