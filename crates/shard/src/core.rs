@@ -15,39 +15,26 @@ use engine::wire::{
 };
 use engine::{StepDone, StepOutcome};
 
-fn arm_boot_activation_rung(
+/// Backs the activation span at boot where the driver backs it on demand,
+/// and leaves the driver at its first (narrowest) activation rung: fires
+/// raise it through `EnsureFireTokens` to the rung that holds them, as the
+/// runtime's own pool does. A rung armed wider than a fire needs changes
+/// which recorded body serves it, and on a backend whose kernels are chosen
+/// per rung (Metal's dense ladder) that changes the logits.
+fn commit_boot_activation_span(
     driver: &mut dyn DeviceDriver,
     act_rungs: &[(u32, u32)],
     span_on_demand: bool,
     seg_chunks: u32,
     act_span_chunks: Option<u32>,
-) -> Result<usize> {
-    let (Some(&(first_tokens, _)), Some(&(_, widest_chunks))) = (act_rungs.first(), act_rungs.last()) else {
-        return Ok(0);
+) {
+    let Some(&(_, widest_chunks)) = act_rungs.last() else {
+        return;
     };
     let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
     if span_on_demand && span_chunks > 0 {
         let _ = driver.commit_span(span_chunks.div_ceil(seg_chunks));
     }
-    for idx in (1..act_rungs.len()).rev() {
-        let target_tokens = act_rungs[idx].0;
-        if target_tokens <= first_tokens {
-            return Ok(idx);
-        }
-        match driver.set_rung(first_tokens, target_tokens) {
-            Ok(()) => return Ok(idx),
-            Err(Error::Exhausted { .. }) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                tracing::debug!(
-                    first_tokens,
-                    target_tokens,
-                    "boot activation rung exhausted under concurrent device pressure; stepping down"
-                );
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(0)
 }
 
 fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
@@ -528,14 +515,14 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 info.initial_chunk_table.take(),
             );
             if info.supports_pool {
-                let armed_idx = arm_boot_activation_rung(
+                commit_boot_activation_span(
                     &mut self.driver,
                     &act_rungs,
                     span_on_demand,
                     seg_chunks,
                     act_span_chunks,
-                )?;
-                self.vm_pool.set_current_rung_idx(armed_idx);
+                );
+                self.vm_pool.set_current_rung_idx(0);
             }
             self.vm_pool.boot_weights(&mut self.driver)?;
             info.loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
@@ -824,6 +811,81 @@ mod tests {
         }
     }
 
+    /// Boot leaves a pooled driver at its first rung, and a fire raises it
+    /// only to the rung that holds it: on Metal, serving a 55-token prefill
+    /// at the widest rung (4096) instead of 64 changed the logits against
+    /// the runtime's own pool, which raises on demand.
+    #[test]
+    fn boot_leaves_the_first_rung_and_a_fire_raises_only_to_its_rung() {
+        use engine::chunk::{ChunkFacts, ChunkTable, Growth, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape};
+        struct RungDriver {
+            rungs: Vec<(u32, u32)>,
+            spans: Vec<u32>,
+            table: ChunkTable,
+        }
+        impl DeviceDriver for RungDriver {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::unsupported("mock", "submit"))
+            }
+            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
+                self.rungs.push((from, to));
+                Ok(())
+            }
+            fn commit_span(&mut self, segments: u32) -> Result<()> {
+                self.spans.push(segments);
+                Ok(())
+            }
+            fn chunk_table(&mut self) -> Result<ChunkTable> {
+                Ok(self.table.clone())
+            }
+            fn evacuate(&mut self, ev: &engine::chunk::Evacuation) -> Result<()> {
+                self.table.apply(ev)
+            }
+        }
+        let act = vec![(1, 0), (16, 1), (64, 1), (4096, 2)];
+        let facts = ChunkFacts {
+            chunk_bytes: 2048,
+            total_chunks: 8,
+            segment_chunks: 8,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                slot_bytes: 1024,
+                slots_per_chunk: 2,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            act_chunks: act.clone(),
+            ..ChunkFacts::default()
+        };
+        let mut drv = RungDriver { rungs: Vec::new(), spans: Vec::new(), table: ChunkTable::identity(8) };
+        let mut pool = crate::vm_pool::VmPool::new();
+        pool.set_capabilities(true, false);
+        pool.init(
+            &facts,
+            engine::transfer::MemoryDomain::Device { ordinal: 0, reach: engine::transfer::DeviceReach::Private },
+            Some(drv.table.clone()),
+        );
+        // What `open` does for a pooled driver.
+        commit_boot_activation_span(&mut drv, &act, true, 8, None);
+        pool.set_current_rung_idx(0);
+        assert_eq!(drv.spans, vec![1], "the span is still backed at boot");
+        assert!(drv.rungs.is_empty(), "boot arms no wider rung: {:?}", drv.rungs);
+        assert_eq!(pool.max_fire_tokens(), 1);
+        let mut events = Vec::new();
+        assert_eq!(pool.ensure_fire_tokens(&mut drv, 55, &mut events).unwrap(), 64);
+        assert_eq!(drv.rungs, vec![(1, 64)]);
+    }
+
     #[test]
     fn shard_core_completion_does_not_mutate_channel_mirror_behind_driver() {
         let words = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
@@ -861,45 +923,6 @@ mod tests {
             other => panic!("unexpected TakeChannel ack: {other:?}"),
         }
         assert_eq!(words[0].load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn boot_activation_rung_steps_down_on_exhausted() {
-        struct CapDriver {
-            max_tokens: u32,
-            attempted: Vec<(u32, u32)>,
-        }
-        impl DeviceDriver for CapDriver {
-            fn kind(&self) -> &'static str {
-                "cpu"
-            }
-            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
-                Err(Error::unsupported("cpu", "load"))
-            }
-            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
-                Err(Error::unsupported("cpu", "submit"))
-            }
-            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
-                self.attempted.push((from, to));
-                if to > self.max_tokens {
-                    Err(Error::Exhausted {
-                        resource: "act_rung",
-                        wanted: u64::from(to),
-                        available: u64::from(self.max_tokens),
-                    })
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let mut drv = CapDriver {
-            max_tokens: 128,
-            attempted: Vec::new(),
-        };
-        let rungs = [(32, 1), (128, 2), (512, 4)];
-        let idx = arm_boot_activation_rung(&mut drv, &rungs, false, 1, None).unwrap();
-        assert_eq!(idx, 1);
-        assert_eq!(drv.attempted, vec![(32, 512), (32, 128)]);
     }
 
     #[test]
