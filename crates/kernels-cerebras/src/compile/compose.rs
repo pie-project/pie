@@ -63,10 +63,17 @@ pub struct Needs {
 /// the q / k / v projections, the output projection, the router; `None`: none the kernels know.
 #[must_use]
 pub fn bias_on(name: &str) -> Option<BiasOn> {
-    match name.rsplit('.').next().unwrap_or(name) {
-        "q_bias" | "k_bias" | "v_bias" | "qkv_bias" => Some(BiasOn::Qkv),
-        "o_bias" => Some(BiasOn::O),
-        "router_bias" => Some(BiasOn::Router),
+    let mut parts = name.rsplit('.');
+    let last = parts.next().unwrap_or(name);
+    let owner = if last == "bias" {
+        parts.next()
+    } else {
+        last.strip_suffix("_bias")
+    };
+    match owner? {
+        "q" | "k" | "v" | "qkv" | "q_proj" | "k_proj" | "v_proj" => Some(BiasOn::Qkv),
+        "o" | "o_proj" => Some(BiasOn::O),
+        "router" => Some(BiasOn::Router),
         _ => None,
     }
 }
@@ -82,7 +89,9 @@ pub enum BiasOn {
 /// Whether the param named `name` is a q / k head norm's weight, by its last name.
 #[must_use]
 pub fn head_norm(name: &str) -> bool {
-    matches!(name.rsplit('.').next().unwrap_or(name), "q_norm" | "k_norm")
+    name.rsplit('.')
+        .find(|p| *p != "w" && *p != "weight")
+        .is_some_and(|p| matches!(p, "q_norm" | "k_norm"))
 }
 
 impl Needs {

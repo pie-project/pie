@@ -69,8 +69,10 @@ fn setup(trace: &Trace) -> (Forward, StreamStep<'static>) {
         .map(|p| (p.name.clone(), p.shape.clone()))
         .collect();
     let plane = |name: &str, count: usize| -> Vec<f32> {
-        let u = units(name, count);
-        if name.ends_with("norm") {
+        // the goldens' generator drew each plane under its pre-module-path name
+        let key = name.strip_suffix(".w").unwrap_or(name);
+        let u = units(key, count);
+        if key.ends_with("norm") {
             return u.iter().map(|u| 1.0 + 0.5 * u).collect();
         }
         let fan_in = (shapes.iter())

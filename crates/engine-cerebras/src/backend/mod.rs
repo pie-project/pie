@@ -19,6 +19,7 @@ use engine::program::{BoundInstance, InstanceBinding, InstanceId, ProgramId, Pro
 use engine::transfer::{DeviceReach, MemoryDomain};
 use engine::{Channels, Completion, Engine, Programs, Tiers};
 use eta_ir::registry::{GeometryClass, PortMask};
+use kernels_cerebras::refuse::Refusal;
 
 use kv::Kv;
 use window::Windows;
@@ -229,6 +230,7 @@ impl Engine for CerebrasEngine {
         if residency.host_kv_budget.is_some_and(|bytes| bytes > 0) {
             tracing::warn!("the spatial engine states no host kv tier: host_kv_budget is not used");
         }
+        kernels_cerebras::refuse::admit(&trace).map_err(|e| Error::Load(e.to_string()))?;
         let Checkpoint::Path(path) = checkpoint else {
             return Err(Error::Load(
                 "the cerebras engine loads a checkpoint path".into(),
@@ -806,10 +808,8 @@ impl CerebrasEngine {
     }
 }
 
-/// The refusal of adapter `id`: the wafer's programs serve none, so a lane asking for one is
-/// refused by name, never run without it.
 fn no_adapter(id: u32) -> Error {
-    Error::invalid(format!("cerebras serves no adapter: adapter {id}"))
+    Error::invalid(Refusal::Adapters(format!("adapter {id}")).to_string())
 }
 
 /// A frame whose lane names an adapter, refused.

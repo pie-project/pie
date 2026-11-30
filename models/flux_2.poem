@@ -892,7 +892,7 @@ def checkpoints(m):
             read_vae(reads, m.vae)
 
     pipeline = lambda checkpoint: has_prefix("dit.")
-    out = [
+    found = [
         checkpoint(
             "hf",
             recognizes = pipeline,
@@ -900,11 +900,11 @@ def checkpoints(m):
         ),
     ]
     if m.te == None and m.vae == None:
-        out.append(
+        found.append(
             checkpoint(
                 "hf",
                 recognizes = lambda checkpoint: not pipeline(checkpoint),
                 extra = lambda reads, m: read(reads, m, ""),
             ),
         )
-    return out
+    return found
