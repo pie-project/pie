@@ -496,7 +496,8 @@ mod tests {
     use super::*;
 
     #[cfg(not(feature = "rocm"))]
-    const GPU: (&str, u32, u32, u32, &str) = ("NVIDIA L40S", 8, 9, 142, "fuse.moe_experts");
+    const GPU: (&str, u32, u32, u32, &str) =
+        ("NVIDIA L40S", 8, 9, 142, "fuse.residual_add_rmsnorm");
     #[cfg(feature = "rocm")]
     const GPU: (&str, u32, u32, u32, &str) = (
         "AMD Instinct MI300X",

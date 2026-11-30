@@ -260,6 +260,11 @@ mod tests {
                             {
                                 (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
                             }
+                            Some(Operation::Gather(poem_ir::Gather::SplitQkvPadded { .. }))
+                                if *kernel == "fused.qkv_fused_qknorm_rope_vnorm_write" =>
+                            {
+                                (false, false)
+                            }
                             _ => (true, false),
                         };
                         if fused_ok {

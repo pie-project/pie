@@ -65,3 +65,51 @@ kernel(
         variant(when = {"act.dtype": dtype.bf16}, configure = _matmul_softcap_bf16),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Phase K3: Macro Linear Kernels (`linear.lora` & `linear.moe_mega`)
+# ---------------------------------------------------------------------------
+
+def _lora_add_bf16(call, dev):
+    w = call.cols("base_y")
+    scale = call.attr("scale", 1.0)
+    if w <= 0:
+        return None
+    return launch(
+        source = "moe_k3.cu",
+        entry = "pie_lora_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("base_y"), IN("lora_y"), OUT("out"), WINDOW, LIVE_ROWS, w, scale],
+    )
+
+kernel(
+    "linear.lora",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"base_y.dtype": dtype.bf16}, configure = _lora_add_bf16),
+    ],
+)
+
+def _moe_combine_bf16(call, dev):
+    w = call.cols("routed")
+    top_k = call.attr("top_k", 2)
+    if w <= 0 or top_k <= 0:
+        return None
+    return launch(
+        source = "moe_k3.cu",
+        entry = "pie_moe_combine_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("out"), WINDOW, LIVE_ROWS, w, top_k],
+    )
+
+kernel(
+    "linear.moe_mega",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _moe_combine_bf16),
+    ],
+)

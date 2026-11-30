@@ -546,3 +546,141 @@ kernel(
         variant(when = {"y.dtype": dtype.bf16}, configure = _glu_bf16),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Phase K3: Hyper-Connection, PLE Gate & AdaLN Modulate (`hc_k3.cu`)
+# ---------------------------------------------------------------------------
+
+# 16. fused.hc_rmsnorm_f32
+def _hc_rmsnorm_f32(call, dev):
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    eps = call.attr("eps", 1e-6)
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_rmsnorm_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("streams"), OUT("y"), WINDOW, LIVE_ROWS, w, eps],
+    )
+
+kernel(
+    "fused.hc_rmsnorm_f32",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"streams.dtype": dtype.bf16}, configure = _hc_rmsnorm_f32),
+    ],
+)
+
+# 17. fused.hc_mix
+def _hc_mix_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    if streams <= 0 or total % streams != 0:
+        return None
+    hidden = total // streams
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_mix_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(hidden), 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"normed.dtype": dtype.bf16}, configure = _hc_mix_bf16),
+    ],
+)
+
+# 18. fused.hc_inject
+def _hc_inject_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_hc_inject_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(hidden * streams), 1, 1],
+        args = [IN("o"), IN("gates"), IN("hyper"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"o.dtype": dtype.bf16}, configure = _hc_inject_bf16),
+    ],
+)
+
+# 19. fused.ple_gate
+def _ple_gate_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_ple_gate_bf16",
+        grid = [call.bucket_rows, streams, 1],
+        block = [_block_for(hidden), 1, 1],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), WINDOW, LIVE_ROWS, hidden, streams],
+    )
+
+kernel(
+    "fused.ple_gate",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"value.dtype": dtype.bf16}, configure = _ple_gate_bf16),
+    ],
+)
+
+# 20. fused.modulate
+def _modulate_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    has_lanes = call.has("lane_of_row")
+    m_is_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
+    return launch(
+        source = "hc_k3.cu",
+        entry = "pie_modulate_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [
+            IN("x"),
+            IN("m", offset = not has_lanes),
+            IN("lane_of_row") if has_lanes else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            w,
+            form,
+            m_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _modulate_bf16),
+    ],
+)

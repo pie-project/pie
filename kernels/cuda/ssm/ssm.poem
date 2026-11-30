@@ -1,0 +1,40 @@
+# CUDA SSM / Gated DeltaNet Manifest (`kernels/cuda/ssm/ssm.poem`).
+# Phase K3: Tier-1 NVRTC `fused.gdn_gates`.
+
+def _gdn_gates(call, dev):
+    v_heads = call.cols("ba") // 2
+    if v_heads <= 0:
+        return None
+    ba_is_f32 = 1 if call.dtype("ba") == dtype.f32 else 0
+    dt_is_f32 = 1 if (call.has("dt_bias") and call.dtype("dt_bias") == dtype.f32) else 0
+    alog_is_f32 = 1 if (call.has("a_log") and call.dtype("a_log") == dtype.f32) else 0
+    block_x = 32 if v_heads <= 32 else (64 if v_heads <= 64 else 128)
+    return launch(
+        source = "ssm_k3.cu",
+        entry = "pie_gdn_gates",
+        grid = [call.bucket_rows, 1, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("ba"),
+            IN("dt_bias", offset = False),
+            IN("a_log", offset = False),
+            OUT("gates"),
+            WINDOW,
+            LIVE_ROWS,
+            v_heads,
+            ba_is_f32,
+            dt_is_f32,
+            alog_is_f32,
+        ],
+    )
+
+kernel(
+    "fused.gdn_gates",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"ba.dtype": dtype.bf16}, configure = _gdn_gates),
+        variant(when = {"ba.dtype": dtype.f32}, configure = _gdn_gates),
+    ],
+)

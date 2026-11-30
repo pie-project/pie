@@ -6,20 +6,9 @@ use crate::run::{HeldGate, HeldShared, Run};
 /// The cover symbols this backend's dispatch turns away.
 #[cfg(test)]
 pub(crate) fn refuses_symbol(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "fused.norm_rope_last_append"
-            | "fused.norm_rope_pair"
-            | "fused.index_topk_rope"
-            | "fused.pool_compress"
-            | "fused.pool_attention"
-            | "fused.mla_prefill_expanded"
-            | "fused.hc_fold_pre"
-            | "fused.hc_pre"
-            | "fused.hc_gates_norm"
-            | "fused.hc_prenorm_project"
-            | "fused.res_blend_rmsnorm"
-    )
+    !poem_compiler::kernels::builtin_specs("rocm")
+        .iter()
+        .any(|s| s.symbol == symbol)
 }
 
 impl DispatchFused for Run<'_> {

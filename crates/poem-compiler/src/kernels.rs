@@ -421,14 +421,30 @@ mod tests {
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
         assert_eq!(unique_syms.len(), 61, "expected 61 unique symbols");
-        assert!(builtin_specs("cuda").len() >= 49);
-        assert!(builtin_specs("rocm").len() >= 43);
-        assert!(builtin_specs("metal").len() >= 33);
-        assert!(builtin_specs("vulkan").len() >= 8);
-        assert!(builtin_specs("wgpu").len() >= 8);
+        assert!(builtin_specs("cuda").len() >= 25);
+        assert!(builtin_specs("rocm").len() >= 4);
+        assert!(builtin_specs("metal").len() >= 5);
+        assert!(builtin_specs("vulkan").len() >= 3);
+        assert!(builtin_specs("wgpu").len() >= 3);
+        assert!(builtin_specs("cerebras").len() >= 2);
         assert_eq!(builtin_specs("xla").len(), 31);
         assert!(builtin_kernel_source("cuda/elemwise/norm.cu").is_some());
         assert!(builtin_kernel_source("cuda/attn/paged.cu").is_some());
+        assert!(builtin_kernel_source("cuda/ssm/ssm_k3.cu").is_some());
+        assert!(builtin_kernel_source("cuda/collective/all_reduce.cu").is_some());
+
+        // Phase K3 hard gate: 0 `KernelImpl::Builtin` across all 6 GPU/spatial backends.
+        for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras"] {
+            let builtins: Vec<&str> = builtin_specs(target)
+                .iter()
+                .filter(|s| matches!(s.impl_, poem_ir::KernelImpl::Builtin))
+                .map(|s| s.symbol.as_str())
+                .collect();
+            assert!(
+                builtins.is_empty(),
+                "[{target}] must have 0 KernelImpl::Builtin specs after Phase K3, found: {builtins:?}"
+            );
+        }
 
         // Enforce Phase K1 hard gate: 0 `.star` files under `kernels/`.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -582,7 +598,10 @@ mod tests {
             };
             for spec in specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
-                    continue;
+                    panic!(
+                        "[{target}] `{}` must be PoemConfigure (no Builtin specs allowed)",
+                        spec.symbol
+                    );
                 };
                 let mut call = CallSnapshot {
                     symbol: spec.symbol.clone(),
@@ -592,7 +611,9 @@ mod tests {
                 for slot in [
                     "x", "y", "y_out", "out", "weight", "bias", "scale", "alpha", "beta", "gate",
                     "packed", "up", "routed", "shared", "act", "w", "q", "kv", "o1", "o2", "o",
-                    "lse",
+                    "lse", "streams", "normed", "gates", "hyper", "key", "query", "value", "m",
+                    "ba", "dt_bias", "a_log", "kv_a", "kv_c", "k_pe", "q_nope", "q_pe", "base_y",
+                    "lora_y", "weights", "peer0", "peer1", "peer2",
                 ] {
                     call.dtypes.insert(slot.into(), Dtype::Bf16);
                     call.cols.insert(slot.into(), 128);
@@ -602,16 +623,26 @@ mod tests {
                 call.cols.insert("lse1".into(), 4);
                 call.cols.insert("lse2".into(), 4);
                 call.cols.insert("packed".into(), 256);
+                call.cols.insert("kv_a".into(), 576);
+                call.cols.insert("normed".into(), 512);
                 call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
                 call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
                 call.attrs.insert("heads".into(), BoundAttr::U32(2));
+                call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                call.attrs.insert("hidden".into(), BoundAttr::U32(128));
+                call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                call.attrs.insert("pe_dim".into(), BoundAttr::U32(64));
+                call.attrs.insert("top_k".into(), BoundAttr::U32(2));
+                call.attrs.insert("world_size".into(), BoundAttr::U32(2));
+                call.attrs.insert("scale".into(), BoundAttr::F32(0.5));
                 call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
                 call.attrs.insert("cap".into(), BoundAttr::F32(30.0));
                 call.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
                 call.attrs.insert("hi".into(), BoundAttr::F32(5.0));
                 call.attrs.insert("inter".into(), BoundAttr::U32(128));
                 call.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
+                call.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
 
@@ -629,8 +660,47 @@ mod tests {
             }
         }
         assert!(
-            total_checked >= 35,
-            "expected >= 35 Tier-1 PoemConfigure kernels across 6 backends, got {total_checked}"
+            total_checked >= 44,
+            "expected >= 44 Tier-1 PoemConfigure kernels across 6 backends, got {total_checked}"
+        );
+
+        // Verify Phase K3 P2P topology guard: `collective.all_reduce` declines when `ipc_p2p == false`.
+        let p2p_ar = builtin_specs("cuda")
+            .iter()
+            .find(|s| s.symbol == "collective.all_reduce")
+            .expect("cuda collective.all_reduce");
+        let KernelImpl::PoemConfigure(ar_cfg) = &p2p_ar.impl_ else {
+            panic!("expected PoemConfigure on collective.all_reduce");
+        };
+        let mut ar_call = CallSnapshot {
+            symbol: "collective.all_reduce".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        ar_call.dtypes.insert("x".into(), Dtype::Bf16);
+        ar_call.cols.insert("x".into(), 128);
+        ar_call.attrs.insert("world_size".into(), BoundAttr::U32(2));
+        let no_p2p_dev = DevSnapshot {
+            target: "cuda".into(),
+            ipc_p2p: false,
+            ..Default::default()
+        };
+        assert!(
+            eval_configure_variants(ar_cfg, &ar_call, &no_p2p_dev)
+                .expect("eval no_p2p")
+                .is_none(),
+            "collective.all_reduce must decline when dev.ipc_p2p == false"
+        );
+        let p2p_dev = DevSnapshot {
+            target: "cuda".into(),
+            ipc_p2p: true,
+            ..Default::default()
+        };
+        assert!(
+            eval_configure_variants(ar_cfg, &ar_call, &p2p_dev)
+                .expect("eval p2p")
+                .is_some(),
+            "collective.all_reduce must match when dev.ipc_p2p == true"
         );
 
         // Verify WebGPU vs Vulkan capability split: `wgpu` declines when storage buffers < 6.

@@ -102,7 +102,6 @@ measured = [
   "engine.prefill_lattice_steps",
   "engine.lattice_steps",
   "engine.working_set_percent",
-  "fuse.qkv_fused_qknorm_rope_vnorm_write",
   "compiler.cond_fixed_us",
   "compiler.cond_per_arm_us",
   "compiler.cost.attn_us",

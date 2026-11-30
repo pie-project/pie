@@ -5,19 +5,14 @@ use super::cover::HcGatesSpec;
 use crate::run::Run;
 
 /// The cover symbols this backend's dispatch turns away.
+/// With `try_pack_cover` removed (Phase K3), every spec declared in
+/// `kernels/cuda/**/*.poem` is a Tier-1 `PoemConfigure` kernel handled directly
+/// by `LoadedPacks::try_dispatch`.
 #[cfg(test)]
 pub(crate) fn refuses_symbol(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "fused.gdn_step"
-            | "fused.matmul_bias"
-            | "fused.matmul_softcap"
-            | "fused.matmul_glu"
-            | "fused.residual_add_rmsnorm_matmul"
-            | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
-            | "fused.rmsnorm_residual_add"
-            | "fused.q_gate_norm_rope_append"
-    )
+    !poem_compiler::kernels::builtin_specs("cuda")
+        .iter()
+        .any(|s| s.symbol == symbol)
 }
 
 impl DispatchFused for Run<'_> {

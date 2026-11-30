@@ -105,6 +105,7 @@ pattern_def(
     patterns = [_pat_ple_gate],
     ins = ["key", "query", "value"],
     outs = ["y"],
+    attrs = ["streams", "hidden"],
     priority = 450,
 )
 
@@ -187,6 +188,7 @@ pattern_def(
     patterns = _MOD_ALTS,
     ins = ["x", "m", "lane_of_row"],
     outs = ["y"],
+    attrs = ["form", "by_lane"],
     priority = 55,
 )
 

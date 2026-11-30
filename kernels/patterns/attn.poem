@@ -573,6 +573,7 @@ pattern_def(
     patterns = [_pat_mla_latents],
     ins = ["kv_a", "weight"],
     outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps"],
     priority = 510,
 )
 

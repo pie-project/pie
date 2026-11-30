@@ -1,2 +1,0 @@
-# Cerebras WSE spatial kernel manifest (`kernels/cerebras/cerebras.poem`).
-TARGET = "cerebras"
