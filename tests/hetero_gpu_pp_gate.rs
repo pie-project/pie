@@ -41,13 +41,17 @@ fn resolve_or_import_artifact(
         return p.to_path_buf();
     }
     let out = out_dir.join(format!("qwen3-0.6b.{backend}.zt"));
+    let cfg = out_dir.join(format!("import_{backend}.toml"));
+    std::fs::write(&cfg, format!("[engine]\ntype = \"{backend}\"\n"))
+        .unwrap_or_else(|e| panic!("write import config for {backend}: {e}"));
     let imp = Command::new(pie_bin())
         .args([
+            "-c",
+            &cfg.display().to_string(),
             "model",
             "import",
             &hf_snap.display().to_string(),
-            "--backend",
-            backend,
+            "--keep-source",
             "--out",
             &out.display().to_string(),
         ])

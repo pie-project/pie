@@ -764,7 +764,13 @@ impl Shell {
             })
         {
             let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
-            let all_decode = lane_rows.iter().all(|&r| r == 1);
+            let all_decode = lane_rows.iter().all(|&r| r == 1)
+                && lanes.iter().all(|seated| {
+                    self.compiled
+                        .classes
+                        .class_of(seated.lane.word)
+                        .is_some_and(|class| self.decoding.contains(class))
+                });
             let rung = if all_decode {
                 let ceiling = self.lane_ceiling();
                 let decode_top = self.bucket_for(ceiling).unwrap_or(ceiling);

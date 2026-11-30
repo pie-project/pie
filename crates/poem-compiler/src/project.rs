@@ -213,6 +213,64 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         }
     }
 
+    // Keep atomic M9 RMSNorm spans (and cover_hints / covers whose weight names
+    // a layer or post-trunk weight) whole inside that weight's layer so PP cuts
+    // never split `Cast..Rsqrt..Mul(xf, r)` onto Stage s-1 while `Mul(_, w)` runs
+    // on Stage s.
+    let assign_atomic_span = |start: usize, end: usize, layers: &mut [Option<u32>]| {
+        if start >= end || end > trace.nodes.len() {
+            return;
+        }
+        let mut span_layer: Option<u32> = None;
+        let mut touches_non_trunk_weight = false;
+        let mut span_ins = Vec::new();
+        for node in &trace.nodes[start..end] {
+            span_ins.clear();
+            node.op.inputs(&mut span_ins);
+            for &v in &span_ins {
+                if let Def::Weight(p) = trace.values[v.0 as usize].def {
+                    match param_layer[p as usize] {
+                        Some(l) => span_layer = Some(span_layer.map_or(l, |cur| cur.max(l))),
+                        None => touches_non_trunk_weight = true,
+                    }
+                }
+            }
+        }
+        if let Some(l) = span_layer {
+            for slot in &mut layers[start..end] {
+                *slot = Some(l);
+            }
+        } else if touches_non_trunk_weight {
+            for slot in &mut layers[start..end] {
+                *slot = None;
+            }
+        }
+    };
+
+    for hint in &trace.cover_hints {
+        assign_atomic_span(
+            hint.nodes.start as usize,
+            hint.nodes.end as usize,
+            &mut layers,
+        );
+    }
+    for cover in &trace.covers {
+        assign_atomic_span(
+            cover.span.start as usize,
+            cover.span.end as usize,
+            &mut layers,
+        );
+    }
+    let mut idx = 0usize;
+    while idx < trace.nodes.len() {
+        if let Some((len, _)) = poem_ir::decode_rmsnorm_ops_prefix(&trace.nodes[idx..]) {
+            assign_atomic_span(idx, idx + len, &mut layers);
+            idx += len;
+        } else {
+            idx += 1;
+        }
+    }
+
     let total = max_layer.map_or(0, |m| m + 1);
     (layers, total)
 }
@@ -1441,5 +1499,43 @@ mod tests {
                 "stage {s} covers must pass verify_laminar"
             );
         }
+    }
+
+    #[test]
+    fn m9_rmsnorm_at_stage_boundary_stays_atomic_single_cut() {
+        let catalog = crate::catalog::repository();
+        let dep = catalog
+            .deployment("qwen3-0.6b-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
+        let whole = dep
+            .package
+            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
+            .unwrap();
+        let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
+        assert_eq!(stages.len(), 2);
+        let always_sends: Vec<_> = stages[0]
+            .trace
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.op, Operation::Collective(Collective::Send { .. }))
+                    && n.guard == poem_ir::Guard::Always
+            })
+            .collect();
+        let always_recvs: Vec<_> = stages[1]
+            .trace
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(n.op, Operation::Collective(Collective::Recv { .. }))
+                    && n.guard == poem_ir::Guard::Always
+            })
+            .collect();
+        assert_eq!(
+            always_sends.len(),
+            1,
+            "Stage 0 must send only the single unconditional residual stream (never split Stage 1's M9 RMSNorm)"
+        );
+        assert_eq!(always_recvs.len(), 1);
     }
 }
