@@ -751,9 +751,9 @@ impl Shell {
                     .flatten()
             }
         });
-        // Scored classes are armed at the lattice's octaves (`scored_buckets`)
-        // alone, matching Metal; a live scored fire pads up to the next octave
-        // and replays its recorded body there.
+        // Scored classes arm at sparse decode (`[1, decode_top]`) and prefill
+        // (`64, 256, 1024, ... + top`) rungs; a live scored fire pads up to
+        // the next armed rung of its kind and replays its recorded body there.
         if forced.is_none()
             && !self.budget.buckets.is_empty()
             && lanes
@@ -761,8 +761,19 @@ impl Shell {
                 .any(|seated| self.trace.facts.holds(seated.lane.word, poem_ir::Builtin::Scores))
         {
             let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
-            if let Some(octave) = engine::load::armed::scored_bucket(&self.budget.buckets, rows) {
-                at = Some(octave);
+            let all_decode = lane_rows.iter().all(|&r| r == 1);
+            let rung = if all_decode {
+                let ceiling = self.lane_ceiling();
+                let decode_top = self.bucket_for(ceiling).unwrap_or(ceiling);
+                super::arming::targets::scored_decode_bucket(&self.budget.buckets, decode_top, rows)
+                    .or_else(|| {
+                        super::arming::targets::scored_prefill_bucket(&self.budget.buckets, rows)
+                    })
+            } else {
+                super::arming::targets::scored_prefill_bucket(&self.budget.buckets, rows)
+            };
+            if let Some(rung) = rung {
+                at = Some(rung);
             }
         }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
