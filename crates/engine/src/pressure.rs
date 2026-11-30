@@ -477,6 +477,8 @@ mod macos {
         // SAFETY: `info` is the `rusage_info_v2` the RUSAGE_INFO_V2 flavor
         // writes, owned here for the call.
         let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live, writable `rusage_info_v2`, the size the
+        // RUSAGE_INFO_V2 flavor writes, for our own PID.
         let status = unsafe {
             libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, (&raw mut info).cast())
         };
