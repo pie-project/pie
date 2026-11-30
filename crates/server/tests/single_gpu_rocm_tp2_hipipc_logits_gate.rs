@@ -7,6 +7,9 @@
 //! processes. Logits must match the 1-rank oracle within the CUDA `TP=2`
 //! tolerances, and both ranks must report zero unrecorded/eager fires and zero
 //! host syncs.
+//!
+//! The same child serves stage 1 of a `PP=2` split (stage 0 here) over a live
+//! TCP stage edge, held to the same calibrated bounds.
 #![cfg(all(feature = "rocm", feature = "net", unix))]
 
 mod common;
@@ -28,6 +31,7 @@ use common::{
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };
+use poem_compiler::project::{MeshPlan, project_all_stages};
 use poem_ir::Platform;
 use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::group::ShardGroup;
@@ -476,5 +480,153 @@ fn single_gpu_rocm_tp2_hipipc_killed_rank_faults_without_hang() {
     assert!(
         after <= before + SLACK,
         "VRAM not reclaimed: before={before} after={after} (slack {SLACK})"
+    );
+}
+
+/// Opens a `PP=2` group sharing `hip:0`: stage 0 local, stage 1 the shard-host
+/// child, the stage edge over a live TCP coordinator.
+fn open_pp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, ShardGroup) {
+    let (child, child_addr) = spawn_child(dir);
+    let edge = CommId(100);
+    let edge_coord = HostCoordinator::bind_tcp(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        HandshakePolicy::open_loopback(edge, 2).with_shared_secret("shard-auth", TOKEN.to_string()),
+        None,
+    )
+    .expect("bind TCP edge coordinator");
+    let edge_addr = comm::format_transport_addr(edge_coord.addr());
+
+    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16", Platform::Cuda, ckpt, 2);
+    let stages =
+        project_all_stages(&base_req.trace, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
+    let stage = |s: u32| {
+        stages
+            .iter()
+            .find(|p| p.stage.pp_stage == s)
+            .expect("stage")
+    };
+
+    let mut shard_plans = BTreeMap::new();
+    let mut assignments = Vec::new();
+    for s in 0u32..2 {
+        let mut request = base_req.clone();
+        request.trace = stage(s).trace.clone();
+        shard_plans.insert(
+            s,
+            ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord {
+                    dp_rank: 0,
+                    ep_rank: 0,
+                    ep_size: 1,
+                    pp_stage: s,
+                    pp_size: 2,
+                    tp_rank: 0,
+                    tp_size: 1,
+                },
+                request,
+                comm: CommConfig {
+                    channels: vec![CommChannelConfig {
+                        id: edge,
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: 0,
+                            dst_stage: 1,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size: 2,
+                        local_rank: s,
+                        peers: vec![PeerEndpoint {
+                            rank: 1 - s,
+                            node_id: "coord".into(),
+                            address: edge_addr.clone(),
+                            device_ordinal: None,
+                        }],
+                        auth: CommAuth::SharedSecret {
+                            token_id: "shard-auth".into(),
+                        },
+                    }],
+                },
+                global_analysis: None,
+            },
+        );
+        assignments.push(StageAssignment {
+            pp_stage: s,
+            tp_size: 1,
+            layer_start: stage(s).stage.layer_start,
+            layer_end: stage(s).stage.layer_end,
+            shard_ids: vec![s],
+            backend_kind: "cuda".into(),
+        });
+    }
+    let mut shards = BTreeMap::new();
+    shards.insert(
+        0,
+        Shard::local(Box::new(
+            ShardCore::new(open_cuda(shared_cache)).with_auth_token(TOKEN.to_string()),
+        )),
+    );
+    shards.insert(
+        1,
+        Shard::connect(&child_addr, RemoteConnectConfig::new(TOKEN)).expect("connect stage 1"),
+    );
+    let plan = ShardGroupPlan {
+        replica_id: 0,
+        mesh: MeshDims {
+            dp: 1,
+            ep: 1,
+            pp: 2,
+            tp: 1,
+        },
+        stages: assignments,
+        wave_depth: 2,
+        comm: CommConfig::default(),
+    };
+    let mut group = ShardGroup::open(&plan, shard_plans, shards).expect("open PP=2 ShardGroup");
+    group.attach_comm_coordinators(vec![edge_coord]);
+    (child, group)
+}
+
+#[test]
+fn single_gpu_rocm_pp2_tcp_teacher_forced_logits_gate() {
+    let ckpt = PathBuf::from(CUDA_ZT);
+    if !ckpt.exists() {
+        eprintln!("skipping single_gpu_rocm_pp2_tcp_teacher_forced_logits_gate: missing {CUDA_ZT}");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shared_cache = tmp.path().join("hip-cache");
+    std::fs::create_dir_all(&shared_cache).unwrap();
+    std::fs::write(tmp.path().join("token"), TOKEN).unwrap();
+
+    let run_one_stage = |override_toml: Option<&str>, teacher: Option<&[u32]>| {
+        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda_profile(
+            &shared_cache,
+            override_toml,
+        ))));
+        let loaded = shard
+            .load(gpu_load_req(
+                "qwen3-0.6b-bf16-kv-bf16",
+                Platform::Cuda,
+                &ckpt,
+                2,
+            ))
+            .expect("load 1-stage");
+        run_teacher_forced(&mut shard, &loaded, teacher)
+    };
+    let (ref_tokens, ref_logits) = run_one_stage(None, None);
+    let (_, nudged_logits) = run_one_stage(Some(ROCM_BENIGN_NUDGE), Some(&ref_tokens));
+    let baseline = rel_rmse_stats(&ref_logits, &nudged_logits);
+
+    let (_child, mut group) = open_pp2_group(tmp.path(), &ckpt, &shared_cache);
+    let loaded = group.loaded().expect("PP=2 loaded");
+    let (_, pp_logits) = run_teacher_forced(&mut group, &loaded, Some(&ref_tokens));
+    assert_recorded_tallies(&group, "single_gpu_rocm_pp2_tcp", (DECODE_STEPS + 1) as u64);
+
+    assert_tp_logits_within_bounds(
+        "1-GPU ROCm PP=2 (TCP edge, 2 processes)",
+        &ref_logits,
+        &pp_logits,
+        30,
+        Some(baseline),
     );
 }
