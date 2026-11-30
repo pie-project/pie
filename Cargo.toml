@@ -253,3 +253,8 @@ dbg_macro = "deny"
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

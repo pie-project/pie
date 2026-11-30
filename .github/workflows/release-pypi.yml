@@ -109,7 +109,7 @@ jobs:
         run: |
           python3 -m pip install maturin
           cd packages/python/server
-          python3 -m maturin build --profile release-min --target ${{ matrix.target.triple }} \
+          python3 -m maturin build --profile dist --target ${{ matrix.target.triple }} \
             --no-default-features --features ${{ matrix.target.features }} --out dist \
             ${{ matrix.target.manylinux && format('--compatibility {0}', matrix.target.manylinux) || '' }}
       - uses: actions/upload-artifact@v7
