@@ -286,10 +286,30 @@ impl Regions {
             if !held.iter().any(|(stored, _)| *stored == forms) {
                 let kernel = crate::kernels_cuda::synth::synth_typed(region, &forms, &results)?;
                 #[cfg(not(feature = "rocm"))]
-                kernel.push_kernels(&mut batch_kernels);
+                {
+                    kernel.push_kernels(&mut batch_kernels);
+                    held.push((forms, kernel));
+                }
                 #[cfg(feature = "rocm")]
-                kernel.load()?;
-                held.push((forms, kernel));
+                {
+                    let mut kernel = kernel;
+                    match kernel.load() {
+                        Ok(()) => held.push((forms, kernel)),
+                        Err(err) if err.to_string().contains("scratch") => {
+                            // Non-destructive `Binding::SynthRegion` cover: if a
+                            // body still spills to HIP scratch even on its
+                            // narrowest tile, omit it so dispatch declines the
+                            // cover and runs its primitive ops cleanly.
+                            tracing::warn!(
+                                node,
+                                body,
+                                width,
+                                "declining ROCm synth region due to HIP scratch spill: {err}"
+                            );
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
         }
         #[cfg(not(feature = "rocm"))]

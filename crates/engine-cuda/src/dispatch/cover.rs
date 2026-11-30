@@ -56,6 +56,12 @@ impl Run<'_> {
                         .synth
                         .as_ref()
                         .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
+                    if let Ok(forms) = crate::synth::forms(self.values(), &cover.ins, reads, |v| {
+                        Some(self.tensor(v).dtype)
+                    }) && self.region_kernel(key, width, &forms).is_none()
+                    {
+                        continue;
+                    }
                     let ran = if cover.outs.first().is_some_and(|out| self.lane_shaped(*out)) {
                         self.unseated(|| self.region(&cover.ins, reads, width, key, &cover.outs))
                     } else {

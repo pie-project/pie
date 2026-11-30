@@ -341,11 +341,12 @@ def _rmsnorm_gated_bf16(call, dev):
     has_w = 1 if call.has("weight") else 0
     w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     w_width = call.cols("weight") if has_w else hd
+    block_x = 32 if (hd <= 256 and hd % 4 == 0) else _block_for(hd)
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_rmsnorm_gated_bf16",
         grid = [call.bucket_rows, heads, 1],
-        block = [_block_for(hd), 1, 1],
+        block = [block_x, 1, 1],
         args = [
             IN("x"),
             IN("gate"),
@@ -380,11 +381,13 @@ def _gate_sigmoid_mul_bf16(call, dev):
     gw = call.cols("gate")
     per_head = 1 if call.attr("per_head", False) else 0
     scale = call.attr("scale", 1.0)
+    vecs = (w + 7) // 8
+    block_x = _block_for(w) if per_head else (32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256)))
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_gate_sigmoid_mul_bf16",
         grid = [call.bucket_rows, 1, 1],
-        block = [_block_for(w), 1, 1],
+        block = [block_x, 1, 1],
         args = [IN("x"), IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, w, gw, per_head, scale],
     )
 

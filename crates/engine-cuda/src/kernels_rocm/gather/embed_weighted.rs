@@ -1,7 +1,10 @@
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
+use crate::kernels_cuda::linear::moe::ExpertTable;
 use crate::kernels_cuda::tensor::Tensor;
 
 const FILE: &str = "gather/embed_weighted.hip";
@@ -11,11 +14,13 @@ const WAVE: u32 = 64;
 
 const MAX_BLOCK: u32 = 1024;
 
+#[allow(clippy::too_many_arguments)]
 pub fn embed_weighted(
     ctx: &Ctx,
     ids: Tensor,
     weights: Tensor,
     table: Tensor,
+    expert_table: ExpertTable,
     vocab: u32,
     y: &mut Tensor,
 ) -> Result<(), Error> {
@@ -86,6 +91,7 @@ pub fn embed_weighted(
             vocab.arg(),
             taps.arg(),
             ctx.stage(),
+            ArgValue::Ptr(expert_table.at()),
         ],
     )
 }

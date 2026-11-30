@@ -438,6 +438,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: classes: {e:?}"));
             let elided = poem_ir::cover::elided_values(&tr, &classes);
             let mut qkv_configured = 0usize;
+            let mut norm_mm_configured = 0usize;
+            let mut norm_mlp_configured = 0usize;
             for cover in &tr.covers {
                 for cand in &cover.candidates {
                     let Some(call) = cand.call.as_ref() else {
@@ -468,10 +470,15 @@ mod tests {
                             .unwrap_or_else(|e| {
                                 panic!("{name}: configure() failed for `{}`: {e}", call.symbol)
                             });
-                        if call.symbol == "fused.qkv_fused_qknorm_rope_vnorm_write"
-                            && plan.is_some()
-                        {
-                            qkv_configured += 1;
+                        if plan.is_some() {
+                            match call.symbol.as_str() {
+                                "fused.qkv_fused_qknorm_rope_vnorm_write" => qkv_configured += 1,
+                                "fused.residual_add_rmsnorm_matmul" => norm_mm_configured += 1,
+                                "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
+                                    norm_mlp_configured += 1;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -480,6 +487,14 @@ mod tests {
                 assert!(
                     qkv_configured >= 28,
                     "Qwen3-0.6B on ROCm must configure >= 28 qkv_fused covers (got {qkv_configured})"
+                );
+                assert!(
+                    norm_mm_configured >= 27,
+                    "Qwen3-0.6B on ROCm must configure >= 27 fused.residual_add_rmsnorm_matmul covers (got {norm_mm_configured})"
+                );
+                assert!(
+                    norm_mlp_configured >= 28,
+                    "Qwen3-0.6B on ROCm must configure >= 28 fused.residual_add_rmsnorm_matmul_swiglu_matmul covers (got {norm_mlp_configured})"
                 );
             }
         }

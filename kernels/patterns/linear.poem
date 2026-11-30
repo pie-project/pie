@@ -20,8 +20,9 @@ def _pat_matmul_swiglu_matmul(p):
 pattern_def(
     symbol = "fused.matmul_swiglu_matmul",
     patterns = [_pat_matmul_swiglu_matmul],
-    ins = ["act", "gate_up", "down"],
+    ins = ["act", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
     outs = ["y"],
+    attrs = ["intermediate", "gu_quant", "dn_quant"],
     priority = 600,
 )
 

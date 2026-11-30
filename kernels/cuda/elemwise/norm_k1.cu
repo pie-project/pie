@@ -48,9 +48,23 @@ extern "C" __global__ void pie_rmsnorm_bf16(
     const pie::bf16* xr = x + base;
     pie::bf16* yr = y + base;
 
+    const bool vec_aligned = ((head_dim & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u);
+    const uint32_t vecs = head_dim >> 3;
+    const bool single_vec_per_thread = vec_aligned && (vecs <= blockDim.x);
+    uint4 cached_vx = make_uint4(0u, 0u, 0u, 0u);
+
     float sum_sq = 0.0f;
-    if ((head_dim & 7u) == 0u && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u)) {
-        const uint32_t vecs = head_dim >> 3;
+    if (single_vec_per_thread) {
+        if (threadIdx.x < vecs) {
+            cached_vx = reinterpret_cast<const uint4*>(xr)[threadIdx.x];
+            const pie::bf16* p = reinterpret_cast<const pie::bf16*>(&cached_vx);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float f = pie::bf16_to_f32(p[e]);
+                sum_sq = fmaf(f, f, sum_sq);
+            }
+        }
+    } else if (vec_aligned) {
         const uint4* xv = reinterpret_cast<const uint4*>(xr);
         for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
             const uint4 v = xv[i];
@@ -72,58 +86,83 @@ extern "C" __global__ void pie_rmsnorm_bf16(
         sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
     }
 
-    __shared__ float warp_sums[32];
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t warp = threadIdx.x >> 5;
-    if (lane == 0u) warp_sums[warp] = sum_sq;
-    __syncthreads();
+    float inv_rms;
+    if (blockDim.x <= 32u) {
+        inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+    } else {
+        __shared__ float warp_sums[32];
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp = threadIdx.x >> 5;
+        if (lane == 0u) warp_sums[warp] = sum_sq;
+        __syncthreads();
 
-    __shared__ float inv_rms_shared;
-    if (threadIdx.x == 0u) {
-        const uint32_t num_warps = (blockDim.x + 31u) >> 5;
-        float total = 0.0f;
-        for (uint32_t w = 0u; w < num_warps; ++w) {
-            total += warp_sums[w];
+        __shared__ float inv_rms_shared;
+        if (threadIdx.x == 0u) {
+            const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+            float total = 0.0f;
+            for (uint32_t w = 0u; w < num_warps; ++w) {
+                total += warp_sums[w];
+            }
+            inv_rms_shared = rsqrtf(total / static_cast<float>(head_dim) + eps);
         }
-        inv_rms_shared = rsqrtf(total / static_cast<float>(head_dim) + eps);
+        __syncthreads();
+        inv_rms = inv_rms_shared;
     }
-    __syncthreads();
-    const float inv_rms = inv_rms_shared;
 
     const bool tiled_weight = (weight_width == head_dim);
     const size_t w_base = tiled_weight ? 0u : (static_cast<size_t>(head) * head_dim);
 
     if (!weight_is_f32
-        && (head_dim & 7u) == 0u
-        && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u)
+        && vec_aligned
         && ((reinterpret_cast<uintptr_t>(yr) & 15u) == 0u)
         && (!has_weight || weight == nullptr
             || ((reinterpret_cast<uintptr_t>(static_cast<const pie::bf16*>(weight) + w_base) & 15u) == 0u))) {
-        const uint32_t vecs = head_dim >> 3;
-        const uint4* xv = reinterpret_cast<const uint4*>(xr);
         const uint4* wv = (has_weight && weight != nullptr)
             ? reinterpret_cast<const uint4*>(static_cast<const pie::bf16*>(weight) + w_base)
             : nullptr;
         uint4* yv = reinterpret_cast<uint4*>(yr);
-        for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
-            const uint4 vx = xv[i];
-            const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&vx);
-            uint4 vw_val;
-            const pie::bf16* pw = nullptr;
-            if (wv != nullptr) {
-                vw_val = wv[i];
-                pw = reinterpret_cast<const pie::bf16*>(&vw_val);
-            }
-            pie::bf16 out_arr[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                float w = 1.0f;
-                if (pw != nullptr) {
-                    w = pie::bf16_to_f32(pw[e]) + (plus_one ? 1.0f : 0.0f);
+        if (single_vec_per_thread) {
+            if (threadIdx.x < vecs) {
+                const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&cached_vx);
+                uint4 vw_val;
+                const pie::bf16* pw = nullptr;
+                if (wv != nullptr) {
+                    vw_val = wv[threadIdx.x];
+                    pw = reinterpret_cast<const pie::bf16*>(&vw_val);
                 }
-                out_arr[e] = pie::f32_to_bf16(pie::bf16_to_f32(px[e]) * inv_rms * w);
+                pie::bf16 out_arr[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float w = 1.0f;
+                    if (pw != nullptr) {
+                        w = pie::bf16_to_f32(pw[e]) + (plus_one ? 1.0f : 0.0f);
+                    }
+                    out_arr[e] = pie::f32_to_bf16(pie::bf16_to_f32(px[e]) * inv_rms * w);
+                }
+                yv[threadIdx.x] = *reinterpret_cast<const uint4*>(out_arr);
             }
-            yv[i] = *reinterpret_cast<const uint4*>(out_arr);
+        } else {
+            const uint4* xv = reinterpret_cast<const uint4*>(xr);
+            for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+                const uint4 vx = xv[i];
+                const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&vx);
+                uint4 vw_val;
+                const pie::bf16* pw = nullptr;
+                if (wv != nullptr) {
+                    vw_val = wv[i];
+                    pw = reinterpret_cast<const pie::bf16*>(&vw_val);
+                }
+                pie::bf16 out_arr[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float w = 1.0f;
+                    if (pw != nullptr) {
+                        w = pie::bf16_to_f32(pw[e]) + (plus_one ? 1.0f : 0.0f);
+                    }
+                    out_arr[e] = pie::f32_to_bf16(pie::bf16_to_f32(px[e]) * inv_rms * w);
+                }
+                yv[i] = *reinterpret_cast<const uint4*>(out_arr);
+            }
         }
     } else {
         for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {

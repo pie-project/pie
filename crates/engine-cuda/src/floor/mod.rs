@@ -897,16 +897,38 @@ pub fn floor_func(
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
 fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
+    use cudarc::runtime::sys::{self as rt, cudaDeviceAttr};
+
     let mut ord = 0i32;
     // SAFETY: `ord` is a valid stack `i32` out-pointer for `cudaGetDevice`.
-    let rc = unsafe { cudarc::runtime::sys::cudaGetDevice(&raw mut ord) };
-    if rc != cudarc::runtime::sys::cudaError::cudaSuccess {
+    let rc = unsafe { rt::cudaGetDevice(&raw mut ord) };
+    if rc != rt::cudaError::cudaSuccess {
         return Err(crate::kernels_cuda::Error::Backend {
             op: "floor",
             detail: format!("cudaGetDevice failed: {}", rc as i32),
         });
     }
-    floor_func(ord, 8, 0, entry).map_err(|detail| crate::kernels_cuda::Error::Backend { op: "floor", detail })
+    let mut major = 8i32;
+    let mut minor = 0i32;
+    // SAFETY: `major` is a valid stack `i32` out-pointer for `cudaDeviceGetAttribute`.
+    let rc_maj = unsafe {
+        rt::cudaDeviceGetAttribute(&raw mut major, cudaDeviceAttr::cudaDevAttrComputeCapabilityMajor, ord)
+    };
+    // SAFETY: `minor` is a valid stack `i32` out-pointer for `cudaDeviceGetAttribute`.
+    let rc_min = unsafe {
+        rt::cudaDeviceGetAttribute(&raw mut minor, cudaDeviceAttr::cudaDevAttrComputeCapabilityMinor, ord)
+    };
+    if rc_maj != rt::cudaError::cudaSuccess || rc_min != rt::cudaError::cudaSuccess {
+        return Err(crate::kernels_cuda::Error::Backend {
+            op: "floor",
+            detail: format!(
+                "cudaDeviceGetAttribute(compute capability) failed for device {ord}: major={} minor={}",
+                rc_maj as i32, rc_min as i32
+            ),
+        });
+    }
+    floor_func(ord, major.max(0) as u32, minor.max(0) as u32, entry)
+        .map_err(|detail| crate::kernels_cuda::Error::Backend { op: "floor", detail })
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]

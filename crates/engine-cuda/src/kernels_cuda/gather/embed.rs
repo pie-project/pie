@@ -512,11 +512,13 @@ const WARP: u32 = 32;
 
 const MAX_BLOCK: u32 = 1024;
 
+#[allow(clippy::too_many_arguments)]
 pub fn embed_weighted(
     ctx: &Ctx,
     ids: Tensor,
     weights: Tensor,
     table: Tensor,
+    expert_table: crate::kernels_cuda::linear::moe::ExpertTable,
     vocab: u32,
     y: &mut Tensor,
 ) -> Result<(), Error> {
@@ -587,6 +589,7 @@ pub fn embed_weighted(
             vocab.arg(),
             taps.arg(),
             ctx.stage(),
+            crate::kernels_cuda::ArgValue::Ptr(expert_table.at()),
         ],
     )
 }

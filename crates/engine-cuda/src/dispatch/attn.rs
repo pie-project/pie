@@ -391,13 +391,21 @@ impl Run<'_> {
                         let q_heads = q_t.width / *head_dim;
                         let span = self.window().span();
                         let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
-                        let max_lanes = self.fire_lanes().max(span.lanes).max(1);
+                        let max_lanes = self
+                            .fire_lanes()
+                            .max(span.lanes)
+                            .max(self.window_bucket_rows(live_rows))
+                            .max(1);
                         let mask_bits_ptr = self
                             .applied_masks(*mask)
                             .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
                             .map_or(0, |t| t.ptr);
                         let is_decode = self.is_decode_plan(*plan);
                         let hnd_layout = pool.layout != 0;
+                        #[cfg(feature = "rocm")]
+                        let chunk_floor_tokens = self.ctx().tuning().decode_chunk_floor_tokens();
+                        #[cfg(not(feature = "rocm"))]
+                        let chunk_floor_tokens = 0u32;
                         let mask_ready = mask_bits_ptr == 0
                             || (self.mask_indptr().is_some()
                                 && (!is_decode || self.mask_origin().is_some()));
@@ -422,6 +430,7 @@ impl Run<'_> {
                                     poem_ir::BoundAttr::Bool(is_decode),
                                     poem_ir::BoundAttr::Bool(hnd_layout),
                                     poem_ir::BoundAttr::Bool(has_mask),
+                                    poem_ir::BoundAttr::U32(chunk_floor_tokens),
                                 ]
                                 .into(),
                             };

@@ -430,16 +430,15 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
             .ok_or_else(|| anyhow::anyhow!("call.stride: unknown slot `{slot}`"))?;
         Ok(s as i32)
     }
-    fn dtype(
+    fn dtype<'v>(
         this: &CallInfoValue,
         #[starlark(require = pos)] slot: &str,
-    ) -> anyhow::Result<DtypeValue> {
-        this.0
-            .dtypes
-            .get(slot)
-            .copied()
-            .map(DtypeValue)
-            .ok_or_else(|| anyhow::anyhow!("call.dtype: unknown slot `{slot}`"))
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Star<'v>> {
+        Ok(match this.0.dtypes.get(slot).copied() {
+            Some(dt) => heap.alloc(DtypeValue(dt)),
+            None => Star::new_none(),
+        })
     }
     fn has(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<bool> {
         Ok(this.0.cols.contains_key(slot)

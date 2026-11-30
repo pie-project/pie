@@ -11,7 +11,7 @@ namespace pie::layout {
 template <class T>
 __global__ void embed_weighted(const i32* __restrict__ ids, const float* __restrict__ weights,
                                const T* __restrict__ table, T* __restrict__ y, int hidden, int vocab, int taps,
-                               const u32* __restrict__ win) {
+                               const u32* __restrict__ win, const u64* __restrict__ expert_table) {
     const Window window{win};
     if (!window.live(blockIdx.x)) return;
     const long long row = window.plane(blockIdx.x);
@@ -22,8 +22,11 @@ __global__ void embed_weighted(const i32* __restrict__ ids, const float* __restr
         float acc = 0.f;
         for (int t = 0; t < taps; ++t) {
             const i32 id = row_ids[t];
-            const long long at = static_cast<long long>(id >= 0 && id < vocab ? id : 0) * hidden + i;
-            acc += row_w[t] * to_f32(table[at]);
+            const int row_at = (id >= 0 && id < vocab) ? id : 0;
+            const T* row_tbl = expert_table != nullptr
+                ? reinterpret_cast<const T*>(expert_table[row_at])
+                : (table + static_cast<long long>(row_at) * hidden);
+            acc += row_w[t] * to_f32(row_tbl[i]);
         }
         out[i] = from_f32<T>(acc);
     }

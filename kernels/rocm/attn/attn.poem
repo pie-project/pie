@@ -35,23 +35,30 @@ def _rocm_paged_attn(call, dev):
     )
     if mfma_eligible and is_decode and group <= 16:
         sm_count = max(dev.sm_count, 1)
-        max_splits = 16
-        max_grid_per_kvh = max(1, (sm_count * 4) // kvh)
+        chunk_floor = call.attr("chunk_floor_tokens", 64)
+        if chunk_floor <= 0:
+            chunk_floor = 64
+        max_splits = 32
+        max_grid_per_kvh = max(1, (sm_count * 2) // kvh)
         padded_batch = max(call.bucket_rows, min(max_grid_per_kvh, call.bucket_rows * max_splits))
         pvm = (32 * group > hd) or (8 * group + hd // 4 >= 128)
         blocks = padded_batch * kvh
         waves = 4 if (blocks >= 2 * sm_count or (pvm and hd > 128)) else 8
         pvm_str = "true" if pvm else "false"
+        # Precompute `scale_log2` on host (matches `main`'s `scale_log2`), avoiding
+        # a per-workgroup `rsqrtf` in `pie_paged_decode_mfma`.
+        eff_scale = sm_scale if sm_scale > 0.0 else (1.0 / (8.0 if hd == 64 else (11.313708498984761 if hd == 128 else (16.0 if hd == 256 else 22.627416997969522))))
+        scale_log2 = eff_scale * 1.4426950408889634
         plan_bytes = 16 + padded_batch * 9 + (max_lanes + 1) * 4 + 16
         scratch_bytes = padded_batch * qh * (hd + 1) * 4
         prep = launch(
-            key = "rocm_paged_mfma_dec_w{}_b{}_ml{}".format(window_len, padded_batch, max_lanes),
+            key = "rocm_paged_mfma_dec_w{}_b{}_ml{}_cf{}".format(window_len, padded_batch, max_lanes, chunk_floor),
             source = "paged_k1.hip",
             entry = "pie_paged_mfma_decode_prepare",
             grid = [1, 1, 1],
             block = [256, 1, 1],
             plan_bytes = plan_bytes,
-            args = [SEQ_KV_META, STEP_PLAN, WINDOW, padded_batch, max_lanes, window_len, max_splits],
+            args = [SEQ_KV_META, STEP_PLAN, WINDOW, padded_batch, max_lanes, window_len, max_splits, chunk_floor],
         )
         work = launch(
             source = "paged_k1.hip",
@@ -74,7 +81,7 @@ def _rocm_paged_attn(call, dev):
                 kvh,
                 window_len,
                 u64_val(k_stride),
-                sm_scale,
+                scale_log2,
             ],
         )
         merge = launch(

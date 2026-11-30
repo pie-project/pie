@@ -584,13 +584,121 @@ extern "C" __global__ void pie_rmsnorm_gated_bf16(
     if (row >= live_rows || head >= heads) return;
 
     const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
+
+    // Fast single-warp vectorized path for common head_dim (e.g. 64/128/256):
+    // 1 warp (32 threads) per head, vec4 loads/stores, zero __syncthreads(),
+    // register-caching x when head_dim <= 128 (vecs4 <= 32).
+    const pie::bf16* gr = gate + base;
+    pie::bf16* yr = y + base;
+    if (blockDim.x == 32u
+        && (head_dim & 3u) == 0u
+        && ((reinterpret_cast<uintptr_t>(gr) & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(yr) & 7u) == 0u)
+        && (x_is_f32
+            ? ((reinterpret_cast<uintptr_t>(static_cast<const float*>(x) + base) & 15u) == 0u)
+            : ((reinterpret_cast<uintptr_t>(static_cast<const pie::bf16*>(x) + base) & 7u) == 0u))) {
+        const uint32_t vecs4 = head_dim >> 2;
+        const uint2* gv4 = reinterpret_cast<const uint2*>(gr);
+        uint2* yv4 = reinterpret_cast<uint2*>(yr);
+        float sum_sq = 0.0f;
+        if (vecs4 <= 32u) {
+            float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (threadIdx.x < vecs4) {
+                if (x_is_f32) {
+                    const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[threadIdx.x];
+                    xv[0] = xf.x; xv[1] = xf.y; xv[2] = xf.z; xv[3] = xf.w;
+                } else {
+                    const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[threadIdx.x];
+                    const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) xv[e] = pie::bf16_to_f32(px[e]);
+                }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sum_sq = fmaf(xv[e], xv[e], sum_sq);
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+            }
+            const float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+            if (threadIdx.x < vecs4) {
+                const uint2 vg = gv4[threadIdx.x];
+                const pie::bf16* pg = reinterpret_cast<const pie::bf16*>(&vg);
+                const uint32_t c0 = threadIdx.x << 2;
+                pie::bf16 o4[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float gval = pie::bf16_to_f32(pg[e]);
+                    const float sig = 1.0f / (1.0f + expf(-gval));
+                    const float g_act = sigmoid_gate ? sig : (gval * sig);
+                    float w = 1.0f;
+                    if (has_weight && weight != nullptr) {
+                        w = load_bf16_or_f32(weight, w_base + c0 + e, weight_is_f32);
+                    }
+                    o4[e] = pie::f32_to_bf16(xv[e] * inv_rms * w * g_act);
+                }
+                yv4[threadIdx.x] = *reinterpret_cast<const uint2*>(o4);
+            }
+            return;
+        }
+        for (uint32_t i = threadIdx.x; i < vecs4; i += 32u) {
+            if (x_is_f32) {
+                const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[i];
+                sum_sq = fmaf(xf.x, xf.x, sum_sq);
+                sum_sq = fmaf(xf.y, xf.y, sum_sq);
+                sum_sq = fmaf(xf.z, xf.z, sum_sq);
+                sum_sq = fmaf(xf.w, xf.w, sum_sq);
+            } else {
+                const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[i];
+                const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float f = pie::bf16_to_f32(px[e]);
+                    sum_sq = fmaf(f, f, sum_sq);
+                }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+        }
+        const float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+        for (uint32_t i = threadIdx.x; i < vecs4; i += 32u) {
+            float xv[4];
+            if (x_is_f32) {
+                const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[i];
+                xv[0] = xf.x; xv[1] = xf.y; xv[2] = xf.z; xv[3] = xf.w;
+            } else {
+                const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[i];
+                const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) xv[e] = pie::bf16_to_f32(px[e]);
+            }
+            const uint2 vg = gv4[i];
+            const pie::bf16* pg = reinterpret_cast<const pie::bf16*>(&vg);
+            const uint32_t c0 = i << 2;
+            pie::bf16 o4[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float gval = pie::bf16_to_f32(pg[e]);
+                const float sig = 1.0f / (1.0f + expf(-gval));
+                const float g_act = sigmoid_gate ? sig : (gval * sig);
+                float w = 1.0f;
+                if (has_weight && weight != nullptr) {
+                    w = load_bf16_or_f32(weight, w_base + c0 + e, weight_is_f32);
+                }
+                o4[e] = pie::f32_to_bf16(xv[e] * inv_rms * w * g_act);
+            }
+            yv4[i] = *reinterpret_cast<const uint2*>(o4);
+        }
+        return;
+    }
+
     float sum_sq = 0.0f;
     for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
         const float xv = load_bf16_or_f32(x, base + c, x_is_f32);
         sum_sq = fmaf(xv, xv, sum_sq);
     }
     const float inv_rms = rsqrtf(block_sum_f32(sum_sq) / static_cast<float>(head_dim) + eps);
-    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
 
     for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
         const float xv = load_bf16_or_f32(x, base + c, x_is_f32);
@@ -625,13 +733,41 @@ extern "C" __global__ void pie_gate_sigmoid_mul_bf16(
     if (row >= live_rows) return;
     const size_t x_base = static_cast<size_t>(row + row_offset) * width;
     const size_t g_base = static_cast<size_t>(row + row_offset) * gate_width;
+    const pie::bf16* xr = x + x_base;
+    const pie::bf16* gr = gate + g_base;
+    pie::bf16* yr = y + x_base;
+    if (!per_head
+        && ((width & 7u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(gr) & 15u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(yr) & 15u) == 0u)) {
+        const uint32_t vecs = width >> 3;
+        const uint4* xv = reinterpret_cast<const uint4*>(xr);
+        const uint4* gv = reinterpret_cast<const uint4*>(gr);
+        uint4* yv = reinterpret_cast<uint4*>(yr);
+        for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+            const uint4 vx = xv[i];
+            const uint4 vg = gv[i];
+            const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&vx);
+            const pie::bf16* pg = reinterpret_cast<const pie::bf16*>(&vg);
+            pie::bf16 o8[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float gval = pie::bf16_to_f32(pg[e]);
+                const float sig = 1.0f / (1.0f + expf(-gval));
+                o8[e] = pie::f32_to_bf16(pie::bf16_to_f32(px[e]) * (sig * scale));
+            }
+            yv[i] = *reinterpret_cast<const uint4*>(o8);
+        }
+        return;
+    }
     const uint32_t head_dim = (per_head && gate_width > 0u) ? (width / gate_width) : 1u;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
         const uint32_t gc = per_head ? (c / head_dim) : c;
-        const float gv = pie::bf16_to_f32(gate[g_base + gc]);
+        const float gv = pie::bf16_to_f32(gr[gc]);
         const float sig = 1.0f / (1.0f + expf(-gv));
-        const float xv = pie::bf16_to_f32(x[x_base + c]);
-        y[x_base + c] = pie::f32_to_bf16(xv * (sig * scale));
+        const float xv = pie::bf16_to_f32(xr[c]);
+        yr[c] = pie::f32_to_bf16(xv * (sig * scale));
     }
 }
 

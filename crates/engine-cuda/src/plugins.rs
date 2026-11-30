@@ -128,7 +128,25 @@ struct SeqKvMetaSlot {
 }
 
 #[cfg(feature = "device")]
-type AttnPagedPlanKey = (u32, u32, u32, u32, bool, u32, u32, u32, u32, bool, bool, bool);
+type PreparedStepWriter = (u64, u32, u32, bool, u64, u64);
+
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AttnPagedPlanKey {
+    bucket_rows: u32,
+    q_heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    causal: bool,
+    window_len: u32,
+    sm_scale_bits: u32,
+    k_stride: u32,
+    v_stride: u32,
+    is_decode: bool,
+    hnd_layout: bool,
+    has_mask: bool,
+    chunk_floor_tokens: u32,
+}
 
 /// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
 /// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
@@ -143,12 +161,13 @@ pub struct LoadedPacks {
     /// keyed by `(mod_key, entry)`.
     #[cfg(feature = "device")]
     dynamic_modules: std::sync::Mutex<HashMap<(String, String), LoadedModule>>,
-    /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows)`.
+    /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows, fan)`.
     #[cfg(feature = "device")]
-    configured_plans: std::sync::Mutex<HashMap<(u32, u32), Option<ConcreteLaunchPlan>>>,
-    /// Step-prepare keys already launched during the current step (cleared at `prepare_step`).
+    configured_plans: std::sync::Mutex<HashMap<(u32, u32, u32), Option<ConcreteLaunchPlan>>>,
+    /// Last `(stage_ptr, lane_offset, lanes, gathered, capture_epoch, stream)`
+    /// written into each `prep.key` slab during the current step (cleared at `prepare_step`).
     #[cfg(feature = "device")]
-    prepared_step_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+    prepared_step_keys: std::sync::Mutex<HashMap<String, PreparedStepWriter>>,
     /// Dynamically grown per-step device plan slabs for direct `attn.paged` dispatch.
     #[cfg(feature = "device")]
     dynamic_step_plans: std::sync::Mutex<HashMap<String, Buffer>>,
@@ -203,7 +222,7 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -263,7 +282,7 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -315,6 +334,7 @@ impl LoadedPacks {
                     "is_decode".into(),
                     "hnd_layout".into(),
                     "has_mask".into(),
+                    "chunk_floor_tokens".into(),
                 ],
             });
 
@@ -963,7 +983,7 @@ impl LoadedPacks {
                 return Ok(false);
             };
             let span = run.window().span();
-            let stage_ptr = if run.is_plane_base() {
+            let stage_ptr = if run.is_absolute_base() {
                 match run.ctx().stage() {
                     crate::kernels_cuda::ArgValue::Ptr(p) => p,
                     _ => 0,
@@ -971,7 +991,7 @@ impl LoadedPacks {
             } else {
                 0
             };
-            let bucket_rows = run.ctx().pad().bucket.max(live_rows).max(1);
+            let bucket_rows = run.window_bucket_rows(live_rows);
             let slots = self.slots.get("attn.paged");
             let head_dim = call.attrs.first().map_or(0, |a| a.as_u32());
             let q_heads = call.attrs.get(1).map_or(0, |a| a.as_u32());
@@ -984,21 +1004,23 @@ impl LoadedPacks {
             let is_decode = call.attrs.get(10).is_some_and(|a| a.as_bool());
             let hnd_layout = call.attrs.get(11).is_some_and(|a| a.as_bool());
             let has_mask = call.attrs.get(12).is_some_and(|a| a.as_bool());
+            let chunk_floor_tokens = call.attrs.get(13).map_or(0, |a| a.as_u32());
 
-            let plan_key: AttnPagedPlanKey = (
+            let plan_key = AttnPagedPlanKey {
                 bucket_rows,
                 q_heads,
                 kv_heads,
                 head_dim,
                 causal,
                 window_len,
-                sm_scale.to_bits(),
+                sm_scale_bits: sm_scale.to_bits(),
                 k_stride,
                 v_stride,
                 is_decode,
                 hnd_layout,
                 has_mask,
-            );
+                chunk_floor_tokens,
+            };
             let cached = self
                 .attn_paged_plans
                 .lock()
@@ -1018,12 +1040,17 @@ impl LoadedPacks {
                         ipc_p2p: false,
                         max_storage_buffers: 16,
                     };
-                    let computed =
-                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
-                            .map_err(|e| KernelError::Backend {
-                                op: "poem_configure",
-                                detail: format!("attn.paged configure() failed: {e}"),
-                            })?;
+                    let computed = match poem::star::pattern::eval_configure_variants(
+                        cfg,
+                        &call_snap,
+                        &dev_snap,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            tracing::warn!("attn.paged configure() declined cleanly: {e}");
+                            None
+                        }
+                    };
                     if let Ok(mut g) = self.attn_paged_plans.lock() {
                         g.insert(plan_key, computed.clone());
                     }
@@ -1038,105 +1065,14 @@ impl LoadedPacks {
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
 
-            // Ensure every entry referenced by `plan` (including specialized C++
-            // template instantiations such as ROCm `pie_paged_decode_mfma<...>`)
-            // is compiled before serving/capture (during the load-time sizing walk).
-            let mut needed_passes: Vec<(&str, &str, bool, u32)> = Vec::new();
-            if let Some(prep) = &plan.step_prepare {
-                needed_passes.push((
-                    &prep.pass.source,
-                    &prep.pass.entry,
-                    prep.pass.arch_accelerated,
-                    prep.pass.shared_mem_bytes,
-                ));
-            }
-            for op in &plan.passes {
-                if let poem_ir::PassOp::Launch(pass) = op {
-                    needed_passes.push((
-                        &pass.source,
-                        &pass.entry,
-                        pass.arch_accelerated,
-                        pass.shared_mem_bytes,
-                    ));
-                }
-            }
-            for (src, entry, arch_acc, smem) in needed_passes {
-                let rel_path = join_kernel_source(&cfg.base_dir, src);
-                let mod_key = poem_module_key(&rel_path, arch_acc);
-                let already_static = self
-                    .modules
-                    .get(&mod_key)
-                    .is_some_and(|m| m.funcs.contains_key(entry));
-                if !already_static {
-                    let already_dyn = self
-                        .dynamic_modules
-                        .lock()
-                        .ok()
-                        .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.to_owned())));
-                    if !already_dyn {
-                        if capturing || serving {
-                            return Ok(false);
-                        }
-                        self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem)
-                            .map_err(|e| KernelError::Backend {
-                                op: "attn.paged",
-                                detail: format!("compile entry `{entry}` in `{rel_path}`: {e}"),
-                            })?;
-                    }
-                }
-            }
-
-            // Ensure per-step plan slab and scratch slab exist (pre-allocated during
-            // `sizing::active()` so graph capture and post-load serving perform zero
-            // `cuMemAlloc`). Key the backing slab by `prep.key` (one stream-ordered
-            // buffer shared across windows/stages) while keeping `prepared_step_keys`
-            // deduplication scoped per `(window, stage, capture_epoch)`.
-            if let Some(prep) = &plan.step_prepare {
-                let need = prep.plan_bytes.max(64) as usize;
-                let mut map = self.dynamic_step_plans.lock().map_err(|_| KernelError::Backend {
-                    op: "attn.paged",
-                    detail: "dynamic_step_plans mutex poisoned".into(),
-                })?;
-                let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
-                if needs_alloc {
-                    if capturing || serving {
-                        return Ok(false);
-                    }
-                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
-                        op: "attn.paged",
-                        detail: format!("alloc step_plan failed: {e}"),
-                    })?;
-                    if let Some(old) = map.insert(prep.key.clone(), buf)
-                        && let Ok(mut retired) = self.retired_slabs.lock()
-                    {
-                        retired.push(old);
-                    }
-                }
-            }
-            let scratch_override_ptr = if plan.scratch_bytes > 0 {
-                let need = plan.scratch_bytes as usize;
-                let mut guard = self.dynamic_scratch.lock().map_err(|_| KernelError::Backend {
-                    op: "attn.paged",
-                    detail: "dynamic_scratch mutex poisoned".into(),
-                })?;
-                let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
-                if needs_alloc {
-                    if capturing || serving {
-                        return Ok(false);
-                    }
-                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
-                        op: "attn.paged",
-                        detail: format!("alloc attn scratch failed: {e}"),
-                    })?;
-                    if let Some(old) = guard.replace(buf)
-                        && let Ok(mut retired) = self.retired_slabs.lock()
-                    {
-                        retired.push(old);
-                    }
-                }
-                guard.as_ref().map_or(0, Buffer::ptr)
-            } else {
-                0
+            let Some(scratch_override_ptr) = self.ensure_plan_resources(
+                &cfg.base_dir,
+                &plan,
+                "attn.paged",
+                capturing,
+                serving,
+            )? else {
+                return Ok(false);
             };
 
             // Pre-allocate fire-wide SeqKvMeta slot during sizing walk.
@@ -1159,11 +1095,20 @@ impl LoadedPacks {
             }
 
             // Resolve `SEQ_KV_META` device pointer:
-            // - Armed moving-window graph (`stage_ptr != 0`): use fire-wide slot
-            //   updated by `prepare_step_with_run` (constant pointer, zero H2D in capture).
-            // - Eager / gathered window (`stage_ptr == 0`): upload current window's
+            // - Armed fire-base graph (`stage_ptr != 0`, i.e. `whole || plane`):
+            //   use fire-wide slot updated by `prepare_step_with_run` (constant
+            //   pointer, zero H2D in capture; `step_prepare` slices the window
+            //   via `stage_ptr`).
+            // - Non-armed captured window (`stage_ptr == 0 && capturing`, e.g.
+            //   a gathered/fragmented window whose `q`/`out`/`qo_indptr`/`pool`
+            //   are window-local): never bake fire-wide `seq_kv_meta_fire` into
+            //   a window-local body — decline to the window-scoped plan path.
+            // - Eager (`stage_ptr == 0 && !capturing`): upload current window's
             //   `PieSeqKvMeta` into the stream-ordered eager ring.
-            let seq_kv_meta_ptr = if stage_ptr != 0 || capturing {
+            if stage_ptr == 0 && capturing {
+                return Ok(false);
+            }
+            let seq_kv_meta_ptr = if stage_ptr != 0 {
                 self.seq_kv_meta_fire
                     .lock()
                     .ok()
@@ -1681,6 +1626,125 @@ impl LoadedPacks {
         Ok(())
     }
 
+    /// Ensures every entry referenced by `plan` (including specialized C++
+    /// template instantiations such as ROCm `pie_paged_decode_mfma<...>` and
+    /// `pie_skinny_norm_bf16<...>`) is compiled and any `step_prepare` /
+    /// `scratch_bytes` device slabs are allocated before capture/serving.
+    ///
+    /// Returns `Ok(None)` if a missing entry or buffer would require JIT
+    /// compilation or GPU allocation during active graph capture or serving,
+    /// allowing the caller to decline cleanly to fallback.
+    #[cfg(feature = "device")]
+    fn ensure_plan_resources(
+        &self,
+        base_dir: &str,
+        plan: &ConcreteLaunchPlan,
+        op: &'static str,
+        capturing: bool,
+        serving: bool,
+    ) -> std::result::Result<Option<u64>, KernelError> {
+        let mut needed_passes: Vec<(&str, &str, bool, u32)> = Vec::new();
+        if let Some(prep) = &plan.step_prepare {
+            needed_passes.push((
+                &prep.pass.source,
+                &prep.pass.entry,
+                prep.pass.arch_accelerated,
+                prep.pass.max_dynamic_smem.max(prep.pass.shared_mem_bytes),
+            ));
+        }
+        for pass_op in &plan.passes {
+            if let PassOp::Launch(pass) = pass_op {
+                needed_passes.push((
+                    &pass.source,
+                    &pass.entry,
+                    pass.arch_accelerated,
+                    pass.max_dynamic_smem.max(pass.shared_mem_bytes),
+                ));
+            }
+        }
+        for (src, entry, arch_acc, smem) in needed_passes {
+            let rel_path = join_kernel_source(base_dir, src);
+            let mod_key = poem_module_key(&rel_path, arch_acc);
+            let already_static = self
+                .modules
+                .get(&mod_key)
+                .is_some_and(|m| m.funcs.contains_key(entry));
+            if !already_static {
+                let already_dyn = self
+                    .dynamic_modules
+                    .lock()
+                    .ok()
+                    .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.to_owned())));
+                if !already_dyn {
+                    if capturing || serving {
+                        return Ok(None);
+                    }
+                    self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem)
+                        .map_err(|e| KernelError::Backend {
+                            op,
+                            detail: format!("compile entry `{entry}` in `{rel_path}`: {e}"),
+                        })?;
+                }
+            }
+        }
+
+        if let Some(prep) = &plan.step_prepare {
+            let need = prep.plan_bytes.max(64) as usize;
+            let mut map = self
+                .dynamic_step_plans
+                .lock()
+                .map_err(|_| KernelError::Backend {
+                    op,
+                    detail: "dynamic_step_plans mutex poisoned".into(),
+                })?;
+            let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
+            if needs_alloc {
+                if capturing || serving {
+                    return Ok(None);
+                }
+                let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                    op,
+                    detail: format!("alloc step_plan failed: {e}"),
+                })?;
+                if let Some(old) = map.insert(prep.key.clone(), buf)
+                    && let Ok(mut retired) = self.retired_slabs.lock()
+                {
+                    retired.push(old);
+                }
+            }
+        }
+
+        let scratch_override_ptr = if plan.scratch_bytes > 0 {
+            let need = plan.scratch_bytes as usize;
+            let mut guard = self
+                .dynamic_scratch
+                .lock()
+                .map_err(|_| KernelError::Backend {
+                    op,
+                    detail: "dynamic_scratch mutex poisoned".into(),
+                })?;
+            let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
+            if needs_alloc {
+                if capturing || serving {
+                    return Ok(None);
+                }
+                let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                    op,
+                    detail: format!("alloc scratch failed: {e}"),
+                })?;
+                if let Some(old) = guard.replace(buf)
+                    && let Ok(mut retired) = self.retired_slabs.lock()
+                {
+                    retired.push(old);
+                }
+            }
+            guard.as_ref().map_or(0, Buffer::ptr)
+        } else {
+            0
+        };
+        Ok(Some(scratch_override_ptr))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_poem_configure(
         &self,
@@ -1695,10 +1759,12 @@ impl LoadedPacks {
         #[cfg(feature = "device")]
         {
             let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
+            let unwindowed = lane_shaped || expert_shaped;
             let first_out_id = call.outs.iter().flatten().next().copied();
             let fan = first_out_id.map_or(1, |v| run.plane_fan(v).max(1));
             let first_out_rows = first_out_id.map(|v| run.tensor(v).rows);
-            let stage_ptr = if lane_shaped {
+            let stage_ptr = if unwindowed {
                 0
             } else {
                 match run.ctx().stage() {
@@ -1707,14 +1773,15 @@ impl LoadedPacks {
                 }
             };
             let span = run.window().span();
-            let live_rows = if lane_shaped {
-                first_out_rows.unwrap_or(rows).max(1)
+            let live_rows = if unwindowed {
+                let raw = first_out_rows.unwrap_or(rows).max(1);
+                (raw / fan).max(1)
             } else if span.rows > 0 {
                 span.rows
             } else {
                 rows.max(1)
             };
-            let bucket_rows = if lane_shaped {
+            let bucket_rows = if unwindowed {
                 live_rows
             } else if stage_ptr != 0 {
                 let raw = first_out_rows.unwrap_or(run.ctx().pad().bucket);
@@ -1723,7 +1790,7 @@ impl LoadedPacks {
                 run.ctx().pad().bucket.max(live_rows)
             };
 
-            let cache_key = (cover_id.0, bucket_rows);
+            let cache_key = (cover_id.0, bucket_rows, fan);
             let cached = self
                 .configured_plans
                 .lock()
@@ -1736,12 +1803,20 @@ impl LoadedPacks {
                     let call_snap =
                         build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
                     let dev_snap = dev_snapshot(&self.device);
-                    let computed =
-                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
-                            .map_err(|e| KernelError::Backend {
-                                op: "poem_configure",
-                                detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                            })?;
+                    let computed = match poem::star::pattern::eval_configure_variants(
+                        cfg,
+                        &call_snap,
+                        &dev_snap,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            tracing::warn!(
+                                "configure() declined cleanly for `{}`: {e}",
+                                call.symbol
+                            );
+                            None
+                        }
+                    };
                     if let Ok(mut g) = self.configured_plans.lock() {
                         g.insert(cache_key, computed.clone());
                     }
@@ -1751,7 +1826,19 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
-            self.dispatch_concrete_plan(
+            let stream = run.ctx().stream();
+            let capturing = crate::device::alloc::is_capturing(stream);
+            let serving = crate::device::alloc::is_serving();
+            let Some(scratch_override_ptr) = self.ensure_plan_resources(
+                &cfg.base_dir,
+                &plan,
+                "poem_configure",
+                capturing,
+                serving,
+            )? else {
+                return Ok(false);
+            };
+            self.dispatch_concrete_plan_with_meta(
                 run,
                 cover_id,
                 spec_idx,
@@ -1759,10 +1846,12 @@ impl LoadedPacks {
                 call,
                 &cfg.base_dir,
                 &plan,
-                lane_shaped,
+                unwindowed,
                 stage_ptr,
                 live_rows,
                 bucket_rows,
+                0,
+                scratch_override_ptr,
             )
         }
         #[cfg(not(feature = "device"))]
@@ -1838,23 +1927,38 @@ impl LoadedPacks {
                             .map(Buffer::ptr)
                     })
                     .unwrap_or(0);
-                // Scope deduplication to `(prep.key, window, stage, capture_epoch)` so
-                // distinct windows and a warmup pass (`epoch == 0`) followed by a capture
-                // pass (`epoch > 0`) in the same `enqueue()` never elide `step_prepare`.
+                // Track the exact last writer `(stage_key, lane_offset, lanes,
+                // gathered, capture_epoch, stream)` of `prep.key`'s shared slab.
+                // On a whole-fire armed body (`run.is_whole_fire()`), every region's
+                // `live_at(region, 0)` holds the identical whole-fire window across
+                // all layers, so collapsing `stage_ptr != 0` to `1` lets all layers
+                // share a single `step_prepare` launch. On moving-window / mixed-fire
+                // bodies (`!run.is_whole_fire()`), keep the full `stage_ptr` so
+                // distinct window segments never collide and skip `step_prepare`.
                 let capture_epoch = crate::device::graph::active_capture_epoch();
-                let dedup_key = format!(
-                    "{}@lo{}_l{}_g{}_s{}@c{}",
-                    prep.key,
+                let stage_key = if stage_ptr != 0 && run.is_whole_fire() {
+                    1u64
+                } else {
+                    stage_ptr
+                };
+                let writer = (
+                    stage_key,
                     span.lane_offset,
                     span.lanes,
-                    u8::from(gathered),
-                    u8::from(stage_ptr != 0),
-                    capture_epoch
+                    gathered,
+                    capture_epoch,
+                    run.ctx().stream() as u64,
                 );
                 let should_run = self
                     .prepared_step_keys
                     .lock()
-                    .map(|mut keys| keys.insert(dedup_key))
+                    .map(|mut keys| {
+                        let same = keys.get(&prep.key).copied() == Some(writer);
+                        if !same {
+                            keys.insert(prep.key.clone(), writer);
+                        }
+                        !same
+                    })
                     .unwrap_or(true);
                 if should_run {
                     self.launch_one_pass(
@@ -2045,10 +2149,10 @@ impl LoadedPacks {
         let span = run.window().span();
         let offset_rows = if lane_shaped { 0 } else { span.row_offset };
         let (cover_scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
-        let scratch_ptr = if cover_scratch_ptr != 0 {
-            cover_scratch_ptr
-        } else {
+        let scratch_ptr = if scratch_override_ptr != 0 {
             scratch_override_ptr
+        } else {
+            cover_scratch_ptr
         };
         let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
 
@@ -2852,7 +2956,13 @@ fn build_call_snapshot_from_run(
                 snap.attrs
                     .insert("kv_page_stride_elems".into(), BoundAttr::U32(stride));
             }
-            snap.cols.entry(name).or_insert(0);
+            if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
+                snap.dtypes.entry(name.clone()).or_insert(dt);
+                snap.cols.entry(name.clone()).or_insert(cols);
+                snap.strides.entry(name).or_insert(cols);
+            } else {
+                snap.cols.entry(name).or_insert(0);
+            }
         }
     }
     for (idx, opt_vid) in call.outs.iter().enumerate() {
@@ -2868,6 +2978,10 @@ fn build_call_snapshot_from_run(
             snap.dtypes.entry(name.clone()).or_insert(t.dtype);
             snap.cols.entry(name.clone()).or_insert(t.width);
             snap.strides.entry(name).or_insert(t.width);
+        } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
+            snap.dtypes.entry(name.clone()).or_insert(dt);
+            snap.cols.entry(name.clone()).or_insert(cols);
+            snap.strides.entry(name).or_insert(cols);
         } else {
             snap.cols.entry(name).or_insert(0);
         }
@@ -3179,6 +3293,15 @@ mod rocm_attn_manifest_tests {
             Some("pie_paged_mfma_decode_prepare"),
             "decode must use MFMA step_prepare"
         );
+        // Verify default `chunk_floor_tokens = 64` (matching `kernels_rocm/tuning.rs`)
+        // is forwarded to `pie_paged_mfma_decode_prepare`, and precomputed `scale_log2`
+        // is passed to `pie_paged_decode_mfma`.
+        let prep_args = &dec.step_prepare.as_ref().unwrap().pass.args;
+        assert_eq!(
+            prep_args.last(),
+            Some(&poem_ir::LaunchArg::ConstU32(64)),
+            "MFMA decode prepare must default chunk_floor_tokens to 64 (not 256)"
+        );
         assert_eq!(dec.passes.len(), 2, "MFMA decode runs work + merge");
         fn pass_entry(op: &poem_ir::PassOp) -> &str {
             match op {
@@ -3215,12 +3338,186 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_prefill_mfma<128, false, true, false>"
         );
 
-        // 3. Softcap fallback: must fall back cleanly to `pie_paged_attn_bf16`.
+        // 3. dsv4-flash-mini wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
+        //    prefill routes to `pie_paged_prefill_wide_mfma<512, false, true, false>`
+        //    and never selects uncompilable `paged_decode<512, 64, 1>`.
+        let mut dsv4_call = decode_call.clone();
+        dsv4_call.bucket_rows = 1;
+        dsv4_call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+        dsv4_call.attrs.insert("q_heads".into(), BoundAttr::U32(64));
+        dsv4_call.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
+        dsv4_call.attrs.insert("is_decode".into(), BoundAttr::Bool(false));
+        let dsv4_pre = eval_configure_variants(cfg, &dsv4_call, &mi300x)
+            .expect("dsv4 wide prefill configure succeeds")
+            .expect("dsv4 wide prefill variant matches");
+        assert_eq!(
+            pass_entry(&dsv4_pre.passes[0]),
+            "::pie::attn::pie_paged_prefill_wide_mfma<512, false, true, false>"
+        );
+
+        // 4. Softcap fallback: must fall back cleanly to `pie_paged_attn_bf16`.
         let mut softcap_call = decode_call.clone();
         softcap_call.attrs.insert("softcap".into(), BoundAttr::F32(30.0));
         let fb = eval_configure_variants(cfg, &softcap_call, &mi300x)
             .expect("softcap configure succeeds")
             .expect("softcap variant matches");
         assert_eq!(pass_entry(&fb.passes[0]), "pie_paged_attn_bf16");
+    }
+
+    #[test]
+    fn rocm_qwen3_0_6b_decode_fuses_norm_and_swiglu_into_skinny_gemv() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let mi300x = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+        };
+        let find_spec = |sym: &str| {
+            specs
+                .iter()
+                .find(|s| s.symbol == sym)
+                .unwrap_or_else(|| panic!("rocm catalog missing `{sym}`"))
+        };
+        fn pass_launch(op: &poem_ir::PassOp) -> &poem_ir::LaunchPass {
+            match op {
+                poem_ir::PassOp::Launch(p) => p,
+                other => panic!("expected Launch pass, got {other:?}"),
+            }
+        }
+
+        // 1. fused.residual_add_rmsnorm_matmul (Qwen3-0.6B QKV: m=1, k=1024, n=4096)
+        let norm_mm = find_spec("fused.residual_add_rmsnorm_matmul");
+        assert!(
+            norm_mm.forbids_aliasing,
+            "multi-block norm-prologue GEMV must forbid y_out/y aliasing"
+        );
+        let KernelImpl::PoemConfigure(norm_mm_cfg) = &norm_mm.impl_ else {
+            panic!("fused.residual_add_rmsnorm_matmul must be PoemConfigure");
+        };
+        let mut qkv_call = CallSnapshot {
+            symbol: "fused.residual_add_rmsnorm_matmul".to_owned(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        for (slot, cols) in [
+            ("x", 1024u32),
+            ("y", 1024),
+            ("weight", 1024),
+            ("w", 1024),
+            ("y_out", 1024),
+            ("out", 1024),
+            ("z", 4096),
+        ] {
+            qkv_call.dtypes.insert(slot.into(), Dtype::Bf16);
+            qkv_call.cols.insert(slot.into(), cols);
+        }
+        qkv_call.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
+        qkv_call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        let qkv_plan = eval_configure_variants(norm_mm_cfg, &qkv_call, &mi300x)
+            .expect("norm_mm decode configure succeeds")
+            .expect("norm_mm decode matches");
+        assert_eq!(qkv_plan.passes.len(), 1);
+        let qkv_p = pass_launch(&qkv_plan.passes[0]);
+        assert_eq!(qkv_p.entry, "::pie::linear::pie_skinny_norm_bf16<1, 1, 2, 0>");
+        assert_eq!(qkv_p.grid, [304, 1, 1]);
+        assert_eq!(qkv_p.block, [64, 12, 1]);
+        assert_eq!(qkv_p.shared_mem_bytes, 2048);
+
+        let mut qkv_prefill = qkv_call.clone();
+        qkv_prefill.bucket_rows = 16;
+        assert!(
+            eval_configure_variants(norm_mm_cfg, &qkv_prefill, &mi300x)
+                .expect("norm_mm prefill configure succeeds")
+                .is_none(),
+            "norm_mm must decline at prefill (m=16) so hipBLASLt handles it"
+        );
+
+        // 2. fused.residual_add_rmsnorm_matmul_swiglu_matmul (Qwen3-0.6B MLP: k=1024, inter=3072, n=1024)
+        let norm_mlp = find_spec("fused.residual_add_rmsnorm_matmul_swiglu_matmul");
+        assert!(
+            norm_mlp.forbids_aliasing,
+            "multi-block norm-prologue MLP must forbid y_out/y aliasing"
+        );
+        let KernelImpl::PoemConfigure(norm_mlp_cfg) = &norm_mlp.impl_ else {
+            panic!("fused.residual_add_rmsnorm_matmul_swiglu_matmul must be PoemConfigure");
+        };
+        let mut mlp_call = CallSnapshot {
+            symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        for (slot, cols) in [
+            ("x", 1024u32),
+            ("y", 1024),
+            ("weight", 1024),
+            ("gate_up", 1024),
+            ("down", 3072),
+            ("y_out", 1024),
+            ("out", 1024),
+            ("z", 1024),
+        ] {
+            mlp_call.dtypes.insert(slot.into(), Dtype::Bf16);
+            mlp_call.cols.insert(slot.into(), cols);
+        }
+        mlp_call.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
+        mlp_call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        mlp_call.attrs.insert("intermediate".into(), BoundAttr::U32(3072));
+        let mlp_plan = eval_configure_variants(norm_mlp_cfg, &mlp_call, &mi300x)
+            .expect("norm_mlp decode configure succeeds")
+            .expect("norm_mlp decode matches");
+        assert_eq!(mlp_plan.passes.len(), 2);
+        assert_eq!(mlp_plan.scratch_bytes, 3072 * 2);
+        let p1 = pass_launch(&mlp_plan.passes[0]);
+        assert_eq!(p1.entry, "::pie::linear::pie_skinny_norm_bf16<1, 2, 2, 1>");
+        assert_eq!(p1.grid, [304, 1, 1]);
+        assert_eq!(p1.block, [64, 16, 1]);
+        assert_eq!(p1.shared_mem_bytes, 2048);
+        let p2 = pass_launch(&mlp_plan.passes[1]);
+        assert_eq!(p2.entry, "::pie::linear::pie_skinny_bf16<1, 1, 4, 0, false>");
+        assert_eq!(p2.grid, [304, 1, 1]);
+        assert_eq!(p2.block, [64, 12, 1]);
+        assert_eq!(p2.shared_mem_bytes, 3072 * 2);
+
+        let mut mlp_prefill = mlp_call.clone();
+        mlp_prefill.bucket_rows = 16;
+        assert!(
+            eval_configure_variants(norm_mlp_cfg, &mlp_prefill, &mi300x)
+                .expect("norm_mlp prefill configure succeeds")
+                .is_none(),
+            "norm_mlp must decline at prefill (m=16)"
+        );
+
+        // 3. fused.matmul_swiglu_matmul (m=1, k=1024, inter=3072, n=1024)
+        let plain_mlp = find_spec("fused.matmul_swiglu_matmul");
+        let KernelImpl::PoemConfigure(plain_mlp_cfg) = &plain_mlp.impl_ else {
+            panic!("fused.matmul_swiglu_matmul must be PoemConfigure");
+        };
+        let mut pm_call = CallSnapshot {
+            symbol: "fused.matmul_swiglu_matmul".to_owned(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        for (slot, cols) in [("act", 1024u32), ("gate_up", 1024), ("down", 3072), ("y", 1024)] {
+            pm_call.dtypes.insert(slot.into(), Dtype::Bf16);
+            pm_call.cols.insert(slot.into(), cols);
+        }
+        pm_call.attrs.insert("intermediate".into(), BoundAttr::U32(3072));
+        let pm_plan = eval_configure_variants(plain_mlp_cfg, &pm_call, &mi300x)
+            .expect("matmul_swiglu_matmul decode configure succeeds")
+            .expect("matmul_swiglu_matmul decode matches");
+        assert_eq!(pm_plan.passes.len(), 2);
+        assert_eq!(
+            pass_launch(&pm_plan.passes[0]).entry,
+            "::pie::linear::pie_skinny_bf16<1, 2, 2, 1, false>"
+        );
+        assert_eq!(
+            pass_launch(&pm_plan.passes[1]).entry,
+            "::pie::linear::pie_skinny_bf16<1, 1, 4, 0, false>"
+        );
     }
 }
