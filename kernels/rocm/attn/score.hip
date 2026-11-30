@@ -124,10 +124,13 @@ __global__ void score_pages(const unsigned long long* __restrict__ keys_at,
     }
 }
 
+}  // namespace pie::attn
+
 // Packs each capturing lane's key row (`keys_at[lane_offset + blockIdx.x]`)
 // into a contiguous `[lanes, context]` staging buffer for TP/PP collectives.
-__global__ void score_gather(const unsigned long long* __restrict__ keys_at,
-                             float* __restrict__ staged, int lane_offset, int context) {
+extern "C" __global__ void pie_score_gather(const unsigned long long* __restrict__ keys_at,
+                                            float* __restrict__ staged, int lane_offset,
+                                            int context) {
     const int at = lane_offset + static_cast<int>(blockIdx.x);
     const unsigned long long keys = keys_at[at];
     float* dst = staged + static_cast<long long>(at) * context;
@@ -145,9 +148,9 @@ __global__ void score_gather(const unsigned long long* __restrict__ keys_at,
 
 // Scatters each capturing lane's partial key row from the contiguous
 // `[lanes, context]` staging buffer into `keys_at[lane_offset + blockIdx.x]`.
-__global__ void score_scatter(const float* __restrict__ staged,
-                              const unsigned long long* __restrict__ keys_at, int lane_offset,
-                              int context) {
+extern "C" __global__ void pie_score_scatter(const float* __restrict__ staged,
+                                             const unsigned long long* __restrict__ keys_at,
+                                             int lane_offset, int context) {
     const int at = lane_offset + static_cast<int>(blockIdx.x);
     const unsigned long long keys = keys_at[at];
     if (keys == 0ull) return;
@@ -157,5 +160,3 @@ __global__ void score_scatter(const float* __restrict__ staged,
         dst[i] = src[i];
     }
 }
-
-}  // namespace pie::attn

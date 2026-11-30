@@ -1685,9 +1685,38 @@ fn format_digest_hex(digest: Option<[u8; 32]>) -> String {
     }
 }
 
+/// Emits a single `tracing::warn!` per backend kind when all ranks of that kind
+/// report no kernel catalog digest (`None`), e.g. CPU or other non-cataloged
+/// backends. Returns `true` if this call was the one that emitted the warning.
+fn warn_once_no_kernel_catalog(kind: &str, rank_count: usize) -> bool {
+    use std::collections::BTreeSet;
+    use std::sync::{LazyLock, Mutex};
+    static WARNED_KINDS: LazyLock<Mutex<BTreeSet<String>>> =
+        LazyLock::new(|| Mutex::new(BTreeSet::new()));
+    let mut warned = WARNED_KINDS
+        .lock()
+        .expect("kernel consensus warn set lock poisoned");
+    if warned.insert(kind.to_owned()) {
+        tracing::warn!(
+            backend = kind,
+            ranks = rank_count,
+            "kernel_consensus_digest unavailable on all `{kind}` ranks (no kernel catalog); \
+             allowing ShardGroup::open without catalog consensus"
+        );
+        true
+    } else {
+        false
+    }
+}
+
 /// Verifies that every rank sharing the same backend kind reports an identical
-/// 32-byte BLAKE3 `kernel_consensus_digest` before collectives launch. Refuses
-/// `ShardGroup::open` with a named error listing each rank's digest on mismatch.
+/// 32-byte BLAKE3 `kernel_consensus_digest` before collectives launch:
+/// - Mixed `Some` vs `None` across ranks of the same backend kind is refused
+///   with an error naming every rank.
+/// - Mismatched `Some(a)` vs `Some(b)` across ranks of the same backend kind is
+///   refused with an error naming every rank's hex digest.
+/// - All `None` across a backend kind (e.g. CPU / non-cataloged backends) is
+///   allowed after a single warning per backend kind.
 fn verify_kernel_consensus_digest(
     spec: &ShardGroupSpec,
     facts: &BTreeMap<u32, ShardFacts>,
@@ -1695,42 +1724,61 @@ fn verify_kernel_consensus_digest(
     if facts.len() <= 1 {
         return Ok(());
     }
-    let mut expected_by_kind: BTreeMap<&str, Option<[u8; 32]>> = BTreeMap::new();
-    let mut mismatch_kind: Option<&str> = None;
+    type RankDigest<'a> = (&'a ShardMemberSpec, Option<[u8; 32]>);
+    let mut by_kind: BTreeMap<&str, Vec<RankDigest<'_>>> = BTreeMap::new();
     for member in spec.stages.iter().flat_map(|s| &s.members) {
         let Some(f) = facts.get(&member.shard_id) else {
             continue;
         };
-        let entry = expected_by_kind
+        by_kind
             .entry(f.kind.as_str())
-            .or_insert(f.kernel_consensus_digest);
-        if *entry != f.kernel_consensus_digest {
-            mismatch_kind = Some(f.kind.as_str());
-            break;
-        }
+            .or_default()
+            .push((member, f.kernel_consensus_digest));
     }
-    if let Some(kind) = mismatch_kind {
-        let per_rank: Vec<String> = spec
-            .stages
-            .iter()
-            .flat_map(|s| &s.members)
-            .filter_map(|m| {
-                let f = facts.get(&m.shard_id)?;
-                Some(format!(
-                    "shard {} (pp={} tp={} kind={})={}",
-                    m.shard_id,
-                    m.coord.pp_stage,
-                    m.coord.tp_rank,
-                    f.kind,
-                    format_digest_hex(f.kernel_consensus_digest),
-                ))
-            })
-            .collect();
-        return Err(Error::Invalid(format!(
-            "kernel_consensus_digest mismatch across `{kind}` ranks in ShardGroup::open \
-             (divergent $PIE_HOME/kernels/ overlay or kernel build): {}",
-            per_rank.join(", ")
-        )));
+
+    for (kind, entries) in by_kind {
+        if entries.len() <= 1 {
+            continue;
+        }
+        let has_some = entries.iter().any(|(_, d)| d.is_some());
+        let has_none = entries.iter().any(|(_, d)| d.is_none());
+
+        let format_ranks = || -> String {
+            entries
+                .iter()
+                .map(|(m, d)| {
+                    format!(
+                        "shard {} (pp={} tp={} kind={})={}",
+                        m.shard_id,
+                        m.coord.pp_stage,
+                        m.coord.tp_rank,
+                        kind,
+                        format_digest_hex(*d),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        if has_some && has_none {
+            return Err(Error::Invalid(format!(
+                "kernel_consensus_digest mixed presence (`Some` vs `None`) across `{kind}` ranks \
+                 in ShardGroup::open (every rank must report a catalog digest): {}",
+                format_ranks()
+            )));
+        }
+        if !has_some {
+            warn_once_no_kernel_catalog(kind, entries.len());
+            continue;
+        }
+        let first = entries[0].1;
+        if entries.iter().any(|(_, d)| *d != first) {
+            return Err(Error::Invalid(format!(
+                "kernel_consensus_digest mismatch across `{kind}` ranks in ShardGroup::open \
+                 (divergent $PIE_HOME/kernels/ overlay or kernel build): {}",
+                format_ranks()
+            )));
+        }
     }
     Ok(())
 }
@@ -2722,5 +2770,53 @@ mod tests {
         assert!(msg.contains("kernel_consensus_digest mismatch"), "{msg}");
         assert!(msg.contains("shard 0") && msg.contains("11111111"), "{msg}");
         assert!(msg.contains("shard 1") && msg.contains("22222222"), "{msg}");
+
+        // 3. Mixed Some vs None refuses with an error naming both ranks (in either order).
+        for (d0, d1) in [(Some([0x33; 32]), None), (None, Some([0x33; 32]))] {
+            let mut shards = BTreeMap::new();
+            shards.insert(
+                0,
+                Shard::local(Box::new(crate::core::ShardCore::new(DigestDriver {
+                    digest: d0,
+                }))),
+            );
+            shards.insert(
+                1,
+                Shard::local(Box::new(crate::core::ShardCore::new(DigestDriver {
+                    digest: d1,
+                }))),
+            );
+            let plans = BTreeMap::from([(0, make_plan(0)), (1, make_plan(1))]);
+            let err = match ShardGroup::open(&group_plan, plans, shards) {
+                Ok(_) => panic!("mixed Some vs None kernel_consensus_digest must refuse open"),
+                Err(err) => err,
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("mixed presence"), "{msg}");
+            assert!(msg.contains("shard 0"), "{msg}");
+            assert!(msg.contains("shard 1"), "{msg}");
+            assert!(msg.contains("33333333") && msg.contains("<none>"), "{msg}");
+        }
+
+        // 4. All-None (e.g. non-cataloged backend like CPU) is allowed and warns once per kind.
+        let mut shards = BTreeMap::new();
+        shards.insert(
+            0,
+            Shard::local(Box::new(crate::core::ShardCore::new(DigestDriver {
+                digest: None,
+            }))),
+        );
+        shards.insert(
+            1,
+            Shard::local(Box::new(crate::core::ShardCore::new(DigestDriver {
+                digest: None,
+            }))),
+        );
+        let plans = BTreeMap::from([(0, make_plan(0)), (1, make_plan(1))]);
+        assert!(ShardGroup::open(&group_plan, plans, shards).is_ok());
+
+        // Verify the warn-once helper triggers exactly once for an uncataloged kind.
+        assert!(warn_once_no_kernel_catalog("cpu_test_warn_once", 2));
+        assert!(!warn_once_no_kernel_catalog("cpu_test_warn_once", 2));
     }
 }

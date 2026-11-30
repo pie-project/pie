@@ -168,3 +168,63 @@ kernel(
         variant(when = {"q_nope.dtype": dtype.bf16}, configure = _mla_decode_bf16),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Score Capture Staging (`score.cu`): cross-TP/PP score row gather & scatter
+# ---------------------------------------------------------------------------
+
+def _cuda_score_gather(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.cu",
+        entry = "pie_score_gather",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("keys_at", offset = False),
+            OUT("staged", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_gather",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(configure = _cuda_score_gather),
+    ],
+)
+
+def _cuda_score_scatter(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.cu",
+        entry = "pie_score_scatter",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("staged", offset = False),
+            OUT("keys_at", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_scatter",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(configure = _cuda_score_scatter),
+    ],
+)

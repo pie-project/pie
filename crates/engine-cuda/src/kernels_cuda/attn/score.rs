@@ -1,3 +1,7 @@
+//! Host-only: attention eviction score capture, page reduction, and
+//! manifest-dispatched `attn.score_gather` / `attn.score_scatter` wrappers over
+//! `kernels/cuda/attn/score.cu`.
+
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::PrefillPlan;
 use crate::kernels_cuda::error::Error;
@@ -213,10 +217,10 @@ pub fn gather(
         return Ok(());
     }
     let context = count(OP, "the load's context", rows.context)?;
+    let fire = crate::plugins::resolve_manifest_fire(OP, lanes, lane_offset, rows.context)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(SCORE, "::pie::attn::score_gather"))
-            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        fire,
         &[
             ArgValue::Ptr(rows.keys),
             ArgValue::Ptr(staged),
@@ -241,10 +245,10 @@ pub fn scatter(
         return Ok(());
     }
     let context = count(OP, "the load's context", rows.context)?;
+    let fire = crate::plugins::resolve_manifest_fire(OP, lanes, lane_offset, rows.context)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(SCORE, "::pie::attn::score_scatter"))
-            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        fire,
         &[
             ArgValue::Ptr(staged),
             ArgValue::Ptr(rows.keys),

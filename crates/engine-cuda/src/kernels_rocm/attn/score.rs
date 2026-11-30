@@ -216,10 +216,10 @@ pub fn gather(
         return Ok(());
     }
     let context = count(OP, "the load's context", rows.context)?;
+    let fire = crate::plugins::resolve_manifest_fire(OP, lanes, lane_offset, rows.context)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::score_gather"))
-            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        fire,
         &[
             ArgValue::Ptr(rows.keys),
             ArgValue::Ptr(staged),
@@ -244,10 +244,10 @@ pub fn scatter(
         return Ok(());
     }
     let context = count(OP, "the load's context", rows.context)?;
+    let fire = crate::plugins::resolve_manifest_fire(OP, lanes, lane_offset, rows.context)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(FILE, "::pie::attn::score_scatter"))
-            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        fire,
         &[
             ArgValue::Ptr(staged),
             ArgValue::Ptr(rows.keys),

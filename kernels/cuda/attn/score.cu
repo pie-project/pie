@@ -192,9 +192,11 @@ __global__ void score_pages(
     }
 }
 
+}
+
 // Packs each capturing lane's key row (`keys_at[lane_offset + blockIdx.x]`)
 // into a contiguous `[lanes, context]` staging buffer for cross-PP P2P send.
-__global__ void score_gather(
+extern "C" __global__ void pie_score_gather(
     const unsigned long long* __restrict__ keys_at,
     float* __restrict__ staged,
     int lane_offset,
@@ -217,7 +219,7 @@ __global__ void score_gather(
 
 // Scatters each capturing lane's received partial key row from the contiguous
 // `[lanes, context]` staging buffer into `keys_at[lane_offset + blockIdx.x]`.
-__global__ void score_scatter(
+extern "C" __global__ void pie_score_scatter(
     const float* __restrict__ staged,
     const unsigned long long* __restrict__ keys_at,
     int lane_offset,
@@ -233,6 +235,4 @@ __global__ void score_scatter(
     for (int i = static_cast<int>(threadIdx.x); i < context; i += static_cast<int>(blockDim.x)) {
         dst[i] = src[i];
     }
-}
-
 }

@@ -2700,13 +2700,89 @@ fn build_call_snapshot_from_run(
     snap
 }
 
-#[cfg(feature = "device")]
 fn join_kernel_source(base_dir: &str, source: &str) -> String {
     if base_dir.is_empty() || source.starts_with('/') || source.contains('/') {
         source.to_owned()
     } else {
         format!("{base_dir}/{source}")
     }
+}
+
+/// Resolves a Tier-1 `PoemConfigure` kernel (`file`, `entry`, `block`) from the
+/// compiled `kernels/{cuda,rocm}/**/*.poem` manifest rather than hardcoding
+/// kernel paths at call sites, memoized by `op`.
+pub(crate) fn resolve_manifest_fire(
+    op: &'static str,
+    lanes: u32,
+    lane_offset: u32,
+    context: u32,
+) -> std::result::Result<crate::kernels_cuda::jit::Fire, crate::kernels_cuda::error::Error> {
+    use crate::kernels_cuda::jit::{Fire, Launch, kernel, refuse};
+    use std::sync::{LazyLock, Mutex};
+
+    type ManifestEntry = (&'static str, &'static str, [u32; 3]);
+    type ManifestCache = HashMap<&'static str, ManifestEntry>;
+    static CACHE: LazyLock<Mutex<ManifestCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    if let Some(&(file, entry, block)) = CACHE
+        .lock()
+        .expect("cuda manifest cache lock poisoned")
+        .get(op)
+    {
+        return Ok(Fire::at(kernel(file, entry)).apply(Launch::grid([lanes, 1, 1], block)));
+    }
+
+    let spec = crate::specs()
+        .iter()
+        .find(|s| s.symbol == op)
+        .ok_or_else(|| {
+            refuse(
+                op,
+                format!(
+                    "manifest entry `{op}` not found for `{}`",
+                    crate::KERNEL_TARGET
+                ),
+            )
+        })?;
+    let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+        return Err(refuse(
+            op,
+            format!("manifest entry `{op}` is not a Tier-1 PoemConfigure kernel"),
+        ));
+    };
+    let mut call = poem::star::pattern::CallSnapshot {
+        symbol: op.to_owned(),
+        bucket_rows: lanes.max(1),
+        ..Default::default()
+    };
+    call.attrs
+        .insert("lane_offset".to_owned(), BoundAttr::U32(lane_offset));
+    call.attrs
+        .insert("context".to_owned(), BoundAttr::U32(context.max(1)));
+    let dev = poem::star::pattern::DevSnapshot {
+        target: crate::KERNEL_TARGET.to_owned(),
+        ..Default::default()
+    };
+    let plan = poem::star::pattern::eval_configure_variants(cfg, &call, &dev)
+        .map_err(|e| refuse(op, format!("manifest configure() failed for `{op}`: {e}")))?
+        .ok_or_else(|| refuse(op, format!("no matching manifest variant for `{op}`")))?;
+    let Some(poem_ir::PassOp::Launch(pass)) = plan.passes.first() else {
+        return Err(refuse(
+            op,
+            format!("manifest plan for `{op}` produced no launch pass"),
+        ));
+    };
+    let full = join_kernel_source(&cfg.base_dir, &pass.source);
+    let prefix = format!("{}/", crate::KERNEL_TARGET);
+    let unit_rel = full.strip_prefix(&prefix).unwrap_or(&full);
+    let file: &'static str = Box::leak(unit_rel.to_owned().into_boxed_str());
+    let entry: &'static str = Box::leak(pass.entry.clone().into_boxed_str());
+    let block = pass.block;
+    CACHE
+        .lock()
+        .expect("cuda manifest cache lock poisoned")
+        .insert(op, (file, entry, block));
+    Ok(Fire::at(kernel(file, entry)).apply(Launch::grid([lanes, 1, 1], block)))
 }
 
 #[cfg(feature = "device")]
@@ -2947,5 +3023,35 @@ fn eval_launch_arg(
             Ok((u64::from(bits), PatchParam::Fixed4(bits.to_le_bytes())))
         }
         LaunchArg::ConstU64(v) => Ok((*v, PatchParam::Fixed8(v.to_le_bytes()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_gather_and_scatter_resolve_via_manifest() {
+        let gather =
+            resolve_manifest_fire("attn.score_gather", 4, 0, 128).expect("attn.score_gather");
+        assert_eq!(gather.kernel.name, "pie_score_gather");
+        assert!(
+            gather.kernel.root.is_some(),
+            "manifest source `{}` must resolve to a carried kernel unit",
+            gather.kernel.file
+        );
+        assert_eq!(gather.launch.grid, [4, 1, 1]);
+        assert_eq!(gather.launch.block, [256, 1, 1]);
+
+        let scatter =
+            resolve_manifest_fire("attn.score_scatter", 8, 2, 256).expect("attn.score_scatter");
+        assert_eq!(scatter.kernel.name, "pie_score_scatter");
+        assert!(
+            scatter.kernel.root.is_some(),
+            "manifest source `{}` must resolve to a carried kernel unit",
+            scatter.kernel.file
+        );
+        assert_eq!(scatter.launch.grid, [8, 1, 1]);
+        assert_eq!(scatter.launch.block, [256, 1, 1]);
     }
 }

@@ -129,13 +129,6 @@ impl Cuda {
         self.shell.as_ref().map(Shell::catalog_digest)
     }
 
-    /// Places this engine at `rank` of an expert-parallel group of `size`,
-    /// before it loads.
-    #[allow(dead_code)]
-    pub(crate) fn set_expert_rank(&mut self, rank: u32, size: u32) {
-        self.expert = World { rank, size };
-    }
-
     #[must_use]
     pub fn shell(&self) -> Option<&Shell> {
         self.shell.as_ref()

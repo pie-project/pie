@@ -473,8 +473,10 @@ impl Forward {
         Self::build(trace, group, None, rank, world, rank, world, plane)
     }
 
-    /// `trace` as one rank inside a `PP x TP x EP` [`MeshComm`] grid, supporting
-    /// simultaneous TP (`CommId(0)`), EP (`CommId(1)`), and PP P2P (`CommId(100+s)`).
+    /// `trace` as one rank inside a `PP x TP x EP` [`MeshComm`] grid. Each
+    /// collective carries an opaque [`poem_ir::CommId`] channel; routing among
+    /// TP, EP, and PP P2P exchanges follows the [`Collective`] variant
+    /// (`is_tp_reduce`, `is_expert_exchange`, `is_p2p`) and `mesh` bindings.
     pub fn with_mesh(
         trace: Trace,
         mesh: MeshComm,
