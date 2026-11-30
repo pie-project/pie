@@ -223,6 +223,13 @@ impl Encode for Sink<'_> {
         self.frame.on_commit(then);
         Ok(())
     }
+
+    fn sync_for_host(&self) -> Result<(), Error> {
+        self.frame.sync_for_host().map_err(|fault| Error::Backend {
+            op: "collective.sync_for_host",
+            detail: fault.to_string(),
+        })
+    }
 }
 
 impl<'a> Sink<'a> {

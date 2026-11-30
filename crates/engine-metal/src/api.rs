@@ -91,6 +91,8 @@ pub struct Metal {
     /// Optional host-bridged `comm` channel configured via `Engine::configure_shard`
     /// for cross-process / heterogeneous PP.
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
+    overlay_root: u32,
 }
 
 impl Metal {
@@ -127,6 +129,7 @@ impl Metal {
             poison: None,
             torn: false,
             host_comm: None,
+            overlay_root: 0,
         }
     }
 
@@ -696,7 +699,11 @@ impl Engine for Metal {
         comm_cfg: &comm::CommConfig,
         auth_token: Option<&str>,
     ) -> EngineResult<()> {
-        let _ = coord;
+        let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        self.overlay_root = overlay_root;
+        if let Some(shell) = self.shell.as_mut() {
+            shell.set_overlay_root(overlay_root);
+        }
         let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
         if !bridge.is_empty() {
             let hc = std::sync::Arc::new(bridge);
@@ -908,6 +915,7 @@ impl Engine for Metal {
         }
 
         told_within(&mut budgets, shell.budget());
+        shell.set_overlay_root(self.overlay_root);
         if let Some(hc) = self.host_comm.as_ref() {
             shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
         }

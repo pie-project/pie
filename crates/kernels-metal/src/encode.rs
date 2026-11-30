@@ -82,6 +82,15 @@ pub trait Encode {
             op: "handoff.on_commit",
         })
     }
+
+    /// Commits work encoded so far and waits for GPU completion so unified-memory
+    /// host/SHM collectives see coherent bytes before continuing in a fresh command
+    /// buffer.
+    fn sync_for_host(&self) -> Result<(), Error> {
+        Err(Error::Unsupported {
+            op: "collective.sync_for_host",
+        })
+    }
 }
 
 pub type Ctx<'a> = dyn Encode + 'a;

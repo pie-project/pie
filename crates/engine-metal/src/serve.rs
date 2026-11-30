@@ -427,6 +427,10 @@ pub struct Shell {
     written: engine::extent::Written,
     /// Optional host-bridged `comm` channel for cross-process / heterogeneous PP.
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
+    overlay_root: u32,
+    /// Monotonic `MTLSharedEvent` ordering collective staging blits against compute.
+    comm_event: Option<crate::device::ctx::CommSharedEvent>,
     /// Reusable shared staging buffer for `Collective::Recv` blits into the arena
     /// (`None` on `P=1` loads so zero extra bytes are allocated).
     comm_recv_staging: std::cell::RefCell<Option<Buffer>>,
@@ -2016,6 +2020,8 @@ impl PreparedLoad<'_> {
             },
             written: engine::extent::Written::default(),
             host_comm: None,
+            overlay_root: 0,
+            comm_event: None,
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             pre_resolved_prologues: false,
@@ -2040,7 +2046,15 @@ impl Shell {
 
     /// Attaches a host-bridged `comm` channel for cross-process / heterogeneous PP.
     pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        if host_comm.is_some() && self.comm_event.is_none() {
+            self.comm_event = self.device.new_comm_shared_event();
+        }
         self.host_comm = host_comm;
+    }
+
+    /// Sets the `ControlPlan::Overlay` root rank (last PP stage's `tp_rank == 0`).
+    pub fn set_overlay_root(&mut self, root: u32) {
+        self.overlay_root = root;
     }
 
     /// True when this shell has a live host-bridged `comm` channel attached.

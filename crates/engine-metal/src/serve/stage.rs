@@ -15,10 +15,15 @@ pub(super) enum Form {
     DryAlone,
 }
 
+enum HostP2pTarget {
+    Handle(u32),
+    Direct(crate::device::alloc::Slab, u64),
+}
+
 struct HostP2pSlot {
     comm: poem_ir::CommId,
     tag: u32,
-    buf: u32,
+    target: HostP2pTarget,
     nbytes: usize,
     width: u32,
     dtype: Dtype,
@@ -2327,13 +2332,11 @@ impl Shell {
                 }) if !want_recv => (*x, *comm, *tag),
                 _ => continue,
             };
-            if matches!(
+            let is_capturing = matches!(
                 self.trace.values.get(val_id.0 as usize).map(|d| &d.ty),
                 Some(poem_ir::Ty::Tensor { shape, .. })
                     if shape.first() == Some(&poem_ir::Dim::Capturing)
-            ) {
-                continue;
-            }
+            );
             let active = self
                 .compiled
                 .classes
@@ -2346,6 +2349,28 @@ impl Shell {
                         .any(|c| mask.contains(c as usize))
                 });
             if !active {
+                continue;
+            }
+            if is_capturing {
+                let Some(layout) = self.capture.as_ref() else {
+                    continue;
+                };
+                if self.last_capture.0.is_empty() || layout.keys == 0 {
+                    continue;
+                }
+                let row_bytes = (layout.keys as usize).saturating_mul(4);
+                for (row_idx, &(_lane, instance)) in self.last_capture.0.iter().enumerate() {
+                    if let Some((buf, off)) = self.programs.capture_row(instance)? {
+                        out.push(HostP2pSlot {
+                            comm,
+                            tag: tag.wrapping_add(row_idx as u32),
+                            target: HostP2pTarget::Direct(buf.slab().clone(), off),
+                            nbytes: row_bytes,
+                            width: layout.keys,
+                            dtype: Dtype::F32,
+                        });
+                    }
+                }
                 continue;
             }
             let Some(slot) = p.slots.0.get(val_id.0 as usize).copied().flatten() else {
@@ -2364,7 +2389,7 @@ impl Shell {
             out.push(HostP2pSlot {
                 comm,
                 tag,
-                buf: slot.buf,
+                target: HostP2pTarget::Handle(slot.buf),
                 nbytes,
                 width: slot.width,
                 dtype: slot.dtype,
@@ -2373,13 +2398,48 @@ impl Shell {
         Ok(out)
     }
 
-    /// Executes incoming host-bridged `Collective::Recv` transfers and blits them
-    /// into the fire's activation arena at the start of `frame`.
+    /// Executes incoming host-bridged `Collective::Recv` and `ControlPlan::Overlay`
+    /// transfers and blits them into the fire's activation/token buffers at the
+    /// start of `frame`.
     pub(super) fn encode_host_comm_pre(&self, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
         let Some(hc) = self.host_comm.as_deref() else {
             return Ok(());
         };
-        let mut recvs: Vec<(u32, Vec<u8>)> = Vec::new();
+        // ControlPlan::Overlay feedback: broadcast token_seat from overlay_root
+        // over unified memory when an OverlayFeedback channel is configured.
+        if let Some(ov_ch) = hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback) {
+            let live_rows: usize = p
+                .lanes
+                .iter()
+                .map(|seated| seated.lane.tokens.len())
+                .sum();
+            let ov_bytes = live_rows.saturating_mul(4);
+            if ov_bytes > 0 {
+                let (tok_buf, tok_off) = self.inputs[self.arena.current()][p.arm].tokens_seat();
+                let mut raw = if ov_ch.local_rank == self.overlay_root {
+                    tok_buf.as_slice(tok_off, ov_bytes)?.to_vec()
+                } else {
+                    vec![0u8; ov_bytes]
+                };
+                hc.broadcast_bytes(ov_ch.id, self.overlay_root, &mut raw)
+                    .map_err(|e| Fault::Device {
+                        call: "overlay.broadcast",
+                        why: e.to_string(),
+                    })?;
+                if ov_ch.local_rank != self.overlay_root {
+                    self.ensure_comm_staging(&self.comm_recv_staging, ov_bytes as u64)?;
+                    let mut staging_guard = self.comm_recv_staging.borrow_mut();
+                    let staging = staging_guard
+                        .as_mut()
+                        .expect("ensure_comm_staging allocated buffer");
+                    staging.write(0, &raw)?;
+                    frame.copy(staging.slab(), 0, tok_buf.slab(), tok_off, ov_bytes as u64)?;
+                    #[cfg(target_vendor = "apple")]
+                    frame.next_pass()?;
+                }
+            }
+        }
+        let mut recvs: Vec<(HostP2pTarget, Vec<u8>)> = Vec::new();
         let mut total_bytes: u64 = 0;
         for s in self.collect_host_p2p(p, true)? {
             let raw = hc
@@ -2403,10 +2463,13 @@ impl Shell {
                 });
             }
             total_bytes = total_bytes.saturating_add(raw.len() as u64);
-            recvs.push((s.buf, raw));
+            recvs.push((s.target, raw));
         }
         if recvs.is_empty() {
             return Ok(());
+        }
+        if let Some(ev) = self.comm_event.as_ref() {
+            frame.wait_comm_event(ev)?;
         }
         self.ensure_comm_staging(&self.comm_recv_staging, total_bytes)?;
         let mut staging_guard = self.comm_recv_staging.borrow_mut();
@@ -2414,18 +2477,25 @@ impl Shell {
             .as_mut()
             .expect("ensure_comm_staging allocated buffer");
         let mut off: u64 = 0;
-        for (handle, raw) in &recvs {
+        for (target, raw) in &recvs {
             staging.write(off, raw)?;
-            let binding = self.handles.get(*handle).ok_or_else(|| Fault::Unbound {
-                what: format!("unbound tensor handle {handle} for Collective::Recv"),
-            })?;
-            frame.copy(
-                staging.slab(),
-                off,
-                binding.slab(),
-                binding.offset(),
-                raw.len() as u64,
-            )?;
+            match target {
+                HostP2pTarget::Handle(handle) => {
+                    let binding = self.handles.get(*handle).ok_or_else(|| Fault::Unbound {
+                        what: format!("unbound tensor handle {handle} for Collective::Recv"),
+                    })?;
+                    frame.copy(
+                        staging.slab(),
+                        off,
+                        binding.slab(),
+                        binding.offset(),
+                        raw.len() as u64,
+                    )?;
+                }
+                HostP2pTarget::Direct(slab, dst_off) => {
+                    frame.copy(staging.slab(), off, slab, *dst_off, raw.len() as u64)?;
+                }
+            }
             off = off.saturating_add(raw.len() as u64);
         }
         #[cfg(target_vendor = "apple")]
@@ -2433,9 +2503,9 @@ impl Shell {
         Ok(())
     }
 
-    /// Encodes blits from active `Collective::Send` arena slots into the shared
-    /// send staging buffer at the end of `frame`, returning `(comm, tag, offset, len)`
-    /// descriptors to flush once `frame` lands.
+    /// Encodes blits from active `Collective::Send` arena/capture slots into
+    /// the shared send staging buffer at the end of `frame`, signaling
+    /// `comm_event` (`MTLSharedEvent`) upon completion.
     pub(super) fn encode_host_comm_post(
         &self,
         frame: &mut Frame,
@@ -2457,24 +2527,34 @@ impl Shell {
         let mut out = Vec::with_capacity(sends.len());
         let mut off: u64 = 0;
         for s in sends {
-            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
-                what: format!("unbound tensor handle {} for Collective::Send", s.buf),
-            })?;
-            frame.copy(
-                binding.slab(),
-                binding.offset(),
-                staging.slab(),
-                off,
-                s.nbytes as u64,
-            )?;
+            match s.target {
+                HostP2pTarget::Handle(handle) => {
+                    let binding = self.handles.get(handle).ok_or_else(|| Fault::Unbound {
+                        what: format!("unbound tensor handle {handle} for Collective::Send"),
+                    })?;
+                    frame.copy(
+                        binding.slab(),
+                        binding.offset(),
+                        staging.slab(),
+                        off,
+                        s.nbytes as u64,
+                    )?;
+                }
+                HostP2pTarget::Direct(slab, src_off) => {
+                    frame.copy(&slab, src_off, staging.slab(), off, s.nbytes as u64)?;
+                }
+            }
             out.push((s.comm, s.tag, off, s.nbytes));
             off = off.saturating_add(s.nbytes as u64);
+        }
+        if let Some(ev) = self.comm_event.as_ref() {
+            frame.signal_comm_event(ev);
         }
         Ok(out)
     }
 
-    /// Reads landed `Collective::Send` slices from the shared send staging buffer
-    /// and transmits them over `HostBridge`.
+    /// Borrows landed `Collective::Send` slices zero-copy from the unified-memory
+    /// send staging buffer (`StorageModeShared`) and transmits them over `HostBridge`.
     pub(super) fn flush_host_comm_post(
         &self,
         sends: &[(poem_ir::CommId, u32, u64, usize)],
@@ -2487,9 +2567,8 @@ impl Shell {
             what: "missing comm send staging buffer".to_string(),
         })?;
         for &(comm, tag, off, nbytes) in sends {
-            let mut raw = vec![0u8; nbytes];
-            staging.read(off, &mut raw)?;
-            hc.send_bytes(comm, tag, &raw).map_err(|e| Fault::Device {
+            let raw = staging.as_slice(off, nbytes)?;
+            hc.send_bytes(comm, tag, raw).map_err(|e| Fault::Device {
                 call: "collective.send",
                 why: e.to_string(),
             })?;
@@ -2612,7 +2691,7 @@ impl Shell {
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
-            .with_host_comm(self.host_comm.is_some())
+            .with_host_comm(self.host_comm.clone())
             .with_regions(self.compiled.template());
             walk(
                 &self.trace,

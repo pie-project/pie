@@ -16,6 +16,7 @@ pub(crate) mod beam;
 pub mod boot;
 pub mod chip;
 pub mod chunks;
+pub mod comm_shm;
 pub mod device;
 pub mod diag;
 mod dispatch;

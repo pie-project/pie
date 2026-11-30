@@ -121,6 +121,55 @@ impl Handles {
         }
     }
 
+    /// Writes `bytes` directly into a host-visible (`StorageModeShared`) bound
+    /// handle at its bound offset. Used by host-mediated Metal collectives.
+    pub fn write(&self, handle: u32, bytes: &[u8]) -> Result<()> {
+        let binding = self.get(handle).ok_or_else(|| Fault::Unbound {
+            what: format!("handle {handle}, which no row answers"),
+        })?;
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (binding, bytes);
+            Err(Fault::Unbound {
+                what: "a buffer write on a platform with no Metal buffers".to_string(),
+            })
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::{MTLBuffer as _, MTLResource as _, MTLStorageMode};
+            if binding.slab().storageMode() == MTLStorageMode::Private {
+                return Err(Fault::Unbound {
+                    what: format!("host bytes of handle {handle}, a private buffer"),
+                });
+            }
+            let len = bytes.len() as u64;
+            let have = binding.slab().length() as u64;
+            if binding.offset().saturating_add(len) > have {
+                return Err(Fault::Ceiling {
+                    what: "bytes written to one handle",
+                    need: binding.offset().saturating_add(len),
+                    have,
+                });
+            }
+            if !bytes.is_empty() {
+                // SAFETY: shared-storage buffer contents are host-addressable and
+                // `[offset, offset + len)` was bounds-checked above.
+                unsafe {
+                    let base = binding.slab().contents().as_ptr().cast::<u8>();
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        base.add(
+                            usize::try_from(binding.offset())
+                                .expect("an offset inside a live mapping"),
+                        ),
+                        bytes.len(),
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
     pub fn cut(&self, handle: u32, skip: u64, len: u64) -> Result<u32> {
         let (slab, offset) = {
             let rows = self.rows.borrow();

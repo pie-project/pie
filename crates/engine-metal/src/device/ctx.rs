@@ -820,6 +820,107 @@ impl Frame {
         Ok(())
     }
 
+    /// Commits work encoded so far in this frame and waits for GPU completion,
+    /// opening a fresh command buffer for subsequent ops. Used by mid-graph
+    /// unified-memory collectives (`AllReduce`/`AllGather`/`ReduceScatter`).
+    pub(crate) fn sync_for_host(&self) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if !self.flush()? {
+                return Err(Fault::Device {
+                    call: "sync_for_host",
+                    why: "cannot flush frame while a blit pass is open".to_string(),
+                });
+            }
+            if let Some(buffer) = self.flushed.borrow().last().cloned() {
+                buffer.waitUntilCompleted();
+            }
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Err(Fault::Deviceless)
+        }
+    }
+
+    /// Closes any open blit/compute pass and encodes a GPU-side
+    /// `MTLSharedEvent` signal on the current command buffer (e.g., right after
+    /// `Collective::Send` blit copies into unified staging), advancing `ev`.
+    pub(crate) fn signal_comm_event(&mut self, ev: &CommSharedEvent) {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.end_pass();
+            let next = ev.value.get() + 1;
+            ev.value.set(next);
+            self.buffer
+                .get_mut()
+                .encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.event), next);
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = ev;
+        }
+    }
+
+    /// Closes any open blit/compute pass and encodes a GPU-side
+    /// `MTLSharedEvent` wait for the latest signaled value on `ev` before
+    /// reopening a compute pass.
+    pub(crate) fn wait_comm_event(&mut self, ev: &CommSharedEvent) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let val = ev.value.get();
+            if val > 0 {
+                self.end_pass();
+                self.buffer
+                    .get_mut()
+                    .encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.event), val);
+                self.next_pass()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = ev;
+            Ok(())
+        }
+    }
+}
+
+/// Monotonic `MTLSharedEvent` pair for ordering collective staging blits against
+/// GPU compute passes and host/RDMA transport completion without stalling the
+/// entire command queue.
+pub(crate) struct CommSharedEvent {
+    #[cfg(target_vendor = "apple")]
+    event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    #[cfg(target_vendor = "apple")]
+    value: std::cell::Cell<u64>,
+}
+
+// SAFETY: `MTLSharedEvent` is thread-safe for retain/release and command-buffer
+// encoding; `Shell` moves across threads only at construction/ownership transfer.
+unsafe impl Send for CommSharedEvent {}
+
+impl Context {
+    /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
+    /// Apple Silicon (`None` off-Apple).
+    pub(crate) fn new_comm_shared_event(&self) -> Option<CommSharedEvent> {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLDevice as _;
+            self.device().newSharedEvent().map(|event| CommSharedEvent {
+                event,
+                value: std::cell::Cell::new(0),
+            })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            None
+        }
+    }
+}
+
+impl Frame {
+
     /// `len` bytes of `slab` from `at` set to `value`, in a blit pass
     /// (test builds: the guest scratch's poison).
     #[cfg(feature = "test-slot-fill")]

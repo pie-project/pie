@@ -223,7 +223,7 @@ pub struct Run<'c> {
     dry: bool,
     /// True when host-bridged `comm` handles `Collective::Send`/`Recv` outside
     /// the compute command buffer (pre-blit before forward, post-blit after).
-    host_comm: bool,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
 
     /// The chip profile and model facts this load's kernels run under.
     tuning: &'c kernels_metal::Tuning,
@@ -401,7 +401,7 @@ impl<'c> Run<'c> {
             scratch,
             ane: None,
             dry: false,
-            host_comm: false,
+            host_comm: None,
             tuning,
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
@@ -419,17 +419,23 @@ impl<'c> Run<'c> {
         self.dry
     }
 
-    /// Marks whether host-bridged `comm` services PP `Send`/`Recv` around this walk.
+    /// Attaches the host-bridged `comm` handle servicing collectives around this walk.
     #[must_use]
-    pub(crate) fn with_host_comm(mut self, active: bool) -> Self {
-        self.host_comm = active;
+    pub(crate) fn with_host_comm(mut self, hc: Option<std::sync::Arc<comm::HostBridge>>) -> Self {
+        self.host_comm = hc;
         self
     }
 
-    /// Whether host-bridged `comm` services PP `Send`/`Recv` around this walk.
+    /// Whether host-bridged `comm` services collectives around this walk.
     #[must_use]
     pub(crate) fn host_comm_active(&self) -> bool {
-        self.host_comm
+        self.host_comm.is_some()
+    }
+
+    /// Returns the attached host-bridged `comm` handle, if any.
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> Option<&comm::HostBridge> {
+        self.host_comm.as_deref()
     }
 
     /// The single node that reads `value`, if exactly one does.
