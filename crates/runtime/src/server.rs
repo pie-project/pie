@@ -324,6 +324,14 @@ impl Session {
     }
 }
 
+/// Whether a session's outbox is gone because the session was closed
+/// ([`close_session`], its cleanup, a boot's reset): every close takes the
+/// outbox out of [`SESSION_OUTBOX`], so a closed sink whose outbox is still
+/// filed there is not a close but a fault.
+fn sink_closed_by_a_close(client_id: ClientId) -> bool {
+    !SESSION_OUTBOX.contains_key(&client_id)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.cleanup();
@@ -421,7 +429,16 @@ impl Session {
 
     async fn send(&self, msg: WireServerMessage) {
         if self.out_tx.send(msg).await.is_err() {
-            tracing::error!("inproc session sink closed for client {}", self.id);
+            if sink_closed_by_a_close(self.id) {
+                // The client went (a disconnect, a cancel, a drain): what
+                // its session still had to say has no one to hear it.
+                tracing::debug!("inproc session sink closed for client {}", self.id);
+            } else {
+                tracing::error!(
+                    "inproc session sink closed for client {} while the session is open",
+                    self.id
+                );
+            }
         }
     }
 
@@ -635,6 +652,22 @@ mod tests {
             .unwrap();
         std::mem::forget(lease);
         (session, rx)
+    }
+
+    /// A sink closed by a session's close is a client that went, not a fault;
+    /// one whose outbox is still filed closed under an open session.
+    #[test]
+    fn a_closed_session_s_sink_is_a_departure_and_an_open_one_s_a_fault() {
+        const OPEN: ClientId = 4_000_000_001;
+        const CLOSED: ClientId = 4_000_000_002;
+        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
+        SESSION_OUTBOX.insert(OPEN, Arc::new(TokioMutex::new(rx)));
+        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
+        SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
+        close_session(CLOSED);
+        assert!(sink_closed_by_a_close(CLOSED), "a closed session's sink is a departure");
+        assert!(!sink_closed_by_a_close(OPEN), "an open session's sink closing is a fault");
+        SESSION_OUTBOX.remove(&OPEN);
     }
 
     #[tokio::test(flavor = "current_thread")]
