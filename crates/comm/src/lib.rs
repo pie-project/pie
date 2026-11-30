@@ -12,6 +12,8 @@ pub mod gpu;
 pub mod handshake;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod metal_tp;
 pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,6 +101,11 @@ pub enum CommTransportKind {
     /// Same-node Vulkan external-memory/semaphore FD IPC (`VK_KHR_external_memory_fd` +
     /// `VK_KHR_external_semaphore_fd` over UDS `SCM_RIGHTS`) for D2D collectives/P2P.
     VkIpc,
+    /// Same-node Apple Silicon Metal collective: one POSIX shared-memory slab
+    /// every rank's GPU maps, ordered by `MTLSharedEvent`s
+    /// (`engine_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
+    /// channel's UDS coordinator.
+    MetalShm,
     /// NIXL RDMA / GPUDirect P2P transfer.
     Nixl,
     /// TCP / QUIC socket fallback for cross-node or heterogeneous PP edges.

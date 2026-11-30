@@ -948,6 +948,33 @@ fn cap_loopback_vram(
     }
 }
 
+/// The per-rank device budget loopback ranks take when none is stated.
+/// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
+/// ranks share one unified pool, so each takes its share of the capacity the
+/// device states.
+fn loopback_rank_default_budget(platform: poem_ir::Platform, local_ranks: u32, unified: Option<u64>) -> u64 {
+    const DISCRETE_SHARE: u64 = 8u64 << 30;
+    match (platform, unified) {
+        (poem_ir::Platform::Metal, Some(capacity)) if capacity > 0 => capacity / u64::from(local_ranks.max(1)),
+        _ => DISCRETE_SHARE,
+    }
+}
+
+/// The unified memory the GPU states it can hold: the operator's wired
+/// limit if set, else Metal's recommended working set. `None` off Metal.
+fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
+    if platform != poem_ir::Platform::Metal {
+        return None;
+    }
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    {
+        let ctx = engine_metal::device::Context::bind().ok()?;
+        Some(engine_metal::device::ctx::wired_limit().unwrap_or_else(|| ctx.recommended_working_set()))
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
+    None
+}
+
 #[cfg(feature = "net")]
 fn peer_endpoint(rank: u32, address: &str) -> comm::PeerEndpoint {
     comm::PeerEndpoint {
@@ -1087,7 +1114,7 @@ fn open_gpu_endpoints(
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     auth_token: Option<&String>,
-    cuda_only_local: bool,
+    tp_local: bool,
     remote_fallback_budgets: impl Fn() -> engine::Budgets,
 ) -> Result<OpenedEndpoints> {
     use shard::remote::RemoteConnectConfig;
@@ -1110,22 +1137,11 @@ fn open_gpu_endpoints(
                 overrides,
                 None,
             )?;
-            let allowed = if cuda_only_local {
-                platform == poem_ir::Platform::Cuda
-            } else {
-                matches!(
-                    platform,
-                    poem_ir::Platform::Cuda
-                        | poem_ir::Platform::Metal
-                        | poem_ir::Platform::Vulkan
-                        | poem_ir::Platform::Wgpu
-                )
-            };
-            if !allowed {
+            if !local_gpu_rank_allowed(platform, tp_local) {
                 anyhow::bail!(
                     "{flag} local GPU stage requires {}",
-                    if cuda_only_local {
-                        "cuda"
+                    if tp_local {
+                        "cuda or metal"
                     } else {
                         "cuda, metal, vulkan, or wgpu"
                     }
@@ -1154,6 +1170,49 @@ fn open_gpu_endpoints(
         }
     }
     Ok(OpenedEndpoints { shards, kinds, budgets })
+}
+
+/// Whether a local engine on `platform` may serve a stage of a GPU group:
+/// a tensor-parallel rank (`tp_local`) needs a backend with a TP collective
+/// (cuda, metal); a pipeline stage takes any GPU backend.
+#[cfg(feature = "net")]
+fn local_gpu_rank_allowed(platform: poem_ir::Platform, tp_local: bool) -> bool {
+    use poem_ir::Platform;
+    if tp_local {
+        matches!(platform, Platform::Cuda | Platform::Metal)
+    } else {
+        matches!(
+            platform,
+            Platform::Cuda | Platform::Metal | Platform::Vulkan | Platform::Wgpu
+        )
+    }
+}
+
+/// The one platform a tensor-parallel group's ranks share: its ranks walk
+/// one sharded trace and reduce over one collective, so a group whose ranks
+/// state different backends is refused by name.
+#[cfg(feature = "net")]
+fn tp_group_platform(kinds: &[String]) -> Result<poem_ir::Platform> {
+    let first = kinds.first().map(String::as_str).unwrap_or("cuda");
+    if let Some(other) = kinds.iter().find(|k| k.as_str() != first) {
+        anyhow::bail!("--tp-shards ranks must share one backend: {first} and {other}");
+    }
+    match first {
+        "cuda" => Ok(poem_ir::Platform::Cuda),
+        "metal" => Ok(poem_ir::Platform::Metal),
+        other => {
+            anyhow::bail!("--tp-shards rank backend {other} has no tensor-parallel collective")
+        }
+    }
+}
+
+/// Same-node Metal TP: every rank metal, one process each, on the UDS
+/// coordinator (`Shm`), so one shared-memory slab serves the group's
+/// collectives on the GPU ([`CommTransportKind::MetalShm`]).
+#[cfg(feature = "net")]
+fn same_node_metal_shm(endpoints: &[String], transport: comm::CommTransportKind, kinds: &[String]) -> bool {
+    let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
+    transport == comm::CommTransportKind::Shm && distinct_procs && kinds.iter().all(|k| k == "metal")
 }
 
 #[cfg(feature = "net")]
@@ -1746,7 +1805,6 @@ pub(crate) fn create_gpu_tp_shard_group(
     let (_has_remote, auth_token) =
         load_optional_auth_token(tp_shards, "--tp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(tp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, 8u64 << 30);
 
     let (tp_coord, tp_transport, tp_addr_str) = if tp_uses_uds_shm(all_loopback) {
         #[cfg(unix)]
@@ -1811,8 +1869,14 @@ pub(crate) fn create_gpu_tp_shard_group(
         engine::Budgets::default,
     )?;
 
+    let platform = tp_group_platform(&rank_kinds)?;
+    let default_cap = loopback_rank_default_budget(platform, tp, unified_device_capacity(platform));
+    cap_loopback_vram(&mut residency, all_loopback, tp, max_context, default_cap);
     let mut stage_res = residency;
     stage_res.disk_kv_budget = Some(0);
+    if platform == poem_ir::Platform::Metal {
+        stage_res.host_kv_budget = None;
+    }
     let mut tp_overrides = overrides.clone();
     tp_overrides.tp = Some(tp);
     let base_req = load_request(
@@ -1820,7 +1884,7 @@ pub(crate) fn create_gpu_tp_shard_group(
         cache_dir,
         rank_budgets[0].clone(),
         stage_res,
-        poem_ir::Platform::Cuda,
+        platform,
         frames_in_flight,
         &tp_overrides,
     )?;
@@ -1832,12 +1896,21 @@ pub(crate) fn create_gpu_tp_shard_group(
     let auth = comm_auth(auth_token.as_ref());
     let effective_tp_transport = if same_node_cuda_ipc(tp_shards, all_loopback, &rank_kinds) {
         CommTransportKind::CudaIpc
+    } else if same_node_metal_shm(tp_shards, tp_transport, &rank_kinds) {
+        CommTransportKind::MetalShm
     } else {
         tp_transport
     };
+    // A GPU collective takes the TP channel; host overlay feedback rides its
+    // own channel: CUDA IPC's in its slab, Metal's over the host bridge.
+    let overlay_transport = match effective_tp_transport {
+        CommTransportKind::CudaIpc => Some(CommTransportKind::CudaIpc),
+        CommTransportKind::MetalShm => Some(CommTransportKind::Tcp),
+        _ => None,
+    };
 
     let mut tp_coords = vec![tp_coord];
-    let tp_overlay_addr = if effective_tp_transport == CommTransportKind::CudaIpc {
+    let tp_overlay_addr = if overlay_transport.is_some() {
         let (ov_coord, addr) = bind_tcp_coord(None, None, 0, CommId(200), tp, auth_token.as_ref(), "GPU TP overlay")?;
         tp_coords.push(ov_coord);
         Some(addr)
@@ -1858,13 +1931,13 @@ pub(crate) fn create_gpu_tp_shard_group(
             peers: all_other_peers(tp, t, &tp_addr_str),
             auth: auth.clone(),
         });
-        if let Some(ov_addr) = &tp_overlay_addr {
+        if let (Some(ov_addr), Some(ov_transport)) = (&tp_overlay_addr, overlay_transport) {
             push_overlay_channel(
                 &mut comm_cfg.channels,
                 tp,
                 t,
                 all_other_peers(tp, t, ov_addr),
-                CommTransportKind::CudaIpc,
+                ov_transport,
                 &auth,
             );
         }
@@ -2149,6 +2222,41 @@ mod topology_tests {
         assert!(err.contains("must be > 0"), "got: {err}");
     }
 
+    /// A Metal rank serves a tensor-parallel group (`--tp-shards local,...`),
+    /// once refused as "requires cuda"; a backend with no TP collective, and a
+    /// group mixing backends, stay refused by name.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_metal_rank_serves_a_tensor_parallel_group() {
+        use poem_ir::Platform;
+        assert!(local_gpu_rank_allowed(Platform::Metal, true));
+        assert!(local_gpu_rank_allowed(Platform::Cuda, true));
+        assert!(!local_gpu_rank_allowed(Platform::Vulkan, true));
+        assert!(local_gpu_rank_allowed(Platform::Vulkan, false));
+
+        let kinds = |ks: &[&str]| ks.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let platform = |ks: &[&str]| tp_group_platform(&kinds(ks));
+        assert_eq!(platform(&["metal", "metal"]).unwrap(), Platform::Metal);
+        assert_eq!(platform(&["cuda", "cuda"]).unwrap(), Platform::Cuda);
+        let mixed = platform(&["metal", "cuda"]).unwrap_err().to_string();
+        assert!(mixed.contains("share one backend"), "{mixed}");
+        assert!(platform(&["vulkan", "vulkan"]).is_err());
+    }
+
+    /// Metal ranks on one host take the GPU collective (`MetalShm`) on the UDS
+    /// coordinator; across hosts, or with a rank of another backend, they don't.
+    #[cfg(feature = "net")]
+    #[test]
+    fn same_node_metal_ranks_take_the_metal_shm_collective() {
+        use comm::CommTransportKind::{Shm, Tcp};
+        let eps = |e: &[&str]| e.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let local = eps(&["local", "127.0.0.1:9100"]);
+        assert!(same_node_metal_shm(&local, Shm, &eps(&["metal", "metal"])));
+        assert!(!same_node_metal_shm(&local, Tcp, &eps(&["metal", "metal"])));
+        assert!(!same_node_metal_shm(&local, Shm, &eps(&["metal", "cuda"])));
+        assert!(!same_node_metal_shm(&eps(&["local", "local"]), Shm, &eps(&["metal", "metal"])));
+    }
+
     #[test]
     fn cross_host_tp_shards_do_not_use_local_uds_shm() {
         let local = vec!["local".to_string(), "127.0.0.1:9100".to_string()];
@@ -2157,6 +2265,29 @@ mod topology_tests {
         assert!(!all_loopback_endpoints(&remote));
         assert!(!tp_uses_uds_shm(all_loopback_endpoints(&remote)));
         assert_eq!(tp_uses_uds_shm(all_loopback_endpoints(&local)), cfg!(unix));
+    }
+
+    /// Metal loopback ranks with no stated budget split the device's unified
+    /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
+    /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
+    #[test]
+    fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
+        use poem_ir::Platform::{Cuda, Metal};
+        let gib = 1u64 << 30;
+        assert_eq!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)), 24 * gib);
+        assert!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)) > 8_900_000_000);
+        assert_eq!(loopback_rank_default_budget(Cuda, 2, Some(48 * gib)), 8 * gib);
+        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), 8 * gib);
+        assert_eq!(loopback_rank_default_budget(Metal, 2, None), 8 * gib);
+
+        // An explicit --budget-device stands.
+        let mut explicit = engine::Residency::default();
+        explicit.device.budget = Some(10 * gib);
+        cap_loopback_vram(&mut explicit, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        assert_eq!(explicit.device.budget, Some(10 * gib));
+        let mut unstated = engine::Residency::default();
+        cap_loopback_vram(&mut unstated, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        assert_eq!(unstated.device.budget, Some(24 * gib));
     }
 
     #[test]

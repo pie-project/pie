@@ -68,3 +68,30 @@ template <typename T, bool ZERO_OOB>
       uint2);
 
 instantiate_embed_dense(bfloat16, bfloat)
+
+// A tensor-parallel rank's band of a vocab-split table: this rank holds rows
+// `[offset, offset + local)` of the vocabulary. A token in the band lands its
+// row; any other lands zeros, which the following all-reduce sums over the
+// ranks into the whole embedding.
+template <typename T>
+[[kernel]] void embed_vocab_shard(
+    const device int* ids       [[buffer(0)]],
+    const device T* table       [[buffer(1)]],
+    device T* y                 [[buffer(2)]],
+    const constant int& hidden  [[buffer(3)]],
+    const constant int& local   [[buffer(4)]],
+    const constant int& offset  [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]) {
+  const int c = int(tid.x);
+  if (c >= hidden) {
+    return;
+  }
+  const size_t n = size_t(tid.y);
+  const int row = ids[n] - offset;
+  const size_t at = n * size_t(hidden) + size_t(c);
+  y[at] = (row >= 0 && row < local) ? table[size_t(row) * size_t(hidden) + size_t(c)] : T(0);
+}
+
+template [[host_name("embed_vocab_shard_bfloat16")]] [[kernel]] void embed_vocab_shard<bfloat>(
+    const device int*, const device bfloat*, device bfloat*, const constant int&,
+    const constant int&, const constant int&, uint2);

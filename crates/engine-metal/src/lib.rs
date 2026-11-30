@@ -40,6 +40,7 @@ mod scratch;
 pub mod serve;
 pub mod settle;
 pub mod store;
+pub mod tp;
 pub mod stored;
 pub mod top;
 pub mod tune;

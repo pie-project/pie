@@ -440,6 +440,12 @@ pub struct Shell {
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
+    /// The tensor-parallel group this rank's collectives exchange through.
+    #[cfg(target_vendor = "apple")]
+    tp: Option<crate::tp::TpGroup>,
+    /// This shard's tensor-parallel rank: where its band of a vocab-split
+    /// table starts.
+    tp_rank: u32,
 }
 
 /// The longest a load waits for the Neural Engine's programs.
@@ -2033,6 +2039,9 @@ impl PreparedLoad<'_> {
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             pre_resolved_prologues: false,
+            #[cfg(target_vendor = "apple")]
+            tp: None,
+            tp_rank: 0,
         };
         shell.settle_ane()?;
         if let Some(&(tokens, bytes)) = shell.arena.rs_rooms().last() {
@@ -2050,6 +2059,24 @@ impl Shell {
     /// Sets whether the next `enqueue` copies readout rows back to host memory.
     pub fn set_rows_wanted(&mut self, wanted: bool) {
         self.rows_wanted = wanted;
+    }
+
+    /// Opens this rank's tensor-parallel group from `spec`; its slots, where
+    /// `spec` leaves them zero, are [`crate::tp::SLOT_BYTES`] on every rank
+    /// (a wider operand goes in row chunks), so no rank's own sizing parts
+    /// it from its peers.
+    #[cfg(target_vendor = "apple")]
+    pub fn attach_tp(&mut self, mut spec: crate::tp::GroupSpec) -> Result<()> {
+        if spec.slot_bytes == 0 {
+            spec.slot_bytes = crate::tp::SLOT_BYTES;
+        }
+        self.tp = Some(crate::tp::TpGroup::open(&self.device, &spec)?);
+        Ok(())
+    }
+
+    /// This shard's tensor-parallel rank (see `tp_rank`).
+    pub fn set_tp_rank(&mut self, rank: u32) {
+        self.tp_rank = rank;
     }
 
     /// Attaches a host-bridged `comm` channel for cross-process / heterogeneous PP.
@@ -3298,8 +3325,14 @@ impl engine::frame::Shell for Shell {
             self.own_arm = (self.own_arm + 1) % self.own_arms;
         }
         let post_sends = self.encode_host_comm_post(&mut frame, &prepared)?;
+        #[cfg(target_vendor = "apple")]
+        let tp_probe = self.tp.as_ref().map(crate::tp::TpGroup::probe);
         let pending = frame.commit_async(Some(Box::new(move |refused: Option<String>| {
             counts.leave();
+            // A step that ran past a poisoned TP group read slots no peer
+            // wrote: refused, with why.
+            #[cfg(target_vendor = "apple")]
+            let refused = refused.or_else(|| tp_probe.as_ref().and_then(crate::tp::PoisonProbe::poisoned));
             if let Some((tell, checks)) = in_handler.as_ref() {
                 // Each pass's verdict, told where a pass staged after it reads
                 // it (a failed frame commits none of them).
