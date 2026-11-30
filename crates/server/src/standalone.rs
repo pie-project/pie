@@ -141,6 +141,10 @@ impl StandaloneHandle {
         self.worker.summary()
     }
 
+    pub async fn drain(&self, within: std::time::Duration) {
+        self.worker.drain(within).await;
+    }
+
     pub async fn shutdown(self) {
         self.gateway.abort();
         self.worker.shutdown().await;
