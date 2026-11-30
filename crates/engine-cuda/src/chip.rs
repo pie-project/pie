@@ -187,6 +187,7 @@ shelved!(
         "sm120/nvidia-rtx-pro-4500-blackwell.toml",
         "sm120/nvidia-rtx-pro-6000-blackwell-server-edition.toml",
         "sm121.toml",
+        "sm121/nvidia-rtx-spark-n1x-6144-core-blackwell-rtx-gpu.toml",
         // Committed measured profiles (`pie tune export --engine cuda`).
         "nvidia-l40s.measured.toml",
     ],
