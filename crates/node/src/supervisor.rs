@@ -465,6 +465,83 @@ async fn push_live_memory_budget(
     Ok(())
 }
 
+async fn probe_models_ready(listen_addr: &str, attempt_timeout: Duration) -> bool {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(attempt_timeout, TcpStream::connect(listen_addr)).await
+    else {
+        return false;
+    };
+    let req = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {listen_addr}\r\nConnection: close\r\n\r\n"
+    );
+    if tokio::time::timeout(attempt_timeout, stream.write_all(req.as_bytes()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_none()
+    {
+        return false;
+    }
+    let _ = stream.flush().await;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let deadline = Instant::now() + attempt_timeout;
+    while buf.len() < 64 * 1024 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match tokio::time::timeout(rem, tokio::io::AsyncReadExt::read(&mut stream, &mut chunk)).await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            _ => return false,
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return false;
+    }
+    let trimmed = body.trim();
+    let json_body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        // Minimal single-chunk/multi-chunk HTTP/1.1 decoder for `/v1/models`.
+        let mut out = String::new();
+        let mut rest = trimmed;
+        while let Some((len_hex, after_len)) = rest.split_once("\r\n") {
+            let Ok(sz) = usize::from_str_radix(len_hex.trim(), 16) else {
+                return false;
+            };
+            if sz == 0 {
+                break;
+            }
+            if after_len.len() < sz {
+                return false;
+            }
+            out.push_str(&after_len[..sz]);
+            rest = after_len[sz..].strip_prefix("\r\n").unwrap_or(&after_len[sz..]);
+        }
+        out
+    } else {
+        trimmed.to_string()
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_body) else {
+        return false;
+    };
+    val.get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|models| !models.is_empty())
+}
+
 async fn wait_for_ready(
     child: &mut Child,
     listen_addr: &str,
@@ -475,13 +552,23 @@ async fn wait_for_ready(
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("process exited prematurely with status {status}"));
         }
-        if TcpStream::connect(listen_addr).await.is_ok() {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt = remaining.min(Duration::from_millis(500));
+        if probe_models_ready(listen_addr, attempt).await {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sleep_for = timeout
+            .saturating_sub(start.elapsed())
+            .min(Duration::from_millis(100));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
     }
     Err(format!(
-        "timed out waiting for {listen_addr} after {timeout:?}"
+        "timed out waiting for model readiness at http://{listen_addr}/v1/models after {timeout:?}"
     ))
 }
 
@@ -761,5 +848,52 @@ mod tests {
             .expect_err("500 response must fail");
         assert!(err.to_string().contains("500"), "{err}");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_waits_for_loaded_model_not_just_tcp_accept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Spawn a mock gateway TCP listener that accepts immediately (like
+        // `gateway::bind` before model load finishes):
+        //   1st probe -> 503 Service Unavailable (no worker yet)
+        //   2nd probe -> 200 OK with empty model list (`data: []`)
+        //   3rd probe -> 200 OK with a loaded model (`data: [{"id":"qwen3"}]`)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let resp = match attempt {
+                    0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}",
+                    _ => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"qwen3\"}]}",
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        #[cfg(unix)]
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd").args(["/C", "timeout /T 10 /NOBREAK"]).spawn().unwrap();
+
+        let res = wait_for_ready(&mut child, &addr, Duration::from_secs(5)).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = srv.await;
+
+        assert!(res.is_ok(), "wait_for_ready must succeed once model is listed: {res:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "wait_for_ready must not return on TCP accept, 503, or empty model list"
+        );
     }
 }
