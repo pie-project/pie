@@ -205,6 +205,7 @@ pattern_def(
     patterns = [_pat_moe_sigmoid_gate_add(1), _pat_moe_sigmoid_gate_add(W)],
     ins = ["routed", "shared", "gate"],
     outs = ["y"],
+    attrs = ["scalar_gate"],
     priority = 65,
 )
 

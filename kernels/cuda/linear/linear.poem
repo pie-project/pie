@@ -1,0 +1,67 @@
+# CUDA Linear Kernel Manifest (`kernels/cuda/linear/linear.poem`).
+# Phase K2: Single-pass dense GEMM + epilogue covers composed via `blas_gemm(...)` + NVRTC `launch(...)`.
+
+def _block_for(width):
+    if width <= 64:
+        return 64
+    if width <= 128:
+        return 128
+    return 256
+
+def _matmul_bias_bf16(call, dev):
+    if call.attr("quant") != None:
+        return None
+    if call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "cuda/elemwise/elemwise_k2.cu",
+            entry = "pie_add_bias_bf16",
+            grid = [m, 1, 1],
+            block = [_block_for(n), 1, 1],
+            args = [OUT("y_out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, n, bias_is_f32],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_bias",
+    target = "cuda",
+    stage = "post_chain",
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _matmul_bias_bf16),
+    ],
+)
+
+def _matmul_softcap_bf16(call, dev):
+    if call.attr("quant") != None:
+        return None
+    if call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    cap = call.attr("cap", 30.0)
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "cuda/elemwise/elemwise_k2.cu",
+            entry = "pie_softcap_bf16",
+            grid = [m, 1, 1],
+            block = [_block_for(n), 1, 1],
+            args = [OUT("y_out"), OUT("y_out"), WINDOW, LIVE_ROWS, n, cap],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_softcap",
+    target = "cuda",
+    stage = "post_chain",
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _matmul_softcap_bf16),
+    ],
+)

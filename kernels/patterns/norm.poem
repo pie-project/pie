@@ -95,6 +95,7 @@ pattern_def(
     ],
     ins = ["x", "gate", "weight"],
     outs = ["y"],
+    attrs = ["eps", "head_dim", "act"],
     priority = 120,
 )
 
@@ -117,6 +118,7 @@ pattern_def(
     patterns = [_pat_layernorm(True), _pat_layernorm(False)],
     ins = ["x", "weight", "bias"],
     outs = ["y"],
+    attrs = ["eps"],
     priority = 130,
 )
 
@@ -219,6 +221,7 @@ pattern_def(
     patterns = [_pat_res_add_gated_lane, _pat_res_add_gated_row, _pat_res_add_plain],
     ins = ["x", "y", "g", "lane_of_row"],
     outs = ["y_out"],
+    attrs = ["gated", "by_lane"],
     priority = 370,
 )
 
@@ -239,6 +242,7 @@ pattern_def(
     patterns = [_pat_residual_add_rmsnorm(False), _pat_residual_add_rmsnorm(True)],
     ins = ["x", "y", "weight"],
     outs = ["y_out", "out"],
+    attrs = ["plus_one", "eps"],
     priority = 380,
 )
 

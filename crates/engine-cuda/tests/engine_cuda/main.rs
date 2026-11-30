@@ -54,6 +54,8 @@ mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 mod a_guest_slot_parks_on_the_host_and_comes_back;
 #[cfg(feature = "cuda")]
+mod a_k2_single_pass_poem_kernels_gate_a;
+#[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;

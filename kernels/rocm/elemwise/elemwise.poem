@@ -1,0 +1,109 @@
+# ROCm Elementwise Kernel Manifest (`kernels/rocm/elemwise/elemwise.poem`).
+# Phase K2: Tier-1 `configure(call, dev)` for AMD HIP single-pass elementwise/norm/GLU covers.
+
+def _hip_block(width):
+    return 64 if width <= 64 else (128 if width <= 128 else 256)
+
+def _rocm_rmsnorm_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim")
+    head_dim = w if hd == None else hd
+    if head_dim <= 0 or w % head_dim != 0:
+        return None
+    heads = w // head_dim
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    eps = call.attr("eps", 1e-5)
+    return launch(
+        source = "norm.hip",
+        entry = "pie_rmsnorm_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [_hip_block(head_dim), 1, 1],
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, head_dim, eps, plus_one],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "rocm",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_rmsnorm_bf16)],
+)
+
+def _rocm_residual_add_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "pointwise.hip",
+        entry = "pie_residual_add_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(w), 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "rocm",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_bf16)],
+)
+
+def _rocm_residual_add_rmsnorm_bf16(call, dev):
+    w = call.cols("x")
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    eps = call.attr("eps", 1e-5)
+    return launch(
+        source = "norm.hip",
+        entry = "pie_residual_add_rmsnorm_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(w), 1, 1],
+        args = [IN("x"), IN("y"), IN("weight", offset = False), OUT("y_out"), OUT("out"), WINDOW, LIVE_ROWS, w, eps, plus_one],
+    )
+
+kernel(
+    "fused.residual_add_rmsnorm",
+    target = "rocm",
+    stage = "post_anchor",
+    unconditional = False,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_bf16)],
+)
+
+def _rocm_glu_bf16(call, dev):
+    inter = call.attr("inter", call.cols("y"))
+    if inter <= 0:
+        return None
+    return launch(
+        source = "glu.hip",
+        entry = "pie_glu_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(inter), 1, 1],
+        args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, inter],
+    )
+
+kernel(
+    "fused.glu",
+    target = "rocm",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _rocm_glu_bf16)],
+)
+
+def _rocm_softcap_bf16(call, dev):
+    w = call.cols("x")
+    cap = call.attr("cap", 30.0)
+    return launch(
+        source = "pointwise.hip",
+        entry = "pie_softcap_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_hip_block(w), 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, LIVE_ROWS, w, cap],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "rocm",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_softcap_bf16)],
+)

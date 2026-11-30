@@ -699,6 +699,7 @@ impl Run<'_> {
         }
     }
 
+    #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
     pub(super) fn layernorm_op(
         &self,
         m: &poem_ir::LayernormMatch,
@@ -747,6 +748,7 @@ impl Run<'_> {
         )
     }
 
+    #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
     pub(super) fn rmsnorm_gated_op(
         &self,
         m: &poem_ir::RmsnormGatedMatch,

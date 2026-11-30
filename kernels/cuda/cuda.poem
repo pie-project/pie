@@ -1,6 +1,7 @@
 # CUDA backend optimization manifest (`kernels/cuda/cuda.poem`).
-# Compiled at `cargo build` time by `crates/poem-compiler/build.rs` into static
-# Rust `KernelSpec` tables (`OUT_DIR/builtin_kernels.rs`) — zero `.piepack`.
+# Transitional macro covers remaining for Phase K3 migration; all single-pass
+# elementwise/norm/activation/merge covers live in `elemwise/elemwise.poem`,
+# paged attention in `attn/attn.poem`, and single-pass linear in `linear/linear.poem`.
 
 TARGET = "cuda"
 
@@ -29,12 +30,10 @@ for sym, form, uncond, no_alias in [
     ("fused.hc_rmsnorm_f32", "", True, False),
     ("fused.hc_mix", "", True, False),
     ("fused.hc_inject", "", True, False),
-    ("fused.gate_sigmoid_mul", "", True, False),
     ("fused.modulate", "", True, False),
     ("fused.moe_bias_sum", "", True, False),
     ("fused.mla_latents_rope", "", False, False),
     ("fused.mla_latents", "", False, False),
-    ("fused.merge_lse", "", False, False),
     ("fused.index_layernorm_rope", "", False, False),
     ("fused.index_rope", "", False, False),
     ("fused.gdn_gates", "", True, False),
@@ -48,35 +47,7 @@ for sym, form, uncond, no_alias in [
         forbids_aliasing = no_alias,
     )
 
-# Stage "post_anchor": runs after `annotate_anchors` and before `annotate_chains`.
-# `unconditional = False` because `residual_rmsnorm` declines when `!rows_vec`
-# or `width <= 256`, descending to its unconditional `PostChain` children
-# (`fused.residual_add` + `fused.rmsnorm`).
-optim(
-    symbol = "fused.residual_add_rmsnorm",
-    target = TARGET,
-    stage = "post_anchor",
-    unconditional = False,
-    inplace = {"y_out": "y"},
-)
-
-# Standalone unpacked GLU runs after `annotate_anchors` (so packed `[gate|up]`
-# matmuls still fuse into contraction epilogues) and before `annotate_chains`
-# (so unpacked SwiGLU/GeGLU uses the vectorized hand kernel rather than a
-# synthesized `expf` region, matching `main` where `Linear::Glu` was not in
-# `chain::lowers`). Under `--no-kernels`, `poem-loop` still synthesizes it.
-optim(
-    symbol = "fused.glu",
-    target = TARGET,
-    stage = "post_anchor",
-    unconditional = True,
-)
-
-# Stage "post_chain": leaf algebraic fallbacks + non-GLU `matmul_split_rows`.
-# Runs after `annotate_anchors` and `annotate_chains` so synthesized contraction
-# epilogues and row chains claim fused regions first while standalone ops get
-# unconditional fast kernels (and `fused.glu` beats `matmul_split_rows` via
-# maximal-munch on quantized packed GLUs).
+# Stage "post_chain": remaining macro/specialized leaf covers pending Phase K3.
 optim(
     symbol = "fused.matmul_split_rows",
     target = TARGET,
@@ -84,25 +55,14 @@ optim(
     unconditional = False,
 )
 
-for sym, inplace in [
-    ("fused.residual_add", {"y_out": "y"}),
-    ("fused.softcap", None),
-    ("fused.clamp", None),
-    ("fused.standardize", None),
-    ("fused.snake", None),
-    ("fused.ple_gate", None),
-    ("fused.relu2", None),
-    ("fused.moe_sigmoid_gate_add", None),
-    ("fused.add_bias", None),
-    ("fused.layernorm", None),
-    ("fused.rmsnorm_gated", None),
-    ("fused.norm_gate", None),
-    ("fused.res_blend", None),
+for sym in [
+    "fused.ple_gate",
+    "fused.norm_gate",
+    "fused.res_blend",
 ]:
     optim(
         symbol = sym,
         target = TARGET,
         stage = "post_chain",
         unconditional = True,
-        inplace = inplace,
     )

@@ -28,7 +28,7 @@ def _pat_add_bias(p):
 pattern_def(
     symbol = "fused.add_bias",
     patterns = [_pat_add_bias],
-    ins = ["bias", "out"],
+    ins = ["out", "bias"],
     outs = ["y_out"],
     priority = 430,
 )
@@ -51,6 +51,7 @@ pattern_def(
     patterns = [_pat_clamp_fixed, _pat_clamp_learned],
     ins = ["x", "lo", "hi"],
     outs = ["y"],
+    attrs = ["lo", "hi"],
     priority = 480,
 )
 
@@ -154,6 +155,7 @@ pattern_def(
     patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
     ins = ["x", "gate"],
     outs = ["y"],
+    attrs = ["per_head", "scale"],
     priority = 90,
 )
 
@@ -205,6 +207,7 @@ pattern_def(
     patterns = [_pat_softcap],
     ins = ["x"],
     outs = ["y_out"],
+    attrs = ["cap"],
     priority = 530,
 )
 

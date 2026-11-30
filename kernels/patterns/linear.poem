@@ -102,6 +102,7 @@ pattern_def(
     patterns = _GLU_ALTS,
     ins = ["packed", "gate", "up", "weights"],
     outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter"],
     priority = 550,
 )
 
@@ -123,6 +124,7 @@ pattern_def(
     patterns = [_pat_matmul_softcap],
     ins = ["act", "w"],
     outs = ["y_out"],
+    attrs = ["cap", "quant"],
     priority = 540,
 )
 
@@ -140,6 +142,7 @@ pattern_def(
     patterns = [_pat_matmul_bias],
     ins = ["act", "w", "bias"],
     outs = ["y_out"],
+    attrs = ["quant"],
     priority = 440,
 )
 

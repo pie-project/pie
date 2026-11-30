@@ -1,0 +1,61 @@
+# Cerebras CSL Spatial Elementwise Kernel Manifest (`kernels/cerebras/elemwise/elemwise.poem`).
+# Phase K2: Tier-1 `configure(call, dev)` mapping elementwise ops onto CSL wafer PE stamps.
+
+def _csl_rmsnorm(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    return launch(
+        source = "act.csl",
+        entry = "csl_rmsnorm_pe",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_rmsnorm)],
+)
+
+def _csl_residual_add(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "act.csl",
+        entry = "csl_residual_add_pe",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), w],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "cerebras",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_residual_add)],
+)
+
+def _csl_glu(call, dev):
+    inter = call.attr("inter", call.cols("y"))
+    if inter <= 0:
+        return None
+    return launch(
+        source = "act.csl",
+        entry = "csl_glu_pe",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), inter],
+    )
+
+kernel(
+    "fused.glu",
+    target = "cerebras",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _csl_glu)],
+)

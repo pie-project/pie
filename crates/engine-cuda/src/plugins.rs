@@ -972,7 +972,9 @@ impl LoadedPacks {
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
         {
             let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
-            let first_out_rows = call.outs.iter().flatten().next().map(|&v| run.tensor(v).rows);
+            let first_out_id = call.outs.iter().flatten().next().copied();
+            let fan = first_out_id.map_or(1, |v| run.plane_fan(v).max(1));
+            let first_out_rows = first_out_id.map(|v| run.tensor(v).rows);
             let stage_ptr = if lane_shaped {
                 0
             } else {
@@ -992,7 +994,8 @@ impl LoadedPacks {
             let bucket_rows = if lane_shaped {
                 live_rows
             } else if stage_ptr != 0 {
-                first_out_rows.unwrap_or(run.ctx().pad().bucket).max(live_rows)
+                let raw = first_out_rows.unwrap_or(run.ctx().pad().bucket);
+                (raw / fan).max(live_rows)
             } else {
                 run.ctx().pad().bucket.max(live_rows)
             };
@@ -1007,7 +1010,8 @@ impl LoadedPacks {
                 Some(existing) => existing,
                 None => {
                     let slots = self.slots.get(&call.symbol);
-                    let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows);
+                    let call_snap =
+                        build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
                     let dev_snap = dev_snapshot(&self.device);
                     let computed =
                         poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
@@ -1113,13 +1117,37 @@ impl LoadedPacks {
                         )?;
                     }
                     PassOp::BlasGemm(bg) => {
-                        return Err(KernelError::Backend {
-                            op: "blas_gemm",
-                            detail: format!(
-                                "blas_gemm({}, {}, {} -> {}x{}x{}) not yet wired in K1",
-                                bg.a, bg.b, bg.out, bg.m, bg.n, bg.k
-                            ),
-                        });
+                        let slots = self.slots.get(&call.symbol);
+                        let (Some(a_id), Some(b_id), Some(out_id)) = (
+                            find_in_slot(call, slots, &bg.a),
+                            find_in_slot(call, slots, &bg.b),
+                            find_out_slot(call, slots, &bg.out),
+                        ) else {
+                            return Ok(false);
+                        };
+                        if !run.resolvable(a_id) || !run.resolvable(b_id) || !run.resolvable(out_id)
+                        {
+                            return Ok(false);
+                        }
+                        if crate::sizing::active() {
+                            continue;
+                        }
+                        let a_t = run.tensor(a_id);
+                        let b_t = run.tensor(b_id);
+                        let mut out_t = run.tensor(out_id);
+                        let res = if lane_shaped {
+                            run.unseated(|| {
+                                kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
+                            })
+                        } else {
+                            kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
+                        };
+                        if let Err(e) = res {
+                            return Err(KernelError::Backend {
+                                op: "blas_gemm",
+                                detail: format!("cuBLAS matmul failed for `{}`: {e}", spec.symbol),
+                            });
+                        }
                     }
                 }
             }
@@ -1808,9 +1836,24 @@ fn build_call_snapshot_from_trace(
     slots: Option<&SlotNames>,
     bucket_rows: u32,
 ) -> poem::star::pattern::CallSnapshot {
+    let fan = call
+        .outs
+        .iter()
+        .flatten()
+        .next()
+        .and_then(|v| trace.values.get(v.0 as usize))
+        .and_then(|decl| match &decl.ty {
+            poem_ir::Ty::Tensor { shape, .. } => match shape.first() {
+                Some(poem_ir::Dim::TokensTimes(k)) => Some((*k).max(1)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(1);
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
+        fan,
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {
@@ -1867,10 +1910,12 @@ fn build_call_snapshot_from_run(
     call: &BoundCall,
     slots: Option<&SlotNames>,
     bucket_rows: u32,
+    fan: u32,
 ) -> poem::star::pattern::CallSnapshot {
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
+        fan: fan.max(1),
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {
@@ -1883,9 +1928,17 @@ fn build_call_snapshot_from_run(
             .unwrap_or_else(|| idx.to_string());
         if run.resolvable(*vid) {
             let t = run.tensor(*vid);
+            // 1D checkpoint weights (`weight([D])`) are represented by `engine-cuda`
+            // as `Tensor { rows: D, width: 1 }` (whereas row-major activations have
+            // `width = cols`). Normalize 1D weights so `call.cols("weight")` returns `D`.
+            let cols = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                t.rows
+            } else {
+                t.width
+            };
             snap.dtypes.insert(name.clone(), t.dtype);
-            snap.cols.insert(name.clone(), t.width);
-            snap.strides.insert(name, t.width);
+            snap.cols.insert(name.clone(), cols);
+            snap.strides.insert(name, cols);
         } else {
             snap.cols.entry(name).or_insert(0);
         }

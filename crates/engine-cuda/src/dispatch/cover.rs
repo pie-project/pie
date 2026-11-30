@@ -15,9 +15,10 @@ use poem_exec::KernelError;
 use poem_ir::{Attn, IndexScore, RouteScore, Turn};
 #[cfg(feature = "rocm")]
 use poem_ir::Ssm;
+#[cfg(feature = "rocm")]
+use poem_ir::GateActivation;
 use poem_ir::{
-    ActQuant, Binding, BoundCall, Cover, Elemwise, GateActivation, GluAct, Linear, Node, Operation,
-    Trace, ValueId,
+    ActQuant, Binding, BoundCall, Cover, Elemwise, GluAct, Linear, Node, Operation, Trace, ValueId,
 };
 #[cfg(not(feature = "rocm"))]
 use poem_ir::{NormAxis, NormWeight};
@@ -132,32 +133,7 @@ impl Run<'_> {
         nodes: &[Node],
     ) -> Result<bool, KernelError> {
         match sym {
-            "fused.residual_add_rmsnorm" => {
-                let (x, y, w) = (call.req_in(0), call.req_in(1), call.req_in(2));
-                let (y_out, out) = (call.req_out(0), call.req_out(1));
-                let plus_one = call.attr(0).as_bool();
-                let eps = call.attr(1).as_f32();
-                let run_it = || {
-                    let mut y_dst =
-                        self.inplace_target("fused.residual_add_rmsnorm", y, y_out)?;
-                    kernels_cuda::elemwise::norm::residual_rmsnorm(
-                        self.ctx(),
-                        self.tensor(x),
-                        &mut y_dst,
-                        self.tensor(w),
-                        plus_one,
-                        eps,
-                        &mut self.tensor(out),
-                    )
-                };
-                let landed = if self.lane_shaped(out) {
-                    self.unseated(run_it)
-                } else {
-                    run_it()
-                }
-                .map_err(crate::error::kernel)?;
-                return Ok(landed);
-            }
+            // `fused.residual_add_rmsnorm` migrated to `kernels/cuda/elemwise/{elemwise.poem,elemwise_k2.cu}` (Phase K2).
             "fused.moe_mega" => {
                 let (x, routes, weights) = (call.req_in(0), call.req_in(1), call.req_in(2));
                 let (bank, down_bank) = (call.req_in(3), call.req_in(4));
@@ -1539,6 +1515,7 @@ impl Run<'_> {
             "fused.qkv_fused_qknorm_rope_vnorm_write" => {
                 return self.try_qkv_fused_write(call);
             }
+            #[cfg(feature = "rocm")]
             "fused.softcap" => {
                 let mut dst = self
                     .inplace_target("fused.softcap", call.req_in(0), call.req_out(0))
@@ -1609,6 +1586,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.clamp" => {
                 let src = self.tensor(call.req_in(0));
                 let mut dst = self.tensor(call.req_out(0));
@@ -1637,6 +1615,7 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            #[cfg(feature = "rocm")]
             "fused.standardize" => {
                 let src = self.tensor(call.req_in(0));
                 let mut dst = self.tensor(call.req_out(0));
@@ -1653,23 +1632,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
-            #[cfg(not(feature = "rocm"))]
-            "fused.snake" => {
-                let src = self.tensor(call.req_in(0));
-                let mut dst = self.tensor(call.req_out(0));
-                if dst.ptr != src.ptr {
-                    kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
-                        .map_err(crate::error::kernel)?;
-                }
-                kernels_cuda::elemwise::pointwise::snake(
-                    self.ctx(),
-                    self.tensor(call.req_in(1)),
-                    self.tensor(call.req_in(2)),
-                    &mut dst,
-                )
-                .map_err(crate::error::kernel)?;
-                return Ok(true);
-            }
+            // `fused.snake` migrated to `kernels/cuda/elemwise/{elemwise.poem,elemwise_k2.cu}` (Phase K2).
             "fused.ple_gate" => {
                 kernels_cuda::elemwise::hc::ple_gate(
                     self.ctx(),
@@ -1706,6 +1669,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.gate_sigmoid_mul" => {
                 let (x, gate, y) = (call.req_in(0), call.req_in(1), call.req_out(0));
                 let src = self.tensor(x);
@@ -1737,6 +1701,7 @@ impl Run<'_> {
                 }
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.relu2" => {
                 let (x, y) = (call.req_in(0), call.req_out(0));
                 let fan = self.plane_fan(y);
@@ -1749,6 +1714,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.moe_sigmoid_gate_add" => {
                 kernels_cuda::linear::moe::sigmoid_gate_add(
                     self.ctx(),
@@ -1833,6 +1799,7 @@ impl Run<'_> {
                 }
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.glu" => {
                 if let Some(act) = parse_glu_act(
                     call.attr(0).as_str(),
@@ -1858,6 +1825,7 @@ impl Run<'_> {
                     return Ok(true);
                 }
             }
+            #[cfg(feature = "rocm")]
             "fused.residual_add" => {
                 let (x, y, y_out) = (call.req_in(0), call.req_in(1), call.req_out(0));
                 if let Some(g) = call.opt_in(2) {
@@ -1896,6 +1864,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.add_bias" => {
                 let src = self.tensor(call.req_in(0));
                 let mut dst = self.tensor(call.req_out(0));
@@ -1952,6 +1921,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.merge_lse" => {
                 kernels_cuda::attn::merge::merge_lse(
                     self.ctx(),
@@ -1987,6 +1957,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.layernorm" => {
                 let m = poem_ir::LayernormMatch {
                     x: call.req_in(0),
@@ -2003,6 +1974,7 @@ impl Run<'_> {
                 .map_err(crate::error::kernel)?;
                 return Ok(true);
             }
+            #[cfg(feature = "rocm")]
             "fused.rmsnorm_gated" => {
                 let act = match call.attr(2).as_str() {
                     "silu" => GateActivation::Silu,

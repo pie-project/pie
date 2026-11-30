@@ -3,10 +3,7 @@
 TARGET = "metal"
 
 for sym, uncond, inplace in [
-    ("fused.residual_add_rmsnorm", True, {"y_out": "y"}),
-    ("fused.residual_add", True, {"y_out": "y"}),
     ("fused.matmul_swiglu_matmul", False, None),
-    ("fused.softcap", True, None),
     ("fused.mla_latents_rope", False, None),
     ("fused.mla_latents", False, None),
     ("fused.hc_mix", True, None),
@@ -30,12 +27,10 @@ for sym, uncond, inplace in [
     ("fused.moe_bias_sum", True, None),
     ("fused.add_bias", True, None),
     ("fused.gdn_gates", True, None),
-    ("fused.glu", True, None),
     ("fused.layernorm", True, None),
     ("fused.rmsnorm_gated", True, None),
     ("fused.norm_gate", True, None),
     ("fused.res_blend", True, None),
-    ("fused.rmsnorm", True, None),
 ]:
     optim(
         symbol = sym,

@@ -2101,6 +2101,13 @@ impl<'c> Run<'c> {
         }
     }
 
+    pub(crate) fn is_weight(&self, id: ValueId) -> bool {
+        matches!(
+            self.values.get(id.0 as usize).map(|decl| &decl.def),
+            Some(Def::Weight(_))
+        )
+    }
+
     pub(crate) fn fire_wide(&self, id: ValueId) -> Tensor {
         self.whole(id)
     }

@@ -514,6 +514,7 @@ pattern_def(
     patterns = [_pat_merge_lse],
     ins = ["o1", "lse1", "o2", "lse2"],
     outs = ["o", "lse"],
+    attrs = ["heads", "head_dim"],
     priority = 150,
 )
 

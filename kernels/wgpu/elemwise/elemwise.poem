@@ -1,0 +1,101 @@
+# WebGPU WGSL Elementwise Kernel Manifest (`kernels/wgpu/elemwise/elemwise.poem`).
+# Phase K2: Separate WebGPU manifest strictly enforcing WebGPU's 8-storage-buffer
+# binding budget (`dev.max_storage_buffers`) and <= 16 KB workgroup shared memory cap!
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_rmsnorm_bf16(call, dev):
+    # Needs 4 storage buffers (x, weight, y, window) and <= 16 KB workgroup memory.
+    if dev.max_storage_buffers < 4 or dev.max_smem < 1024:
+        return None
+    w = call.cols("x")
+    hd = call.attr("head_dim")
+    head_dim = w if hd == None else hd
+    if head_dim <= 0 or w % head_dim != 0:
+        return None
+    heads = w // head_dim
+    smem = 1024
+    if smem > WGPU_MAX_WORKGROUP_MEM:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_rmsnorm",
+        grid = [call.bucket_rows, heads, 1],
+        block = [128, 1, 1],
+        smem = smem,
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, head_dim, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_rmsnorm_bf16)],
+)
+
+def _wgpu_residual_add_bf16(call, dev):
+    if dev.max_storage_buffers < 4:
+        return None
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_residual_add",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, w],
+    )
+
+kernel(
+    "fused.residual_add",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_residual_add_bf16)],
+)
+
+def _wgpu_residual_add_rmsnorm_bf16(call, dev):
+    # Needs 6 storage buffers (x, y, weight, y_out, out, window) <= 8 WebGPU cap.
+    if dev.max_storage_buffers < 6:
+        return None
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_residual_rmsnorm",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        smem = 1024,
+        args = [IN("x"), IN("y"), IN("weight", offset = False), OUT("y_out"), OUT("out"), WINDOW, w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.residual_add_rmsnorm",
+    target = "wgpu",
+    stage = "post_anchor",
+    unconditional = False,
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_residual_add_rmsnorm_bf16)],
+)
+
+def _wgpu_glu_bf16(call, dev):
+    if dev.max_storage_buffers < 4:
+        return None
+    inter = call.attr("inter", call.cols("y"))
+    if inter <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/linear/glu.slang",
+        entry = "linear_glu_swiglu",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],
+    )
+
+kernel(
+    "fused.glu",
+    target = "wgpu",
+    stage = "post_anchor",
+    unconditional = True,
+    variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _wgpu_glu_bf16)],
+)

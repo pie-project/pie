@@ -560,4 +560,104 @@ mod tests {
             "expected >=25 packages compiled on --no-kernels Reference Floor, got {compiled_count}"
         );
     }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn every_poem_configure_variant_across_all_6_backends_matches_at_least_once() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype, KernelImpl};
+
+        let mut total_checked = 0usize;
+        for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras"] {
+            let specs = builtin_specs(target);
+            let dev = DevSnapshot {
+                target: target.to_owned(),
+                sm_major: 8,
+                sm_minor: 9,
+                sm_count: 142,
+                max_smem: 49152,
+                max_smem_optin: 101376,
+                ipc_p2p: true,
+                max_storage_buffers: 8,
+            };
+            for spec in specs {
+                let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                    continue;
+                };
+                let mut call = CallSnapshot {
+                    symbol: spec.symbol.clone(),
+                    bucket_rows: 16,
+                    ..Default::default()
+                };
+                for slot in [
+                    "x", "y", "y_out", "out", "weight", "bias", "scale", "alpha", "beta", "gate",
+                    "packed", "up", "routed", "shared", "act", "w", "q", "kv", "o1", "o2", "o",
+                    "lse",
+                ] {
+                    call.dtypes.insert(slot.into(), Dtype::Bf16);
+                    call.cols.insert(slot.into(), 128);
+                }
+                call.dtypes.insert("lse1".into(), Dtype::F32);
+                call.dtypes.insert("lse2".into(), Dtype::F32);
+                call.cols.insert("lse1".into(), 4);
+                call.cols.insert("lse2".into(), 4);
+                call.cols.insert("packed".into(), 256);
+                call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
+                call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+                call.attrs.insert("heads".into(), BoundAttr::U32(2));
+                call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+                call.attrs.insert("cap".into(), BoundAttr::F32(30.0));
+                call.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
+                call.attrs.insert("hi".into(), BoundAttr::F32(5.0));
+                call.attrs.insert("inter".into(), BoundAttr::U32(128));
+                call.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
+                call.attrs.insert("causal".into(), BoundAttr::Bool(true));
+                call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+
+                let plan = eval_configure_variants(cfg, &call, &dev)
+                    .unwrap_or_else(|e| panic!("[{target}] `{}` configure() errored: {e}", spec.symbol))
+                    .unwrap_or_else(|| {
+                        panic!("[{target}] `{}` had 0 matching variants on synthetic input", spec.symbol)
+                    });
+                assert!(
+                    !plan.passes.is_empty(),
+                    "[{target}] `{}` returned empty pass list",
+                    spec.symbol
+                );
+                total_checked += 1;
+            }
+        }
+        assert!(
+            total_checked >= 35,
+            "expected >= 35 Tier-1 PoemConfigure kernels across 6 backends, got {total_checked}"
+        );
+
+        // Verify WebGPU vs Vulkan capability split: `wgpu` declines when storage buffers < 6.
+        let wgpu_res_norm = builtin_specs("wgpu")
+            .iter()
+            .find(|s| s.symbol == "fused.residual_add_rmsnorm")
+            .expect("wgpu fused.residual_add_rmsnorm");
+        let KernelImpl::PoemConfigure(cfg) = &wgpu_res_norm.impl_ else {
+            panic!("expected PoemConfigure on wgpu");
+        };
+        let mut call = CallSnapshot {
+            symbol: "fused.residual_add_rmsnorm".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        call.dtypes.insert("x".into(), Dtype::Bf16);
+        call.cols.insert("x".into(), 128);
+        let constrained_wgpu = DevSnapshot {
+            target: "wgpu".into(),
+            max_storage_buffers: 4,
+            ..Default::default()
+        };
+        assert!(
+            eval_configure_variants(cfg, &call, &constrained_wgpu)
+                .expect("eval constrained wgpu")
+                .is_none(),
+            "wgpu must decline fused.residual_add_rmsnorm when max_storage_buffers < 6"
+        );
+    }
 }

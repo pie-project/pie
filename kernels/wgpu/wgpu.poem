@@ -7,12 +7,9 @@ TARGET = "wgpu"
 for sym, inplace in [
     ("fused.gdn_gates", None),
     ("fused.add_bias", None),
-    ("fused.residual_add", {"y_out": "y"}),
-    ("fused.glu", None),
     ("fused.layernorm", None),
     ("fused.rmsnorm_gated", None),
     ("fused.res_blend", None),
-    ("fused.rmsnorm", None),
 ]:
     optim(
         symbol = sym,

@@ -325,15 +325,31 @@ impl fmt::Display for ScratchSpecValue {
 impl<'v> StarlarkValue<'v> for ScratchSpecValue {}
 
 /// Concrete call-site snapshot passed as `call` into `configure(call, dev)` at `load()` time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CallSnapshot {
     pub symbol: String,
     pub alt: u32,
     pub bucket_rows: u32,
+    pub fan: u32,
     pub cols: HashMap<String, u32>,
     pub strides: HashMap<String, u32>,
     pub dtypes: HashMap<String, Dtype>,
     pub attrs: HashMap<String, BoundAttr>,
+}
+
+impl Default for CallSnapshot {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            alt: 0,
+            bucket_rows: 1,
+            fan: 1,
+            cols: HashMap::new(),
+            strides: HashMap::new(),
+            dtypes: HashMap::new(),
+            attrs: HashMap::new(),
+        }
+    }
 }
 
 /// Concrete device-capability snapshot passed as `dev` into `configure(call, dev)` at `load()` time.
@@ -383,13 +399,14 @@ impl<'v> StarlarkValue<'v> for CallInfoValue {
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Star<'v>> {
         match attribute {
             "bucket_rows" => Some(heap.alloc(self.0.bucket_rows as i32)),
+            "fan" => Some(heap.alloc(self.0.fan.max(1) as i32)),
             "alt" => Some(heap.alloc(self.0.alt as i32)),
             "symbol" => Some(heap.alloc(self.0.symbol.as_str())),
             _ => None,
         }
     }
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        matches!(attribute, "bucket_rows" | "alt" | "symbol")
+        matches!(attribute, "bucket_rows" | "fan" | "alt" | "symbol")
     }
 }
 

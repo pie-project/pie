@@ -8,7 +8,6 @@ for sym, form, uncond, no_alias, inplace in [
     ("fused.rmsnorm_residual_add", "", True, False, {"y_out": "y"}),
     ("fused.residual_add_rmsnorm_matmul", "", False, True, None),
     ("fused.residual_add_rmsnorm_matmul_swiglu_matmul", "", False, True, None),
-    ("fused.residual_add_rmsnorm", "", True, False, {"y_out": "y"}),
     ("fused.matmul_glu", "geglu_tanh", False, False, None),
     ("fused.matmul_softcap", "", False, False, None),
     ("fused.mla_latents_rope", "", False, False, None),
@@ -37,8 +36,6 @@ for sym, form, uncond, no_alias, inplace in [
 
 # Leaf algebraic fallbacks (stage = "post_chain").
 for sym, inplace in [
-    ("fused.residual_add", {"y_out": "y"}),
-    ("fused.softcap", None),
     ("fused.hc_mix", None),
     ("fused.hc_inject", None),
     ("fused.clamp", None),
@@ -54,12 +51,10 @@ for sym, inplace in [
     ("fused.modulate", None),
     ("fused.moe_bias_sum", None),
     ("fused.add_bias", None),
-    ("fused.glu", None),
     ("fused.layernorm", None),
     ("fused.rmsnorm_gated", None),
     ("fused.norm_gate", None),
     ("fused.res_blend", None),
-    ("fused.rmsnorm", None),
 ]:
     optim(
         symbol = sym,
