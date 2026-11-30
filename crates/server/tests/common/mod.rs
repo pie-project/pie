@@ -76,7 +76,7 @@ pub fn gpu_load_req(
 }
 
 #[cfg(all(feature = "cuda", feature = "net"))]
-pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::Engine> {
+pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
     let boot = engine_cuda::DeviceBoot {
         ordinal: 0,
         world: engine_cuda::World::default(),
@@ -88,7 +88,7 @@ pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::Engine> {
 }
 
 #[cfg(all(feature = "vulkan", feature = "net"))]
-pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::Engine> {
+pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
     let boot = format!(
         "[vulkan]\ndevice_index = 0\nvalidation = false\npipeline_cache = {}\nprofiles = {}\nmeasure = false\n",
         toml::Value::String(cache_dir.join("vk-pipelines.bin").display().to_string()),

@@ -1,15 +1,15 @@
 //! Autonomous shard-side physical pool controller (`VmPool`) implementing the
-//! Phase 0b / Rev 7 §2.4 logical VM `Pin`/`Unpin` contract over any [`Engine`]
-//! exposing [`ChunkFacts`], [`Pool`], and [`Tiers`].
+//! Phase 0b / Rev 7 §2.4 logical VM `Pin`/`Unpin` contract and shard-local
+//! OS-pressure memory governor over any [`DeviceDriver`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::{
     ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, ResidentWeight, SegmentFacts,
     ShapeId, SlotCopy, SlotKind, SlotRole, WeightAtom, WeightResidency,
 };
+use engine::driver::DeviceDriver;
 use engine::error::{Error, Result};
 use engine::fire::{LaneRecord, Step};
 use engine::program::{
@@ -134,6 +134,8 @@ pub struct OwnedGuestInstanceGuard { owned: OwnedGuestInstance }
 /// Autonomous shard-side physical memory pool behind the Phase 0b logical VM `Pin`/`Unpin` contract.
 pub struct VmPool {
     initialized: bool,
+    supports_pool: bool,
+    supports_tiers: bool,
     facts: ChunkFacts,
     device_domain: MemoryDomain,
     shapes_by_id: HashMap<ShapeId, ShapeMeta>,
@@ -150,6 +152,15 @@ pub struct VmPool {
     max_segments: u32,
     segment_chunks: u32,
     budget_chunks: u32,
+    base_device_bytes: Option<u64>,
+    yield_ratio: f32,
+    pressure_source: Option<engine::pressure::Source>,
+    last_pressure: f64,
+    last_pressure_failed: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_pressure_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
     open_chunks: BTreeMap<u32, OpenChunk>,
     free_logical: BTreeSet<u32>,
@@ -174,17 +185,40 @@ impl VmPool {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            initialized: false, facts: ChunkFacts::default(),
+            initialized: false, supports_pool: true, supports_tiers: true, facts: ChunkFacts::default(),
             device_domain: MemoryDomain::Device { ordinal: 0, reach: DeviceReach::Peer },
             shapes_by_id: HashMap::new(), kv_shape: None, rs_buf_shape: None, win_buf_shape: None,
             record_shapes: Vec::new(), instance_shape: None, channel_shape: None, adapter_shape: None,
             table: ChunkTable::default(), reserved_chunks: BTreeSet::new(),
-            committed_segments: 0, max_segments: 0, segment_chunks: 1, budget_chunks: 0, current_rung_idx: 0,
+            committed_segments: 0, max_segments: 0, segment_chunks: 1, budget_chunks: 0,
+            base_device_bytes: None, yield_ratio: 0.0, pressure_source: None,
+            last_pressure: 0.0, last_pressure_failed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_pressure_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_tick_at: None,
+            current_rung_idx: 0,
             open_chunks: BTreeMap::new(), free_logical: BTreeSet::new(),
             host_tier: TierPool::default(), disk_tier: TierPool::default(), tick: 1,
             pages: HashMap::new(), droppable_lru: BTreeSet::new(), preserve_lru: BTreeSet::new(),
             records: HashMap::new(), guest_channels: HashMap::new(), guest_instances: HashMap::new(),
             guest_pairs: HashMap::new(), next_pair_gen: 1,
+        }
+    }
+
+    pub fn set_capabilities(&mut self, supports_pool: bool, supports_tiers: bool) {
+        self.supports_pool = supports_pool;
+        self.supports_tiers = supports_tiers;
+    }
+
+    /// Overrides the OS memory-pressure source (used in tests and custom host hooks).
+    pub fn set_pressure_source(&mut self, source: Option<engine::pressure::Source>) {
+        self.pressure_source = source;
+        self.last_pressure_failed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_pressure_at = None;
+            self.last_tick_at = None;
         }
     }
 
@@ -304,7 +338,7 @@ impl VmPool {
     /// delivers the initial [`WeightResidency`] to [`Engine::weights`] before
     /// the first fire, updating `held_bytes` and `budget_chunks` from the
     /// engine's post-arming answer.
-    pub fn boot_weights(&mut self, engine: &mut dyn Engine) -> Result<()> {
+    pub fn boot_weights(&mut self, engine: &mut dyn DeviceDriver) -> Result<()> {
         if !self.initialized || self.facts.weights.is_empty() {
             return Ok(());
         }
@@ -388,11 +422,7 @@ impl VmPool {
             }
         }
 
-        let kind = engine.kind();
-        let wc = engine
-            .weights()
-            .ok_or_else(|| Error::unsupported(kind, "weights"))?;
-        let new_held_bytes = wc.set_residency(&residency)?;
+        let new_held_bytes = engine.set_weight_residency(&residency)?;
         self.facts.held_bytes = new_held_bytes;
         let held_chunks = if self.facts.chunk_bytes > 0 {
             u32::try_from(new_held_bytes.div_ceil(self.facts.chunk_bytes)).unwrap_or(0)
@@ -403,7 +433,7 @@ impl VmPool {
         Ok(())
     }
 
-    fn claim_weight_chunk(&mut self, engine: &mut dyn Engine) -> Result<u32> {
+    fn claim_weight_chunk(&mut self, engine: &mut dyn DeviceDriver) -> Result<u32> {
         loop {
             if let Some(logical) = self.take_free_logical_below(self.committed_phys_limit()) {
                 self.reserved_chunks.insert(logical);
@@ -534,13 +564,12 @@ impl VmPool {
         Some(chosen)
     }
 
-    fn try_commit_more_segments(&mut self, engine: &mut dyn Engine) -> Result<bool> {
-        if self.facts.segments.growth == Growth::Fixed { return Ok(false); }
+    fn try_commit_more_segments(&mut self, engine: &mut dyn DeviceDriver) -> Result<bool> {
+        if !self.supports_pool || self.facts.segments.growth == Growth::Fixed { return Ok(false); }
         let max_segs = self.state_phys_limit().div_ceil(self.segment_chunks).min(self.max_segments);
         if self.committed_segments >= max_segs { return Ok(false); }
-        let Some(pool) = engine.pool() else { return Ok(false); };
         let next = self.committed_segments + 1;
-        pool.commit(next)?;
+        engine.commit_segments(next)?;
         self.committed_segments = next;
         Ok(true)
     }
@@ -561,7 +590,7 @@ impl VmPool {
         Some(slot)
     }
 
-    fn alloc_device_slot(&mut self, engine: &mut dyn Engine, meta: ShapeMeta, events: &mut Vec<ShardEvent>) -> Result<u32> {
+    fn alloc_device_slot(&mut self, engine: &mut dyn DeviceDriver, meta: ShapeMeta, events: &mut Vec<ShardEvent>) -> Result<u32> {
         let limit = self.committed_phys_limit();
         if let Some(slot) = self.try_alloc_slot_below(meta, limit) { return Ok(slot); }
         if self.try_commit_more_segments(engine)?
@@ -589,7 +618,7 @@ impl VmPool {
     }
 
     fn reclaim_until(
-        &mut self, engine: &mut dyn Engine, prefer_shape: Option<ShapeId>,
+        &mut self, engine: &mut dyn DeviceDriver, prefer_shape: Option<ShapeId>,
         limit: u32, need_whole_chunk: bool, events: &mut Vec<ShardEvent>,
     ) -> Result<bool> {
         let satisfied = |this: &Self| -> bool {
@@ -638,23 +667,25 @@ impl VmPool {
     }
 
     fn copy_piece_lists(
-        &self, engine: &mut dyn Engine, src: MemoryDomain, dst: MemoryDomain,
+        &self, engine: &mut dyn DeviceDriver, src: MemoryDomain, dst: MemoryDomain,
         src_pieces: &[(ShapeId, Vec<u32>)], dst_pieces: &[(ShapeId, Vec<u32>)], settle: bool,
     ) -> Result<()> {
-        let ek = engine.kind();
-        let tiers = engine.tiers().ok_or_else(|| Error::unsupported(ek, "copy_slots"))?;
+        if !self.supports_tiers {
+            return Err(Error::unsupported(engine.kind(), "copy_slots"));
+        }
         for ((shape_id, s_slots), (_, d_slots)) in src_pieces.iter().zip(dst_pieces) {
-            tiers.copy(&SlotCopy {
+            engine.copy_slots(&SlotCopy {
                 shape: *shape_id, src, dst,
                 slots: s_slots.iter().copied().zip(d_slots.iter().copied()).collect(),
                 runs: Vec::new(),
             })?;
         }
-        if settle { tiers.settle()?; }
+        if settle { engine.settle_copies()?; }
         Ok(())
     }
 
-    fn swap_out_page(&mut self, engine: &mut dyn Engine, kind: PageKind, id: u32, device_slot: u32, shape: ShapeMeta, tick: u64) -> Result<bool> {
+    fn swap_out_page(&mut self, engine: &mut dyn DeviceDriver, kind: PageKind, id: u32, device_slot: u32, shape: ShapeMeta, tick: u64) -> Result<bool> {
+        if !self.supports_tiers { return Ok(false); }
         let (dst, tier_slot) = if let Some(s) = self.host_tier.alloc_slot(shape.id, shape.slots_per_chunk) {
             (MemoryDomain::HostPinned, s)
         } else if let Some(s) = self.disk_tier.alloc_slot(shape.id, shape.slots_per_chunk) {
@@ -662,12 +693,8 @@ impl VmPool {
         } else {
             return Ok(false);
         };
-        let Some(tiers) = engine.tiers() else {
-            self.free_tier_slot(dst, shape.slots_per_chunk, tier_slot);
-            return Ok(false);
-        };
         let copy = SlotCopy { shape: shape.id, src: self.device_domain, dst, slots: vec![(device_slot, tier_slot)], runs: Vec::new() };
-        if let Err(err) = tiers.copy(&copy).and_then(|()| tiers.settle()) {
+        if let Err(err) = engine.copy_slots(&copy).and_then(|()| engine.settle_copies()) {
             self.free_tier_slot(dst, shape.slots_per_chunk, tier_slot);
             return Err(err);
         }
@@ -705,12 +732,12 @@ impl VmPool {
         }
     }
 
-    fn swap_out_record(&mut self, engine: &mut dyn Engine, id: u32) -> Result<bool> {
+    fn swap_out_record(&mut self, engine: &mut dyn DeviceDriver, id: u32) -> Result<bool> {
         let (pieces, tick) = match self.records.get(&id) {
             Some(RecordState::UnpinnedResident { pieces, mode: UnpinMode::Preserve, tick }) => (pieces.clone(), *tick),
             _ => return Ok(false),
         };
-        if engine.tiers().is_none() { return Ok(false); }
+        if !self.supports_tiers { return Ok(false); }
         let mut chosen = None;
         for domain in [MemoryDomain::HostPinned, MemoryDomain::LocalDisk] {
             if self.tier_mut(domain).is_some_and(|t| t.available())
@@ -736,7 +763,7 @@ impl VmPool {
 
     // --- Logical VM 4-Verb Pages ---
 
-    pub fn alloc_pages(&mut self, engine: &mut dyn Engine, kind: PageKind, pages: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn alloc_pages(&mut self, engine: &mut dyn DeviceDriver, kind: PageKind, pages: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || pages.is_empty() { return Ok(()); }
         let shape = self.shape_for_kind(kind)?;
         let mut newly = Vec::with_capacity(pages.len());
@@ -762,7 +789,7 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn unpin_pages(&mut self, engine: &mut dyn Engine, kind: PageKind, pages: &[u32], mode: UnpinMode, events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn unpin_pages(&mut self, engine: &mut dyn DeviceDriver, kind: PageKind, pages: &[u32], mode: UnpinMode, events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || pages.is_empty() { return Ok(()); }
         let tick = self.next_tick();
         for &lid in pages {
@@ -786,7 +813,7 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn pin_pages(&mut self, engine: &mut dyn Engine, kind: PageKind, pages: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn pin_pages(&mut self, engine: &mut dyn DeviceDriver, kind: PageKind, pages: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || pages.is_empty() { return Ok(()); }
         let shape = self.shape_for_kind(kind)?;
         for &lid in pages {
@@ -824,12 +851,13 @@ impl VmPool {
             by_domain.entry(key).or_insert_with(|| (domain, Vec::new())).1.push((tier_slot, dev));
         }
         let copy_res = (|| -> Result<()> {
-            let ek = engine.kind();
-            let tiers = engine.tiers().ok_or_else(|| Error::unsupported(ek, "copy_slots"))?;
-            for (_, (src, slots)) in by_domain {
-                tiers.copy(&SlotCopy { shape: shape.id, src, dst: self.device_domain, slots, runs: Vec::new() })?;
+            if !self.supports_tiers {
+                return Err(Error::unsupported(engine.kind(), "copy_slots"));
             }
-            tiers.settle()
+            for (_, (src, slots)) in by_domain {
+                engine.copy_slots(&SlotCopy { shape: shape.id, src, dst: self.device_domain, slots, runs: Vec::new() })?;
+            }
+            engine.settle_copies()
         })();
         if let Err(err) = copy_res { rollback(self, allocated, flipped); return Err(err); }
         for (lid, domain, tier_slot, _, device_slot) in allocated {
@@ -858,7 +886,7 @@ impl VmPool {
     /// and ensures `dst` is pinned on the device before copying.
     pub fn clone_pages(
         &mut self,
-        engine: &mut dyn Engine,
+        engine: &mut dyn DeviceDriver,
         kind: PageKind,
         pairs: &[(u32, u32)],
         events: &mut Vec<ShardEvent>,
@@ -921,12 +949,13 @@ impl VmPool {
                 }
             }
         }
-        let ek = engine.kind();
-        let tiers = engine.tiers().ok_or_else(|| Error::unsupported(ek, "clone_pages"))?;
+        if !self.supports_tiers {
+            return Err(Error::unsupported(engine.kind(), "clone_pages"));
+        }
         if !dev_pairs.is_empty() {
             if kind == PageKind::Kv {
                 let (src_page_ids, dst_page_ids): (Vec<u32>, Vec<u32>) = dev_pairs.into_iter().unzip();
-                tiers.copy_kv(&engine::KvCopy {
+                engine.copy_kv(&engine::KvCopy {
                     src: self.device_domain,
                     dst: self.device_domain,
                     src_page_ids,
@@ -935,7 +964,7 @@ impl VmPool {
                     windowed: Vec::new(),
                 })?;
             } else {
-                tiers.copy(&SlotCopy {
+                engine.copy_slots(&SlotCopy {
                     shape: shape.id,
                     src: self.device_domain,
                     dst: self.device_domain,
@@ -946,7 +975,7 @@ impl VmPool {
         }
         if !by_domain.is_empty() {
             for (_, (src, slots)) in by_domain {
-                tiers.copy(&SlotCopy {
+                engine.copy_slots(&SlotCopy {
                     shape: shape.id,
                     src,
                     dst: self.device_domain,
@@ -954,14 +983,14 @@ impl VmPool {
                     runs: Vec::new(),
                 })?;
             }
-            tiers.settle()?;
+            engine.settle_copies()?;
         }
         Ok(())
     }
 
     // --- Logical VM Records ---
 
-    fn alloc_record_pieces(&mut self, engine: &mut dyn Engine, events: &mut Vec<ShardEvent>) -> Result<RecordPieces> {
+    fn alloc_record_pieces(&mut self, engine: &mut dyn DeviceDriver, events: &mut Vec<ShardEvent>) -> Result<RecordPieces> {
         let shapes = self.record_shapes.clone();
         let mut out = Vec::with_capacity(shapes.len());
         for meta in shapes {
@@ -998,7 +1027,7 @@ impl VmPool {
         }
     }
 
-    pub fn alloc_record(&mut self, engine: &mut dyn Engine, id: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn alloc_record(&mut self, engine: &mut dyn DeviceDriver, id: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || self.record_shapes.is_empty() { return Ok(()); }
         match self.records.get(&id) {
             Some(RecordState::Pinned { .. }) => return Ok(()),
@@ -1016,7 +1045,7 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn fork_record(&mut self, engine: &mut dyn Engine, src: u32, dst: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn fork_record(&mut self, engine: &mut dyn DeviceDriver, src: u32, dst: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || self.record_shapes.is_empty() { return Ok(()); }
         let (src_domain, src_pieces) = match self.records.get(&src) {
             Some(RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. }) => (self.device_domain, pieces.clone()),
@@ -1033,7 +1062,7 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn unpin_records(&mut self, engine: &mut dyn Engine, records: &[u32], mode: UnpinMode, events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn unpin_records(&mut self, engine: &mut dyn DeviceDriver, records: &[u32], mode: UnpinMode, events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || records.is_empty() { return Ok(()); }
         let tick = self.next_tick();
         for &id in records {
@@ -1055,7 +1084,7 @@ impl VmPool {
         Ok(())
     }
 
-    pub fn pin_records(&mut self, engine: &mut dyn Engine, records: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn pin_records(&mut self, engine: &mut dyn DeviceDriver, records: &[u32], events: &mut Vec<ShardEvent>) -> Result<()> {
         if !self.initialized || records.is_empty() { return Ok(()); }
         for &id in records {
             if !self.records.contains_key(&id) { return Err(Error::Invalid(format!("PinRecords({id}): evicted or unallocated"))); }
@@ -1090,7 +1119,7 @@ impl VmPool {
             for (_, domain, src_p, dst_p) in &allocated {
                 self.copy_piece_lists(engine, *domain, self.device_domain, src_p, dst_p, false)?;
             }
-            if let Some(t) = engine.tiers() { t.settle()?; }
+            if self.supports_tiers { engine.settle_copies()?; }
             Ok(())
         })();
         if let Err(err) = copy_res { rollback(self, allocated, flipped); return Err(err); }
@@ -1106,9 +1135,9 @@ impl VmPool {
         Ok(())
     }
 
-    // --- Autonomous Rung (`EnsureFireTokens`) & Budget (`UpdateBudget`) ---
+    // --- Autonomous Rung (`EnsureFireTokens`), Budget (`UpdateBudget`), & OS-Pressure Governor ---
 
-    pub fn ensure_fire_tokens(&mut self, engine: &mut dyn Engine, min_tokens: u32, events: &mut Vec<ShardEvent>) -> Result<u32> {
+    pub fn ensure_fire_tokens(&mut self, engine: &mut dyn DeviceDriver, min_tokens: u32, events: &mut Vec<ShardEvent>) -> Result<u32> {
         if !self.initialized || self.facts.act_chunks.is_empty() { return Ok(min_tokens); }
         let target_idx = self.facts.act_chunks.iter().position(|&(t, _)| t >= min_tokens).ok_or_else(|| {
             Error::Impossible(format!("EnsureFireTokens({min_tokens}) exceeds max rung {}", self.facts.act_chunks.last().map_or(0, |&(t, _)| t)))
@@ -1120,22 +1149,110 @@ impl VmPool {
         let target_top = target_act.max(self.facts.act_span_chunks.unwrap_or(0));
         let new_limit = self.facts.total_chunks.min(self.budget_chunks).saturating_sub(target_top);
         self.evacuate_above(engine, new_limit, events)?;
-        if let Some(pool) = engine.pool() { pool.set_rung(old_tokens, target_tokens)?; }
+        if self.supports_pool { engine.set_rung(old_tokens, target_tokens)?; }
         self.current_rung_idx = target_idx;
-        events.push(self.capacity_event(0.0, None));
+        events.push(self.capacity_event(self.last_pressure as f32, engine.host_room().and_then(|r| r().ok())));
         Ok(target_tokens)
     }
 
-    pub fn update_budget(&mut self, engine: &mut dyn Engine, device_bytes: Option<u64>, _yield_ratio: f32, events: &mut Vec<ShardEvent>) -> Result<()> {
-        if !self.initialized { return Ok(()); }
+    fn sample_pressure(&mut self, engine: &dyn DeviceDriver, force: bool) -> f64 {
+        if self.yield_ratio <= 0.0 {
+            self.last_pressure = 0.0;
+            return 0.0;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.pressure_source.is_none() {
+                let resolved = if engine.host_room().is_some() {
+                    engine::pressure::Source::of_this_system_beside_own()
+                        .or_else(|_| engine::pressure::Source::of_this_system())
+                } else {
+                    engine::pressure::Source::of_this_system()
+                };
+                match resolved {
+                    Ok(src) => self.pressure_source = Some(src),
+                    Err(why) => {
+                        if !self.last_pressure_failed {
+                            tracing::warn!(%why, "shard memory governor: OS memory pressure source unavailable; reading 0");
+                            self.last_pressure_failed = true;
+                        }
+                        self.last_pressure = 0.0;
+                        return 0.0;
+                    }
+                }
+            }
+            let Some(source) = self.pressure_source.as_ref() else {
+                return 0.0;
+            };
+            if !force
+                && let (Some(at), Some(period)) = (self.last_pressure_at, source.period())
+                && at.elapsed() < period
+            {
+                return self.last_pressure;
+            }
+            self.last_pressure_at = Some(std::time::Instant::now());
+            match source.sample() {
+                Ok(sample) => {
+                    self.last_pressure_failed = false;
+                    self.last_pressure = sample.pressure.clamp(0.0, 1.0);
+                }
+                Err(why) => {
+                    if !self.last_pressure_failed {
+                        tracing::warn!(source = source.name(), %why, "shard memory governor: pressure read failed; reading 0");
+                        self.last_pressure_failed = true;
+                    }
+                    self.last_pressure = 0.0;
+                }
+            }
+            self.last_pressure
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (engine, force);
+            0.0
+        }
+    }
+
+    fn compute_effective_budget_chunks(&self, engine: &dyn DeviceDriver, pressure: f64) -> (u32, Option<i64>) {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
         let min_top = self.facts.act_chunks.first().map_or(0, |&(_, c)| c).max(self.facts.act_span_chunks.unwrap_or(0));
-        let min_floor = self.reserved_chunks.len() as u32 + min_top + 1;
-        self.budget_chunks = match device_bytes {
-            Some(bytes) => u32::try_from(bytes / chunk_bytes).unwrap_or(max_chunks).clamp(min_floor.min(max_chunks), max_chunks),
-            None => max_chunks.saturating_sub(u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0)),
+        let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
+        let hard_chunks = match self.base_device_bytes {
+            Some(bytes) => u32::try_from(bytes / chunk_bytes).unwrap_or(max_chunks).clamp(min_floor, max_chunks),
+            None => max_chunks
+                .saturating_sub(u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0))
+                .clamp(min_floor, max_chunks),
         };
+        let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
+        let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
+        let mut target_bytes = engine::memory::target(floor_bytes, ceiling_bytes, f64::from(self.yield_ratio), pressure);
+        let host_room = engine.host_room().and_then(|r| r().ok());
+        if let Some(room) = host_room {
+            let committed_bytes = u64::from(self.committed_segments)
+                .saturating_mul(u64::from(self.segment_chunks))
+                .saturating_mul(chunk_bytes);
+            let room_cap = if room < 0 {
+                committed_bytes.saturating_sub(room.unsigned_abs())
+            } else {
+                committed_bytes.saturating_add(room as u64)
+            };
+            target_bytes = target_bytes.min(room_cap).max(floor_bytes);
+        }
+        let target_chunks = u32::try_from(target_bytes / chunk_bytes)
+            .unwrap_or(max_chunks)
+            .clamp(min_floor, max_chunks);
+        (target_chunks, host_room)
+    }
 
+    fn apply_effective_budget(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        target_chunks: u32,
+        pressure: f64,
+        host_room: Option<i64>,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        self.budget_chunks = target_chunks;
         let old_tokens = self.max_fire_tokens();
         let mut new_idx = self.current_rung_idx;
         while new_idx > 0 && self.reserved_chunks.len() as u32 + self.facts.act_chunks[new_idx].1 + 1 > self.budget_chunks {
@@ -1143,15 +1260,56 @@ impl VmPool {
         }
         if new_idx != self.current_rung_idx {
             let new_tokens = self.facts.act_chunks[new_idx].0;
-            if let Some(pool) = engine.pool() { pool.set_rung(old_tokens, new_tokens)?; }
+            if self.supports_pool { engine.set_rung(old_tokens, new_tokens)?; }
             self.current_rung_idx = new_idx;
         }
         self.reclaim_to_budget(engine, events)?;
-        events.push(self.capacity_event(0.0, None));
+        events.push(self.capacity_event(pressure as f32, host_room));
         Ok(())
     }
 
-    fn reclaim_to_budget(&mut self, engine: &mut dyn Engine, events: &mut Vec<ShardEvent>) -> Result<()> {
+    pub fn update_budget(&mut self, engine: &mut dyn DeviceDriver, device_bytes: Option<u64>, yield_ratio: f32, events: &mut Vec<ShardEvent>) -> Result<()> {
+        if !self.initialized { return Ok(()); }
+        self.base_device_bytes = device_bytes;
+        self.yield_ratio = if yield_ratio.is_finite() { yield_ratio.clamp(0.0, 1.0) } else { 0.0 };
+        let pressure = self.sample_pressure(engine, true);
+        let (target_chunks, host_room) = self.compute_effective_budget_chunks(engine, pressure);
+        self.apply_effective_budget(engine, target_chunks, pressure, host_room, events)
+    }
+
+    /// Periodic shard-local OS-pressure tick (rate-limited to 250 ms on native).
+    /// Returns `true` if effective `budget_chunks` changed and reclaim/release ran.
+    pub fn tick_pressure(&mut self, engine: &mut dyn DeviceDriver, events: &mut Vec<ShardEvent>) -> Result<bool> {
+        if !self.initialized || (self.yield_ratio <= 0.0 && engine.host_room().is_none()) {
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(last) = self.last_tick_at
+                && last.elapsed() < std::time::Duration::from_millis(250)
+            {
+                return Ok(false);
+            }
+            self.last_tick_at = Some(std::time::Instant::now());
+        }
+        self.tick_pressure_now(engine, events)
+    }
+
+    /// Unthrottled OS-pressure evaluation (for tests and explicit budget ticks).
+    pub fn tick_pressure_now(&mut self, engine: &mut dyn DeviceDriver, events: &mut Vec<ShardEvent>) -> Result<bool> {
+        if !self.initialized || (self.yield_ratio <= 0.0 && engine.host_room().is_none()) {
+            return Ok(false);
+        }
+        let pressure = self.sample_pressure(engine, false);
+        let (target_chunks, host_room) = self.compute_effective_budget_chunks(engine, pressure);
+        if target_chunks == self.budget_chunks {
+            return Ok(false);
+        }
+        self.apply_effective_budget(engine, target_chunks, pressure, host_room, events)?;
+        Ok(true)
+    }
+
+    fn reclaim_to_budget(&mut self, engine: &mut dyn DeviceDriver, events: &mut Vec<ShardEvent>) -> Result<()> {
         let (target_limit, target_state) = (self.state_phys_limit(), self.state_chunks_capacity());
         while self.open_chunks.len() as u32 > target_state || self.has_open_chunk_at_or_above(target_limit) {
             let cand = self.next_eviction_page(UnpinMode::Droppable, None, Some(target_limit))
@@ -1170,7 +1328,7 @@ impl VmPool {
         if self.has_open_chunk_at_or_above(target_limit) {
             let _ = self.evacuate_above(engine, target_limit, events);
         }
-        if self.facts.segments.growth != Growth::Fixed {
+        if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit.div_ceil(self.segment_chunks).max(1).min(self.committed_segments);
             let mut releasable = 0u32;
             while self.committed_segments - releasable > target_segs {
@@ -1182,7 +1340,7 @@ impl VmPool {
             }
             if releasable > 0 {
                 let target = self.committed_segments.saturating_sub(releasable);
-                if let Some(pool) = engine.pool() && pool.release(target).is_ok() { self.committed_segments = target; }
+                if engine.release_segments(target).is_ok() { self.committed_segments = target; }
             }
         }
         Ok(())
@@ -1192,7 +1350,7 @@ impl VmPool {
         self.open_chunks.keys().any(|&l| self.table.physical(l).is_some_and(|p| p >= phys_limit))
     }
 
-    fn evacuate_above(&mut self, engine: &mut dyn Engine, new_limit: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
+    fn evacuate_above(&mut self, engine: &mut dyn DeviceDriver, new_limit: u32, events: &mut Vec<ShardEvent>) -> Result<()> {
         while self.has_open_chunk_at_or_above(new_limit) {
             if let Some((_, kind, id, slot, shape)) = self.next_eviction_page(UnpinMode::Droppable, None, Some(new_limit)) {
                 self.remove_page_state(kind, id);
@@ -1236,14 +1394,16 @@ impl VmPool {
             return Err(Error::Exhausted { resource: "chunks", wanted: to_move.len() as u64, available: free_dsts.len() as u64 });
         }
         let evacuation = Evacuation { moves: to_move.into_iter().zip(free_dsts).collect() };
-        let ek = engine.kind();
-        engine.pool().ok_or_else(|| Error::unsupported(ek, "evacuate"))?.evacuate(&evacuation)?;
+        if !self.supports_pool {
+            return Err(Error::unsupported(engine.kind(), "evacuate"));
+        }
+        engine.evacuate(&evacuation)?;
         self.table.apply(&evacuation)
     }
 
     // --- Autonomous Guest Roles ---
 
-    fn alloc_contiguous_slots(&mut self, engine: &mut dyn Engine, meta: ShapeMeta, count: u32, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
+    fn alloc_contiguous_slots(&mut self, engine: &mut dyn DeviceDriver, meta: ShapeMeta, count: u32, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
         if count == 0 { return Ok(Vec::new()); }
         let limit = self.committed_phys_limit();
         for (&logical, chunk) in &mut self.open_chunks {
@@ -1268,7 +1428,7 @@ impl VmPool {
         Ok(slots)
     }
 
-    fn alloc_footprint(&mut self, engine: &mut dyn Engine, meta: ShapeMeta, fp: Footprint, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
+    fn alloc_footprint(&mut self, engine: &mut dyn DeviceDriver, meta: ShapeMeta, fp: Footprint, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
         if fp.slots == 0 { return Ok(Vec::new()); }
         if fp.contiguous { return self.alloc_contiguous_slots(engine, meta, fp.slots, events); }
         let mut slots = Vec::with_capacity(fp.slots as usize);
@@ -1281,7 +1441,7 @@ impl VmPool {
         Ok(slots)
     }
 
-    fn alloc_scratch_place(&mut self, engine: &mut dyn Engine, bytes: u64, run_chunks: u32, events: &mut Vec<ShardEvent>) -> Result<ScratchPlace> {
+    fn alloc_scratch_place(&mut self, engine: &mut dyn DeviceDriver, bytes: u64, run_chunks: u32, events: &mut Vec<ShardEvent>) -> Result<ScratchPlace> {
         let Some(meta) = self.instance_shape.filter(|_| bytes > 0) else { return Ok(ScratchPlace::None); };
         if run_chunks <= 1 && meta.slot_bytes > 0 && bytes <= meta.slot_bytes.saturating_mul(u64::from(meta.slots_per_chunk)) {
             let slots_needed = u32::try_from(bytes.div_ceil(meta.slot_bytes)).unwrap_or(u32::MAX);
@@ -1302,7 +1462,7 @@ impl VmPool {
         Ok(ScratchPlace::Chunks { run, pieces })
     }
 
-    fn alloc_contiguous_chunk_run(&mut self, engine: &mut dyn Engine, meta: ShapeMeta, run: u32, events: &mut Vec<ShardEvent>) -> Result<u32> {
+    fn alloc_contiguous_chunk_run(&mut self, engine: &mut dyn DeviceDriver, meta: ShapeMeta, run: u32, events: &mut Vec<ShardEvent>) -> Result<u32> {
         for _ in 0..4 {
             let limit = self.committed_phys_limit();
             let (mut found, mut p) = (None, 0u32);
@@ -1354,10 +1514,10 @@ impl VmPool {
         }
     }
 
-    pub fn prepare_channel(&mut self, engine: &mut dyn Engine, reg: &mut ChannelRegistration, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
+    pub fn prepare_channel(&mut self, engine: &mut dyn DeviceDriver, reg: &mut ChannelRegistration, events: &mut Vec<ShardEvent>) -> Result<Vec<u32>> {
         if !self.initialized || !reg.slots.is_empty() { return Ok(Vec::new()); }
         let Some(meta) = self.channel_shape else { return Ok(Vec::new()); };
-        let Some(facts) = engine.channels_ref().map_or(Ok(None), |ch| ch.ring_facts(reg))? else { return Ok(Vec::new()); };
+        let Some(facts) = engine.ring_facts(reg)? else { return Ok(Vec::new()); };
         let slots = self.alloc_footprint(engine, meta, facts.footprint, events)?;
         reg.slots = slots.clone();
         Ok(slots)
@@ -1371,11 +1531,10 @@ impl VmPool {
         if let Some(meta) = self.channel_shape { for s in slots { self.free_device_slot(meta, s); } }
     }
 
-    pub fn prepare_instance(&mut self, engine: &mut dyn Engine, binding: &mut InstanceBinding, events: &mut Vec<ShardEvent>) -> Result<Option<OwnedGuestInstanceGuard>> {
+    pub fn prepare_instance(&mut self, engine: &mut dyn DeviceDriver, binding: &mut InstanceBinding, events: &mut Vec<ShardEvent>) -> Result<Option<OwnedGuestInstanceGuard>> {
         if !self.initialized { return Ok(None); }
-        let Some(programs) = engine.programs_ref() else { return Ok(None); };
-        let pfacts = programs.facts(binding.program)?;
-        let gstate = programs.guest_state(binding.program, &binding.extents, binding.geometry)?;
+        let pfacts = engine.program_facts(binding.program)?;
+        let gstate = engine.guest_state(binding.program, &binding.extents, binding.geometry)?;
 
         let mut owned = OwnedGuestInstance::default();
         let res = (|| -> Result<()> {
@@ -1566,53 +1725,49 @@ impl VmPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::chunk::{ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape, WeightKind, WeightShape, WeightUses};
-    use engine::fire::{FrameSubmission, FrameTicket, Lane};
-    use engine::load::{LoadRequest, Loaded};
-    use engine::program::ReadoutFacts;
-    use engine::transfer::{DeviceReach, KvCopy, StateCopy};
-    use engine::{Pool, Tiers, WeightCache};
+    use engine::chunk::{ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape, WeightKind, WeightShape};
+    use engine::driver::DriverLoaded;
+    use engine::fire::{FrameId, FrameSubmission, FrameTicket, Lane};
+    use engine::load::LoadRequest;
+    use engine::transfer::{DeviceReach, KvCopy};
 
     fn dev_domain() -> MemoryDomain { MemoryDomain::Device { ordinal: 0, reach: DeviceReach::Private } }
 
-    struct MockPoolEngine { table: ChunkTable, fail_copy: bool, rungs: Vec<(u32, u32)>, residencies: Vec<WeightResidency> }
-    impl MockPoolEngine { fn new(n: u32) -> Self { Self { table: ChunkTable::identity(n), fail_copy: false, rungs: Vec::new(), residencies: Vec::new() } } }
-
-    impl Engine for MockPoolEngine {
-        fn kind(&self) -> &'static str { "mock" }
-        fn committed_covers(&self) -> &'static [&'static str] { &[] }
-        fn skips_measuring(&self) -> bool { true }
-        fn measured_at_load(&self) -> Vec<String> { Vec::new() }
-        fn load(&mut self, _: LoadRequest) -> Result<Loaded> { Err(Error::unsupported("mock", "load")) }
-        fn readout_facts(&self) -> Result<ReadoutFacts> { Ok(ReadoutFacts::default()) }
-        fn submit(&mut self, _: &FrameSubmission) -> Result<FrameTicket> { Err(Error::unsupported("mock", "submit")) }
-        fn settle_frame(&mut self, _: &mut FrameTicket) -> Result<()> { Ok(()) }
-        fn pool(&mut self) -> Option<&mut dyn Pool> { Some(self) }
-        fn tiers(&mut self) -> Option<&mut dyn Tiers> { Some(self) }
-        fn weights(&mut self) -> Option<&mut dyn WeightCache> { Some(self) }
+    struct MockPoolEngine {
+        table: ChunkTable,
+        fail_copy: bool,
+        rungs: Vec<(u32, u32)>,
+        residencies: Vec<WeightResidency>,
+        released_to: Vec<u32>,
     }
-    impl WeightCache for MockPoolEngine {
-        fn set_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
+    impl MockPoolEngine {
+        fn new(n: u32) -> Self {
+            Self {
+                table: ChunkTable::identity(n),
+                fail_copy: false,
+                rungs: Vec::new(),
+                residencies: Vec::new(),
+                released_to: Vec::new(),
+            }
+        }
+    }
+
+    impl DeviceDriver for MockPoolEngine {
+        fn kind(&self) -> &'static str { "mock" }
+        fn load(&mut self, _: LoadRequest) -> Result<DriverLoaded> { Err(Error::unsupported("mock", "load")) }
+        fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> { Err(Error::unsupported("mock", "submit")) }
+        fn chunk_table(&mut self) -> Result<ChunkTable> { Ok(self.table.clone()) }
+        fn commit_segments(&mut self, _: u32) -> Result<()> { Ok(()) }
+        fn release_segments(&mut self, target: u32) -> Result<()> { self.released_to.push(target); Ok(()) }
+        fn set_rung(&mut self, f: u32, t: u32) -> Result<()> { self.rungs.push((f, t)); Ok(()) }
+        fn evacuate(&mut self, ev: &Evacuation) -> Result<()> { self.table.apply(ev) }
+        fn copy_slots(&mut self, _: &SlotCopy) -> Result<()> { if self.fail_copy { Err(Error::Device("injected".into())) } else { Ok(()) } }
+        fn copy_kv(&mut self, _: &KvCopy) -> Result<()> { Ok(()) }
+        fn settle_copies(&mut self) -> Result<()> { Ok(()) }
+        fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
             self.residencies.push(residency.clone());
             Ok(0)
         }
-        fn uses(&mut self) -> Result<WeightUses> { Ok(WeightUses::default()) }
-    }
-    impl Pool for MockPoolEngine {
-        fn commit(&mut self, _: u32) -> Result<()> { Ok(()) }
-        fn release(&mut self, _: u32) -> Result<()> { Ok(()) }
-        fn set_rung(&mut self, f: u32, t: u32) -> Result<()> { self.rungs.push((f, t)); Ok(()) }
-        fn evacuate(&mut self, ev: &Evacuation) -> Result<()> { self.table.apply(ev) }
-        fn chunk_table(&self) -> Result<ChunkTable> { Ok(self.table.clone()) }
-    }
-    impl Tiers for MockPoolEngine {
-        fn copy(&mut self, _: &SlotCopy) -> Result<()> { if self.fail_copy { Err(Error::Device("injected".into())) } else { Ok(()) } }
-        fn copy_landing(&mut self, c: &SlotCopy, _: u64) -> Result<bool> { self.copy(c)?; Ok(true) }
-        fn settle(&mut self) -> Result<()> { Ok(()) }
-        fn read(&mut self, _: &[(ShapeId, Vec<u32>)]) -> Result<Vec<u8>> { Ok(Vec::new()) }
-        fn write(&mut self, _: &[(ShapeId, Vec<u32>)], _: &[u8]) -> Result<()> { Ok(()) }
-        fn copy_kv(&mut self, _: &KvCopy) -> Result<()> { Ok(()) }
-        fn copy_state(&mut self, _: &StateCopy) -> Result<()> { Ok(()) }
     }
 
     fn init_pool(total: u32, host: u32, disk: u32, with_record: bool) -> (VmPool, MockPoolEngine) {
@@ -1904,5 +2059,63 @@ mod tests {
         assert!(matches!(pool.pages.get(&(PageKind::Kv, 40)), Some(PageState::Pinned { .. })));
         // Unknown source page must fail cleanly.
         assert!(pool.clone_pages(&mut eng, PageKind::Kv, &[(999, 41)], &mut ev).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn os_pressure_governor_shrinks_releases_segments_and_recovers() {
+        let dir = std::env::temp_dir().join(format!("pie-shard-gov-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pfile = dir.join("pressure");
+        std::fs::write(&pfile, "0.0").unwrap();
+
+        let mk = |id, kind, role| SlotShape {
+            id: ShapeId(id), kind, slot_bytes: 1024, slots_per_chunk: 2,
+            sets_per_working_set: 1, rows: Vec::new(), pinned: None, role,
+        };
+        let facts = ChunkFacts {
+            chunk_bytes: 2048,
+            total_chunks: 8,
+            segment_chunks: 2,
+            segments: SegmentFacts { committed: 4, max: 4, growth: Growth::Bottom },
+            shapes: vec![mk(0, SlotKind::List { tokens: 16, rate: 1, window: None }, SlotRole::State)],
+            act_chunks: vec![(64, 0)],
+            host_chunks: 4,
+            disk_chunks: 0,
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(8));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        pool.set_pressure_source(Some(engine::pressure::Source::File(pfile.clone())));
+
+        let mut ev = Vec::new();
+        // Enable full OS-pressure yielding (as on unified memory) with pressure = 0.0.
+        pool.update_budget(&mut eng, None, 1.0, &mut ev).unwrap();
+        let full_budget = pool.budget_chunks;
+        assert_eq!(full_budget, 8);
+
+        // Allocate and unpin Droppable pages across the upper segments.
+        let pages: Vec<u32> = (0..10).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut ev).unwrap();
+        pool.unpin_pages(&mut eng, PageKind::Kv, &pages, UnpinMode::Droppable, &mut ev).unwrap();
+        ev.clear();
+
+        // Spike OS pressure to 1.0 -> tick_pressure_now shrinks to floor, evicts droppable pages,
+        // releases elastic segments back to the OS, and emits CapacityChanged(pressure=1.0).
+        std::fs::write(&pfile, "1.0").unwrap();
+        assert!(pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
+        assert!(pool.budget_chunks < full_budget, "budget must shrink under pressure=1.0");
+        assert!(!eng.released_to.is_empty(), "elastic segments must be released under pressure");
+        assert!(
+            ev.iter().any(|e| matches!(e, ShardEvent::CapacityChanged { pressure, .. } if (*pressure - 1.0).abs() < 1e-3)),
+            "CapacityChanged must report live OS pressure"
+        );
+
+        // Ease OS pressure back to 0.0 -> budget recovers to full ceiling.
+        ev.clear();
+        std::fs::write(&pfile, "0.0").unwrap();
+        assert!(pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
+        assert_eq!(pool.budget_chunks, full_budget, "budget must recover when pressure eases");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

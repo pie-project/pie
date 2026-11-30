@@ -539,6 +539,103 @@ fn adapter_of(
         .map_err(fault)
 }
 
+impl Metal {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        if self.torn {
+            return Err(Error::Load(
+                "a weight reload failed partway, so this engine's weights are part old and \
+                 part new; reload them again before anything runs"
+                    .into(),
+            ));
+        }
+        frame.validate_for(
+            self.caps
+                .as_ref()
+                .map_or(engine::fire::Serves::NONE, engine::fire::Serves::of),
+        )?;
+        // The runtime's stamp of each step's stated shape, cross-checked
+        // against this load's stated set in debug builds.
+        if let Some(caps) = self.caps.as_ref() {
+            frame.debug_check_shapes(&caps.steps);
+        }
+        if let Some(shell) = self.shell.as_ref() {
+            let facts = &shell.trace().facts;
+            for step in &frame.steps {
+                step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
+            }
+        }
+        // Test builds: what was given back is poisoned before any step.
+        #[cfg(feature = "test-slot-fill")]
+        if self.shell.is_some() {
+            self.loaded_mut()?;
+        }
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
+        // A frame's rows are held while it is the open one: the steps of one
+        // its caller never settled are let go now.
+        if let Some((_, unsettled)) = self.pending.take()
+            && let Some(shell) = self.shell.as_mut()
+        {
+            for step in unsettled.iter().filter(|step| step.rows.is_none()) {
+                shell.forget(&step.landed);
+            }
+        }
+
+        let mut steps = Vec::with_capacity(frame.steps.len());
+        let mut pending = Vec::with_capacity(frame.steps.len());
+        let mut refused = None;
+        for (index, step) in frame.steps.iter().enumerate() {
+            if let Some(next) = frame.steps.get(index + 1) {
+                engine::Completion::expect_fire(self, next);
+            }
+            let at = engine::StepDone {
+                frame: id,
+                step: index as u32,
+            };
+            match self.fire_step(step, at) {
+                Ok((ticket, step_pending)) => {
+                    steps.push(ticket);
+                    pending.push(step_pending);
+                }
+                // A step's lanes refused past the first step: the frame is
+                // the steps before it (`engine::Error::Lanes`).
+                Err(error) if error.stops_frame_at(index) => {
+                    refused = Some(error);
+                    break;
+                }
+                Err(error) => {
+                    self.pending = None;
+                    // The steps this frame fired before the one that failed:
+                    // no one asks their rows.
+                    if let Some(shell) = self.shell.as_mut() {
+                        for step in &pending {
+                            shell.forget(&step.landed);
+                        }
+                    }
+                    self.tally_unbuilt();
+                    return Err(error);
+                }
+            }
+        }
+        self.tally_unbuilt();
+        let mut ticket = FrameTicket::of(id, steps, refused);
+        self.pending = Some((id, pending));
+        if !engine::Completion::asynchronous(self) {
+            self.settle_frame(&mut ticket)?;
+        }
+        Ok(ticket)
+    }
+}
+
+engine::impl_device_driver_for_engine!([] Metal);
+
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool
     /// within what the GPU can still be given (`Context::host_room`), read
@@ -1016,89 +1113,7 @@ impl Engine for Metal {
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        if self.torn {
-            return Err(Error::Load(
-                "a weight reload failed partway, so this engine's weights are part old and \
-                 part new; reload them again before anything runs"
-                    .into(),
-            ));
-        }
-        frame.validate_for(
-            self.caps
-                .as_ref()
-                .map_or(engine::fire::Serves::NONE, engine::fire::Serves::of),
-        )?;
-        // The runtime's stamp of each step's stated shape, cross-checked
-        // against this load's stated set in debug builds.
-        if let Some(caps) = self.caps.as_ref() {
-            frame.debug_check_shapes(&caps.steps);
-        }
-        if let Some(shell) = self.shell.as_ref() {
-            let facts = &shell.trace().facts;
-            for step in &frame.steps {
-                step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
-            }
-        }
-        // Test builds: what was given back is poisoned before any step.
-        #[cfg(feature = "test-slot-fill")]
-        if self.shell.is_some() {
-            self.loaded_mut()?;
-        }
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
-        // A frame's rows are held while it is the open one: the steps of one
-        // its caller never settled are let go now.
-        if let Some((_, unsettled)) = self.pending.take()
-            && let Some(shell) = self.shell.as_mut()
-        {
-            for step in unsettled.iter().filter(|step| step.rows.is_none()) {
-                shell.forget(&step.landed);
-            }
-        }
-
-        let mut steps = Vec::with_capacity(frame.steps.len());
-        let mut pending = Vec::with_capacity(frame.steps.len());
-        let mut refused = None;
-        for (index, step) in frame.steps.iter().enumerate() {
-            if let Some(next) = frame.steps.get(index + 1) {
-                engine::Completion::expect_fire(self, next);
-            }
-            let at = engine::StepDone {
-                frame: id,
-                step: index as u32,
-            };
-            match self.fire_step(step, at) {
-                Ok((ticket, step_pending)) => {
-                    steps.push(ticket);
-                    pending.push(step_pending);
-                }
-                // A step's lanes refused past the first step: the frame is
-                // the steps before it (`engine::Error::Lanes`).
-                Err(error) if error.stops_frame_at(index) => {
-                    refused = Some(error);
-                    break;
-                }
-                Err(error) => {
-                    self.pending = None;
-                    // The steps this frame fired before the one that failed:
-                    // no one asks their rows.
-                    if let Some(shell) = self.shell.as_mut() {
-                        for step in &pending {
-                            shell.forget(&step.landed);
-                        }
-                    }
-                    self.tally_unbuilt();
-                    return Err(error);
-                }
-            }
-        }
-        self.tally_unbuilt();
-        let mut ticket = FrameTicket::of(id, steps, refused);
-        self.pending = Some((id, pending));
-        if !engine::Completion::asynchronous(self) {
-            self.settle_frame(&mut ticket)?;
-        }
-        Ok(ticket)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn live(&self) -> engine::live::Live {

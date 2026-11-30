@@ -1,5 +1,5 @@
 //! Phase 0a hardware gate: 1-GPU CUDA running behind `Shard::local` and
-//! serialized `Shard::loopback` (`EngineBackendAdapter` + `StepControl`)
+//! serialized `Shard::loopback` (`ShardCore` + `StepControl`)
 //! matches direct `engine_cuda::Cuda` bitwise across prefill + multi-step
 //! decode with CUDA Graphs enabled.
 
@@ -15,7 +15,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::ShardEvent;
 use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
-use shard::{EngineBackendAdapter, Shard};
+use shard::{ShardCore, Shard};
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -103,12 +103,9 @@ impl TestRunner for engine_cuda::Cuda {
     fn load_model(&mut self, req: LoadRequest) -> engine::load::Loaded {
         self.load(req).expect("cuda model loads")
     }
-    fn prep_pages(&mut self, loaded: &engine::load::Loaded, pages: &[u32]) {
+    fn prep_pages(&mut self, loaded: &engine::load::Loaded, _pages: &[u32]) {
         let chunks = &loaded.caps.chunks;
-        if let Some(vm) = self.vm_memory() {
-            vm.alloc_pages(engine::wire::PageKind::Kv, pages)
-                .expect("alloc logical kv pages");
-        } else if chunks.segments.max > 0
+        if chunks.segments.max > 0
             && let Some(pool) = self.pool()
         {
             pool.commit(chunks.segments.committed.max(1))
@@ -247,10 +244,10 @@ fn a_shard_local_and_loopback_match_cuda() {
         run_engine(&mut direct, trace.clone(), path.clone());
     drop(direct);
 
-    // 2. Shard::local(EngineBackendAdapter(Cuda))
+    // 2. Shard::local(ShardCore(Cuda))
     let local_events = Arc::new(Mutex::new(0usize));
     let local_events_cb = Arc::clone(&local_events);
-    let mut local = Shard::local(Box::new(EngineBackendAdapter::new(
+    let mut local = Shard::local(Box::new(ShardCore::new(
         try_open_cuda(dir.path()).expect("open cuda for local shard"),
     )));
     local.set_event_sink(Arc::new(move |ev| {
@@ -262,10 +259,10 @@ fn a_shard_local_and_loopback_match_cuda() {
         run_engine(&mut local, trace.clone(), path.clone());
     drop(local);
 
-    // 3. Shard::loopback(EngineBackendAdapter(Cuda)) — full binary rmp-serde round-trip
+    // 3. Shard::loopback(ShardCore(Cuda)) — full binary rmp-serde round-trip
     let loop_events = Arc::new(Mutex::new(0usize));
     let loop_events_cb = Arc::clone(&loop_events);
-    let mut loopback = Shard::loopback(Box::new(EngineBackendAdapter::new(
+    let mut loopback = Shard::loopback(Box::new(ShardCore::new(
         try_open_cuda(dir.path()).expect("open cuda for loopback shard"),
     )));
     loopback.set_event_sink(Arc::new(move |ev| {
@@ -453,13 +450,13 @@ fn a_lora_adapter_matches_direct_cuda_through_shard_local() {
         .fold(0.0f32, f32::max);
     assert!(max_diff > 1e-3, "LoRA adapter must actually alter logits (max_diff={max_diff})");
 
-    let mut local = Shard::local(Box::new(EngineBackendAdapter::new(
+    let mut local = Shard::local(Box::new(ShardCore::new(
         try_open_cuda(dir.path()).expect("open cuda for local shard"),
     )));
     let (local_plain, local_adapted) = run_lora_engine(&mut local, trace.clone(), path.clone());
     drop(local);
 
-    let mut loopback = Shard::loopback(Box::new(EngineBackendAdapter::new(
+    let mut loopback = Shard::loopback(Box::new(ShardCore::new(
         try_open_cuda(dir.path()).expect("open cuda for loopback shard"),
     )));
     let (loop_plain, loop_adapted) = run_lora_engine(&mut loopback, trace, path);

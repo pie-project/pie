@@ -54,8 +54,8 @@ pub enum EngineOptions {
 
 pub use engine::Capabilities as EngineCapabilities;
 
-/// Pre-shard hardware engine handle wrapped into [`shard::EngineBackendAdapter`].
-pub type RawEngineBox = Box<dyn engine::Engine>;
+/// Pre-shard hardware driver handle wrapped directly into [`shard::ShardCore`].
+pub type DriverBox = Box<dyn engine::driver::DeviceDriver>;
 
 /// The index in a device name (`vulkan:1`, `tpu:0`), for a shell that drives
 /// one device; its family must be one of `families`.
@@ -90,7 +90,7 @@ fn device_index(devices: &[String], families: &[&str]) -> Result<u32> {
     all(feature = "metal", target_vendor = "apple")
 ))]
 fn ceiling_budgets(
-    engine: &dyn engine::Engine,
+    engine: &dyn engine::driver::DeviceDriver,
     max_context: Option<u32>,
 ) -> Result<engine::Budgets> {
     let ceiling = engine.fire_ceiling().ok_or_else(|| {
@@ -416,9 +416,9 @@ fn open_local_engine(
     max_context: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
-    opened: Option<RawEngineBox>,
+    opened: Option<DriverBox>,
 ) -> Result<(
-    RawEngineBox,
+    DriverBox,
     engine::Budgets,
     poem_ir::Platform,
     &'static str,
@@ -444,7 +444,7 @@ fn open_local_engine(
                 dump_device_boot(home, &boot, group_id, None);
             }
             let backend = engine_cuda::open(boot, runtime::engine::load::contract_for)
-                .map(|engine| Box::new(engine) as RawEngineBox)
+                .map(|engine| Box::new(engine) as DriverBox)
                 .map_err(::anyhow::Error::msg)?;
             Ok((
                 backend,
@@ -459,7 +459,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as RawEngineBox)
+                        .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -482,7 +482,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as RawEngineBox)
+                        .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -502,7 +502,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as RawEngineBox)
+                        .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -532,7 +532,7 @@ fn open_local_engine(
             let backend = opened.map_or_else(
                 || {
                     engine_xla::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
-                        .map(|engine| Box::new(engine) as RawEngineBox)
+                        .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
                 Ok,
@@ -605,7 +605,7 @@ pub(crate) fn create_engine_backend(
     max_context: Option<u32>,
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
-    opened: Option<RawEngineBox>,
+    opened: Option<DriverBox>,
 ) -> Result<GroupEngine> {
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
@@ -659,7 +659,7 @@ pub(crate) fn create_engine_backend(
     };
     let mut backend: runtime::engine::EngineBox =
         Box::new(shard::group::ShardGroup::solo(shard::Shard::local(
-            Box::new(shard::EngineBackendAdapter::from_box(raw_backend)),
+            Box::new(shard::ShardCore::new(raw_backend)),
         )));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
@@ -971,11 +971,11 @@ fn open_gpu_endpoints(
                     }
                 );
             }
-            let mut adapter = shard::EngineBackendAdapter::from_box(eng);
+            let mut core = shard::ShardCore::new(eng);
             if let Some(tok) = auth_token {
-                adapter = adapter.with_auth_token(tok.clone());
+                core = core.with_auth_token(tok.clone());
             }
-            shards.insert(shard_id, shard::Shard::local(Box::new(adapter)));
+            shards.insert(shard_id, shard::Shard::local(Box::new(core)));
             kinds.push(kind.to_string());
             budgets.push(b);
         } else {

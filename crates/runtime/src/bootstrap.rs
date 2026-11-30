@@ -473,8 +473,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             .iter()
             .any(|d| d.engine_backend.host_room().is_some()),
     );
-    let (_memory_yield, stated) = crate::governor::yield_for(memory_yield, unified_memory, room);
+    let (memory_yield, stated) = crate::governor::yield_for(memory_yield, unified_memory, room);
     tracing::info!("{stated}");
+    crate::policy::budgets::set_static_floor(None, memory_yield.share() as f32);
 
     // Each engine's readouts, a fire bound (`Engine::readout_facts`): a
     // fixed store's rows bound the rows one fire reads out, which the

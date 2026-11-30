@@ -1,8 +1,8 @@
 //! `crates/shard`: Value-stream `Shard` protocol endpoints (`Shard::local`,
-//! `Shard::loopback`, and `Shard::connect`) bridging [`engine::wire::Backend`]
-//! implementations and [`engine::Engine`] consumers.
+//! `Shard::loopback`, and `Shard::connect`) and [`ShardCore`] wrapping any
+//! [`engine::driver::DeviceDriver`] behind [`engine::wire::Backend`].
 
-pub mod adapter;
+pub mod core;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod dispatch;
 pub mod group;
@@ -35,7 +35,7 @@ use engine::{
     TapGroups, TapSink,
 };
 
-pub use adapter::EngineBackendAdapter;
+pub use core::ShardCore;
 pub use group::{DRAIN_GRACE, DrainReport};
 
 enum Transport {

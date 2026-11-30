@@ -463,18 +463,9 @@ pub trait Engine: Send {
     fn taps(&mut self) -> Option<&mut dyn Taps> {
         None
     }
-
-    /// Logical VM `Pin`/`Unpin` memory capability (Phase 0b / Rev 7 §2.4).
-    ///
-    /// When present, the shard owns physical chunks, segments, evacuations,
-    /// activation rungs, and off-device tiers autonomously; the runtime manages
-    /// logical page and record IDs through [`VmMemory`].
-    fn vm_memory(&mut self) -> Option<&mut dyn VmMemory> {
-        None
-    }
 }
 
-/// Capacity & active-pin debt telemetry emitted by a [`VmMemory`] shard.
+/// Capacity & active-pin debt telemetry emitted by a VM-managed shard.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CapacityUpdate {
     pub target_capacity_pages: u32,
@@ -484,52 +475,11 @@ pub struct CapacityUpdate {
     pub host_room: Option<i64>,
 }
 
-/// Callback invoked when a [`VmMemory`] shard autonomously evicts `Droppable` pages.
+/// Callback invoked when a VM-managed shard autonomously evicts `Droppable` pages.
 pub type EvictionSink = std::sync::Arc<dyn Fn(crate::wire::PageKind, Vec<u32>) + Send + Sync>;
 
-/// Callback invoked when a [`VmMemory`] shard updates its capacity / active-pin debt.
+/// Callback invoked when a VM-managed shard updates its capacity / active-pin debt.
 pub type CapacitySink = std::sync::Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
-
-/// Logical VM `Pin`/`Unpin` 4-verb + record + rung + budget contract (Rev 7 §2.4).
-pub trait VmMemory: Engine {
-    fn alloc_pages(&mut self, kind: crate::wire::PageKind, pages: &[u32]) -> Result<()>;
-
-    fn clone_pages(&mut self, kind: crate::wire::PageKind, pairs: &[(u32, u32)]) -> Result<()>;
-
-    fn unpin_pages(
-        &mut self,
-        kind: crate::wire::PageKind,
-        pages: &[u32],
-        mode: crate::wire::UnpinMode,
-    ) -> Result<()>;
-
-    fn pin_pages(&mut self, kind: crate::wire::PageKind, pages: &[u32]) -> Result<()>;
-
-    fn free_pages(&mut self, kind: crate::wire::PageKind, pages: &[u32]) -> Result<()>;
-
-    fn ensure_fire_tokens(&mut self, min_tokens: u32) -> Result<u32>;
-
-    fn update_budget(&mut self, device_bytes: Option<u64>, yield_ratio: f32) -> Result<()>;
-
-    /// Applies a coalesced batch of VM mutations in a single transport round-trip.
-    fn apply_vm_batch(&mut self, mutations: Vec<crate::wire::ShardMutation>) -> Result<()>;
-
-    /// Returns the immutable per-shard [`state::ShardLayout`] descriptors published
-    /// during `Open` for peer handshake & asymmetric `state::reshard::plan`.
-    fn shard_layouts(&self) -> Vec<state::ShardLayout> {
-        Vec::new()
-    }
-
-    /// Logical KV swap capacity (HostPinned + LocalDisk pages) managed autonomously
-    /// by the shard's `VmPool` (used by `ResidencyPlanner` for admission/swap gating).
-    fn swap_pages(&self) -> u32 {
-        0
-    }
-
-    fn on_evicted(&mut self, sink: EvictionSink);
-
-    fn on_capacity(&mut self, sink: CapacitySink);
-}
 
 pub trait Completion: Engine {
     /// Where a step's outcome goes. An engine that settles asynchronously

@@ -41,7 +41,7 @@ fn advise_cerebras_frames(runtime: &config::RuntimeConfig) {
 pub(crate) fn load_model_engines(
     user_cfg: &config::Config,
     home: &Path,
-    mut opened: Option<crate::backend::RawEngineBox>,
+    mut opened: Option<crate::backend::DriverBox>,
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
     engine::memory::on_return_freed_heap(crate::return_freed_heap);
@@ -227,7 +227,7 @@ pub enum Engine {
     /// The one `[engine]` names, opened here.
     Configured,
     /// One the host opened itself, such as the browser's WebGPU device.
-    Opened(crate::backend::RawEngineBox),
+    Opened(crate::backend::DriverBox),
     /// None: the runtime serves programs that never run a forward pass.
     None,
 }
@@ -422,7 +422,7 @@ fn create_engine_group(
     home: &Path,
     tp_degree: usize,
     frames_in_flight: u8,
-    opened: Option<crate::backend::RawEngineBox>,
+    opened: Option<crate::backend::DriverBox>,
 ) -> Result<GroupEngine> {
     let m = &cfg.model;
     let _ = (flavor, tp_degree);

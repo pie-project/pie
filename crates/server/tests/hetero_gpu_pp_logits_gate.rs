@@ -24,13 +24,13 @@ use engine::wire::{
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use poem_ir::Platform;
 use shard::group::ShardGroup;
-use shard::{EngineBackendAdapter, Shard};
+use shard::{Shard, ShardCore};
 
 const VULKAN_ZT: &str = "/tmp/pie-bench-home-vk/qwen3-0.6b.vulkan.zt";
 const DEPLOYMENT: &str = "qwen3-0.6b-bf16-kv-bf16";
 
 fn run_solo(backend: Box<dyn Engine>, req: engine::load::LoadRequest, teacher: Option<&[u32]>) -> (Vec<u32>, Vec<Vec<f32>>) {
-    let mut shard = Shard::local(Box::new(EngineBackendAdapter::from_box(backend)));
+    let mut shard = Shard::local(Box::new(ShardCore::new(backend)));
     let loaded = shard.load(req).expect("load solo shard");
     run_teacher_forced(&mut shard, &loaded, teacher)
 }
@@ -99,8 +99,8 @@ fn hetero_gpu_pp2_teacher_forced_logits_rel_rmse_gate() {
         comm: CommConfig::default(),
     };
     let shards = BTreeMap::from([
-        (0, Shard::local(Box::new(EngineBackendAdapter::from_box(open_cuda(&dirs[2])).with_auth_token(token.clone())))),
-        (1, Shard::local(Box::new(EngineBackendAdapter::from_box(open_vulkan(&dirs[3])).with_auth_token(token)))),
+        (0, Shard::local(Box::new(ShardCore::new(open_cuda(&dirs[2])).with_auth_token(token.clone())))),
+        (1, Shard::local(Box::new(ShardCore::new(open_vulkan(&dirs[3])).with_auth_token(token)))),
     ]);
     let mut group = ShardGroup::open(&plan, BTreeMap::from([(0, make_plan(0, req0)), (1, make_plan(1, req1))]), shards).expect("open hetero ShardGroup");
     group.attach_comm_coordinators(vec![edge_coord]);

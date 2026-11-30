@@ -15,7 +15,7 @@ use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Trace, Weight, ops};
-use shard::{EngineBackendAdapter, Shard};
+use shard::{ShardCore, Shard};
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -206,7 +206,7 @@ fn run_vm_shard_check(
     use_loopback: bool,
 ) {
     let wg = open_wgpu();
-    let adapter = Box::new(EngineBackendAdapter::new(wg));
+    let adapter = Box::new(ShardCore::new(wg));
     let mut shard = if use_loopback {
         Shard::loopback(adapter)
     } else {

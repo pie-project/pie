@@ -259,11 +259,188 @@ pub fn unregister_engine(engine_id: usize) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> EngineBox {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct TestEngineDriver<E> {
+        inner: E,
+        cur_client: Arc<AtomicU64>,
+        map: Arc<Mutex<HashMap<::engine::fire::FrameId, ::engine::fire::FrameId>>>,
+    }
+    impl<E: ::engine::Engine> ::engine::driver::DeviceDriver for TestEngineDriver<E> {
+        fn kind(&self) -> &'static str { self.inner.kind() }
+        fn bind_thread(&mut self) -> ::engine::Result<()> { self.inner.bind_thread() }
+        fn load(&mut self, req: ::engine::load::LoadRequest) -> ::engine::Result<::engine::driver::DriverLoaded> {
+            let loaded = self.inner.load(req)?;
+            ::engine::driver::driver_loaded_from_engine(&mut self.inner, loaded)
+        }
+        fn live(&self) -> ::engine::live::Live { self.inner.live() }
+        fn host_room(&self) -> Option<::engine::HostRoom> { self.inner.host_room() }
+        fn committed_covers(&self) -> &'static [&'static str] { self.inner.committed_covers() }
+        fn on_complete(&mut self, sink: ::engine::CompletionSink) {
+            if let Some(c) = self.inner.completion() {
+                let (cur, map) = (Arc::clone(&self.cur_client), Arc::clone(&self.map));
+                c.on_complete(Arc::new(move |mut done, outcome| {
+                    let mapped = map
+                        .lock()
+                        .unwrap()
+                        .get(&done.frame)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let c = cur.load(Ordering::Acquire);
+                            if c != u64::MAX { ::engine::fire::FrameId(c) } else { done.frame }
+                        });
+                    done.frame = mapped;
+                    sink(done, outcome);
+                }));
+            }
+        }
+        fn expect_fire(&mut self, step: &::engine::fire::Step) {
+            if let Some(c) = self.inner.completion() { c.expect_fire(step); }
+        }
+        fn submit(&mut self, id: ::engine::fire::FrameId, f: &::engine::fire::FrameSubmission) -> ::engine::Result<::engine::fire::FrameTicket> {
+            self.cur_client.store(id.0, Ordering::Release);
+            let res = self.inner.submit(f);
+            self.cur_client.store(u64::MAX, Ordering::Release);
+            if let Ok(ref t) = res && !t.steps.is_empty() {
+                self.map.lock().unwrap().insert(t.id, id);
+            }
+            res
+        }
+        fn settle_frame(&mut self, t: &mut ::engine::fire::FrameTicket) -> ::engine::Result<()> { self.inner.settle_frame(t) }
+        fn publish_landed(&mut self) -> ::engine::Result<()> {
+            if let Some(c) = self.inner.completion() { c.publish_landed() } else { Ok(()) }
+        }
+        fn prewarm_programs(&mut self, regs: &[::engine::ProgramRegistration]) -> ::engine::Result<()> {
+            let k = self.inner.kind();
+            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "prewarm_programs"))?.prewarm(regs)
+        }
+        fn register_program(&mut self, reg: &::engine::ProgramRegistration) -> ::engine::Result<(::engine::ProgramId, ::engine::FireFacts)> {
+            let k = self.inner.kind();
+            let id = self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "register_program"))?.register(reg)?;
+            let ff = self.inner.programs_ref().and_then(|p| p.fire_facts(id, &::engine::BindExtents::default()).ok()).unwrap_or_default();
+            Ok((id, ff))
+        }
+        fn close_program(&mut self, id: ::engine::ProgramId) -> ::engine::Result<()> {
+            let k = self.inner.kind();
+            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "close_program"))?.close_program(id)
+        }
+        fn bind_instance(&mut self, b: &::engine::InstanceBinding) -> ::engine::Result<::engine::BoundInstance> {
+            let k = self.inner.kind();
+            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "bind_instance"))?.bind(b)
+        }
+        fn close_instance(&mut self, id: ::engine::InstanceId) -> ::engine::Result<u64> {
+            let k = self.inner.kind();
+            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "close_instance"))?.close(id)
+        }
+        fn beam_list(&mut self, inst: ::engine::InstanceId, beam: u32) -> ::engine::Result<Vec<u32>> {
+            let k = self.inner.kind();
+            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "beam_list"))?.beam_list(inst, beam)
+        }
+        fn open_channel(&mut self, reg: &::engine::ChannelRegistration) -> ::engine::Result<::engine::RegisteredChannel> {
+            let k = self.inner.kind();
+            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "open_channel"))?.open(reg)
+        }
+        fn close_channel(&mut self, id: ::engine::ChannelId) -> ::engine::Result<()> {
+            let k = self.inner.kind();
+            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "close_channel"))?.close(id)
+        }
+        fn publish_channel(&mut self, inst: ::engine::InstanceId, ch: u32, cell: &[u8]) -> ::engine::Result<bool> {
+            let k = self.inner.kind();
+            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "publish_channel"))?.publish(inst, ch, cell)
+        }
+        fn take_channel(&mut self, inst: ::engine::InstanceId, ch: u32) -> ::engine::Result<Option<Vec<u8>>> {
+            let k = self.inner.kind();
+            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "take_channel"))?.take(inst, ch)
+        }
+    }
+
+    let mut engine = engine;
     let kind_static = engine.kind();
-    let mut adapter = shard::EngineBackendAdapter::new(engine);
-    let facts = adapter.prime_without_load();
+    let loaded = ::engine::load::Loaded {
+        caps: ::engine::caps::Capabilities {
+            device: ::engine::caps::DeviceFacts {
+                backend: kind_static.to_string(),
+                domain: ::engine::transfer::MemoryDomain::HostPinned,
+                sms: 1,
+                unified_memory: true,
+                fp8_native: false,
+                native_mxfp4_moe: false,
+                storage_alignment: 64,
+                storage_max_tile_bytes: 0,
+                codegen_backend: None,
+                library_forms: ::engine::caps::LibraryForms::default(),
+            },
+            pools: ::engine::caps::PoolFacts::default(),
+            chunks: ::engine::chunk::ChunkFacts::default(),
+            limits: ::engine::caps::FireLimits {
+                max_lanes: 16,
+                max_tokens: 2048,
+                max_page_refs: 256,
+                max_context: 2048,
+                prefill_rows: 0,
+                prefill_lanes: 0,
+                max_readouts: 0,
+                replayed_rows: 0,
+                dispatch_depth: 1,
+            },
+            ports: eta_ir::registry::PortMask::NONE,
+            geometry: eta_ir::registry::GeometryClass::Host,
+            kv_handle: None,
+            media_encode: false,
+            rs_verbs: false,
+            windowed_state: false,
+            rs_snapshots: 0,
+            bidirectional_attention: false,
+            adapter_attachments: false,
+            has_lora: false,
+            has_attn_page_mask: false,
+            draft_block: 0,
+            draft_mask_token: 0,
+            draft_proposals_from: 0,
+            facts: Default::default(),
+            inputs: Vec::new(),
+            classes: Default::default(),
+            guest_cost: ::engine::caps::GuestCost::default(),
+            frames_in_flight: 1,
+            mixed_lanes: ::engine::caps::MixedLanes::default(),
+            host_ops: ::engine::caps::HostOps::default(),
+            steps: ::engine::StatedSteps::default(),
+            pages_per_lane: false,
+            hold_for_arrivals: false,
+        },
+        facts: ::engine::load::LoadFacts::default(),
+    };
+    let info = ::engine::driver::DriverLoaded {
+        loaded,
+        device_facts: engine.device_facts().cloned(),
+        readout_facts: engine.readout_facts().unwrap_or_default(),
+        fire_ceiling: engine.fire_ceiling(),
+        tap_groups: engine.taps().and_then(|t| t.groups()),
+        cover_fingerprint: engine.cover_fingerprint(),
+        committed_covers: engine.committed_covers(),
+        skips_measuring: engine.skips_measuring(),
+        measured_at_load: engine.measured_at_load(),
+        has_completion: engine.completion().is_some(),
+        asynchronous: engine.completion().is_some_and(|c| c.asynchronous()),
+        disk_kv_tier: engine.disk_kv_tier(),
+        supports_pool: engine.pool().is_some(),
+        supports_tiers: engine.tiers().is_some(),
+        supports_programs: engine.programs_ref().is_some(),
+        supports_channels: engine.channels_ref().is_some(),
+        channel_hold_policy: ::engine::driver::channel_hold_policy_of(&engine),
+        supports_peers: engine.peers().is_some(),
+        supports_taps: engine.taps().is_some(),
+        initial_chunk_table: None,
+    };
+    let mut core = shard::ShardCore::new(TestEngineDriver {
+        inner: engine,
+        cur_client: Arc::new(AtomicU64::new(u64::MAX)),
+        map: Arc::new(Mutex::new(HashMap::new())),
+    });
+    let facts = core.prime_without_load(info);
     Box::new(shard::group::ShardGroup::solo(
-        shard::Shard::local_opened_with_kind(Box::new(adapter), kind_static, facts),
+        shard::Shard::local_opened_with_kind(Box::new(core), kind_static, facts),
     ))
 }
 

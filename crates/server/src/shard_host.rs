@@ -62,14 +62,14 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             feature = "wgpu",
             all(feature = "metal", target_vendor = "apple")
         ))]
-        let wrap = |eng: crate::backend::RawEngineBox| -> Box<dyn Backend> {
-            let mut adapter = shard::EngineBackendAdapter::from_box(eng)
+        let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
+            let mut core = shard::ShardCore::new(eng)
                 .with_auth_token(token_for_backend.clone())
                 .with_blob_cache_dir(home.join("cache").join("blobs"));
             if let Some(ckpt) = &checkpoint_override {
-                adapter = adapter.with_checkpoint_override(ckpt.clone());
+                core = core.with_checkpoint_override(ckpt.clone());
             }
-            Box::new(adapter)
+            Box::new(core)
         };
         #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         let dev_idx = || -> u32 {

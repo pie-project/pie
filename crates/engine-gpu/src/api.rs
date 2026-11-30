@@ -936,6 +936,8 @@ fn adapter_of<B: Host>(
         .map_err(fault)
 }
 
+engine::impl_device_driver_for_engine!([B: Host] Gpu<B> where Gpu<B>: Send);
+
 impl<B: Host> Engine for Gpu<B>
 where
     Gpu<B>: Send,
@@ -1430,16 +1432,7 @@ where
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        let submitted = self.submit_frame(frame);
-        // A frame whose step refused its lanes by name fired the steps
-        // before it alone: a refusal too.
-        if submitted
-            .as_ref()
-            .is_ok_and(|ticket| !ticket.refused.is_empty())
-        {
-            self.live.tally(engine::live::Tally::Refused, 1);
-        }
-        self.refused(submitted)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn measures_behind(&self) -> bool {
@@ -2042,8 +2035,27 @@ impl<B: Host> Gpu<B>
 where
     Gpu<B>: Send,
 {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted
+            .as_ref()
+            .is_ok_and(|ticket| !ticket.refused.is_empty())
+        {
+            self.live.tally(engine::live::Tally::Refused, 1);
+        }
+        self.refused(submitted)
+    }
+
     /// [`Engine::submit`] as fired, before its refusal is counted.
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         frame.validate_for(
             self.caps
                 .as_ref()
@@ -2060,8 +2072,11 @@ where
                 step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
             }
         }
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
 
         self.pending = None;
         // The frame before can no longer be asked for its rows.

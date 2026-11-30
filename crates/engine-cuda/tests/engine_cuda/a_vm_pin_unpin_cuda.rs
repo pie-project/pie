@@ -1,5 +1,5 @@
 //! Phase 0b hardware gate: 1-GPU CUDA running behind shard-autonomous `VmPool`
-//! (`EngineBackendAdapter::new_vm_managed` on both `Shard::local` and `Shard::loopback`)
+//! (`ShardCore::new_vm_managed` on both `Shard::local` and `Shard::loopback`)
 //! exercising the full logical VM `Pin`/`Unpin` 4-verb contract:
 //! 1. Logical-to-physical translation matching direct `Cuda` bitwise.
 //! 2. Lazy `UnpinPages(Droppable)` warm re-pin + budget-shrink autonomous
@@ -20,7 +20,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
-use shard::{EngineBackendAdapter, Shard};
+use shard::{ShardCore, Shard};
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -181,7 +181,7 @@ fn run_vm_suite(
     use_loopback: bool,
 ) {
     let cuda = try_open_cuda(cache_dir).expect("open cuda for vm shard");
-    let adapter = Box::new(EngineBackendAdapter::new(cuda));
+    let adapter = Box::new(ShardCore::new(cuda));
     let mut shard = if use_loopback {
         Shard::loopback(adapter)
     } else {
@@ -505,7 +505,7 @@ fn cuda_shard_group_publishes_shard_layout_and_plans_reshard() {
     let mut shards = std::collections::BTreeMap::new();
     shards.insert(
         0,
-        Shard::loopback(Box::new(EngineBackendAdapter::new(cuda))),
+        Shard::loopback(Box::new(ShardCore::new(cuda))),
     );
     let mut shard_plans = std::collections::BTreeMap::new();
     shard_plans.insert(

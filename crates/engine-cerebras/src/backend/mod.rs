@@ -562,11 +562,7 @@ impl Engine for CerebrasEngine {
 
     /// A frame's submit, its refusal counted ([`engine::live::Tally::Refused`]).
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        let submitted = self.submit_frame(frame);
-        if submitted.is_err() {
-            self.programs.live().tally(engine::live::Tally::Refused, 1);
-        }
-        submitted
+        self.submit_with_frame_id(None, frame)
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -815,17 +811,36 @@ impl Completion for CerebrasEngine {
 }
 
 impl CerebrasEngine {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted.is_err() {
+            self.programs.live().tally(engine::live::Tally::Refused, 1);
+        }
+        submitted
+    }
+
     /// The frame `submit` runs: posted on an asynchronous engine, else run
     /// whole here.
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         refuse_adapters(frame)?;
         frame.validate_for(
             self.caps
                 .as_ref()
                 .map_or(engine::fire::Serves::NONE, engine::fire::Serves::of),
         )?;
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
         if tracing::enabled!(target: "spatial_trace", tracing::Level::DEBUG) {
             tracing::debug!(target: "spatial_trace",
                 "spatial-trace frame: {} step(s), attachments {:?}",
@@ -890,3 +905,5 @@ fn refuse_adapters(frame: &FrameSubmission) -> EngineResult<()> {
     }
     Ok(())
 }
+
+engine::impl_device_driver_for_engine!([] CerebrasEngine);

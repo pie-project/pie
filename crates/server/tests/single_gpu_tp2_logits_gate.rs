@@ -21,7 +21,7 @@ use engine::wire::{
 };
 use poem_ir::Platform;
 use shard::group::ShardGroup;
-use shard::{EngineBackendAdapter, Shard};
+use shard::{Shard, ShardCore};
 
 #[test]
 fn single_gpu_cuda_tp2_uds_shm_teacher_forced_logits_gate() {
@@ -36,7 +36,7 @@ fn single_gpu_cuda_tp2_uds_shm_teacher_forced_logits_gate() {
 
     // 1. 1-rank CUDA oracle on `cuda:0`.
     let (ref_tokens, ref_logits) = {
-        let mut shard = Shard::local(Box::new(EngineBackendAdapter::from_box(open_cuda(&shared_cache))));
+        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
         let loaded = shard.load(gpu_load_req("qwen3-0.6b-bf16-kv-bf16", Platform::Cuda, &cuda_zt, 1)).expect("load 1-rank cuda");
         run_teacher_forced(&mut shard, &loaded, None)
     };
@@ -75,7 +75,7 @@ fn single_gpu_cuda_tp2_uds_shm_teacher_forced_logits_gate() {
         );
         shards.insert(
             rank,
-            Shard::local(Box::new(EngineBackendAdapter::from_box(open_cuda(&shared_cache)).with_auth_token(token.clone()))),
+            Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache)).with_auth_token(token.clone()))),
         );
     }
 

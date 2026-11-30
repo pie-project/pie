@@ -968,26 +968,7 @@ impl Engine for Cuda {
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        // The load serves from its first frame: no device buffer is made on
-        // this thread after (`device::alloc::serving_from_here`).
-        crate::device::alloc::serving_from_here();
-        if self.torn {
-            return Err(Error::Load(
-                "a weight reload failed partway, so this engine's weights are part old and \
-                 part new; reload them again before anything fires"
-                    .into(),
-            ));
-        }
-        let submitted = self.submit_frame(frame);
-        // A frame whose step refused its lanes by name fired the steps
-        // before it alone: a refusal too.
-        if submitted
-            .as_ref()
-            .is_ok_and(|ticket| !ticket.refused.is_empty())
-        {
-            engine::Engine::live(self).tally(engine::live::Tally::Refused, 1);
-        }
-        self.refused(submitted)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -1749,7 +1730,34 @@ impl Cuda {
         result
     }
 
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        crate::device::alloc::serving_from_here();
+        if self.torn {
+            return Err(Error::Load(
+                "a weight reload failed partway, so this engine's weights are part old and \
+                 part new; reload them again before anything fires"
+                    .into(),
+            ));
+        }
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted
+            .as_ref()
+            .is_ok_and(|ticket| !ticket.refused.is_empty())
+        {
+            engine::Engine::live(self).tally(engine::live::Tally::Refused, 1);
+        }
+        self.refused(submitted)
+    }
+
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         frame.validate_for(
             self.caps
                 .as_ref()
@@ -1761,8 +1769,11 @@ impl Cuda {
             frame.debug_check_shapes(&caps.steps);
         }
         self.validate_captures(frame)?;
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
         self.pending = None;
 
         let mut steps = Vec::with_capacity(frame.steps.len());
@@ -2482,3 +2493,5 @@ pub(crate) fn readout_facts() -> engine::ReadoutFacts {
         store_rows: None,
     }
 }
+
+engine::impl_device_driver_for_engine!([] Cuda);

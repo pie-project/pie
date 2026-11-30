@@ -16,6 +16,7 @@ pub mod channel;
 pub mod chunk;
 #[cfg(any(unix, windows, target_arch = "wasm32"))]
 pub mod disk;
+pub mod driver;
 pub mod engine;
 pub mod error;
 pub mod extent;
@@ -50,11 +51,12 @@ pub use chunk::{
     ResidentWeight, SegmentFacts, ShapeId, SlotCopy, SlotKind, SlotRole, SlotRun, SlotShape,
     WeightAtom, WeightKind, WeightResidency, WeightShape, WeightUses, WindowedLayer,
 };
+pub use driver::{DeviceDriver, DriverLoaded};
 pub use engine::{
     BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
     CompletionSink, Engine, EvictionSink, HostRoom, KvWrites, Landing, LandingSink, LaneFault,
     Peers, Pool, Prepared, ProgramCompile, Programs, StepDone, StepOutcome, TapGroups, TapSink,
-    Tapped, Taps, Tiers, VmMemory, WeightCache,
+    Tapped, Taps, Tiers, WeightCache,
 };
 pub use error::{Error, Result};
 pub use fire::{

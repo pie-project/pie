@@ -1,0 +1,883 @@
+//! Canonical shard backend (`ShardCore<D: DeviceDriver>`) owning `VmPool`,
+//! shard-local OS-pressure memory governance, remote weight slice streaming,
+//! direct shard-to-pool KV resharding, and direct `FrameId` execution without
+//! any `FrameIdMap` or `Engine` adapter indirection.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use engine::driver::{DeviceDriver, DriverLoaded};
+use engine::error::{Error, Result};
+use engine::fire::FrameSubmission;
+use engine::wire::{
+    ApplyAck, ApplyResult, Backend, EventSink, FrameAck, FramePacket, PageKind, ShardEvent,
+    ShardFacts, ShardLoadPlan, ShardMutation,
+};
+use engine::{StepDone, StepOutcome};
+
+fn arm_boot_activation_rung(
+    driver: &mut dyn DeviceDriver,
+    act_rungs: &[(u32, u32)],
+    span_on_demand: bool,
+    seg_chunks: u32,
+    act_span_chunks: Option<u32>,
+) -> Result<usize> {
+    let (Some(&(first_tokens, _)), Some(&(_, widest_chunks))) = (act_rungs.first(), act_rungs.last()) else {
+        return Ok(0);
+    };
+    let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
+    if span_on_demand && span_chunks > 0 {
+        let _ = driver.commit_span(span_chunks.div_ceil(seg_chunks));
+    }
+    for idx in (1..act_rungs.len()).rev() {
+        let target_tokens = act_rungs[idx].0;
+        if target_tokens <= first_tokens {
+            return Ok(idx);
+        }
+        match driver.set_rung(first_tokens, target_tokens) {
+            Ok(()) => return Ok(idx),
+            Err(Error::Exhausted { .. }) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                tracing::debug!(
+                    first_tokens,
+                    target_tokens,
+                    "boot activation rung exhausted under concurrent device pressure; stepping down"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(0)
+}
+
+fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
+    if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
+        cb(ev);
+    } else {
+        events.lock().unwrap().push(ev);
+    }
+}
+
+/// Direct shard backend wrapping any concrete [`DeviceDriver`].
+pub struct ShardCore<D: DeviceDriver> {
+    driver: D,
+    sink: Arc<Mutex<Option<EventSink>>>,
+    events: Arc<Mutex<Vec<ShardEvent>>>,
+    sync_frame: Arc<AtomicU64>,
+    sync_emitted: Arc<AtomicU32>,
+    vm_pool: crate::vm_pool::VmPool,
+    auth_token: Option<String>,
+    checkpoint_override: Option<std::path::PathBuf>,
+    blob_cache_dir: Option<std::path::PathBuf>,
+    multi_shard: bool,
+    stated_steps: engine::StatedSteps,
+    shard_layout: Option<state::ShardLayout>,
+    asynchronous: bool,
+    has_completion: bool,
+    supports_peers: bool,
+    supports_programs: bool,
+    supports_channels: bool,
+    page_size: u32,
+}
+
+impl<D: DeviceDriver> ShardCore<D> {
+    pub fn new(driver: D) -> Self {
+        Self {
+            driver,
+            sink: Arc::new(Mutex::new(None)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            sync_frame: Arc::new(AtomicU64::new(u64::MAX)),
+            sync_emitted: Arc::new(AtomicU32::new(0)),
+            vm_pool: crate::vm_pool::VmPool::new(),
+            auth_token: None,
+            checkpoint_override: None,
+            blob_cache_dir: None,
+            multi_shard: false,
+            stated_steps: engine::StatedSteps::default(),
+            shard_layout: None,
+            asynchronous: false,
+            has_completion: false,
+            supports_peers: false,
+            supports_programs: false,
+            supports_channels: false,
+            page_size: 16,
+        }
+    }
+
+    #[must_use]
+    pub fn with_auth_token(mut self, token: String) -> Self {
+        self.auth_token = Some(token);
+        self
+    }
+
+    #[must_use]
+    pub fn with_checkpoint_override(mut self, path: std::path::PathBuf) -> Self {
+        self.checkpoint_override = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_blob_cache_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.blob_cache_dir = Some(dir);
+        self
+    }
+
+    pub fn into_inner(self) -> D {
+        self.driver
+    }
+
+    pub fn inner(&self) -> &D {
+        &self.driver
+    }
+
+    pub fn inner_mut(&mut self) -> &mut D {
+        &mut self.driver
+    }
+
+    /// Primes completion/tap sinks and captures capabilities from a pre-built
+    /// [`DriverLoaded`] without invoking [`DeviceDriver::load`] (used by unit-test mocks).
+    pub fn prime_without_load(&mut self, info: DriverLoaded) -> ShardFacts {
+        self.install_sinks();
+        self.has_completion = info.has_completion;
+        self.asynchronous = info.asynchronous;
+        self.supports_peers = info.supports_peers;
+        self.supports_programs = info.supports_programs;
+        self.supports_channels = info.supports_channels;
+        ShardFacts {
+            kind: self.driver.kind().to_string(),
+            page_size: self.page_size,
+            loaded: info.loaded,
+            device_facts: info.device_facts,
+            readout_facts: info.readout_facts,
+            fire_ceiling: info.fire_ceiling,
+            tap_groups: info.tap_groups,
+            cover_fingerprint: info.cover_fingerprint,
+            committed_covers: info.committed_covers.iter().map(|s| (*s).to_string()).collect(),
+            skips_measuring: info.skips_measuring,
+            measured_at_load: info.measured_at_load,
+            asynchronous: info.asynchronous,
+            disk_kv_tier: info.disk_kv_tier,
+            supports_programs: info.supports_programs,
+            supports_channels: info.supports_channels,
+            channel_hold_policy: info.channel_hold_policy,
+            supports_peers: info.supports_peers,
+            supports_taps: info.supports_taps,
+            supports_vm_memory: false,
+            vm_swap_pages: 0,
+            shard_layout: None,
+        }
+    }
+
+    fn emit(&self, event: ShardEvent) {
+        push_event(&self.sink, &self.events, event);
+    }
+
+    fn run_vm<T>(
+        &mut self,
+        f: impl FnOnce(&mut crate::vm_pool::VmPool, &mut dyn DeviceDriver, &mut Vec<ShardEvent>) -> Result<T>,
+    ) -> Result<T> {
+        let mut evs = Vec::new();
+        let res = f(&mut self.vm_pool, &mut self.driver, &mut evs);
+        for ev in evs {
+            self.emit(ev);
+        }
+        res
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn translate_kv_pages(&self, pages: Vec<u32>) -> Result<Vec<u32>> {
+        if self.vm_pool.is_initialized() {
+            pages.iter().map(|&p| self.vm_pool.translate_kv_page(p)).collect()
+        } else {
+            Ok(pages)
+        }
+    }
+
+    fn install_sinks(&mut self) {
+        let (sink, events, sync_frame, sync_emitted) = (
+            Arc::clone(&self.sink),
+            Arc::clone(&self.events),
+            Arc::clone(&self.sync_frame),
+            Arc::clone(&self.sync_emitted),
+        );
+        self.driver.on_complete(Arc::new(move |done: StepDone, outcome: StepOutcome| {
+            if done.frame.0 == sync_frame.load(Ordering::Acquire) {
+                sync_emitted.fetch_add(1, Ordering::AcqRel);
+            }
+            push_event(
+                &sink,
+                &events,
+                ShardEvent::StepSettled {
+                    done,
+                    outcome,
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                },
+            );
+        }));
+        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
+        self.driver
+            .on_tapped(Arc::new(move |t| push_event(&sink, &events, ShardEvent::Tapped(t))));
+    }
+
+    fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
+        self.driver.bind_thread()?;
+        let kind = self.driver.kind();
+        match mutation {
+            ShardMutation::RegisterProgram { reg, prewarm_only } => {
+                if prewarm_only {
+                    self.driver.prewarm_programs(&[reg])?;
+                    Ok(ApplyResult::Unit)
+                } else {
+                    let (id, fire_facts) = self.driver.register_program(&reg)?;
+                    let fire_facts = if self.vm_pool.is_initialized() {
+                        engine::FireFacts::default()
+                    } else {
+                        fire_facts
+                    };
+                    Ok(ApplyResult::ProgramRegistered { id, fire_facts })
+                }
+            }
+            ShardMutation::CloseProgram(id) => {
+                self.driver.close_program(id)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::BindInstance(mut binding) => {
+                let guard = if self.supports_programs {
+                    self.run_vm(|vm, drv, evs| vm.prepare_instance(drv, &mut binding, evs))?
+                } else {
+                    None
+                };
+                let bound = match self.driver.bind_instance(&binding) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.vm_pool.release_instance_guard(guard);
+                        return Err(e);
+                    }
+                };
+                self.vm_pool.track_instance(bound.id, guard);
+                Ok(ApplyResult::BoundInstance(bound))
+            }
+            ShardMutation::CloseInstance(id) => {
+                let freed = self.driver.close_instance(id)?;
+                self.vm_pool.release_instance(id);
+                Ok(ApplyResult::U64(freed))
+            }
+            ShardMutation::BeamList { instance, beam } => {
+                let phys = self.driver.beam_list(instance, beam)?;
+                Ok(ApplyResult::U32Vec(self.vm_pool.reverse_translate_kv_pages(phys)))
+            }
+            ShardMutation::RegisterAdapter(reg) => {
+                self.driver.register_adapter(&reg)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::OpenChannel(mut reg) => {
+                let slots = if self.supports_channels {
+                    self.run_vm(|vm, drv, evs| vm.prepare_channel(drv, &mut reg, evs))?
+                } else {
+                    Vec::new()
+                };
+                let registered = match self.driver.open_channel(&reg) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.vm_pool.release_untracked_channel_slots(slots);
+                        return Err(e);
+                    }
+                };
+                self.vm_pool.track_channel(registered.id, slots);
+                Ok(ApplyResult::RegisteredChannel(registered))
+            }
+            ShardMutation::CloseChannel(id) => {
+                self.driver.close_channel(id)?;
+                self.vm_pool.release_channel(id);
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::PublishChannel { instance, channel, cell } => {
+                Ok(ApplyResult::Bool(self.driver.publish_channel(instance, channel, &cell)?))
+            }
+            ShardMutation::TakeChannel { instance, channel } => {
+                Ok(ApplyResult::OptBytes(self.driver.take_channel(instance, channel)?))
+            }
+            ShardMutation::ExportKvToPool { pool_addr, logical_keys, pages } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if !self.supports_peers {
+                        return Err(Error::unsupported(kind, "export_kv_to_pool"));
+                    }
+                    let layout = self
+                        .shard_layout
+                        .clone()
+                        .ok_or_else(|| Error::Invalid("ExportKvToPool before Open".into()))?;
+                    let phys = self.translate_kv_pages(pages)?;
+                    let data = self.driver.read_device_kv_bytes(&phys)?;
+                    let bytes_transferred =
+                        transport::reshard::push_shard_to_pool_sync(&pool_addr, &layout, &logical_keys, data)
+                            .map_err(Error::Device)?;
+                    Ok(ApplyResult::KvExported {
+                        bytes_transferred,
+                        layout: Box::new(layout),
+                    })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (pool_addr, logical_keys, pages);
+                    Err(Error::unsupported(kind, "export_kv_to_pool"))
+                }
+            }
+            ShardMutation::ImportKvFromPool { pool_addr, src_layouts, logical_keys, local_pages } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if !self.supports_peers {
+                        return Err(Error::unsupported(kind, "import_kv_from_pool"));
+                    }
+                    let layout = self
+                        .shard_layout
+                        .clone()
+                        .ok_or_else(|| Error::Invalid("ImportKvFromPool before Open".into()))?;
+                    let phys = self.translate_kv_pages(local_pages)?;
+                    let (buf, bytes_transferred) =
+                        transport::reshard::fetch_resharded_from_pool_sync(&pool_addr, &src_layouts, &layout, &logical_keys)
+                            .map_err(Error::Device)?;
+                    self.driver.write_device_kv_bytes(&phys, &buf)?;
+                    Ok(ApplyResult::KvImported { bytes_transferred })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                    Err(Error::unsupported(kind, "import_kv_from_pool"))
+                }
+            }
+            ShardMutation::ResolveStepControl { mut step, control } => {
+                if self.vm_pool.is_initialized() {
+                    self.vm_pool.translate_step(&mut step)?;
+                }
+                Ok(ApplyResult::StepControl(Box::new(
+                    self.driver.resolve_step_control(&step, control)?,
+                )))
+            }
+            ShardMutation::AllocPages { kind: PageKind::Record, pages } => {
+                self.run_vm(|vm, d, evs| {
+                    for &id in &pages {
+                        vm.alloc_record(d, id, evs)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::AllocPages { kind, pages } => {
+                self.run_vm(|vm, d, evs| vm.alloc_pages(d, kind, &pages, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::ClonePages { kind: PageKind::Record, pairs } => {
+                self.run_vm(|vm, d, evs| {
+                    for &(src, dst) in &pairs {
+                        vm.fork_record(d, src, dst, evs)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::ClonePages { kind, pairs } => {
+                self.run_vm(|vm, d, evs| vm.clone_pages(d, kind, &pairs, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::UnpinPages { kind: PageKind::Record, pages, mode } => {
+                self.run_vm(|vm, d, evs| vm.unpin_records(d, &pages, mode, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::UnpinPages { kind, pages, mode } => {
+                self.run_vm(|vm, d, evs| vm.unpin_pages(d, kind, &pages, mode, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::PinPages { kind: PageKind::Record, pages } => {
+                self.run_vm(|vm, d, evs| vm.pin_records(d, &pages, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::PinPages { kind, pages } => {
+                self.run_vm(|vm, d, evs| vm.pin_pages(d, kind, &pages, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::FreePages { kind: PageKind::Record, pages } => {
+                self.vm_pool.free_records(&pages)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::FreePages { kind, pages } => {
+                self.vm_pool.free_pages(kind, &pages)?;
+                Ok(ApplyResult::Unit)
+            }
+            ShardMutation::EnsureFireTokens(tokens) => {
+                Ok(ApplyResult::U32(self.run_vm(|vm, d, evs| vm.ensure_fire_tokens(d, tokens, evs))?))
+            }
+            ShardMutation::UpdateBudget { device_bytes, yield_ratio } => {
+                self.run_vm(|vm, d, evs| vm.update_budget(d, device_bytes, yield_ratio, evs))?;
+                Ok(ApplyResult::Unit)
+            }
+        }
+    }
+}
+
+impl<D: DeviceDriver> Backend for ShardCore<D> {
+    fn kind(&self) -> &str {
+        self.driver.kind()
+    }
+
+    fn open(&mut self, mut plan: ShardLoadPlan) -> Result<ShardFacts> {
+        plan.handshake.verify(&engine::wire::ShardHandshake::default())?;
+        self.install_sinks();
+        self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
+        if let Some(ckpt) = &self.checkpoint_override {
+            plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
+        } else if let engine::load::Checkpoint::Remote { local_path, stream_addr, model_tag } =
+            &plan.request.checkpoint
+        {
+            if local_path.is_file() {
+                plan.request.checkpoint = engine::load::Checkpoint::Path(local_path.clone());
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let cache_dir = self
+                        .blob_cache_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("pie-blob-cache"));
+                    let params = plan
+                        .request
+                        .trace
+                        .params
+                        .iter()
+                        .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
+                        .map(|p| checkpoint::stream::ParamSliceRequest {
+                            name: p.name.clone(),
+                            block_group: 1,
+                            cut: match &p.shard {
+                                poem_ir::Split::Cut { axis, segments, heads } => {
+                                    Some(checkpoint::stream::ParamCut {
+                                        axis: *axis,
+                                        segments: segments.clone(),
+                                        heads: heads.clone(),
+                                    })
+                                }
+                                _ => None,
+                            },
+                        })
+                        .collect();
+                    let req = checkpoint::stream::RankSliceRequest {
+                        model_tag: model_tag.clone(),
+                        tp_rank: plan.coord.tp_rank,
+                        tp_world: plan.coord.tp_size.max(1),
+                        params,
+                        have_key: None,
+                        auth_token: self.auth_token.clone(),
+                    };
+                    let mat = checkpoint::stream::fetch_rank_slices_to_cache(
+                        stream_addr,
+                        &req,
+                        &cache_dir,
+                        checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
+                    )
+                    .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
+                    tracing::info!(
+                        path = %mat.path.display(),
+                        key = %mat.manifest_key,
+                        bytes = mat.bytes_transferred,
+                        cache_hit = mat.cache_hit,
+                        "materialized remote shard weights"
+                    );
+                    plan.request.checkpoint = engine::load::Checkpoint::Path(mat.path);
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (stream_addr, model_tag);
+                    return Err(Error::Load(
+                        "remote weight streaming is unavailable on wasm32".into(),
+                    ));
+                }
+            }
+        }
+        self.driver
+            .configure_shard(plan.coord, &plan.comm, self.auth_token.as_deref())?;
+        let page_size = plan.request.budgets.page_size.max(1);
+        let shard_layout =
+            Some(engine::wire::shard_layout_from_trace(&plan.request.trace, plan.coord, page_size));
+        self.shard_layout = shard_layout.clone();
+
+        let mut info = self.driver.load(plan.request)?;
+        self.page_size = page_size;
+        self.stated_steps = info.loaded.caps.steps.clone();
+        self.has_completion = info.has_completion;
+        self.asynchronous = info.asynchronous;
+        self.supports_peers = info.supports_peers;
+        self.supports_programs = info.supports_programs;
+        self.supports_channels = info.supports_channels;
+
+        let device_domain = info
+            .device_facts
+            .as_ref()
+            .map_or(engine::transfer::MemoryDomain::HostPinned, |f| f.domain);
+        if !info.loaded.caps.chunks.shapes.is_empty() {
+            let (act_rungs, span_on_demand, seg_chunks, act_span_chunks) = (
+                info.loaded.caps.chunks.act_chunks.clone(),
+                info.loaded.caps.chunks.span_backed_on_demand,
+                info.loaded.caps.chunks.segment_chunks.max(1),
+                info.loaded.caps.chunks.act_span_chunks,
+            );
+            self.vm_pool
+                .set_capabilities(info.supports_pool, info.supports_tiers);
+            self.vm_pool.init(
+                &info.loaded.caps.chunks,
+                device_domain,
+                info.initial_chunk_table.take(),
+            );
+            if info.supports_pool {
+                let armed_idx = arm_boot_activation_rung(
+                    &mut self.driver,
+                    &act_rungs,
+                    span_on_demand,
+                    seg_chunks,
+                    act_span_chunks,
+                )?;
+                self.vm_pool.set_current_rung_idx(armed_idx);
+            }
+            self.vm_pool.boot_weights(&mut self.driver)?;
+            info.loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
+        }
+        let vm_active = self.vm_pool.is_initialized();
+
+        Ok(ShardFacts {
+            kind: self.driver.kind().to_string(),
+            page_size,
+            loaded: info.loaded,
+            device_facts: info.device_facts,
+            readout_facts: info.readout_facts,
+            fire_ceiling: info.fire_ceiling,
+            tap_groups: info.tap_groups,
+            cover_fingerprint: info.cover_fingerprint,
+            committed_covers: info
+                .committed_covers
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            skips_measuring: info.skips_measuring,
+            measured_at_load: info.measured_at_load,
+            asynchronous: info.asynchronous,
+            disk_kv_tier: !vm_active && info.disk_kv_tier,
+            supports_programs: info.supports_programs,
+            supports_channels: info.supports_channels,
+            channel_hold_policy: info.channel_hold_policy,
+            supports_peers: info.supports_peers,
+            supports_taps: info.supports_taps,
+            supports_vm_memory: vm_active,
+            vm_swap_pages: self.vm_pool.swap_kv_pages(),
+            shard_layout,
+        })
+    }
+
+    fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let mut results = Vec::with_capacity(mutations.len());
+        for m in mutations {
+            results.push(self.apply_one(m)?);
+        }
+        Ok(ApplyAck { results })
+    }
+
+    fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        if packet.steps.is_empty() {
+            return Err(Error::Invalid("FramePacket carries no steps".into()));
+        }
+        if self.multi_shard {
+            self.driver.bind_thread()?;
+        }
+        // Shard-local OS-pressure memory governor tick (2ns no-op when yield=0 and no host_room).
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+
+        let client_frame_id = packet.frame_id;
+        let mut steps = Vec::with_capacity(packet.steps.len());
+        for mut sp in packet.steps {
+            let ctrl = sp.control.base();
+            if ctrl.lanes() != sp.step.lanes.len() {
+                return Err(Error::Invalid(format!(
+                    "StepControl lane count ({}) != Step lanes ({})",
+                    ctrl.lanes(),
+                    sp.step.lanes.len()
+                )));
+            }
+            if self.multi_shard
+                && sp.step.attachments.is_empty()
+                && !ctrl.tokens.is_empty()
+                && ctrl.qo_indptr.len() == sp.step.lanes.len() + 1
+            {
+                for (i, lane) in sp.step.lanes.iter_mut().enumerate() {
+                    let (s, e) = (ctrl.qo_indptr[i] as usize, ctrl.qo_indptr[i + 1] as usize);
+                    if e <= ctrl.tokens.len() && e >= s {
+                        lane.tokens.clear();
+                        lane.tokens.extend_from_slice(&ctrl.tokens[s..e]);
+                    }
+                }
+            }
+            if self.vm_pool.is_initialized() {
+                self.vm_pool.translate_step(&mut sp.step)?;
+            }
+            if sp.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                let comp = engine::StepComposition::of(&sp.step.lanes);
+                let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
+                    Error::Invalid(format!(
+                        "shard {} has no covering recorded rung for step: {gap}",
+                        self.driver.kind()
+                    ))
+                })?;
+                if self.stated_steps.eager.contains(&shape.id) {
+                    return Err(Error::Invalid(format!(
+                        "shard {} matched eager rung {} for step {comp}",
+                        self.driver.kind(),
+                        shape.id
+                    )));
+                }
+                sp.step.shape = Some(shape);
+            }
+            for (instance, channel, cell) in sp.inbound_cells {
+                let _ = self.driver.publish_channel(instance, channel, &cell)?;
+            }
+            steps.push(sp.step);
+        }
+
+        let sync_settle = !self.asynchronous || packet.barrier;
+        if self.has_completion {
+            for s in &steps {
+                self.driver.expect_fire(s);
+            }
+        }
+        if sync_settle {
+            self.sync_emitted.store(0, Ordering::Release);
+            self.sync_frame.store(client_frame_id.0, Ordering::Release);
+        }
+        let step_shapes: Vec<_> = if self.multi_shard {
+            steps.iter().map(|s| s.shape).collect()
+        } else {
+            Vec::new()
+        };
+        let mut ticket = match self.driver.submit(client_frame_id, &FrameSubmission { steps }) {
+            Ok(t) => {
+                if self.multi_shard {
+                    let live = self.driver.live();
+                    for shape in step_shapes {
+                        live.fired(shape);
+                    }
+                }
+                t
+            }
+            Err(err) => {
+                if sync_settle {
+                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+
+        if sync_settle {
+            let settle_res = self.driver.settle_frame(&mut ticket);
+            if settle_res.is_ok() && self.has_completion {
+                let _ = self.driver.publish_landed();
+            }
+            self.sync_frame.store(u64::MAX, Ordering::Release);
+            settle_res?;
+            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
+            for idx in already..ticket.steps.len() {
+                self.emit(ShardEvent::StepSettled {
+                    done: StepDone {
+                        frame: client_frame_id,
+                        step: u32::try_from(idx).unwrap_or(u32::MAX),
+                    },
+                    outcome: StepOutcome::committed(),
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
+            }
+        }
+        Ok(FrameAck {
+            frame_id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+            live_tallies: self.driver.live().snapshot(),
+        })
+    }
+
+    fn drain_events(&mut self) -> Vec<ShardEvent> {
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    fn set_event_sink(&mut self, sink: EventSink) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+
+    fn bind_thread(&mut self) -> Result<()> {
+        self.driver.bind_thread()
+    }
+
+    fn live(&self) -> engine::live::Live {
+        self.driver.live()
+    }
+
+    fn host_room(&self) -> Option<engine::HostRoom> {
+        self.driver.host_room()
+    }
+
+    fn committed_covers_static(&self) -> &'static [&'static str] {
+        self.driver.committed_covers()
+    }
+
+    fn set_piggyback_channels(&mut self, _enabled: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::fire::{FrameId, FrameTicket};
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+    #[derive(Debug)]
+    struct MirrorProbe(Arc<[AtomicU64; 2]>);
+    impl engine::channel::MirrorMemory for MirrorProbe {
+        fn words(&self) -> &[AtomicU64] {
+            &self.0[..]
+        }
+        fn cells(&self) -> &[AtomicU8] {
+            &[]
+        }
+        fn cell_words(&self) -> &[AtomicU64] {
+            &[]
+        }
+    }
+
+    struct ChannelCursorDriver {
+        words: Arc<[AtomicU64; 2]>,
+    }
+    impl DeviceDriver for ChannelCursorDriver {
+        fn kind(&self) -> &'static str {
+            "cpu"
+        }
+        fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+            Err(Error::unsupported("cpu", "load"))
+        }
+        fn submit(&mut self, frame_id: FrameId, f: &FrameSubmission) -> Result<FrameTicket> {
+            self.words[1].fetch_add(1, Ordering::Release);
+            Ok(FrameTicket {
+                id: frame_id,
+                steps: vec![engine::fire::FireTicket::default(); f.steps.len()],
+                refused: vec![],
+            })
+        }
+        fn open_channel(
+            &mut self,
+            _: &engine::channel::ChannelRegistration,
+        ) -> Result<engine::channel::RegisteredChannel> {
+            Ok(engine::channel::RegisteredChannel {
+                id: engine::channel::ChannelId(1),
+                reader_wait_id: 0,
+                writer_wait_id: 0,
+                mirror: Some(engine::channel::HostMirror {
+                    capacity: 4,
+                    cell_bytes: 4,
+                    memory: Arc::new(MirrorProbe(Arc::clone(&self.words))),
+                }),
+            })
+        }
+        fn close_channel(&mut self, _: engine::channel::ChannelId) -> Result<()> {
+            Ok(())
+        }
+        fn publish_channel(&mut self, _: engine::program::InstanceId, _: u32, _: &[u8]) -> Result<bool> {
+            Ok(true)
+        }
+        fn take_channel(&mut self, _: engine::program::InstanceId, _: u32) -> Result<Option<Vec<u8>>> {
+            let h = self.words[0].load(Ordering::Acquire);
+            let t = self.words[1].load(Ordering::Acquire);
+            if h < t {
+                self.words[0].store(h + 1, Ordering::Release);
+                Ok(Some(vec![1, 2, 3, 4]))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn shard_core_completion_does_not_mutate_channel_mirror_behind_driver() {
+        let words = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let mut core = ShardCore::new(ChannelCursorDriver {
+            words: Arc::clone(&words),
+        });
+        core.set_piggyback_channels(true);
+        let step = engine::fire::Step::default();
+        let pkt = FramePacket {
+            frame_id: FrameId(42),
+            wave_slot: engine::wire::WaveSlot(0),
+            steps: vec![engine::wire::StepPacket {
+                control: engine::wire::ControlPlan::Inline(engine::wire::StepControl::from_step(&step, 16)),
+                step,
+                inbound_cells: vec![],
+            }],
+            barrier: false,
+        };
+        core.fire(pkt).unwrap();
+        let evs = core.drain_events();
+        assert!(matches!(
+            evs.as_slice(),
+            [ShardEvent::StepSettled { done: StepDone { frame: FrameId(42), step: 0 }, outbound_drained: false, .. }]
+        ));
+        assert_eq!(words[0].load(Ordering::Acquire), 0);
+        assert_eq!(words[1].load(Ordering::Acquire), 1);
+        let ack = core
+            .apply(vec![ShardMutation::TakeChannel {
+                instance: engine::program::InstanceId(1),
+                channel: 0,
+            }])
+            .unwrap();
+        match ack.results.as_slice() {
+            [ApplyResult::OptBytes(Some(b))] => assert_eq!(b.as_slice(), &[1, 2, 3, 4]),
+            other => panic!("unexpected TakeChannel ack: {other:?}"),
+        }
+        assert_eq!(words[0].load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn boot_activation_rung_steps_down_on_exhausted() {
+        struct CapDriver {
+            max_tokens: u32,
+            attempted: Vec<(u32, u32)>,
+        }
+        impl DeviceDriver for CapDriver {
+            fn kind(&self) -> &'static str {
+                "cpu"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("cpu", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::unsupported("cpu", "submit"))
+            }
+            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
+                self.attempted.push((from, to));
+                if to > self.max_tokens {
+                    Err(Error::Exhausted {
+                        resource: "act_rung",
+                        wanted: u64::from(to),
+                        available: u64::from(self.max_tokens),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut drv = CapDriver {
+            max_tokens: 128,
+            attempted: Vec::new(),
+        };
+        let rungs = [(32, 1), (128, 2), (512, 4)];
+        let idx = arm_boot_activation_rung(&mut drv, &rungs, false, 1, None).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(drv.attempted, vec![(32, 512), (32, 128)]);
+    }
+}
