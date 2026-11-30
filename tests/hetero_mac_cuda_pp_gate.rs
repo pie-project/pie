@@ -17,7 +17,6 @@ use common::{
     comm_channel, free_loopback_addr, post_chat_completion, rel_rmse, resolve_cuda_zt,
     run_teacher_forced, spawn_serve, spawn_shard, test_budgets, test_residency,
 };
-use engine::Engine;
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };

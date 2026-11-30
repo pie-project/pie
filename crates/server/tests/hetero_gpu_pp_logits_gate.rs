@@ -17,7 +17,7 @@ use common::{
     CUDA_ZT, DECODE_STEPS, assert_recorded_tallies, gpu_load_req, open_cuda, open_vulkan, rel_rmse,
     run_teacher_forced,
 };
-use engine::Engine;
+use engine::DeviceDriver;
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };
@@ -29,7 +29,7 @@ use shard::{Shard, ShardCore};
 const VULKAN_ZT: &str = "/tmp/pie-bench-home-vk/qwen3-0.6b.vulkan.zt";
 const DEPLOYMENT: &str = "qwen3-0.6b-bf16-kv-bf16";
 
-fn run_solo(backend: Box<dyn Engine>, req: engine::load::LoadRequest, teacher: Option<&[u32]>) -> (Vec<u32>, Vec<Vec<f32>>) {
+fn run_solo(backend: Box<dyn DeviceDriver>, req: engine::load::LoadRequest, teacher: Option<&[u32]>) -> (Vec<u32>, Vec<Vec<f32>>) {
     let mut shard = Shard::local(Box::new(ShardCore::new(backend)));
     let loaded = shard.load(req).expect("load solo shard");
     run_teacher_forced(&mut shard, &loaded, teacher)
