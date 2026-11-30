@@ -358,6 +358,81 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
             } => {
+                // Tier-1 `.poem` `attn.paged` dispatch (`kernels/{cuda,rocm}/attn/attn.poem`)
+                // for native BF16 paged KV pools across decode (`is_decode_plan`) and
+                // short ragged prefill (`<= 16` rows), including sliding window, causal &
+                // non-causal, and fire-staged custom/tree/wide masks. Long compute-bound
+                // prefill (`> 16` rows) stays on built-in Tensor Core `fa2::prefill` until
+                // P2 migrates Tensor Core MMA prefill into `kernels/cuda/attn/`.
+                let mask_supported = match *mask {
+                    None => true,
+                    Some(m) => self.is_port_value(m),
+                };
+                let span_rows = self.window().span().rows;
+                let use_poem_paged = self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16);
+                if mask_supported
+                    && use_poem_paged
+                    && let Some(packs) = self.loaded_packs()
+                    && packs.has_attn_paged()
+                {
+                    let pool = self.pool_absolute(*cache);
+                    let q_t = self.tensor(*q);
+                    if pool.keys.dtype == dtype::Dtype::Bf16
+                        && pool.values.dtype == dtype::Dtype::Bf16
+                        && q_t.dtype == dtype::Dtype::Bf16
+                        && pool.live == [0, 0]
+                        && *head_dim > 0
+                        && q_t.width.is_multiple_of(*head_dim)
+                        && let (Ok(k_stride), Ok(v_stride)) = (
+                            u32::try_from(pool.page_stride[0] / 2),
+                            u32::try_from(pool.page_stride[1] / 2),
+                        )
+                    {
+                        let q_heads = q_t.width / *head_dim;
+                        let span = self.window().span();
+                        let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
+                        let max_lanes = self.fire_lanes().max(span.lanes).max(1);
+                        let mask_bits_ptr = self
+                            .applied_masks(*mask)
+                            .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
+                            .map_or(0, |t| t.ptr);
+                        let call = poem_ir::BoundCall {
+                            symbol: "attn.paged".to_owned(),
+                            alt: 0,
+                            ins: vec![Some(*q), Some(*cache), None].into(),
+                            outs: vec![Some(*o)].into(),
+                            attrs: vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(q_heads),
+                                poem_ir::BoundAttr::U32(*kv_heads),
+                                poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                                poem_ir::BoundAttr::Bool(*causal),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::F32(0.0),
+                                poem_ir::BoundAttr::U32(max_lanes),
+                                poem_ir::BoundAttr::U32(k_stride),
+                                poem_ir::BoundAttr::U32(v_stride),
+                            ]
+                            .into(),
+                        };
+                        match packs.try_dispatch_attn_paged(
+                            self,
+                            &call,
+                            *cache,
+                            live_rows,
+                            mask_bits_ptr,
+                        ) {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(e) => {
+                                return Err(crate::kernels_cuda::Error::Backend {
+                                    op: "attn.paged",
+                                    detail: format!("{e}"),
+                                });
+                            }
+                        }
+                    }
+                }
                 if self.is_decode_plan(*plan) {
                     return attn::decode(
                         self.ctx(),

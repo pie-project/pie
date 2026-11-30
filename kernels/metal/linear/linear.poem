@@ -1,5 +1,5 @@
 # Metal Linear Kernel Manifest (`kernels/metal/linear/linear.poem`).
-# Composes Metal GEMM (`blas_gemm`) + MSL epilogues and macro LoRA / MoE kernels.
+# Composes Metal GEMM (`blas_gemm`) + real MSL epilogues and macro LoRA / MoE kernels.
 
 def _tg(width):
     return 128 if width <= 512 else 256
@@ -15,7 +15,7 @@ def _metal_matmul_bias_bf16(call, dev):
         blas_gemm("act", "w", "y_out", m, n, k),
         launch(
             source = "../elemwise/pointwise.metal",
-            entry = "pie_add_bias_bf16",
+            entry = "add_bias_bfloat16",
             constants = {0: n, 1: bias_f32},
             grid = [m, 1, 1],
             block = [_tg(n), 1, 1],
@@ -41,7 +41,7 @@ def _metal_matmul_softcap_bf16(call, dev):
         blas_gemm("act", "w", "y_out", m, n, k),
         launch(
             source = "../attn/logit_softcap.metal",
-            entry = "pie_softcap_bf16",
+            entry = "logit_softcap_bfloat16",
             constants = {0: n},
             grid = [m, 1, 1],
             block = [_tg(n), 1, 1],
@@ -62,7 +62,7 @@ def _metal_lora_add_bf16(call, dev):
         return None
     return launch(
         source = "lora.metal",
-        entry = "pie_lora_add_bf16",
+        entry = "lora_correct",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -83,7 +83,7 @@ def _metal_moe_combine_bf16(call, dev):
         return None
     return launch(
         source = "moe/select.metal",
-        entry = "pie_moe_combine_bf16",
+        entry = "select_gemv",
         constants = {0: w, 1: top_k},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],

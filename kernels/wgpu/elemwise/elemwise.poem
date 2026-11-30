@@ -1,6 +1,6 @@
 # WebGPU WGSL Elementwise Kernel Manifest (`kernels/wgpu/elemwise/elemwise.poem`).
 # Strictly enforces WebGPU's 8-storage-buffer binding budget (`dev.max_storage_buffers`)
-# and <= 16 KB workgroup shared memory cap on EVERY variant!
+# and <= 16 KB workgroup shared memory cap, aligned 1:1 with compiled Slang manifest entrypoints.
 
 WGPU_MAX_WORKGROUP_MEM = 16384
 
@@ -16,9 +16,10 @@ def _wgpu_rmsnorm_bf16(call, dev):
     if head_dim <= 0 or w % head_dim != 0:
         return None
     heads = w // head_dim
+    entry = "elemwise_norm_rms_bf16" if call.has("weight") else "elemwise_norm_rms_unscaled_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_rmsnorm",
+        entry = entry,
         grid = [call.bucket_rows, heads, 1],
         block = [128, 1, 1],
         smem = 1024,
@@ -39,7 +40,7 @@ def _wgpu_residual_add_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_residual_add",
+        entry = "elemwise_pointwise_residual_add_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, w],
@@ -60,7 +61,7 @@ def _wgpu_residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_residual_rmsnorm",
+        entry = "elemwise_norm_res_blend_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         smem = 1024,
@@ -81,8 +82,8 @@ def _wgpu_softcap_bf16(call, dev):
         return None
     w = call.cols("x")
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_softcap",
+        source = "../../include/slang_common/attn/merge.slang",
+        entry = "attn_merge_softcap_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         args = [IN("x"), OUT("y_out"), WINDOW, w, call.attr("cap", 30.0)],
@@ -96,26 +97,6 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_softcap_bf16)],
 )
 
-def _wgpu_relu2_bf16(call, dev):
-    if not _wgpu_ok(dev, 3, 0):
-        return None
-    w = call.cols("x")
-    return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_relu2",
-        grid = [call.bucket_rows, 1, 1],
-        block = [128, 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, w],
-    )
-
-kernel(
-    "fused.relu2",
-    target = "wgpu",
-    stage = "post_chain",
-    unconditional = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_relu2_bf16)],
-)
-
 def _wgpu_clamp_bf16(call, dev):
     w = call.cols("x")
     lo_attr = call.attr("lo")
@@ -125,7 +106,7 @@ def _wgpu_clamp_bf16(call, dev):
             return None
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_clamp_fixed",
+            entry = "elemwise_pointwise_clamp_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [128, 1, 1],
             args = [IN("x"), OUT("y"), WINDOW, w, lo_attr, hi_attr],
@@ -135,7 +116,7 @@ def _wgpu_clamp_bf16(call, dev):
             return None
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_clamp_learned",
+            entry = "elemwise_pointwise_clamp_learned_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [128, 1, 1],
             args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, w],
@@ -156,7 +137,7 @@ def _wgpu_add_bias_bf16(call, dev):
     w = call.cols("out")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_add_bias",
+        entry = "elemwise_pointwise_add_bias_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, w],
@@ -174,9 +155,10 @@ def _wgpu_layernorm_bf16(call, dev):
     if not _wgpu_ok(dev, 5, 1024):
         return None
     w = call.cols("x")
+    entry = "elemwise_norm_layernorm_bf16" if call.has("weight") else "elemwise_norm_layernorm_unscaled_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_layernorm",
+        entry = entry,
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         smem = 1024,
@@ -199,9 +181,10 @@ def _wgpu_rmsnorm_gated_bf16(call, dev):
     if hd <= 0 or w % hd != 0:
         return None
     heads = w // hd
+    entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_rmsnorm_gated",
+        entry = entry,
         grid = [call.bucket_rows, heads, 1],
         block = [128, 1, 1],
         smem = 1024,
@@ -223,7 +206,7 @@ def _wgpu_gate_sigmoid_mul_bf16(call, dev):
     gw = call.cols("gate")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_gate_sigmoid_mul",
+        entry = "elemwise_pointwise_sigmoid_mul_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128, 1, 1],
         args = [IN("x"), IN("gate"), OUT("y"), WINDOW, w, gw, call.attr("scale", 1.0)],
@@ -245,7 +228,7 @@ def _wgpu_glu_bf16(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/linear/glu.slang",
-        entry = "linear_glu_swiglu",
+        entry = "linear_glu_swiglu_bf16",
         grid = [call.bucket_rows * call.fan, 1, 1],
         block = [128, 1, 1],
         args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],

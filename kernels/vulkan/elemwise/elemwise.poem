@@ -1,6 +1,5 @@
 # Vulkan SPIR-V Elementwise Kernel Manifest (`kernels/vulkan/elemwise/elemwise.poem`).
-# Separate Vulkan manifest allowing BDA / subgroup ops and larger shared memory
-# (distinct from WebGPU's 8-storage-buffer / 16KB workgroup limit in `kernels/wgpu/`).
+# Aligned 1:1 with compiled Slang manifest entrypoints in `crates/engine-gpu/src/kernels_slang/`.
 
 def _vk_rmsnorm_bf16(call, dev):
     w = call.cols("x")
@@ -9,9 +8,10 @@ def _vk_rmsnorm_bf16(call, dev):
     if head_dim <= 0 or w % head_dim != 0:
         return None
     heads = w // head_dim
+    entry = "elemwise_norm_rms_bf16" if call.has("weight") else "elemwise_norm_rms_unscaled_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_rmsnorm",
+        entry = entry,
         grid = [call.bucket_rows, heads, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -31,15 +31,15 @@ def _vk_residual_add_bf16(call, dev):
     if call.attr("gated", False):
         has_lanes = call.has("lane_of_row")
         return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_gated_residual_add",
+            source = "../../include/slang_common/elemwise/modulate.slang",
+            entry = "elemwise_modulate_gated_residual_add_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
             args = [IN("x"), IN("y"), IN("g", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, w],
         )
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_residual_add",
+        entry = "elemwise_pointwise_residual_add_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out"), WINDOW, w],
@@ -58,7 +58,7 @@ def _vk_residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_residual_rmsnorm",
+        entry = "elemwise_norm_res_blend_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -77,8 +77,8 @@ kernel(
 def _vk_softcap_bf16(call, dev):
     w = call.cols("x")
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_softcap",
+        source = "../../include/slang_common/attn/merge.slang",
+        entry = "attn_merge_softcap_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("x"), OUT("y_out"), WINDOW, w, call.attr("cap", 30.0)],
@@ -92,24 +92,6 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_softcap_bf16)],
 )
 
-def _vk_relu2_bf16(call, dev):
-    w = call.cols("x")
-    return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_relu2",
-        grid = [call.bucket_rows, 1, 1],
-        block = [256, 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, w],
-    )
-
-kernel(
-    "fused.relu2",
-    target = "vulkan",
-    stage = "post_chain",
-    unconditional = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_relu2_bf16)],
-)
-
 def _vk_clamp_bf16(call, dev):
     w = call.cols("x")
     lo_attr = call.attr("lo")
@@ -117,7 +99,7 @@ def _vk_clamp_bf16(call, dev):
     if lo_attr != None and hi_attr != None:
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_clamp_fixed",
+            entry = "elemwise_pointwise_clamp_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
             args = [IN("x"), OUT("y"), WINDOW, w, lo_attr, hi_attr],
@@ -125,7 +107,7 @@ def _vk_clamp_bf16(call, dev):
     if call.has("lo") and call.has("hi"):
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_clamp_learned",
+            entry = "elemwise_pointwise_clamp_learned_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [256, 1, 1],
             args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, w],
@@ -144,7 +126,7 @@ def _vk_add_bias_bf16(call, dev):
     w = call.cols("out")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_add_bias",
+        entry = "elemwise_pointwise_add_bias_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, w],
@@ -160,9 +142,10 @@ kernel(
 
 def _vk_layernorm_bf16(call, dev):
     w = call.cols("x")
+    entry = "elemwise_norm_layernorm_bf16" if call.has("weight") else "elemwise_norm_layernorm_unscaled_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_layernorm",
+        entry = entry,
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -183,9 +166,10 @@ def _vk_rmsnorm_gated_bf16(call, dev):
     if hd <= 0 or w % hd != 0:
         return None
     heads = w // hd
+    entry = "elemwise_norm_gated_rms_sigmoid_bf16" if call.attr("act", "silu") == "sigmoid" else "elemwise_norm_gated_rms_bf16"
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
-        entry = "elemwise_norm_rmsnorm_gated",
+        entry = entry,
         grid = [call.bucket_rows, heads, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -205,7 +189,7 @@ def _vk_gate_sigmoid_mul_bf16(call, dev):
     gw = call.cols("gate")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_gate_sigmoid_mul",
+        entry = "elemwise_pointwise_sigmoid_mul_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("x"), IN("gate"), OUT("y"), WINDOW, w, gw, call.attr("scale", 1.0)],
@@ -222,8 +206,8 @@ kernel(
 def _vk_standardize_bf16(call, dev):
     w = call.cols("x")
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_standardize",
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_standardize_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("x"), IN("bias", offset = False), IN("scale", offset = False), OUT("y"), WINDOW, w],
@@ -241,7 +225,7 @@ def _vk_snake_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_snake",
+        entry = "elemwise_pointwise_snake_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("x"), IN("alpha", offset = False), IN("beta", offset = False), OUT("y"), WINDOW, w],
@@ -259,8 +243,8 @@ def _vk_moe_sigmoid_gate_add_bf16(call, dev):
     w = call.cols("routed")
     gw = call.cols("gate")
     return launch(
-        source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_moe_sigmoid_gate_add",
+        source = "../../include/slang_common/linear/moe/combine.slang",
+        entry = "linear_moe_combine_sigmoid_gate_add_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), WINDOW, w, gw],
@@ -281,7 +265,7 @@ def _vk_merge_lse_bf16(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/attn/merge.slang",
-        entry = "attn_merge_lse",
+        entry = "attn_merge_lse_bf16",
         grid = [call.bucket_rows, heads, 1],
         block = [256, 1, 1],
         args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse") if call.has("lse") else NULL_PTR, WINDOW, heads, hd],
@@ -299,9 +283,11 @@ def _vk_glu_bf16(call, dev):
     inter = call.attr("inter", call.cols("y"))
     if inter <= 0:
         return None
+    act = call.attr("act", "swiglu")
+    entry = "linear_glu_geglu_tanh_bf16" if act == "geglu_tanh" else ("linear_glu_situ_bf16" if act == "situ" else "linear_glu_swiglu_bf16")
     return launch(
         source = "../../include/slang_common/linear/glu.slang",
-        entry = "linear_glu_swiglu",
+        entry = entry,
         grid = [call.bucket_rows * call.fan, 1, 1],
         block = [256, 1, 1],
         args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],
@@ -321,7 +307,7 @@ def _vk_hc_rmsnorm_f32(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/elemwise/hc.slang",
-        entry = "elemwise_hc_rmsnorm_f32",
+        entry = "elemwise_hc_rmsnorm_f32_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -343,7 +329,7 @@ def _vk_hc_mix_bf16(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/elemwise/hc.slang",
-        entry = "elemwise_hc_mix",
+        entry = "elemwise_hc_mix_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("gates"), IN("normed"), OUT("y"), WINDOW, total // streams, streams],
@@ -364,7 +350,7 @@ def _vk_hc_inject_bf16(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/elemwise/hc.slang",
-        entry = "elemwise_hc_inject",
+        entry = "elemwise_hc_inject_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         args = [IN("o"), IN("gates"), IN("hyper"), OUT("y"), WINDOW, hidden, streams],
@@ -385,7 +371,7 @@ def _vk_ple_gate_bf16(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/elemwise/hc.slang",
-        entry = "elemwise_hc_ple_gate",
+        entry = "elemwise_hc_ple_gate_bf16",
         grid = [call.bucket_rows, streams, 1],
         block = [256, 1, 1],
         args = [IN("key"), IN("query"), IN("value"), OUT("y"), WINDOW, hidden, streams],

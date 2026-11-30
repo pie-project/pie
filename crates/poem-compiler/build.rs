@@ -73,6 +73,7 @@ fn main() {
     let models_lib_dir = workspace_root.join("models/lib");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    let kernels_canon = fs::canonicalize(&kernels_dir).unwrap_or_else(|_| kernels_dir.clone());
     println!("cargo:rerun-if-changed={}", kernels_dir.display());
     println!("cargo:rerun-if-changed={}", patterns_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
@@ -132,26 +133,32 @@ fn main() {
                 let src = fs::read_to_string(&path)
                     .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
                 let parent_dir = path.parent().unwrap_or(&target_dir);
-                // Discover referenced source files (`source = "..."`) for embedding + impl_hash.
+                // Discover referenced kernel source files (inline `source = "..."` or
+                // variable-bound `"foo.metal"` / `"../bar.csl"` paths) for embedding + impl_hash.
                 let mut ref_sources: Vec<(String, PathBuf)> = Vec::new();
-                for chunk in src.split("source = \"").skip(1) {
-                    if let Some(end) = chunk.find('"') {
-                        let sref = &chunk[..end];
-                        let candidate = if kernels_dir.join(sref).is_file() {
-                            Some(kernels_dir.join(sref))
-                        } else if parent_dir.join(sref).is_file() {
-                            Some(parent_dir.join(sref))
-                        } else {
-                            None
-                        };
-                        if let Some(abs_src) = candidate {
-                            let rel_src = abs_src
-                                .strip_prefix(&kernels_dir)
-                                .unwrap()
-                                .to_string_lossy()
-                                .replace('\\', "/");
+                for chunk in src.split('"').skip(1).step_by(2) {
+                    let sref = chunk;
+                    let has_ext = SOURCE_EXTS
+                        .iter()
+                        .any(|ext| sref.ends_with(&format!(".{ext}")));
+                    if !has_ext {
+                        continue;
+                    }
+                    let candidate = if kernels_dir.join(sref).is_file() {
+                        Some(kernels_dir.join(sref))
+                    } else if parent_dir.join(sref).is_file() {
+                        Some(parent_dir.join(sref))
+                    } else {
+                        None
+                    };
+                    if let Some(raw_src) = candidate {
+                        let abs_src = fs::canonicalize(&raw_src).unwrap_or(raw_src);
+                        if let Ok(stripped) = abs_src.strip_prefix(&kernels_canon) {
+                            let rel_src = stripped.to_string_lossy().replace('\\', "/");
                             println!("cargo:rerun-if-changed={}", abs_src.display());
-                            embedded_sources.entry(rel_src.clone()).or_insert_with(|| abs_src.clone());
+                            embedded_sources
+                                .entry(rel_src.clone())
+                                .or_insert_with(|| abs_src.clone());
                             ref_sources.push((rel_src, abs_src));
                         }
                     }

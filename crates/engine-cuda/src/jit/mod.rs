@@ -135,6 +135,7 @@ pub fn compile_nvrtc(
 
     let mut major = 0i32;
     let mut minor = 0i32;
+    // SAFETY: `major` and `minor` are valid stack out-pointers for `nvrtcVersion`.
     let ver_code = unsafe { nvrtc::nvrtcVersion(&raw mut major, &raw mut minor) };
     if ver_code != nvrtc::nvrtcResult::NVRTC_SUCCESS {
         return Err(format!("nvrtcVersion failed: {}", ver_code as i32));
@@ -204,6 +205,7 @@ pub fn compile_nvrtc(
     impl Drop for Prog {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `nvrtcCreateProgram` and is owned by `Prog`.
                 unsafe {
                     let _ = nvrtc::nvrtcDestroyProgram(&raw mut self.0);
                 }
@@ -212,6 +214,7 @@ pub fn compile_nvrtc(
     }
 
     let mut raw_prog: nvrtc::nvrtcProgram = std::ptr::null_mut();
+    // SAFETY: all CString pointers and header arrays stay alive across the call.
     let create_rc = unsafe {
         nvrtc::nvrtcCreateProgram(
             &raw mut raw_prog,
@@ -232,6 +235,7 @@ pub fn compile_nvrtc(
         .map(|e| CString::new(*e).map_err(|err| err.to_string()))
         .collect::<Result<_, _>>()?;
     for expr in &c_wanted {
+        // SAFETY: `prog.0` is live and `expr` is a valid NUL-terminated expression.
         let rc = unsafe { nvrtc::nvrtcAddNameExpression(prog.0, expr.as_ptr()) };
         if rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
             return Err(format!(
@@ -252,14 +256,17 @@ pub fn compile_nvrtc(
     }
     let opt_ptrs: Vec<*const c_char> = opt_strings.iter().map(|s| s.as_ptr()).collect();
 
+    // SAFETY: `prog.0` and `opt_ptrs` are valid for the duration of compilation.
     let comp_rc = unsafe {
         nvrtc::nvrtcCompileProgram(prog.0, opt_ptrs.len() as i32, opt_ptrs.as_ptr())
     };
     if comp_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
         let mut log_size = 0usize;
+        // SAFETY: `prog.0` is live and `log_size` is a valid out-pointer.
         let _ = unsafe { nvrtc::nvrtcGetProgramLogSize(prog.0, &raw mut log_size) };
         let mut log_buf = vec![0u8; log_size];
         if log_size > 0 {
+            // SAFETY: `log_buf` has capacity `log_size` bytes as reported by NVRTC.
             let _ = unsafe { nvrtc::nvrtcGetProgramLog(prog.0, log_buf.as_mut_ptr().cast()) };
         }
         let log = String::from_utf8_lossy(&log_buf).into_owned();
@@ -267,6 +274,7 @@ pub fn compile_nvrtc(
     }
 
     let mut cubin_size = 0usize;
+    // SAFETY: `prog.0` compiled successfully and `cubin_size` is a valid out-pointer.
     let sz_rc = unsafe { nvrtc::nvrtcGetCUBINSize(prog.0, &raw mut cubin_size) };
     if sz_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS || cubin_size == 0 {
         return Err(format!(
@@ -275,6 +283,7 @@ pub fn compile_nvrtc(
         ));
     }
     let mut cubin = vec![0u8; cubin_size];
+    // SAFETY: `cubin` has `cubin_size` writable bytes matching `nvrtcGetCUBINSize`.
     let get_rc = unsafe { nvrtc::nvrtcGetCUBIN(prog.0, cubin.as_mut_ptr().cast()) };
     if get_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
         return Err(format!("nvrtcGetCUBIN({unit_name}) failed: {}", get_rc as i32));
@@ -283,6 +292,7 @@ pub fn compile_nvrtc(
     let mut lowered_names = HashMap::with_capacity(wanted_entries.len());
     for (orig, c_expr) in wanted_entries.iter().zip(&c_wanted) {
         let mut lowered: *const c_char = std::ptr::null();
+        // SAFETY: `prog.0` is compiled and `c_expr` was registered via `nvrtcAddNameExpression`.
         let rc = unsafe { nvrtc::nvrtcGetLoweredName(prog.0, c_expr.as_ptr(), &raw mut lowered) };
         if rc != nvrtc::nvrtcResult::NVRTC_SUCCESS || lowered.is_null() {
             return Err(format!(
@@ -290,6 +300,7 @@ pub fn compile_nvrtc(
                 rc as i32
             ));
         }
+        // SAFETY: `lowered` is a NUL-terminated string owned by `prog.0` until `Prog::drop`.
         let mangled = unsafe { CStr::from_ptr(lowered) }
             .to_string_lossy()
             .into_owned();

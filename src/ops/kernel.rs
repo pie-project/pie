@@ -464,6 +464,21 @@ fn verify_impl_artifacts(symbol: &str, kimpl: &poem_ir::KernelImpl) -> Result<()
             }
             Ok(())
         }
+        poem_ir::KernelImpl::PoemConfigure(cfg) => {
+            if cfg.variants.is_empty() {
+                bail!("`{symbol}` declares 0 `configure` variants");
+            }
+            if cfg.manifest_source.is_empty() {
+                bail!("`{symbol}` has empty `.poem` configure source");
+            }
+            Ok(())
+        }
+        poem_ir::KernelImpl::Launch(plan) => {
+            if plan.passes.is_empty() {
+                bail!("`{symbol}` declares 0 launch passes");
+            }
+            Ok(())
+        }
         poem_ir::KernelImpl::SoPlugin { library, entry, .. } => {
             let mut reg = pie_kernel_abi::loader::PluginRegistry::new();
             reg.load_and_register(symbol, Path::new(library), entry)

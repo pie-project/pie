@@ -1,4 +1,5 @@
 # Vulkan SPIR-V Attention Kernel Manifest (`kernels/vulkan/attn/attn.poem`).
+# Aligned 1:1 with compiled Slang manifest entrypoints in `crates/engine-gpu/src/kernels_slang/`.
 
 def _vk_paged_sdpa(call, dev):
     hd = call.attr("head_dim", 128)
@@ -8,7 +9,7 @@ def _vk_paged_sdpa(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/attn/sdpa.slang",
-        entry = "attn_sdpa_paged",
+        entry = "attn_sdpa_fold_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [128, 1, 1],
         smem = 16384,
@@ -29,7 +30,7 @@ def _vk_mla_latents(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/attn/mla.slang",
-        entry = "attn_mla_latents",
+        entry = "attn_mla_latents_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
@@ -51,7 +52,7 @@ def _vk_mla_decode(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/attn/mla.slang",
-        entry = "attn_mla_decode",
+        entry = "attn_mla_paged_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [128, 1, 1],
         smem = 16384,

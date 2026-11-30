@@ -285,6 +285,18 @@ impl LoadedGpuPacks {
             }
 
             let slots = self.slots.get(&call.symbol);
+            let find_in = |name: &str| {
+                let idx = slots
+                    .and_then(|s| s.0.iter().position(|n| n == name))
+                    .or_else(|| name.parse::<usize>().ok())?;
+                call.ins.get(idx).copied().flatten()
+            };
+            let find_out = |name: &str| {
+                let idx = slots
+                    .and_then(|s| s.1.iter().position(|n| n == name))
+                    .or_else(|| name.parse::<usize>().ok())?;
+                call.outs.get(idx).copied().flatten()
+            };
             for op in &plan.passes {
                 match op {
                     poem_ir::PassOp::Launch(pass) => {
@@ -295,7 +307,28 @@ impl LoadedGpuPacks {
                         }
                         run.ctx.fire(fire, &args).map_err(crate::error::kernel)?;
                     }
-                    poem_ir::PassOp::BlasGemm(_) => return Ok(false),
+                    poem_ir::PassOp::BlasGemm(bg) => {
+                        let (Some(a_id), Some(b_id), Some(out_id)) =
+                            (find_in(&bg.a), find_in(&bg.b), find_out(&bg.out))
+                        else {
+                            return Ok(false);
+                        };
+                        if run.banked(b_id).is_some() || run.maybe_stored(b_id).is_some() {
+                            return Ok(false);
+                        }
+                        run.gemm(a_id, b_id, |tactic| {
+                            let ([act, y], window) = run.windowed([a_id, out_id]);
+                            crate::kernels_slang::linear::gemm::matmul(
+                                run.ctx,
+                                tactic,
+                                act,
+                                run.tensor(b_id),
+                                y,
+                                window,
+                            )
+                        })
+                        .map_err(crate::error::kernel)?;
+                    }
                 }
             }
             Ok(true)
@@ -385,11 +418,60 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
             Some(vid) => Ok(run.tensor(vid).arg()),
             None => run.ctx.absent().map_err(crate::error::kernel),
         },
+        LaunchArg::InAuxPtr { slot, index } => match find_in(slot) {
+            Some(vid) => {
+                if let Some(bank) = run.banked(vid) {
+                    return match index {
+                        0 => Ok(bank.scales.arg()),
+                        1 => match bank.biases {
+                            Some(b) => Ok(b.arg()),
+                            None => run.ctx.absent().map_err(crate::error::kernel),
+                        },
+                        _ => run.ctx.absent().map_err(crate::error::kernel),
+                    };
+                }
+                if run.is_kv_cache(vid) {
+                    let pool = run.pool(vid);
+                    return match index {
+                        0 => Ok(pool.keys.arg()),
+                        1 => Ok(pool.values.arg()),
+                        2 => Ok(pool.page_indices.arg()),
+                        3 => Ok(pool.page_indptr.arg()),
+                        _ => run.ctx.absent().map_err(crate::error::kernel),
+                    };
+                }
+                run.ctx.absent().map_err(crate::error::kernel)
+            }
+            None => run.ctx.absent().map_err(crate::error::kernel),
+        },
         LaunchArg::OutPtr { slot, .. } => match find_out(slot) {
             Some(vid) => Ok(run.tensor(vid).arg_mut()),
             None => run.ctx.absent().map_err(crate::error::kernel),
         },
-        LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
+        LaunchArg::KvPages { slot, plane } => match find_in(slot) {
+            Some(vid) if run.is_kv_cache(vid) => {
+                let pool = run.pool(vid);
+                match plane {
+                    0 => Ok(pool.keys.arg()),
+                    1 => Ok(pool.values.arg()),
+                    2 => Ok(pool.page_indices.arg()),
+                    3 => Ok(pool.page_indptr.arg()),
+                    _ => run.ctx.absent().map_err(crate::error::kernel),
+                }
+            }
+            _ => run.ctx.absent().map_err(crate::error::kernel),
+        },
+        LaunchArg::SeqKvMeta => {
+            for vid in call.ins.iter().flatten() {
+                if run.is_kv_cache(*vid) {
+                    return Ok(run.pool(*vid).page_indptr.arg());
+                }
+            }
+            run.ctx.absent().map_err(crate::error::kernel)
+        }
+        LaunchArg::DeviceWindowPtr | LaunchArg::LiveRows | LaunchArg::BucketRows => {
+            Ok(ArgValue::U32(live_rows))
+        }
         LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
             let w = find_in(slot)
                 .or_else(|| find_out(slot))
@@ -407,7 +489,10 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
             Some(poem_ir::BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
             _ => Ok(ArgValue::U32(0)),
         },
-        _ => run.ctx.absent().map_err(crate::error::kernel),
+        LaunchArg::StepPlan
+        | LaunchArg::ScratchPtr
+        | LaunchArg::ZeroedScratchPtr
+        | LaunchArg::NullPtr => run.ctx.absent().map_err(crate::error::kernel),
     }
 }
 

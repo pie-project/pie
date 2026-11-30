@@ -968,7 +968,8 @@ impl FireCtx<'_> {
         .regions(self.regions)
         .packs(self.packs)
         .ep(self.ep);
-        self.packs.prepare_step(
+        self.packs.prepare_step_with_run(
+            &run,
             p.descriptor.rows,
             p.descriptor.bucket,
             self.device.stream(),

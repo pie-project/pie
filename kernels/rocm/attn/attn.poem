@@ -18,26 +18,28 @@ def _rocm_paged_attn(call, dev):
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
     prep = launch(
         key = "rocm_paged_attn_plan_w{}_c{}".format(window_len, causal),
-        source = "paged.hip",
+        source = "paged_k1.hip",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, max_work_items, window_len, causal, max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
     )
+    k_stride = call.attr("k_page_stride_elems", 0)
+    v_stride = call.attr("v_page_stride_elems", 0)
     work = launch(
-        source = "paged.hip",
+        source = "paged_k1.hip",
         entry = "pie_paged_attn_bf16",
         grid = [max_work_items, qh, 1],
         block = [64 if hd <= 64 else 128, 1, 1],
-        args = [IN("q"), KV_K("kv"), KV_V("kv"), SEQ_KV_META, STEP_PLAN, IN("sinks", offset = False) if call.has("sinks") else NULL_PTR, SCRATCH, OUT("out"), call.bucket_rows, qh, kvh, hd, u64_val(0), u64_val(0), sm_scale, softcap, max_splits],
+        args = [IN("q", offset = False), KV_K("kv"), KV_V("kv"), SEQ_KV_META, STEP_PLAN, IN("sinks", offset = False) if call.has("sinks") else NULL_PTR, SCRATCH, OUT("out", offset = False), call.bucket_rows, qh, kvh, hd, u64_val(k_stride), u64_val(v_stride), sm_scale, softcap, max_splits],
     )
     merge = launch(
-        source = "paged.hip",
+        source = "paged_k1.hip",
         entry = "pie_paged_merge_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [64 if hd <= 64 else 128, 1, 1],
-        args = [STEP_PLAN, SCRATCH, OUT("out"), call.bucket_rows, qh, hd, max_splits],
+        args = [STEP_PLAN, SCRATCH, OUT("out", offset = False), call.bucket_rows, qh, hd, max_splits],
     )
     return plan(step_prepare = prep, passes = [work, merge], scratch_bytes = scratch_bytes)
 
@@ -56,7 +58,7 @@ def _rocm_mla_latents_bf16(call, dev):
     eps = call.attr("eps", 1e-6)
     w_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
     return launch(
-        source = "mla.hip",
+        source = "mla_k3.hip",
         entry = "pie_mla_latents_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [128 if rank <= 256 else 256, 1, 1],
@@ -78,7 +80,7 @@ def _rocm_mla_decode_bf16(call, dev):
     if rank <= 0 or rank > 1024:
         return None
     return launch(
-        source = "mla.hip",
+        source = "mla_k3.hip",
         entry = "pie_mla_decode_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [128, 1, 1],

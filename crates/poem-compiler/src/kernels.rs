@@ -753,6 +753,73 @@ mod tests {
                     "[{target}] `{}` returned empty pass list",
                     spec.symbol
                 );
+                let resolve_rel = |base: &str, rel: &str| -> String {
+                    if rel.starts_with("cuda/") || rel.starts_with("rocm/") {
+                        return rel.to_owned();
+                    }
+                    let mut parts: Vec<&str> = base
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .collect();
+                    for seg in rel.split('/') {
+                        match seg {
+                            "" | "." => {}
+                            ".." => {
+                                parts.pop();
+                            }
+                            s => parts.push(s),
+                        }
+                    }
+                    parts.join("/")
+                };
+                let check_pass = |pass: &poem_ir::LaunchPass| {
+                    let full = resolve_rel(&cfg.base_dir, &pass.source);
+                    let src = builtin_kernel_source(&full).unwrap_or_else(|| {
+                        panic!(
+                            "[{target}] `{}` launch source `{full}` not embedded in builtin_kernel_source",
+                            spec.symbol
+                        )
+                    });
+                    match target {
+                        "cuda" | "rocm" => assert!(
+                            src.contains(&pass.entry),
+                            "[{target}] `{}` entry `{}` missing from `{full}`",
+                            spec.symbol,
+                            pass.entry
+                        ),
+                        "cerebras" => assert!(
+                            src.contains(&format!("fn {}", pass.entry)),
+                            "[{target}] `{}` CSL fn `{}` missing from `{full}`",
+                            spec.symbol,
+                            pass.entry
+                        ),
+                        "metal" => {
+                            let stem = pass
+                                .entry
+                                .split("_bfloat16")
+                                .next()
+                                .unwrap_or(&pass.entry);
+                            assert!(
+                                src.contains(&pass.entry)
+                                    || src.contains(&format!("\"{stem}_\""))
+                                    || src.contains(&format!("void {stem}("))
+                                    || src.contains(&format!("void {stem}<")),
+                                "[{target}] `{}` MSL entry `{}` missing from `{full}`",
+                                spec.symbol,
+                                pass.entry
+                            );
+                        }
+                        _ => assert!(!src.is_empty(), "[{target}] empty source `{full}`"),
+                    }
+                };
+                if let Some(prep) = &plan.step_prepare {
+                    check_pass(&prep.pass);
+                }
+                for op in &plan.passes {
+                    if let poem_ir::PassOp::Launch(pass) = op {
+                        check_pass(pass);
+                    }
+                }
                 total_checked += 1;
             }
         }

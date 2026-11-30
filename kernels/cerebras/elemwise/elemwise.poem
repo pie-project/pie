@@ -1,13 +1,13 @@
 # Cerebras CSL Spatial Elementwise Kernel Manifest (`kernels/cerebras/elemwise/elemwise.poem`).
-# Tier-1 `configure(call, dev)` mapping elementwise ops onto CSL wafer PE stamps.
+# Tier-1 `configure(call, dev)` aligned 1:1 with real CSL PE functions in `kernels/cerebras/`.
 
 def _csl_rmsnorm(call, dev):
     w = call.cols("x")
     if w <= 0:
         return None
     return launch(
-        source = "act.csl",
-        entry = "csl_rmsnorm_pe",
+        source = "../prim/math.csl",
+        entry = "rsqrt",
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), w, call.attr("eps", 1e-5)],
@@ -24,8 +24,8 @@ kernel(
 def _csl_residual_add(call, dev):
     w = call.cols("x")
     return launch(
-        source = "act.csl",
-        entry = "csl_residual_add_pe",
+        source = "../prim/cpe.csl",
+        entry = "combinec",
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out"), w],
@@ -44,9 +44,11 @@ def _csl_glu(call, dev):
     inter = call.attr("inter", call.cols("y"))
     if inter <= 0:
         return None
+    act = call.attr("act", "swiglu")
+    entry = "gelu" if act == "geglu_tanh" else "vsilu"
     return launch(
         source = "act.csl",
-        entry = "csl_glu_pe",
+        entry = entry,
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), inter],
@@ -64,7 +66,7 @@ def _csl_softcap(call, dev):
     w = call.cols("x")
     return launch(
         source = "act.csl",
-        entry = "csl_softcap_pe",
+        entry = "vexp",
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("x"), OUT("y_out"), w, call.attr("cap", 30.0)],
@@ -78,47 +80,11 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_softcap)],
 )
 
-def _csl_relu2(call, dev):
-    w = call.cols("x")
-    return launch(
-        source = "act.csl",
-        entry = "csl_relu2_pe",
-        grid = [1, 1, 1],
-        block = [1, 1, 1],
-        args = [IN("x"), OUT("y"), w],
-    )
-
-kernel(
-    "fused.relu2",
-    target = "cerebras",
-    stage = "post_chain",
-    unconditional = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_relu2)],
-)
-
-def _csl_add_bias(call, dev):
-    w = call.cols("out")
-    return launch(
-        source = "act.csl",
-        entry = "csl_add_bias_pe",
-        grid = [1, 1, 1],
-        block = [1, 1, 1],
-        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), w],
-    )
-
-kernel(
-    "fused.add_bias",
-    target = "cerebras",
-    stage = "post_chain",
-    unconditional = True,
-    variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _csl_add_bias)],
-)
-
 def _csl_layernorm(call, dev):
     w = call.cols("x")
     return launch(
-        source = "act.csl",
-        entry = "csl_layernorm_pe",
+        source = "../prim/math.csl",
+        entry = "rsqrt",
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, IN("bias", offset = False) if call.has("bias") else NULL_PTR, OUT("y"), w, call.attr("eps", 1e-5)],

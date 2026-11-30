@@ -7,7 +7,7 @@ def _metal_gdn_gates(call, dev):
     ba_f32 = call.dtype("ba") == dtype.f32
     return launch(
         source = "gdn_prep.metal",
-        entry = "pie_gdn_gates",
+        entry = "gdn_prep_bfloat16",
         constants = {0: v_heads, 1: ba_f32},
         grid = [call.bucket_rows, 1, 1],
         block = [64 if v_heads <= 64 else 128, 1, 1],

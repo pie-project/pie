@@ -26,10 +26,19 @@ pub(crate) type Pipeline = ();
 /// A pipeline's file, entrypoint, stamp and page-stride specialization.
 type PipelineKey = (&'static str, &'static str, &'static str, Option<[u64; 2]>);
 
+/// Internal cache key including `.poem` `[[function_constant(n)]]` specializations.
+type InternalPipelineKey = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<[u64; 2]>,
+    &'static [(u32, crate::kernels_metal::encode::FunctionConst)],
+);
+
 #[derive(Default)]
 pub struct Pipelines {
     libraries: RefCell<HashMap<(&'static str, &'static str), Library>>,
-    pipelines: RefCell<HashMap<PipelineKey, Pipeline>>,
+    pipelines: RefCell<HashMap<InternalPipelineKey, Pipeline>>,
     compiles: std::cell::Cell<u64>,
     /// Built before ready, then sealed ([`Pipelines::seal`]): a key met
     /// after is refused by name, never compiled in a fire.
@@ -112,8 +121,14 @@ impl Pipelines {
     /// before ready without walking.
     #[must_use]
     pub fn keys(&self) -> Vec<PipelineKey> {
-        let mut keys: Vec<PipelineKey> = self.pipelines.borrow().keys().copied().collect();
+        let mut keys: Vec<PipelineKey> = self
+            .pipelines
+            .borrow()
+            .keys()
+            .map(|&(f, e, s, ps, _)| (f, e, s, ps))
+            .collect();
         keys.sort();
+        keys.dedup();
         keys
     }
 
@@ -160,7 +175,13 @@ impl Pipelines {
         device: &ProtocolObject<dyn MTLDevice>,
         fire: crate::kernels_metal::Fire,
     ) -> Result<Pipeline> {
-        let key = (fire.file, fire.entrypoint, fire.stamp, fire.page_strides);
+        let key: InternalPipelineKey = (
+            fire.file,
+            fire.entrypoint,
+            fire.stamp,
+            fire.page_strides,
+            fire.function_constants,
+        );
         if let Some(pipeline) = self.pipelines.borrow().get(&key) {
             return Ok(pipeline.clone());
         }
@@ -242,6 +263,43 @@ impl Pipelines {
                 objc2_metal::MTLDataType::ULong,
                 8,
             );
+        }
+        // Apply `.poem` `configure(call, dev)` `[[function_constant(n)]]` overrides.
+        for &(index, val) in fire.function_constants {
+            use crate::kernels_metal::encode::FunctionConst;
+            // SAFETY: each typed constant points to a live stack value of matching `MTLDataType`.
+            unsafe {
+                match val {
+                    FunctionConst::Bool(b) => constants.setConstantValue_type_atIndex(
+                        std::ptr::NonNull::from(&b).cast(),
+                        objc2_metal::MTLDataType::Bool,
+                        index as usize,
+                    ),
+                    FunctionConst::U32(u) => constants.setConstantValue_type_atIndex(
+                        std::ptr::NonNull::from(&u).cast(),
+                        objc2_metal::MTLDataType::UInt,
+                        index as usize,
+                    ),
+                    FunctionConst::I32(i) => constants.setConstantValue_type_atIndex(
+                        std::ptr::NonNull::from(&i).cast(),
+                        objc2_metal::MTLDataType::Int,
+                        index as usize,
+                    ),
+                    FunctionConst::F32Bits(bits) => {
+                        let f = f32::from_bits(bits);
+                        constants.setConstantValue_type_atIndex(
+                            std::ptr::NonNull::from(&f).cast(),
+                            objc2_metal::MTLDataType::Float,
+                            index as usize,
+                        );
+                    }
+                    FunctionConst::U64(u) => constants.setConstantValue_type_atIndex(
+                        std::ptr::NonNull::from(&u).cast(),
+                        objc2_metal::MTLDataType::ULong,
+                        index as usize,
+                    ),
+                }
+            }
         }
         let function = library
             .newFunctionWithName_constantValues_error(&name, &constants)

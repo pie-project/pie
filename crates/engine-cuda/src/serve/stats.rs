@@ -67,6 +67,13 @@ impl Shell {
         self.packs.plugin_count()
     }
 
+    /// Number of `attn.paged` dispatches executed via Tier-1 `.poem`
+    /// `PoemConfigure` (`paged.cu`) on this shard since load.
+    #[must_use]
+    pub fn attn_paged_dispatches(&self) -> u64 {
+        self.packs.attn_paged_dispatches()
+    }
+
     /// Post-`CoverSelect` consensus digest of the active kernel realization plan.
     #[must_use]
     pub fn plan_digest(&self) -> poem_ir::PlanDigest {

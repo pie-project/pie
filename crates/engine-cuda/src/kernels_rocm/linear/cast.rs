@@ -43,6 +43,32 @@ pub fn cast_fp32_to(ctx: &Ctx, src: Tensor, dst: &mut Tensor) -> Result<(), Erro
     )
 }
 
+/// Elementwise dtype conversion (`elemwise.cast`) for ROCm when `synth_regions`
+/// is disabled or a standalone cast node is dispatched directly.
+pub fn cast_any(ctx: &Ctx, src: Tensor, dst: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    let cpp = |dt: Dtype| -> Result<&'static str, Error> {
+        match dt {
+            Dtype::Bf16 => Ok("::pie::bf16"),
+            Dtype::F16 => Ok("::pie::f16"),
+            Dtype::F32 => Ok("float"),
+            Dtype::I32 => Ok("::pie::i32"),
+            Dtype::U32 => Ok("::pie::u32"),
+            _ => Err(Error::Unsupported { op: OP }),
+        }
+    };
+    let s = cpp(src.dtype)?;
+    let d = cpp(dst.dtype)?;
+    let n = dst.elements();
+    let lanes = nonzero(OP, "the cast's element count", extent(OP, n)?)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::linear::cast_elem<{s}, {d}>")))
+            .apply(Launch::flat(lanes, BLOCK)),
+        &[src.arg(), dst.arg(), n.arg()],
+    )
+}
+
 pub fn scale_rows(ctx: &Ctx, l: Tensor, buf: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "linear.quant_scale_rows";
     let t = dtype_dispatch!(OP, buf.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });

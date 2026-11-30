@@ -1,18 +1,19 @@
 # Metal Attention Kernel Manifest (`kernels/metal/attn/attn.poem`).
 # Uses `load()`-time `configure(call, dev)` to compute `MTLFunctionConstantValues`
-# (`constants`) and multi-slot `threadgroup_mem` (`v6 §4.3`).
+# (`constants`) and multi-slot `threadgroup_mem` (`v6 §4.3`), aligned 1:1 with
+# real MSL `[[host_name]]` entrypoints in `sdpa_paged_mma.metal` and `mla.metal`.
 
 def _metal_paged_sdpa(call, dev):
     hd = call.attr("head_dim", 128)
     qh = call.attr("q_heads", 32)
     kvh = call.attr("kv_heads", 8)
-    if hd <= 0 or qh % kvh != 0:
+    if hd not in [64, 128, 256] or qh % kvh != 0:
         return None
     gqa = qh // kvh
     causal = call.attr("causal", True)
     return launch(
         source = "sdpa_paged_mma.metal",
-        entry = "sdpa_paged_bf16",
+        entry = "sdpa_paged_mma_bfloat16_d_{}".format(hd),
         constants = {0: hd, 1: gqa, 2: causal},
         threadgroup_mem = [hd * 64 * 2, 128 * 4],
         grid = [call.bucket_rows, kvh, 1],
@@ -37,7 +38,7 @@ def _metal_mla_latents_bf16(call, dev):
     tg = 128 if rank <= 256 else 256
     return launch(
         source = "mla.metal",
-        entry = "pie_mla_latents_bf16",
+        entry = "mla_latents_bfloat16",
         constants = {0: total, 1: rank},
         threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
@@ -60,7 +61,7 @@ def _metal_mla_decode_bf16(call, dev):
         return None
     return launch(
         source = "mla.metal",
-        entry = "pie_mla_decode_bf16",
+        entry = "mla_naive_paged_bfloat16",
         constants = {0: qh, 1: rank, 2: pe_dim},
         threadgroup_mem = [rank * 2, 128 * 4],
         grid = [call.bucket_rows, qh, 1],

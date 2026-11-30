@@ -215,8 +215,43 @@ impl LoadedMetalPacks {
     }
 }
 
+/// Interns a Metal `[[function_constant(n)]]` list into a deduplicated `'static` slice.
+fn intern_constants(
+    constants: &[(u32, poem_ir::ConstantValue)],
+) -> &'static [(u32, crate::kernels_metal::encode::FunctionConst)] {
+    use crate::kernels_metal::encode::FunctionConst;
+    if constants.is_empty() {
+        return &[];
+    }
+    let converted: Vec<(u32, FunctionConst)> = constants
+        .iter()
+        .map(|&(idx, ref val)| {
+            let fc = match *val {
+                poem_ir::ConstantValue::Bool(b) => FunctionConst::Bool(b),
+                poem_ir::ConstantValue::U32(u) => FunctionConst::U32(u),
+                poem_ir::ConstantValue::I32(i) => FunctionConst::I32(i),
+                poem_ir::ConstantValue::F32(f) => FunctionConst::F32Bits(f.to_bits()),
+                poem_ir::ConstantValue::U64(u) => FunctionConst::U64(u),
+            };
+            (idx, fc)
+        })
+        .collect();
+    static TABLE: std::sync::OnceLock<
+        Mutex<HashMap<Vec<(u32, FunctionConst)>, &'static [(u32, FunctionConst)]>>,
+    > = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(&converted) {
+        return existing;
+    }
+    let leaked: &'static [(u32, FunctionConst)] = Box::leak(converted.clone().into_boxed_slice());
+    guard.insert(converted, leaked);
+    leaked
+}
+
 /// Converts a materialized [`LaunchPass`] into a Metal [`Fire`] descriptor
-/// preserving `threadgroup_mem_bytes`, `lanes = grid * block`, and `group = block`.
+/// preserving `function_constants`, `threadgroup_mem_bytes`, `lanes = grid * block`,
+/// and `group = block`.
 #[must_use]
 pub fn launch_pass_to_metal_fire(pass: &LaunchPass) -> Fire {
     let bx = pass.block[0].max(1);
@@ -233,6 +268,7 @@ pub fn launch_pass_to_metal_fire(pass: &LaunchPass) -> Fire {
         .copied()
         .sum::<u32>()
         .max(pass.shared_mem_bytes);
+    let function_constants = intern_constants(&pass.constants);
     Fire {
         file: intern_static(&pass.source),
         entrypoint: intern_static(&pass.entry),
@@ -241,6 +277,7 @@ pub fn launch_pass_to_metal_fire(pass: &LaunchPass) -> Fire {
         group: [bx, by, bz],
         indirect: None,
         page_strides: None,
+        function_constants,
         threadgroup_bytes,
     }
 }
@@ -259,11 +296,61 @@ fn eval_metal_arg(
             };
             Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg())
         }
+        LaunchArg::InAuxPtr { slot, index } => {
+            let Some(vid) = find_in_slot(call, slots, slot) else {
+                return run.ctx().absent().map_err(crate::error::kernel);
+            };
+            if let Ok(pool) = run.pool(vid) {
+                return match index {
+                    0 => Ok(pool.keys.arg()),
+                    1 => Ok(pool.values.arg()),
+                    2 => Ok(pool.page_indices.arg()),
+                    3 => Ok(pool.page_indptr.arg()),
+                    _ => run.ctx().absent().map_err(crate::error::kernel),
+                };
+            }
+            if let Ok(Some(bank)) = run.banked(vid) {
+                return match index {
+                    0 => Ok(bank.scales.arg()),
+                    1 => match bank.biases {
+                        Some(b) => Ok(b.arg()),
+                        None => run.ctx().absent().map_err(crate::error::kernel),
+                    },
+                    _ => run.ctx().absent().map_err(crate::error::kernel),
+                };
+            }
+            run.ctx().absent().map_err(crate::error::kernel)
+        }
         LaunchArg::OutPtr { slot, .. } => {
             let Some(vid) = find_out_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
             Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg_mut())
+        }
+        LaunchArg::KvPages { slot, plane } => {
+            let Some(vid) = find_in_slot(call, slots, slot) else {
+                return run.ctx().absent().map_err(crate::error::kernel);
+            };
+            let pool = run.pool(vid).map_err(crate::error::kernel)?;
+            match plane {
+                0 => Ok(pool.keys.arg()),
+                1 => Ok(pool.values.arg()),
+                2 => Ok(pool.page_indices.arg()),
+                3 => Ok(pool.page_indptr.arg()),
+                _ => run.ctx().absent().map_err(crate::error::kernel),
+            }
+        }
+        LaunchArg::SeqKvMeta => {
+            for vid in call.ins.iter().flatten() {
+                if let Ok(pool) = run.pool(*vid) {
+                    return Ok(pool.page_indptr.arg());
+                }
+            }
+            run.ctx().absent().map_err(crate::error::kernel)
+        }
+        LaunchArg::DeviceWindowPtr => {
+            let rows = run.window().map(|w| w.span.rows).unwrap_or(live_rows);
+            Ok(ArgValue::U32(rows))
         }
         LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
         LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
@@ -284,7 +371,10 @@ fn eval_metal_arg(
             Some(BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
             _ => Ok(ArgValue::U32(0)),
         },
-        _ => run.ctx().absent().map_err(crate::error::kernel),
+        LaunchArg::StepPlan
+        | LaunchArg::ScratchPtr
+        | LaunchArg::ZeroedScratchPtr
+        | LaunchArg::NullPtr => run.ctx().absent().map_err(crate::error::kernel),
     }
 }
 
@@ -408,5 +498,14 @@ mod tests {
         let fire = launch_pass_to_metal_fire(first);
         assert!(!fire.file.is_empty() && !fire.entrypoint.is_empty());
         assert!(fire.lanes[0] > 0 && fire.group[0] > 0);
+        assert!(fire.threadgroup_bytes > 0);
+        assert_eq!(
+            fire.function_constants,
+            &[
+                (0, crate::kernels_metal::encode::FunctionConst::U32(128)),
+                (1, crate::kernels_metal::encode::FunctionConst::U32(4)),
+                (2, crate::kernels_metal::encode::FunctionConst::Bool(true)),
+            ]
+        );
     }
 }

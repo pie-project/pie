@@ -6,7 +6,7 @@ def _vk_gdn_gates(call, dev):
         return None
     return launch(
         source = "../../include/slang_common/ssm/gdn_prep.slang",
-        entry = "ssm_gdn_gates",
+        entry = "ssm_gdn_prep_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [64 if v_heads <= 64 else 128, 1, 1],
         args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), WINDOW, v_heads],

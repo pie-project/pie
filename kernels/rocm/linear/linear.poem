@@ -59,7 +59,7 @@ def _rocm_lora_add_bf16(call, dev):
     if w <= 0:
         return None
     return launch(
-        source = "lora.hip",
+        source = "moe_k3.hip",
         entry = "pie_lora_add_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],
@@ -79,7 +79,7 @@ def _rocm_moe_combine_bf16(call, dev):
     if w <= 0 or top_k <= 0:
         return None
     return launch(
-        source = "moe.hip",
+        source = "moe_k3.hip",
         entry = "pie_moe_combine_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],

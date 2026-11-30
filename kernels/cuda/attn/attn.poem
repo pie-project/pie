@@ -18,9 +18,12 @@ def _cuda_paged_attn(call, dev):
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
 
-    use_warp = (hd == 64 or hd == 128)
-    work_entry = "pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16"
-    work_block = 32 if use_warp else (64 if hd <= 64 else 128)
+    group = qh // kvh
+    use_gqa = (hd == 64 or hd == 128) and (group == 1 or group == 2 or group == 4 or group == 8)
+    use_warp = (hd == 64 or hd == 128) and not use_gqa
+    work_entry = "pie_paged_attn_bf16_gqa" if use_gqa else ("pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16")
+    work_grid_y = kvh if use_gqa else qh
+    work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else (64 if hd <= 64 else 128))
 
     prep = launch(
         key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
@@ -29,28 +32,30 @@ def _cuda_paged_attn(call, dev):
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, max_work_items, window_len, causal, max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
     )
+    k_stride = call.attr("k_page_stride_elems", 0)
+    v_stride = call.attr("v_page_stride_elems", 0)
     work = launch(
         source = "paged.cu",
         entry = work_entry,
-        grid = [max_work_items, qh, 1],
+        grid = [max_work_items, work_grid_y, 1],
         block = [work_block, 1, 1],
         args = [
-            IN("q"),
+            IN("q", offset = False),
             KV_K("kv"),
             KV_V("kv"),
             SEQ_KV_META,
             STEP_PLAN,
             IN("sinks", offset = False) if call.has("sinks") else NULL_PTR,
             SCRATCH,
-            OUT("out"),
+            OUT("out", offset = False),
             call.bucket_rows,
             qh,
             kvh,
             hd,
-            u64_val(0),
-            u64_val(0),
+            u64_val(k_stride),
+            u64_val(v_stride),
             sm_scale,
             softcap,
             max_splits,
@@ -61,7 +66,7 @@ def _cuda_paged_attn(call, dev):
         entry = "pie_paged_merge_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [64 if hd <= 64 else 128, 1, 1],
-        args = [STEP_PLAN, SCRATCH, OUT("out"), call.bucket_rows, qh, hd, max_splits],
+        args = [STEP_PLAN, SCRATCH, OUT("out", offset = False), call.bucket_rows, qh, hd, max_splits],
     )
     return plan(
         step_prepare = prep,

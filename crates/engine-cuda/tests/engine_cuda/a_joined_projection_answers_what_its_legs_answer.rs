@@ -351,4 +351,7 @@ fn check(name: &str) {
 
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.
-const ROUTED: [&str; 1] = ["glm45-air-mini-bf16-kv-bf16"];
+const ROUTED: [&str; 2] = [
+    "glm45-air-mini-bf16-kv-bf16",
+    "minimax-m3-mini-bf16-kv-bf16",
+];

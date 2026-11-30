@@ -253,6 +253,10 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
         }])
         .expect("gpu decode (graph replay)")
         .remove(0);
+    assert!(
+        gpu.attn_paged_dispatches() > 0,
+        "qwen3-micro-text serving must dispatch attn.paged through Tier-1 PoemConfigure Run path"
+    );
 
     // 4. Compare against `fuse_chains = false` (same CUDA matmul/attn, NO fused.rmsnorm)
     //    AND `--no-kernels` Reference Floor!
@@ -487,6 +491,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             "pie_paged_step_prepare",
             "pie_paged_attn_bf16",
             "pie_paged_attn_bf16_warp",
+            "pie_paged_attn_bf16_gqa",
             "pie_paged_merge_bf16",
         ],
     )
@@ -494,7 +499,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
-    let (fn_prep, fn_work_scalar, fn_work_warp, fn_merge) = unsafe {
+    let (fn_prep, fn_work_scalar, fn_work_warp, fn_work_gqa, fn_merge) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
             dr::CUresult::CUDA_SUCCESS
@@ -513,6 +518,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             get_fn("pie_paged_step_prepare"),
             get_fn("pie_paged_attn_bf16"),
             get_fn("pie_paged_attn_bf16_warp"),
+            get_fn("pie_paged_attn_bf16_gqa"),
             get_fn("pie_paged_merge_bf16"),
         )
     };
@@ -710,7 +716,9 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let d_out = Buffer::zeroed(q_h.len() * 2).expect("d_out");
         let d_counter = Buffer::zeroed(4).expect("d_counter");
 
-        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_warp" {
+        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_gqa" {
+            fn_work_gqa
+        } else if work_pass.entry == "pie_paged_attn_bf16_warp" {
             fn_work_warp
         } else {
             fn_work_scalar
@@ -721,16 +729,18 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let launch_step_4_layers = || {
             let mut p_meta = d_meta.ptr();
             let mut p_plan = d_step_plan.ptr();
+            let mut p_win = 0u64;
             let mut p_max_wi = max_work_items;
-            let mut p_win = case.window_len;
+            let mut p_wlen = case.window_len;
             let mut p_causal = u32::from(case.causal);
             let mut p_max_sp = max_splits;
             let mut p_counter = d_counter.ptr();
-            let mut prep_args: [*mut c_void; 7] = [
+            let mut prep_args: [*mut c_void; 8] = [
                 (&raw mut p_meta).cast(),
                 (&raw mut p_plan).cast(),
-                (&raw mut p_max_wi).cast(),
                 (&raw mut p_win).cast(),
+                (&raw mut p_max_wi).cast(),
+                (&raw mut p_wlen).cast(),
                 (&raw mut p_causal).cast(),
                 (&raw mut p_max_sp).cast(),
                 (&raw mut p_counter).cast(),
@@ -1349,4 +1359,231 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }
+}
+
+#[test]
+fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
+    if !engine_cuda::device::present() {
+        eprintln!("skipping: no CUDA device");
+        return;
+    }
+    let hf_dir = std::path::Path::new(
+        "/root/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca",
+    );
+    if !hf_dir.is_dir() {
+        eprintln!(
+            "skipping real Qwen3-0.6B serving check (snapshot not cached at {})",
+            hf_dir.display()
+        );
+        return;
+    }
+
+    let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
+        .expect("qwen3-0.6b-bf16-kv-bf16 deployment");
+    let trace = row.trace(Platform::Cuda);
+    let contract = poem_compiler::catalog::repository()
+        .contract_for(&trace, hf_dir)
+        .expect("contract_for Qwen3-0.6B");
+    let target =
+        checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
+    let prospect =
+        engine_cuda::weights::prospect(&trace, &contract, hf_dir, target).expect("prospect");
+    let residency = engine_cuda::experts::Plan::cut(&prospect.ranking);
+    let mut shell = Shell::load(engine_cuda::Boot {
+        voxels: None,
+        trace: trace.clone(),
+        contract: &contract,
+        checkpoint: hf_dir,
+        budget: poem_compiler::Budget::new(8, 512),
+        patches: engine_cuda::tune::patches(&trace, 512),
+        page_size: 16,
+        context: 1024,
+        slots: 8,
+        kv_budget: None,
+        allowance: engine::Allowance::WHOLE,
+        context_declared: false,
+        ordinal: 0,
+        knobs: engine_cuda::Knobs::default(),
+        cache_dir: None,
+        runahead: engine::runahead::Runahead::F1,
+        residency,
+        world: engine_cuda::World::default(),
+        expert: engine_cuda::World::default(),
+        comm: core::ptr::null_mut(),
+        steps: engine::StepRules::runtime(),
+    })
+    .expect("load Qwen3-0.6B");
+
+    let gw_short = trace.facts.word(&Request::new(5, false));
+    let gw_pre = trace.facts.word(&Request::new(128, false));
+    let gw_pre512 = trace.facts.word(&Request::new(512, false));
+    let gw_dec = trace.facts.word(&Request::new(1, false));
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i as u32)
+    };
+
+    // Real prompt ("The capital of France is") for deterministic greedy check.
+    let short_prompt: [u32; 5] = [785, 6722, 315, 9625, 374];
+    let mut prompt128 = Vec::with_capacity(128);
+    let mut prompt512 = Vec::with_capacity(512);
+    for i in 0..512 {
+        let tok = 100 + ((i as u32) * 7919) % 5000;
+        if i < 128 {
+            prompt128.push(tok);
+        }
+        prompt512.push(tok);
+    }
+
+    // Warmup slot 0.
+    shell.open(0).expect("open warmup slot");
+    let _ = shell
+        .fire(&[Lane {
+            slot: 0,
+            word: gw_pre,
+            tokens: &prompt128,
+        }])
+        .expect("warmup prefill 128");
+    for _ in 0..4 {
+        let _ = shell
+            .fire(&[Lane {
+                slot: 0,
+                word: gw_dec,
+                tokens: &[16],
+            }])
+            .expect("warmup decode");
+    }
+
+    let armed_dispatches = shell.attn_paged_dispatches();
+    assert!(
+        armed_dispatches >= 28,
+        "Qwen3-0.6B must dispatch attn.paged across all 28 layers via PoemConfigure Run path (got {armed_dispatches})"
+    );
+    assert!(
+        !shell.armed_buckets().is_empty(),
+        "Qwen3-0.6B must arm CUDA Graphs with attn.paged"
+    );
+
+    // 1. Greedy generation on real prompt ("The capital of France is").
+    shell.open(1).expect("open greedy slot");
+    let mut logits = shell
+        .fire(&[Lane {
+            slot: 1,
+            word: gw_short,
+            tokens: &short_prompt,
+        }])
+        .expect("greedy prompt")
+        .remove(0);
+    let mut greedy_tokens = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let tok = argmax(&logits);
+        greedy_tokens.push(tok);
+        logits = shell
+            .fire(&[Lane {
+                slot: 1,
+                word: gw_dec,
+                tokens: &[tok],
+            }])
+            .expect("greedy decode")
+            .remove(0);
+    }
+
+    // 2. Timed 128-tok prefill + 64 b=1 decode steps on fresh slot 2.
+    shell.open(2).expect("open timed128 slot");
+    let t_pre128 = std::time::Instant::now();
+    let _ = shell
+        .fire(&[Lane {
+            slot: 2,
+            word: gw_pre,
+            tokens: &prompt128,
+        }])
+        .expect("timed prefill 128");
+    let pre128_ms = t_pre128.elapsed().as_secs_f64() * 1e3;
+
+    let mut tok = 785u32;
+    let t_dec = std::time::Instant::now();
+    for _ in 0..64 {
+        let out = shell
+            .fire(&[Lane {
+                slot: 2,
+                word: gw_dec,
+                tokens: &[tok],
+            }])
+            .expect("timed decode b=1")
+            .remove(0);
+        tok = argmax(&out);
+    }
+    let dec1_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+    // 3. Timed 512-tok prefill on fresh slot 3 (warmup + timed).
+    shell.open(3).expect("open warmup512 slot");
+    let _ = shell
+        .fire(&[Lane {
+            slot: 3,
+            word: gw_pre512,
+            tokens: &prompt512,
+        }])
+        .expect("warmup prefill 512");
+    shell.open(4).expect("open timed512 slot");
+    let t_pre512 = std::time::Instant::now();
+    let _ = shell
+        .fire(&[Lane {
+            slot: 4,
+            word: gw_pre512,
+            tokens: &prompt512,
+        }])
+        .expect("timed prefill 512");
+    let pre512_ms = t_pre512.elapsed().as_secs_f64() * 1e3;
+
+    // 4. Timed b=4 decode (32 steps = 128 tokens) over slots 1..=4.
+    let mut b4_toks = [[16u32]; 4];
+    for _ in 0..2 {
+        let lanes: Vec<Lane<'_>> = (0..4)
+            .map(|i| Lane {
+                slot: (i + 1) as u32,
+                word: gw_dec,
+                tokens: &b4_toks[i],
+            })
+            .collect();
+        let _ = shell.fire(&lanes).expect("warmup decode b=4");
+    }
+    let t_dec4 = std::time::Instant::now();
+    for _ in 0..32 {
+        let lanes: Vec<Lane<'_>> = (0..4)
+            .map(|i| Lane {
+                slot: (i + 1) as u32,
+                word: gw_dec,
+                tokens: &b4_toks[i],
+            })
+            .collect();
+        let outs = shell.fire(&lanes).expect("timed decode b=4");
+        for (i, o) in outs.iter().enumerate() {
+            b4_toks[i][0] = argmax(o);
+        }
+    }
+    let dec4_ms = t_dec4.elapsed().as_secs_f64() * 1e3;
+
+    let total_dispatches = shell.attn_paged_dispatches();
+    let _ = trace.nodes.len();
+    eprintln!(
+        "Qwen3-0.6B L40S serving (attn.paged PoemConfigure dispatches={total_dispatches}, armed={:?}):\n  \
+         prefill 128 tok = {pre128_ms:.2} ms ({:.1} tok/s)\n  \
+         prefill 512 tok = {pre512_ms:.2} ms ({:.1} tok/s)\n  \
+         decode b=1 (64 tok) = {dec1_ms:.2} ms ({:.1} tok/s)\n  \
+         decode b=4 (128 tok) = {dec4_ms:.2} ms ({:.1} tok/s)\n  \
+         greedy(\"The capital of France is\")[..24] = {:?}",
+        shell.armed_buckets(),
+        128.0 / (pre128_ms * 1e-3),
+        512.0 / (pre512_ms * 1e-3),
+        64.0 / (dec1_ms * 1e-3),
+        128.0 / (dec4_ms * 1e-3),
+        &greedy_tokens[..24]
+    );
+    assert!(
+        total_dispatches >= 28,
+        "expected >= 28 attn.paged dispatches across Qwen3-0.6B layers (got {total_dispatches})"
+    );
 }

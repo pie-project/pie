@@ -14,6 +14,7 @@ pub mod floor;
 pub mod guest;
 #[path = "kernels_cerebras/lib.rs"]
 pub mod kernels_cerebras;
+pub mod plugins;
 pub mod prepare;
 pub mod reading;
 pub mod sdk;

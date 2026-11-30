@@ -1,6 +1,6 @@
 # Metal Elementwise Kernel Manifest (`kernels/metal/elemwise/elemwise.poem`).
-# Full Tier-1 `configure(call, dev)` using Metal `[[function_constant(n)]]`
-# and multi-slot `[[threadgroup(i)]]` memory declarations.
+# Tier-1 `configure(call, dev)` aligned 1:1 with real MSL `[[kernel]]` / `[[host_name]]`
+# entrypoints in `kernels/metal/`, passing `[[function_constant(n)]]` and `threadgroup_mem`.
 
 def _tg(width):
     return 128 if width <= 512 else 256
@@ -16,9 +16,10 @@ def _metal_rmsnorm_bf16(call, dev):
     plus_one = call.attr("plus_one", False)
     eps = call.attr("eps", 1e-5)
     tg = _tg(head_dim)
+    entry = "rms_single_row_bfloat16" if heads == 1 else "rms_grouped_row_bfloat16"
     return launch(
         source = "norm.metal",
-        entry = "pie_rmsnorm_bf16",
+        entry = entry,
         constants = {0: head_dim, 1: plus_one, 2: call.has("weight")},
         threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, heads, 1],
@@ -42,8 +43,8 @@ def _metal_residual_add_bf16(call, dev):
     if call.attr("gated", False):
         has_lanes = call.has("lane_of_row")
         return launch(
-            source = "pointwise.metal",
-            entry = "pie_gated_residual_add_bf16",
+            source = "modulate.metal",
+            entry = "gated_residual_add_bfloat16",
             constants = {0: w, 1: has_lanes},
             grid = [call.bucket_rows, 1, 1],
             block = [_tg(w), 1, 1],
@@ -51,7 +52,7 @@ def _metal_residual_add_bf16(call, dev):
         )
     return launch(
         source = "pointwise.metal",
-        entry = "pie_residual_add_bf16",
+        entry = "residual_add_bfloat16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -75,7 +76,7 @@ def _metal_residual_add_rmsnorm_bf16(call, dev):
     tg = _tg(w)
     return launch(
         source = "norm.metal",
-        entry = "pie_residual_add_rmsnorm_bf16",
+        entry = "residual_add_rms_single_row_bfloat16",
         constants = {0: w, 1: plus_one},
         threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
@@ -98,7 +99,7 @@ def _metal_softcap_bf16(call, dev):
     cap = call.attr("cap", 30.0)
     return launch(
         source = "../attn/logit_softcap.metal",
-        entry = "pie_softcap_bf16",
+        entry = "logit_softcap_bfloat16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -117,8 +118,8 @@ kernel(
 def _metal_relu2_bf16(call, dev):
     w = call.cols("x")
     return launch(
-        source = "pointwise.metal",
-        entry = "pie_relu2_bf16",
+        source = "../linear/glu_split.metal",
+        entry = "mlp_relu2_bfloat16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -141,7 +142,7 @@ def _metal_clamp_bf16(call, dev):
     if lo_attr != None and hi_attr != None:
         return launch(
             source = "pointwise.metal",
-            entry = "pie_clamp_fixed_bf16",
+            entry = "clamp_bounds_bfloat16",
             constants = {0: w},
             grid = [call.bucket_rows, 1, 1],
             block = [_tg(w), 1, 1],
@@ -150,7 +151,7 @@ def _metal_clamp_bf16(call, dev):
     if call.has("lo") and call.has("hi"):
         return launch(
             source = "pointwise.metal",
-            entry = "pie_clamp_learned_bf16",
+            entry = "clamp_learned_bfloat16",
             constants = {0: w},
             grid = [call.bucket_rows, 1, 1],
             block = [_tg(w), 1, 1],
@@ -172,7 +173,7 @@ def _metal_add_bias_bf16(call, dev):
     bias_f32 = call.has("bias") and call.dtype("bias") == dtype.f32
     return launch(
         source = "pointwise.metal",
-        entry = "pie_add_bias_bf16",
+        entry = "add_bias_bfloat16",
         constants = {0: w, 1: bias_f32},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -193,9 +194,10 @@ def _metal_layernorm_bf16(call, dev):
     has_w = call.has("weight")
     has_b = call.has("bias")
     tg = _tg(w)
+    entry = "layernorm_bfloat16" if has_w else "layernorm_no_scale_bfloat16"
     return launch(
         source = "norm.metal",
-        entry = "pie_layernorm_bf16",
+        entry = entry,
         constants = {0: w, 1: has_w, 2: has_b},
         threadgroup_mem = [(tg // 32) * 4, (tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
@@ -220,9 +222,10 @@ def _metal_rmsnorm_gated_bf16(call, dev):
     heads = w // hd
     tg = _tg(hd)
     sigmoid_gate = call.attr("act", "silu") == "sigmoid"
+    entry = "gated_rms_sigmoid_bfloat16" if sigmoid_gate else "gated_rms_bfloat16"
     return launch(
         source = "norm.metal",
-        entry = "pie_rmsnorm_gated_bf16",
+        entry = entry,
         constants = {0: hd, 1: sigmoid_gate, 2: call.has("weight")},
         threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, heads, 1],
@@ -243,9 +246,10 @@ def _metal_gate_sigmoid_mul_bf16(call, dev):
     w = call.cols("x")
     gw = call.cols("gate")
     per_head = call.attr("per_head", False)
+    entry = "gate_sigmoid_mul_heads_bfloat16" if per_head else "gate_bfloat16"
     return launch(
         source = "gate.metal",
-        entry = "pie_gate_sigmoid_mul_bf16",
+        entry = entry,
         constants = {0: w, 1: gw, 2: per_head},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -264,8 +268,8 @@ kernel(
 def _metal_standardize_bf16(call, dev):
     w = call.cols("x")
     return launch(
-        source = "pointwise.metal",
-        entry = "pie_standardize_bf16",
+        source = "norm.metal",
+        entry = "standardize_bfloat16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -285,7 +289,7 @@ def _metal_snake_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "pointwise.metal",
-        entry = "pie_snake_bf16",
+        entry = "act_snake_bfloat16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -306,7 +310,7 @@ def _metal_moe_sigmoid_gate_add_bf16(call, dev):
     gw = call.cols("gate")
     return launch(
         source = "gate.metal",
-        entry = "pie_moe_sigmoid_gate_add_bf16",
+        entry = "gate_bfloat16",
         constants = {0: w, 1: gw},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],
@@ -329,7 +333,7 @@ def _metal_merge_lse_bf16(call, dev):
         return None
     return launch(
         source = "../attn/merge.metal",
-        entry = "pie_merge_lse_bf16",
+        entry = "merge_lse_combine_bfloat16",
         constants = {0: heads, 1: hd},
         grid = [call.bucket_rows, heads, 1],
         block = [_tg(hd), 1, 1],
@@ -350,9 +354,16 @@ def _metal_glu_bf16(call, dev):
     if inter <= 0:
         return None
     is_packed = call.has("packed")
+    act = call.attr("act", "swiglu")
+    if is_packed:
+        entry = "packed_geglu_tanh_bfloat16" if act == "geglu_tanh" else ("packed_situ_bfloat16" if act == "situ" else "packed_swiglu_bfloat16")
+        src = "../linear/glu_packed.metal"
+    else:
+        entry = "geglu_tanh_bfloat16" if act == "geglu_tanh" else ("situ_bfloat16" if act == "situ" else "swiglu_clamp_bfloat16")
+        src = "../linear/glu_split.metal"
     return launch(
-        source = "../linear/glu_packed.metal" if is_packed else "../linear/glu_split.metal",
-        entry = "pie_glu_bf16",
+        source = src,
+        entry = entry,
         constants = {0: inter, 1: is_packed},
         grid = [call.bucket_rows * call.fan, 1, 1],
         block = [_tg(inter), 1, 1],
@@ -375,7 +386,7 @@ def _metal_hc_rmsnorm_f32(call, dev):
     tg = _tg(w)
     return launch(
         source = "hc.metal",
-        entry = "pie_hc_rmsnorm_f32",
+        entry = "hc_rmsnorm_f32_bfloat16",
         constants = {0: w},
         threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
@@ -399,7 +410,7 @@ def _metal_hc_mix_bf16(call, dev):
     hidden = total // streams
     return launch(
         source = "hc.metal",
-        entry = "pie_hc_mix_bf16",
+        entry = "hc_mix_bfloat16",
         constants = {0: hidden, 1: streams},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(hidden), 1, 1],
@@ -421,7 +432,7 @@ def _metal_hc_inject_bf16(call, dev):
         return None
     return launch(
         source = "hc.metal",
-        entry = "pie_hc_inject_bf16",
+        entry = "hc_inject_bfloat16",
         constants = {0: hidden, 1: streams},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(hidden * streams), 1, 1],
@@ -443,7 +454,7 @@ def _metal_ple_gate_bf16(call, dev):
         return None
     return launch(
         source = "hc.metal",
-        entry = "pie_ple_gate_bf16",
+        entry = "ple_gate_bfloat16",
         constants = {0: hidden, 1: streams},
         grid = [call.bucket_rows, streams, 1],
         block = [_tg(hidden), 1, 1],
@@ -467,7 +478,7 @@ def _metal_modulate_bf16(call, dev):
     has_lanes = call.has("lane_of_row")
     return launch(
         source = "modulate.metal",
-        entry = "pie_modulate_bf16",
+        entry = "modulate_bfloat16",
         constants = {0: w, 1: form, 2: has_lanes},
         grid = [call.bucket_rows, 1, 1],
         block = [_tg(w), 1, 1],

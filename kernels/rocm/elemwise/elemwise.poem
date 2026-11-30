@@ -449,7 +449,7 @@ def _rocm_hc_rmsnorm_f32(call, dev):
     if w <= 0:
         return None
     return launch(
-        source = "hc.hip",
+        source = "hc_k3.hip",
         entry = "pie_hc_rmsnorm_f32",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],
@@ -472,7 +472,7 @@ def _rocm_hc_mix_bf16(call, dev):
         return None
     hidden = total // streams
     return launch(
-        source = "hc.hip",
+        source = "hc_k3.hip",
         entry = "pie_hc_mix_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(hidden), 1, 1],
@@ -494,7 +494,7 @@ def _rocm_hc_inject_bf16(call, dev):
     if streams <= 0 or hidden <= 0:
         return None
     return launch(
-        source = "hc.hip",
+        source = "hc_k3.hip",
         entry = "pie_hc_inject_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(hidden * streams), 1, 1],
@@ -516,7 +516,7 @@ def _rocm_ple_gate_bf16(call, dev):
     if streams <= 0 or hidden <= 0:
         return None
     return launch(
-        source = "hc.hip",
+        source = "hc_k3.hip",
         entry = "pie_ple_gate_bf16",
         grid = [call.bucket_rows, streams, 1],
         block = [_hip_block(hidden), 1, 1],
@@ -541,7 +541,7 @@ def _rocm_modulate_bf16(call, dev):
     has_lanes = call.has("lane_of_row")
     m_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
     return launch(
-        source = "modulate.hip",
+        source = "hc_k3.hip",
         entry = "pie_modulate_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],

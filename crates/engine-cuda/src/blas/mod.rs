@@ -7,7 +7,7 @@
 
 pub use crate::kernels_cuda::linear::gemm::{matmul, matmul_f32};
 
-#[cfg(not(feature = "rocm"))]
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
 pub use crate::kernels_cuda::linear::gemm::{
     Tile, cublas_lt_fp8, few_rows_grid, multiprocessors, skinny_rows, tile, tile_rows, waves,
 };

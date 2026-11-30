@@ -1396,6 +1396,13 @@ impl<'c, B: Backend> Run<'c, B> {
         &self.caches.0
     }
 
+    pub fn is_kv_cache(&self, id: ValueId) -> bool {
+        let Some(Def::Cache(c)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
+            return false;
+        };
+        matches!(self.caches.0.get(*c as usize), Some(CachePool::Kv(_)))
+    }
+
     pub fn pool(&self, id: ValueId) -> &KvPool {
         match self.cache(id) {
             CachePool::Kv(pool) => pool,

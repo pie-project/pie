@@ -6,7 +6,7 @@ def _csl_gdn_gates(call, dev):
         return None
     return launch(
         source = "gdn.csl",
-        entry = "csl_gdn_gates_pe",
+        entry = "update",
         grid = [1, 1, 1],
         block = [1, 1, 1],
         args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), v_heads],

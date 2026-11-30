@@ -673,7 +673,7 @@ impl<B: Backend> Run<'_, B> {
     /// the rows ([`crate::dense`]). A naming sink is told every way it goes: `matmul`
     /// at each tactic some fire of up to the load's most rows takes, each
     /// naming the vector kernels besides its tiled ones.
-    fn gemm(
+    pub(crate) fn gemm(
         &self,
         act: ValueId,
         w: ValueId,

@@ -907,6 +907,12 @@ __global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, 
     if (i < n) dst[i] = from_f32<T>(src[i]);
 }
 
+template <class Src, class Dst>
+__global__ void cast_elem(const Src* __restrict__ src, Dst* __restrict__ dst, usize n) {
+    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = from_f32<Dst>(to_f32(src[i]));
+}
+
 // buf[row] *= l, elementwise: one block a row.
 template <class T>
 __global__ void scale_rows(T* __restrict__ buf, const T* __restrict__ l, int width) {

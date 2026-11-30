@@ -793,6 +793,8 @@ pub struct FloorModule {
 // are immutable once loaded.
 unsafe impl Send for FloorModule {}
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+// SAFETY: `CUmodule` and `CUfunction` handles are immutable once loaded and
+// safe to launch concurrently across threads on the same device context.
 unsafe impl Sync for FloorModule {}
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -812,6 +814,7 @@ impl FloorModule {
         )?;
 
         let mut module: crate::device::dr::CUmodule = std::ptr::null_mut();
+        // SAFETY: `compiled.cubin` is a valid NVRTC CUBIN buffer for the active context.
         let rc = unsafe {
             crate::device::dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast())
         };
@@ -828,10 +831,12 @@ impl FloorModule {
                 .unwrap_or(entry);
             let cname = CString::new(mangled).map_err(|e| e.to_string())?;
             let mut func: crate::device::dr::CUfunction = std::ptr::null_mut();
+            // SAFETY: `module` was loaded above and `cname` is a valid NUL-terminated symbol.
             let frc = unsafe {
                 crate::device::dr::cuModuleGetFunction(&raw mut func, module, cname.as_ptr())
             };
             if frc != crate::device::dr::CUresult::CUDA_SUCCESS {
+                // SAFETY: `module` was loaded above and has not yet been unloaded.
                 unsafe {
                     let _ = crate::device::dr::cuModuleUnload(module);
                 }
@@ -856,6 +861,7 @@ impl FloorModule {
 impl Drop for FloorModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
+            // SAFETY: `self.module` is owned exclusively by `FloorModule`.
             unsafe {
                 let _ = crate::device::dr::cuModuleUnload(self.module);
             }
@@ -874,9 +880,7 @@ pub fn floor_func(
     static CACHE: OnceLock<Mutex<HashMap<(i32, String), &'static FloorModule>>> = OnceLock::new();
     let arch = crate::jit::gpu_arch_flag(sm_major, sm_minor, false);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = cache.lock().expect("floor module cache poisoned");
     let key = (ordinal, arch.clone());
     if let Some(m) = guard.get(&key) {
         return m
@@ -894,6 +898,7 @@ pub fn floor_func(
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
 fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
     let mut ord = 0i32;
+    // SAFETY: `ord` is a valid stack `i32` out-pointer for `cudaGetDevice`.
     let rc = unsafe { cudarc::runtime::sys::cudaGetDevice(&raw mut ord) };
     if rc != cudarc::runtime::sys::cudaError::cudaSuccess {
         return Err(crate::kernels_cuda::Error::Backend {
@@ -936,6 +941,8 @@ fn launch_1d(
             op: "floor",
             detail: format!("grid overflow for {total_elems} elements"),
         })?;
+    // SAFETY: `func` lives in the leaked `'static FloorModule`, `ctx.stream()` is
+    // valid, and `params` points to properly typed scalar/pointer arguments.
     let rc = unsafe {
         crate::device::dr::cuLaunchKernel(
             func,
@@ -1047,7 +1054,12 @@ pub fn dispatch_cast(
         ];
         launch_1d(ctx, "floor_cast_op", u64::from(rows) * u64::from(cols), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let mut dst = y;
+        crate::kernels_cuda::linear::cast::cast_any(ctx, x, &mut dst)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, y);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.cast" })
@@ -1107,6 +1119,7 @@ pub fn dispatch_unary(
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Select`.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_select(
     ctx: &crate::kernels_cuda::Ctx,
     cond: crate::kernels_cuda::Tensor,

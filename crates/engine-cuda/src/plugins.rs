@@ -120,6 +120,16 @@ impl Drop for PlanState {
     }
 }
 
+#[cfg(feature = "device")]
+struct SeqKvMetaSlot {
+    host: Pinned,
+    device: Buffer,
+    last_meta: Option<crate::layout_abi::PieSeqKvMeta>,
+}
+
+#[cfg(feature = "device")]
+type AttnPagedPlanKey = (u32, u32, u32, u32, bool, u32, u32, u32, u32);
+
 /// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
 /// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
 pub struct LoadedPacks {
@@ -134,6 +144,26 @@ pub struct LoadedPacks {
     /// Step-prepare keys already launched during the current step (cleared at `prepare_step`).
     #[cfg(feature = "device")]
     prepared_step_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Dynamically grown per-step device plan slabs for direct `attn.paged` dispatch.
+    #[cfg(feature = "device")]
+    dynamic_step_plans: std::sync::Mutex<HashMap<String, Buffer>>,
+    /// Dynamically grown ephemeral scratch slab for direct `attn.paged` dispatch.
+    #[cfg(feature = "device")]
+    dynamic_scratch: std::sync::Mutex<Option<Buffer>>,
+    /// Fire-wide stream-ordered `PieSeqKvMeta` buffers keyed by KV table index
+    /// (constant device addresses safe for CUDA Graph capture & replay).
+    #[cfg(feature = "device")]
+    seq_kv_meta_fire: std::sync::Mutex<HashMap<u32, SeqKvMetaSlot>>,
+    /// Ring of stream-ordered `PieSeqKvMeta` slots for eager / gathered multi-window fires.
+    #[cfg(feature = "device")]
+    seq_kv_meta_eager: std::sync::Mutex<Vec<SeqKvMetaSlot>>,
+    #[cfg(feature = "device")]
+    seq_kv_meta_cursor: std::sync::atomic::AtomicUsize,
+    /// Cached `attn.paged` `configure(call, dev)` launch plans.
+    #[cfg(feature = "device")]
+    attn_paged_plans: std::sync::Mutex<HashMap<AttnPagedPlanKey, Option<ConcreteLaunchPlan>>>,
+    /// Counter of `attn.paged` calls dispatched through Tier-1 `.poem` `PoemConfigure`.
+    attn_paged_dispatches: std::sync::atomic::AtomicU64,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
     zeroed_slabs: HashMap<usize, Buffer>,
     /// Deduplicated per-step host/device plan slabs keyed by `shared_plan_key`.
@@ -162,6 +192,19 @@ impl Default for LoadedPacks {
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            dynamic_scratch: std::sync::Mutex::new(None),
+            #[cfg(feature = "device")]
+            seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "device")]
+            seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "device")]
+            attn_paged_plans: std::sync::Mutex::new(HashMap::new()),
+            attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
@@ -205,6 +248,19 @@ impl LoadedPacks {
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            dynamic_scratch: std::sync::Mutex::new(None),
+            #[cfg(feature = "device")]
+            seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            seq_kv_meta_eager: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "device")]
+            seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "device")]
+            attn_paged_plans: std::sync::Mutex::new(HashMap::new()),
+            attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
@@ -220,6 +276,26 @@ impl LoadedPacks {
                     attrs: p.attrs.clone(),
                 });
         }
+        // Canonical slot names for direct primitive `attn.paged` PoemConfigure dispatch.
+        packs
+            .slots
+            .entry("attn.paged".to_owned())
+            .or_insert_with(|| SlotNames {
+                ins: vec!["q".into(), "kv".into(), "sinks".into()],
+                outs: vec!["out".into()],
+                attrs: vec![
+                    "head_dim".into(),
+                    "q_heads".into(),
+                    "kv_heads".into(),
+                    "window".into(),
+                    "causal".into(),
+                    "sm_scale".into(),
+                    "softcap".into(),
+                    "max_lanes".into(),
+                    "k_page_stride_elems".into(),
+                    "v_page_stride_elems".into(),
+                ],
+            });
 
         // Collect all unique spec indices referenced by covers in `trace`.
         let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();
@@ -256,6 +332,46 @@ impl LoadedPacks {
                 if let KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
                     packs.preload_poem_configure_cover(trace, bid.0 as usize, call, cfg)?;
                 }
+            }
+        }
+
+        // Preload `attn.paged` Tier-1 NVRTC/HIPRTC module once at `load()` when
+        // the trace contains any `Attn::Paged` node, so serving never JIT-compiles
+        // on the hot path or inside CUDA Graph capture.
+        #[cfg(feature = "device")]
+        {
+            let has_paged_node = trace
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, poem_ir::Operation::Attn(poem_ir::Attn::Paged { .. })));
+            if has_paged_node
+                && let Some(spec) = specs
+                    .iter()
+                    .find(|s| s.symbol == "attn.paged" && matches!(s.impl_, KernelImpl::PoemConfigure(_)))
+                && let KernelImpl::PoemConfigure(cfg) = &spec.impl_
+            {
+                #[cfg(not(feature = "rocm"))]
+                let (src, entries): (&str, Vec<(String, u32)>) = (
+                    "paged.cu",
+                    vec![
+                        ("pie_paged_step_prepare".into(), 0),
+                        ("pie_paged_attn_bf16".into(), 0),
+                        ("pie_paged_attn_bf16_warp".into(), 0),
+                        ("pie_paged_attn_bf16_gqa".into(), 0),
+                        ("pie_paged_merge_bf16".into(), 0),
+                    ],
+                );
+                #[cfg(feature = "rocm")]
+                let (src, entries): (&str, Vec<(String, u32)>) = (
+                    "paged_k1.hip",
+                    vec![
+                        ("pie_paged_step_prepare".into(), 0),
+                        ("pie_paged_attn_bf16".into(), 0),
+                        ("pie_paged_merge_bf16".into(), 0),
+                    ],
+                );
+                let rel_path = join_kernel_source(&cfg.base_dir, src);
+                packs.load_poem_cuda_source(&rel_path, false, &entries)?;
             }
         }
 
@@ -671,6 +787,340 @@ impl LoadedPacks {
             }
         }
         Ok(())
+    }
+
+    /// Runs per-step plugin preparation and stages fire-wide `PieSeqKvMeta`
+    /// descriptors (stream-ordered H2D outside graph capture) so both eager
+    /// and CUDA Graph-replayed `attn.paged` / `attn.mla` launches read fresh
+    /// KV metadata at constant device addresses.
+    pub fn prepare_step_with_run(
+        &self,
+        run: &Run<'_>,
+        live_rows: u32,
+        lanes: u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        self.prepare_step(live_rows, lanes, stream)?;
+        #[cfg(feature = "device")]
+        {
+            if crate::sizing::active() {
+                return Ok(());
+            }
+            let qo_ptr = run
+                .qo_indptr_absolute()
+                .unwrap_or_else(|| run.qo_indptr())
+                .ptr;
+            let mask_indptr_ptr = run.mask_indptr().map_or(0, |t| t.ptr);
+            let mask_origin_ptr = run.mask_origin().map_or(0, |t| t.ptr);
+            let mask_bits_ptr = run.maybe_mask_bits().map_or(0, |t| t.ptr);
+            let num_seqs = run.fire_lanes();
+            let mut seen = std::collections::HashSet::new();
+            let mut map = self
+                .seq_kv_meta_fire
+                .lock()
+                .map_err(|_| Fault::Unsupported("seq_kv_meta_fire mutex poisoned".into()))?;
+            for entry in &run.caches().0 {
+                let crate::run::CachePool::Kv { table, pool } = entry else {
+                    continue;
+                };
+                if !seen.insert(*table) {
+                    continue;
+                }
+                let meta = crate::layout_abi::PieSeqKvMeta {
+                    qo_indptr: qo_ptr,
+                    kv_page_indices: pool.page_indices.ptr,
+                    kv_page_indptr: pool.page_indptr.ptr,
+                    kv_last_page_lens: pool.last_page_lens.ptr,
+                    kv_len: run.fire_kv_len_ptr(*table),
+                    mask_indptr: mask_indptr_ptr,
+                    mask_origin: mask_origin_ptr,
+                    mask_bits: mask_bits_ptr,
+                    num_seqs,
+                    page_size: pool.page_size.max(1) as u32,
+                    max_pages_per_seq: pool.max_pages_per_request.max(0) as u32,
+                    flags: (pool.layout as u32) & 1,
+                };
+                let slot = match map.entry(*table) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                        e.insert(SeqKvMetaSlot {
+                            host: Pinned::mapped(bytes)?,
+                            device: Buffer::zeroed(bytes)?,
+                            last_meta: None,
+                        })
+                    }
+                };
+                if slot.last_meta.as_ref() != Some(&meta) {
+                    upload_seq_kv_meta(slot, &meta, stream)?;
+                    slot.last_meta = Some(meta);
+                }
+            }
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            let _ = run;
+        }
+        Ok(())
+    }
+    #[must_use]
+    pub fn has_attn_paged(&self) -> bool {
+        self.specs
+            .iter()
+            .any(|s| s.symbol == "attn.paged" && matches!(s.impl_, KernelImpl::PoemConfigure(_)))
+    }
+
+    /// Number of `attn.paged` dispatches executed via Tier-1 `.poem` `PoemConfigure`.
+    #[must_use]
+    pub fn attn_paged_dispatches(&self) -> u64 {
+        self.attn_paged_dispatches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Dispatches a primitive `Attn::Paged` op through the Tier-1 `attn.paged`
+    /// `.poem` `configure(call, dev)` launcher (`paged.cu` / `paged.hip`).
+    ///
+    /// Returns `Ok(true)` if executed (or pre-sized under `sizing::active()`),
+    /// and `Ok(false)` if the spec declined so `dispatch/attn.rs` falls back.
+    pub(crate) fn try_dispatch_attn_paged(
+        &self,
+        run: &mut Run<'_>,
+        call: &BoundCall,
+        cache: poem_ir::ValueId,
+        live_rows: u32,
+        mask_bits_ptr: u64,
+    ) -> std::result::Result<bool, KernelError> {
+        #[cfg(feature = "device")]
+        {
+            let Some((spec_idx, spec)) = self.specs.iter().enumerate().find(|(_, s)| {
+                s.symbol == "attn.paged" && matches!(s.impl_, KernelImpl::PoemConfigure(_))
+            }) else {
+                return Ok(false);
+            };
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                return Ok(false);
+            };
+            let Some((table, pool)) = run.kv_table_and_pool(cache) else {
+                return Ok(false);
+            };
+            let span = run.window().span();
+            let stage_ptr = if run.is_plane_base() {
+                match run.ctx().stage() {
+                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let bucket_rows = run.ctx().pad().bucket.max(live_rows).max(1);
+            let slots = self.slots.get("attn.paged");
+            let head_dim = call.attrs.first().map_or(0, |a| a.as_u32());
+            let q_heads = call.attrs.get(1).map_or(0, |a| a.as_u32());
+            let kv_heads = call.attrs.get(2).map_or(0, |a| a.as_u32());
+            let window_len = call.attrs.get(3).map_or(0, |a| a.as_u32());
+            let causal = call.attrs.get(4).is_none_or(|a| a.as_bool());
+            let sm_scale = call.attrs.get(5).map_or(0.0f32, |a| a.as_f32());
+            let k_stride = call.attrs.get(8).map_or(0, |a| a.as_u32());
+            let v_stride = call.attrs.get(9).map_or(0, |a| a.as_u32());
+
+            let plan_key: AttnPagedPlanKey = (
+                bucket_rows,
+                q_heads,
+                kv_heads,
+                head_dim,
+                causal,
+                window_len,
+                sm_scale.to_bits(),
+                k_stride,
+                v_stride,
+            );
+            let cached = self
+                .attn_paged_plans
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&plan_key).cloned());
+            let plan_opt = match cached {
+                Some(p) => p,
+                None => {
+                    let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows, 1);
+                    let dev_snap = poem::star::pattern::DevSnapshot {
+                        target: crate::KERNEL_TARGET.to_owned(),
+                        sm_major: self.device.sm_major,
+                        sm_minor: self.device.sm_minor,
+                        sm_count: self.device.sm_count,
+                        max_smem: self.device.max_smem,
+                        max_smem_optin: self.device.max_smem_optin,
+                        ipc_p2p: false,
+                        max_storage_buffers: 16,
+                    };
+                    let computed =
+                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                            .map_err(|e| KernelError::Backend {
+                                op: "poem_configure",
+                                detail: format!("attn.paged configure() failed: {e}"),
+                            })?;
+                    if let Ok(mut g) = self.attn_paged_plans.lock() {
+                        g.insert(plan_key, computed.clone());
+                    }
+                    computed
+                }
+            };
+            let Some(plan) = plan_opt else {
+                return Ok(false);
+            };
+
+            let stream = run.ctx().stream();
+            let capturing = crate::device::alloc::is_capturing(stream);
+
+            // Ensure per-step plan slab and scratch slab exist (pre-allocated during
+            // `sizing::active()` so graph capture performs zero `cuMemAlloc`).
+            if let Some(prep) = &plan.step_prepare {
+                let need = prep.plan_bytes.max(64) as usize;
+                let mut map = self.dynamic_step_plans.lock().map_err(|_| KernelError::Backend {
+                    op: "attn.paged",
+                    detail: "dynamic_step_plans mutex poisoned".into(),
+                })?;
+                let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
+                if needs_alloc {
+                    if capturing {
+                        return Ok(false);
+                    }
+                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                        op: "attn.paged",
+                        detail: format!("alloc step_plan failed: {e}"),
+                    })?;
+                    map.insert(prep.key.clone(), buf);
+                }
+            }
+            let scratch_override_ptr = if plan.scratch_bytes > 0 {
+                let need = plan.scratch_bytes as usize;
+                let mut guard = self.dynamic_scratch.lock().map_err(|_| KernelError::Backend {
+                    op: "attn.paged",
+                    detail: "dynamic_scratch mutex poisoned".into(),
+                })?;
+                let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
+                if needs_alloc {
+                    if capturing {
+                        return Ok(false);
+                    }
+                    *guard = Some(Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                        op: "attn.paged",
+                        detail: format!("alloc attn scratch failed: {e}"),
+                    })?);
+                }
+                guard.as_ref().map_or(0, Buffer::ptr)
+            } else {
+                0
+            };
+
+            // Pre-allocate fire-wide SeqKvMeta slot during sizing walk.
+            if crate::sizing::active() {
+                let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                if let Ok(mut map) = self.seq_kv_meta_fire.lock()
+                    && !map.contains_key(&table)
+                    && let (Ok(host), Ok(device)) = (Pinned::mapped(bytes), Buffer::zeroed(bytes))
+                {
+                    map.insert(
+                        table,
+                        SeqKvMetaSlot {
+                            host,
+                            device,
+                            last_meta: None,
+                        },
+                    );
+                }
+                return Ok(true);
+            }
+
+            // Resolve `SEQ_KV_META` device pointer:
+            // - Armed moving-window graph (`stage_ptr != 0`): use fire-wide slot
+            //   updated by `prepare_step_with_run` (constant pointer, zero H2D in capture).
+            // - Eager / gathered window (`stage_ptr == 0`): upload current window's
+            //   `PieSeqKvMeta` into the stream-ordered eager ring.
+            let seq_kv_meta_ptr = if stage_ptr != 0 || capturing {
+                self.seq_kv_meta_fire
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&table).map(|s| s.device.ptr()))
+                    .unwrap_or(0)
+            } else {
+                let meta = crate::layout_abi::PieSeqKvMeta {
+                    qo_indptr: run.qo_indptr().ptr,
+                    kv_page_indices: pool.page_indices.ptr,
+                    kv_page_indptr: pool.page_indptr.ptr,
+                    kv_last_page_lens: pool.last_page_lens.ptr,
+                    kv_len: run.fire_kv_len_ptr(table),
+                    mask_indptr: run.mask_indptr().map_or(0, |t| t.ptr),
+                    mask_origin: run.mask_origin().map_or(0, |t| t.ptr),
+                    mask_bits: mask_bits_ptr,
+                    num_seqs: span.lanes,
+                    page_size: pool.page_size.max(1) as u32,
+                    max_pages_per_seq: pool.max_pages_per_request.max(0) as u32,
+                    flags: (pool.layout as u32) & 1,
+                };
+                let mut ring = self.seq_kv_meta_eager.lock().map_err(|_| KernelError::Backend {
+                    op: "attn.paged",
+                    detail: "seq_kv_meta_eager mutex poisoned".into(),
+                })?;
+                const RING_SLOTS: usize = 16;
+                if ring.len() < RING_SLOTS {
+                    let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                    while ring.len() < RING_SLOTS {
+                        ring.push(SeqKvMetaSlot {
+                            host: Pinned::mapped(bytes).map_err(|e| KernelError::Backend {
+                                op: "attn.paged",
+                                detail: format!("alloc pinned seq_kv_meta: {e}"),
+                            })?,
+                            device: Buffer::zeroed(bytes).map_err(|e| KernelError::Backend {
+                                op: "attn.paged",
+                                detail: format!("alloc device seq_kv_meta: {e}"),
+                            })?,
+                            last_meta: None,
+                        });
+                    }
+                }
+                let idx = self
+                    .seq_kv_meta_cursor
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % RING_SLOTS;
+                upload_seq_kv_meta(&mut ring[idx], &meta, stream).map_err(|e| {
+                    KernelError::Backend {
+                        op: "attn.paged",
+                        detail: format!("upload seq_kv_meta: {e}"),
+                    }
+                })?;
+                ring[idx].device.ptr()
+            };
+            if seq_kv_meta_ptr == 0 {
+                return Ok(false);
+            }
+
+            let ran = self.dispatch_concrete_plan_with_meta(
+                run,
+                CoverId(u32::MAX),
+                spec_idx,
+                spec,
+                call,
+                &cfg.base_dir,
+                &plan,
+                false,
+                stage_ptr,
+                live_rows,
+                bucket_rows,
+                seq_kv_meta_ptr,
+                scratch_override_ptr,
+            )?;
+            if ran {
+                self.attn_paged_dispatches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(ran)
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            let _ = (run, call, cache, live_rows, mask_bits_ptr);
+            Ok(false)
+        }
     }
 
     /// Returns the number of loaded Tier-1 `.poem` kernel specs and Tier-2 `.so`
@@ -1091,18 +1541,69 @@ impl LoadedPacks {
         live_rows: u32,
         bucket_rows: u32,
     ) -> std::result::Result<bool, KernelError> {
+        self.dispatch_concrete_plan_with_meta(
+            run,
+            cover_id,
+            spec_idx,
+            spec,
+            call,
+            base_dir,
+            plan,
+            lane_shaped,
+            stage_ptr,
+            live_rows,
+            bucket_rows,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_concrete_plan_with_meta(
+        &self,
+        run: &mut Run<'_>,
+        cover_id: CoverId,
+        spec_idx: usize,
+        spec: &KernelSpec,
+        call: &BoundCall,
+        base_dir: &str,
+        plan: &ConcreteLaunchPlan,
+        lane_shaped: bool,
+        stage_ptr: u64,
+        live_rows: u32,
+        bucket_rows: u32,
+        seq_kv_meta_ptr: u64,
+        scratch_override_ptr: u64,
+    ) -> std::result::Result<bool, KernelError> {
         #[cfg(feature = "device")]
         {
+            let span = run.window().span();
+            let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
                 let ptr = self
                     .step_plans
                     .get(&prep.key)
                     .and_then(|s| s.device.as_ref())
-                    .map_or(0, Buffer::ptr);
+                    .map(Buffer::ptr)
+                    .or_else(|| {
+                        self.dynamic_step_plans
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&prep.key).map(Buffer::ptr))
+                    })
+                    .unwrap_or(0);
+                let dedup_key = format!(
+                    "{}@lo{}_l{}_g{}_s{}",
+                    prep.key,
+                    span.lane_offset,
+                    span.lanes,
+                    u8::from(gathered),
+                    u8::from(stage_ptr != 0)
+                );
                 let should_run = self
                     .prepared_step_keys
                     .lock()
-                    .map(|mut keys| keys.insert(prep.key.clone()))
+                    .map(|mut keys| keys.insert(dedup_key))
                     .unwrap_or(true);
                 if should_run {
                     self.launch_one_pass(
@@ -1118,6 +1619,8 @@ impl LoadedPacks {
                         live_rows,
                         bucket_rows,
                         ptr,
+                        seq_kv_meta_ptr,
+                        scratch_override_ptr,
                     )?;
                 }
                 ptr
@@ -1141,6 +1644,8 @@ impl LoadedPacks {
                             live_rows,
                             bucket_rows,
                             step_plan_ptr,
+                            seq_kv_meta_ptr,
+                            scratch_override_ptr,
                         )?;
                     }
                     PassOp::BlasGemm(bg) => {
@@ -1223,6 +1728,8 @@ impl LoadedPacks {
                 stage_ptr,
                 live_rows,
                 bucket_rows,
+                seq_kv_meta_ptr,
+                scratch_override_ptr,
             );
             Ok(false)
         }
@@ -1244,6 +1751,8 @@ impl LoadedPacks {
         live_rows: u32,
         bucket_rows: u32,
         step_plan_ptr: u64,
+        seq_kv_meta_ptr: u64,
+        scratch_override_ptr: u64,
     ) -> std::result::Result<(), KernelError> {
         use crate::device::dr;
         use crate::device::graph::PatchParam;
@@ -1275,7 +1784,12 @@ impl LoadedPacks {
         let capturing = crate::device::alloc::is_capturing(stream);
         let span = run.window().span();
         let offset_rows = if lane_shaped { 0 } else { span.row_offset };
-        let (scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
+        let (cover_scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
+        let scratch_ptr = if cover_scratch_ptr != 0 {
+            cover_scratch_ptr
+        } else {
+            scratch_override_ptr
+        };
         let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
 
         let uses_device_window = stage_ptr != 0
@@ -1309,6 +1823,7 @@ impl LoadedPacks {
                 scratch_ptr,
                 zeroed_ptr,
                 step_plan_ptr,
+                seq_kv_meta_ptr,
             )?;
             arg_words.push(word);
             if needs_patch {
@@ -1499,6 +2014,7 @@ impl LoadedPacks {
                         bucket_rows,
                         scratch_ptr,
                         zeroed_ptr,
+                        0,
                         0,
                     )?;
                     arg_words.push(word);
@@ -2127,6 +2643,34 @@ fn find_attr<'a>(
 }
 
 #[cfg(feature = "device")]
+fn upload_seq_kv_meta(
+    slot: &mut SeqKvMetaSlot,
+    meta: &crate::layout_abi::PieSeqKvMeta,
+    stream: *mut c_void,
+) -> Result<()> {
+    let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+    // SAFETY: `slot.host` was allocated with `Pinned::mapped(bytes)` and `meta` is `#[repr(C)]`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (meta as *const crate::layout_abi::PieSeqKvMeta).cast::<u8>(),
+            slot.host.host(),
+            bytes,
+        );
+        crate::device::ctx::check(
+            "cudaMemcpyAsync(seq_kv_meta)",
+            crate::device::rt::cudaMemcpyAsync(
+                slot.device.ptr() as *mut c_void,
+                slot.host.host().cast(),
+                bytes,
+                crate::device::rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                stream.cast(),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "device")]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
     arg: &LaunchArg,
@@ -2141,6 +2685,7 @@ fn eval_launch_arg(
     scratch_ptr: u64,
     zeroed_ptr: u64,
     step_plan_ptr: u64,
+    seq_kv_meta_ptr: u64,
 ) -> std::result::Result<(u64, crate::device::graph::PatchParam), KernelError> {
     use crate::device::graph::PatchParam;
     match arg {
@@ -2169,8 +2714,23 @@ fn eval_launch_arg(
             }
         }
         LaunchArg::InAuxPtr { slot, index } => {
-            let _ = (slot, index);
-            Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())))
+            let ptr = find_in_slot(call, slots, slot).map_or(0, |vid| {
+                if let Some((_, pool)) = run.kv_table_and_pool(vid) {
+                    match index {
+                        0 => pool.keys.ptr,
+                        1 => pool.values.ptr,
+                        2 => pool.key_scales.ptr,
+                        3 => pool.value_scales.ptr,
+                        4 => pool.page_indices.ptr,
+                        5 => pool.page_indptr.ptr,
+                        6 => pool.last_page_lens.ptr,
+                        _ => 0,
+                    }
+                } else {
+                    run.weight_aux_ptr(vid, *index)
+                }
+            });
+            Ok((ptr, PatchParam::Fixed8(ptr.to_le_bytes())))
         }
         LaunchArg::OutPtr {
             slot,
@@ -2197,10 +2757,21 @@ fn eval_launch_arg(
             }
         }
         LaunchArg::KvPages { slot, plane } => {
-            let _ = (slot, plane);
-            Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())))
+            let ptr = find_in_slot(call, slots, slot)
+                .and_then(|vid| run.kv_table_and_pool(vid))
+                .map_or(0, |(_, pool)| match plane {
+                    0 => pool.keys.ptr,
+                    1 => pool.values.ptr,
+                    2 => pool.key_scales.ptr,
+                    3 => pool.value_scales.ptr,
+                    _ => 0,
+                });
+            Ok((ptr, PatchParam::Fixed8(ptr.to_le_bytes())))
         }
-        LaunchArg::SeqKvMeta => Ok((0, PatchParam::Fixed8(0u64.to_le_bytes()))),
+        LaunchArg::SeqKvMeta => Ok((
+            seq_kv_meta_ptr,
+            PatchParam::Fixed8(seq_kv_meta_ptr.to_le_bytes()),
+        )),
         LaunchArg::StepPlan => Ok((
             step_plan_ptr,
             PatchParam::Fixed8(step_plan_ptr.to_le_bytes()),

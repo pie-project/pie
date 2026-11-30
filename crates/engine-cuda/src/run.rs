@@ -1738,13 +1738,21 @@ impl<'c> Run<'c> {
 
     /// A non-causal prefill stating no mask reads these: its classes stage every key.
     pub(crate) fn mask_bits(&self) -> Tensor {
-        self.fire
-            .geometry
-            .first()
-            .and_then(|seat| seat.mask)
-            .unwrap_or_else(|| {
-                panic!("a prefill that is not causal reads mask bits this fire left unbound")
-            })
+        self.maybe_mask_bits().unwrap_or_else(|| {
+            panic!("a prefill that is not causal reads mask bits this fire left unbound")
+        })
+    }
+
+    /// Fire-wide attention mask bitplane when staged by this fire.
+    pub(crate) fn maybe_mask_bits(&self) -> Option<Tensor> {
+        self.fire.geometry.first().and_then(|seat| seat.mask)
+    }
+
+    /// Whether `id` is a model runtime input (e.g. fire-staged attention mask).
+    pub(crate) fn is_port_value(&self, id: ValueId) -> bool {
+        self.values
+            .get(id.0 as usize)
+            .is_some_and(|v| matches!(v.def, Def::Input(_)))
     }
 
     /// Each lane's mask word, cut to the window's lanes as `mask_indptr` is
@@ -2045,6 +2053,7 @@ impl<'c> Run<'c> {
         }
     }
 
+    #[cfg(feature = "device")]
     pub(crate) fn is_weight(&self, id: ValueId) -> bool {
         matches!(
             self.values.get(id.0 as usize).map(|decl| &decl.def),
@@ -2596,6 +2605,67 @@ impl<'c> Run<'c> {
             },
             CachePool::Recurrent(_) => pool,
         })
+    }
+
+    /// Returns `(kv_table_id, pool)` if `id` is a paged KV cache value, using
+    /// fire-wide absolute tables when `plane_base()` is active (moving-window
+    /// CUDA Graphs) and window-sliced tables otherwise.
+    #[cfg(feature = "device")]
+    pub(crate) fn kv_table_and_pool(&self, id: ValueId) -> Option<(u32, KvPool)> {
+        let Def::Cache(c) = self.values.get(id.0 as usize)?.def else {
+            return None;
+        };
+        match self.caches.0.get(c as usize)? {
+            CachePool::Kv { table, .. } => {
+                let pool = if self.plane_base() {
+                    self.pool_absolute(id)
+                } else {
+                    self.pool(id)
+                };
+                Some((*table, pool))
+            }
+            CachePool::Recurrent(_) => None,
+        }
+    }
+
+    /// Auxiliary device pointer (`index`: 0 = scales, 1 = biases) for a
+    /// quantized weight value, or `0` when absent.
+    #[cfg(feature = "device")]
+    pub(crate) fn weight_aux_ptr(&self, id: ValueId, index: u8) -> u64 {
+        let Some(Def::Weight(w)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
+            return 0;
+        };
+        match self.weights.0.get(*w as usize).and_then(Option::as_ref) {
+            Some(WeightRow::Planes { scales, biases, .. }) => match index {
+                0 => scales.ptr,
+                1 => biases.map_or(0, |b| b.ptr),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    #[cfg(feature = "device")]
+    pub(crate) fn caches(&self) -> &CacheTable {
+        self.caches
+    }
+
+    #[cfg(feature = "device")]
+    pub(crate) fn fire_kv_len_ptr(&self, table: u32) -> u64 {
+        self.fire
+            .geometry
+            .get(table as usize)
+            .and_then(|g| g.kv_len)
+            .map_or(0, |t| t.ptr)
+    }
+
+    pub(crate) fn fire_lanes(&self) -> u32 {
+        self.qo_indptr_absolute_host().len().saturating_sub(1) as u32
+    }
+
+    #[cfg(feature = "device")]
+    pub(crate) fn is_plane_base(&self) -> bool {
+        self.plane_base()
     }
 
     /// A fire-wide plane's rows cut to this window's, where planes are laid

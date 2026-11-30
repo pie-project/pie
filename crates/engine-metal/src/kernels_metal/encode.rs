@@ -86,6 +86,17 @@ pub trait Encode {
 
 pub type Ctx<'a> = dyn Encode + 'a;
 
+/// Typed Metal `[[function_constant(n)]]` specialization value carried on [`Fire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FunctionConst {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    /// IEEE-754 `f32` bit pattern (`f32::to_bits`).
+    F32Bits(u32),
+    U64(u64),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fire {
     pub file: &'static str,
@@ -108,6 +119,11 @@ pub struct Fire {
     /// constants 0 and 1 (`kernels/prim/kv_page.h`): fixed for a loaded
     /// model, so the pipeline is specialized once and the kernel folds them.
     pub page_strides: Option<[u64; 2]>,
+
+    /// General `[[function_constant(index)]]` specialization pairs from `.poem`
+    /// `configure(call, dev)` (`LaunchPass::constants`), applied onto
+    /// `MTLFunctionConstantValues` during pipeline build.
+    pub function_constants: &'static [(u32, FunctionConst)],
 
     /// The bytes of the kernel's `[[threadgroup(0)]]` block, set at
     /// dispatch (0: the kernel declares none): a kernel whose threadgroup
@@ -133,8 +149,16 @@ impl Fire {
             group: [0, 0, 0],
             indirect: None,
             page_strides: None,
+            function_constants: &[],
             threadgroup_bytes: 0,
         }
+    }
+
+    /// Sets general `[[function_constant(n)]]` values for pipeline specialization.
+    #[must_use]
+    pub const fn function_constants(mut self, constants: &'static [(u32, FunctionConst)]) -> Self {
+        self.function_constants = constants;
+        self
     }
 
     /// Sets the kernel's `[[threadgroup(0)]]` block to `bytes` at dispatch
