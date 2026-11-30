@@ -43,3 +43,84 @@ fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
     shell.seal_pipelines().expect("the pipelines seal");
 }
 
+/// A stage ahead of the last takes the lanes' readout rows as the step
+/// names them but reads nothing out, and no guest attaches there (guests
+/// attach on the last stage): a lane listing its rows is no refusal. It was
+/// refused as "the metal engine does not serve `row-selected readout`", so
+/// every request through `--pp-shards` with a Mac stage 0 failed.
+#[test]
+fn a_stage_ahead_of_the_last_takes_a_row_selected_readout_unattached() {
+    use super::a_refused_lane_is_refused_alone::{NAME, Rows, contract_for, table, write};
+    use engine::Engine;
+    use engine::fire::{FrameSubmission, Lane, Readout, Step};
+    use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+    use poem::{Platform, Request};
+
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pie-metal-{NAME}-pp0-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = dir.join(format!("metal-{NAME}.zt"));
+    write(&path, &table());
+    let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
+
+    let boot = engine_metal::DeviceBoot {
+        top: Some(engine_metal::Top::EveryRung),
+        ..engine_metal::DeviceBoot::default()
+    };
+    let mut engine = engine_metal::Metal::new(boot, contract_for);
+    engine
+        .configure_shard(
+            engine::wire::ShardCoord { pp_stage: 0, pp_size: 2, ..engine::wire::ShardCoord::default() },
+            &comm::CommConfig::default(),
+            None,
+        )
+        .expect("stage 0 of 2 configures");
+    engine
+        .load(LoadRequest {
+            trace: trace.clone(),
+            checkpoint: Checkpoint::Path(path),
+            budgets: Budgets {
+                max_lanes: 1,
+                max_tokens: 16,
+                buckets: vec![16],
+                max_adapters: 0,
+                page_size: 16,
+                max_context: 64,
+                context_declared: false,
+                slots: 1,
+                max_patches: None,
+                max_images: None,
+                max_voxels: None,
+                max_clips: None,
+            },
+            residency: Residency { device: engine::Allowance::WHOLE, ..Residency::default() },
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+        })
+        .expect("the miniature loads");
+    engine.shell_mut().expect("loaded").raise_whole().expect("the widest rung");
+    let step = Step {
+        lanes: vec![Lane {
+            slot: 0,
+            word: trace.facts.word(&Request::new(1, false)),
+            tokens: vec![3],
+            readout: Readout::Rows(vec![0]),
+            kv_less: true,
+            ..Lane::default()
+        }],
+        attachments: Vec::new(),
+        media: Vec::new(),
+        voxels: Vec::new(),
+        shape: None,
+    };
+    engine
+        .submit(&FrameSubmission::of(step))
+        .unwrap_or_else(|why| panic!("stage 0 takes a lane listing its readout rows: {why}"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

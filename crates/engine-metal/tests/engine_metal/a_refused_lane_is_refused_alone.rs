@@ -22,13 +22,13 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine_metal::serve::Seated;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops};
 
-const NAME: &str = "lane-refusal-mini";
-const WIDTH: u32 = 16;
-const VOCAB: u32 = 16;
+pub(super) const NAME: &str = "lane-refusal-mini";
+pub(super) const WIDTH: u32 = 16;
+pub(super) const VOCAB: u32 = 16;
 const LANES: u32 = 4;
 
 /// The table's rows, read out: a lane's one row is its token's row.
-struct Rows;
+pub(super) struct Rows;
 
 impl ForwardHybrid for Rows {
     fn states(&self) -> StateRows {
@@ -48,7 +48,7 @@ fn bf(x: f32) -> f32 {
 }
 
 /// The embedding table, bf16-exact.
-fn table() -> Vec<f32> {
+pub(super) fn table() -> Vec<f32> {
     let mut state = 0x5eed_u64;
     (0..VOCAB * WIDTH)
         .map(|_| {
@@ -60,7 +60,7 @@ fn table() -> Vec<f32> {
         .collect()
 }
 
-fn write(path: &Path, table: &[f32]) {
+pub(super) fn write(path: &Path, table: &[f32]) {
     let raw: Vec<u8> = table
         .iter()
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
@@ -82,7 +82,7 @@ fn write(path: &Path, table: &[f32]) {
     .expect("the artifact writes");
 }
 
-fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
+pub(super) fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
     let source = ztensor::Source::open(path).map_err(|why| why.to_string())?;
     poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|why| why.to_string())
