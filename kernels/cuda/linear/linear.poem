@@ -113,3 +113,65 @@ kernel(
         variant(when = {"routed.dtype": dtype.bf16}, configure = _moe_combine_bf16),
     ],
 )
+
+def _matmul_moe_route_bf16(call, dev):
+    if dev.sm_major < 10:
+        return None
+    if call.has("hint"):
+        return None
+    hidden = call.cols("act")
+    experts = call.attr("experts", 0)
+    top_k = call.attr("top_k", 0)
+    if hidden <= 0 or experts <= 0 or experts > 1024 or top_k <= 0 or top_k > experts:
+        return None
+    sk_str = call.attr("score_kind", "softmax")
+    if sk_str == "softmax":
+        sk = 0
+    elif sk_str == "sigmoid":
+        sk = 1
+    elif sk_str == "sqrt_softplus":
+        sk = 2
+    else:
+        return None
+    renorm = 1 if call.attr("renormalize", False) else 0
+    scaling = call.attr("scaling", 1.0)
+    w_f32 = 1 if (call.has("w") and call.dtype("w") == dtype.f32) else 0
+    has_bias = call.has("bias")
+    bias_f32 = 1 if (has_bias and call.dtype("bias") == dtype.f32) else 0
+    has_scale = call.has("scale")
+    scale_f32 = 1 if (has_scale and call.dtype("scale") == dtype.f32) else 0
+    block_x = 64 if experts <= 64 else (128 if experts <= 128 else 256)
+    return launch(
+        source = "moe_k3.cu",
+        entry = "pie_matmul_moe_route_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("act"),
+            IN("w", offset = False),
+            IN("bias", offset = False) if has_bias else NULL_PTR,
+            IN("scale", offset = False) if has_scale else NULL_PTR,
+            OUT("routes"),
+            OUT("weights"),
+            WINDOW,
+            LIVE_ROWS,
+            hidden,
+            experts,
+            top_k,
+            sk,
+            renorm,
+            scaling,
+            w_f32,
+            bias_f32,
+            scale_f32,
+        ],
+    )
+
+kernel(
+    "fused.matmul_moe_route",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _matmul_moe_route_bf16),
+    ],
+)

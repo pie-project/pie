@@ -73,6 +73,14 @@ impl Shell {
         poem_ir::plan_consensus_digest(&self.trace, &self.specs)
     }
 
+    /// Deterministic 32-byte BLAKE3 consensus digest of this shard's active
+    /// kernel catalog (`symbol`, `form`, `priority`, `impl_hash` including
+    /// embedded and `$PIE_HOME/kernels/` overlay sources).
+    #[must_use]
+    pub fn catalog_digest(&self) -> [u8; 32] {
+        poem_compiler::kernels::catalog_consensus_digest(crate::KERNEL_TARGET, &self.specs)
+    }
+
     /// Token buckets currently holding at least one armed CUDA Graph body.
     #[must_use]
     pub fn armed_buckets(&self) -> Vec<u32> {

@@ -402,6 +402,25 @@ impl Engine for Group {
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
         let mut answers = self.each_within(LOAD_WAIT, move |rank| rank.load(request.clone()))?;
+        // Multi-rank kernel catalog consensus gate (v6 §2.4): verify every
+        // rank loaded the exact same kernel catalog & `impl_hash` set before
+        // returning or launching any collective.
+        let mut digests = Vec::with_capacity(self.ranks.len());
+        for (idx, rank) in self.ranks.iter().enumerate() {
+            let guard = rank.lock().map_err(|_| {
+                Error::Load(format!("rank {idx} lock poisoned during consensus check"))
+            })?;
+            let digest = guard.kernel_consensus_digest().ok_or_else(|| {
+                Error::Load(format!(
+                    "rank {idx} has no loaded shell after group load"
+                ))
+            })?;
+            digests.push(digest);
+        }
+        if let Err(why) = verify_group_kernel_consensus(&digests) {
+            self.poison_with(&why);
+            return Err(Error::Load(why));
+        }
         // The shared pool's tiers: each rank pins and opens
         // its own, and the group moves what every rank holds.
         let least = |of: fn(&engine::chunk::ChunkFacts) -> u32| {
@@ -900,6 +919,28 @@ impl WeightCache for Group {
     }
 }
 
+/// Verifies that every rank in a TP/EP group loaded an identical 32-byte
+/// BLAKE3 kernel catalog consensus digest (`poem_compiler::kernels::catalog_consensus_digest`).
+pub fn verify_group_kernel_consensus(digests: &[[u8; 32]]) -> Result<[u8; 32], String> {
+    let Some(&expected) = digests.first() else {
+        return Err("empty rank group cannot form kernel catalog consensus".to_owned());
+    };
+    for (rank, &got) in digests.iter().enumerate().skip(1) {
+        if got != expected {
+            let hex = |d: &[u8; 32]| -> String {
+                d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+            };
+            return Err(format!(
+                "multi-rank kernel catalog consensus mismatch: rank 0 digest={}.. != rank {rank} digest={}.. \
+                 (verify $PIE_HOME/kernels/ overlays and kernel assets match across all ranks)",
+                hex(&expected),
+                hex(&got),
+            ));
+        }
+    }
+    Ok(expected)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -953,5 +994,19 @@ mod tests {
             "the abort was not asked once"
         );
         drop(release);
+    }
+
+    #[test]
+    fn group_kernel_consensus_accepts_identical_ranks_and_rejects_drift() {
+        let base = poem_compiler::kernels::catalog_consensus_digest(
+            crate::KERNEL_TARGET,
+            crate::specs(),
+        );
+        assert_eq!(verify_group_kernel_consensus(&[base, base, base, base]), Ok(base));
+        let mut drifted = base;
+        drifted[0] ^= 0xff;
+        let err = verify_group_kernel_consensus(&[base, base, drifted, base])
+            .expect_err("drifted rank 2 must fail consensus");
+        assert!(err.contains("rank 2"), "expected rank 2 in error: {err}");
     }
 }

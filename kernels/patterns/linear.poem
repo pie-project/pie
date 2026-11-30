@@ -171,8 +171,9 @@ pattern_def(
         _pat_matmul_moe_route(routing.sigmoid(renormalize = False, scaling = 1.0)),
         _pat_matmul_moe_route(routing.sqrt_softplus(renormalize = False, scaling = 1.0)),
     ],
-    ins = ["act", "w"],
+    ins = ["act", "w", "bias", "scale", "hint"],
     outs = ["routes", "weights"],
+    attrs = ["experts", "top_k", "score_kind", "renormalize", "scaling"],
     priority = 410,
 )
 

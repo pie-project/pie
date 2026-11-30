@@ -344,11 +344,12 @@ extern "C" __global__ void pie_add_bias_bf16(
 
 extern "C" __global__ void pie_add_bias_f32(
     const float* __restrict__ x,
-    const float* __restrict__ bias,
+    const void* __restrict__ bias,
     float* __restrict__ y_out,
     const pie::PieWindow* __restrict__ win,
     uint32_t live_rows_fallback,
-    uint32_t width
+    uint32_t width,
+    uint32_t bias_is_f32
 ) {
     uint32_t live_rows, row_offset;
     resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
@@ -356,7 +357,7 @@ extern "C" __global__ void pie_add_bias_f32(
     if (row >= live_rows) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width;
     for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
-        y_out[base + c] = x[base + c] + bias[c];
+        y_out[base + c] = x[base + c] + load_bf16_or_f32(bias, c, bias_is_f32);
     }
 }
 

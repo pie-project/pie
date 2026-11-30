@@ -724,14 +724,6 @@ pub struct Run<'c> {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     held: Option<HeldAct>,
 
-    /// A shared expert's swiglu MLP held back for the routed MLP that lands
-    /// it ([`Run::holds_shared`]).
-    #[cfg(feature = "rocm")]
-    pub(crate) shared_mlp: Option<HeldShared>,
-    /// A shared expert's gate projection held back for the routed MLP's fold.
-    #[cfg(feature = "rocm")]
-    pub(crate) shared_gate_w: Option<HeldGate>,
-
     /// The routed GLU rows that land read back through e4m3 already
     /// ([`Run::lands_read_back`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -749,24 +741,6 @@ pub(crate) struct HeldAct {
     pub rows: u32,
     pub k: u32,
     pub planes: [u64; 2],
-}
-
-/// A shared expert's swiglu MLP into `y` over its packed `[gate | up]` and
-/// down banks.
-#[cfg(feature = "rocm")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HeldShared {
-    pub y: ValueId,
-    pub gate_up: ValueId,
-    pub down: ValueId,
-}
-
-/// A shared expert's gate logits `gate` over its one-row weight `w`.
-#[cfg(feature = "rocm")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HeldGate {
-    pub gate: ValueId,
-    pub w: ValueId,
 }
 
 impl<'c> Run<'c> {
@@ -814,10 +788,6 @@ impl<'c> Run<'c> {
             fp8_rows: Vec::new(),
             #[cfg(feature = "rocm")]
             fp8_holds: Vec::new(),
-            #[cfg(feature = "rocm")]
-            shared_mlp: None,
-            #[cfg(feature = "rocm")]
-            shared_gate_w: None,
             held: None,
             read_back: Cell::new(None),
         }
@@ -861,31 +831,7 @@ impl<'c> Run<'c> {
         r
     }
 
-    /// Planes the latest producer of `y` lands its fp8 1x128 codes and atoms in
-    /// ([`crate::kernels_cuda::linear::act_quant::held_planes`]): the next projection on
-    /// this stream reading `y` takes them instead of quantizing.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn hold_e4m3(&mut self, y: ValueId) -> Result<[u64; 2], crate::kernels_cuda::Error> {
-        let t = self.tensor(y);
-        let ctx = self.ctx();
-        let planes =
-            crate::kernels_cuda::linear::act_quant::held_planes(ctx, "linear.held_act", t.rows, t.width)?;
-        self.held = Some(HeldAct {
-            value: y,
-            ptr: t.ptr,
-            stream: ctx.stream().addr(),
-            rows: t.rows,
-            k: t.width,
-            planes,
-        });
-        Ok(planes)
-    }
 
-    /// Forgets the planes held for a producer that did not land them.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn drop_held(&mut self) {
-        self.held = None;
-    }
 
     /// The planes [`Run::hold_e4m3`] gave `act`'s producer, when `act` (at
     /// `t`) is the value they hold, on this stream.
@@ -1550,28 +1496,10 @@ impl<'c> Run<'c> {
         self.nodes
     }
 
-    /// Whether nodes `a` and `b` sit in one region of the template.
-    #[cfg(feature = "rocm")]
-    pub(crate) fn one_region(&self, a: u32, b: u32) -> bool {
-        self.ceilings
-            .regions
-            .iter()
-            .any(|r| r.nodes.contains(&a) && r.nodes.contains(&b))
-    }
-
     pub(crate) fn at_region(&self) -> u32 {
         self.place.region.get()
     }
 
-    /// Whether this region's launches are being recorded into a body a
-    /// later fire replays, against the page tables that fire states.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn recorded(&self) -> bool {
-        matches!(
-            self.ceilings.admit(self.place.region.get()),
-            Some(Admit::Captured)
-        )
-    }
 
     pub(crate) fn uncut(&self, id: ValueId) -> Tensor {
         self.whole(id)
@@ -2097,6 +2025,22 @@ impl<'c> Run<'c> {
                 self.weights.0.get(*w as usize).copied().flatten(),
                 Some(WeightRow::Dense(_) | WeightRow::Ordered(_))
             ),
+            Some(Def::Input(input)) => match input {
+                poem_ir::RuntimeInput::Tokens | poem_ir::RuntimeInput::Positions => true,
+                poem_ir::RuntimeInput::Guest {
+                    axis: poem_ir::InputAxis::Voxel,
+                    ..
+                } => self.fire.voxels.is_some(),
+                poem_ir::RuntimeInput::Guest { id, .. } => {
+                    self.fire.inputs.iter().any(|b| b.id == *id)
+                }
+                poem_ir::RuntimeInput::Geometry { kind } => match kind {
+                    poem_ir::GeomKind::RequestOfToken => true,
+                    poem_ir::GeomKind::GroupOfLane => self.fire.group_of_lane.is_some(),
+                    _ => false,
+                },
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -2621,37 +2565,6 @@ impl<'c> Run<'c> {
         }
     }
 
-    /// [`Run::pool`] with its page table held to this window's own lanes'
-    /// pages, and the entry of the fire's table they start at: a lane
-    /// interval's `page_indptr` indexes the whole fire's table, whose other
-    /// lanes' pages it never reads.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn pool_own(&self, id: ValueId) -> (KvPool, u32) {
-        let pool = self.pool(id);
-        let window = self.window();
-        let span = window.span();
-        let at = |lane: u32| -> Option<u32> {
-            let CachePool::Kv { table, .. } = self.cache(id) else {
-                return None;
-            };
-            let seat = self.fire.geometry.get(*table as usize)?.planning.as_ref()?;
-            u32::try_from(*seat.kv_indptr.get(lane as usize)?).ok()
-        };
-        let pages = window
-            .is_interval()
-            .then(|| Some((at(span.lane_offset)?, at(span.lane_offset + span.lanes)?)))
-            .flatten();
-        match pages {
-            Some((first, end)) if first <= end && end <= pool.page_indices.rows => (
-                KvPool {
-                    page_indices: skip(pool.page_indices, first, end - first),
-                    ..pool
-                },
-                first,
-            ),
-            _ => (pool, 0),
-        }
-    }
 
     pub(crate) fn pool_absolute(&self, id: ValueId) -> KvPool {
         let pool = self.pool(id);

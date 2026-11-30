@@ -417,40 +417,6 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn gdn_gates_op(
-        &mut self,
-        ba: ValueId,
-        dt_bias: ValueId,
-        a_log: ValueId,
-        gates: ValueId,
-    ) -> Result<(), crate::kernels_cuda::Error> {
-        let step = self.rs_step_gates(gates);
-        if self.rs_extended() && !step {
-            const OP: &str = "ssm.gdn_gates";
-            self.rs_begin();
-            let ba_ext = self.rs_extend(OP, ba, true)?;
-            let mut gates_ext = self.rs_out(OP, gates)?;
-            crate::kernels_cuda::ssm::gdn_gates(
-                self.rs_ext_ctx(OP)?,
-                ba_ext,
-                self.tensor(dt_bias),
-                self.tensor(a_log),
-                &mut gates_ext,
-            )?;
-            return self.rs_land(OP, gates_ext, gates);
-        }
-        if !step {
-            self.rs_move("ssm.gdn_gates", ba, self.tensor(ba))?;
-        }
-        crate::kernels_cuda::ssm::gdn_gates(
-            self.ctx(),
-            self.tensor(ba),
-            self.tensor(dt_bias),
-            self.tensor(a_log),
-            &mut self.tensor(gates),
-        )
-    }
-
     /// The gate prep `gates` comes from: its `[b | a]`, `dt_bias` and
     /// `A_log`.
     fn gdn_gated(&self, gates: ValueId) -> Option<(ValueId, ValueId, ValueId)> {

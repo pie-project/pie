@@ -12,7 +12,7 @@
 //! child covers or Layer-0 Reference Floor primitive leaves.
 
 use poem_exec::KernelError;
-use poem_ir::{Binding, Cover, Trace, ValueId};
+use poem_ir::{Binding, Cover, Trace};
 
 use crate::run::Run;
 
@@ -103,103 +103,5 @@ impl Run<'_> {
             }
         }
         Ok(false)
-    }
-}
-
-#[cfg(not(feature = "rocm"))]
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) struct HcGatesSpec {
-    pub(super) normed: ValueId,
-    pub(super) streams: ValueId,
-    pub(super) scale: ValueId,
-    pub(super) base: ValueId,
-    pub(super) stream_count: u32,
-    pub(super) gate_eps: f32,
-    pub(super) alpha: f32,
-    pub(super) sinkhorn: u32,
-    pub(super) comb: bool,
-    pub(super) x: ValueId,
-    pub(super) post_mix: ValueId,
-    pub(super) comb_mix: ValueId,
-}
-
-#[cfg(not(feature = "rocm"))]
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub(super) enum GluOrRelu2 {
-    Glu(poem_ir::GluMatch),
-    Relu2 { x: ValueId, y: ValueId },
-}
-
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub(super) struct MoeGateAddSpec {
-    pub(super) routed: ValueId,
-    pub(super) shared: ValueId,
-    pub(super) gate: ValueId,
-    pub(super) y: ValueId,
-}
-
-#[cfg(feature = "rocm")]
-#[allow(dead_code)]
-pub(super) fn decode_moe_sigmoid_gate_add(nodes: &[poem_ir::Node]) -> Option<MoeGateAddSpec> {
-    use poem_ir::{Elemwise, Node, Operation};
-    let [
-        Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: routed, y: rf }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: shared, y: sf }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Unary {
-                x: sig_in,
-                op: poem_ir::UnaryOp::Sigmoid,
-                y: sig,
-            }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Binary {
-                x: m0,
-                y: m1,
-                op: poem_ir::BinaryOp::Mul,
-                z: gs,
-            }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Binary {
-                x: a0,
-                y: a1,
-                op: poem_ir::BinaryOp::Add,
-                z: sum,
-            }),
-            ..
-        },
-        Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
-            ..
-        },
-    ] = nodes
-    else {
-        return None;
-    };
-    if sig_in == gf && m0 == sig && m1 == sf && a0 == rf && a1 == gs && c_in == sum {
-        Some(MoeGateAddSpec {
-            routed: *routed,
-            shared: *shared,
-            gate: *gate,
-            y: *y,
-        })
-    } else {
-        None
     }
 }

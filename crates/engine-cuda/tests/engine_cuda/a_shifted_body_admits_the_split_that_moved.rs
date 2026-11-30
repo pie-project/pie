@@ -70,7 +70,13 @@ impl Build {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act());
         self.trace.nodes.push(Node {
-            op: Elemwise::Cast { x, y }.into(),
+            op: Elemwise::Binary {
+                x,
+                y: x,
+                op: poem_ir::BinaryOp::Add,
+                z: y,
+            }
+            .into(),
             guard,
             layer: None,
         });

@@ -45,13 +45,32 @@ static SPECS_XLA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs")
 });
 
-/// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm.cu"`).
+/// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm_k1.cu"`).
 #[must_use]
 pub fn builtin_kernel_source(rel_path: &str) -> Option<&'static str> {
     generated::BUILTIN_KERNEL_SOURCES
         .iter()
         .find(|(k, _)| *k == rel_path)
         .map(|(_, v)| *v)
+}
+
+/// Reads a user-overlaid kernel source file from `$PIE_HOME/kernels/<rel_path>`
+/// on native platforms (returns `None` on `wasm32` or if not present).
+#[must_use]
+pub fn read_user_kernel_source(rel_path: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = rel_path;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pie_home = std::env::var_os("PIE_HOME")?;
+        let candidate = std::path::PathBuf::from(pie_home)
+            .join("kernels")
+            .join(rel_path);
+        std::fs::read_to_string(candidate).ok()
+    }
 }
 
 /// All built-in algebraic [`PatternSpec`]s compiled from `kernels/patterns/*.poem`.
@@ -698,6 +717,10 @@ mod tests {
                 call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
                 call.attrs.insert("pe_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("top_k".into(), BoundAttr::U32(2));
+                call.attrs.insert("experts".into(), BoundAttr::U32(8));
+                call.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                call.attrs.insert("renormalize".into(), BoundAttr::Bool(false));
+                call.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
                 call.attrs.insert("world_size".into(), BoundAttr::U32(2));
                 call.attrs.insert("scale".into(), BoundAttr::F32(0.5));
                 call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
@@ -710,8 +733,18 @@ mod tests {
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
 
+                let dev_sm100 = DevSnapshot {
+                    sm_major: 10,
+                    sm_minor: 0,
+                    ..dev.clone()
+                };
                 let plan = eval_configure_variants(cfg, &call, &dev)
                     .unwrap_or_else(|e| panic!("[{target}] `{}` configure() errored: {e}", spec.symbol))
+                    .or_else(|| {
+                        eval_configure_variants(cfg, &call, &dev_sm100).unwrap_or_else(|e| {
+                            panic!("[{target}] `{}` configure(sm100) errored: {e}", spec.symbol)
+                        })
+                    })
                     .unwrap_or_else(|| {
                         panic!("[{target}] `{}` had 0 matching variants on synthetic input", spec.symbol)
                     });

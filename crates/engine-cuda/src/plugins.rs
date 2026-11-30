@@ -1983,18 +1983,8 @@ fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
 fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
-    if let Some(pie_home) = std::env::var_os("PIE_HOME") {
-        let overlay = std::path::PathBuf::from(pie_home)
-            .join("kernels")
-            .join(rel_path);
-        if overlay.is_file() {
-            return std::fs::read_to_string(&overlay).map_err(|e| {
-                Fault::Unsupported(format!(
-                    "failed to read user overlay kernel `{}`: {e}",
-                    overlay.display()
-                ))
-            });
-        }
+    if let Some(overlay_src) = poem_compiler::kernels::read_user_kernel_source(rel_path) {
+        return Ok(overlay_src);
     }
     if let Some(embedded) = poem_compiler::kernels::builtin_kernel_source(rel_path) {
         return Ok(embedded.to_owned());

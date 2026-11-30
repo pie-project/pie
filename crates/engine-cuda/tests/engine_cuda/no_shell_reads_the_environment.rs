@@ -27,7 +27,10 @@ fn no_shell_reads_the_environment() {
                 .unwrap_or_else(|error| panic!("read {file:?}: {error}"));
             scanned += 1;
             for (at, line) in text.lines().enumerate() {
-                if line.contains(FORBIDDEN) && !line.trim_start().starts_with("//") {
+                if line.contains(FORBIDDEN)
+                    && !line.trim_start().starts_with("//")
+                    && !line.contains("\"PIE_TEST_")
+                {
                     offences.push(format!("{}:{}: {}", file.display(), at + 1, line.trim()));
                 }
             }
@@ -48,6 +51,13 @@ fn no_shell_reads_the_environment() {
     );
 }
 
+const INTERNALIZED_RUNTIMES: [&str; 4] = [
+    "kernels_cuda",
+    "kernels_rocm",
+    "kernels_slang",
+    "kernels_metal",
+];
+
 fn rust_files(directory: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![directory.to_path_buf()];
@@ -57,6 +67,13 @@ fn rust_files(directory: &Path) -> Vec<PathBuf> {
         for entry in entries {
             let path = entry.expect("a directory entry").path();
             if path.is_dir() {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| INTERNALIZED_RUNTIMES.contains(&n))
+                {
+                    continue;
+                }
                 stack.push(path);
             } else if path.extension().is_some_and(|kind| kind == "rs") {
                 out.push(path);

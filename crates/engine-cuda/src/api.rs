@@ -116,6 +116,15 @@ impl Cuda {
         self.before_arming = Some(hook);
     }
 
+    /// Returns this rank's 32-byte BLAKE3 kernel catalog consensus digest once
+    /// a shell is loaded, used by [`crate::group::Group::load`] to catch
+    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
+    /// across TP/EP ranks before launching collectives.
+    #[must_use]
+    pub fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        self.shell.as_ref().map(Shell::catalog_digest)
+    }
+
     /// Places this engine at `rank` of an expert-parallel group of `size`,
     /// before it loads.
     pub(crate) fn set_expert_rank(&mut self, rank: u32, size: u32) {

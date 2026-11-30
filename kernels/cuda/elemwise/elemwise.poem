@@ -268,12 +268,13 @@ def _add_bias_bf16(call, dev):
 
 def _add_bias_f32(call, dev):
     w = call.cols("out")
+    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_add_bias_f32",
         grid = [call.bucket_rows, 1, 1],
         block = [_block_for(w), 1, 1],
-        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, w],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, LIVE_ROWS, w, bias_is_f32],
     )
 
 kernel(
