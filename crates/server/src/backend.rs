@@ -3,7 +3,7 @@ pub mod flavor;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(any(feature = "engine-cuda", feature = "net"))]
+#[cfg(any(feature = "engine-cuda", feature = "net", test))]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
 
@@ -711,6 +711,150 @@ fn comm_auth(auth_token: Option<&String>) -> comm::CommAuth {
     }
 }
 
+#[cfg(any(feature = "net", test))]
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    endpoint == "local"
+        || endpoint.starts_with("127.0.0.1:")
+        || endpoint.starts_with("[::1]:")
+        || endpoint.starts_with("localhost:")
+}
+
+#[cfg(any(feature = "net", test))]
+fn derive_outbound_ip_for(endpoint: &str) -> Result<std::net::IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+    let remote = endpoint
+        .to_socket_addrs()
+        .with_context(|| format!("resolve remote shard endpoint `{endpoint}`"))?
+        .find(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
+        .ok_or_else(|| {
+            anyhow!("remote shard endpoint `{endpoint}` resolved only to loopback or unspecified")
+        })?;
+    let unspecified = match remote {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    let sock = UdpSocket::bind(unspecified)
+        .map_err(|e| anyhow!("bind UDP route probe for `{endpoint}`: {e}"))?;
+    sock.connect(remote)
+        .map_err(|e| anyhow!("probe outbound route to `{endpoint}` ({remote}): {e}"))?;
+    let local_ip = sock
+        .local_addr()
+        .map_err(|e| anyhow!("read local route address for `{endpoint}`: {e}"))?
+        .ip();
+    if local_ip.is_loopback() || local_ip.is_unspecified() {
+        anyhow::bail!(
+            "outbound route to remote endpoint `{endpoint}` resolved to non-routable local IP {local_ip}"
+        );
+    }
+    Ok(local_ip)
+}
+
+#[cfg(any(feature = "net", test))]
+fn format_host_port(host: &str, port: u16) -> String {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        std::net::SocketAddr::new(ip, port).to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[cfg(any(feature = "net", test))]
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(any(feature = "net", test))]
+fn resolve_weight_stream_advertise_host(
+    endpoint: &str,
+    all_loopback: bool,
+    weight_host_env: Option<&str>,
+    comm_host_env: Option<&str>,
+) -> Result<Option<String>> {
+    if all_loopback {
+        return Ok(None);
+    }
+    if let Some(host) = weight_host_env.filter(|s| !s.is_empty()) {
+        return Ok(Some(host.to_string()));
+    }
+    if let Some(host) = comm_host_env.filter(|s| !s.is_empty()) {
+        return Ok(Some(host.to_string()));
+    }
+    let ip = derive_outbound_ip_for(endpoint).map_err(|e| {
+        anyhow!(
+            "cannot auto-derive local advertise IP for remote weight stream to `{endpoint}` ({e}); \
+             set PIE_WEIGHT_STREAM_ADVERTISE_HOST or PIE_COMM_ADVERTISE_HOST to a host/IP reachable from remote shards"
+        )
+    })?;
+    Ok(Some(ip.to_string()))
+}
+
+#[cfg(any(feature = "net", test))]
+fn resolve_comm_bind_and_advertise(
+    endpoints: &[String],
+    all_loopback: bool,
+    bind_env: Option<std::net::SocketAddr>,
+    adv_env: Option<std::net::SocketAddr>,
+    host_env: Option<&str>,
+    bind_env_name: &str,
+    adv_env_name: &str,
+) -> Result<(Option<std::net::SocketAddr>, Option<std::net::SocketAddr>)> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+    if all_loopback {
+        return Ok((bind_env, adv_env));
+    }
+    let adv_base = if let Some(sa) = adv_env {
+        sa
+    } else if let Some(host) = host_env.filter(|s| !s.is_empty()) {
+        let ip = if let Ok(ip) = host.parse::<IpAddr>() {
+            ip
+        } else {
+            (host, 0u16)
+                .to_socket_addrs()
+                .with_context(|| format!("resolve PIE_COMM_ADVERTISE_HOST `{host}`"))?
+                .next()
+                .map(|sa| sa.ip())
+                .ok_or_else(|| anyhow!("PIE_COMM_ADVERTISE_HOST `{host}` resolved to no IP"))?
+        };
+        if ip.is_loopback() || ip.is_unspecified() {
+            anyhow::bail!(
+                "PIE_COMM_ADVERTISE_HOST `{host}` resolved to non-routable IP {ip}; \
+                 set PIE_COMM_ADVERTISE_HOST or {adv_env_name} to an IP reachable from remote shards"
+            );
+        }
+        SocketAddr::new(ip, 0)
+    } else if let Some(sa) = bind_env
+        && !sa.ip().is_unspecified()
+        && !sa.ip().is_loopback()
+    {
+        sa
+    } else {
+        let remote_ep = endpoints
+            .iter()
+            .find(|ep| !is_loopback_endpoint(ep))
+            .ok_or_else(|| {
+                anyhow!(
+                    "cross-host comm has no non-loopback peer; set {bind_env_name}, {adv_env_name}, or PIE_COMM_ADVERTISE_HOST"
+                )
+            })?;
+        let ip = derive_outbound_ip_for(remote_ep).map_err(|e| {
+            anyhow!(
+                "cannot auto-derive local comm advertise IP for remote shard `{remote_ep}` ({e}); \
+                 set PIE_COMM_ADVERTISE_HOST, {adv_env_name}, or {bind_env_name} to an address reachable from remote shards"
+            )
+        })?;
+        SocketAddr::new(ip, 0)
+    };
+
+    let bind_base = bind_env.unwrap_or_else(|| match adv_base.ip() {
+        IpAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        IpAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    });
+    Ok((Some(bind_base), Some(adv_base)))
+}
+
 #[cfg(feature = "net")]
 fn maybe_wrap_remote_checkpoint(
     endpoint: &str,
@@ -729,13 +873,25 @@ fn maybe_wrap_remote_checkpoint(
     if !local_path.is_file() {
         return Ok(());
     }
+    let adv_host = resolve_weight_stream_advertise_host(
+        endpoint,
+        all_loopback,
+        env_nonempty("PIE_WEIGHT_STREAM_ADVERTISE_HOST").as_deref(),
+        env_nonempty("PIE_COMM_ADVERTISE_HOST").as_deref(),
+    )?;
     let srv = match servers.entry(local_path.clone()) {
         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
         std::collections::hash_map::Entry::Vacant(v) => {
-            let bind_ip = if all_loopback {
-                std::net::Ipv4Addr::LOCALHOST
+            let bind_ip: std::net::IpAddr = if all_loopback {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else if adv_host
+                .as_deref()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_ipv6())
+            {
+                std::net::Ipv6Addr::UNSPECIFIED.into()
             } else {
-                std::net::Ipv4Addr::UNSPECIFIED
+                std::net::Ipv4Addr::UNSPECIFIED.into()
             };
             let s = checkpoint::stream::SliceStreamServer::bind(
                 std::net::SocketAddr::from((bind_ip, 0)),
@@ -746,13 +902,9 @@ fn maybe_wrap_remote_checkpoint(
             v.insert(s)
         }
     };
-    let stream_addr = if all_loopback {
-        srv.addr().to_string()
-    } else {
-        let host = std::env::var("PIE_WEIGHT_STREAM_ADVERTISE_HOST")
-            .or_else(|_| std::env::var("PIE_COMM_ADVERTISE_HOST"))
-            .unwrap_or_else(|_| "127.0.0.1".into());
-        format!("{host}:{}", srv.addr().port())
+    let stream_addr = match adv_host {
+        Some(host) => format_host_port(&host, srv.addr().port()),
+        None => srv.addr().to_string(),
     };
     *checkpoint = engine::load::Checkpoint::Remote {
         local_path: local_path.clone(),
@@ -845,6 +997,12 @@ fn bind_tcp_coord(
         Some(base) => SocketAddr::new(base.ip(), bound.port()),
         None => *bound,
     };
+    if advertised.ip().is_unspecified() {
+        anyhow::bail!(
+            "{label} comm coordinator bound {bound} with unspecified advertise IP {advertised}; \
+             set PIE_COMM_ADVERTISE_HOST, PIE_PP_COMM_ADVERTISE, or PIE_TP_COMM_ADVERTISE"
+        );
+    }
     Ok((coord, advertised.to_string()))
 }
 
@@ -1177,11 +1335,21 @@ pub(crate) fn create_cpu_shard_group(
     let mut overlay_addr = None;
     let total_shards = pp * tp;
     if has_remote && pp > 1 {
+        let all_loopback = all_loopback_endpoints(pp_shards);
+        let (pp_bind, pp_adv) = resolve_comm_bind_and_advertise(
+            pp_shards,
+            all_loopback,
+            env_socket_addr("PIE_PP_COMM_BIND"),
+            env_socket_addr("PIE_PP_COMM_ADVERTISE"),
+            env_nonempty("PIE_COMM_ADVERTISE_HOST").as_deref(),
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )?;
         for edge_idx in 0..(pp - 1) {
             let (coord, addr) = bind_tcp_coord(
-                None,
-                None,
-                0,
+                pp_bind,
+                pp_adv,
+                edge_idx as u16,
                 CommId(100 + edge_idx),
                 2,
                 auth_token.as_ref(),
@@ -1191,9 +1359,9 @@ pub(crate) fn create_cpu_shard_group(
             edge_coords.push(coord);
         }
         let (ov_coord, ov_addr) = bind_tcp_coord(
-            None,
-            None,
-            0,
+            pp_bind,
+            pp_adv,
+            (pp - 1) as u16,
             CommId(200),
             total_shards,
             auth_token.as_ref(),
@@ -1305,12 +1473,7 @@ pub(crate) fn create_cpu_shard_group(
 
 #[cfg(any(feature = "net", test))]
 fn all_loopback_endpoints(endpoints: &[String]) -> bool {
-    endpoints.iter().all(|s| {
-        s == "local"
-            || s.starts_with("127.0.0.1:")
-            || s.starts_with("[::1]:")
-            || s.starts_with("localhost:")
-    })
+    endpoints.iter().all(|s| is_loopback_endpoint(s))
 }
 
 /// Whether `--tp-shards` should bind a local Unix UDS+SHM comm coordinator.
@@ -1356,7 +1519,15 @@ pub(crate) fn create_gpu_pp_shard_group(
     let all_loopback = all_loopback_endpoints(pp_shards);
     cap_loopback_vram(&mut residency, all_loopback, pp, max_context, 8u64 << 30);
 
-    let (pp_bind, pp_adv) = (env_socket_addr("PIE_PP_COMM_BIND"), env_socket_addr("PIE_PP_COMM_ADVERTISE"));
+    let (pp_bind, pp_adv) = resolve_comm_bind_and_advertise(
+        pp_shards,
+        all_loopback,
+        env_socket_addr("PIE_PP_COMM_BIND"),
+        env_socket_addr("PIE_PP_COMM_ADVERTISE"),
+        env_nonempty("PIE_COMM_ADVERTISE_HOST").as_deref(),
+        "PIE_PP_COMM_BIND",
+        "PIE_PP_COMM_ADVERTISE",
+    )?;
     let mut edge_coords = Vec::with_capacity(pp as usize);
     let mut edge_addrs = Vec::with_capacity((pp - 1) as usize);
     for edge_idx in 0..(pp - 1) {
@@ -1598,16 +1769,18 @@ pub(crate) fn create_gpu_tp_shard_group(
         #[cfg(not(unix))]
         unreachable!("tp_uses_uds_shm is false on non-unix")
     } else {
-        use std::net::{Ipv4Addr, SocketAddr};
-        let bind_base = env_socket_addr("PIE_TP_COMM_BIND").or_else(|| {
-            Some(SocketAddr::from((
-                if all_loopback { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED },
-                0,
-            )))
-        });
+        let (bind_base, adv_base) = resolve_comm_bind_and_advertise(
+            tp_shards,
+            all_loopback,
+            env_socket_addr("PIE_TP_COMM_BIND"),
+            env_socket_addr("PIE_TP_COMM_ADVERTISE"),
+            env_nonempty("PIE_COMM_ADVERTISE_HOST").as_deref(),
+            "PIE_TP_COMM_BIND",
+            "PIE_TP_COMM_ADVERTISE",
+        )?;
         let (coord, addr) = bind_tcp_coord(
             bind_base,
-            env_socket_addr("PIE_TP_COMM_ADVERTISE"),
+            adv_base,
             0,
             CommId::DEFAULT_TP,
             tp,
@@ -2008,5 +2181,140 @@ mod topology_tests {
         remote.device.budget = Some(10u64 << 30);
         cap_loopback_vram(&mut remote, false, 2, Some(4096), 8u64 << 30);
         assert_eq!(remote.device_kv_budget, None);
+    }
+
+    #[test]
+    fn cross_host_comm_and_weight_stream_bind_advertise_defaults() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // 1. Loopback endpoints keep default loopback bind/advertise (`None`).
+        let local_eps = vec!["local".to_string(), "127.0.0.1:9100".to_string()];
+        let (bind, adv) = resolve_comm_bind_and_advertise(
+            &local_eps,
+            true,
+            None,
+            None,
+            None,
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )
+        .unwrap();
+        assert_eq!((bind, adv), (None, None));
+        assert_eq!(
+            resolve_weight_stream_advertise_host("127.0.0.1:9100", true, None, None).unwrap(),
+            None
+        );
+
+        // 2. Explicit env overrides win for cross-host endpoints.
+        let remote_eps = vec!["local".to_string(), "192.0.2.10:9100".to_string()];
+        let explicit_adv = SocketAddr::from(([198, 51, 100, 7], 9500));
+        let (bind, adv) = resolve_comm_bind_and_advertise(
+            &remote_eps,
+            false,
+            None,
+            Some(explicit_adv),
+            None,
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )
+        .unwrap();
+        assert_eq!(bind, Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))));
+        assert_eq!(adv, Some(explicit_adv));
+
+        let (bind, adv) = resolve_comm_bind_and_advertise(
+            &remote_eps,
+            false,
+            None,
+            None,
+            Some("198.51.100.8"),
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )
+        .unwrap();
+        assert_eq!(bind, Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))));
+        assert_eq!(adv, Some(SocketAddr::from(([198, 51, 100, 8], 0))));
+
+        assert_eq!(
+            resolve_weight_stream_advertise_host(
+                "192.0.2.10:9100",
+                false,
+                Some("198.51.100.9"),
+                Some("198.51.100.8"),
+            )
+            .unwrap(),
+            Some("198.51.100.9".to_string())
+        );
+
+        // 3. Cross-host without env overrides either auto-derives a routable
+        //    non-loopback IP (binding 0.0.0.0:0 / [::]:0) or fails early naming
+        //    the exact env vars — never silently falling back to 127.0.0.1.
+        match resolve_comm_bind_and_advertise(
+            &remote_eps,
+            false,
+            None,
+            None,
+            None,
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        ) {
+            Ok((Some(b), Some(a))) => {
+                assert!(b.ip().is_unspecified(), "expected unspecified bind, got {b}");
+                assert!(
+                    !a.ip().is_loopback() && !a.ip().is_unspecified(),
+                    "expected routable advertise IP, got {a}"
+                );
+            }
+            Ok(other) => panic!("unexpected loopback/empty cross-host result: {other:?}"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("PIE_COMM_ADVERTISE_HOST"), "{msg}");
+                assert!(msg.contains("PIE_PP_COMM_ADVERTISE"), "{msg}");
+                assert!(msg.contains("PIE_PP_COMM_BIND"), "{msg}");
+            }
+        }
+
+        // 4. Unroutable/unresolvable cross-host endpoint fails early naming env vars.
+        let bad_eps = vec!["local".to_string(), "nonexistent.invalid:9100".to_string()];
+        let comm_err = resolve_comm_bind_and_advertise(
+            &bad_eps,
+            false,
+            None,
+            None,
+            None,
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(comm_err.contains("PIE_COMM_ADVERTISE_HOST"), "{comm_err}");
+        assert!(comm_err.contains("PIE_PP_COMM_BIND"), "{comm_err}");
+        assert!(comm_err.contains("PIE_PP_COMM_ADVERTISE"), "{comm_err}");
+
+        let stream_err =
+            resolve_weight_stream_advertise_host("nonexistent.invalid:9100", false, None, None)
+                .unwrap_err()
+                .to_string();
+        assert!(stream_err.contains("PIE_WEIGHT_STREAM_ADVERTISE_HOST"), "{stream_err}");
+        assert!(stream_err.contains("PIE_COMM_ADVERTISE_HOST"), "{stream_err}");
+
+        // 5. Loopback PIE_COMM_ADVERTISE_HOST is refused for cross-host endpoints.
+        let lo_err = resolve_comm_bind_and_advertise(
+            &remote_eps,
+            false,
+            None,
+            None,
+            Some("127.0.0.1"),
+            "PIE_PP_COMM_BIND",
+            "PIE_PP_COMM_ADVERTISE",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(lo_err.contains("PIE_COMM_ADVERTISE_HOST"), "{lo_err}");
+
+        // 6. IPv6 formatting brackets literal addresses.
+        assert_eq!(
+            format_host_port(&IpAddr::V6("2001:db8::1".parse().unwrap()).to_string(), 9100),
+            "[2001:db8::1]:9100"
+        );
     }
 }
