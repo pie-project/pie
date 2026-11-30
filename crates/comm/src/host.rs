@@ -667,6 +667,19 @@ impl FaultWatcherReader {
 }
 
 /// Shutdown handle for a persistent [`HostCoordinator`] fault watch.
+/// The watcher's socket: readable (a fault frame, or EOF) the moment a
+/// sibling disconnects or the coordinator aborts, for a kqueue/poll loop that
+/// cannot block in [`FaultWatcherReader::wait_for_fault`].
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for FaultWatcherReader {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match &self.stream {
+            Stream::Tcp(s) => s.as_raw_fd(),
+            Stream::Uds(s) => s.as_raw_fd(),
+        }
+    }
+}
+
 pub struct FaultWatcherCloser {
     stream: Mutex<Option<Stream>>,
 }
