@@ -189,12 +189,26 @@ pub(crate) fn act_x_wt(
     let vectors = vector_operands(w, act, y);
     let way = route(ctx, Kind::Plain, m, n, k, w, vectors);
     if bias == 0 && way == Route::Turn {
-        skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::Store)?;
-        return Ok(false);
+        match skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::Store) {
+            Ok(()) => return Ok(false),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinnyt declined on HIP scratch ({err}); falling back to gemv/hipBLASLt"
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
     if bias == 0 && way == Route::Skinny {
-        skinny_bf16(ctx, w, act, y, m, n, k)?;
-        return Ok(false);
+        match skinny_bf16(ctx, w, act, y, m, n, k) {
+            Ok(()) => return Ok(false),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinny declined on HIP scratch ({err}); falling back to gemv/hipBLASLt"
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
     // The gemv: one row, K in whole eights, over vector-read planes.
     if m == 1 && vectors && k % 8 == 0 {
@@ -260,10 +274,26 @@ pub(crate) fn act_x_wt_f32(
 ) -> Result<(), Error> {
     let way = route(ctx, Kind::PlainF32, m, n, k, w, vector_operands(w, act, y));
     if way == Route::Turn {
-        return skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::F32);
+        match skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::F32) {
+            Ok(()) => return Ok(()),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinnyt (f32) declined on HIP scratch ({err}); falling back to hipBLASLt"
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
     if way == Route::Skinny {
-        return skinny_f32(ctx, w, act, y, m, n, k);
+        match skinny_f32(ctx, w, act, y, m, n, k) {
+            Ok(()) => return Ok(()),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinny (f32) declined on HIP scratch ({err}); falling back to hipBLASLt"
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
     let shape = lt::Shape {
         m: m.unsigned_abs(),
@@ -326,7 +356,7 @@ pub(crate) fn act_x_wt_swiglu(
         vector_operands(gate_up, act, h),
     );
     if way == Route::Turn {
-        skinnyt(
+        match skinnyt(
             ctx,
             gate_up,
             act,
@@ -335,12 +365,28 @@ pub(crate) fn act_x_wt_swiglu(
             intermediate,
             k,
             SkinnyEpilogue::Swiglu,
-        )?;
-        return Ok(true);
+        ) {
+            Ok(()) => return Ok(true),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinnyt (swiglu) declined on HIP scratch ({err}); falling back"
+                );
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
     }
     if way == Route::Skinny {
-        skinny_swiglu_bf16(ctx, gate_up, act, h, m, intermediate, k)?;
-        return Ok(true);
+        match skinny_swiglu_bf16(ctx, gate_up, act, h, m, intermediate, k) {
+            Ok(()) => return Ok(true),
+            Err(err) if super::gemv::is_scratch_refusal(&err) => {
+                tracing::warn!(
+                    "linear.skinny (swiglu) declined on HIP scratch ({err}); falling back"
+                );
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(way == Route::Batch && dense_batch_bf16(ctx, gate_up, act, h, m, intermediate, k, true)?)
 }

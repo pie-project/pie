@@ -1341,7 +1341,18 @@ mod tests {
                     .and_then(|t| t.get("elementType"))
                     .or_else(|| evl.and_then(|e| e.get("type")));
 
-                // 1. Direct outer elementVarLayout uniform binding size.
+                // 1. Prefer the unpadded struct field extent `max(offset + size)`.
+                //    For WGSL/std140 uniform buffers, slangc rounds the outer
+                //    `elementVarLayout.binding.size` up to a 16-byte multiple
+                //    (e.g., a 6x4 = 24 B Params struct reports uniform size 32),
+                //    whereas manifests pack the unpadded scalar fields.
+                let span = fields_span(elem_ty.and_then(|t| t.get("fields")))
+                    .max(fields_span(evl.and_then(|e| e.get("type")).and_then(|t| t.get("fields"))));
+                if span > 0 {
+                    return span;
+                }
+                // 2. Direct outer elementVarLayout uniform binding size (when
+                //    reflection omits individual struct `fields`).
                 if let Some(sz) = u64_size(evl.and_then(|e| e.get("binding")).and_then(|b| b.get("size"))) {
                     return sz;
                 }
@@ -1354,7 +1365,7 @@ mod tests {
                         }
                     }
                 }
-                // 2. Direct elementType / layout / type-level binding size
+                // 3. Direct elementType / layout / type-level binding size
                 //    (never descending into `fields`).
                 if let Some(sz) = u64_size(
                     elem_ty
@@ -1366,12 +1377,6 @@ mod tests {
                 .or_else(|| u64_size(evl.and_then(|e| e.get("size"))))
                 {
                     return sz;
-                }
-                // 3. Struct fields extent: max(field.binding.offset + field.binding.size).
-                let span = fields_span(elem_ty.and_then(|t| t.get("fields")))
-                    .max(fields_span(evl.and_then(|e| e.get("type")).and_then(|t| t.get("fields"))));
-                if span > 0 {
-                    return span;
                 }
                 // 4. Fallback: top-level uniform binding size on the parameter itself.
                 if param
@@ -1816,6 +1821,39 @@ kernel(
         assert_eq!(layout3.storage_bindings, 0);
         assert_eq!(layout3.params_bytes, 16);
         assert_eq!(layout3.threads, [256, 1, 1]);
+
+        // WGSL/std140 uniform buffer rounds a 6x4 = 24 B Params struct up to
+        // 32 B in `elementVarLayout.binding.size`. Reflection must return the
+        // unpadded field extent (24 B), not the 16-byte-rounded uniform size.
+        let wgsl_padded_uniform_json = r#"{
+  "parameters": [
+    {"name": "x", "type": {"kind": "resource"}},
+    {"name": "w", "type": {"kind": "resource"}},
+    {"name": "y", "type": {"kind": "resource"}},
+    {"name": "params", "type": {
+      "kind": "constantBuffer",
+      "elementVarLayout": {
+        "binding": {"kind": "uniform", "offset": 0, "size": 32},
+        "type": {
+          "kind": "struct",
+          "fields": [
+            {"name": "eps", "binding": {"kind": "uniform", "offset": 0, "size": 4}},
+            {"name": "axis_size", "binding": {"kind": "uniform", "offset": 4, "size": 4}},
+            {"name": "w_stride", "binding": {"kind": "uniform", "offset": 8, "size": 4}},
+            {"name": "plus_one", "binding": {"kind": "uniform", "offset": 12, "size": 4}},
+            {"name": "gain", "binding": {"kind": "uniform", "offset": 16, "size": 4}},
+            {"name": "first", "binding": {"kind": "uniform", "offset": 20, "size": 4}}
+          ]
+        }
+      }
+    }}
+  ],
+  "entryPoints": [{"name": "main", "threadGroupSize": [256, 1, 1]}]
+}"#;
+        let layout4 = abi_check::parse_slangc_reflection_json(wgsl_padded_uniform_json);
+        assert_eq!(layout4.storage_bindings, 3);
+        assert_eq!(layout4.params_bytes, 24);
+        assert_eq!(layout4.threads, [256, 1, 1]);
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
@@ -1895,10 +1933,11 @@ kernel(
             }),
         ];
 
+        type PatternSlots<'a> = (&'a [String], &'a [String], &'a [String]);
         let mut total_checked = 0usize;
         for (target, platform, dev) in &targets {
             let catalog = builtin_catalog(target);
-            let slots_by_sym: HashMap<&str, (&[String], &[String], &[String])> = catalog
+            let slots_by_sym: HashMap<&str, PatternSlots<'_>> = catalog
                 .patterns
                 .iter()
                 .map(|p| {

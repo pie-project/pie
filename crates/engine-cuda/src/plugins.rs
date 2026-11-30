@@ -161,6 +161,11 @@ pub struct LoadedPacks {
     /// keyed by `(mod_key, entry)`.
     #[cfg(feature = "device")]
     dynamic_modules: std::sync::Mutex<HashMap<(String, String), LoadedModule>>,
+    /// Dynamic entries that failed compilation or ROCm scratch-spill checks,
+    /// cached so later walks decline cleanly to non-scratch fallbacks instead
+    /// of retrying or failing the model load.
+    #[cfg(feature = "device")]
+    failed_dynamic_entries: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows, fan)`.
     #[cfg(feature = "device")]
     configured_plans: std::sync::Mutex<HashMap<(u32, u32, u32), Option<ConcreteLaunchPlan>>>,
@@ -219,6 +224,8 @@ impl Default for LoadedPacks {
             modules: HashMap::new(),
             #[cfg(feature = "device")]
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -279,6 +286,8 @@ impl LoadedPacks {
             modules: HashMap::new(),
             #[cfg(feature = "device")]
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -1371,7 +1380,41 @@ impl LoadedPacks {
             }
         }
         for ((rel_path, arch_accelerated), entries) in by_unit {
-            self.load_poem_cuda_source(&rel_path, arch_accelerated, &entries)?;
+            if let Err(err) = self.load_poem_cuda_source(&rel_path, arch_accelerated, &entries) {
+                let err_text = err.to_string();
+                let is_rocm_scratch = cfg!(feature = "rocm")
+                    && (err_text.contains("scratch") || err_text.contains("asks the HIP runtime"));
+                if !is_rocm_scratch {
+                    return Err(err);
+                }
+                let mod_key = poem_module_key(&rel_path, arch_accelerated);
+                // Retry each entry individually so non-spilling entries in the same
+                // source unit still load, and record only spilling entries as declined
+                // so the laminar cover tree falls back cleanly instead of failing load.
+                let mut seen = std::collections::HashSet::new();
+                for (entry, smem) in entries {
+                    if !seen.insert(entry.clone()) {
+                        continue;
+                    }
+                    if let Err(one_err) =
+                        self.compile_dynamic_entry(&rel_path, arch_accelerated, &entry, smem)
+                    {
+                        let one_text = one_err.to_string();
+                        let one_scratch = one_text.contains("scratch")
+                            || one_text.contains("asks the HIP runtime");
+                        if one_scratch {
+                            tracing::warn!(
+                                "declining Tier-1 entry `{entry}` in `{rel_path}` at load due to HIP scratch: {one_text}"
+                            );
+                            if let Ok(mut failed) = self.failed_dynamic_entries.lock() {
+                                failed.insert((mod_key.clone(), entry));
+                            }
+                        } else {
+                            return Err(one_err);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1438,6 +1481,8 @@ impl LoadedPacks {
                 },
             )
             .map_err(|e| Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}")))?;
+            crate::kernels_cuda::hip::code_object::refuse_late_buffers(&built.code)
+                .map_err(Fault::Unsupported)?;
             let map = entry_names
                 .iter()
                 .cloned()
@@ -1557,6 +1602,8 @@ impl LoadedPacks {
                 },
             )
             .map_err(|e| Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}")))?;
+            crate::kernels_cuda::hip::code_object::refuse_late_buffers(&built.code)
+                .map_err(Fault::Unsupported)?;
             let map = entry_names
                 .iter()
                 .cloned()
@@ -1670,20 +1717,47 @@ impl LoadedPacks {
                 .get(&mod_key)
                 .is_some_and(|m| m.funcs.contains_key(entry));
             if !already_static {
+                let dyn_key = (mod_key.clone(), entry.to_owned());
+                let already_failed = self
+                    .failed_dynamic_entries
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| s.contains(&dyn_key));
+                if already_failed {
+                    return Ok(None);
+                }
                 let already_dyn = self
                     .dynamic_modules
                     .lock()
                     .ok()
-                    .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.to_owned())));
+                    .is_some_and(|m| m.contains_key(&dyn_key));
                 if !already_dyn {
                     if capturing || serving {
                         return Ok(None);
                     }
-                    self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem)
-                        .map_err(|e| KernelError::Backend {
+                    if let Err(e) = self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem) {
+                        // On ROCm, hiprtc code objects that spill into scratch are refused by
+                        // `refuse_late_buffers`. Decline cleanly so the laminar cover tree
+                        // falls back to a non-scratch variant or unfused primitives instead
+                        // of failing the model load.
+                        let err_text = e.to_string();
+                        let is_rocm_scratch = cfg!(feature = "rocm")
+                            && (err_text.contains("scratch")
+                                || err_text.contains("asks the HIP runtime"));
+                        if is_rocm_scratch {
+                            tracing::warn!(
+                                "declining Tier-1 entry `{entry}` in `{rel_path}` due to HIP scratch: {err_text}"
+                            );
+                            if let Ok(mut failed) = self.failed_dynamic_entries.lock() {
+                                failed.insert(dyn_key);
+                            }
+                            return Ok(None);
+                        }
+                        return Err(KernelError::Backend {
                             op,
-                            detail: format!("compile entry `{entry}` in `{rel_path}`: {e}"),
-                        })?;
+                            detail: format!("compile entry `{entry}` in `{rel_path}`: {err_text}"),
+                        });
+                    }
                 }
             }
         }
@@ -3518,6 +3592,274 @@ mod rocm_attn_manifest_tests {
         assert_eq!(
             pass_launch(&pm_plan.passes[1]).entry,
             "::pie::linear::pie_skinny_bf16<1, 1, 4, 0, false>"
+        );
+    }
+
+    #[test]
+    fn rocm_skinny_catalog_instantiations_have_zero_scratch() {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let mi300x = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+        };
+        let find_cfg = |sym: &str| match &specs
+            .iter()
+            .find(|s| s.symbol == sym)
+            .unwrap_or_else(|| panic!("rocm catalog missing `{sym}`"))
+            .impl_
+        {
+            KernelImpl::PoemConfigure(cfg) => cfg,
+            _ => panic!("`{sym}` must be PoemConfigure"),
+        };
+
+        let mut entries: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Collect every `pie_skinny_norm_bf16` / `pie_skinny_bf16` instantiation
+        //    selectable by `kernels/rocm/linear/linear.poem` across catalog decode shapes.
+        let norm_mm_cfg = find_cfg("fused.residual_add_rmsnorm_matmul");
+        let norm_mlp_cfg = find_cfg("fused.residual_add_rmsnorm_matmul_swiglu_matmul");
+        let plain_mlp_cfg = find_cfg("fused.matmul_swiglu_matmul");
+
+        let proj_shapes: &[(u32, u32)] = &[
+            (1024, 4096),
+            (1024, 151_936),
+            (1024, 248_320),
+            (1536, 2048),
+            (4096, 6144),
+        ];
+        for &m in &[1u32, 2, 3, 4] {
+            for &(k, n) in proj_shapes {
+                let mut call = CallSnapshot {
+                    symbol: "fused.residual_add_rmsnorm_matmul".to_owned(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                for (slot, cols) in [
+                    ("x", k),
+                    ("y", k),
+                    ("weight", k),
+                    ("w", k),
+                    ("y_out", k),
+                    ("out", k),
+                    ("z", n),
+                ] {
+                    call.dtypes.insert(slot.into(), Dtype::Bf16);
+                    call.cols.insert(slot.into(), cols);
+                }
+                call.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
+                call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                if let Some(plan) =
+                    eval_configure_variants(norm_mm_cfg, &call, &mi300x).expect("norm_mm configure")
+                {
+                    for op in &plan.passes {
+                        if let poem_ir::PassOp::Launch(p) = op {
+                            entries.insert(p.entry.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mlp_shapes: &[(u32, u32, u32)] = &[
+            (1024, 3072, 1024),
+            (1024, 3584, 1024),
+            (1536, 6144, 1536),
+            (4096, 14_336, 4096),
+        ];
+        for &m in &[1u32, 2, 3, 4, 8] {
+            for &(k, inter, n) in mlp_shapes {
+                let mut ncall = CallSnapshot {
+                    symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                for (slot, cols) in [
+                    ("x", k),
+                    ("y", k),
+                    ("weight", k),
+                    ("gate_up", k),
+                    ("down", inter),
+                    ("y_out", k),
+                    ("out", k),
+                    ("z", n),
+                ] {
+                    ncall.dtypes.insert(slot.into(), Dtype::Bf16);
+                    ncall.cols.insert(slot.into(), cols);
+                }
+                ncall.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
+                ncall.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                ncall
+                    .attrs
+                    .insert("intermediate".into(), BoundAttr::U32(inter));
+                if let Some(plan) = eval_configure_variants(norm_mlp_cfg, &ncall, &mi300x)
+                    .expect("norm_mlp configure")
+                {
+                    for op in &plan.passes {
+                        if let poem_ir::PassOp::Launch(p) = op {
+                            entries.insert(p.entry.clone());
+                        }
+                    }
+                }
+
+                let mut pcall = CallSnapshot {
+                    symbol: "fused.matmul_swiglu_matmul".to_owned(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                for (slot, cols) in [("act", k), ("gate_up", k), ("down", inter), ("y", n)] {
+                    pcall.dtypes.insert(slot.into(), Dtype::Bf16);
+                    pcall.cols.insert(slot.into(), cols);
+                }
+                pcall
+                    .attrs
+                    .insert("intermediate".into(), BoundAttr::U32(inter));
+                if let Some(plan) = eval_configure_variants(plain_mlp_cfg, &pcall, &mi300x)
+                    .expect("plain_mlp configure")
+                {
+                    for op in &plan.passes {
+                        if let poem_ir::PassOp::Launch(p) = op {
+                            entries.insert(p.entry.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Collect `skinny_bf16` instantiations selected by `kernels_rocm/linear/gemv.rs`,
+        //    explicitly exercising Qwen3-0.6B `lm_head` (N=151936, K=1024 -> `<1,4,1,0,false,false>`).
+        let mut skinny_bf16_entries: BTreeSet<String> = BTreeSet::new();
+        for &m in &[1u32, 2, 3, 4] {
+            for &(rows, k, swiglu) in &[
+                (1024u32, 1024u32, false),
+                (4096, 1024, false),
+                (151_936, 1024, false),
+                (248_320, 1024, false),
+                (6144, 1024, true),
+                (28_672, 4096, true),
+            ] {
+                let plan = crate::kernels_cuda::linear::gemv::skinny_plan(
+                    m, rows, k, swiglu, 3, 304,
+                );
+                if !plan.quad {
+                    let wr = if swiglu { 2 * plan.yt } else { plan.yt };
+                    let est_regs = 4 * (m * wr + (wr + m) * plan.unrl);
+                    assert!(
+                        est_regs <= 112,
+                        "skinny_plan exceeded register budget: m={m} rows={rows} k={k} -> {plan:?} ({est_regs} regs)"
+                    );
+                    let epi = if swiglu { 1 } else { 0 };
+                    skinny_bf16_entries.insert(format!(
+                        "::pie::linear::skinny_bf16<{m}, {}, {}, {epi}, {}, false>",
+                        plan.yt, plan.unrl, plan.act_global
+                    ));
+                    if !plan.act_global {
+                        skinny_bf16_entries.insert(format!(
+                            "::pie::linear::skinny_bf16<{m}, {}, {}, {epi}, false, true>",
+                            plan.yt, plan.unrl
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            skinny_bf16_entries.contains("::pie::linear::skinny_bf16<1, 4, 1, 0, false, false>"),
+            "Qwen3-0.6B lm_head instantiation `<1, 4, 1, 0, false, false>` must be in test set"
+        );
+        assert!(
+            !entries.is_empty(),
+            "linear.poem must select at least one skinny entry"
+        );
+
+        // 3. When `hipcc` is installed (e.g. on ROCm hosts), compile every collected
+        //    instantiation for `gfx942` with `-Rpass-analysis=kernel-resource-usage` and
+        //    assert `ScratchSize: 0` across every kernel.
+        let Ok(ver) = Command::new("hipcc").arg("--version").output() else {
+            return;
+        };
+        if !ver.status.success() {
+            return;
+        }
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let rocm_inc = repo_root.join("kernels").join("rocm");
+        let mut src = String::from("#include \"linear/gemv.hip\"\n");
+        for sym in &skinny_bf16_entries {
+            src.push_str(&format!(
+                "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, int, int, int, float, const ::pie::linear::SkinnyNorm);\n"
+            ));
+        }
+        for sym in &entries {
+            if sym.starts_with("::pie::linear::pie_skinny_norm_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
+                ));
+            } else if sym.starts_with("::pie::linear::pie_skinny_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
+                ));
+            }
+        }
+        let stamp = std::process::id();
+        let hip_path = std::env::temp_dir().join(format!("pie_rocm_skinny_probe_{stamp}.hip"));
+        let obj_path = std::env::temp_dir().join(format!("pie_rocm_skinny_probe_{stamp}.o"));
+        std::fs::write(&hip_path, &src).expect("write temp hip TU");
+        let out = Command::new("hipcc")
+            .args([
+                "-c",
+                "--offload-arch=gfx942",
+                "-O3",
+                "-Rpass-analysis=kernel-resource-usage",
+            ])
+            .arg("-I")
+            .arg(&rocm_inc)
+            .arg(&hip_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("invoke hipcc");
+        let _ = std::fs::remove_file(&hip_path);
+        let _ = std::fs::remove_file(&obj_path);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "hipcc failed compiling ROCm skinny instantiations:\n{stderr}"
+        );
+        let mut saw_scratch_report = false;
+        let mut spills: Vec<String> = Vec::new();
+        for line in stderr.lines() {
+            if let Some(rest) = line.split("ScratchSize:").nth(1) {
+                saw_scratch_report = true;
+                let bytes: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(u64::MAX);
+                if bytes > 0 {
+                    spills.push(line.to_owned());
+                }
+            }
+        }
+        assert!(
+            saw_scratch_report,
+            "expected hipcc -Rpass-analysis=kernel-resource-usage ScratchSize diagnostics:\n{stderr}"
+        );
+        assert!(
+            spills.is_empty(),
+            "ROCm skinny instantiations spilled to scratch on gfx942:\n{}",
+            spills.join("\n")
         );
     }
 }
