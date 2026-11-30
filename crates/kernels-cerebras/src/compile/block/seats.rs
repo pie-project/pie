@@ -1,6 +1,8 @@
-//! A ring of seats: the program holds `m` sequences at once, pass `s` of a launch seat `s % m`'s
-//! lap `s / m` (`ops/seats.csl`). Each seat has its own KV window of the shared pool (CY's
-//! `sbase`), position (CY's `spos`), first x (CX's `xs`) and forced tokens (the head's `nforce`).
+//! A ring of seats: the program holds `m` sequences at once, a launch's passes seat `j`'s first
+//! streamed rows a pass after another, then laps of the seats (`ops/seats.csl`). Each seat has its
+//! own KV window of the shared pool (CY's `sbase`) and position and streamed rows (CY's `spos`); a
+//! launch's first `m` passes take their x from CX's `xs` (the host's, or the launch before's last
+//! laps'), a later pass the token of the pass `m` before (the head's `force`).
 //!
 //! The kernels' seat code is in their sources' lines marked `//+seats` (written only for a ring)
 //! and the one-sequence lines they replace, `//-seats` (written only without one): a program of
@@ -97,6 +99,10 @@ impl Block for Seats {
             // (the FIFO at a seat a unit or more: below, the loop's latency bounds the lap anyway)
             if kb.source == "cx.csl" && m >= p.units {
                 kb.params.set("EMQ", Value::Int(1));
+            }
+            // (a shared-KV unit's slot ring only where one receive a pass would bound the lap)
+            if kb.source == "weight.csl" && !crate::compile::cost::time::slot_ring(plan) {
+                kb.params.set("KRING", Value::Int(0));
             }
             // (a head by row groups: a group's root takes its rows' embedding words a pass)
             if let (true, Some(g), Some(&Value::Int(hc))) = (

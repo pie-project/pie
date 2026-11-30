@@ -49,6 +49,9 @@ pub struct Launch {
     pub logits: bool,
     /// The seats' KV windows in the pool from this launch on, where they change.
     pub windows: Option<Vec<(usize, usize)>>,
+    /// Each seat's rows streamed ahead of the laps ([`crate::artifact::seat_rows`]; none: laps
+    /// alone).
+    pub stream: Vec<usize>,
 }
 
 enum Job {
@@ -135,7 +138,7 @@ impl Model {
         if let Some(w) = &l.windows {
             m.windows(w)?;
         }
-        let winners = m.ring_launch(&l.first, &l.pos, &l.force, l.passes)?;
+        let winners = m.ring_launch(&l.first, &l.pos, &l.force, l.passes, &l.stream)?;
         let logits = if l.logits {
             vec![m.logits()?]
         } else {

@@ -5,7 +5,7 @@
 //! ```text
 //! wafer-bench --program <dir> --weights <dir>[:<prefix>] --golden <golden.json>
 //!             [--steps N] [--tokens N] [--logits <out.json>] [--times <out.json>]
-//!             [--seats M [--laps N] [--windows FIRST:POSITIONS,...]]
+//!             [--seats M [--laps N] [--windows FIRST:POSITIONS,...] [--stream 1]]
 //! wafer-bench --reading <dir> --program <dir> --inputs <dir> [--grid T,H,W] [--steps N]
 //!             [--golden <dir>] [--save <dir>] [--statics <dir> | --checkpoint <dir | .zt>]
 //!             [--stamps <dir>] [--poll 1]
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage: wafer-bench --program <dir> --weights <dir>[:<prefix>] --golden \
                      <golden.json> [--steps N] [--tokens N] [--cmaddr <addr>] [--logits <out.json>] \
-                     [--times <out.json>] [--seats M [--laps N] [--windows F:P,...]]\n       wafer-bench --reading <dir> --program <dir> --inputs \
+                     [--times <out.json>] [--seats M [--laps N] [--windows F:P,...] [--stream 1]]\n       wafer-bench --reading <dir> --program <dir> --inputs \
                      <dir> [--grid T,H,W] [--steps N] [--golden <dir>] [--save <dir>] [--cmaddr <addr>] \
                      [--statics <dir> | --checkpoint <dir | .zt>] [--stamps <dir>] [--poll 1]\n       \
                      wafer-bench --decode <golden.json> --checkpoint <dir | .zt> (--reading <dir> \
@@ -135,7 +135,9 @@ fn mean(rows: &[Vec<f64>]) -> Vec<f64> {
 
 /// `--seats M`: M greedy sequences, seat `j` the prompt and the golden's first `j` tokens, on a
 /// ring of M seats (one after another on a program of one seat), `laps` laps a launch (0: as many
-/// as the ring holds). Each seat's tokens against the golden's, and the ms a lap.
+/// as the ring holds). Each seat's tokens against the golden's, and the ms a lap. `stream`: a
+/// seat's known rows but its last a pass after another, ahead of the laps.
+#[allow(clippy::too_many_arguments)]
 fn ring(
     m: &mut ArtifactModel,
     prompt: &[u32],
@@ -143,6 +145,7 @@ fn ring(
     n: usize,
     seats: usize,
     laps: usize,
+    stream: bool,
     probes: Option<&[Probe]>,
 ) -> Result<bool, String> {
     let ring = m.seats();
@@ -203,20 +206,37 @@ fn ring(
                     at[i] = 0;
                 }
             }
+            // (`stream`: a seat's known rows but its last a pass after another, ahead of the laps)
+            let mut budget = m.cap - l * g.len();
+            let st: Vec<usize> = (g.iter().zip(&at))
+                .map(|(&j, &a)| {
+                    let k = match (stream && ring > 1 && room[j] > 0, seq[j].len()) {
+                        (true, len) if len > a + 1 => {
+                            (len - a - 1).min(room[j] - a - l).min(budget)
+                        }
+                        _ => 0,
+                    };
+                    budget -= k;
+                    k
+                })
+                .collect();
             let first: Vec<u32> = (g.iter().zip(&at))
                 .map(|(&j, &a)| if room[j] == 0 { 0 } else { seq[j][a] })
                 .collect();
-            let force: Vec<Vec<u32>> = (g.iter().zip(&at))
-                .map(|(&j, &a)| match room[j] {
+            let force: Vec<Vec<u32>> = (g.iter().zip(&at).zip(&st))
+                .map(|((&j, &a), &k)| match room[j] {
                     0 => Vec::new(),
-                    _ => seq[j][(a + 1).min(seq[j].len())..seq[j].len().min(a + 1 + l)].to_vec(),
+                    _ => {
+                        seq[j][(a + 1).min(seq[j].len())..seq[j].len().min(a + 1 + k + l)].to_vec()
+                    }
                 })
                 .collect();
+            let n = st.iter().sum::<usize>() + l * g.len();
             let (t0, c0) = (std::time::Instant::now(), m.host_ns[2]);
-            let r = m.ring_launch(&first, &at, &force, l * g.len())?;
+            let r = m.ring_launch(&first, &at, &force, n, &st)?;
             if let Some(p) = probes {
                 reads.push(probed(m, p)?);
-                last = l * g.len() - 1;
+                last = n - 1;
             }
             if !first_launch {
                 ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -225,14 +245,16 @@ fn ring(
             }
             first_launch = false;
             launches += 1;
+            let order = engine_cerebras::artifact::seat_rows(g.len(), &st, n);
             for (i, &j) in g.iter().enumerate() {
-                for k in 0..l {
+                let rows = order.iter().zip(&r).filter(|((s, _), _)| *s == i);
+                for (k, (_, &best)) in rows.enumerate() {
                     if room[j] > 0 && at[i] + k + 1 >= seq[j].len() {
-                        seq[j].push(r[k * g.len() + i]);
+                        seq[j].push(best);
                     }
                 }
                 if room[j] > 0 {
-                    at[i] += l;
+                    at[i] += st[i] + l;
                 }
             }
         }
@@ -978,7 +1000,17 @@ fn run() -> Result<bool, String> {
     if get.contains_key("seats") {
         let (seats, laps) = (num("seats", 1)?, num("laps", 0)?);
         let probes = stamps::read(&Path::new(&program).join("artifact"))?;
-        return ring(&mut m, &prompt, &want, n, seats, laps, probes.as_deref());
+        let stream = num("stream", 0)? > 0;
+        return ring(
+            &mut m,
+            &prompt,
+            &want,
+            n,
+            seats,
+            laps,
+            stream,
+            probes.as_deref(),
+        );
     }
     let mut ok = true;
     for rep in 0..2 {

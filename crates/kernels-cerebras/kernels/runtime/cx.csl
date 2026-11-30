@@ -109,17 +109,31 @@ const ut_f = @get_ut_id(7); //+seats
 // (HG 1: a group's root alone faces the head, its chain's words after its x) //+seats
 fn em_words(fl: u32) u16 { return Hc + (if (HG == 1) @as(u16, rcfg[RQ + 13]) else 0); } //+seats
 fn em_post(fl: u32) void { //+seats
-  if (EMQ == 1 and (fl & 4) != 0 and (HG == 0 or (fl & 128) == 0) and n_steps > SEATS) { @fmovs(emq, fab.fin(q_em, @as(u16, n_steps - SEATS) * em_words(fl)), .{ .async = true, .ut_id = ut_e }); } //+seats
+  if (EMQ == 1 and (fl & 4) != 0 and (HG == 0 or (fl & 128) == 0)) { @fmovs(emq, fab.fin(q_em, @as(u16, n_steps) * em_words(fl)), .{ .async = true, .ut_id = ut_e }); } //+seats
 } //+seats
-fn em_take(fl: u32) void { //+seats
+fn em_take(fl: u32, d: mem1d_dsd) void { //+seats
   if (EMQ == 0) { //+seats
-    @fmovs(x_d, fab.fin(q_em, Hc)); //+seats
+    @fmovs(d, fab.fin(q_em, Hc)); //+seats
     if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_em, em_words(fl) - Hc)); } //+seats
     return; //+seats
   } //+seats
   @fmovs(fab.fout(q_lo, em_words(fl)), emq, .{ .async = true, .ut_id = ut_f }); //+seats
-  @fmovs(x_d, fab.fin(q_lb, Hc)); //+seats
+  @fmovs(d, fab.fin(q_lb, Hc)); //+seats
   if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_lb, em_words(fl) - Hc)); } //+seats
+} //+seats
+// (the head sends the last laps' tokens too: after its passes, unit 0 keeps their embeddings in xs, //+seats
+// the next launch's first lap's x wherever the host writes none) //+seats
+fn em_keep(fl: u32) void { //+seats
+  if ((HOSTX == 0 and (fl & 1) == 0) or (fl & 4) == 0) { return; } //+seats
+  var k: u16 = 0; //+seats
+  while (k < SEATS and @as(u32, k) < n_steps) : (k += 1) { //+seats
+    const d = @increment_dsd_offset(xs_d, @as(i16, k * Hc), f32); //+seats
+    if (HG == 1 and (fl & 128) != 0) { //+seats
+      @fmovs(d, fab.fin(q_ci, Hc)); //+seats
+      const nfe = @as(u16, rcfg[RQ + 13]); //+seats
+      if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_ci, nfe)); } //+seats
+    } else { em_take(fl, d); } //+seats
+  } //+seats
 } //+seats
 
 // rcfg: see the header (runtime words, so every unit shares the image)
@@ -248,11 +262,11 @@ fn x_in1(s: u32, fl: u32) void {
       } else {
         @fmovs(x_d, fab.fin(q_em, Hc)); //-seats
         if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_em, nfe)); } //-seats
-        em_take(fl); //+seats
+        em_take(fl, x_d); //+seats
       }
     } else {
       @fmovs(x_d, fab.fin(q_em, Hc)); //-seats
-      em_take(fl); //+seats
+      em_take(fl, x_d); //+seats
     }
   }
   @fmuls(x_d, x_d, gam32[K * GL]);                                 // the embedding scale
@@ -377,7 +391,7 @@ task pass_task() void {
     else if (HOSTX == 0 and (fl & 1) == 0) { @fmovs(x_d, fab.fin(q_hi, Hc)); }
     else if (s < SEATS) { @fmovs(x_d, @increment_dsd_offset(xs_d, @as(i16, @as(u16, s) * Hc), f32)); }   // a seat's first lap //+seats
     else if (s > 0 and (fl & 4) != 0) { @fmovs(x_d, fab.fin(q_em, Hc)); if (NRM == 2) { xdly(); } }   // the wafer loop's next token //-seats
-    else if ((fl & 4) != 0) { em_take(fl); if (NRM == 2) { xdly(); } }   // the wafer loop's next token //+seats
+    else if ((fl & 4) != 0) { em_take(fl, x_d); if (NRM == 2) { xdly(); } }   // the wafer loop's next token //+seats
     stamp(0);
     var l: u16 = 0;
     while ((DIAG & 1) == 0 and l < (if ((DIAG & 2) != 0) 1 else K)) : (l += 1) {
@@ -388,6 +402,7 @@ task pass_task() void {
     else if (HOSTX == 0 and (fl & 2) == 0) { @fmovs(fab.fout(q_ho, Hc), x_d); }
     stamp(K + 1);
   }
+  em_keep(rcfg[RQ + 7]); //+seats
   sys_mod.unblock_cmd_stream();
 }
 fn compute(steps: u32, start_pos: u32) void {

@@ -170,12 +170,14 @@ fn plan(args: &[String]) -> Result<(), String> {
             let (p, c) = (&s.plan.partition, &s.plan.contract);
             format!(
                 "seats {} over {} KV entries a row (a pool of {}, {} positions a sequence): the \
-                 memory model's room {:.0} B",
+                 memory model's room {:.0} B, a lap {:.3} ms ({:.1} tokens a ms)",
                 s.plan.seats,
                 p.kv_entries.per_row,
                 p.kv_entries.per_row * p.kv_rows,
                 c.positions,
-                s.room
+                s.room,
+                s.lap,
+                f64::from(s.plan.seats) / s.lap
             )
         };
         let mut seen = std::collections::BTreeSet::new();
