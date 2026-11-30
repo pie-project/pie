@@ -212,7 +212,7 @@ impl Shard {
 
     pub fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
         let ack = dispatch_transport!(&mut *self.transport.lock().unwrap(), t => t.fire(packet))?;
-        if !ack.live_tallies.is_empty() {
+        if !self.is_local && !ack.live_tallies.is_empty() {
             *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
         }
         Ok(ack)
@@ -232,7 +232,7 @@ impl Shard {
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Remote(c) => c.fire(packet),
         }?;
-        if !ack.live_tallies.is_empty() {
+        if !self.is_local && !ack.live_tallies.is_empty() {
             *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
         }
         Ok(ack)
@@ -355,6 +355,13 @@ impl Shard {
         let page_size = self.page_size();
         let mut pending = self.take_pending_inbound();
         let barrier = self.bridge.lock().unwrap().completion.is_none();
+        if self.is_local && pending.is_empty() {
+            match &mut *self.transport.lock().unwrap() {
+                Transport::Local(b) => return b.fire_local(frame_id, frame, page_size, barrier),
+                #[cfg(not(target_arch = "wasm32"))]
+                _ => {}
+            }
+        }
         let steps = frame.steps.iter().enumerate().map(|(i, step)| StepPacket {
             control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
             step: step.clone(),

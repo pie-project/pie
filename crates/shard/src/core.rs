@@ -710,6 +710,99 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         })
     }
 
+    fn fire_local(
+        &mut self,
+        client_frame_id: engine::fire::FrameId,
+        frame: &FrameSubmission,
+        _page_size: u32,
+        barrier: bool,
+    ) -> Result<engine::fire::FrameTicket> {
+        if frame.steps.is_empty() {
+            return Err(Error::Invalid("FrameSubmission carries no steps".into()));
+        }
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+        let needs_rewrite = self.vm_pool.is_initialized()
+            || (!self.stated_steps.shapes.is_empty()
+                && frame.steps.iter().any(|s| s.shape.is_none()));
+        let rewritten;
+        let submission: &FrameSubmission = if needs_rewrite {
+            let mut steps = frame.steps.clone();
+            for step in &mut steps {
+                if self.vm_pool.is_initialized() {
+                    self.vm_pool.translate_step(step)?;
+                }
+                if step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                    let comp = engine::StepComposition::of(&step.lanes);
+                    let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
+                        Error::Invalid(format!(
+                            "shard {} has no covering recorded rung for step: {gap}",
+                            self.driver.kind()
+                        ))
+                    })?;
+                    if self.stated_steps.eager.contains(&shape.id) {
+                        return Err(Error::Invalid(format!(
+                            "shard {} matched eager rung {} for step {comp}",
+                            self.driver.kind(),
+                            shape.id
+                        )));
+                    }
+                    step.shape = Some(shape);
+                }
+            }
+            rewritten = FrameSubmission { steps };
+            &rewritten
+        } else {
+            frame
+        };
+
+        let sync_settle = !self.asynchronous || barrier;
+        if self.has_completion {
+            for s in &submission.steps {
+                self.driver.expect_fire(s);
+            }
+        }
+        if sync_settle {
+            self.sync_emitted.store(0, Ordering::Release);
+            self.sync_frame.store(client_frame_id.0, Ordering::Release);
+        }
+        let mut ticket = match self.driver.submit(client_frame_id, submission) {
+            Ok(t) => t,
+            Err(err) => {
+                if sync_settle {
+                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+        if sync_settle {
+            let settle_res = self.driver.settle_frame(&mut ticket);
+            if settle_res.is_ok() && self.has_completion {
+                let _ = self.driver.publish_landed();
+            }
+            self.sync_frame.store(u64::MAX, Ordering::Release);
+            settle_res?;
+            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
+            for idx in already..ticket.steps.len() {
+                self.emit(ShardEvent::StepSettled {
+                    done: StepDone {
+                        frame: client_frame_id,
+                        step: u32::try_from(idx).unwrap_or(u32::MAX),
+                    },
+                    outcome: StepOutcome::committed(),
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
+            }
+        }
+        Ok(engine::fire::FrameTicket {
+            id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+        })
+    }
+
     fn drain_events(&mut self) -> Vec<ShardEvent> {
         if self.vm_pool.is_initialized() {
             let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
@@ -968,5 +1061,58 @@ mod tests {
             .expect("coalesced prewarm apply");
         assert_eq!(ack.results.len(), 3);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn fire_local_submits_directly_with_exact_frame_id_and_sync_settle() {
+        struct LocalSubmitDriver {
+            submitted: Arc<Mutex<Vec<(FrameId, usize)>>>,
+            live: engine::live::Live,
+        }
+        impl DeviceDriver for LocalSubmitDriver {
+            fn kind(&self) -> &'static str {
+                "cuda"
+            }
+            fn live(&self) -> engine::live::Live {
+                self.live.clone()
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("cuda", "load"))
+            }
+            fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
+                self.submitted.lock().unwrap().push((frame_id, frame.steps.len()));
+                self.live.tally(engine::live::Tally::FiresFolds, frame.steps.len() as u64);
+                Ok(FrameTicket {
+                    id: frame_id,
+                    steps: vec![engine::fire::FireTicket::default(); frame.steps.len()],
+                    refused: Vec::new(),
+                })
+            }
+        }
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let live = engine::live::Live::armed();
+        let mut core = ShardCore::new(LocalSubmitDriver {
+            submitted: Arc::clone(&submitted),
+            live: live.clone(),
+        });
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let settled_cb = Arc::clone(&settled);
+        core.set_event_sink(Arc::new(move |ev| {
+            if let ShardEvent::StepSettled { done, .. } = ev {
+                settled_cb.lock().unwrap().push(done);
+            }
+        }));
+        let frame = FrameSubmission {
+            steps: vec![engine::fire::Step::default()],
+        };
+        let ticket = core.fire_local(FrameId(42), &frame, 16, true).unwrap();
+        assert_eq!(ticket.id, FrameId(42));
+        assert_eq!(ticket.steps.len(), 1);
+        assert_eq!(*submitted.lock().unwrap(), vec![(FrameId(42), 1)]);
+        assert_eq!(
+            *settled.lock().unwrap(),
+            vec![StepDone { frame: FrameId(42), step: 0 }]
+        );
+        assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
     }
 }

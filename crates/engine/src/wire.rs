@@ -678,6 +678,38 @@ pub trait Backend: Send {
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts>;
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck>;
     fn fire(&mut self, packet: FramePacket) -> Result<FrameAck>;
+    /// Solo (`P = 1`) local fast path avoiding per-fire `StepControl` and
+    /// `live_tallies` allocations that are only consumed across process
+    /// boundaries. Defaults to wrapping `frame` in a `FramePacket` and calling
+    /// [`Self::fire`].
+    fn fire_local(
+        &mut self,
+        frame_id: FrameId,
+        frame: &crate::fire::FrameSubmission,
+        page_size: u32,
+        barrier: bool,
+    ) -> Result<crate::fire::FrameTicket> {
+        let steps = frame
+            .steps
+            .iter()
+            .map(|step| StepPacket {
+                control: ControlPlan::Inline(StepControl::from_step(step, page_size)),
+                step: step.clone(),
+                inbound_cells: Vec::new(),
+            })
+            .collect();
+        let ack = self.fire(FramePacket {
+            frame_id,
+            wave_slot: WaveSlot(0),
+            steps,
+            barrier,
+        })?;
+        Ok(crate::fire::FrameTicket {
+            id: ack.frame_id,
+            steps: ack.steps,
+            refused: ack.refused,
+        })
+    }
     fn drain_events(&mut self) -> Vec<ShardEvent> { Vec::new() }
     fn set_event_sink(&mut self, _sink: EventSink) {}
     fn bind_thread(&mut self) -> Result<()> { Ok(()) }
