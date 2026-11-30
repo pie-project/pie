@@ -833,8 +833,14 @@ impl Sessions {
         });
     }
 
-    pub async fn drain(&self, max: Duration) {
+    /// Marks the gateway as draining so no new turns (or worker-loss
+    /// continuations) are admitted while in-flight streams flush their errors.
+    pub fn begin_drain(&self) {
         self.inner.draining.store(true, Ordering::Release);
+    }
+
+    pub async fn drain(&self, max: Duration) {
+        self.begin_drain();
         let deadline = Instant::now() + max;
         while self.inner.live.load(Ordering::Acquire) > 0 {
             if Instant::now() >= deadline {
@@ -1014,9 +1020,14 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                         // An upload goes on with the workers that still
                         // have it whole.
                         Next::End
-                    } else if turn.emitted || turn.request.message.uses_handles() {
-                        // Its handles went with the worker: run again, it
-                        // would be a turn on state that no longer exists.
+                    } else if turn.emitted
+                        || turn.request.message.uses_handles()
+                        || inner.draining.load(Ordering::Acquire)
+                    {
+                        // Its handles went with the worker, output was already
+                        // sent, or the gateway is draining on a fatal fault:
+                        // fail the turn immediately so clients receive a
+                        // structured error instead of hanging on a relaunch.
                         turn.lost.store(true, Ordering::Release);
                         tracing::info!(req = %req_id, from = %old, "a turn that sent output lost its worker");
                         Next::Lost(turn.sink.clone(), turn.process.clone())

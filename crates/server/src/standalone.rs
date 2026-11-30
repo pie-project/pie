@@ -9,7 +9,6 @@ use fabric::control::{
 };
 use ids::{GatewayId, MemberId, WorkerId};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use crate::ControlLink;
 use crate::boot::Summary;
@@ -125,7 +124,8 @@ pub struct StandaloneHandle {
     pub worker_addr: SocketAddr,
     controller: controller::Handle,
     worker: crate::WorkerHandle,
-    gateway: JoinHandle<()>,
+    gateway: gateway::GatewayHandle,
+    gateway_sessions: gateway::session::Sessions,
 }
 
 impl StandaloneHandle {
@@ -145,8 +145,33 @@ impl StandaloneHandle {
         self.worker.drain(within).await;
     }
 
+    /// Graceful fault-path shutdown when a fatal shard fault trips:
+    ///
+    /// 1. Mark gateway sessions as draining so no new turns or worker-loss
+    ///    continuations are admitted.
+    /// 2. Immediately drop the worker's control-plane / gateway links without
+    ///    joining the runtime's scheduler lanes (which may be wedged inside a
+    ///    GPU driver call). The gateway sees worker loss at once and pushes
+    ///    structured SSE / HTTP errors to every in-flight client.
+    /// 3. Wait up to `grace` for in-flight gateway sessions to finish flushing
+    ///    their error responses, then gracefully shut down the HTTP listener
+    ///    so clients see a clean EOF instead of a TCP reset.
+    /// 4. Attempt normal runtime shutdown (bounded by the process-level
+    ///    `DRAIN_GRACE` hard-exit watchdog if a lane remains wedged).
+    pub async fn shutdown_on_fault(mut self, grace: std::time::Duration) {
+        self.gateway_sessions.begin_drain();
+        self.worker.disconnect_control_plane().await;
+        self.gateway_sessions.drain(grace).await;
+        self.gateway
+            .shutdown_within(std::time::Duration::from_millis(500))
+            .await;
+        self.worker.shutdown().await;
+    }
+
     pub async fn shutdown(self) {
-        self.gateway.abort();
+        self.gateway
+            .shutdown_within(std::time::Duration::from_secs(2))
+            .await;
         self.worker.shutdown().await;
     }
 }
@@ -172,6 +197,7 @@ pub async fn run_standalone(
         .context("bind in-proc gateway")?;
     let listen_addr = gw.listen_addr;
     let worker_addr = gw.worker_addr;
+    let gateway_sessions = gw.state.sessions.clone();
 
     let worker = crate::run_with(
         worker,
@@ -183,11 +209,7 @@ pub async fn run_standalone(
     .await
     .context("boot embedded worker")?;
 
-    let gateway = tokio::spawn(async move {
-        if let Err(e) = gw.serve().await {
-            tracing::error!(error = %e, "in-proc gateway exited");
-        }
-    });
+    let gateway = gw.into_handle();
 
     Ok(StandaloneHandle {
         listen_addr,
@@ -195,6 +217,7 @@ pub async fn run_standalone(
         controller: handle,
         worker,
         gateway,
+        gateway_sessions,
     })
 }
 

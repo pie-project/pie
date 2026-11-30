@@ -638,10 +638,11 @@ fn frames(
                 Some(Tokens::Eos) => return None,
                 None if rx.lost() => true,
                 None => {
-                    return Some((
-                        Ok(Event::default().event("error").data("stream aborted")),
-                        None,
-                    ));
+                    let data = json!({
+                        "error": {"message": "stream aborted", "type": "server_error"}
+                    })
+                    .to_string();
+                    return Some((Ok(Event::default().event("error").data(data)), None));
                 }
             };
             if !lost {

@@ -454,8 +454,8 @@ async fn serve(
                     }
                 },
                 async move {
-                    if let Some(h) = h_flt.lock().await.take() {
-                        h.drain(std::time::Duration::from_secs(2)).await;
+                    if let Some(mut h) = h_flt.lock().await.take() {
+                        h.disconnect_control_plane().await;
                         h.shutdown().await;
                     }
                 },
@@ -524,8 +524,7 @@ async fn serve(
             },
             async move {
                 if let Some(h) = h_flt.lock().await.take() {
-                    h.drain(std::time::Duration::from_secs(2)).await;
-                    h.shutdown().await;
+                    h.shutdown_on_fault(std::time::Duration::from_secs(2)).await;
                 }
             },
         )
