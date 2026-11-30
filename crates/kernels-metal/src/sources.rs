@@ -351,6 +351,9 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "ssm/mamba2.metal",
         include_str!(concat!(source_root!(), "/ssm/mamba2.metal")),
+    ),    (
+        "tp/exchange.metal",
+        include_str!(concat!(source_root!(), "/tp/exchange.metal")),
     ),
 ];
 

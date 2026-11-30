@@ -93,6 +93,9 @@ pub struct Metal {
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
     overlay_root: u32,
+    /// The tensor-parallel group this rank opens once loaded (the bootstrap's).
+    #[cfg(target_vendor = "apple")]
+    tp_spec: Option<crate::tp::GroupSpec>,
     /// This shard is the last pipeline stage (or the only one): the one that
     /// reads rows out to the lanes' guests. A stage ahead of it hands its
     /// hidden state on and reads nothing out.
@@ -134,6 +137,8 @@ impl Metal {
             torn: false,
             host_comm: None,
             overlay_root: 0,
+            #[cfg(target_vendor = "apple")]
+            tp_spec: None,
             reads_out: true,
         }
     }
@@ -644,6 +649,15 @@ impl Metal {
 
 engine::impl_device_driver_for_engine!([] Metal);
 
+impl Metal {
+    /// Names the tensor-parallel group this rank opens once it loads (the
+    /// bootstrap's spec; its slots sized at load where left zero).
+    #[cfg(target_vendor = "apple")]
+    pub fn set_tp_group(&mut self, spec: crate::tp::GroupSpec) {
+        self.tp_spec = Some(spec);
+    }
+}
+
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool
     /// within what the GPU can still be given (`Context::host_room`), read
@@ -924,6 +938,10 @@ impl Engine for Metal {
         shell.set_overlay_root(self.overlay_root);
         if let Some(hc) = self.host_comm.as_ref() {
             shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some(spec) = self.tp_spec.clone() {
+            shell.attach_tp(spec).map_err(fault)?;
         }
         shell
             .seat_disk_kv(

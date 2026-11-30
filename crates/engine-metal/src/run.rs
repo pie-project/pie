@@ -224,6 +224,9 @@ pub struct Run<'c> {
     /// True when host-bridged `comm` handles `Collective::Send`/`Recv` outside
     /// the compute command buffer (pre-blit before forward, post-blit after).
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// The tensor-parallel group this walk's collectives exchange through.
+    #[cfg(target_vendor = "apple")]
+    tp: Option<&'c crate::tp::TpGroup>,
 
     /// The chip profile and model facts this load's kernels run under.
     tuning: &'c kernels_metal::Tuning,
@@ -402,6 +405,8 @@ impl<'c> Run<'c> {
             ane: None,
             dry: false,
             host_comm: None,
+            #[cfg(target_vendor = "apple")]
+            tp: None,
             tuning,
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
@@ -424,6 +429,20 @@ impl<'c> Run<'c> {
     pub(crate) fn with_host_comm(mut self, hc: Option<std::sync::Arc<comm::HostBridge>>) -> Self {
         self.host_comm = hc;
         self
+    }
+
+    /// Attaches the tensor-parallel group this walk's collectives exchange
+    /// through (a live walk's; a dry one's builds their kernels only).
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub(crate) fn with_tp(mut self, tp: Option<&'c crate::tp::TpGroup>) -> Self {
+        self.tp = tp;
+        self
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn tp(&self) -> Option<&'c crate::tp::TpGroup> {
+        self.tp
     }
 
     /// Whether host-bridged `comm` services collectives around this walk.

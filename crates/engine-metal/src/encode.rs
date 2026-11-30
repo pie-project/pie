@@ -25,6 +25,9 @@ pub struct Sink<'a> {
     /// Launches left before the borrowed frame commits its head and goes on
     /// in a fresh buffer; zero never.
     flush_in: std::cell::Cell<u32>,
+    /// The tensor-parallel group a live frame's exchanges split through.
+    #[cfg(target_vendor = "apple")]
+    tp: Option<&'a crate::tp::TpGroup>,
     /// The workgroups the direct dispatches encoded so far launch.
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     groups: std::cell::Cell<u64>,
@@ -48,6 +51,8 @@ impl<'a> Sink<'a> {
             #[cfg(target_vendor = "apple")]
             dry: false,
             flush_in: std::cell::Cell::new(0),
+            #[cfg(target_vendor = "apple")]
+            tp: None,
             groups: std::cell::Cell::new(0),
         }
     }
@@ -224,6 +229,18 @@ impl Encode for Sink<'_> {
         Ok(())
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn exchange(&self, seq: u64) -> Result<(), Error> {
+        let group = self.tp.ok_or(Error::Unsupported { op: "collective.exchange" })?;
+        if self.dry {
+            return Err(Error::Unsupported { op: "collective.exchange in a dry frame" });
+        }
+        self.frame.exchange(group, seq).map_err(|fault| Error::Backend {
+            op: "collective.exchange",
+            detail: fault.to_string(),
+        })
+    }
+
     fn sync_for_host(&self) -> Result<(), Error> {
         self.frame.sync_for_host().map_err(|fault| Error::Backend {
             op: "collective.sync_for_host",
@@ -246,6 +263,14 @@ impl<'a> Sink<'a> {
     #[must_use]
     pub fn with_handoff(mut self, handoff: Option<&'a kernels_metal::ane::Handoff>) -> Self {
         self.handoff = handoff;
+        self
+    }
+
+    /// The tensor-parallel group this frame's exchanges split through.
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub fn with_tp(mut self, tp: Option<&'a crate::tp::TpGroup>) -> Self {
+        self.tp = tp;
         self
     }
 

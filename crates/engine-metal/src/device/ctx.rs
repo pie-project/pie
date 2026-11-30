@@ -564,6 +564,7 @@ impl Context {
                 blit: None,
                 committed: RefCell::new(Vec::new()),
                 flushed: RefCell::new(Vec::new()),
+                gate: RefCell::new(None),
             })
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -602,6 +603,10 @@ pub struct Frame {
     /// the order the queue runs them.
     #[cfg(target_vendor = "apple")]
     flushed: RefCell<Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    /// The TP exchange the open buffer waits behind: committed through it
+    /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
+    #[cfg(target_vendor = "apple")]
+    gate: RefCell<Option<std::sync::Arc<crate::tp::Gate>>>,
 }
 
 // SAFETY: a `Frame` is created, encoded into and committed on one thread —
@@ -672,7 +677,7 @@ impl Frame {
             why: "the command buffer would not open a compute pass".to_string(),
         })?;
         declare(&encoder, &self.indirect);
-        head.commit();
+        self.commit_through_gate(&head);
         for then in self.committed.borrow_mut().drain(..) {
             then();
         }
@@ -682,11 +687,64 @@ impl Frame {
         Ok(true)
     }
 
+    /// Commits `buffer`, the open one: through the TP exchange it waits
+    /// behind where there is one, so it reaches the GPU only once the peers
+    /// published (the GPU never waits on a peer that is merely slow).
+    #[cfg(target_vendor = "apple")]
+    fn commit_through_gate(&self, buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
+        match self.gate.borrow_mut().take() {
+            Some(gate) => gate.seal(buffer.clone()),
+            None => buffer.commit(),
+        }
+    }
+
+    /// Splits the frame at a TP exchange (see [`crate::tp`]): the GPU signals
+    /// the group's `mine` at the exchange's sequence once everything encoded
+    /// so far ran (this rank's slot written); what is encoded after goes in a
+    /// fresh buffer, enqueued now to keep its place, waiting on the group's
+    /// `ready` at the sequence, and committed by the group once every peer
+    /// published it. Refused while a blit pass is open.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn exchange(&self, group: &crate::tp::TpGroup, seq: u64) -> Result<()> {
+        if self.blit.is_some() {
+            return Err(Fault::Device {
+                call: "tp.exchange",
+                why: "a blit pass is open across a TP exchange".to_string(),
+            });
+        }
+        let head = self.buffer.borrow().clone();
+        if let Some(encoder) = self.encoder.borrow_mut().take() {
+            encoder.endEncoding();
+        }
+        head.encodeSignalEvent_value(ProtocolObject::from_ref(group.mine()), seq);
+        let tail = head.commandQueue().commandBuffer().ok_or(Fault::Device {
+            call: "commandBuffer",
+            why: "the queue would not open the buffer past a TP exchange".to_string(),
+        })?;
+        self.commit_through_gate(&head);
+        for then in self.committed.borrow_mut().drain(..) {
+            then();
+        }
+        self.flushed.borrow_mut().push(head);
+        // Its place in the queue now; its commit once the peers are there.
+        tail.enqueue();
+        tail.encodeWaitForEvent_value(ProtocolObject::from_ref(group.ready()), seq);
+        let encoder = tail.computeCommandEncoder().ok_or(Fault::Device {
+            call: "computeCommandEncoder",
+            why: "the command buffer would not open a compute pass".to_string(),
+        })?;
+        declare(&encoder, &self.indirect);
+        *self.buffer.borrow_mut() = tail;
+        *self.encoder.borrow_mut() = Some(encoder);
+        *self.gate.borrow_mut() = Some(group.gate(seq));
+        Ok(())
+    }
+
     #[cfg(target_vendor = "apple")]
     fn commit_buffer(&mut self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
         self.end_pass();
         let buffer = self.buffer.get_mut().clone();
-        buffer.commit();
+        self.commit_through_gate(&buffer);
         for then in self.committed.get_mut().drain(..) {
             then();
         }
@@ -1175,7 +1233,18 @@ impl Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         #[cfg(target_vendor = "apple")]
-        self.end_pass();
+        {
+            self.end_pass();
+            // A buffer enqueued behind a TP exchange holds every buffer after
+            // it in the queue until it is committed: a frame dropped past an
+            // exchange (its step refused while encoding) still hands it to
+            // the group, which commits it once the peers published or the
+            // group is poisoned. What it runs is the refused step's, read by
+            // no one.
+            if let Some(gate) = self.gate.get_mut().take() {
+                gate.seal(self.buffer.get_mut().clone());
+            }
+        }
     }
 }
 

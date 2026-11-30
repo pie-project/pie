@@ -2675,8 +2675,9 @@ impl Shell {
                         .map(crate::ane::Ane::handoff),
                 )
                 .dry(dry)
+                .with_tp(self.tp.as_ref().filter(|_| !dry))
                 .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
-            let mut run = Run::new(
+            let run = Run::new(
                 &sink,
                 &self.handles,
                 &self.trace.values,
@@ -2691,8 +2692,10 @@ impl Shell {
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
-            .with_host_comm(self.host_comm.clone())
-            .with_regions(self.compiled.template());
+            .with_host_comm(self.host_comm.clone());
+            #[cfg(target_vendor = "apple")]
+            let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
+            let mut run = run.with_regions(self.compiled.template());
             walk(
                 &self.trace,
                 &self.compiled,
