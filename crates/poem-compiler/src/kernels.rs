@@ -195,9 +195,38 @@ pub fn catalog_for_forms(pairs: &[(&str, &str)]) -> CompiledCatalog {
     CompiledCatalog::compile(all.patterns, specs)
 }
 
-/// Overlays user drop-in `.star` manifests from `dir` (`patterns/*.star` and
-/// `<target>/*.star` or `*.star`) onto `(patterns, specs)` — user entries
-/// supersede built-ins on matching `(symbol, form)`.
+/// Computes a deterministic 32-byte BLAKE3 consensus digest over `target` and
+/// every active [`KernelSpec`]'s `(symbol, form, priority, impl_hash)` in
+/// sorted order. Multi-rank TP/EP deployments compare this digest across ranks
+/// so any mismatched `$PIE_HOME/kernels/` overlay or mutated `.cu`/`.poem`
+/// asset is caught before launching collectives.
+#[must_use]
+pub fn catalog_consensus_digest(target: &str, specs: &[KernelSpec]) -> [u8; 32] {
+    let mut rows: Vec<(&str, &str, u32, [u8; 32])> = specs
+        .iter()
+        .map(|s| (s.symbol.as_str(), s.form.as_str(), s.priority, s.impl_hash))
+        .collect();
+    rows.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pie-kernel-consensus-v1:");
+    hasher.update(target.as_bytes());
+    for (sym, form, prio, impl_hash) in rows {
+        hasher.update(&[0]);
+        hasher.update(sym.as_bytes());
+        hasher.update(&[1]);
+        hasher.update(form.as_bytes());
+        hasher.update(&prio.to_le_bytes());
+        hasher.update(&impl_hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Overlays user drop-in `.poem` manifests from `dir` (`patterns/*.poem` and
+/// `<target>/**/*.poem`) onto `(patterns, specs)` — user entries supersede
+/// built-ins on matching `(symbol, form)`.
+///
+/// Atomic fallback: if any user drop-in fails to parse or resolve, `(patterns,
+/// specs)` are left completely untouched at the clean built-in catalog.
 #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
 pub fn overlay_user_dir(
     dir: &std::path::Path,
@@ -205,7 +234,20 @@ pub fn overlay_user_dir(
     patterns: &mut Vec<PatternSpec>,
     specs: &mut Vec<KernelSpec>,
 ) {
-    let _ = try_overlay_user_dir(dir, target, patterns, specs);
+    let mut next_patterns = patterns.clone();
+    let mut next_specs = specs.clone();
+    match try_overlay_user_dir(dir, target, &mut next_patterns, &mut next_specs) {
+        Ok(()) => {
+            *patterns = next_patterns;
+            *specs = next_specs;
+        }
+        Err(err) => {
+            eprintln!(
+                "pie: ignoring invalid user kernel overlay `{}` ({err}); falling back to built-in catalog",
+                dir.display()
+            );
+        }
+    }
 }
 
 /// Like [`overlay_user_dir`], returning an error if any drop-in `.star` fails
@@ -353,6 +395,28 @@ fn resolve_impl_rec(
             cfg.base_dir = base_dir.to_string_lossy().into_owned();
             hasher.update(b":poem_configure:");
             hasher.update(cfg.manifest_source.as_bytes());
+            // Hash any referenced device kernel source files (`source = "..."`)
+            // so mutating a `.cu`/`.hip`/`.metal`/`.slang`/`.csl` overlay file
+            // deterministically changes `spec.impl_hash` and multi-rank consensus.
+            let mut ref_paths: Vec<String> = cfg
+                .manifest_source
+                .split("source = \"")
+                .skip(1)
+                .filter_map(|chunk| chunk.split('"').next().map(str::to_owned))
+                .collect();
+            ref_paths.sort();
+            ref_paths.dedup();
+            for sref in ref_paths {
+                let resolved = resolve_path(base_dir, &sref);
+                if resolved.is_file() {
+                    let bytes = std::fs::read(&resolved).map_err(|e| {
+                        format!("failed to read kernel source `{}`: {e}", resolved.display())
+                    })?;
+                    hasher.update(b":src:");
+                    hasher.update(sref.as_bytes());
+                    hasher.update(&bytes);
+                }
+            }
         }
         poem_ir::KernelImpl::Launch(plan) => {
             hasher.update(b":launch_plan:");
@@ -428,10 +492,10 @@ mod tests {
         assert!(builtin_specs("wgpu").len() >= 3);
         assert!(builtin_specs("cerebras").len() >= 2);
         assert_eq!(builtin_specs("xla").len(), 31);
-        assert!(builtin_kernel_source("cuda/elemwise/norm.cu").is_some());
+        assert!(builtin_kernel_source("cuda/elemwise/norm_k1.cu").is_some());
         assert!(builtin_kernel_source("cuda/attn/paged.cu").is_some());
         assert!(builtin_kernel_source("cuda/ssm/ssm_k3.cu").is_some());
-        assert!(builtin_kernel_source("cuda/collective/all_reduce.cu").is_some());
+        assert!(builtin_kernel_source("cuda/collective/all_reduce_k3.cu").is_some());
 
         // Phase K3 hard gate: 0 `KernelImpl::Builtin` across all 6 GPU/spatial backends.
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras"] {
@@ -729,5 +793,118 @@ mod tests {
                 .is_none(),
             "wgpu must decline fused.residual_add_rmsnorm when max_storage_buffers < 6"
         );
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn phase_k4_zero_kernel_crates_consensus_digest_and_overlay_fallback() {
+        // 1. Hard gate: 0 `crates/kernels-*` or `crates/pie-kernels-*` crates remain.
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir");
+        let stray: Vec<String> = std::fs::read_dir(crates_dir)
+            .expect("read crates/")
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if name.starts_with("kernels-") || name.starts_with("pie-kernels-") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "Phase K4 hard gate violated: stray kernel crates remain: {stray:?}"
+        );
+
+        // 2. Built-in consensus digest is non-zero and deterministic.
+        let base_specs = builtin_specs("cuda");
+        let base_digest = catalog_consensus_digest("cuda", base_specs);
+        assert_ne!(base_digest, [0u8; 32]);
+        assert_eq!(base_digest, catalog_consensus_digest("cuda", base_specs));
+
+        // 3. Valid `$PIE_HOME/kernels/` overlay matches across identical ranks,
+        //    and mutating the overlay `.cu` source on Rank 1 deterministically
+        //    changes `impl_hash` and `catalog_consensus_digest` (catching rank drift).
+        let tmp = std::env::temp_dir().join(format!(
+            "pie-k4-consensus-overlay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let rank0_dir = tmp.join("rank0/cuda/elemwise");
+        let rank1_dir = tmp.join("rank1/cuda/elemwise");
+        std::fs::create_dir_all(&rank0_dir).unwrap();
+        std::fs::create_dir_all(&rank1_dir).unwrap();
+
+        let overlay_poem = r#"
+def _cfg(call, dev):
+    return launch(
+        source = "custom_softcap.cu",
+        entry = "pie_custom_softcap",
+        grid = [call.bucket_rows, 1, 1],
+        block = [64, 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, call.cols("x"), call.attr("cap", 30.0)],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _cfg)],
+)
+"#;
+        std::fs::write(rank0_dir.join("override.poem"), overlay_poem).unwrap();
+        std::fs::write(rank0_dir.join("custom_softcap.cu"), "// rank 0 v1\n").unwrap();
+        std::fs::write(rank1_dir.join("override.poem"), overlay_poem).unwrap();
+        std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 0 v1\n").unwrap();
+
+        let mut p0 = builtin_patterns().to_vec();
+        let mut s0 = builtin_specs("cuda").to_vec();
+        try_overlay_user_dir(&tmp.join("rank0"), "cuda", &mut p0, &mut s0).expect("rank0 overlay");
+        let d0 = catalog_consensus_digest("cuda", &s0);
+        assert_ne!(d0, base_digest, "overlay must change consensus digest vs built-in");
+
+        let mut p1 = builtin_patterns().to_vec();
+        let mut s1 = builtin_specs("cuda").to_vec();
+        try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1, &mut s1).expect("rank1 overlay");
+        assert_eq!(d0, catalog_consensus_digest("cuda", &s1), "identical ranks must agree");
+
+        // Mutate ONLY the `.cu` file on Rank 1 -> consensus MUST diverge!
+        std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 1 DRIFT v2\n").unwrap();
+        let mut p1_drift = builtin_patterns().to_vec();
+        let mut s1_drift = builtin_specs("cuda").to_vec();
+        try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1_drift, &mut s1_drift)
+            .expect("rank1 drifted overlay");
+        assert_ne!(
+            d0,
+            catalog_consensus_digest("cuda", &s1_drift),
+            "mutated .cu source on Rank 1 must diverge consensus digest"
+        );
+
+        // 4. Broken user overlay (syntax error) returns Err from `try_overlay_user_dir`
+        //    and leaves `overlay_user_dir` atomically unchanged at the clean built-in catalog.
+        let bad_dir = tmp.join("broken/cuda/elemwise");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("01_valid.poem"), overlay_poem).unwrap();
+        std::fs::write(bad_dir.join("02_broken.poem"), "def broken(:\n    return ???\n").unwrap();
+        let mut p_err = builtin_patterns().to_vec();
+        let mut s_err = builtin_specs("cuda").to_vec();
+        assert!(
+            try_overlay_user_dir(&tmp.join("broken"), "cuda", &mut p_err, &mut s_err).is_err(),
+            "broken overlay must fail try_overlay_user_dir"
+        );
+        let mut p_fb = builtin_patterns().to_vec();
+        let mut s_fb = builtin_specs("cuda").to_vec();
+        overlay_user_dir(&tmp.join("broken"), "cuda", &mut p_fb, &mut s_fb);
+        assert_eq!(
+            catalog_consensus_digest("cuda", &s_fb),
+            base_digest,
+            "broken overlay must atomically roll back to clean built-in catalog"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

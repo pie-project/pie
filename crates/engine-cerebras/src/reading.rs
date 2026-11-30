@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use engine_cpu::Forward;
 use engine_cpu::forward::{Captured, StreamLane, StreamStep, Values};
-use kernels_cerebras::compile::emit::state::{Pe, StateRoot};
-use kernels_cerebras::compile::stream::host::{Span, Word, apply, apply_spans};
+use crate::kernels_cerebras::compile::emit::state::{Pe, StateRoot};
+use crate::kernels_cerebras::compile::stream::host::{Span, Word, apply, apply_spans};
 use poem_ir::{Def, InputAxis, Operands, RuntimeInput, Trace, ValueId};
 use serde_json::Value;
 
@@ -276,7 +276,7 @@ fn text(v: &Value, k: &str) -> R<String> {
 }
 
 fn npy_words(path: &Path) -> R<(Vec<usize>, Vec<u32>)> {
-    let (shape, v) = kernels_cerebras::compile::npy::read_f32_or_i32(path)?;
+    let (shape, v) = crate::kernels_cerebras::compile::npy::read_f32_or_i32(path)?;
     Ok((shape, v.iter().map(|x| x.to_bits()).collect()))
 }
 
@@ -640,7 +640,7 @@ impl Reading {
         for a in &self.h2d {
             for w in a.entry.iter().flatten() {
                 let v = ValueId(w[0]);
-                if w[0] != kernels_cerebras::compile::stream::host::NONE && !wanted.contains(&v) {
+                if w[0] != crate::kernels_cerebras::compile::stream::host::NONE && !wanted.contains(&v) {
                     wanted.push(v);
                 }
             }
@@ -796,9 +796,9 @@ impl Reading {
         for a in self.h2d.iter().filter(|a| a.entry.is_none()) {
             for s in a.statics.iter().flatten() {
                 let v = ValueId(s[0]);
-                let constant = s[0] == kernels_cerebras::compile::stream::host::NONE
-                    || s[0] == kernels_cerebras::compile::stream::host::UNIT
-                    || s[0] == kernels_cerebras::compile::stream::host::LIT;
+                let constant = s[0] == crate::kernels_cerebras::compile::stream::host::NONE
+                    || s[0] == crate::kernels_cerebras::compile::stream::host::UNIT
+                    || s[0] == crate::kernels_cerebras::compile::stream::host::LIT;
                 if !constant && !wanted.contains(&v) {
                     wanted.push(v);
                 }
@@ -860,7 +860,7 @@ impl Reading {
         // values made a batch at a time (one pass of the weights' forward, up to PREFETCH of them),
         // each handed out once
         const PREFETCH: usize = 8;
-        let made = |vs: &[u32]| -> R<Vec<(u32, kernels_cerebras::compile::stream::host::Rows)>> {
+        let made = |vs: &[u32]| -> R<Vec<(u32, crate::kernels_cerebras::compile::stream::host::Rows)>> {
             let want: Vec<ValueId> = vs.iter().map(|&v| ValueId(v)).collect();
             Ok(weights
                 .borrow_mut()
@@ -893,18 +893,18 @@ impl Reading {
             let mut seen = std::collections::BTreeSet::new();
             for sp in spans {
                 let v = sp[0];
-                let constant = v == kernels_cerebras::compile::stream::host::NONE
-                    || v == kernels_cerebras::compile::stream::host::UNIT
-                    || v == kernels_cerebras::compile::stream::host::LIT;
+                let constant = v == crate::kernels_cerebras::compile::stream::host::NONE
+                    || v == crate::kernels_cerebras::compile::stream::host::UNIT
+                    || v == crate::kernels_cerebras::compile::stream::host::LIT;
                 if !constant && seen.insert(v) {
                     order.push(v);
                 }
             }
             let ahead = std::cell::RefCell::new((
                 0usize,
-                BTreeMap::<u32, kernels_cerebras::compile::stream::host::Rows>::new(),
+                BTreeMap::<u32, crate::kernels_cerebras::compile::stream::host::Rows>::new(),
             ));
-            let get = |v: u32| -> R<kernels_cerebras::compile::stream::host::Rows> {
+            let get = |v: u32| -> R<crate::kernels_cerebras::compile::stream::host::Rows> {
                 let mut a = ahead.borrow_mut();
                 if let Some(r) = a.1.remove(&v) {
                     return Ok(r);
@@ -930,7 +930,7 @@ impl Reading {
                 }
                 got.ok_or_else(|| format!("value %{v}: not made"))
             };
-            kernels_cerebras::compile::stream::host::apply_spans_into(
+            crate::kernels_cerebras::compile::stream::host::apply_spans_into(
                 spans,
                 &get,
                 rows * row,

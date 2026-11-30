@@ -165,7 +165,7 @@ impl Staged {
             }
             eprintln!(
                 "[arm-trace] after arming: {} MiB asked past the laid workspaces",
-                kernels_cuda::jit::Slabs::unplaced_bytes() >> 20,
+                crate::kernels_cuda::jit::Slabs::unplaced_bytes() >> 20,
             );
         }
         shell.card = (device_total, free_before);

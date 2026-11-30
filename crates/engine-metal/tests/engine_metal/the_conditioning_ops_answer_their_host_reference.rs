@@ -3,9 +3,9 @@
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::elemwise::{gate, modulate, norm, pointwise, rope_axes, sinusoid};
-use kernels_metal::gather;
-use kernels_metal::{StateMap, Tensor};
+use engine_metal::kernels_metal::elemwise::{gate, modulate, norm, pointwise, rope_axes, sinusoid};
+use engine_metal::kernels_metal::gather;
+use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 fn noise(at: u64) -> u32 {
@@ -1090,8 +1090,8 @@ fn the_mamba2_walk_answers_the_recurrence() {
         eprintln!("not asked: no Metal device");
         return;
     };
-    use kernels_metal::ssm;
-    use kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+    use engine_metal::kernels_metal::ssm;
+    use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
     const H: usize = 4;
     const G: usize = 2;
     const P: usize = 64;

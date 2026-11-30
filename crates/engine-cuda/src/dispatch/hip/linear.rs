@@ -1,6 +1,6 @@
-use kernels_cuda::Tensor;
-use kernels_cuda::linear;
-use kernels_cuda::linear::affine::OffsetKind;
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::linear;
+use crate::kernels_cuda::linear::affine::OffsetKind;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Dtype, Linear, Operands, ValueId};
 
@@ -65,7 +65,7 @@ impl Run<'_> {
         out: ValueId,
         w: ValueId,
         z: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         if self.dense_weight(w)
             && linear::gemm::residual_add_rmsnorm_matmul(
                 self.ctx(),
@@ -83,7 +83,7 @@ impl Run<'_> {
             return Ok(());
         }
         let norm = || {
-            kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
+            crate::kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
                 self.ctx(),
                 self.tensor(x),
                 self.tensor(y),
@@ -132,7 +132,7 @@ impl Run<'_> {
         packed: ValueId,
         h: ValueId,
         z: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let held = crate::run::HeldShared {
             y: z,
             gate_up,
@@ -164,7 +164,7 @@ impl Run<'_> {
             });
         }
         let norm = || {
-            kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
+            crate::kernels_cuda::elemwise::norm_residual::residual_add_rmsnorm_into(
                 self.ctx(),
                 self.tensor(x),
                 self.tensor(y),
@@ -219,7 +219,7 @@ impl Run<'_> {
         w: ValueId,
         intermediate: u32,
         y: ValueId,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         if self.dense_weight(w) {
             let a = self.tensor(act);
             let weight = self.tensor(w);
@@ -258,7 +258,7 @@ impl Run<'_> {
         down: ValueId,
         h: ValueId,
         y: ValueId,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         let held = crate::run::HeldShared { y, gate_up, down };
         if self.holds_shared(act, held) {
             self.shared_mlp = Some(held);
@@ -293,7 +293,7 @@ impl Run<'_> {
         w: ValueId,
         bias: ValueId,
         y: ValueId,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         if self.tensor(act).dtype == Dtype::Bf16 && self.dense_weight(w) {
             linear::gemm::matmul_bias(
                 self.ctx(),
@@ -313,7 +313,7 @@ impl Run<'_> {
         w: ValueId,
         cap: f32,
         y: ValueId,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         if self.dense_weight(w) {
             let a = self.tensor(act);
             let weight = self.tensor(w);
@@ -343,7 +343,7 @@ impl Run<'_> {
         Ok(false)
     }
 
-    fn linear(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         if let Linear::Matmul {
             act,
             w,
@@ -364,7 +364,7 @@ impl Run<'_> {
                 self.linear_matmul(op)
             }
             Linear::BatchedMatmul { .. } | Linear::MatmulIndexed { .. } => {
-                Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
             Linear::MoeSelect { .. } => self.linear_moe_select(op),
@@ -375,7 +375,7 @@ impl Run<'_> {
 
     /// A dense product: a matmul (its logits, quantized and tiled forms), the
     /// relative-position bias, the adapters' correction.
-    fn linear_matmul(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear_matmul(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::Matmul {
                 act,
@@ -395,14 +395,14 @@ impl Run<'_> {
                 )?;
                 if y_t.dtype == Dtype::F32
                     && weight.dtype == Dtype::F32
-                    && let Some(streams) = (1..=kernels_cuda::elemwise::hc::MAX_HC_MULT)
+                    && let Some(streams) = (1..=crate::kernels_cuda::elemwise::hc::MAX_HC_MULT)
                         .find(|&m| {
                             weight.rows == 2 * m + m * m
                                 || weight.rows == 2 * m
                                 || weight.rows == m
                         })
                 {
-                    return kernels_cuda::elemwise::hc_project::project(
+                    return crate::kernels_cuda::elemwise::hc_project::project(
                         self.ctx(),
                         act_t,
                         weight,
@@ -488,7 +488,7 @@ impl Run<'_> {
                 ..
             } => self.matmul_act_quant(*act, *w, *quant, *scales, *y),
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::RelBias {
                 x,
                 w,
@@ -496,7 +496,7 @@ impl Run<'_> {
                 d_rel,
                 extent,
                 y,
-            } => kernels_cuda::elemwise::posenc::rel_bias(
+            } => crate::kernels_cuda::elemwise::posenc::rel_bias(
                 self.ctx(),
                 self.tensor(*x),
                 self.tensor(*w),
@@ -521,12 +521,12 @@ impl Run<'_> {
                 &mut self.tensor(*y_out),
                 self.segments(),
             ),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 
     /// A gated activation over a product: all GLU forms.
-    pub(super) fn glu_op(&self, op: &poem_ir::GluMatch) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn glu_op(&self, op: &poem_ir::GluMatch) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             poem_ir::GluMatch {
                 packed: Some(packed),
@@ -756,12 +756,12 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            poem_ir::GluMatch { .. } => Err(kernels_cuda::Error::Unsupported { op: "linear.glu" }),
+            poem_ir::GluMatch { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: "linear.glu" }),
         }
     }
 
     /// A MoE router: the routes and their weights, and the routes grouped.
-    fn linear_moe_route(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear_moe_route(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::MoeRoute {
                 logits,
@@ -921,16 +921,16 @@ impl Run<'_> {
                 &mut self.tensor(*weights),
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::GroupRoutes { groups, routes } => {
                 linear::moe_route::group_routes(self.ctx(), *groups, &mut self.tensor(*routes))
             }
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 
     /// The selected experts' product over their routes.
-    fn linear_moe_select(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear_moe_select(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::MoeSelect {
                 x,
@@ -955,7 +955,7 @@ impl Run<'_> {
                         self.select_fp8(*x, *bank, *routes, *y)
                     }
                     poem_ir::ActQuant::E4m3 { gran } if fp8_bank => {
-                        Err(kernels_cuda::Error::Backend {
+                        Err(crate::kernels_cuda::Error::Backend {
                             op: OP,
                             detail: format!(
                                 "an fp8 bank folds f32 activation scales over its 128-wide blocks, not {gran}-wide ones"
@@ -1037,13 +1037,13 @@ impl Run<'_> {
                 self.select_quant(x, *bank, *routes, *y)
             }
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 
     /// A product over expert groups.
-    fn linear_moe_grouped(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear_moe_grouped(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::MatmulGrouped {
                 x,
@@ -1054,7 +1054,7 @@ impl Run<'_> {
             } => {
                 const OP: &str = "linear.matmul_grouped";
                 if self.maybe_tiled_planes(*w).is_some() {
-                    return Err(kernels_cuda::Error::Backend {
+                    return Err(crate::kernels_cuda::Error::Backend {
                         op: OP,
                         detail: "a quantized o-projection plane is not yet read grouped on the \
                                  CUDA arm"
@@ -1068,7 +1068,7 @@ impl Run<'_> {
                     || !x.width.is_multiple_of(groups_nz)
                     || !y.width.is_multiple_of(groups_nz)
                 {
-                    return Err(kernels_cuda::Error::Backend {
+                    return Err(crate::kernels_cuda::Error::Backend {
                         op: OP,
                         detail: format!(
                             "{groups_nz} groups do not divide a {}-wide row into a {}-wide one",
@@ -1078,9 +1078,9 @@ impl Run<'_> {
                 }
                 let rows = x.rows * groups_nz;
                 let x =
-                    kernels_cuda::tensor::Tensor::new(x.ptr, rows, x.width / groups_nz, x.dtype);
+                    crate::kernels_cuda::tensor::Tensor::new(x.ptr, rows, x.width / groups_nz, x.dtype);
                 let mut y =
-                    kernels_cuda::tensor::Tensor::new(y.ptr, rows, y.width / groups_nz, y.dtype);
+                    crate::kernels_cuda::tensor::Tensor::new(y.ptr, rows, y.width / groups_nz, y.dtype);
                 // A split-plane (affine) projection is read as its bf16,
                 // decoded into a scratch a fire; a dense one where it lies.
                 let (bank, experts) = match self.maybe_planes(*w) {
@@ -1098,7 +1098,7 @@ impl Run<'_> {
                     && u64::from(bank.rows) * u64::from(bank.width) == u64::from(groups_nz) * n * k
                     && let Ok(stride) = u32::try_from(n * k)
                 {
-                    kernels_cuda::tensor::Tensor::new(bank.ptr, groups_nz, stride, bank.dtype)
+                    crate::kernels_cuda::tensor::Tensor::new(bank.ptr, groups_nz, stride, bank.dtype)
                 } else {
                     bank
                 };
@@ -1113,13 +1113,13 @@ impl Run<'_> {
                     identity,
                 )
             }
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 
     /// The routed rows combined: weighted sums, the bias sum, the shared
     /// expert's sigmoid gate.
-    fn linear_moe_combine(&mut self, op: &Linear) -> Result<(), kernels_cuda::Error> {
+    fn linear_moe_combine(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::MoeCombine {
                 routed,
@@ -1146,8 +1146,8 @@ impl Run<'_> {
                 &mut self.tensor(*y),
             ),
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            _ => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 
@@ -1158,11 +1158,11 @@ impl Run<'_> {
     /// A split-plane bank's routed select of `x`'s rows.
     fn select_quant(
         &mut self,
-        x: kernels_cuda::Tensor,
+        x: crate::kernels_cuda::Tensor,
         bank: ValueId,
         routes: ValueId,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let (codes, scales, biases) = self.planes(bank);
         let routes = self.tensor(routes);
         // A bank the weight cache streams reads its experts through the
@@ -1206,9 +1206,9 @@ impl Run<'_> {
         op: &'static str,
         act: ValueId,
         pow2: bool,
-    ) -> Result<(kernels_cuda::Tensor, kernels_cuda::Tensor), kernels_cuda::Error> {
+    ) -> Result<(crate::kernels_cuda::Tensor, crate::kernels_cuda::Tensor), crate::kernels_cuda::Error> {
         let stage = match self.ctx().stage() {
-            kernels_cuda::jit::ArgValue::Ptr(p) => p,
+            crate::kernels_cuda::jit::ArgValue::Ptr(p) => p,
             _ => 0,
         };
         let ctx = core::ptr::from_ref(self.ctx()) as usize;
@@ -1258,7 +1258,7 @@ impl Run<'_> {
         bank: ValueId,
         routes: ValueId,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let (q, act_scales) = self.fp8_quantized("linear.moe_select", x, false)?;
         let x = self.tensor(x);
         let (codes, scales, biases) = self.planes(bank);
@@ -1297,14 +1297,14 @@ impl Run<'_> {
         quant: poem_ir::ActQuant,
         scales: Option<ValueId>,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "linear.matmul";
         let gran = match quant {
             poem_ir::ActQuant::E4m3 { gran } => gran,
             poem_ir::ActQuant::Nvfp4 => return Err(nvfp4_activations(OP)),
         };
         let Some(scales) = scales else {
-            return Err(kernels_cuda::Error::Backend {
+            return Err(crate::kernels_cuda::Error::Backend {
                 op: OP,
                 detail: "an MXFP4 projection against e4m3 activations has no dense product on \
                          rocm (its MXFP4 products are the routed selects); no catalog \
@@ -1319,7 +1319,7 @@ impl Run<'_> {
         // against e4m3 activations under f32 scales on the FP8 matrix core.
         if scales.dtype == Dtype::F32 {
             if gran != linear::act_quant::FP8_BLOCK {
-                return Err(kernels_cuda::Error::Backend {
+                return Err(crate::kernels_cuda::Error::Backend {
                     op: OP,
                     detail: format!(
                         "an e4m3tile128 projection folds f32 activation scales over its 128-wide blocks, not \
@@ -1371,7 +1371,7 @@ impl Run<'_> {
         act: &ValueId,
         w: &ValueId,
         y: &ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         match self.maybe_planes(*w) {
             Some((codes, scales, biases)) => {
                 let act = self.tensor(*act);
@@ -1406,7 +1406,7 @@ impl Run<'_> {
         act: &ValueId,
         w: &ValueId,
         y: &ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         match self.maybe_planes(*w) {
             Some((codes, scales, biases)) => {
                 let act = self.tensor(*act);
@@ -1460,12 +1460,12 @@ impl Run<'_> {
         scales: Tensor,
         biases: Option<Tensor>,
         routes: Tensor,
-    ) -> Result<Option<StagedExperts>, kernels_cuda::Error> {
+    ) -> Result<Option<StagedExperts>, crate::kernels_cuda::Error> {
         const OP: &str = "linear.moe_select";
         if routes.rows == 0 || !crate::device::alloc::is_host_pointer(codes.ptr) {
             return Ok(None);
         }
-        let refused = |detail: String| kernels_cuda::Error::Backend { op: OP, detail };
+        let refused = |detail: String| crate::kernels_cuda::Error::Backend { op: OP, detail };
         let Some(staged) = self.expert_staging() else {
             return Err(refused(
                 "a select reads a routed bank on the host that no table of the weight cache \
@@ -1524,7 +1524,7 @@ impl Run<'_> {
                 staged.rows,
             ))
         };
-        let stage = |plane: Tensor, (at, run): (u64, u64)| -> Result<Tensor, kernels_cuda::Error> {
+        let stage = |plane: Tensor, (at, run): (u64, u64)| -> Result<Tensor, crate::kernels_cuda::Error> {
             let width = u64::from(plane.width);
             let need = unique.len() as u64 * width;
             if need > run {
@@ -1570,8 +1570,8 @@ impl Run<'_> {
 }
 
 /// NVFP4 activations (`nvfp4a4`) are a tcgen05 product, CUDA's alone.
-fn nvfp4_activations(op: &'static str) -> kernels_cuda::Error {
-    kernels_cuda::Error::Backend {
+fn nvfp4_activations(op: &'static str) -> crate::kernels_cuda::Error {
+    crate::kernels_cuda::Error::Backend {
         op,
         detail: "NVFP4 activations (`nvfp4a4`) are multiplied on CUDA's tcgen05 GEMMs, which \
                  rocm has none of; serve the deployment that reads bf16 activations instead"

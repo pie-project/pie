@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use kernels_metal::ane::ffn::{self, Ffn, MAX_ROWS, MIN_ROWS, Memory, STEP, Shape};
-use kernels_metal::ane::{Element, Handoff, Surface, linear};
-use kernels_metal::linear::ane::{self as kernels, Projection, Set, Shared, Source, Target};
-use kernels_metal::{Bank, Ctx, Error, Tensor};
+use crate::kernels_metal::ane::ffn::{self, Ffn, MAX_ROWS, MIN_ROWS, Memory, STEP, Shape};
+use crate::kernels_metal::ane::{Element, Handoff, Surface, linear};
+use crate::kernels_metal::linear::ane::{self as kernels, Projection, Set, Shared, Source, Target};
+use crate::kernels_metal::{Bank, Ctx, Error, Tensor};
 use poem_ir::Dtype;
 
 use super::banks::{self, Mlp, Split};
@@ -515,7 +515,7 @@ pub fn load(
             site.shape.clone(),
         ));
     }
-    let cache = kernels_metal::ane::cache_directory(&cache.map_or_else(
+    let cache = crate::kernels_metal::ane::cache_directory(&cache.map_or_else(
         || std::env::temp_dir().join("pie-cache"),
         std::path::Path::to_path_buf,
     ));

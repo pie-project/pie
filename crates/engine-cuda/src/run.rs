@@ -1,11 +1,11 @@
 use std::cell::Cell;
 
-use kernels_cuda::attn::plan::{
+use crate::kernels_cuda::attn::plan::{
     DecodePlan, Device, Live, MlaPlan, PrefillPlan, Shape, Toggles, Workspace,
 };
-use kernels_cuda::linear::lora::Segments;
-use kernels_cuda::linear::moe::ExpertTable;
-use kernels_cuda::{Ctx, KvPool, Pad, RaggedTensor, RecurrentPool, Tensor};
+use crate::kernels_cuda::linear::lora::Segments;
+use crate::kernels_cuda::linear::moe::ExpertTable;
+use crate::kernels_cuda::{Ctx, KvPool, Pad, RaggedTensor, RecurrentPool, Tensor};
 use poem_exec::fire::MaskSpan;
 use poem_ir::{Def, Dim, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
@@ -164,7 +164,7 @@ pub struct FireTables {
     pub pool_state: Vec<(u32, PoolSlabs)>,
 
     /// The row table of each table streamed by its rows, by its param.
-    pub row_tables: Vec<(u32, kernels_cuda::linear::moe::RowTable)>,
+    pub row_tables: Vec<(u32, crate::kernels_cuda::linear::moe::RowTable)>,
 
     /// The expert table of each bank streamed by its experts, by its param.
     pub expert_tables: Vec<(u32, ExpertTable)>,
@@ -378,7 +378,7 @@ pub struct Gate {
 #[derive(Debug, Clone, Copy)]
 pub struct RsSeat<'a> {
     pub buffers: &'a crate::store::rs::Buffers,
-    pub tables: kernels_cuda::runtime::channel::RsTables,
+    pub tables: crate::kernels_cuda::runtime::channel::RsTables,
     pub extended: bool,
     /// Whether its decode steps split their carried rows over the spare
     /// blocks (`record::RsBody::Splits`).
@@ -456,7 +456,7 @@ pub struct FireBindings {
 
     /// Where the fire's capturing lanes write their readers' rows; `None`
     /// where the load captures none.
-    pub score_rows: Option<kernels_cuda::attn::score::CaptureRows>,
+    pub score_rows: Option<crate::kernels_cuda::attn::score::CaptureRows>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -862,14 +862,14 @@ impl<'c> Run<'c> {
     }
 
     /// Planes the latest producer of `y` lands its fp8 1x128 codes and atoms in
-    /// ([`kernels_cuda::linear::act_quant::held_planes`]): the next projection on
+    /// ([`crate::kernels_cuda::linear::act_quant::held_planes`]): the next projection on
     /// this stream reading `y` takes them instead of quantizing.
     #[cfg(feature = "cuda")]
-    pub(crate) fn hold_e4m3(&mut self, y: ValueId) -> Result<[u64; 2], kernels_cuda::Error> {
+    pub(crate) fn hold_e4m3(&mut self, y: ValueId) -> Result<[u64; 2], crate::kernels_cuda::Error> {
         let t = self.tensor(y);
         let ctx = self.ctx();
         let planes =
-            kernels_cuda::linear::act_quant::held_planes(ctx, "linear.held_act", t.rows, t.width)?;
+            crate::kernels_cuda::linear::act_quant::held_planes(ctx, "linear.held_act", t.rows, t.width)?;
         self.held = Some(HeldAct {
             value: y,
             ptr: t.ptr,
@@ -1042,11 +1042,11 @@ impl<'c> Run<'c> {
     /// stream ahead of anything that reads it: the first thing the body
     /// records (`record::Bodies::fire_body`), and what an eager walk runs
     /// first. Nothing where the fire gates no fold.
-    pub(crate) fn lay_gate(&self) -> Result<(), kernels_cuda::Error> {
+    pub(crate) fn lay_gate(&self) -> Result<(), crate::kernels_cuda::Error> {
         let Some(gate) = self.gate else {
             return Ok(());
         };
-        kernels_cuda::runtime::channel::mask_from_commit(
+        crate::kernels_cuda::runtime::channel::mask_from_commit(
             self.ctx,
             gate.commits,
             gate.indptr,
@@ -1060,8 +1060,8 @@ impl<'c> Run<'c> {
         self.gate.is_some()
     }
 
-    fn rs_fault(op: &'static str, fault: crate::error::Fault) -> kernels_cuda::Error {
-        kernels_cuda::Error::Backend {
+    fn rs_fault(op: &'static str, fault: crate::error::Fault) -> crate::kernels_cuda::Error {
+        crate::kernels_cuda::Error::Backend {
             op,
             detail: fault.to_string(),
         }
@@ -1070,11 +1070,11 @@ impl<'c> Run<'c> {
     /// The rs tables as this window's kernels index them: whole under an
     /// armed window (its live words carry its first lane), from the
     /// window's first lane otherwise.
-    fn rs_tables(&self, seat: &RsSeat<'_>) -> kernels_cuda::runtime::channel::RsTables {
+    fn rs_tables(&self, seat: &RsSeat<'_>) -> crate::kernels_cuda::runtime::channel::RsTables {
         let mut tables = seat.tables;
         if self.live_at() == 0 {
             tables.lanes += u64::from(self.window().span().lane_offset)
-                * size_of::<kernels_cuda::runtime::channel::RsLane>() as u64;
+                * size_of::<crate::kernels_cuda::runtime::channel::RsLane>() as u64;
         }
         tables
     }
@@ -1098,11 +1098,11 @@ impl<'c> Run<'c> {
         op: &'static str,
         rows: Tensor,
         plane: Option<crate::store::rs::Plane>,
-    ) -> Result<u32, kernels_cuda::Error> {
+    ) -> Result<u32, crate::kernels_cuda::Error> {
         if let Some(plane) = plane
             && plane.width != u64::from(rows.width)
         {
-            return Err(kernels_cuda::Error::Backend {
+            return Err(crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!(
                     "a buffered plane reserved at {} elements a token is bound {} wide this fire",
@@ -1111,7 +1111,7 @@ impl<'c> Run<'c> {
             });
         }
         let elem = poem_compiler::arena::elem_bytes(rows.dtype).ok_or_else(|| {
-            kernels_cuda::Error::Backend {
+            crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{:?} has no element size", rows.dtype),
             }
@@ -1120,7 +1120,7 @@ impl<'c> Run<'c> {
         u32::try_from(bytes)
             .ok()
             .filter(|bytes| bytes % 2 == 0)
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("a recurrent row of {bytes} bytes the rs copies cannot move"),
             })
@@ -1133,7 +1133,7 @@ impl<'c> Run<'c> {
         op: &'static str,
         id: ValueId,
         rows: Tensor,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let Some(seat) = self.rs.as_ref() else {
             return Ok(());
         };
@@ -1147,7 +1147,7 @@ impl<'c> Run<'c> {
         let row_bytes = Self::rs_row_bytes(op, rows, Some(plane))?;
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
-        kernels_cuda::runtime::channel::rs_scatter(
+        crate::kernels_cuda::runtime::channel::rs_scatter(
             self.ctx(),
             rows.ptr,
             row_bytes,
@@ -1176,15 +1176,15 @@ impl<'c> Run<'c> {
     fn rs_seat_and_scratch(
         &self,
         op: &'static str,
-    ) -> Result<(&RsSeat<'c>, &'c RsScratch), kernels_cuda::Error> {
+    ) -> Result<(&RsSeat<'c>, &'c RsScratch), crate::kernels_cuda::Error> {
         let seat = self
             .rs
             .as_ref()
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: "the extended recurrent run of a fire with no buffered plane".to_string(),
             })?;
-        let scratch = seat.scratch.ok_or_else(|| kernels_cuda::Error::Backend {
+        let scratch = seat.scratch.ok_or_else(|| crate::kernels_cuda::Error::Backend {
             op,
             detail: "the extended recurrent run of a fire the shell grew no scratch for"
                 .to_string(),
@@ -1194,7 +1194,7 @@ impl<'c> Run<'c> {
 
     /// This window's extended layout, laid on the device by the extended op
     /// that first asks and read by the rest of it.
-    fn rs_layout(&self, op: &'static str) -> Result<RsLayout, kernels_cuda::Error> {
+    fn rs_layout(&self, op: &'static str) -> Result<RsLayout, crate::kernels_cuda::Error> {
         let (_, scratch) = self.rs_seat_and_scratch(op)?;
         let lane0 = self.window().span().lane_offset;
         if let Some(layout) = scratch.layouts.borrow().get(&lane0) {
@@ -1215,7 +1215,7 @@ impl<'c> Run<'c> {
 
     /// The window's layout, laid on the device: by `channel.rs_ext_csr` where
     /// no gather of the op has laid it.
-    fn rs_laid(&self, op: &'static str) -> Result<RsLayout, kernels_cuda::Error> {
+    fn rs_laid(&self, op: &'static str) -> Result<RsLayout, crate::kernels_cuda::Error> {
         let layout = self.rs_layout(op)?;
         if layout.laid {
             return Ok(layout);
@@ -1223,7 +1223,7 @@ impl<'c> Run<'c> {
         let (seat, scratch) = self.rs_seat_and_scratch(op)?;
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
-        kernels_cuda::runtime::channel::rs_ext_csr(
+        crate::kernels_cuda::runtime::channel::rs_ext_csr(
             self.ctx(),
             indptr.ptr,
             lanes,
@@ -1250,14 +1250,14 @@ impl<'c> Run<'c> {
     }
 
     /// The extended rows' boundaries: what an extended op reads its lanes by.
-    pub(crate) fn rs_ext_csr(&self, op: &'static str) -> Result<Tensor, kernels_cuda::Error> {
+    pub(crate) fn rs_ext_csr(&self, op: &'static str) -> Result<Tensor, crate::kernels_cuda::Error> {
         Ok(self.rs_laid(op)?.csr)
     }
 
     /// The stream context an extended op launches on: armed with the
     /// extended rows' live words, which carry the window's place in the
     /// fire's extended run.
-    pub(crate) fn rs_ext_ctx(&self, op: &'static str) -> Result<&'c Ctx, kernels_cuda::Error> {
+    pub(crate) fn rs_ext_ctx(&self, op: &'static str) -> Result<&'c Ctx, crate::kernels_cuda::Error> {
         let layout = self.rs_laid(op)?;
         let ctx = self.ctx();
         ctx.arm_stage(layout.ext_win);
@@ -1271,12 +1271,12 @@ impl<'c> Run<'c> {
         op: &'static str,
         id: ValueId,
         buffered: bool,
-    ) -> Result<Tensor, kernels_cuda::Error> {
+    ) -> Result<Tensor, crate::kernels_cuda::Error> {
         let (seat, scratch) = self.rs_seat_and_scratch(op)?;
         let own = self.tensor(id);
         let plane = seat.buffers.planes().of(id);
         if buffered && plane.is_none() {
-            return Err(kernels_cuda::Error::Backend {
+            return Err(crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!(
                     "value {} is no plane this load buffers, so a lane's replay has nowhere to \
@@ -1297,7 +1297,7 @@ impl<'c> Run<'c> {
             .map_err(|fault| Self::rs_fault(op, fault))?;
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
-        kernels_cuda::runtime::channel::rs_ext_gather(
+        crate::kernels_cuda::runtime::channel::rs_ext_gather(
             self.ctx(),
             own.ptr,
             ext.ptr,
@@ -1318,11 +1318,11 @@ impl<'c> Run<'c> {
         &self,
         op: &'static str,
         id: ValueId,
-    ) -> Result<Tensor, kernels_cuda::Error> {
+    ) -> Result<Tensor, crate::kernels_cuda::Error> {
         let (_, scratch) = self.rs_seat_and_scratch(op)?;
         let own = self.tensor(id);
         let elem = poem_compiler::arena::elem_bytes(own.dtype).ok_or_else(|| {
-            kernels_cuda::Error::Backend {
+            crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{:?} has no element size", own.dtype),
             }
@@ -1340,7 +1340,7 @@ impl<'c> Run<'c> {
         &self,
         op: &'static str,
         id: ValueId,
-    ) -> Result<Tensor, kernels_cuda::Error> {
+    ) -> Result<Tensor, crate::kernels_cuda::Error> {
         let (_, scratch) = self.rs_seat_and_scratch(op)?;
         let lane0 = self.window().span().lane_offset;
         scratch
@@ -1348,7 +1348,7 @@ impl<'c> Run<'c> {
             .borrow()
             .get(&(id.0, lane0))
             .copied()
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!(
                     "value {} was not landed extended by an earlier recurrent op of this fire",
@@ -1363,14 +1363,14 @@ impl<'c> Run<'c> {
         op: &'static str,
         ext: Tensor,
         id: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let (seat, _) = self.rs_seat_and_scratch(op)?;
         let target = self.tensor(id);
         let row_bytes = Self::rs_row_bytes(op, ext, None)?;
         let layout = self.rs_laid(op)?;
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
-        kernels_cuda::runtime::channel::rs_ext_land(
+        crate::kernels_cuda::runtime::channel::rs_ext_land(
             self.ctx(),
             ext.ptr,
             target.ptr,
@@ -1443,11 +1443,11 @@ impl<'c> Run<'c> {
         &self,
         op: &'static str,
         id: ValueId,
-    ) -> Result<crate::store::rs::Plane, kernels_cuda::Error> {
+    ) -> Result<crate::store::rs::Plane, crate::kernels_cuda::Error> {
         self.rs
             .as_ref()
             .and_then(|seat| seat.buffers.planes().of(id))
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!(
                     "value {} is no plane this load buffers, so a lane's carried rows have \
@@ -1478,7 +1478,7 @@ impl<'c> Run<'c> {
         &self,
         op: &'static str,
         planes: &[crate::store::rs::Plane],
-    ) -> Result<Option<(kernels_cuda::ssm::Carry, Tensor, u32)>, kernels_cuda::Error> {
+    ) -> Result<Option<(crate::kernels_cuda::ssm::Carry, Tensor, u32)>, crate::kernels_cuda::Error> {
         let Some(seat) = self.rs.as_ref() else {
             return Ok(None);
         };
@@ -1486,13 +1486,13 @@ impl<'c> Run<'c> {
             return Ok(None);
         };
         let tables = seat.tables;
-        let mut carry = kernels_cuda::ssm::Carry {
+        let mut carry = crate::kernels_cuda::ssm::Carry {
             lanes: tables.lanes,
             pages: tables.pages,
             lane_rows: tables.lane_rows,
             replay_spans: tables.replay_spans,
             page_tokens: tables.page_tokens.max(1),
-            ..kernels_cuda::ssm::Carry::NONE
+            ..crate::kernels_cuda::ssm::Carry::NONE
         };
         for (at, &plane) in planes.iter().enumerate() {
             let place = seat
@@ -1511,12 +1511,12 @@ impl<'c> Run<'c> {
         op: &'static str,
         planes: &[crate::store::rs::Plane],
         pool: &RecurrentPool,
-    ) -> Result<kernels_cuda::ssm::Carry, kernels_cuda::Error> {
+    ) -> Result<crate::kernels_cuda::ssm::Carry, crate::kernels_cuda::Error> {
         let Some(seat) = self.rs.as_ref() else {
-            return Ok(kernels_cuda::ssm::Carry::NONE);
+            return Ok(crate::kernels_cuda::ssm::Carry::NONE);
         };
         let tables = self.rs_tables(seat);
-        let mut carry = kernels_cuda::ssm::Carry {
+        let mut carry = crate::kernels_cuda::ssm::Carry {
             lanes: tables.lanes,
             pages: tables.pages,
             lane_rows: tables.lane_rows,
@@ -1529,7 +1529,7 @@ impl<'c> Run<'c> {
             } else {
                 0
             },
-            ..kernels_cuda::ssm::Carry::NONE
+            ..crate::kernels_cuda::ssm::Carry::NONE
         };
         for (at, &plane) in planes.iter().enumerate() {
             let place = seat
@@ -2050,7 +2050,7 @@ impl<'c> Run<'c> {
     pub(crate) fn anchor_epilogue(
         &self,
         key: u64,
-    ) -> Option<&'static kernels_cuda::linear::skeleton::Epilogue> {
+    ) -> Option<&'static crate::kernels_cuda::linear::skeleton::Epilogue> {
         self.regions.anchor(key)
     }
 
@@ -2060,8 +2060,8 @@ impl<'c> Run<'c> {
         &self,
         body: u64,
         width: u32,
-        forms: &[kernels_cuda::synth::In],
-    ) -> Option<kernels_cuda::synth::Synthesized> {
+        forms: &[crate::kernels_cuda::synth::In],
+    ) -> Option<crate::kernels_cuda::synth::Synthesized> {
         self.regions.get(body, width, forms)
     }
 
@@ -2074,7 +2074,7 @@ impl<'c> Run<'c> {
 
     pub(crate) fn unseated<T>(&self, launch: impl FnOnce() -> T) -> T {
         let held = match self.ctx().stage() {
-            kernels_cuda::ArgValue::Ptr(at) => at,
+            crate::kernels_cuda::ArgValue::Ptr(at) => at,
             _ => 0,
         };
         self.ctx().disarm_stage();
@@ -2327,9 +2327,9 @@ impl<'c> Run<'c> {
     /// The row table weight `id`'s gather reads its rows through: the
     /// weight cache's where the table streams by its rows, else none (the
     /// contiguous table).
-    pub(crate) fn row_table(&self, id: ValueId) -> kernels_cuda::linear::moe::RowTable {
+    pub(crate) fn row_table(&self, id: ValueId) -> crate::kernels_cuda::linear::moe::RowTable {
         let Def::Weight(w) = &self.values[id.0 as usize].def else {
-            return kernels_cuda::linear::moe::RowTable::RESIDENT;
+            return crate::kernels_cuda::linear::moe::RowTable::RESIDENT;
         };
         self.fire
             .tables
@@ -2337,7 +2337,7 @@ impl<'c> Run<'c> {
             .iter()
             .find(|(param, _)| param == w)
             .map_or(
-                kernels_cuda::linear::moe::RowTable::RESIDENT,
+                crate::kernels_cuda::linear::moe::RowTable::RESIDENT,
                 |(_, rows)| *rows,
             )
     }
@@ -2731,7 +2731,7 @@ impl<'c> Run<'c> {
         Some(RecurrentPool {
             write_state: false,
             commit_len: Tensor::ABSENT,
-            snapshots: kernels_cuda::Snapshots::NONE,
+            snapshots: crate::kernels_cuda::Snapshots::NONE,
             ..cut
         })
     }
@@ -2760,7 +2760,7 @@ impl<'c> Run<'c> {
                     write_state_mask: lanes(pool.write_state_mask),
                     commit_len: lanes(pool.commit_len),
                     begin_at: lanes(pool.begin_at),
-                    snapshots: kernels_cuda::Snapshots {
+                    snapshots: crate::kernels_cuda::Snapshots {
                         indptr: lanes(pool.snapshots.indptr),
                         ..pool.snapshots
                     },
@@ -2816,7 +2816,7 @@ impl<'c> Run<'c> {
         &self,
         geom: ValueId,
         plan: ValueId,
-    ) -> Result<Planning<'_>, kernels_cuda::Error> {
+    ) -> Result<Planning<'_>, crate::kernels_cuda::Error> {
         let at = geom.0 as usize;
         let Def::Input(RuntimeInput::Geometry { kind }) = &self.values[at].def else {
             panic!(
@@ -3147,7 +3147,7 @@ impl<'c> Run<'c> {
             let group = shape.num_q_heads / shape.num_kv_heads;
             let tuning = self.ctx().tuning();
             let from = tuning.decode_grouped_prefill_from();
-            let unstamped = !kernels_cuda::attn::fa2::DECODE_GROUPS.contains(&group);
+            let unstamped = !crate::kernels_cuda::attn::fa2::DECODE_GROUPS.contains(&group);
             let wide = (from > 0 && group >= from) || unstamped;
             if wide {
                 // `fa2::decode` cannot execute an unstamped GQA group at all,
@@ -3158,7 +3158,7 @@ impl<'c> Run<'c> {
                         && (window.is_none() || tuning.decode_grouped_prefill_window()));
                 let left = window.map_or(-1, |w| i32::try_from(w).unwrap_or(i32::MAX) - 1);
                 let clustered = !has_lse
-                    && kernels_cuda::attn::decode_gqa::Gate::of(tuning).ranks(
+                    && crate::kernels_cuda::attn::decode_gqa::Gate::of(tuning).ranks(
                         shape.head_dim,
                         group,
                         1,
@@ -3232,8 +3232,8 @@ fn window_tables<'a>(
     kv_len: &'a [i32],
     first: usize,
     lanes: usize,
-) -> Result<(&'a [i32], &'a [i32]), kernels_cuda::Error> {
-    let short = |table: &str, len: usize, want: usize| kernels_cuda::Error::Backend {
+) -> Result<(&'a [i32], &'a [i32]), crate::kernels_cuda::Error> {
+    let short = |table: &str, len: usize, want: usize| crate::kernels_cuda::Error::Backend {
         op: "run::planning",
         detail: format!(
             "the window's lanes {first}..{} need {table} entries through {want}, \

@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use kernels_cerebras::compile::artifact::Artifact;
-use kernels_cerebras::compile::floor::{Coord, Rect};
-use kernels_cerebras::compile::npy::Npy;
-use kernels_cerebras::compile::weights::Source;
+use crate::kernels_cerebras::compile::artifact::Artifact;
+use crate::kernels_cerebras::compile::floor::{Coord, Rect};
+use crate::kernels_cerebras::compile::npy::Npy;
+use crate::kernels_cerebras::compile::weights::Source;
 
 use crate::device::Device;
 

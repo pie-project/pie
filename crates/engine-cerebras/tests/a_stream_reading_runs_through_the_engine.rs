@@ -44,7 +44,7 @@ fn rel_cos(a: &[f32], b: &[f32]) -> (f64, f64) {
 
 /// The program compiled with no capture into `dir`.
 fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
-    let o = kernels_cerebras::compile::stream::Options {
+    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
         reading: "denoise".into(),
         rows: rows() as u32,
         round16: true,
@@ -52,7 +52,7 @@ fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    kernels_cerebras::compile::stream::compile(trace, &o, dir, gold).expect("the program compiles");
+    engine_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, dir, gold).expect("the program compiles");
 }
 
 /// The step engine-cpu's test runs, its lanes the reading's classes.
@@ -121,7 +121,7 @@ fn flux_2_minis_statics_are_the_checkpoints() {
     let landed = engine_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
     let mut weights = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as kernels_cerebras::compile::tiles::Params>::get(
+            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));
@@ -145,7 +145,7 @@ fn flux_2_minis_statics_are_the_checkpoints() {
             continue;
         };
         let want =
-            kernels_cerebras::compile::npy::read_f32_or_i32(a.file.as_deref().expect("on file"))
+            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(a.file.as_deref().expect("on file"))
                 .expect("an h2d file")
                 .1;
         let want: Vec<u32> = want.iter().map(|x| x.to_bits()).collect();
@@ -185,7 +185,7 @@ fn capture(
                 Values::F32(v) => v.clone(),
                 Values::I32(v) => v.iter().map(|&x| x as f32).collect(),
             };
-            kernels_cerebras::compile::npy::write_f32(&dir.join(&name), &[c.rows, c.width], &v)
+            engine_cerebras::kernels_cerebras::compile::npy::write_f32(&dir.join(&name), &[c.rows, c.width], &v)
                 .expect("a capture file");
             files.push(format!("\"{name}\": {}", c.value.0));
         }
@@ -349,15 +349,15 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
             continue;
         }
         let (sa, mut va) =
-            kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name)).expect("a");
-        let (_, vb) = kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name)).expect("b");
+            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name)).expect("a");
+        let (_, vb) = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name)).expect("b");
         va.extend(vb);
         let mut shape = sa.clone();
         shape[0] *= 2;
-        kernels_cerebras::compile::npy::write_f32(&gold.join(&name), &shape, &va)
+        engine_cerebras::kernels_cerebras::compile::npy::write_f32(&gold.join(&name), &shape, &va)
             .expect("a batch value");
     }
-    let o = kernels_cerebras::compile::stream::Options {
+    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
         reading: "denoise".into(),
         rows: rows() as u32,
         round16: true,
@@ -365,10 +365,10 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    let p = kernels_cerebras::compile::stream::gemm::program(&trace, &o, &[], None, (762, 1172), 2)
+    let p = engine_cerebras::kernels_cerebras::compile::stream::gemm::program(&trace, &o, &[], None, (762, 1172), 2)
         .expect("a batch of two places");
     let dir = tmp.path().join("prog");
-    kernels_cerebras::compile::stream::gemm::compile_program(&p, &dir, Some(&gold))
+    engine_cerebras::kernels_cerebras::compile::stream::gemm::compile_program(&p, &dir, Some(&gold))
         .expect("it compiles");
     let reading = Reading::open(&dir).expect("its host.json");
     assert_eq!(reading.batch, 2);
@@ -381,7 +381,7 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
     for (arr, got) in reading.h2d.iter().zip(&entries) {
         let Some(got) = got else { continue };
         let want =
-            kernels_cerebras::compile::npy::read_f32_or_i32(arr.file.as_deref().expect("on file"))
+            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(arr.file.as_deref().expect("on file"))
                 .expect("the compile's entry")
                 .1;
         assert_eq!(got.len(), want.len(), "`{}`", arr.sym);

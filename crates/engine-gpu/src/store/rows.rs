@@ -8,7 +8,7 @@
 //! (the artifact, mapped): the runtime names which blocks are resident and
 //! in which slot ([`RowCaches::residency`]); the engine fills a newly named
 //! slot from the host and points the block's entry at it. A fire reads a
-//! row through its block's entry ([`kernels_slang::gather::embed::RowTable`]);
+//! row through its block's entry ([`crate::kernels_slang::gather::embed::RowTable`]);
 //! a row of a block not resident is staged for that fire from the host,
 //! never cached: where the gather reads the fire's own token ids (the host
 //! wrote them) the host lays the rows of every token of the fire in the
@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Gather, Operands, Operation, ParamSource, Trace};
 
@@ -840,8 +840,8 @@ impl<B: Backend> RowCaches<B> {
         first: u32,
         known: Option<&[i32]>,
         read: &std::cell::RefCell<Option<(u32, Vec<i32>)>>,
-        pool: kernels_slang::Segments,
-    ) -> Result<Option<kernels_slang::gather::embed::RowTable>> {
+        pool: crate::kernels_slang::Segments,
+    ) -> Result<Option<crate::kernels_slang::gather::embed::RowTable>> {
         let Some(&(at, k)) = self.by_param.get(&param) else {
             return Ok(None);
         };
@@ -938,7 +938,7 @@ impl<B: Backend> RowCaches<B> {
             ))
         };
         let words = u32::try_from(table.row_bytes / 4).unwrap_or(u32::MAX);
-        Ok(Some(kernels_slang::gather::embed::RowTable {
+        Ok(Some(crate::kernels_slang::gather::embed::RowTable {
             blocks: bind(
                 &cache.blocks,
                 u64::from(cache.shape.blocks) * 4,

@@ -4,7 +4,7 @@
 //! ROCm has no peer kernels (its collectives are RCCL's), so this is CUDA's alone.
 
 use engine_cuda::device::{Buffer, Context};
-use kernels_cuda::{Ctx, Tensor, collective};
+use engine_cuda::kernels_cuda::{Ctx, Tensor, collective};
 use poem_ir::Dtype;
 
 use crate::micro::{ordinals, ranks};

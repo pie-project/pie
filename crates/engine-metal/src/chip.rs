@@ -103,7 +103,7 @@ pub fn pricing_cores(_profile: &Profile, cores: Option<u32>) -> u32 {
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     let mut r = Registry::new("metal", FACTS, AXES);
-    kernels_metal::tuning::register(&mut r);
+    crate::kernels_metal::tuning::register(&mut r);
     r.add::<AneMlp>()
         .add::<AneProjections>()
         .add::<WeightsLayout>()
@@ -205,7 +205,7 @@ pub fn perf_cores() -> u32 {
 pub fn ane_loads() -> bool {
     #[cfg(target_vendor = "apple")]
     {
-        kernels_metal::ane::available().is_ok()
+        crate::kernels_metal::ane::available().is_ok()
     }
     #[cfg(not(target_vendor = "apple"))]
     {
@@ -266,8 +266,8 @@ pub fn tell_untuned(device: &str, report: &Report) {
 /// laid over them, on a mid-size chip: for tests. Panics on an override the
 /// registry refuses.
 #[must_use]
-pub fn tuning(overrides: &str, wide_range: bool) -> kernels_metal::Tuning {
-    kernels_metal::Tuning::new(registry().with_overrides(overrides), wide_range, Some(16))
+pub fn tuning(overrides: &str, wide_range: bool) -> crate::kernels_metal::Tuning {
+    crate::kernels_metal::Tuning::new(registry().with_overrides(overrides), wide_range, Some(16))
 }
 
 #[cfg(test)]
@@ -387,10 +387,10 @@ mod tests {
         );
         assert_eq!(
             profile
-                .ladder::<kernels_metal::tuning::Qmm>()
+                .ladder::<crate::kernels_metal::tuning::Qmm>()
                 .values()
                 .next(),
-            Some(&kernels_metal::tuning::Qmm::Tiled { crossover_tg: 120 })
+            Some(&crate::kernels_metal::tuning::Qmm::Tiled { crossover_tg: 120 })
         );
 
         std::fs::write(
@@ -403,10 +403,10 @@ mod tests {
         assert_eq!(report.rejected.len(), 1, "{report:?}");
         assert_eq!(
             profile
-                .ladder::<kernels_metal::tuning::Qmm>()
+                .ladder::<crate::kernels_metal::tuning::Qmm>()
                 .values()
                 .next(),
-            Some(&kernels_metal::tuning::Qmm::Register),
+            Some(&crate::kernels_metal::tuning::Qmm::Register),
             "the Apple9 family file again"
         );
         std::fs::remove_dir_all(&dir).unwrap();

@@ -33,7 +33,7 @@ impl Run<'_> {
         glu: &poem_ir::GluMatch,
         down: &poem_ir::Linear,
         sum: &poem_ir::Linear,
-    ) -> Option<(kernels_cuda::linear::moe::RoutedMlp, ValueId)> {
+    ) -> Option<(crate::kernels_cuda::linear::moe::RoutedMlp, ValueId)> {
         use poem_ir::Linear;
         let (
             Linear::MoeSelect {
@@ -99,7 +99,7 @@ impl Run<'_> {
         }
         let (gate_up, gate_up_experts) = self.expert_bank(*gate_up);
         let (down, down_experts) = self.expert_bank(*down_bank);
-        let p = kernels_cuda::linear::moe::RoutedMlp {
+        let p = crate::kernels_cuda::linear::moe::RoutedMlp {
             x: self.tensor(*x),
             routes: self.tensor(*routes),
             weights: self.tensor(*weights),
@@ -125,14 +125,14 @@ impl Run<'_> {
         y: ValueId,
         banks: Option<HeldShared>,
         gate_w: Option<HeldGate>,
-    ) -> Option<kernels_cuda::linear::moe::SharedGate> {
+    ) -> Option<crate::kernels_cuda::linear::moe::SharedGate> {
         match gate_add {
-            Some(ga) if ga.routed == y => Some(kernels_cuda::linear::moe::SharedGate {
+            Some(ga) if ga.routed == y => Some(crate::kernels_cuda::linear::moe::SharedGate {
                 shared: self.tensor(ga.shared),
                 gate: self.tensor(ga.gate),
                 y: self.tensor(ga.y),
                 banks: banks.filter(|b| b.y == ga.shared).map(|b| {
-                    kernels_cuda::linear::moe::SharedBanks {
+                    crate::kernels_cuda::linear::moe::SharedBanks {
                         gate_up: self.tensor(b.gate_up),
                         down: self.tensor(b.down),
                     }
@@ -150,7 +150,7 @@ impl Run<'_> {
         v: ValueId,
         act: ValueId,
     ) -> Option<(
-        kernels_cuda::linear::moe::RoutedMlp,
+        crate::kernels_cuda::linear::moe::RoutedMlp,
         ValueId,
         crate::dispatch::cover::MoeGateAddSpec,
     )> {
@@ -241,7 +241,7 @@ impl Run<'_> {
         self.shared_gate(Some(gate_add), y, Some(held), None)
             .filter(|s| s.banks.is_some())
             .is_some_and(|s| {
-                kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
+                crate::kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
             })
     }
 
@@ -257,7 +257,7 @@ impl Run<'_> {
         self.shared_gate(Some(gate_add), y, None, Some(held))
             .filter(|s| s.gate_w.is_some())
             .is_some_and(|s| {
-                kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
+                crate::kernels_cuda::linear::moe::absorbs_shared(self.ctx(), &p, s, self.tensor(y).width)
             })
     }
 
@@ -273,7 +273,7 @@ impl Run<'_> {
         down: &poem_ir::Linear,
         sum: &poem_ir::Linear,
         gate_add: Option<crate::dispatch::cover::MoeGateAddSpec>,
-    ) -> Result<Option<bool>, kernels_cuda::Error> {
+    ) -> Result<Option<bool>, crate::kernels_cuda::Error> {
         let held = self.shared_mlp.take();
         let held_gate = self.shared_gate_w.take();
         let routed = self.routed_mlp(select, glu, down, sum);
@@ -281,7 +281,7 @@ impl Run<'_> {
         let lands = shared.is_some_and(|s| {
             s.banks.is_some() == held.is_some() && s.gate_w.is_some() == held_gate.is_some()
         });
-        let lost = || kernels_cuda::Error::Backend {
+        let lost = || crate::kernels_cuda::Error::Backend {
             op: "linear.moe_decode_mlp",
             detail: "a shared expert held back for a routed MLP that does not land it".into(),
         };
@@ -292,13 +292,13 @@ impl Run<'_> {
         let Some((p, y)) = routed else {
             return Ok(None);
         };
-        if kernels_cuda::linear::moe::decode_mlp(self.ctx(), &p, shared, &mut self.tensor(y))? {
+        if crate::kernels_cuda::linear::moe::decode_mlp(self.ctx(), &p, shared, &mut self.tensor(y))? {
             return Ok(Some(shared.is_some()));
         }
         if holds {
             return Err(lost());
         }
-        kernels_cuda::linear::moe::mlp_swiglu(self.ctx(), &p, &mut self.tensor(y))?;
+        crate::kernels_cuda::linear::moe::mlp_swiglu(self.ctx(), &p, &mut self.tensor(y))?;
         Ok(Some(false))
     }
 

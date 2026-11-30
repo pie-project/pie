@@ -1,4 +1,4 @@
-use kernels_slang::attn::sdpa;
+use crate::kernels_slang::attn::sdpa;
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::{Attn, Dim, IndexScore, Operands, StructKind, Ty};
 
@@ -20,8 +20,8 @@ impl<B: Backend> Run<'_, B> {
     /// leaves unfolded into its buffer; the fold table opens with each
     /// ring's geometry in the pools' row order (`Pools::ring_layers`), the
     /// order the cache table binds them in.
-    pub fn fold_rings(&self) -> Result<(), kernels_slang::Error> {
-        let layers: Vec<&kernels_slang::KvPool> = self
+    pub fn fold_rings(&self) -> Result<(), crate::kernels_slang::Error> {
+        let layers: Vec<&crate::kernels_slang::KvPool> = self
             .cache_pools()
             .iter()
             .filter_map(|pool| match pool {
@@ -33,12 +33,12 @@ impl<B: Backend> Run<'_, B> {
             return Ok(());
         }
         let Some((jobs, most)) = self.bindings().ring_jobs else {
-            return Err(kernels_slang::Error::Backend {
+            return Err(crate::kernels_slang::Error::Backend {
                 op: "attn.ring_fold",
                 detail: "a fire reading a ring staged no fold table".to_string(),
             });
         };
-        kernels_slang::attn::ring::fold(self.ctx, &layers, jobs, most)
+        crate::kernels_slang::attn::ring::fold(self.ctx, &layers, jobs, most)
     }
 }
 
@@ -46,7 +46,7 @@ impl<B: Backend> Run<'_, B> {
     fn prefill_tables(
         &self,
         plan: poem_ir::ValueId,
-        mask: Option<kernels_slang::Tensor>,
+        mask: Option<crate::kernels_slang::Tensor>,
     ) -> sdpa::Tables {
         let plan = *self.prefill_plan(plan);
         sdpa::Tables {
@@ -63,7 +63,7 @@ impl<B: Backend> Run<'_, B> {
         op: &'static str,
         plan: poem_ir::ValueId,
         mask: Option<poem_ir::ValueId>,
-    ) -> Result<sdpa::Tables, kernels_slang::Error> {
+    ) -> Result<sdpa::Tables, crate::kernels_slang::Error> {
         let plan = *self.decode_plan(plan);
         let mask = mask.map(|mask| self.tensor(mask));
         Self::mask_is_bytes(op, mask)?;
@@ -103,10 +103,10 @@ impl<B: Backend> Run<'_, B> {
     /// Refuses a mask the shader would read as something else.
     fn mask_is_bytes(
         op: &'static str,
-        mask: Option<kernels_slang::Tensor>,
-    ) -> Result<(), kernels_slang::Error> {
+        mask: Option<crate::kernels_slang::Tensor>,
+    ) -> Result<(), crate::kernels_slang::Error> {
         match mask {
-            Some(mask) if mask.dtype != poem_ir::Dtype::U8 => Err(kernels_slang::Error::Backend {
+            Some(mask) if mask.dtype != poem_ir::Dtype::U8 => Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: format!(
                     "the mask this op states is {:?}, and the shader reads packed u8 mask planes",
@@ -120,11 +120,11 @@ impl<B: Backend> Run<'_, B> {
     /// Refuses a pool whose row does not hold the stated kv heads.
     fn kv_heads_agree(
         op: &'static str,
-        pool: &kernels_slang::KvPool,
+        pool: &crate::kernels_slang::KvPool,
         kv_heads: u32,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         if pool.head_stride == 0 || pool.seq_stride / pool.head_stride != u64::from(kv_heads) {
-            return Err(kernels_slang::Error::Backend {
+            return Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: format!(
                     "the stated kv head count {kv_heads} is not the one the pool row's strides \
@@ -144,15 +144,15 @@ impl<B: Backend> Run<'_, B> {
         &self,
         q: poem_ir::ValueId,
         plan: poem_ir::ValueId,
-        mask: Option<kernels_slang::Tensor>,
+        mask: Option<crate::kernels_slang::Tensor>,
         cache: poem_ir::ValueId,
         window: Option<u32>,
         head_dim: u32,
         kv_heads: u32,
         sm_scale: f32,
-        o: kernels_slang::Tensor,
-        lse: Option<kernels_slang::Tensor>,
-    ) -> Result<(), kernels_slang::Error> {
+        o: crate::kernels_slang::Tensor,
+        lse: Option<crate::kernels_slang::Tensor>,
+    ) -> Result<(), crate::kernels_slang::Error> {
         const OP: &str = "attn.prefill";
         let tables = self.tables_over(q, self.prefill_tables(plan, mask));
         let q = self.attended(q);
@@ -203,7 +203,7 @@ impl<B: Backend> Run<'_, B> {
         sm_scale: f32,
         o: poem_ir::ValueId,
         lse: Option<poem_ir::ValueId>,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         sdpa::decode(
             self.ctx,
             self.tuning().sdpa(self.tier(), head_dim),
@@ -225,7 +225,7 @@ impl<B: Backend> Run<'_, B> {
     fn selected_attention(
         &self,
         op: &'static str,
-        q: kernels_slang::Tensor,
+        q: crate::kernels_slang::Tensor,
         tables: &sdpa::Tables,
         selection: poem_ir::ValueId,
         cache: poem_ir::ValueId,
@@ -234,9 +234,9 @@ impl<B: Backend> Run<'_, B> {
         sm_scale: f32,
         ratio: u32,
         o: poem_ir::ValueId,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         if window.is_some() {
-            return Err(kernels_slang::Error::Backend {
+            return Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: "a selection and a sliding window are two answers to which keys a row \
                          reads"
@@ -261,8 +261,8 @@ impl<B: Backend> Run<'_, B> {
     fn capture_seats(
         &self,
         op: &'static str,
-    ) -> Result<(kernels_slang::Tensor, kernels_slang::Tensor), kernels_slang::Error> {
-        let missing = |what: &str| kernels_slang::Error::Backend {
+    ) -> Result<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor), crate::kernels_slang::Error> {
+        let missing = |what: &str| crate::kernels_slang::Error::Backend {
             op,
             detail: format!(
                 "a capturing fire with no {what}, which the load lays where its trace captures"
@@ -282,7 +282,7 @@ impl<B: Backend> Run<'_, B> {
         u32::try_from(self.qo_indptr_host().len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
-    fn attention(&mut self, op: &Attn) -> Result<(), kernels_slang::Error> {
+    fn attention(&mut self, op: &Attn) -> Result<(), crate::kernels_slang::Error> {
         match op {
             // A fire's capturing lanes, compacted through its capture table:
             // their rows lie in a pair's score room whatever the
@@ -312,7 +312,7 @@ impl<B: Backend> Run<'_, B> {
                 if let Some(into) = into {
                     let held = self.tensor(*into);
                     if held.buf != scores.buf {
-                        return Err(kernels_slang::Error::Backend {
+                        return Err(crate::kernels_slang::Error::Backend {
                             op: "attn.score_capture",
                             detail: format!(
                                 "the row it adds into (value {}) is not the one it writes: a \
@@ -322,9 +322,9 @@ impl<B: Backend> Run<'_, B> {
                         });
                     }
                 }
-                kernels_slang::attn::score::capture(
+                crate::kernels_slang::attn::score::capture(
                     self.ctx,
-                    &kernels_slang::attn::score::Capture {
+                    &crate::kernels_slang::attn::score::Capture {
                         q: self.uncut(*q),
                         positions: self.bindings().positions,
                         table,
@@ -350,7 +350,7 @@ impl<B: Backend> Run<'_, B> {
                 let (keys, pages) = (self.tensor(*keys), self.tensor(*pages));
                 // The span lays the rows at a context of whole pages.
                 let page_size = keys.width / pages.width.max(1);
-                kernels_slang::attn::score::pages(
+                crate::kernels_slang::attn::score::pages(
                     self.ctx,
                     table,
                     self.scored().rows(),
@@ -380,16 +380,16 @@ impl<B: Backend> Run<'_, B> {
                 } else {
                     self.tensor(*v)
                 };
-                kernels_slang::attn::voxel::attention(
+                crate::kernels_slang::attn::voxel::attention(
                     self.ctx,
                     tq,
                     tk,
                     tv,
                     self.tensor(*grid),
                     match segment {
-                        poem_ir::VoxelSegment::Clip => kernels_slang::attn::voxel::Segment::Clip,
+                        poem_ir::VoxelSegment::Clip => crate::kernels_slang::attn::voxel::Segment::Clip,
                         poem_ir::VoxelSegment::Frames(n) => {
-                            kernels_slang::attn::voxel::Segment::Frames(*n)
+                            crate::kernels_slang::attn::voxel::Segment::Frames(*n)
                         }
                     },
                     *sm_scale,
@@ -505,10 +505,10 @@ impl<B: Backend> Run<'_, B> {
             | Attn::IndexTopk {
                 score: IndexScore::PooledTokens,
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             // Bounded replay's floors are DeepSeek-V4.1's, served on CUDA.
             Attn::KvEnds { .. } | Attn::WindowSink { .. } | Attn::ReplayFloor { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
                 mask,
@@ -591,7 +591,7 @@ impl<B: Backend> Run<'_, B> {
                 head_dim,
                 sm_scale,
                 o,
-            } => kernels_slang::attn::dense::bidirectional(
+            } => crate::kernels_slang::attn::dense::bidirectional(
                 self.ctx,
                 self.tensor(*q),
                 self.tensor(*k),
@@ -618,7 +618,7 @@ impl<B: Backend> Run<'_, B> {
                 }
                 let stated = match (mask, self.group_mask(*q_indptr, *kv_indptr)) {
                     (poem_ir::RaggedMask::Stated, Some(stated)) => {
-                        Some(kernels_slang::attn::dense::CustomMask {
+                        Some(crate::kernels_slang::attn::dense::CustomMask {
                             bits: stated.bits,
                             indptr: stated.indptr,
                         })
@@ -633,7 +633,7 @@ impl<B: Backend> Run<'_, B> {
                         poem_ir::RaggedMask::None | poem_ir::RaggedMask::GroupBlockDiagonal,
                         Some(_),
                     ) => {
-                        return Err(kernels_slang::Error::Backend {
+                        return Err(crate::kernels_slang::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model \
                                      states none on: only an attention the model text spells \
@@ -642,10 +642,10 @@ impl<B: Backend> Run<'_, B> {
                         });
                     }
                     (poem_ir::RaggedMask::RelativeBias { .. }, _) => {
-                        return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                        return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                     }
                 };
-                kernels_slang::attn::dense::ragged(
+                crate::kernels_slang::attn::dense::ragged(
                     self.ctx,
                     self.uncut(*q),
                     self.uncut(*k),
@@ -665,13 +665,13 @@ impl<B: Backend> Run<'_, B> {
                 selection: None,
                 bias: None,
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
                 selection: None,
                 bias: Some(_),
                 lse: None,
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
                 mask,
                 q,
@@ -736,7 +736,7 @@ impl<B: Backend> Run<'_, B> {
                 sink,
                 head_dim,
                 o_out: _,
-            } => kernels_slang::attn::merge::sink(
+            } => crate::kernels_slang::attn::merge::sink(
                 self.ctx,
                 self.tensor(*o),
                 self.tensor(*lse),
@@ -753,14 +753,14 @@ impl<B: Backend> Run<'_, B> {
                 let ([k, v], window) = self.windowed([*k, *v]);
                 let ([write_page, write_offset], tables) =
                     self.windowed([*write_page, *write_offset]);
-                kernels_slang::attn::kv_append::kv_append(
+                crate::kernels_slang::attn::kv_append::kv_append(
                     self.ctx,
                     k,
                     v,
                     self.pool(*cache),
                     write_page,
                     write_offset,
-                    kernels_slang::attn::kv_append::Rows {
+                    crate::kernels_slang::attn::kv_append::Rows {
                         window,
                         tables: tables.row0,
                     },
@@ -776,13 +776,13 @@ impl<B: Backend> Run<'_, B> {
                 let ([plane], window) = self.windowed([*plane]);
                 let ([write_page, write_offset], tables) =
                     self.windowed([*write_page, *write_offset]);
-                kernels_slang::attn::kv_append::kv_append_shared(
+                crate::kernels_slang::attn::kv_append::kv_append_shared(
                     self.ctx,
                     plane,
                     self.pool(*cache),
                     write_page,
                     write_offset,
-                    kernels_slang::attn::kv_append::Rows {
+                    crate::kernels_slang::attn::kv_append::Rows {
                         window,
                         tables: tables.row0,
                     },
@@ -798,7 +798,7 @@ impl<B: Backend> Run<'_, B> {
                 kv_lora_rank: _,
                 plan,
             } => {
-                let built = kernels_slang::attn::mla::plan(
+                let built = crate::kernels_slang::attn::mla::plan(
                     self.ctx,
                     self.tensor(*kv_indptr),
                     self.tensor(*kv_indices),
@@ -815,7 +815,7 @@ impl<B: Backend> Run<'_, B> {
                 rope_dim,
                 q_nope,
                 q_pe,
-            } => kernels_slang::attn::mla::split_q_b(
+            } => crate::kernels_slang::attn::mla::split_q_b(
                 self.ctx,
                 self.tensor(*q_b),
                 *heads,
@@ -832,7 +832,7 @@ impl<B: Backend> Run<'_, B> {
                 nope_dim,
                 v_head_dim,
                 q_latent,
-            } => kernels_slang::attn::mla::absorb_q(
+            } => crate::kernels_slang::attn::mla::absorb_q(
                 self.ctx,
                 self.tensor(*q_nope),
                 self.tensor(*kv_b),
@@ -850,7 +850,7 @@ impl<B: Backend> Run<'_, B> {
                 v_head_dim,
                 nope_dim,
                 o,
-            } => kernels_slang::attn::mla::absorb_out(
+            } => crate::kernels_slang::attn::mla::absorb_out(
                 self.ctx,
                 self.tensor(*latent),
                 self.tensor(*kv_b),
@@ -866,7 +866,7 @@ impl<B: Backend> Run<'_, B> {
                 cache,
                 write_page,
                 write_offset,
-            } => kernels_slang::attn::mla::kv_append(
+            } => crate::kernels_slang::attn::mla::kv_append(
                 self.ctx,
                 self.tensor(*kv_c),
                 self.tensor(*k_pe),
@@ -895,7 +895,7 @@ impl<B: Backend> Run<'_, B> {
                 lse: Some(_),
                 selection: Some(_),
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::MlaDecode {
                 window: Some(_),
                 selection: None,
@@ -905,7 +905,7 @@ impl<B: Backend> Run<'_, B> {
                 window: Some(_),
                 selection: None,
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::MlaDecode {
                 q,
                 plan: _,
@@ -923,7 +923,7 @@ impl<B: Backend> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                kernels_slang::attn::mla::attention_decode(
+                crate::kernels_slang::attn::mla::attention_decode(
                     self.ctx,
                     self.tensor(*q),
                     self.tensor(*q_pe),
@@ -953,7 +953,7 @@ impl<B: Backend> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                kernels_slang::attn::mla::attention_prefill(
+                crate::kernels_slang::attn::mla::attention_prefill(
                     self.ctx,
                     self.ragged(*q),
                     self.tensor(*q_pe),
@@ -983,7 +983,7 @@ impl<B: Backend> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                kernels_slang::attn::mla::attention_decode_selected(
+                crate::kernels_slang::attn::mla::attention_decode_selected(
                     self.ctx,
                     self.tensor(*q),
                     self.tensor(*q_pe),
@@ -1014,7 +1014,7 @@ impl<B: Backend> Run<'_, B> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                kernels_slang::attn::mla::attention_prefill_selected(
+                crate::kernels_slang::attn::mla::attention_prefill_selected(
                     self.ctx,
                     self.ragged(*q),
                     self.tensor(*q_pe),
@@ -1041,13 +1041,13 @@ impl<B: Backend> Run<'_, B> {
                 selection,
             } => {
                 let Some(scores) = self.index_scores() else {
-                    return Err(kernels_slang::Error::Unsupported {
+                    return Err(crate::kernels_slang::Error::Unsupported {
                         op: "attn.index_topk",
                     });
                 };
                 let fire = self.bindings();
                 let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
-                kernels_slang::attn::index::topk(
+                crate::kernels_slang::attn::index::topk(
                     self.ctx,
                     self.tensor(*q),
                     weights.map(|w| self.tensor(w)),
@@ -1067,7 +1067,7 @@ impl<B: Backend> Run<'_, B> {
                 keys,
                 write_page,
                 write_offset,
-            } => kernels_slang::attn::index::kv_append(
+            } => crate::kernels_slang::attn::index::kv_append(
                 self.ctx,
                 self.tensor(*k),
                 self.pool(*keys),
@@ -1082,7 +1082,7 @@ impl<B: Backend> Run<'_, B> {
                 head_dim,
                 ratio,
                 entries,
-            } => kernels_slang::attn::index::block_mean(
+            } => crate::kernels_slang::attn::index::block_mean(
                 self.ctx,
                 self.tensor(*boundary_pos),
                 self.tensor(*boundary_req),
@@ -1100,7 +1100,7 @@ impl<B: Backend> Run<'_, B> {
                 boundary_rope,
             } => {
                 if self.is_step_window() {
-                    kernels_slang::attn::pool::boundary_decode(
+                    crate::kernels_slang::attn::pool::boundary_decode(
                         self.ctx,
                         self.tensor(*positions),
                         self.cut_rows(self.bindings().tables.request_of_token),
@@ -1111,7 +1111,7 @@ impl<B: Backend> Run<'_, B> {
                         self.tensor(*boundary_rope),
                     )
                 } else {
-                    kernels_slang::attn::pool::boundary_prefill(
+                    crate::kernels_slang::attn::pool::boundary_prefill(
                         self.ctx,
                         self.ragged(*positions),
                         self.cut_rows(self.bindings().tables.request_of_token),
@@ -1134,11 +1134,11 @@ impl<B: Backend> Run<'_, B> {
                 entries,
             } => {
                 let Some(state) = self.pool_state(*pages) else {
-                    return Err(kernels_slang::Error::Unsupported {
+                    return Err(crate::kernels_slang::Error::Unsupported {
                         op: "attn.pool_gather",
                     });
                 };
-                kernels_slang::attn::pool::gather(
+                crate::kernels_slang::attn::pool::gather(
                     self.ctx,
                     self.tensor(*boundary_pos),
                     self.tensor(*boundary_req),
@@ -1161,11 +1161,11 @@ impl<B: Backend> Run<'_, B> {
                 ratio,
             } => {
                 let Some(state) = self.pool_state(*pages) else {
-                    return Err(kernels_slang::Error::Unsupported {
+                    return Err(crate::kernels_slang::Error::Unsupported {
                         op: "attn.pool_state_write",
                     });
                 };
-                kernels_slang::attn::pool::state_write(
+                crate::kernels_slang::attn::pool::state_write(
                     self.ctx,
                     self.tensor(*kv),
                     self.tensor(*score),
@@ -1184,7 +1184,7 @@ impl<B: Backend> Run<'_, B> {
                 pool: into,
                 write_page,
                 write_offset,
-            } => kernels_slang::attn::pool::kv_append(
+            } => crate::kernels_slang::attn::pool::kv_append(
                 self.ctx,
                 self.tensor(*entries),
                 self.tensor(*boundary_pos),
@@ -1206,7 +1206,7 @@ impl<B: Backend> Run<'_, B> {
                 lse,
                 selection: None,
                 top_k: None,
-            } => kernels_slang::attn::pool::attention_lse(
+            } => crate::kernels_slang::attn::pool::attention_lse(
                 self.ctx,
                 self.tensor(*q),
                 self.tensor(*positions),
@@ -1232,7 +1232,7 @@ impl<B: Backend> Run<'_, B> {
                 sm_scale,
                 o,
                 lse,
-            } => kernels_slang::attn::pool::attention_lse_selected(
+            } => crate::kernels_slang::attn::pool::attention_lse_selected(
                 self.ctx,
                 self.tensor(*q),
                 self.tensor(*positions),
@@ -1253,7 +1253,7 @@ impl<B: Backend> Run<'_, B> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
         }
     }
 }

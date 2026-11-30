@@ -8,7 +8,7 @@ use crate::device::Pinned;
 use crate::error::Result;
 
 /// `ctx::check` over a code HIP answered.
-fn check(call: &'static str, code: kernels_cuda::hip::rt::HipError) -> Result<()> {
+fn check(call: &'static str, code: crate::kernels_cuda::hip::rt::HipError) -> Result<()> {
     crate::device::ctx::check(call, super::rt::cudaError::of(code))
 }
 
@@ -30,7 +30,7 @@ const RING_SLOTS: usize = 32;
 /// waits forever), so a stream's slots are forgotten before it goes
 /// ([`forget_stream`]).
 struct StageRing {
-    slots: Vec<(Pinned, kernels_cuda::hip::rt::Event, usize)>,
+    slots: Vec<(Pinned, crate::kernels_cuda::hip::rt::Event, usize)>,
     next: usize,
 }
 
@@ -43,7 +43,7 @@ static RINGS: std::sync::Mutex<Option<std::collections::HashMap<core::ffi::c_int
 /// live) and takes a fresh, unrecorded one, so no later stage queries an
 /// event of a destroyed stream.
 pub(crate) fn forget_stream(stream: usize) {
-    use kernels_cuda::hip::rt;
+    use crate::kernels_cuda::hip::rt;
     // A poisoned ring's slots are not to be trusted: their events stay as
     // they are rather than read (a teardown never panics).
     let Ok(mut rings) = RINGS.lock() else {
@@ -95,7 +95,7 @@ pub(crate) fn staged_through_ring(
     bytes: &[u8],
     stream: *mut core::ffi::c_void,
 ) -> Result<bool> {
-    use kernels_cuda::hip::rt;
+    use crate::kernels_cuda::hip::rt;
     use std::collections::HashMap;
 
     if bytes.len() <= HIP_STAGED_BYTES || bytes.len() > RING_SLOT_BYTES {
@@ -160,8 +160,8 @@ pub(crate) fn staged_through_ring(
 }
 
 /// A pinned stage slot and the event its copy records.
-fn ring_slot() -> Result<(Pinned, kernels_cuda::hip::rt::Event, usize)> {
-    use kernels_cuda::hip::rt;
+fn ring_slot() -> Result<(Pinned, crate::kernels_cuda::hip::rt::Event, usize)> {
+    use crate::kernels_cuda::hip::rt;
     let pinned = Pinned::mapped_uninit(RING_SLOT_BYTES)?;
     let mut event: rt::Event = core::ptr::null_mut();
     // SAFETY: writes the event.

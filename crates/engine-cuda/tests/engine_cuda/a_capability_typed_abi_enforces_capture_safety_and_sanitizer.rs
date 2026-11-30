@@ -118,18 +118,18 @@ fn run_captured_graph_sanitizer_gate() {
     let capture_win_bytes: Vec<u8> = capture_win.iter().flat_map(|w| w.to_le_bytes()).collect();
     d_win.write(0, &capture_win_bytes).expect("upload capture win");
 
-    let x_bucket = kernels_cuda::Tensor::new(d_in.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
+    let x_bucket = engine_cuda::kernels_cuda::Tensor::new(d_in.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
     let mut o_bucket =
-        kernels_cuda::Tensor::new(d_out.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
+        engine_cuda::kernels_cuda::Tensor::new(d_out.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
     device.ctx().arm_stage(win_ptr.0);
-    kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
+    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
         .expect("warm silu");
     device.synchronize().expect("sync warm");
 
     // Capture the kernel into a real CUDA Graph at BucketRows(16).
     let graph = engine_cuda::device::graph::Graph::capture(device.stream(), || {
         device.ctx().arm_stage(win_ptr.0);
-        kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
+        engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
             .map_err(|e| engine_cuda::Fault::Unbound { what: e.to_string() })
     })
     .expect("capture graph at BucketRows(16)");

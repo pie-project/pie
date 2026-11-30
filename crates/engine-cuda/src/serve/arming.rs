@@ -34,8 +34,8 @@ impl Ballot {
         let vote: f32 = if mine { 1.0 } else { 0.0 };
         let sum = (|| -> Result<f32> {
             slip.write(0, &vote.to_le_bytes())?;
-            let mut wire = kernels_cuda::Tensor::new(slip.ptr(), 1, 1, poem_ir::Dtype::F32);
-            kernels_cuda::collective::all_reduce(device.ctx(), &mut wire)
+            let mut wire = crate::kernels_cuda::Tensor::new(slip.ptr(), 1, 1, poem_ir::Dtype::F32);
+            crate::kernels_cuda::collective::all_reduce(device.ctx(), &mut wire)
                 .map_err(crate::error::kernel)?;
             device.synchronize()?;
             let mut back = [0u8; 4];
@@ -403,7 +403,7 @@ impl Shell {
             } else {
                 vec![lanes]
             };
-            let launched = kernels_cuda::sizing::launches();
+            let launched = crate::kernels_cuda::sizing::launches();
             for lanes in walks {
                 let owned = self.synthetic_lanes_with(&lanes, &media);
                 if matches!(target, BodySynth::Idle) {
@@ -421,7 +421,7 @@ impl Shell {
                     break 'targets;
                 }
             }
-            let launches = kernels_cuda::sizing::launches() - launched;
+            let launches = crate::kernels_cuda::sizing::launches() - launched;
             let entry = self
                 .walked_launches
                 .entry((*bucket, target.to_string()))

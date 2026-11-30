@@ -10,7 +10,7 @@ fn decode(model: &str, lanes: u32) -> (tempfile::TempDir, Reading) {
         .unwrap_or_else(|| panic!("{model} parses"))
         .trace(poem_ir::Platform::Cerebras);
     let dir = tempfile::tempdir().expect("a scratch directory");
-    kernels_cerebras::compile::stream::compile_decode(
+    engine_cerebras::kernels_cerebras::compile::stream::compile_decode(
         &trace,
         256,
         lanes,

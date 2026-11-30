@@ -1,5 +1,5 @@
 use crate::run::Run;
-use kernels_metal::ssm;
+use crate::kernels_metal::ssm;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 
@@ -17,14 +17,14 @@ impl Run<'_> {
             .is_some_and(|seat| seat.layout.in_of.contains_key(&x.0))
     }
 
-    fn ssm(&mut self, op: &Ssm) -> Result<(), kernels_metal::Error> {
+    fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_metal::Error> {
         match op {
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
-            } if self.rs_buffers(*x) => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } if self.rs_buffers(*x) => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Ssm::Mamba2 { .. } if self.rs_seat().is_some() => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::Mamba2 {
                 xbc,
@@ -151,7 +151,7 @@ impl Run<'_> {
                     // before any of its lanes reads it.
                     if let Some(folds) = seat.folds {
                         let (Some(ba_paged), Some(corrected)) = (paged, corrected) else {
-                            return Err(kernels_metal::Error::Backend {
+                            return Err(crate::kernels_metal::Error::Backend {
                                 op: OP,
                                 detail: "a beam group folds its shared rows before the step, and \
                                       the scan reads its rows through no page table and \
@@ -320,7 +320,7 @@ impl Run<'_> {
                 }
             }
             Ssm::ShortConv { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::DynConv {
                 x,
@@ -499,8 +499,8 @@ fn plane_row_bytes(
     seat: &crate::rs::Seat,
     plane: usize,
     op: &'static str,
-) -> Result<u32, kernels_metal::Error> {
-    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| kernels_metal::Error::Backend {
+) -> Result<u32, crate::kernels_metal::Error> {
+    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| crate::kernels_metal::Error::Backend {
         op,
         detail: "a buffered plane's row is past a u32 of bytes".to_string(),
     })
@@ -518,7 +518,7 @@ impl crate::run::Run<'_> {
         &self,
         seat: &crate::rs::Seat,
         k_heads: u32,
-    ) -> Result<ssm::DotsTable, kernels_metal::Error> {
+    ) -> Result<ssm::DotsTable, crate::kernels_metal::Error> {
         let lane0 = self.window()?.span.lane_offset as usize;
         let lanes = self.qo_indptr_host()?.len().saturating_sub(1);
         let max_rep = seat

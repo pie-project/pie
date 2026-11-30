@@ -14,7 +14,7 @@ use eta_ir::types::name_or_unknown;
 
 use std::sync::Arc;
 
-use kernels_cuda::runtime::channel::MAX_RING;
+use crate::kernels_cuda::runtime::channel::MAX_RING;
 
 use crate::error::{Fault, Result};
 
@@ -359,7 +359,7 @@ impl Held {
     #[must_use]
     pub fn with_beam(mut self, lanes: u32, cap: u32, frames: u32) -> Held {
         let at = self.instance_bytes.next_multiple_of(CELL_ALIGN);
-        let words = kernels_cuda::runtime::channel::beam_state_words(lanes, cap, frames);
+        let words = crate::kernels_cuda::runtime::channel::beam_state_words(lanes, cap, frames);
         self.beam = Some(BeamLayout {
             at,
             lanes,
@@ -404,7 +404,7 @@ pub struct Rings {
     endpoints: Vec<Option<Arc<Endpoint>>>,
     held: Held,
     registry: u64,
-    device: kernels_cuda::runtime::channel::Rings,
+    device: crate::kernels_cuda::runtime::channel::Rings,
     /// The stream the cells are staged and fired on, where a read of one
     /// waits behind what wrote it.
     stream: usize,
@@ -446,7 +446,7 @@ impl Rings {
             endpoints,
             held,
             registry: 0,
-            device: kernels_cuda::runtime::channel::Rings::new(0, 0, 0, 0, 0),
+            device: crate::kernels_cuda::runtime::channel::Rings::new(0, 0, 0, 0, 0),
             stream: stream as usize,
         };
         rings.rebase(place)?;
@@ -515,7 +515,7 @@ impl Rings {
         let words = (slots * size_of::<u32>()) as u64;
         self.cells = cells;
         self.registry = place.instance;
-        self.device = kernels_cuda::runtime::channel::Rings::new(
+        self.device = crate::kernels_cuda::runtime::channel::Rings::new(
             place.instance + 3 * words,
             place.instance,
             place.instance + words,
@@ -531,7 +531,7 @@ impl Rings {
     }
 
     #[must_use]
-    pub const fn device(&self) -> kernels_cuda::runtime::channel::Rings {
+    pub const fn device(&self) -> crate::kernels_cuda::runtime::channel::Rings {
         self.device
     }
 
@@ -559,7 +559,7 @@ impl Rings {
             head.extend_from_slice(&((cursor.head % ring) as u32).to_le_bytes());
             tail.extend_from_slice(&((cursor.tail % ring) as u32).to_le_bytes());
             for sequence in cursor.head..cursor.tail {
-                let at = kernels_cuda::runtime::channel::Rings::full_at(
+                let at = crate::kernels_cuda::runtime::channel::Rings::full_at(
                     u32::try_from(channel).unwrap_or(u32::MAX),
                     (sequence % ring) as u32,
                 ) as usize;
@@ -2031,7 +2031,7 @@ pub fn device_units() -> u32 {
             #[cfg(feature = "rocm")]
             {
                 let _ = units;
-                kernels_cuda::hip::multiprocessors(device.unsigned_abs())
+                crate::kernels_cuda::hip::multiprocessors(device.unsigned_abs())
                     .unwrap_or(1)
                     .max(1)
             }

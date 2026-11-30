@@ -918,7 +918,7 @@ impl Shell {
         let ends: Vec<engine::KvWrites> = Vec::new();
         let rs_active = false;
         // Per fire lane, the rows inside it whose state lands in a slot of its
-        // own and then those slots (`kernels_metal::ssm::Snapshots`).
+        // own and then those slots (`crate::kernels_metal::ssm::Snapshots`).
         let snap_bands: Vec<Vec<i32>> = Vec::new();
         let snap_slots = 0u32;
         let request_of_token: Vec<i32> = Vec::with_capacity(rows as usize);
@@ -1493,7 +1493,7 @@ impl Shell {
                 .plane_offsets()
                 .iter()
                 .zip(&layout.planes)
-                .map(|(&offset, plane)| kernels_metal::runtime::beam::PagePlane {
+                .map(|(&offset, plane)| crate::kernels_metal::runtime::beam::PagePlane {
                     offset,
                     cell: plane.row_bytes,
                 })
@@ -1863,7 +1863,7 @@ impl Shell {
             nan_flags: match self.nan_flags.as_ref() {
                 Some(plane) => {
                     let words = self.trace.values.len() as u32 + 1;
-                    Some(kernels_metal::Tensor::new(
+                    Some(crate::kernels_metal::Tensor::new(
                         self.handles.bind(plane, 0, u64::from(words) * 4)?,
                         words,
                         1,
@@ -2221,10 +2221,10 @@ impl Shell {
         if !casts.is_empty() {
             let sink = Sink::new(&self.device, frame, &self.pipelines, &self.handles);
             for (source, into, values) in casts {
-                kernels_metal::elemwise::pointwise::cast_f32_to_bf16(
+                crate::kernels_metal::elemwise::pointwise::cast_f32_to_bf16(
                     &sink,
-                    kernels_metal::Tensor::new(source, values, 1, Dtype::F32),
-                    kernels_metal::Tensor::new(into, values, 1, Dtype::Bf16),
+                    crate::kernels_metal::Tensor::new(source, values, 1, Dtype::F32),
+                    crate::kernels_metal::Tensor::new(into, values, 1, Dtype::Bf16),
                 )
                 .map_err(crate::error::kernel)?;
             }
@@ -2328,7 +2328,7 @@ impl Shell {
             frame.next_pass()?;
             {
                 let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
-                kernels_metal::runtime::beam::beam_step(
+                crate::kernels_metal::runtime::beam::beam_step(
                     &sink,
                     beam.groups,
                     beam.group_count,
@@ -2340,7 +2340,7 @@ impl Shell {
             frame.next_pass()?;
             {
                 let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
-                kernels_metal::runtime::beam::beam_copy_pages(
+                crate::kernels_metal::runtime::beam::beam_copy_pages(
                     &sink,
                     beam.copies,
                     beam.planes,
@@ -2355,7 +2355,7 @@ impl Shell {
                 #[cfg(target_vendor = "apple")]
                 frame.next_pass()?;
                 let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
-                kernels_metal::runtime::beam::copy_rs_rows(
+                crate::kernels_metal::runtime::beam::copy_rs_rows(
                     &sink,
                     beam.rs_copies,
                     beam.planes,
@@ -3053,7 +3053,7 @@ impl Shell {
         // This lane's index: its seat was pushed above.
         let at_lane = seats.len() as i32 - 1;
         {
-            const MAX: usize = kernels_metal::ssm::RS_SNAPSHOTS as usize;
+            const MAX: usize = crate::kernels_metal::ssm::RS_SNAPSHOTS as usize;
             let snaps = seated.rs_snapshots;
             if snaps.len() > MAX
                 || (!snaps.is_empty() && row.rows as usize != lane.tokens.len())

@@ -35,8 +35,8 @@
 use crate::common::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, mask_words};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::attn::{self, DecodePlan, PrefillPlan};
-use kernels_metal::{KvPool, RaggedTensor, Tensor};
+use engine_metal::kernels_metal::attn::{self, DecodePlan, PrefillPlan};
+use engine_metal::kernels_metal::{KvPool, RaggedTensor, Tensor};
 use poem_ir::Dtype;
 
 const KV_HEADS: usize = 2;

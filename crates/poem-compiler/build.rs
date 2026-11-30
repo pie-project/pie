@@ -106,9 +106,11 @@ fn main() {
     }
 
     // 2. Evaluate all backend `kernels/<backend>/**/*.poem` manifests and collect
-    //    embedded kernel source assets (`.cu`, `.hip`, `.metal`, `.slang`, `.csl`).
+    //    only the kernel source assets referenced by `.poem` manifests (plus
+    //    `kernels/<backend>/include/` headers) so `poem-compiler` stays lean on
+    //    all targets including `wasm32`.
     let mut backend_specs: BTreeMap<&str, Vec<KernelSpec>> = BTreeMap::new();
-    let mut embedded_sources: Vec<(String, PathBuf)> = Vec::new();
+    let mut embedded_sources: BTreeMap<String, PathBuf> = BTreeMap::new();
     for &target in BACKENDS {
         let target_dir = kernels_dir.join(target);
         println!("cargo:rerun-if-changed={}", target_dir.display());
@@ -119,7 +121,6 @@ fn main() {
         let mut spec_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
 
         for path in all_files {
-            println!("cargo:rerun-if-changed={}", path.display());
             let rel = path
                 .strip_prefix(&kernels_dir)
                 .unwrap()
@@ -127,11 +128,47 @@ fn main() {
                 .replace('\\', "/");
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if ext == "poem" {
+                println!("cargo:rerun-if-changed={}", path.display());
                 let src = fs::read_to_string(&path)
                     .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                let parent_dir = path.parent().unwrap_or(&target_dir);
+                // Discover referenced source files (`source = "..."`) for embedding + impl_hash.
+                let mut ref_sources: Vec<(String, PathBuf)> = Vec::new();
+                for chunk in src.split("source = \"").skip(1) {
+                    if let Some(end) = chunk.find('"') {
+                        let sref = &chunk[..end];
+                        let candidate = if kernels_dir.join(sref).is_file() {
+                            Some(kernels_dir.join(sref))
+                        } else if parent_dir.join(sref).is_file() {
+                            Some(parent_dir.join(sref))
+                        } else {
+                            None
+                        };
+                        if let Some(abs_src) = candidate {
+                            let rel_src = abs_src
+                                .strip_prefix(&kernels_dir)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            println!("cargo:rerun-if-changed={}", abs_src.display());
+                            embedded_sources.entry(rel_src.clone()).or_insert_with(|| abs_src.clone());
+                            ref_sources.push((rel_src, abs_src));
+                        }
+                    }
+                }
+                ref_sources.sort();
+                ref_sources.dedup();
+                let mut src_hasher = blake3::Hasher::new();
+                src_hasher.update(src.as_bytes());
+                for (rel_src, abs_src) in &ref_sources {
+                    src_hasher.update(rel_src.as_bytes());
+                    src_hasher.update(&fs::read(abs_src).unwrap_or_default());
+                }
+                let manifest_digest = *src_hasher.finalize().as_bytes();
+
                 let evaluated = poem::star::pattern::eval_manifest_source(&rel, &src, &lib_refs)
                     .unwrap_or_else(|e| panic!("failed to evaluate {rel}: {e}"));
-                for s in evaluated {
+                for mut s in evaluated {
                     if s.symbol.starts_with("fused.") {
                         assert!(
                             seen_pats.contains(&(s.symbol.as_str(), s.form.as_str()))
@@ -141,6 +178,10 @@ fn main() {
                             s.form
                         );
                     }
+                    let mut h = blake3::Hasher::new();
+                    h.update(&s.impl_hash);
+                    h.update(&manifest_digest);
+                    s.impl_hash = *h.finalize().as_bytes();
                     let key = (s.symbol.clone(), s.form.clone());
                     if let Some(&idx) = spec_idx.get(&key) {
                         specs_for_target[idx] = s;
@@ -149,8 +190,9 @@ fn main() {
                         specs_for_target.push(s);
                     }
                 }
-            } else if SOURCE_EXTS.contains(&ext) {
-                embedded_sources.push((rel, path));
+            } else if rel.contains("/include/") && SOURCE_EXTS.contains(&ext) {
+                println!("cargo:rerun-if-changed={}", path.display());
+                embedded_sources.entry(rel).or_insert(path);
             }
         }
         backend_specs.insert(target, specs_for_target);

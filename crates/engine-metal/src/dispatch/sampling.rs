@@ -1,4 +1,4 @@
-use kernels_metal::sampling;
+use crate::kernels_metal::sampling;
 use poem_exec::{DispatchSampling, KernelError};
 use poem_ir::{Operands, Sampling};
 
@@ -11,7 +11,7 @@ impl DispatchSampling for Run<'_> {
 }
 
 impl Run<'_> {
-    fn sampling(&mut self, op: &Sampling) -> Result<(), kernels_metal::Error> {
+    fn sampling(&mut self, op: &Sampling) -> Result<(), crate::kernels_metal::Error> {
         match op {
             Sampling::TopK {
                 x,
@@ -56,7 +56,7 @@ impl Run<'_> {
                 *first,
                 self.tensor(*picks)?,
             ),
-            Sampling::MarkovWalk { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Sampling::MarkovWalk { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
         }
     }
 }

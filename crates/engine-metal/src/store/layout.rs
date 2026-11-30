@@ -5,13 +5,13 @@
 //!
 //! - [`LIST`]: a kv page, the recipe's list slot: `page_size` tokens of every
 //!   kv row, layer-major. A kernel reads row `r` of physical page `q` at
-//!   `q * slot_bytes + offset(r)` ([`kernels_metal::KvPool`]'s page stride
+//!   `q * slot_bytes + offset(r)` ([`crate::kernels_metal::KvPool`]'s page stride
 //!   and plane offset); a chunk is a whole number of list slots, so
 //!   `q = chunk * per_chunk + index`.
 //! - [`FIXED`]: one piece of a working set's record, `pieces` of them a
 //!   record: every state row (whole, or cut into equal pieces at one offset)
 //!   and the rs buffer's `[16, width]` rows. A state kernel finds a row
-//!   through its segment table ([`kernels_metal::StateMap`]) by the physical
+//!   through its segment table ([`crate::kernels_metal::StateMap`]) by the physical
 //!   ids of the pieces it lies in.
 //!
 //! A lane the runtime does not address by slot refs (a direct

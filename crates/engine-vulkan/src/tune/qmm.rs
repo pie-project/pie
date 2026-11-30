@@ -202,10 +202,10 @@ fn forcing(q: &Qmm) -> String {
     }
 }
 
-/// The kernel `kernels_slang::linear::qmm::ran` names for `q`.
+/// The kernel `engine_gpu::kernels_slang::linear::qmm::ran` names for `q`.
 #[cfg(feature = "vulkan")]
-fn kernel(q: &Qmm) -> kernels_slang::linear::qmm::Rung {
-    use kernels_slang::linear::qmm::Rung;
+fn kernel(q: &Qmm) -> engine_gpu::kernels_slang::linear::qmm::Rung {
+    use engine_gpu::kernels_slang::linear::qmm::Rung;
     match q {
         Qmm::Coopmat => Rung::Coopmat,
         Qmm::RegisterTiled { .. } => Rung::RegisterTiled,
@@ -385,7 +385,7 @@ pub(super) mod device {
     use std::cell::RefCell;
 
     use crate::tuning::Tuning;
-    use kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
+    use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
     use poem_ir::Dtype;
     use profile::{Decision as _, Profile, Source};
 
@@ -402,7 +402,7 @@ pub(super) mod device {
 
     impl Encode for Watch<'_> {
         fn fire(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-            if let Some(key) = kernels_slang::key(fire.entrypoint, fire.tier) {
+            if let Some(key) = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier) {
                 self.entries.borrow_mut().push(key);
             }
             self.inner.fire(fire, args)
@@ -617,7 +617,7 @@ pub(super) mod device {
                     done += 1;
                     let launch = |sink: &dyn Encode, tuning: &Tuning, copy: usize| {
                         let copy = copy % w.codes.len();
-                        let b = kernels_slang::Bank {
+                        let b = engine_gpu::kernels_slang::Bank {
                             codes: Tensor::new(w.codes[copy], n, k, dtype(bank.bits, bank.group)),
                             scales: Tensor::new(w.scales[copy], n, k / bank.group, Dtype::Bf16),
                             biases: Some(Tensor::new(
@@ -630,7 +630,7 @@ pub(super) mod device {
                             bits: bank.bits,
                         };
                         let ladder = crate::encode::qmm_ladder(tuning, m, n, k, b);
-                        kernels_slang::linear::qmm::matmul(
+                        engine_gpu::kernels_slang::linear::qmm::matmul(
                             sink,
                             &ladder,
                             Tensor::new(ha, m, k, Dtype::Bf16),
@@ -656,7 +656,7 @@ pub(super) mod device {
                             .entries
                             .borrow()
                             .iter()
-                            .find_map(|e| kernels_slang::linear::qmm::ran(e));
+                            .find_map(|e| engine_gpu::kernels_slang::linear::qmm::ran(e));
                         drop(watch);
                         drop(sink);
                         frame.commit().map_err(|e| e.to_string())?;

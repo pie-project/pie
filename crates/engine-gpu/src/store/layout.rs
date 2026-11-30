@@ -7,12 +7,12 @@
 //! - [`LIST`]: a kv page, the recipe's list slot: `page_size` tokens of every
 //!   unwindowed kv row, layer-major.
 //!   A kernel reads row `r` of physical page `q` at `q * slot_bytes +
-//!   offset(r)` of the pool's virtual space ([`kernels_slang::KvPool`]'s page
+//!   offset(r)` of the pool's virtual space ([`crate::kernels_slang::KvPool`]'s page
 //!   stride and origin); a chunk is a whole number of list slots, so `q =
 //!   chunk * per_chunk + index`.
 //! - [`FIXED`]: one piece of a working set's record, `pieces` of them a
 //!   record: every state row at its offset. A state kernel finds a lane's
-//!   row at `unit * gcd(chunk, slot) + offset` ([`kernels_slang::ssm::StatePool`]).
+//!   row at `unit * gcd(chunk, slot) + offset` ([`crate::kernels_slang::ssm::StatePool`]).
 //! - [`RS`]: the rs list (CONTRACT-BC 18, 20): `rs_tokens` unfolded rows of
 //!   every recurrent layer's rs planes a slot.
 //! - [`WINDOW`]: the window buffer (CONTRACT-BC 19, 21): a kv page's

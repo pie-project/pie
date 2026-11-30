@@ -49,7 +49,7 @@ pub struct Weighed {
 /// One rung offered: a fire of `tokens`, the chunks its span takes, the
 /// dispatches a recording of it issues, and the rows its matmuls compute
 /// (`tokens` padded to the tile Metal's dense kernel takes at that width,
-/// [`kernels_metal::linear::gemm::rows_computed`]).
+/// [`crate::kernels_metal::linear::gemm::rows_computed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub tokens: u32,

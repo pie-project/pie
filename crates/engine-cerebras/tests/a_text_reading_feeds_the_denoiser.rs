@@ -440,7 +440,7 @@ fn flux_2_minis_vae_decode_answers_diffusers() {
     let landed = engine_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
     let mut f = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as kernels_cerebras::compile::tiles::Params>::get(
+            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));

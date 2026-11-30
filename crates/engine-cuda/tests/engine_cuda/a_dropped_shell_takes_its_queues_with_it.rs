@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
 use engine_cuda::{Boot, Graphs, Shell};
-use kernels_rocm::hip::kfd;
+use engine_cuda::kernels_cuda::hip::kfd;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
 

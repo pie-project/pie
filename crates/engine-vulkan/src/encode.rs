@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 use engine_gpu::{Handles, NIL};
-use kernels_slang::{ArgValue, Encode, Error, Fire, Target};
+use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
 
 use crate::device::ctx::Frame;
 use crate::device::{Api, Context, Pipelines};
@@ -284,7 +284,7 @@ impl Encode for Sink<'_> {
         self.frame.fixed_rows()
     }
 
-    fn comm(&self, op: &'static str) -> Result<kernels_slang::Comm, Error> {
+    fn comm(&self, op: &'static str) -> Result<engine_gpu::kernels_slang::Comm, Error> {
         let comm = self.comm.ok_or(Error::Unsupported { op })?;
 
         let band = self
@@ -298,7 +298,7 @@ impl Encode for Sink<'_> {
             op,
             detail: fault.to_string(),
         })?;
-        Ok(kernels_slang::Comm {
+        Ok(engine_gpu::kernels_slang::Comm {
             rank: comm.rank(),
             world: comm.world(),
             band,
@@ -323,7 +323,7 @@ impl Sink<'_> {
     fn fire_inner(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
         use ash::vk;
 
-        let key = kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+        let key = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
             Sink::backend(
                 fire,
                 format!("not instantiated at the {} tier", fire.tier.name()),
@@ -942,8 +942,8 @@ pub(crate) fn qmm_ladder(
     rows: u32,
     columns: u32,
     contraction: u32,
-    bank: kernels_slang::Bank,
-) -> Vec<kernels_slang::linear::qmm::Qmm> {
+    bank: engine_gpu::kernels_slang::Bank,
+) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
     let at = tuning.qmm_at(rows, columns, contraction, bank.bits, bank.group);
     tuning.qmm(&at).into_iter().map(qmm_rung).collect()
 }
@@ -955,8 +955,8 @@ pub(crate) fn qmm_rungs(
     capacity: u32,
     columns: u32,
     contraction: u32,
-    bank: kernels_slang::Bank,
-) -> Vec<kernels_slang::linear::qmm::Qmm> {
+    bank: engine_gpu::kernels_slang::Bank,
+) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
     let at = |rows| tuning.qmm_at(rows, columns, contraction, bank.bits, bank.group);
     tuning
         .qmm_between(&at(1), &at(capacity.max(1)))
@@ -965,9 +965,9 @@ pub(crate) fn qmm_rungs(
         .collect()
 }
 
-fn qmm_rung(rung: crate::tuning::Qmm) -> kernels_slang::linear::qmm::Qmm {
+fn qmm_rung(rung: crate::tuning::Qmm) -> engine_gpu::kernels_slang::linear::qmm::Qmm {
     use crate::tuning::Qmm;
-    use kernels_slang::linear::qmm::Qmm as Rung;
+    use engine_gpu::kernels_slang::linear::qmm::Qmm as Rung;
     match rung {
         Qmm::Coopmat => Rung::Coopmat,
         Qmm::RegisterTiled { bm, k16 } => Rung::RegisterTiled { bm, k16 },

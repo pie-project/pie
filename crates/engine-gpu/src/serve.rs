@@ -50,7 +50,7 @@ pub trait Serve: Backend {
     type Pipelines: Default;
 
     /// The kernel sink over one frame.
-    type Sink<'f>: kernels_slang::Encode
+    type Sink<'f>: crate::kernels_slang::Encode
     where
         Self: 'f;
 
@@ -106,7 +106,7 @@ pub trait Serve: Backend {
     const NAMES: bool = false;
 
     /// The target the backend's kernels are instantiated for.
-    const TARGET: kernels_slang::Target;
+    const TARGET: crate::kernels_slang::Target;
 
     /// Where the device's largest reservation (`Context::max_buffer`, the
     /// most one fire binds whole) is stated: the limits the backend reads.
@@ -132,10 +132,10 @@ pub trait Serve: Backend {
     fn time_kernels(
         device: &Self::Context,
         tuning: &Self::Tuning,
-        tier: kernels_slang::Tier,
+        tier: crate::kernels_slang::Tier,
         max_submit: Option<std::time::Duration>,
         launch: f64,
-        kernels: &[kernels_slang::linear::gemm::Tactic],
+        kernels: &[crate::kernels_slang::linear::gemm::Tactic],
         pieces: &[u32],
         plane: (u32, u32),
         rows: u32,
@@ -148,7 +148,7 @@ pub trait Serve: Backend {
     fn time_for_bound(
         device: &Self::Context,
         tuning: &Self::Tuning,
-        tier: kernels_slang::Tier,
+        tier: crate::kernels_slang::Tier,
         max_submit: std::time::Duration,
         at: &crate::rates::ForBound,
     ) -> Result<crate::rates::BoundTimes>;
@@ -207,7 +207,7 @@ pub trait Serve: Backend {
     }
 
     /// The highest tier the device runs.
-    fn tier(device: &Self::Context) -> kernels_slang::Tier;
+    fn tier(device: &Self::Context) -> crate::kernels_slang::Tier;
 
     /// Holds the kernels the backend can name from `trace` before any
     /// fire to what `device` binds, before the load reserves anything: one
@@ -218,7 +218,7 @@ pub trait Serve: Backend {
     fn admit(
         _device: &Self::Context,
         _tuning: &mut Self::Tuning,
-        _tier: kernels_slang::Tier,
+        _tier: crate::kernels_slang::Tier,
         _trace: &Trace,
     ) -> Result<()> {
         Ok(())
@@ -631,7 +631,7 @@ pub enum CheckRungs {
 struct Fitted<B: Serve> {
     device: B::Context,
     tuning: B::Tuning,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     budgets: Budgets,
     profile: DeviceProfile,
     /// Every pipeline a fire of the load asks for, built.
@@ -747,7 +747,7 @@ pub struct Settled {
     /// Whether the check replaced the range's kernel.
     pub replaced: bool,
     /// The kernel it took over the range where it replaced it.
-    pub kernel: Option<kernels_slang::linear::gemm::Tactic>,
+    pub kernel: Option<crate::kernels_slang::linear::gemm::Tactic>,
     /// Whether the kernel taken (kept or replacing) ran apart from every
     /// other option: what a later load takes again without firing.
     pub decided: bool,
@@ -761,31 +761,31 @@ pub struct Settled {
 pub const SETTLE_METHOD: u32 = 1;
 
 /// `tier` as the number a stored settle names it by.
-fn tier_number(tier: kernels_slang::Tier) -> u32 {
+fn tier_number(tier: crate::kernels_slang::Tier) -> u32 {
     match tier {
-        kernels_slang::Tier::Baseline => 0,
-        kernels_slang::Tier::Subgroup => 1,
-        kernels_slang::Tier::Fp16 => 2,
-        kernels_slang::Tier::Coopmat => 3,
+        crate::kernels_slang::Tier::Baseline => 0,
+        crate::kernels_slang::Tier::Subgroup => 1,
+        crate::kernels_slang::Tier::Fp16 => 2,
+        crate::kernels_slang::Tier::Coopmat => 3,
     }
 }
 
 /// The tier a stored settle's number names ([`tier_number`]).
-fn tier_of(number: u32) -> kernels_slang::Tier {
+fn tier_of(number: u32) -> crate::kernels_slang::Tier {
     match number {
-        1 => kernels_slang::Tier::Subgroup,
-        2 => kernels_slang::Tier::Fp16,
-        3 => kernels_slang::Tier::Coopmat,
-        _ => kernels_slang::Tier::Baseline,
+        1 => crate::kernels_slang::Tier::Subgroup,
+        2 => crate::kernels_slang::Tier::Fp16,
+        3 => crate::kernels_slang::Tier::Coopmat,
+        _ => crate::kernels_slang::Tier::Baseline,
     }
 }
 
 /// A row of a stored settle (`profile::curves::DenseSettled::ranges`) as the
 /// kernel it takes over its range where it replaced the curves' one.
-fn row_tactic(row: [u32; 6]) -> Option<kernels_slang::linear::gemm::Tactic> {
+fn row_tactic(row: [u32; 6]) -> Option<crate::kernels_slang::linear::gemm::Tactic> {
     let [_, _, replaced, vector, wide, tier] = row;
     (replaced == ROW_REPLACED || replaced == ROW_KEPT).then(|| {
-        kernels_slang::linear::gemm::Tactic {
+        crate::kernels_slang::linear::gemm::Tactic {
             tier: tier_of(tier),
             vector,
             wide: wide != 0,
@@ -803,7 +803,7 @@ fn row_tactic(row: [u32; 6]) -> Option<kernels_slang::linear::gemm::Tactic> {
 fn cover_tuning(
     decisions: &str,
     dense: &crate::dense::Dense,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     cores: u32,
     resident: Option<u32>,
 ) -> u32 {
@@ -855,8 +855,8 @@ fn nearest<'a>(
 fn layered(
     left: &std::collections::VecDeque<(u32, u32)>,
     layers: &[&[[u32; 6]]],
-    built: impl Fn(kernels_slang::linear::gemm::Tactic) -> bool,
-) -> Vec<((u32, u32), kernels_slang::linear::gemm::Tactic, usize)> {
+    built: impl Fn(crate::kernels_slang::linear::gemm::Tactic) -> bool,
+) -> Vec<((u32, u32), crate::kernels_slang::linear::gemm::Tactic, usize)> {
     left.iter()
         .filter_map(|&range| {
             let (from, row) = layers.iter().enumerate().find_map(|(at, rows)| {
@@ -882,7 +882,7 @@ const ROW_KEPT: u32 = 2;
 /// The row of a range `bottom..=top` that kept `standing`'s kernel: named
 /// where every plane takes one kernel over the range, else unnamed.
 fn kept_row(standing: &crate::dense::Dense, bottom: u32, top: u32) -> [u32; 6] {
-    let mut kernels: Vec<kernels_slang::linear::gemm::Tactic> = Vec::new();
+    let mut kernels: Vec<crate::kernels_slang::linear::gemm::Tactic> = Vec::new();
     for t in (bottom..=top).flat_map(|r| standing.tactics_at(r)) {
         if !kernels.contains(&t) {
             kernels.push(t);
@@ -959,7 +959,7 @@ struct Trial {
     bottom: u32,
     top: u32,
     options: Vec<crate::dense::Dense>,
-    taking: Vec<Option<kernels_slang::linear::gemm::Tactic>>,
+    taking: Vec<Option<crate::kernels_slang::linear::gemm::Tactic>>,
     estimates: Vec<f64>,
     samples: Vec<Vec<f64>>,
     fire_lanes: u32,
@@ -1284,7 +1284,7 @@ pub struct Shell<B: Serve> {
     pub device: B::Context,
 
     /// The highest tier the device runs.
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
 
     /// The dense matmul's tactic at each rung ([`crate::dense`]).
     dense: crate::dense::Dense,
@@ -1504,7 +1504,7 @@ pub struct Shell<B: Serve> {
     corrected: poem_ir::ClassSet,
 
     /// The classes whose decode steps carry a lane's buffered rows in their
-    /// own kernels (`dispatch::ssm`, `kernels_slang::ssm::Carry`): every
+    /// own kernels (`dispatch::ssm`, `crate::kernels_slang::ssm::Carry`): every
     /// recurrence their windows run is a gated delta's decode step or a
     /// conv's. A lane of one replays no row through the extended run; a
     /// class running a decode step with no carried form (KDA's, the n-gram
@@ -2149,7 +2149,7 @@ impl<B: Serve> Shell<B> {
         let row_tile: engine::roofline::RowTile = {
             let dense = std::sync::Arc::clone(&dense);
             std::sync::Arc::new(move |m, n, k| {
-                kernels_slang::linear::gemm::tile_for(B::TARGET, dense.at(m, n, k), n, k).row_tile()
+                crate::kernels_slang::linear::gemm::tile_for(B::TARGET, dense.at(m, n, k), n, k).row_tile()
             })
         };
         let mut chosen: Option<engine::load::TopRung> = None;
@@ -2460,7 +2460,7 @@ impl<B: Serve> Shell<B> {
                         .tactics_at(rows)
                         .into_iter()
                         .map(|tactic| {
-                            kernels_slang::linear::gemm::padded_rows(
+                            crate::kernels_slang::linear::gemm::padded_rows(
                                 B::TARGET,
                                 tactic,
                                 rows,
@@ -3062,7 +3062,7 @@ impl<B: Serve> Shell<B> {
                 .map_or(1, |rung| rung.tokens)
                 .min(boot.budget.max_lanes)
                 .max(1);
-            let entry = u64::from(kernels_slang::ssm::RS_SNAPSHOTS) * (1 + u64::from(rows.pieces));
+            let entry = u64::from(crate::kernels_slang::ssm::RS_SNAPSHOTS) * (1 + u64::from(rows.pieces));
             let bytes = u64::from(lanes) * entry * 4;
             tracing::info!(
                 lanes,
@@ -3707,12 +3707,12 @@ impl<B: Serve> Shell<B> {
         standing: &crate::dense::Dense,
         bottom: u32,
         top: u32,
-    ) -> Vec<kernels_slang::linear::gemm::Tactic> {
+    ) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
         use crate::backend::Tactics as _;
-        use kernels_slang::linear::gemm::Tactic;
+        use crate::kernels_slang::linear::gemm::Tactic;
         let base = self.tuning.gemm(self.tier, top);
         let paths = crate::dense::tiled_kernels(B::TARGET, base);
-        let weighed = kernels_slang::linear::gemm::VECTOR_ROWS
+        let weighed = crate::kernels_slang::linear::gemm::VECTOR_ROWS
             .iter()
             .map(|&vector| Tactic { vector, ..base })
             .chain(paths.iter().copied());
@@ -3818,10 +3818,10 @@ impl<B: Serve> Shell<B> {
     /// Whether `tactic` has an entry at every dense plane of this load: a
     /// pick the load may serve. One not built yet is built by the load's
     /// second bind walk, before ready (`Gpu::load`, `walk_binds`).
-    fn tactic_built(&self, tactic: kernels_slang::linear::gemm::Tactic) -> bool {
+    fn tactic_built(&self, tactic: crate::kernels_slang::linear::gemm::Tactic) -> bool {
         self.dense_planes
             .iter()
-            .all(|&(n, k, ..)| kernels_slang::linear::gemm::entry(B::TARGET, tactic, n, k).is_ok())
+            .all(|&(n, k, ..)| crate::kernels_slang::linear::gemm::entry(B::TARGET, tactic, n, k).is_ok())
     }
 
     /// The dense matmul's tactic at each rung.
@@ -4102,7 +4102,7 @@ impl<B: Serve> Shell<B> {
     ) -> Result<Opened> {
         let candidates = self.range_kernels(standing, bottom, top);
         let mut options = vec![standing.clone()];
-        let mut taking: Vec<Option<kernels_slang::linear::gemm::Tactic>> = vec![None];
+        let mut taking: Vec<Option<crate::kernels_slang::linear::gemm::Tactic>> = vec![None];
         for &t in &candidates {
             let option = standing.with_rows(bottom, top, t);
             if !options.contains(&option) {
@@ -4502,7 +4502,7 @@ impl<B: Serve> Shell<B> {
     fn close_trial(
         &mut self,
         trial: Trial,
-    ) -> ([u32; 6], Option<kernels_slang::linear::gemm::Tactic>) {
+    ) -> ([u32; 6], Option<crate::kernels_slang::linear::gemm::Tactic>) {
         let Trial {
             bottom,
             top,
@@ -4657,7 +4657,7 @@ impl<B: Serve> Shell<B> {
     /// The dense kernel each plane takes at `rows`, as the load serves it
     /// (after the settle, stored, committed or weighed now).
     #[must_use]
-    pub fn dense_tactics_at(&self, rows: u32) -> Vec<kernels_slang::linear::gemm::Tactic> {
+    pub fn dense_tactics_at(&self, rows: u32) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
         self.dense.tactics_at(rows)
     }
 
@@ -4667,7 +4667,7 @@ impl<B: Serve> Shell<B> {
         self.dense_planes
             .iter()
             .map(|&(n, k, ..)| {
-                kernels_slang::linear::gemm::entry(B::TARGET, self.dense.at(rows, n, k), n, k)
+                crate::kernels_slang::linear::gemm::entry(B::TARGET, self.dense.at(rows, n, k), n, k)
                     .map(|fire| fire.entrypoint)
                     .map_err(|why| Fault::Device {
                         call: "dense entry",
@@ -4719,7 +4719,7 @@ impl<B: Serve> Shell<B> {
     pub fn settled_row(
         bottom: u32,
         top: u32,
-        tactic: kernels_slang::linear::gemm::Tactic,
+        tactic: crate::kernels_slang::linear::gemm::Tactic,
     ) -> [u32; 6] {
         [
             bottom,
@@ -5432,7 +5432,7 @@ impl<B: Serve> Shell<B> {
     /// matmul's cost steps there anyway). Ascending.
     #[must_use]
     pub fn decode_buckets(&self) -> Vec<usize> {
-        let tile = *kernels_slang::linear::gemm::VECTOR_ROWS
+        let tile = *crate::kernels_slang::linear::gemm::VECTOR_ROWS
             .last()
             .expect("the vector GEMM states its row tiles") as usize;
         let cap = (self.budgets.tokens.max_lanes.max(1) as usize).max(1);
@@ -6279,16 +6279,16 @@ impl<B: Serve> Shell<B> {
                 have: u64::from(u32::MAX),
             })?;
             let whole = self.handles.bind(store, 0, store.bytes())?;
-            let into = kernels_slang::Tensor::new(whole, 1, elements, Dtype::Bf16);
+            let into = crate::kernels_slang::Tensor::new(whole, 1, elements, Dtype::Bf16);
             for copy in casts {
                 let values = u32::try_from(copy.bytes / 2).unwrap_or(u32::MAX);
                 let source =
                     self.handles
                         .bind(&copy.cell.buffer, copy.cell.at, u64::from(values) * 4)?;
                 let at = u32::try_from(copy.at / 2).unwrap_or(u32::MAX);
-                kernels_slang::runtime::port::cast(
+                crate::kernels_slang::runtime::port::cast(
                     &sink,
-                    kernels_slang::Tensor::new(source, 1, values, Dtype::F32),
+                    crate::kernels_slang::Tensor::new(source, 1, values, Dtype::F32),
                     into,
                     at,
                 )
@@ -6494,10 +6494,10 @@ impl<B: Serve> Shell<B> {
             })?;
             let sink = B::sink(&self.device, frame, &self.pipelines, &self.handles);
             let whole = self.handles.bind(store, 0, store.bytes())?;
-            kernels_slang::runtime::beam::copy_rs_rows(
+            crate::kernels_slang::runtime::beam::copy_rs_rows(
                 &sink,
-                kernels_slang::runtime::beam::Records {
-                    store: kernels_slang::Tensor::new(
+                crate::kernels_slang::runtime::beam::Records {
+                    store: crate::kernels_slang::Tensor::new(
                         whole,
                         1,
                         u32::try_from(store.bytes() / 4).unwrap_or(u32::MAX),
@@ -6537,16 +6537,16 @@ impl<B: Serve> Shell<B> {
         let whole = self.handles.bind(store, 0, store.bytes())?;
         let words = u32::try_from(store.bytes() / 4).unwrap_or(u32::MAX);
         let pool = self.pools.segments(&self.handles)?;
-        let records = |runs: u32, count: u32| kernels_slang::runtime::beam::Records {
-            store: kernels_slang::Tensor::new(whole, 1, words, Dtype::U32),
+        let records = |runs: u32, count: u32| crate::kernels_slang::runtime::beam::Records {
+            store: crate::kernels_slang::Tensor::new(whole, 1, words, Dtype::U32),
             pool,
             runs,
             count,
             planes: room.planes.0,
         };
-        kernels_slang::runtime::beam::step(&sink, records(room.steps.0, steps))
+        crate::kernels_slang::runtime::beam::step(&sink, records(room.steps.0, steps))
             .map_err(crate::error::kernel)?;
-        kernels_slang::runtime::beam::copy_pages(
+        crate::kernels_slang::runtime::beam::copy_pages(
             &sink,
             records(room.copies.0, copies),
             planes,
@@ -6887,7 +6887,7 @@ impl<B: Serve> Shell<B> {
         &self.pipelines
     }
 
-    pub fn tier(&self) -> kernels_slang::Tier {
+    pub fn tier(&self) -> crate::kernels_slang::Tier {
         self.tier
     }
 
@@ -7388,7 +7388,7 @@ impl<B: Serve> Shell<B> {
         }
 
         let mut beginning: Vec<Vec<u32>> = Vec::new();
-        // Each lane's snapshot entry (`kernels_slang::ssm::Snapshots`): its
+        // Each lane's snapshot entry (`crate::kernels_slang::ssm::Snapshots`): its
         // rows, then each snapshot's record as units.
         let mut snap_entries: Vec<Vec<i32>> = Vec::with_capacity(lanes.len());
         let mut snap_units = 0u32;
@@ -7752,7 +7752,7 @@ impl<B: Serve> Shell<B> {
 
             slot_ids.extend_from_slice(&state);
             {
-                const MAX: usize = kernels_slang::ssm::RS_SNAPSHOTS as usize;
+                const MAX: usize = crate::kernels_slang::ssm::RS_SNAPSHOTS as usize;
                 let snaps = seated.rs_snapshots;
                 if snaps.len() > MAX
                     || (!snaps.is_empty() && row.rows as usize != lane.tokens.len())
@@ -8617,7 +8617,7 @@ impl<B: Serve> Shell<B> {
             // Bound whole, as laid: every fire's table binds the one view.
             let whole = held.bytes();
             let handle = self.handles.bind(held, 0, whole)?;
-            Some(kernels_slang::Tensor::new(
+            Some(crate::kernels_slang::Tensor::new(
                 handle,
                 u32::try_from(whole / 4).unwrap_or(u32::MAX),
                 1,
@@ -9871,7 +9871,7 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
     }
 }
 
-/// A buffering fire's staged rs table (`kernels_slang::ssm::Carry`): each
+/// A buffering fire's staged rs table (`crate::kernels_slang::ssm::Carry`): each
 /// lane's header (where its own rows land in its buffer, or -1; the rows it
 /// carries; where its carried tokens and its pages start; its commit
 /// length), then each lane's carried tokens and its buffer pages (units of
@@ -9881,7 +9881,7 @@ fn carry_table(
     page_tokens: u32,
     beam: &[bool],
 ) -> Result<Vec<i32>> {
-    let header = kernels_slang::ssm::CARRY_HEADER as usize;
+    let header = crate::kernels_slang::ssm::CARRY_HEADER as usize;
     let mut table = vec![0i32; plans.len() * header];
     let int = |n: u64| {
         i32::try_from(n).map_err(|_| Fault::Ceiling {
@@ -9964,24 +9964,24 @@ pub const RESOLVE_INTS: usize = 6;
 /// whether it names, and nothing else of the backend's sink.
 struct Encoded<S>(S);
 
-impl<S: kernels_slang::Encode> kernels_slang::Encode for Encoded<S> {
+impl<S: crate::kernels_slang::Encode> crate::kernels_slang::Encode for Encoded<S> {
     fn fire(
         &self,
-        fire: kernels_slang::Fire,
-        args: &[kernels_slang::ArgValue],
-    ) -> std::result::Result<(), kernels_slang::Error> {
+        fire: crate::kernels_slang::Fire,
+        args: &[crate::kernels_slang::ArgValue],
+    ) -> std::result::Result<(), crate::kernels_slang::Error> {
         self.0.fire(fire, args)
     }
 
-    fn absent(&self) -> std::result::Result<kernels_slang::ArgValue, kernels_slang::Error> {
+    fn absent(&self) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
         self.0.absent()
     }
 
-    fn target(&self) -> kernels_slang::Target {
+    fn target(&self) -> crate::kernels_slang::Target {
         self.0.target()
     }
 
-    fn naming(&self) -> Option<&dyn kernels_slang::Naming> {
+    fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         self.0.naming()
     }
 
@@ -10877,7 +10877,7 @@ impl<B: Serve> Shell<B> {
                  commands do not yet read it as data); float fires too"
             );
         }
-        let tile = *kernels_slang::linear::gemm::VECTOR_ROWS
+        let tile = *crate::kernels_slang::linear::gemm::VECTOR_ROWS
             .last()
             .expect("the vector GEMM states its row tiles");
         let top = (self.span.rungs().iter())
@@ -11853,7 +11853,7 @@ impl<B: Serve> Shell<Named<B>> {
     /// the dispatches of a fire change with its rows (the suite holds every
     /// rung to this one's), but a prefill under a work budget, which counts
     /// at the most rows a fire of the load brings, as the naming sink states
-    /// them ([`kernels_slang::Naming::most_rows`]). A mix runs at three
+    /// them ([`crate::kernels_slang::Naming::most_rows`]). A mix runs at three
     /// lanes of a row or more each. A fire makes at
     /// most what the rung's fires made outside their regions and of each
     /// region, a region the walk launches a run at a time counted at every
@@ -12040,7 +12040,7 @@ impl<B: Serve> Shell<Named<B>> {
         // A fire's beam groups run their step and copies ahead of its
         // forward, outside its walk (`Shell::feed`): every load serves
         // them, so it names their kernels with its own.
-        for fire in kernels_slang::runtime::beam::kernels() {
+        for fire in crate::kernels_slang::runtime::beam::kernels() {
             self.pipelines.0.name(fire).map_err(crate::error::kernel)?;
         }
         Ok(Asks {
@@ -12203,7 +12203,7 @@ mod tests {
 #[cfg(test)]
 mod settle_row_tests {
     use super::{ROW_KEPT, ROW_KEPT_UNNAMED, ROW_REPLACED, kept_row, layered, nearest, row_tactic};
-    use kernels_slang::linear::gemm::Tactic;
+    use crate::kernels_slang::linear::gemm::Tactic;
 
     /// A load whose stored settle decided one range serves a committed one's
     /// picks at the ranges it did not: each range by the nearest settle that
@@ -12304,7 +12304,7 @@ mod settle_row_tests {
     #[test]
     fn a_kept_row_names_its_kernel_and_an_unnamed_one_serves_the_curves() {
         let gemv = Tactic {
-            tier: kernels_slang::Tier::Baseline,
+            tier: crate::kernels_slang::Tier::Baseline,
             vector: 8,
             wide: false,
         };
@@ -12320,7 +12320,7 @@ mod settle_row_tests {
         assert_eq!(
             row_tactic([5, 8, ROW_REPLACED, 4, 1, 0]),
             Some(Tactic {
-                tier: kernels_slang::Tier::Baseline,
+                tier: crate::kernels_slang::Tier::Baseline,
                 vector: 4,
                 wide: true
             })

@@ -15,7 +15,6 @@ path = "src/lib.rs"
 [dependencies]
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-kernels-slang = { path = "../kernels-slang" }
 engine = { path = "../engine" }
 engine-gpu = { path = "../engine-gpu" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
@@ -76,8 +75,8 @@ wgpu = [
     "dep:naga",
     "dep:ash",
     "dep:windows",
-    "kernels-slang/wgsl",
-    "kernels-slang/probe",
+    "engine-gpu/wgsl",
+    "engine-gpu/probe",
 ]
 
 [lints]

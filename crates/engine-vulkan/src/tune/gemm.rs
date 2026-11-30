@@ -245,7 +245,7 @@ pub use device::measure;
 #[cfg(feature = "vulkan")]
 mod device {
     use engine_gpu::backend::Tactics as _;
-    use kernels_slang::Tensor;
+    use engine_gpu::kernels_slang::Tensor;
     use poem_ir::Dtype;
     use profile::{Profile, Source};
 
@@ -326,14 +326,14 @@ mod device {
                 .bind(&out_b, 0, out_b.bytes())
                 .map_err(|e| e.to_string())?;
             for &m in &grid.rows {
-                let launch = |sink: &dyn kernels_slang::Encode, t: &Tuning, copy: usize| {
-                    kernels_slang::linear::gemm::matmul(
+                let launch = |sink: &dyn engine_gpu::kernels_slang::Encode, t: &Tuning, copy: usize| {
+                    engine_gpu::kernels_slang::linear::gemm::matmul(
                         sink,
-                        t.gemm(kernels_slang::Tier::Baseline, m),
+                        t.gemm(engine_gpu::kernels_slang::Tier::Baseline, m),
                         Tensor::new(ha, m, k, Dtype::Bf16),
                         Tensor::new(hw[copy % hw.len()], n, k, Dtype::Bf16),
                         Tensor::new(ho, m, n, Dtype::Bf16),
-                        kernels_slang::ssm::RowSpan::whole(Tensor::new(ha, m, k, Dtype::Bf16)),
+                        engine_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(ha, m, k, Dtype::Bf16)),
                     )
                 };
                 let mut live = Vec::new();

@@ -354,7 +354,7 @@ fn a_bank_past_the_cache_is_where_grouping_pays() {
 /// it: the consumer Blackwells (12.x, the RTX Spark's sm_121) have no TMEM.
 #[cfg(not(feature = "rocm"))]
 fn tcgen05() -> bool {
-    kernels_cuda::linear::gemm_sm100::supported()
+    engine_cuda::kernels_cuda::linear::gemm_sm100::supported()
 }
 
 #[cfg(feature = "rocm")]

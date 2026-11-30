@@ -3,8 +3,8 @@
 //! base table, frozen.
 
 use engine_metal::chip::{self, AneMlp, AneProjections, WeightsLayout};
-use kernels_metal::Tuning;
-use kernels_metal::tuning::{GdnScan, Qmm, QmmAt, fill};
+use engine_metal::kernels_metal::Tuning;
+use engine_metal::kernels_metal::tuning::{GdnScan, Qmm, QmmAt, fill};
 use profile::Source;
 
 /// `(fp16 tiled from rows, crossover_tg, qmm_mpp, sdpa_mpp, gdn scan)`.

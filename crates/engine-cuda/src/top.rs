@@ -45,7 +45,7 @@ pub struct Candidate {
 /// The rungs `candidates` offer as the ruling weighs them over `live`
 /// bytes: a lane a token up to `max_lanes`, a row attending its fire's
 /// tokens, a matmul's rows as `computed` states them (the tile the dense
-/// product takes at that width: `kernels_cuda::linear::gemm::rows_computed`),
+/// product takes at that width: `crate::kernels_cuda::linear::gemm::rows_computed`),
 /// infeasible where the plan does not compile or the span leaves no room
 /// beside it.
 #[must_use]
@@ -109,7 +109,7 @@ pub fn stated(rungs: &[RungFacts], stated: u32) -> Result<u32> {
 }
 
 /// The rows of the tile each dense bf16 product of `m x n x k` computes
-/// under `chip`, as `kernels_cuda::linear::gemm` selects its kernel: few
+/// under `chip`, as `crate::kernels_cuda::linear::gemm` selects its kernel: few
 /// rows a streaming skeleton covers (up to the rows skeleton's 16) stream
 /// the weight once a row and pad nothing; past them the tile of cuBLASLt's
 /// first heuristic algorithm at the shape (on ROCm, and where cuBLASLt names
@@ -118,15 +118,15 @@ pub fn stated(rungs: &[RungFacts], stated: u32) -> Result<u32> {
 pub fn row_tile(chip: &profile::Profile) -> engine::roofline::RowTile {
     #[cfg(feature = "cuda")]
     {
-        let tuning = kernels_cuda::tuning::Tuning::of(chip);
+        let tuning = crate::kernels_cuda::tuning::Tuning::of(chip);
         std::sync::Arc::new(move |m, n, k| {
-            if m <= kernels_cuda::linear::skeleton::ROWS_M {
+            if m <= crate::kernels_cuda::linear::skeleton::ROWS_M {
                 1
-            } else if kernels_cuda::linear::gemm::skinny_rows(&tuning, m, n, k).is_some() {
+            } else if crate::kernels_cuda::linear::gemm::skinny_rows(&tuning, m, n, k).is_some() {
                 // the skinny skeleton runs it, in mma.sync's 16-row tiles
                 16
             } else {
-                kernels_cuda::linear::gemm::tile_rows(&tuning, m, n, k).unwrap_or(1)
+                crate::kernels_cuda::linear::gemm::tile_rows(&tuning, m, n, k).unwrap_or(1)
             }
         })
     }
@@ -155,9 +155,9 @@ pub fn shape(
 > {
     let tile = row_tile(chip);
     #[cfg(feature = "cuda")]
-    let tuning = kernels_cuda::tuning::Tuning::of(chip);
+    let tuning = crate::kernels_cuda::tuning::Tuning::of(chip);
     #[cfg(feature = "cuda")]
-    let cores = kernels_cuda::linear::gemm::multiprocessors().ok_or_else(|| {
+    let cores = crate::kernels_cuda::linear::gemm::multiprocessors().ok_or_else(|| {
         Fault::Card(
             "the device did not answer its multiprocessor count, which the few-rows kernel's \
              wave rule reads"
@@ -170,16 +170,16 @@ pub fn shape(
         {
             constants
                 .with_gemm_waves(std::sync::Arc::new(move |m, n, k| {
-                    kernels_cuda::linear::gemm::waves(&tuning, m, n, k)
+                    crate::kernels_cuda::linear::gemm::waves(&tuning, m, n, k)
                 }))
                 .with_few_rows(
-                    std::sync::Arc::new(kernels_cuda::linear::gemm::few_rows_grid),
+                    std::sync::Arc::new(crate::kernels_cuda::linear::gemm::few_rows_grid),
                     cores,
                 )
         }
         #[cfg(feature = "rocm")]
         {
-            Ok(constants.with_gemm_waves(std::sync::Arc::new(kernels_cuda::linear::gemm::waves)))
+            Ok(constants.with_gemm_waves(std::sync::Arc::new(crate::kernels_cuda::linear::gemm::waves)))
         }
         #[cfg(not(feature = "device"))]
         {

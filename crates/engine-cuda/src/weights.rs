@@ -15,8 +15,8 @@ use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
-use kernels_cuda::Tensor;
-use kernels_cuda::linear::affine::OffsetKind;
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::linear::affine::OffsetKind;
 use poem_ir::{Dtype, ParamSource, Trace};
 
 use crate::device::Buffer;
@@ -784,8 +784,8 @@ impl Weights {
                     let bytes = (n as usize).saturating_mul(k as usize).saturating_mul(2);
                     let plane = Buffer::zeroed(bytes)?;
                     // SAFETY: `stream` is the load's stream, live for the load.
-                    let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
-                    let tile = kernels_cuda::linear::dequant::decode_into(
+                    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
+                    let tile = crate::kernels_cuda::linear::dequant::decode_into(
                         &ctx,
                         "linear.matmul",
                         codes,
@@ -893,7 +893,7 @@ impl Weights {
                 .count()
         };
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
         let mut done = 0;
         for node in &trace.nodes {
             let Operation::Linear(Linear::MatmulGrouped {
@@ -927,9 +927,9 @@ impl Weights {
             {
                 continue;
             }
-            let atom_bytes = kernels_cuda::linear::gemm_sm100::atom_bytes(rows, k, 128);
+            let atom_bytes = crate::kernels_cuda::linear::gemm_sm100::atom_bytes(rows, k, 128);
             let staged = Buffer::zeroed(rows * k + atom_bytes)?;
-            kernels_cuda::linear::moe::quantize_fp8b128(
+            crate::kernels_cuda::linear::moe::quantize_fp8b128(
                 &ctx,
                 plane,
                 staged.ptr(),
@@ -990,7 +990,7 @@ impl Weights {
             _ => None,
         };
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
         let mut done = 0;
         let mut budget = crate::device::free_bytes().unwrap_or(0) / 8;
         for node in &trace.nodes {
@@ -1023,7 +1023,7 @@ impl Weights {
             let gran = k.div_ceil(atoms.width);
             if mixed
                 && (gran != 128
-                    || kernels_cuda::linear::gemm::cublas_lt_fp8::rows_share_blocks(
+                    || crate::kernels_cuda::linear::gemm::cublas_lt_fp8::rows_share_blocks(
                         "linear.fp8_shadow",
                         atoms.ptr,
                         n,
@@ -1040,7 +1040,7 @@ impl Weights {
             let buffer = Buffer::zeroed_on(stream, n as usize * k as usize * 2)?;
             // A plane the widen does not read (K not whole blocks) keeps no
             // copy: its rows stay on the W8A16 kernels.
-            if kernels_cuda::linear::w8a16::widen(
+            if crate::kernels_cuda::linear::w8a16::widen(
                 &ctx,
                 "linear.fp8_shadow",
                 codes.ptr,
@@ -1123,8 +1123,8 @@ impl Weights {
             {
                 continue;
             }
-            let mut from = vec![0u8; kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 128)];
-            let mut to = vec![0u8; kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 32)];
+            let mut from = vec![0u8; crate::kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 128)];
+            let mut to = vec![0u8; crate::kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 32)];
             // SAFETY: `from` and the plane's atoms are both `from.len()` bytes.
             crate::device::ctx::check("cudaMemcpyAsync", unsafe {
                 cudaMemcpyAsync(
@@ -1201,7 +1201,7 @@ impl Weights {
         stream: *mut core::ffi::c_void,
     ) -> Result<u32> {
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
         // Only banks whose selects quantize their rows to e4m3, in 1x128 blocks
         // (the copy's) or 1x32 (MXFP8, which the copy's selects read at 1x128).
         use poem_ir::{ActQuant, Def, Linear, Operation};
@@ -1261,10 +1261,10 @@ impl Weights {
                 (held.ptr(), held.ptr() + (r * kk / 2) as u64)
             });
             let to32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-            let atom_bytes = kernels_cuda::linear::gemm_sm100::atom_bytes(r, kk, 128);
+            let atom_bytes = crate::kernels_cuda::linear::gemm_sm100::atom_bytes(r, kk, 128);
             let buffer = Buffer::zeroed_on(stream, r * kk + atom_bytes)?;
             let wide = Buffer::zeroed_on(stream, r * kk * 2)?;
-            kernels_cuda::linear::moe::mxfp4_to_fp8b128(
+            crate::kernels_cuda::linear::moe::mxfp4_to_fp8b128(
                 &ctx,
                 codes_at,
                 scales_at,
@@ -1307,7 +1307,7 @@ impl Weights {
         keep_percent: u32,
     ) -> Result<u32> {
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
         use poem_ir::{Def, Linear, Operation};
         // A bf16-activation select's bank, or one whose release quantizes its rows: Hopper has no
         // tcgen05 GEMM, and reads those against bf16 rows too (`select_a16`).
@@ -1391,7 +1391,7 @@ impl Weights {
                 (held.ptr(), held.ptr() + (r * kk / 2) as u64)
             });
             let buffer = Buffer::zeroed_on(stream, (rows * k * 2) as usize)?;
-            kernels_cuda::linear::moe::mxfp4_to_bf16(
+            crate::kernels_cuda::linear::moe::mxfp4_to_bf16(
                 &ctx,
                 codes_at,
                 scales_at,
@@ -1913,7 +1913,7 @@ fn lay_atoms(
     // Where there are no tcgen05 GEMMs its products read bf16 activations
     // (W4A16, W8A16), and its 4-bit banks keep their row-major scales for
     // the selects that read them so.
-    if !kernels_cuda::linear::gemm_sm100::supported() {
+    if !crate::kernels_cuda::linear::gemm_sm100::supported() {
         return Ok(());
     }
     let mut temp: Option<Buffer> = None;
@@ -1958,8 +1958,8 @@ fn lay_atoms(
         }
         let held = temp.as_ref().map_or(0, Buffer::ptr);
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
-        kernels_cuda::linear::act_quant::scales_to_atoms(
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
+        crate::kernels_cuda::linear::act_quant::scales_to_atoms(
             &ctx,
             "linear.act_quant",
             scales.ptr,
@@ -2089,7 +2089,7 @@ pub(crate) fn laid_view(trace: &Trace) -> std::borrow::Cow<'_, Trace> {
 /// into `atoms`, or (MXFP8) `factors`' exponents spread as they are.
 #[cfg(feature = "cuda")]
 fn lay_rows(
-    ctx: &kernels_cuda::Ctx,
+    ctx: &crate::kernels_cuda::Ctx,
     stream: *mut core::ffi::c_void,
     laid: &Laid,
     codes: u64,
@@ -2099,7 +2099,7 @@ fn lay_rows(
 ) -> Result<()> {
     let to32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     if laid.per == 0 {
-        kernels_cuda::linear::act_quant::scales_to_atoms(
+        crate::kernels_cuda::linear::act_quant::scales_to_atoms(
             ctx,
             "linear.act_quant",
             factors,
@@ -2112,7 +2112,7 @@ fn lay_rows(
     }
     let blocks_k = laid.k / 128;
     let exps = Buffer::zeroed(usize::try_from(rows / laid.per * blocks_k).unwrap_or(usize::MAX))?;
-    kernels_cuda::linear::act_quant::fp8_tile_requant(
+    crate::kernels_cuda::linear::act_quant::fp8_tile_requant(
         ctx,
         "linear.act_quant",
         codes,
@@ -2122,7 +2122,7 @@ fn lay_rows(
         to32(laid.k),
         to32(laid.per),
     )?;
-    kernels_cuda::linear::act_quant::scales_to_atoms(
+    crate::kernels_cuda::linear::act_quant::scales_to_atoms(
         ctx,
         "linear.act_quant",
         exps.ptr(),
@@ -2152,7 +2152,7 @@ fn lay_tile_banks(
     // The codes a staged pass lays at most.
     const STAGED: u64 = 256 << 20;
     // SAFETY: `stream` is the load's stream, live for the load.
-    let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
     let to32 = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     for laid in laid_planes(trace) {
         let Some(Some(WeightRow::Planes {
@@ -2297,10 +2297,10 @@ fn lay_block_atoms(
         };
         let (rows, cols) = (n, k.div_ceil(block));
         let bytes =
-            kernels_cuda::linear::gemm_sm100::atom_bytes(rows as usize, k as usize, block as usize);
+            crate::kernels_cuda::linear::gemm_sm100::atom_bytes(rows as usize, k as usize, block as usize);
         let atoms = Buffer::zeroed(bytes)?;
         // SAFETY: `stream` is the load's stream, live for the load.
-        let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+        let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
         // A block-FP8 release's f32 factors (not DeepSeek's e8m0
         // exponents): requantized to their ue8m0 ceilings first, the codes
         // re-rounded under them, as vLLM's DeepGEMM path does on Blackwell.
@@ -2314,7 +2314,7 @@ fn lay_block_atoms(
             }
             let held_exps =
                 Buffer::zeroed(usize::try_from(rows.div_ceil(per) * cols).unwrap_or(usize::MAX))?;
-            kernels_cuda::linear::act_quant::fp8_tile_requant(
+            crate::kernels_cuda::linear::act_quant::fp8_tile_requant(
                 &ctx,
                 "linear.act_quant",
                 c.ptr,
@@ -2326,7 +2326,7 @@ fn lay_block_atoms(
             )?;
             exps = Some(held_exps);
         }
-        kernels_cuda::linear::act_quant::scales_to_atoms(
+        crate::kernels_cuda::linear::act_quant::scales_to_atoms(
             &ctx,
             "linear.act_quant",
             exps.as_ref().map_or(plane.ptr, Buffer::ptr),

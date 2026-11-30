@@ -40,7 +40,7 @@ impl Shell {
 
     /// The kernel decisions this load runs under.
     #[must_use]
-    pub fn tuning(&self) -> kernels_cuda::tuning::Tuning {
+    pub fn tuning(&self) -> crate::kernels_cuda::tuning::Tuning {
         self.device.ctx().tuning()
     }
 

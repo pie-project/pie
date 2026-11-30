@@ -1246,7 +1246,7 @@ impl Context {
                 .unwrap_or(false)
         };
 
-        let cores = kernels_slang::cores::shader_cores(&device_exts, &mut |p2| {
+        let cores = engine_gpu::kernels_slang::cores::shader_cores(&device_exts, &mut |p2| {
             // SAFETY: `shader_cores` chains only structs of extensions it found
             // in `device_exts`, live for the call; `physical` is `instance`'s.
             unsafe { instance.get_physical_device_properties2(physical, p2) };
@@ -1501,9 +1501,9 @@ impl Context {
             entrypoint: entry,
             why: why.to_string(),
         };
-        let key = kernels_slang::key(entry, kernels_slang::Tier::Baseline)
+        let key = engine_gpu::kernels_slang::key(entry, engine_gpu::kernels_slang::Tier::Baseline)
             .ok_or_else(|| unbuilt("kernels-slang names no such instantiation"))?;
-        let code = kernels_slang::spirv(key)
+        let code = engine_gpu::kernels_slang::spirv(key)
             .ok_or_else(|| unbuilt("kernels-slang holds no SPIR-V module by that key"))?;
         let copier = Arc::new(super::pipelines::build(
             &core,

@@ -1,5 +1,5 @@
 #![allow(unsafe_code)]
-use kernels_metal::Tensor;
+use crate::kernels_metal::Tensor;
 use poem_compiler::Budget;
 use poem_ir::Dtype;
 
@@ -90,18 +90,18 @@ struct BeamAt {
 /// laid by the caller with the addresses [`Inputs::beam_addresses`] gives.
 #[derive(Debug, Clone, Default)]
 pub struct BeamRecords {
-    pub groups: Vec<kernels_metal::runtime::beam::BeamStepRun>,
-    pub lists: Vec<kernels_metal::runtime::beam::BeamListRun>,
-    pub copies: Vec<kernels_metal::runtime::beam::PageCopyRun>,
-    pub planes: Vec<kernels_metal::runtime::beam::PagePlane>,
+    pub groups: Vec<crate::kernels_metal::runtime::beam::BeamStepRun>,
+    pub lists: Vec<crate::kernels_metal::runtime::beam::BeamListRun>,
+    pub copies: Vec<crate::kernels_metal::runtime::beam::PageCopyRun>,
+    pub planes: Vec<crate::kernels_metal::runtime::beam::PagePlane>,
     pub trans: Vec<i32>,
     pub bases: Vec<u64>,
     pub lanes: u32,
     /// A hybrid's beams' rs page tables, its sets' rs entries (slab
     /// slots) and its beams' rs copies.
-    pub rs: Vec<kernels_metal::runtime::beam::BeamRsRun>,
+    pub rs: Vec<crate::kernels_metal::runtime::beam::BeamRsRun>,
     pub rs_bases: Vec<i32>,
-    pub rs_copies: Vec<kernels_metal::runtime::beam::RsCopyRun>,
+    pub rs_copies: Vec<crate::kernels_metal::runtime::beam::RsCopyRun>,
 }
 
 /// The GPU addresses a fire's beam records point into.
@@ -203,7 +203,7 @@ pub struct Handles {
     pub mrope_positions: Option<Tensor>,
     pub rs_replay: Option<Tensor>,
     /// Each lane's carried rows among the extended rows
-    /// (`kernels_metal::ssm::Committed::ext_replay`).
+    /// (`crate::kernels_metal::ssm::Committed::ext_replay`).
     pub rs_ext_replay: Option<Tensor>,
     pub rs_commit: Option<Tensor>,
     pub rs_snaps: Option<Tensor>,
@@ -600,7 +600,7 @@ impl Inputs {
         handles: &crate::device::Handles,
         records: &BeamRecords,
     ) -> Result<Option<BeamStaged>> {
-        use kernels_metal::runtime::beam::bytes;
+        use crate::kernels_metal::runtime::beam::bytes;
         if records.groups.is_empty() {
             return Ok(None);
         }
@@ -671,7 +671,7 @@ impl Inputs {
                 Dtype::U8,
             ))
         };
-        use kernels_metal::runtime::beam::{BeamStepRun, PageCopyRun, PagePlane, RsCopyRun};
+        use crate::kernels_metal::runtime::beam::{BeamStepRun, PageCopyRun, PagePlane, RsCopyRun};
         Ok(Some(BeamStaged {
             groups: bind(
                 b.groups,
@@ -885,7 +885,7 @@ impl Inputs {
         let rs_ext_replay = take(lanes * 4);
         let rs_commit = take(lanes * 4);
         let snap_ints =
-            u64::from(kernels_metal::ssm::RS_SNAPSHOTS) * (bands.len().max(1) as u64 + width);
+            u64::from(crate::kernels_metal::ssm::RS_SNAPSHOTS) * (bands.len().max(1) as u64 + width);
         let rs_snaps = take(lanes * snap_ints.max(u64::from(SNAP_INTS)) * 4);
         let rs_pages = take(lanes * u64::from(rs_page_ints) * 4);
         let rs_folds = take((lanes + 1) * 2 * 4);
@@ -899,7 +899,7 @@ impl Inputs {
         // lane; a list a lane a table; a page a lane's table holds plus
         // the pages a fire hands out and holds pending.
         let beam = {
-            use kernels_metal::runtime::beam::{
+            use crate::kernels_metal::runtime::beam::{
                 BeamListRun, BeamRsRun, BeamStepRun, PageCopyRun, PagePlane, RsCopyRun,
             };
             let lists_cap = lanes * page_tables.len().max(1) as u64;
@@ -1186,7 +1186,7 @@ impl Inputs {
             let per_lane: u32 = self
                 .bands
                 .iter()
-                .map(|&w| kernels_metal::ssm::RS_SNAPSHOTS * (1 + w))
+                .map(|&w| crate::kernels_metal::ssm::RS_SNAPSHOTS * (1 + w))
                 .sum();
             if snaps.len() != lanes as usize * per_lane as usize {
                 return Err(Fault::Ceiling {
@@ -1765,7 +1765,7 @@ impl Inputs {
             },
             rs_snap_bands: match fire.rs_snaps {
                 Some(snaps) => {
-                    let max = kernels_metal::ssm::RS_SNAPSHOTS;
+                    let max = crate::kernels_metal::ssm::RS_SNAPSHOTS;
                     let per_lane: u32 = self.bands.iter().map(|&w| max * (1 + w)).sum();
                     let lanes = snaps.len() as u32 / per_lane.max(1);
                     let mut at = self.rs_snaps;
@@ -1851,7 +1851,7 @@ impl Inputs {
 }
 
 /// The ints of one lane's row in the snapshot table: its rows, then its slots.
-const SNAP_INTS: u32 = 2 * kernels_metal::ssm::RS_SNAPSHOTS;
+const SNAP_INTS: u32 = 2 * crate::kernels_metal::ssm::RS_SNAPSHOTS;
 
 fn csr(into: &mut Vec<i32>, staged: &[i32], ceiling: u32) {
     into.clear();

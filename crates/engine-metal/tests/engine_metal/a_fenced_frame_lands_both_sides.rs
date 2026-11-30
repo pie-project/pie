@@ -10,10 +10,10 @@
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::ane::Handoff;
-use kernels_metal::elemwise::pointwise;
-use kernels_metal::{Encode, Error};
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::ane::Handoff;
+use engine_metal::kernels_metal::elemwise::pointwise;
+use engine_metal::kernels_metal::{Encode, Error};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLSharedEvent};
 use poem_ir::Dtype;
 

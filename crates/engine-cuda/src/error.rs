@@ -490,21 +490,21 @@ impl From<poem_exec::KernelError> for Fault {
     }
 }
 
-impl From<kernels_cuda::Error> for Fault {
-    fn from(error: kernels_cuda::Error) -> Self {
+impl From<crate::kernels_cuda::Error> for Fault {
+    fn from(error: crate::kernels_cuda::Error) -> Self {
         Fault::from(kernel(error))
     }
 }
 
-pub fn kernel(error: kernels_cuda::Error) -> KernelError {
+pub fn kernel(error: crate::kernels_cuda::Error) -> KernelError {
     match error {
-        kernels_cuda::Error::Unsupported { op } => KernelError::Unsupported { op },
-        kernels_cuda::Error::DtypeUnsupported { op, dtype } => {
+        crate::kernels_cuda::Error::Unsupported { op } => KernelError::Unsupported { op },
+        crate::kernels_cuda::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        kernels_cuda::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        crate::kernels_cuda::Error::Backend { op, detail } => KernelError::Backend { op, detail },
         #[cfg(not(feature = "rocm"))]
-        kernels_cuda::Error::Unplaced { op, detail } => KernelError::Backend { op, detail },
+        crate::kernels_cuda::Error::Unplaced { op, detail } => KernelError::Backend { op, detail },
     }
 }
 

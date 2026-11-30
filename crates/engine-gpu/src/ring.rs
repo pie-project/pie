@@ -1,8 +1,8 @@
 //! A fire's windowed layers as state + buffer (CONTRACT-BC 19, 21), host
 //! side: where each lane's keys lie for the ring kernels
-//! (`kernels_slang::attn::sdpa` with a [`kernels_slang::Ring`]), where its
+//! (`crate::kernels_slang::attn::sdpa` with a [`crate::kernels_slang::Ring`]), where its
 //! rows of the fire land, and the jobs of the fold
-//! (`kernels_slang::attn::ring::fold`).
+//! (`crate::kernels_slang::attn::ring::fold`).
 //!
 //! A lane of the fire reads keys below its folded index from the ring in
 //! its record, keys from there to its first row of the fire from its
@@ -25,7 +25,7 @@ use std::ops::Range;
 use crate::error::{Fault, Result};
 
 /// The ints a lane takes in the kernels' lane table before its record's
-/// units (`kernels_slang::Ring::lanes`).
+/// units (`crate::kernels_slang::Ring::lanes`).
 pub const LANE_INTS: usize = 6;
 
 /// One lane of a fire as the ring kernels see it.

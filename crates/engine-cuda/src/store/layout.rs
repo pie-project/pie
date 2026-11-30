@@ -8,7 +8,7 @@
 //! its value plane run where the recipe puts the row.
 //!
 //! A paged kernel reads page `q` of a plane at `plane base + q * grain`
-//! ([`kernels_cuda::KvPool::page_stride`]). `grain` is the largest step both
+//! ([`crate::kernels_cuda::KvPool::page_stride`]). `grain` is the largest step both
 //! a chunk and the shape's slot are whole numbers of, so every slot of every
 //! chunk has a `q`: slot `i` of physical chunk `p` is
 //! `(p * chunk_bytes + i * slot_bytes) / grain`. The recipe makes a chunk a
@@ -497,7 +497,7 @@ pub fn lane_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
 }
 
 /// The planes an expert's entry of a packed bank's table lists
-/// (`kernels_cuda::linear::moe::Planes`), by the bank's codes: a block-FP8
+/// (`crate::kernels_cuda::linear::moe::Planes`), by the bank's codes: a block-FP8
 /// bank's `[codes, atoms]` (its scales laid at load), an MXFP4
 /// bank's `[codes, scales, bias]`, an NVFP4 bank's `[codes, scales,
 /// tensor_scales]`, an mlx affine bank's (2, 4 or 8 bits) `[codes, scales,
@@ -823,7 +823,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
 fn packed_unread() -> bool {
     #[cfg(feature = "cuda")]
     {
-        kernels_cuda::linear::gemm_sm100::supported()
+        crate::kernels_cuda::linear::gemm_sm100::supported()
     }
     #[cfg(feature = "rocm")]
     {

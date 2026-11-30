@@ -513,19 +513,19 @@ impl From<engine::ports::PortError> for Fault {
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
-impl From<kernels_metal::Error> for Fault {
-    fn from(error: kernels_metal::Error) -> Self {
+impl From<crate::kernels_metal::Error> for Fault {
+    fn from(error: crate::kernels_metal::Error) -> Self {
         Fault::from(kernel(error))
     }
 }
 
-pub fn kernel(error: kernels_metal::Error) -> KernelError {
+pub fn kernel(error: crate::kernels_metal::Error) -> KernelError {
     match error {
-        kernels_metal::Error::Unsupported { op } => KernelError::Unsupported { op },
-        kernels_metal::Error::DtypeUnsupported { op, dtype } => {
+        crate::kernels_metal::Error::Unsupported { op } => KernelError::Unsupported { op },
+        crate::kernels_metal::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        kernels_metal::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        crate::kernels_metal::Error::Backend { op, detail } => KernelError::Backend { op, detail },
     }
 }
 

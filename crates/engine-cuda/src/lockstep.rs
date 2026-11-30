@@ -584,7 +584,7 @@ pub fn open_lockstep(
     contract_for: ContractFor,
 ) -> Result<Vec<Rank>, String> {
     let size = boots.len();
-    if !(2..=kernels_cuda::collective::EP_MAX_RANKS as usize).contains(&size) {
+    if !(2..=crate::kernels_cuda::collective::EP_MAX_RANKS as usize).contains(&size) {
         return Err(format!(
             "an expert-parallel group is 2 to 8 ranks, not {size}"
         ));

@@ -1,5 +1,5 @@
 use engine_gpu::{Handles, NIL};
-use kernels_slang::{ArgValue, Encode, Error, Fire, Target};
+use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
 
 use crate::device::ctx::Frame;
 use crate::device::{Api, Context, Pipelines};
@@ -297,7 +297,7 @@ impl Sink<'_> {
     }
 
     fn fire_inner(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-        let name = kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+        let name = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
             Sink::backend(
                 fire,
                 format!("not instantiated at the {} tier", fire.tier.name()),

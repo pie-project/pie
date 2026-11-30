@@ -241,7 +241,7 @@ impl Serve for Api {
     /// where the forward left them in its span.
     const READS_SPAN: bool = true;
 
-    const TARGET: kernels_slang::Target = kernels_slang::Target::Spirv;
+    const TARGET: engine_gpu::kernels_slang::Target = engine_gpu::kernels_slang::Target::Spirv;
 
     fn table_align(device: &Context) -> u64 {
         device.table_align()
@@ -297,10 +297,10 @@ impl Serve for Api {
     fn time_kernels(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         max_submit: Option<std::time::Duration>,
         launch: f64,
-        kernels: &[kernels_slang::linear::gemm::Tactic],
+        kernels: &[engine_gpu::kernels_slang::linear::gemm::Tactic],
         pieces: &[u32],
         plane: (u32, u32),
         rows: u32,
@@ -321,7 +321,7 @@ impl Serve for Api {
     fn time_for_bound(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         max_submit: std::time::Duration,
         at: &engine_gpu::rates::ForBound,
     ) -> Result<engine_gpu::rates::BoundTimes> {
@@ -375,9 +375,9 @@ impl Serve for Api {
         }
     }
 
-    fn tier(_device: &Context) -> kernels_slang::Tier {
+    fn tier(_device: &Context) -> engine_gpu::kernels_slang::Tier {
         // Vulkan's tactics read their own tuning, not the tier.
-        kernels_slang::Tier::Subgroup
+        engine_gpu::kernels_slang::Tier::Subgroup
     }
 
     fn compiled(pipelines: &Pipelines) -> u64 {
@@ -1377,7 +1377,7 @@ fn next_frame(shell: &mut Shell<Api>, prepared: &Prepared<'_, Api>) {
     // GEMM's widest row tile carries its rows in its commands; a wider
     // one reads them from the fire block, one body for every row count
     // of its rung.
-    let tile = *kernels_slang::linear::gemm::VECTOR_ROWS
+    let tile = *engine_gpu::kernels_slang::linear::gemm::VECTOR_ROWS
         .last()
         .expect("the vector GEMM states its row tiles");
     let decode = prepared.seats.iter().all(|seat| seat.rows == 1);

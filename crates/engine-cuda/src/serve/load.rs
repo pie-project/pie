@@ -101,7 +101,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     .map_err(Fault::Card)?;
     // What the rates step timed (none where every rate was stated).
     let timed_at_open = chip.tuned().timed.clone();
-    device.set_tuning(kernels_cuda::tuning::Tuning::of(&chip));
+    device.set_tuning(crate::kernels_cuda::tuning::Tuning::of(&chip));
     // The product times the device's profile holds choose between the
     // kernels that can serve a decode product; arming notes the shapes it
     // lacks, measured once it has armed (`Staged::finish`).
@@ -120,7 +120,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // matching key: a load that finds it measures nothing of it.
     let landing = chip.rates().landing;
     device.set_routes(std::sync::Arc::new(
-        kernels_cuda::linear::routes::Routes::estimating(&products, &estimates),
+        crate::kernels_cuda::linear::routes::Routes::estimating(&products, &estimates),
     ));
     let engine = crate::chip::Engine::of(&chip);
     // The most rows one prompt lays: its context, where the model keeps a
@@ -264,7 +264,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     );
     #[cfg(not(feature = "rocm"))]
     {
-        let tuning = kernels_cuda::tuning::Tuning::of(&chip);
+        let tuning = crate::kernels_cuda::tuning::Tuning::of(&chip);
         boot.trace = crate::narrow::gdn_out_bf16(boot.trace.clone(), || tuning.ssm_gdn_out_bf16());
     }
     // A join's independent branches side by side, where the profile forks
@@ -278,7 +278,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     #[cfg(not(feature = "rocm"))]
     let anchored = if profile.synth_anchors && boot.world.size == 1 {
         let skinny = !profile.synth_regions
-            || kernels_cuda::tuning::Tuning::of(&chip).gemm_skinny_rows() > 0;
+            || crate::kernels_cuda::tuning::Tuning::of(&chip).gemm_skinny_rows() > 0;
         let (annotated, anchored) = crate::synth::annotate_anchors_with(boot.trace.clone(), skinny);
         boot.trace = annotated;
         anchored
@@ -653,7 +653,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     #[cfg(feature = "rocm")]
                     tracing::info!(
                         "the matmuls weighed by {}",
-                        kernels_cuda::hip::lt_kernel::pricing()
+                        crate::kernels_cuda::hip::lt_kernel::pricing()
                     );
                     tracing::info!(
                         "{}",
@@ -1004,23 +1004,23 @@ impl Shell {
         // `kernel.gemm.fp8_o_down`: grouped projections on fp8b128, as vLLM
         // reads DeepSeek-V4's `wo_a` (the wide fires on tcgen05).
         #[cfg(feature = "cuda")]
-        if device.ctx().tuning().fp8_o_down() && kernels_cuda::linear::gemm_sm100::supported() {
+        if device.ctx().tuning().fp8_o_down() && crate::kernels_cuda::linear::gemm_sm100::supported() {
             weights.requantize_grouped(&boot.trace, device.stream())?;
         }
         // `kernel.gemm.fp8_shadow`: block-FP8 dense planes keep a bf16 copy;
         // without it, where the FP8 MMA reads 128x128 blocks, the planes whose
         // rows carry their own exponents do.
         #[cfg(feature = "cuda")]
-        if !kernels_cuda::linear::gemm_sm100::supported()
+        if !crate::kernels_cuda::linear::gemm_sm100::supported()
             && (device.ctx().tuning().gemm_fp8_shadow()
-                || kernels_cuda::linear::moe::fp8_w8a8_capable())
+                || crate::kernels_cuda::linear::moe::fp8_w8a8_capable())
         {
             let mixed = !device.ctx().tuning().gemm_fp8_shadow();
             weights.shadow_fp8_dense(&boot.trace, device.stream(), mixed)?;
         }
         // `kernel.gemm.fp8_mx`: block-FP8 dense planes keep 1x32 exponents.
         #[cfg(feature = "cuda")]
-        if device.ctx().tuning().gemm_fp8_mx() && !kernels_cuda::linear::gemm_sm100::supported() {
+        if device.ctx().tuning().gemm_fp8_mx() && !crate::kernels_cuda::linear::gemm_sm100::supported() {
             weights.spread_fp8_dense(&boot.trace, device.stream())?;
         }
         // A load with no MXFP4 bank asks nothing of the copies below.
@@ -1033,8 +1033,8 @@ impl Shell {
         // `kernel.moe.mxfp4_fp8_from`: MXFP4 banks keep a block-FP8 copy.
         #[cfg(feature = "cuda")]
         if mxfp4
-            && !kernels_cuda::linear::gemm_sm100::supported()
-            && kernels_cuda::linear::moe::fp8_w8a8_capable()
+            && !crate::kernels_cuda::linear::gemm_sm100::supported()
+            && crate::kernels_cuda::linear::moe::fp8_w8a8_capable()
             && device.ctx().tuning().mxfp4_fp8_from() > 0
         {
             weights.shadow_mxfp4_banks(&boot.trace, device.stream())?;
@@ -1042,7 +1042,7 @@ impl Shell {
         // `kernel.moe.mxfp4_bf16_from`: MXFP4 banks keep a bf16 copy on Hopper.
         #[cfg(feature = "cuda")]
         if mxfp4
-            && kernels_cuda::jit::cache::arch() == Some("sm_90")
+            && crate::kernels_cuda::jit::cache::arch() == Some("sm_90")
             && device.ctx().tuning().mxfp4_bf16_from() > 0
         {
             weights.copy_mxfp4_banks_bf16(
@@ -1093,7 +1093,7 @@ impl Shell {
         }
         if wants_if || wants_switch {
             device.open_conditional()?;
-            let warmed = |what: &str, outcome: core::result::Result<(), kernels_cuda::Error>| {
+            let warmed = |what: &str, outcome: core::result::Result<(), crate::kernels_cuda::Error>| {
                 outcome.map_err(|why| Fault::Unbound {
                     what: format!(
                         "the {what} this artifact's baked conditional needs, which \
@@ -1104,13 +1104,13 @@ impl Shell {
             if wants_if {
                 warmed(
                     "conditional setter",
-                    kernels_cuda::runtime::graph::set_conditional(
+                    crate::kernels_cuda::runtime::graph::set_conditional(
                         device.ctx(),
                         0,
                         0,
                         0,
                         false,
-                        kernels_cuda::runtime::graph::Arm::Warm,
+                        crate::kernels_cuda::runtime::graph::Arm::Warm,
                         0,
                     ),
                 )?;
@@ -1118,13 +1118,13 @@ impl Shell {
             if wants_switch {
                 warmed(
                     "switch setter",
-                    kernels_cuda::runtime::graph::set_switch(
+                    crate::kernels_cuda::runtime::graph::set_switch(
                         device.ctx(),
                         0,
                         0,
                         0,
                         0,
-                        kernels_cuda::runtime::graph::Arm::Warm,
+                        crate::kernels_cuda::runtime::graph::Arm::Warm,
                         0,
                     ),
                 )?;
@@ -1216,14 +1216,14 @@ impl Shell {
         // is sized to what the card then has free, and nothing allocates
         // beside it after but arming, which the bodies record holds.
         #[cfg(feature = "rocm")]
-        kernels_cuda::hip::open().map_err(|why| Fault::Unbound {
+        crate::kernels_cuda::hip::open().map_err(|why| Fault::Unbound {
             what: format!("the HIP runtime's first use: {why}"),
         })?;
         // The streams a serving load copies on: synchronous copies on the
         // null stream (the weights' upload among them), fires and read-backs
         // on the device's, taps on its tap stream, tier moves on its swap.
         #[cfg(feature = "rocm")]
-        kernels_cuda::hip::warm_copies(&[
+        crate::kernels_cuda::hip::warm_copies(&[
             core::ptr::null_mut(),
             device.stream().cast(),
             device.tap_stream().cast(),
@@ -1379,7 +1379,7 @@ impl Shell {
             crate::store::rs::snapshots(&boot.trace, |k_dim| {
                 #[cfg(not(feature = "rocm"))]
                 {
-                    kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
+                    crate::kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
                 }
                 #[cfg(feature = "rocm")]
                 {
@@ -1513,7 +1513,7 @@ impl Shell {
         programs.set_beam_bounds(
             boot.page_size,
             u32::from(boot.runahead.frames_in_flight),
-            kernels_cuda::runtime::channel::beam_max_lanes(device.ctx()),
+            crate::kernels_cuda::runtime::channel::beam_max_lanes(device.ctx()),
         );
 
         let airborne = crate::settle::Airborne::new();
@@ -1764,7 +1764,7 @@ impl Shell {
             // A record measured with the device's copy queues is not this
             // process's when they are off (each holds memory of its own).
             #[cfg(feature = "rocm")]
-            let copies = format!("|{:?}", kernels_cuda::hip::sys::copy_queues());
+            let copies = format!("|{:?}", crate::kernels_cuda::hip::sys::copy_queues());
             #[cfg(not(feature = "rocm"))]
             let copies = String::new();
             // A rank of a group holds what its own card's bodies took, beside
@@ -1833,7 +1833,7 @@ impl Shell {
             && (!fp.kernels.is_empty() || !fp.calls.is_empty())
         {
             let t_pre = std::time::Instant::now();
-            kernels_cuda::sizing::validate_footprint(fp)?;
+            crate::kernels_cuda::sizing::validate_footprint(fp)?;
             tracing::info!(
                 kernels = fp.kernels.len(),
                 calls = fp.calls.len(),
@@ -1843,7 +1843,7 @@ impl Shell {
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
         let workspace = placed.as_ref().map_or(0, |placed| {
-            kernels_cuda::jit::Slabs::placed_bytes(placed) as u64
+            crate::kernels_cuda::jit::Slabs::placed_bytes(placed) as u64
         });
         if placed.is_some()
             && let Some(buffers) = shell.buffers.as_mut()
@@ -1947,7 +1947,7 @@ pub(crate) struct Workspace {
     /// Where it starts in the activation's span.
     at: u64,
     bytes: u64,
-    slabs: Vec<(kernels_cuda::jit::SlabKey, usize)>,
+    slabs: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
 }
 
 impl Shell {
@@ -2026,15 +2026,15 @@ impl Shell {
         }
         // The kernels a guest's wave fires are the engine's, not the
         // program's: loaded here, before ready, so no first fire builds them.
-        kernels_cuda::runtime::channel::load_wave_kernels()?;
-        kernels_cuda::runtime::channel::load_gather_kernels()?;
+        crate::kernels_cuda::runtime::channel::load_wave_kernels()?;
+        crate::kernels_cuda::runtime::channel::load_gather_kernels()?;
         // A load of guest inputs (or voxels) casts their cells ahead of a body.
         if !self.inputs().is_empty() || self.voxels.is_some() {
-            kernels_cuda::linear::cast::load_input_casts()?;
+            crate::kernels_cuda::linear::cast::load_input_casts()?;
         }
         // A load of windowed layers moves ring rows around its fires' bodies.
         if !self.windowed_layers().is_empty() {
-            kernels_cuda::runtime::channel::load_ring_kernels()?;
+            crate::kernels_cuda::runtime::channel::load_ring_kernels()?;
         }
         tracing::info!(
             "guests' samplers meet in {} KiB of lane arenas laid at load ({} \
@@ -2054,7 +2054,7 @@ impl Shell {
         // bytes these slabs take; it stays held as long as the pools do, and
         // the shell drops its contexts' slabs with them.
         unsafe {
-            kernels_cuda::jit::Slabs::place(base as *mut core::ffi::c_void, &workspace.slabs);
+            crate::kernels_cuda::jit::Slabs::place(base as *mut core::ffi::c_void, &workspace.slabs);
         }
         Ok(())
     }

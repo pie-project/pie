@@ -332,7 +332,7 @@ pub struct Shell {
     /// that states the length before it. A fire replays from the larger;
     /// an entry goes once the stated length reaches it.
     frozen_ahead: std::collections::HashMap<u32, u32>,
-    tuning: kernels_metal::Tuning,
+    tuning: crate::kernels_metal::Tuning,
     device: Context,
     /// What the device held for this process before the load: the ledger's
     /// `outside`.
@@ -573,7 +573,7 @@ impl Shell {
             let (scales, biases) = (plane(poem_ir::SCALES)?, plane(poem_ir::BIASES)?);
             weights.read_through(
                 codes,
-                Streamed::BankRows(kernels_metal::gather::BankRows {
+                Streamed::BankRows(crate::kernels_metal::gather::BankRows {
                     codes: table.at,
                     scales: scales.at,
                     biases: biases.at,
@@ -598,7 +598,7 @@ impl Shell {
                     "the {what} of streamed routed bank `{name}`, which no cache streams"
                 ),
             };
-            let at = |param: Option<usize>, what: &str| -> Result<Option<kernels_metal::Tensor>> {
+            let at = |param: Option<usize>, what: &str| -> Result<Option<crate::kernels_metal::Tensor>> {
                 param
                     .map(|p| planes.get(&p).map(|t| t.at).ok_or_else(|| missing(what)))
                     .transpose()
@@ -628,7 +628,7 @@ impl Shell {
             .find_map(|p| planes.get(&p).and_then(|t| t.hits));
             weights.read_through(
                 codes,
-                Streamed::Bank(kernels_metal::linear::moe::BankTable {
+                Streamed::Bank(crate::kernels_metal::linear::moe::BankTable {
                     codes: table.at,
                     scales,
                     biases,
@@ -692,7 +692,7 @@ impl Shell {
             why,
         })?;
         if chip
-            .ladder::<kernels_metal::tuning::Qmm>()
+            .ladder::<crate::kernels_metal::tuning::Qmm>()
             .values()
             .any(|q| !q.runs_on(device.family()))
         {
@@ -701,7 +701,7 @@ impl Shell {
                 why: "names the staged tile, which answers right only on an Apple10 GPU",
             });
         }
-        let tuning = kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
+        let tuning = crate::kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
             .with_family(device.family());
         let catalog = if poem_compiler::kernels::reference_floor_enabled() {
             poem_compiler::kernels::empty_catalog()
@@ -795,7 +795,7 @@ pub struct PreparedLoad<'a> {
     boot: Boot<'a>,
     device: Context,
     chip: profile::Profile,
-    tuning: kernels_metal::Tuning,
+    tuning: crate::kernels_metal::Tuning,
     /// What the device held for this process before the load.
     outside: u64,
     keepalive: Option<crate::keepalive::KeepAlive>,
@@ -1264,12 +1264,12 @@ impl PreparedLoad<'_> {
                 .map(|row| row.head_dim)
                 .collect();
             for head_dim in widths {
-                let form = kernels_metal::attn::arbiter::prefill_form(
+                let form = crate::kernels_metal::attn::arbiter::prefill_form(
                     head_dim,
                     i32::try_from(page_size).unwrap_or(i32::MAX),
                     &tuning,
                 );
-                if form != kernels_metal::attn::arbiter::PrefillForm::Mpp {
+                if form != crate::kernels_metal::attn::arbiter::PrefillForm::Mpp {
                     tracing::info!(
                         head_dim,
                         page_size,
@@ -1277,7 +1277,7 @@ impl PreparedLoad<'_> {
                         "the profile asks sdpa.prefill = mpp; this load's kv pages are \
                          {page_size} tokens and mpp serves pages of {:?} tokens and heads \
                          of 64, 128 and 256: {head_dim}-wide prompt attention runs {form:?}",
-                        kernels_metal::attn::arbiter::MPP_PAGE_SIZES
+                        crate::kernels_metal::attn::arbiter::MPP_PAGE_SIZES
                     );
                 }
             }
@@ -1615,7 +1615,7 @@ impl PreparedLoad<'_> {
                         tokens,
                         chunks,
                         launches,
-                        padded_rows: kernels_metal::linear::gemm::rows_computed(
+                        padded_rows: crate::kernels_metal::linear::gemm::rows_computed(
                             &tuning,
                             tokens,
                             counts.width,
@@ -2455,7 +2455,7 @@ impl Shell {
     }
 
     #[must_use]
-    pub fn tuning(&self) -> &kernels_metal::Tuning {
+    pub fn tuning(&self) -> &crate::kernels_metal::Tuning {
         &self.tuning
     }
 
@@ -3579,15 +3579,15 @@ fn pooled<T>(f: impl FnOnce() -> T) -> T {
 
 /// The widest beam group the head step runs on `device`: the largest whose
 /// threadgroup block fits the device's threadgroup memory beside what
-/// `beam_step` declares itself (`kernels_metal::runtime::beam::max_lanes`).
+/// `beam_step` declares itself (`crate::kernels_metal::runtime::beam::max_lanes`).
 #[cfg(target_vendor = "apple")]
 fn beam_max_lanes(device: &Context) -> Result<u32> {
     use objc2_metal::{MTLComputePipelineState as _, MTLDevice as _};
     let pipeline = Pipelines::new().at(
         device.device(),
-        kernels_metal::Fire::at("runtime/beam.metal", "beam_step"),
+        crate::kernels_metal::Fire::at("runtime/beam.metal", "beam_step"),
     )?;
-    Ok(kernels_metal::runtime::beam::max_lanes(
+    Ok(crate::kernels_metal::runtime::beam::max_lanes(
         device.device().maxThreadgroupMemoryLength() as u64,
         pipeline.staticThreadgroupMemoryLength() as u64,
     ))

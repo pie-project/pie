@@ -108,7 +108,7 @@ pub struct PrefillLatticeSteps(pub u32);
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     let mut r = Registry::new("cuda", FACTS, AXES);
-    kernels_cuda::tuning::register(&mut r);
+    crate::kernels_cuda::tuning::register(&mut r);
     r.add::<Copies>()
         .add::<Grouped>()
         .add::<WorkingSetPercent>()
@@ -282,7 +282,7 @@ pub fn probe(ordinal: i32) -> Option<(String, Facts)> {
                 .then_some(value)
                 .and_then(|v| u32::try_from(v).ok())
         };
-        let name = kernels_cuda::hip::device_name(u32::try_from(ordinal).ok()?)?;
+        let name = crate::kernels_cuda::hip::device_name(u32::try_from(ordinal).ok()?)?;
         let facts = facts(
             attribute(rt::cudaDeviceAttr::cudaDevAttrComputeCapabilityMajor)?,
             attribute(rt::cudaDeviceAttr::cudaDevAttrComputeCapabilityMinor)?,
@@ -414,7 +414,7 @@ mod tests {
     #[cfg(not(feature = "rocm"))]
     #[test]
     fn each_capability_takes_its_family_and_from_10_0_the_blackwell_kernels() {
-        let defaults = kernels_cuda::tuning::Tuning::of(&registry().defaults());
+        let defaults = crate::kernels_cuda::tuning::Tuning::of(&registry().defaults());
         for (major, minor, gpu) in [
             (8, 0, "NVIDIA A30"),
             (8, 6, "NVIDIA A10"),
@@ -450,7 +450,7 @@ mod tests {
                 },
                 "{gpu}"
             );
-            let tuning = kernels_cuda::tuning::Tuning::of(&profile);
+            let tuning = crate::kernels_cuda::tuning::Tuning::of(&profile);
             // sm_100 alone runs the tcgen05 prefill and reads a wide
             // group's single-token rows through the prefill kernel; every
             // other chip keeps FA2 and the decode kernel.
@@ -548,7 +548,7 @@ mod tests {
                 assert_eq!(tuning.hc_mega_from(), if b200 { 43 } else { 0 }, "{gpu}");
                 assert_eq!(tuning.hc_mega_until(), if b200 { 1120 } else { 0 }, "{gpu}");
                 assert_eq!(
-                    kernels_cuda::tuning::Tuning {
+                    crate::kernels_cuda::tuning::Tuning {
                         gemv_narrow: false,
                         mla_naive: false,
                         moe_tc5: defaults.moe_tc5(),
@@ -622,7 +622,7 @@ mod tests {
                 );
             } else if major == 9 {
                 assert_eq!(
-                    kernels_cuda::tuning::Tuning {
+                    crate::kernels_cuda::tuning::Tuning {
                         pdl: false,
                         ssm_gdn_fused_scan: false,
                         ssm_kda_chunked: false,
@@ -662,7 +662,7 @@ mod tests {
                 // delta scan and a prefill's MXFP4 selects on mma.sync
                 // alone; Orin keeps the three wmma launches and the GEMV.
                 assert_eq!(
-                    kernels_cuda::tuning::Tuning {
+                    crate::kernels_cuda::tuning::Tuning {
                         ssm_gdn_fused_scan: false,
                         ssm_kda_chunked: false,
                         mxfp4_mma_from: defaults.mxfp4_mma_from(),
@@ -692,8 +692,8 @@ mod tests {
         assert!(report.layers.is_empty());
         assert!(report.untuned());
         assert_eq!(
-            kernels_cuda::tuning::Tuning::of(&profile),
-            kernels_cuda::tuning::Tuning::of(&registry().defaults())
+            crate::kernels_cuda::tuning::Tuning::of(&profile),
+            crate::kernels_cuda::tuning::Tuning::of(&registry().defaults())
         );
     }
 
@@ -753,7 +753,7 @@ mod tests {
             ]
         );
         assert!(!report.untuned());
-        let tuning = kernels_cuda::tuning::Tuning::of(&b200);
+        let tuning = crate::kernels_cuda::tuning::Tuning::of(&b200);
         assert_eq!(
             tuning.gemm_skinny_rows(),
             0,
@@ -761,8 +761,8 @@ mod tests {
         );
         let (family, _) = resolve("NVIDIA GB200", &facts(10, 0, 152), None);
         assert_eq!(
-            kernels_cuda::tuning::Tuning {
-                gemm_skinny_rows: kernels_cuda::tuning::Tuning::of(&family).gemm_skinny_rows(),
+            crate::kernels_cuda::tuning::Tuning {
+                gemm_skinny_rows: crate::kernels_cuda::tuning::Tuning::of(&family).gemm_skinny_rows(),
                 selected_mma: false,
                 selected_cluster: 0,
                 index_mma: false,
@@ -770,7 +770,7 @@ mod tests {
                 moe_mxfp4_f16: false,
                 ..tuning
             },
-            kernels_cuda::tuning::Tuning::of(&family),
+            crate::kernels_cuda::tuning::Tuning::of(&family),
             "only the skinny GEMM's reach, the two sparse-attention walks (the selected one's \
              clusters too) and the MXFP4 experts' fp16 differ from the family"
         );
@@ -818,7 +818,7 @@ mod tests {
         ] {
             let (p, _) = resolve(name, &facts(major, minor, sms), None);
             assert!(
-                kernels_cuda::tuning::Tuning::of(&p).ssm_gdn_fused_scan(),
+                crate::kernels_cuda::tuning::Tuning::of(&p).ssm_gdn_fused_scan(),
                 "{name}"
             );
         }
@@ -830,7 +830,7 @@ mod tests {
         ] {
             let (p, _) = resolve(name, &facts(major, minor, sms), None);
             assert!(
-                !kernels_cuda::tuning::Tuning::of(&p).ssm_gdn_fused_scan(),
+                !crate::kernels_cuda::tuning::Tuning::of(&p).ssm_gdn_fused_scan(),
                 "{name}"
             );
         }
@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn the_b200_moe_decisions_are_what_the_kernel_tests_run() {
         let b200 =
-            kernels_cuda::tuning::Tuning::of(&resolve("NVIDIA B200", &facts(10, 0, 148), None).0);
+            crate::kernels_cuda::tuning::Tuning::of(&resolve("NVIDIA B200", &facts(10, 0, 148), None).0);
         assert_eq!((b200.moe_tc5(), b200.moe_tc5_from()), (true, 16));
         assert_eq!(
             (
@@ -876,7 +876,7 @@ mod tests {
     #[test]
     fn only_a_b200_runs_the_tcgen05_selects() {
         let tuning = |major, minor, sms| {
-            kernels_cuda::tuning::Tuning::of(
+            crate::kernels_cuda::tuning::Tuning::of(
                 &resolve("NVIDIA GPU", &facts(major, minor, sms), None).0,
             )
         };
@@ -1024,10 +1024,10 @@ mod tests {
                     ..Engine::of(&registry().defaults())
                 }
             );
-            assert!(kernels_cuda::tuning::Tuning::of(p).ssm_gdn_fused_scan());
-            let defaults = kernels_cuda::tuning::Tuning::of(&registry().defaults());
+            assert!(crate::kernels_cuda::tuning::Tuning::of(p).ssm_gdn_fused_scan());
+            let defaults = crate::kernels_cuda::tuning::Tuning::of(&registry().defaults());
             assert_eq!(
-                kernels_cuda::tuning::Tuning {
+                crate::kernels_cuda::tuning::Tuning {
                     ssm_gdn_fused_scan: false,
                     gemm_rows_m: defaults.gemm_rows_m(),
                     mxfp4_mma_from: defaults.mxfp4_mma_from(),
@@ -1055,7 +1055,7 @@ mod tests {
                     // The L40S's file states its measured rates; the
                     // roofline is the device's, not a decision.
                     roof: defaults.roof,
-                    ..kernels_cuda::tuning::Tuning::of(p)
+                    ..crate::kernels_cuda::tuning::Tuning::of(p)
                 },
                 defaults,
                 "what an Ada GPU ran before its family file, past the gated delta scan, the MXFP4 selects \
@@ -1144,7 +1144,7 @@ mod hip {
                 }
             );
             // The defaults, but for the paths the family measured.
-            let mut want = kernels_cuda::tuning::Tuning::of(&registry().defaults());
+            let mut want = crate::kernels_cuda::tuning::Tuning::of(&registry().defaults());
             want.mla_absorb_q_until = 2048;
             want.mla_absorb_out_from = 33;
             want.mla_absorb_out_until = 1536;
@@ -1167,7 +1167,7 @@ mod hip {
             }
             // The rates are the device's own file's (the norm fold's pricing
             // reads them), not the family's: not what this checks.
-            let got = kernels_cuda::tuning::Tuning::of(&profile);
+            let got = crate::kernels_cuda::tuning::Tuning::of(&profile);
             want.launch_ns = got.launch_ns;
             want.hbm_gbps = got.hbm_gbps;
             want.cached_gbps = got.cached_gbps;
@@ -1182,8 +1182,8 @@ mod hip {
         assert!(report.layers.is_empty());
         assert!(report.untuned());
         assert_eq!(
-            kernels_cuda::tuning::Tuning::of(&profile),
-            kernels_cuda::tuning::Tuning::of(&registry().defaults())
+            crate::kernels_cuda::tuning::Tuning::of(&profile),
+            crate::kernels_cuda::tuning::Tuning::of(&registry().defaults())
         );
     }
 

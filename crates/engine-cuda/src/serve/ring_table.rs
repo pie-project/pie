@@ -12,8 +12,8 @@ use crate::device::alloc::Pinned;
 use crate::device::graph::Event;
 use crate::error::Result;
 
-/// A run as the kernel reads it (`kernels_cuda::runtime::channel::CopyRun`).
-pub const RUN_BYTES: usize = size_of::<kernels_cuda::runtime::channel::CopyRun>();
+/// A run as the kernel reads it (`crate::kernels_cuda::runtime::channel::CopyRun`).
+pub const RUN_BYTES: usize = size_of::<crate::kernels_cuda::runtime::channel::CopyRun>();
 
 /// The copies from the host table that can stand unlanded at once: past
 /// them the next waits out the oldest. A fire makes three at most where

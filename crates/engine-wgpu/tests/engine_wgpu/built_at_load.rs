@@ -10,7 +10,7 @@ use crate::model_logits::{CONTEXT, fixture, load};
 /// Builds baseline kernel `name`, which no fire of the load asks for, as a
 /// fire that reached one no walk named would.
 fn build(shell: &Shell, name: &str) -> Vec<&'static str> {
-    let key = kernels_slang::key(name, kernels_slang::Tier::Baseline).expect("instantiated");
+    let key = engine_gpu::kernels_slang::key(name, engine_gpu::kernels_slang::Tier::Baseline).expect("instantiated");
     shell
         .pipelines()
         .get(shell.device(), "elemwise/norm.slang", key)

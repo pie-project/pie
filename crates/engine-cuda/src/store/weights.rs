@@ -185,7 +185,7 @@ impl Pools {
     /// it, and is the plain-load selects' (a recorded body keeps the select
     /// it chose).
     #[must_use]
-    pub fn expert_tables(&self) -> Vec<(u32, kernels_cuda::linear::moe::ExpertTable)> {
+    pub fn expert_tables(&self) -> Vec<(u32, crate::kernels_cuda::linear::moe::ExpertTable)> {
         let window = (self.chunks.base(), self.chunks.bytes());
         // A size-only walk before the weights are seated reads them as
         // arming will: located, where the fit claimed them whole (the load
@@ -210,7 +210,7 @@ impl Pools {
                                     .all(Option::is_some));
                         (
                             bank.plane.param,
-                            kernels_cuda::linear::moe::ExpertTable {
+                            crate::kernels_cuda::linear::moe::ExpertTable {
                                 table: bank.table.ptr(),
                                 hits: bank.hits.as_ref().map_or(0, crate::device::Buffer::ptr),
                                 located,
@@ -292,13 +292,13 @@ impl Pools {
     /// The row table of each streamed table, by its param: what its gather
     /// reads its rows through, counting each block's reads.
     #[must_use]
-    pub fn row_tables(&self) -> Vec<(u32, kernels_cuda::linear::moe::RowTable)> {
+    pub fn row_tables(&self) -> Vec<(u32, crate::kernels_cuda::linear::moe::RowTable)> {
         self.row_caches
             .iter()
             .map(|cache| {
                 (
                     cache.shape.param,
-                    kernels_cuda::linear::moe::RowTable::located(
+                    crate::kernels_cuda::linear::moe::RowTable::located(
                         cache.table.ptr(),
                         cache.shape.block_rows,
                     )
@@ -628,7 +628,7 @@ impl Pools {
             let staging =
                 crate::device::Buffer::zeroed(usize::try_from(2 * span).unwrap_or(usize::MAX))?;
             // SAFETY: `stream` is the caller's live stream.
-            let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+            let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
             let (in_c, in_e) = (staging.ptr() + span, staging.ptr() + span + codes_span);
             let (out_c, out_e) = (staging.ptr(), staging.ptr() + codes_span);
             for &(codes, exps, rows, k) in spans {
@@ -638,7 +638,7 @@ impl Pools {
                 );
                 crate::device::copy_any(stream, in_c, codes, cb)?;
                 crate::device::copy_any(stream, in_e, exps, eb)?;
-                kernels_cuda::linear::moe::mxfp4_lanes(
+                crate::kernels_cuda::linear::moe::mxfp4_lanes(
                     &ctx,
                     "linear.moe_select",
                     in_c,

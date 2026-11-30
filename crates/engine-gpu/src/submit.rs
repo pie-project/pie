@@ -74,7 +74,7 @@
 //! before they reach the bound.
 
 use engine::load::{FireEstimate, RungFacts};
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::backend::Buffer as _;
@@ -299,7 +299,7 @@ pub struct Probe<B: Serve> {
     act: Tensor,
     weight: Tensor,
     out: Tensor,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     /// A device slowed by this factor, for a test: each fire runs the
     /// matmul this many times (1 serving).
     slowed: u32,
@@ -314,7 +314,7 @@ impl<B: Serve> Probe<B> {
     /// and fired once.
     pub fn new(
         device: &B::Context,
-        tactic: kernels_slang::linear::gemm::Tactic,
+        tactic: crate::kernels_slang::linear::gemm::Tactic,
     ) -> crate::error::Result<Self> {
         let (m, n, k) = PROBE;
         let handles = Handles::<B>::new();
@@ -370,18 +370,18 @@ impl<B: Serve> Probe<B> {
         frame: &B::Frame,
         pipelines: &B::Pipelines,
         handles: &Handles<B>,
-        (tactic, act, weight, out): (kernels_slang::linear::gemm::Tactic, Tensor, Tensor, Tensor),
+        (tactic, act, weight, out): (crate::kernels_slang::linear::gemm::Tactic, Tensor, Tensor, Tensor),
         times: u32,
     ) -> crate::error::Result<()> {
         let sink = B::sink(device, frame, pipelines, handles);
         for _ in 0..times.max(1) {
-            kernels_slang::linear::gemm::matmul(
+            crate::kernels_slang::linear::gemm::matmul(
                 &sink,
                 tactic,
                 act,
                 weight,
                 out,
-                kernels_slang::ssm::RowSpan::whole(act),
+                crate::kernels_slang::ssm::RowSpan::whole(act),
             )
             .map_err(|e| Fault::Device {
                 call: "submit bound: probe",

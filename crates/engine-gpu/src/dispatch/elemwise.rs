@@ -1,4 +1,4 @@
-use kernels_slang::{Error, Tensor};
+use crate::kernels_slang::{Error, Tensor};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands};
 use poem_ir::{NormAxis, NormWeight};
@@ -13,12 +13,12 @@ impl<B: Backend> DispatchElemwise for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
-    fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_slang::Error> {
+    fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_slang::Error> {
         match op {
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Elemwise::Sinusoid {
                 t,
@@ -27,7 +27,7 @@ impl<B: Backend> Run<'_, B> {
                 flip_sin_cos,
                 scale,
                 y,
-            } => kernels_slang::elemwise::posenc::sinusoid(
+            } => crate::kernels_slang::elemwise::posenc::sinusoid(
                 self.ctx,
                 self.tensor(*t),
                 *dim,
@@ -43,7 +43,7 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 act: poem_ir::ActFn::Silu,
                 ..
-            } => kernels_slang::elemwise::pointwise::silu(self.ctx, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::silu(self.ctx, self.tensor(*x)),
             Elemwise::Act {
                 x,
                 x_out: _,
@@ -51,7 +51,7 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 act: poem_ir::ActFn::Tanh,
                 ..
-            } => kernels_slang::elemwise::pointwise::tanh(self.ctx, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::tanh(self.ctx, self.tensor(*x)),
             Elemwise::Binary {
                 x,
                 y,
@@ -59,13 +59,13 @@ impl<B: Backend> Run<'_, B> {
                 op: binary,
             } => {
                 let bop = match binary {
-                    poem_ir::BinaryOp::Add => kernels_slang::elemwise::pointwise::BinaryOp::Add,
-                    poem_ir::BinaryOp::Mul => kernels_slang::elemwise::pointwise::BinaryOp::Mul,
-                    poem_ir::BinaryOp::Div => kernels_slang::elemwise::pointwise::BinaryOp::Div,
-                    poem_ir::BinaryOp::Mod => kernels_slang::elemwise::pointwise::BinaryOp::Mod,
-                    _ => return Err(kernels_slang::Error::Unsupported { op: op.name() }),
+                    poem_ir::BinaryOp::Add => crate::kernels_slang::elemwise::pointwise::BinaryOp::Add,
+                    poem_ir::BinaryOp::Mul => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul,
+                    poem_ir::BinaryOp::Div => crate::kernels_slang::elemwise::pointwise::BinaryOp::Div,
+                    poem_ir::BinaryOp::Mod => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod,
+                    _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
                 };
-                kernels_slang::elemwise::pointwise::binary(
+                crate::kernels_slang::elemwise::pointwise::binary(
                     self.ctx,
                     bop,
                     self.tensor(*x),
@@ -77,11 +77,11 @@ impl<B: Backend> Run<'_, B> {
                 let src = self.tensor(*x);
                 let dst = self.tensor(*y);
                 if src.dtype == dst.dtype {
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                 } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
-                    kernels_slang::elemwise::pointwise::cast_f32_to_bf16(self.ctx, src, dst)
+                    crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(self.ctx, src, dst)
                 } else {
-                    Err(kernels_slang::Error::Unsupported { op: op.name() })
+                    Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
                 }
             }
             Elemwise::Unary { .. }
@@ -90,7 +90,7 @@ impl<B: Backend> Run<'_, B> {
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            | Elemwise::BitUnpack { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Elemwise::Act {
                 x,
                 x_out: _,
@@ -98,7 +98,7 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 act: poem_ir::ActFn::Sqrt,
                 ..
-            } => kernels_slang::elemwise::pointwise::sqrt(self.ctx, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::sqrt(self.ctx, self.tensor(*x)),
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -111,7 +111,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([x], window) = self.windowed([*x]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::axes(
+                crate::kernels_slang::elemwise::rope::axes(
                     self.ctx,
                     x,
                     positions,
@@ -121,12 +121,12 @@ impl<B: Backend> Run<'_, B> {
                     *thetas,
                     match form {
                         poem_ir::RopeForm::Interleaved => {
-                            kernels_slang::elemwise::rope::RopeForm::Interleaved
+                            crate::kernels_slang::elemwise::rope::RopeForm::Interleaved
                         }
-                        poem_ir::RopeForm::Neox => kernels_slang::elemwise::rope::RopeForm::Neox,
-                        poem_ir::RopeForm::Split => kernels_slang::elemwise::rope::RopeForm::Split,
+                        poem_ir::RopeForm::Neox => crate::kernels_slang::elemwise::rope::RopeForm::Neox,
+                        poem_ir::RopeForm::Split => crate::kernels_slang::elemwise::rope::RopeForm::Split,
                         poem_ir::RopeForm::SplitLadder => {
-                            kernels_slang::elemwise::rope::RopeForm::SplitLadder
+                            crate::kernels_slang::elemwise::rope::RopeForm::SplitLadder
                         }
                     },
                     *rotary_dim,
@@ -140,9 +140,9 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 act: poem_ir::ActFn::Gelu { tanh },
                 ..
-            } => kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
+            } => crate::kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
             Elemwise::RelativeBucketBias { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Elemwise::Act {
                 scale: Some(s),
@@ -151,7 +151,7 @@ impl<B: Backend> Run<'_, B> {
                 s: None,
                 act: poem_ir::ActFn::Silu,
                 ..
-            } => kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -159,7 +159,7 @@ impl<B: Backend> Run<'_, B> {
                 s: None,
                 act: poem_ir::ActFn::Identity,
                 ..
-            } => kernels_slang::elemwise::pointwise::mul_scalar(self.ctx, *s, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::mul_scalar(self.ctx, *s, self.tensor(*x)),
             Elemwise::Act {
                 s: Some(s),
                 x,
@@ -167,13 +167,13 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 act: poem_ir::ActFn::Identity,
                 ..
-            } => kernels_slang::elemwise::pointwise::scale(
+            } => crate::kernels_slang::elemwise::pointwise::scale(
                 self.ctx,
                 self.tensor(*s),
                 self.tensor(*x),
             ),
             // The forms no builder makes.
-            Elemwise::Act { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Elemwise::Act { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,
@@ -189,7 +189,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::full(
+                crate::kernels_slang::elemwise::rope::full(
                     self.ctx,
                     q,
                     k,
@@ -218,7 +218,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::partial(
+                crate::kernels_slang::elemwise::rope::partial(
                     self.ctx,
                     q,
                     k,
@@ -251,7 +251,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::mrope_interleaved(
+                crate::kernels_slang::elemwise::rope::mrope_interleaved(
                     self.ctx,
                     q,
                     k,
@@ -285,7 +285,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::mrope_split(
+                crate::kernels_slang::elemwise::rope::mrope_split(
                     self.ctx,
                     q,
                     k,
@@ -319,7 +319,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::mrope_blocked(
+                crate::kernels_slang::elemwise::rope::mrope_blocked(
                     self.ctx,
                     q,
                     k,
@@ -348,7 +348,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q], window) = self.windowed([*q]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::partial_q(
+                crate::kernels_slang::elemwise::rope::partial_q(
                     self.ctx,
                     q,
                     positions,
@@ -379,7 +379,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q], window) = self.windowed([*q]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::partial_last(
+                crate::kernels_slang::elemwise::rope::partial_last(
                     self.ctx,
                     q,
                     positions,
@@ -390,7 +390,7 @@ impl<B: Backend> Run<'_, B> {
                     *theta,
                     *interleaved,
                     *inverse,
-                    yarn.map(|y| kernels_slang::elemwise::rope::Yarn {
+                    yarn.map(|y| crate::kernels_slang::elemwise::rope::Yarn {
                         factor: y.factor,
                         beta_fast: y.beta_fast,
                         beta_slow: y.beta_slow,
@@ -424,7 +424,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let ([q, k], window) = self.windowed([*q, *k]);
                 let (positions, pos0, _) = self.rowed(*positions);
-                kernels_slang::elemwise::rope::yarn(
+                crate::kernels_slang::elemwise::rope::yarn(
                     self.ctx,
                     q,
                     k,
@@ -443,14 +443,14 @@ impl<B: Backend> Run<'_, B> {
             }
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
         }
     }
 
-    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_slang::Error> {
+    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), crate::kernels_slang::Error> {
         let ([x, y], window) = self.windowed([m.x, m.y]);
         match (m.weight, m.axis) {
-            (NormWeight::Scale(weight), NormAxis::Row) => kernels_slang::elemwise::norm::rmsnorm(
+            (NormWeight::Scale(weight), NormAxis::Row) => crate::kernels_slang::elemwise::norm::rmsnorm(
                 self.ctx,
                 x,
                 self.tensor(weight),
@@ -459,7 +459,7 @@ impl<B: Backend> Run<'_, B> {
                 window,
             ),
             (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
-                kernels_slang::elemwise::norm::rmsnorm_per_head(
+                crate::kernels_slang::elemwise::norm::rmsnorm_per_head(
                     self.ctx,
                     x,
                     self.tensor(weight),
@@ -470,7 +470,7 @@ impl<B: Backend> Run<'_, B> {
                 )
             }
             (NormWeight::PlusOne(weight), NormAxis::Row) => {
-                kernels_slang::elemwise::norm::rmsnorm_plus_one(
+                crate::kernels_slang::elemwise::norm::rmsnorm_plus_one(
                     self.ctx,
                     x,
                     self.tensor(weight),
@@ -480,7 +480,7 @@ impl<B: Backend> Run<'_, B> {
                 )
             }
             (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
-                kernels_slang::elemwise::norm::rmsnorm_per_head_plus_one(
+                crate::kernels_slang::elemwise::norm::rmsnorm_per_head_plus_one(
                     self.ctx,
                     x,
                     self.tensor(weight),
@@ -491,12 +491,12 @@ impl<B: Backend> Run<'_, B> {
                 )
             }
             (NormWeight::None, NormAxis::Head(head_dim)) => {
-                kernels_slang::elemwise::norm::rmsnorm_no_scale(
+                crate::kernels_slang::elemwise::norm::rmsnorm_no_scale(
                     self.ctx, x, head_dim, m.eps, y, window,
                 )
             }
             (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
-                kernels_slang::elemwise::norm::rmsnorm_grouped_plus_one(
+                crate::kernels_slang::elemwise::norm::rmsnorm_grouped_plus_one(
                     self.ctx,
                     x,
                     self.tensor(weight),
@@ -506,7 +506,7 @@ impl<B: Backend> Run<'_, B> {
                     window,
                 )
             }
-            _ => Err(kernels_slang::Error::Unsupported {
+            _ => Err(crate::kernels_slang::Error::Unsupported {
                 op: "fused.rmsnorm",
             }),
         }
@@ -515,10 +515,10 @@ impl<B: Backend> Run<'_, B> {
     pub(super) fn layernorm_op(
         &self,
         m: &poem_ir::LayernormMatch,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         let ([x, y], window) = self.windowed([m.x, m.y]);
         match (m.weight, m.bias) {
-            (Some(weight), Some(bias)) => kernels_slang::elemwise::norm::layernorm(
+            (Some(weight), Some(bias)) => crate::kernels_slang::elemwise::norm::layernorm(
                 self.ctx,
                 x,
                 self.tensor(weight),
@@ -528,9 +528,9 @@ impl<B: Backend> Run<'_, B> {
                 window,
             ),
             (None, None) => {
-                kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, m.eps, y, window)
+                crate::kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, m.eps, y, window)
             }
-            _ => Err(kernels_slang::Error::Unsupported {
+            _ => Err(crate::kernels_slang::Error::Unsupported {
                 op: "elemwise.layernorm",
             }),
         }
@@ -539,9 +539,9 @@ impl<B: Backend> Run<'_, B> {
     pub(super) fn rmsnorm_gated_op(
         &self,
         m: &poem_ir::RmsnormGatedMatch,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         let Some(weight) = m.weight else {
-            return Err(kernels_slang::Error::Unsupported {
+            return Err(crate::kernels_slang::Error::Unsupported {
                 op: "elemwise.rmsnorm_gated",
             });
         };
@@ -551,7 +551,7 @@ impl<B: Backend> Run<'_, B> {
             && m.head_dim > 0
             && x.width.is_multiple_of(m.head_dim)
         {
-            return kernels_slang::elemwise::norm::rmsnorm_gated_by(
+            return crate::kernels_slang::elemwise::norm::rmsnorm_gated_by(
                 self.ctx,
                 x,
                 self.attended(m.gate),
@@ -562,7 +562,7 @@ impl<B: Backend> Run<'_, B> {
                 self.row_span(),
             );
         }
-        kernels_slang::elemwise::norm::rmsnorm_gated(
+        crate::kernels_slang::elemwise::norm::rmsnorm_gated(
             self.ctx,
             x,
             self.attended(m.gate),
@@ -578,10 +578,10 @@ impl<B: Backend> Run<'_, B> {
     pub(super) fn res_blend_op(
         &self,
         m: &poem_ir::ResBlendMatch,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         let y = self.tensor(m.y);
         let blocks: Vec<_> = self.stacked_blocks(&m.blocks, y)?;
-        kernels_slang::elemwise::norm::res_blend(
+        crate::kernels_slang::elemwise::norm::res_blend(
             self.ctx,
             self.tensor(m.prefix),
             &blocks,
@@ -598,7 +598,7 @@ impl<B: Backend> Run<'_, B> {
         &self,
         blocks: &[poem_ir::ValueId],
         y: Tensor,
-    ) -> Result<Vec<Tensor>, kernels_slang::Error> {
+    ) -> Result<Vec<Tensor>, crate::kernels_slang::Error> {
         const OP: &str = "elemwise.res_blend";
         let mut out: Vec<Tensor> = blocks.iter().map(|b| self.tensor(*b)).collect();
         let Some(first) = out.first().copied() else {

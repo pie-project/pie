@@ -9,7 +9,7 @@ pub mod windowed;
 
 pub use pools::{GuestPiece, Pools, RingRows, Rows, RsRows, TablePaging, WindowRows};
 
-use kernels_metal::{StateMap, Tensor};
+use crate::kernels_metal::{StateMap, Tensor};
 use poem_ir::{Attn, Def, Dtype, Operation, Trace};
 
 use crate::error::{Fault, Result};

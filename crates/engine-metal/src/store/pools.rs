@@ -5,7 +5,7 @@
 
 use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy};
 use engine::transfer::{DeviceReach, KvRun, MemoryDomain};
-use kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
+use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
@@ -2041,10 +2041,10 @@ impl Pools {
     /// The planes a kv list page holds, as [`Self::copy_kv`] copies them:
     /// where each lies in the page and the bytes a token holds in it.
     #[must_use]
-    pub fn kv_page_planes(&self) -> Vec<kernels_metal::runtime::beam::PagePlane> {
+    pub fn kv_page_planes(&self) -> Vec<crate::kernels_metal::runtime::beam::PagePlane> {
         self.kv_runs()
             .into_iter()
-            .map(|(offset, cell)| kernels_metal::runtime::beam::PagePlane { offset, cell })
+            .map(|(offset, cell)| crate::kernels_metal::runtime::beam::PagePlane { offset, cell })
             .collect()
     }
 

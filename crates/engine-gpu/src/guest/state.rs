@@ -95,7 +95,7 @@ pub struct GuestLayout {
     pub beam: Option<BeamLayout>,
 }
 
-/// A beam group's resident state as `kernels_slang::runtime::beam` lays it:
+/// A beam group's resident state as `crate::kernels_slang::runtime::beam` lays it:
 /// its beams, the pool pages and columns it holds at most, and the frames
 /// in flight a freed page waits out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +129,7 @@ impl BeamLayout {
                     .to_string(),
             );
         }
-        kernels_slang::runtime::beam::admit_lanes(lanes).map_err(|why| why.to_string())?;
+        crate::kernels_slang::runtime::beam::admit_lanes(lanes).map_err(|why| why.to_string())?;
         let frames = frames.max(1);
         let pages = end.div_ceil(page.max(1));
         let cap = lanes
@@ -164,7 +164,7 @@ impl BeamLayout {
     /// Where the set's rs entries start in the state, in words.
     #[must_use]
     pub fn bases_word(&self) -> u64 {
-        kernels_slang::runtime::beam::state_words(self.lanes, self.cap, self.frames)
+        crate::kernels_slang::runtime::beam::state_words(self.lanes, self.cap, self.frames)
     }
 
     /// The state's bytes.

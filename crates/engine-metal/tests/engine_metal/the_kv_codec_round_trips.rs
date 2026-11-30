@@ -25,8 +25,8 @@
 use crate::common::{bf16_bits_to_f32, f32_to_bf16_bits};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::attn::kv_codec;
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::attn::kv_codec;
 use poem_ir::Dtype;
 
 const BLOCK: usize = 256;

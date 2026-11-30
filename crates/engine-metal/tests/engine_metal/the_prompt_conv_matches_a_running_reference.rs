@@ -2,9 +2,9 @@
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::ssm;
-use kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use kernels_metal::{StateMap, Tensor};
+use engine_metal::kernels_metal::ssm;
+use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const WIDTH: u32 = 4;

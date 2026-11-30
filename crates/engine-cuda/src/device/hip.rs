@@ -20,7 +20,7 @@ pub mod held;
 pub mod rt {
     use core::ffi::{c_char, c_int, c_uint, c_void};
 
-    use kernels_cuda::hip::rt as hip;
+    use crate::kernels_cuda::hip::rt as hip;
 
     /// `hipError_t`, every code HIP defines under CUDA's name for it.
     #[repr(i32)]
@@ -301,7 +301,7 @@ pub mod rt {
     /// The device's free bytes as one allocation can take them: HIP's
     /// figure less the wave save areas of this process's queues, which the
     /// driver holds and HIP's figure counts as free
-    /// ([`kernels_cuda::hip::kfd::save_areas`]). Read live, so a queue made
+    /// ([`crate::kernels_cuda::hip::kfd::save_areas`]). Read live, so a queue made
     /// inside a capture window falls inside the window's measure.
     pub unsafe fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError {
         // SAFETY: `hipMemGetInfo` takes the same arguments with the same
@@ -311,7 +311,7 @@ pub mod rt {
             return asked;
         }
         // The load opens every stream it fires on before its pools.
-        match kernels_cuda::hip::kfd::held() {
+        match crate::kernels_cuda::hip::kfd::held() {
             Ok(areas) => {
                 // SAFETY: the caller's live out-parameter, just written.
                 unsafe { *free = (*free).saturating_sub(areas.bytes() as usize) };
@@ -588,7 +588,7 @@ pub mod rt {
 pub mod dr {
     use core::ffi::{c_int, c_uint, c_void};
 
-    use kernels_cuda::hip::rt as hip;
+    use crate::kernels_cuda::hip::rt as hip;
 
     pub use super::rt::cudaError as CUresult;
 
@@ -904,7 +904,7 @@ pub mod dr {
 pub mod nccl {
     use core::ffi::c_int;
 
-    use kernels_cuda::hip::sys;
+    use crate::kernels_cuda::hip::sys;
 
     pub type ncclComm_t = sys::Comm;
     pub type ncclUniqueId = sys::UniqueId;
@@ -969,7 +969,7 @@ pub mod nccl {
 pub mod blas {
     use core::ffi::{c_int, c_void};
 
-    use kernels_cuda::hip::sys;
+    use crate::kernels_cuda::hip::sys;
 
     pub type cublasHandle_t = *mut c_void;
 
@@ -1003,8 +1003,8 @@ pub mod blas {
             // SAFETY: the caller's `handle` contract, forwarded to rocBLAS's
             // entry of the same signature.
             // A handle holding no workspace of its own: its calls run on laid
-            // slabs (`kernels_cuda::hip::blas::create`).
-            Ok(_) => cublasStatus_t::of(unsafe { kernels_cuda::hip::blas::create(handle) }),
+            // slabs (`crate::kernels_cuda::hip::blas::create`).
+            Ok(_) => cublasStatus_t::of(unsafe { crate::kernels_cuda::hip::blas::create(handle) }),
             Err(_) => cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR,
         }
     }

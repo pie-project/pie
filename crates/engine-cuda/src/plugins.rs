@@ -36,7 +36,7 @@ use poem_ir::{
 use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
 /// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
-fn blas_handle(ctx: &kernels_cuda::Ctx, op: &'static str) -> *mut c_void {
+fn blas_handle(ctx: &crate::kernels_cuda::Ctx, op: &'static str) -> *mut c_void {
     #[cfg(not(feature = "rocm"))]
     {
         ctx.cublas(op).unwrap_or(core::ptr::null_mut())
@@ -219,14 +219,6 @@ impl LoadedPacks {
                     outs: p.outs.clone(),
                     attrs: p.attrs.clone(),
                 });
-        }
-
-        // Register consolidated static `pie-kernels-cuda` C-ABI pack entries (N6.2).
-        #[cfg(not(feature = "rocm"))]
-        {
-            for &entry in pie_kernels_cuda::PACK_ENTRIES {
-                packs.register_static(entry)?;
-            }
         }
 
         // Collect all unique spec indices referenced by covers in `trace`.
@@ -681,11 +673,16 @@ impl LoadedPacks {
         Ok(())
     }
 
-    /// Returns the number of registered `PieKernelVtable` plugins (both
-    /// consolidated static `pie-kernels-*` entries and dynamic `.so` drops).
+    /// Returns the number of loaded Tier-1 `.poem` kernel specs and Tier-2 `.so`
+    /// `PieKernelVtable` plugins.
     #[must_use]
     pub fn plugin_count(&self) -> usize {
         self.registry.len()
+            + self
+                .specs
+                .iter()
+                .filter(|s| !matches!(s.impl_, KernelImpl::Builtin))
+                .count()
     }
 
     /// Dispatches a `Binding::Pack(bid)` realization if its [`KernelSpec::impl_`]
@@ -750,7 +747,7 @@ impl LoadedPacks {
                     0
                 } else {
                     match run.ctx().stage() {
-                        kernels_cuda::ArgValue::Ptr(p) => p,
+                        crate::kernels_cuda::ArgValue::Ptr(p) => p,
                         _ => 0,
                     }
                 };
@@ -979,7 +976,7 @@ impl LoadedPacks {
                 0
             } else {
                 match run.ctx().stage() {
-                    kernels_cuda::ArgValue::Ptr(p) => p,
+                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
                     _ => 0,
                 }
             };
@@ -1137,10 +1134,10 @@ impl LoadedPacks {
                         let mut out_t = run.tensor(out_id);
                         let res = if lane_shaped {
                             run.unseated(|| {
-                                kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
+                                crate::kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
                             })
                         } else {
-                            kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
+                            crate::kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
                         };
                         if let Err(e) = res {
                             return Err(KernelError::Backend {
@@ -1365,7 +1362,7 @@ impl LoadedPacks {
                 0
             } else {
                 match run.ctx().stage() {
-                    kernels_cuda::ArgValue::Ptr(p) => p,
+                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
                     _ => 0,
                 }
             };
@@ -1580,13 +1577,13 @@ impl LoadedPacks {
             blas_handle(run.ctx(), "so_plugin"),
             &raw const comm,
         );
-        // Borrow the live `kernels_cuda::Ctx` (carrying `tuning`, `stage`, `pad`,
+        // Borrow the live `crate::kernels_cuda::Ctx` (carrying `tuning`, `stage`, `pad`,
         // `cublas`, and device props) for the duration of this synchronous
         // `enqueue()` call so consolidated CUDA packs honor every profile knob
         // (e.g. `elemwise.rows_vec`, `pdl`) and staged CUDA Graph window.
         handles.device_props = core::ptr::from_ref(run.ctx()).cast();
         let device_window_ptr = match run.ctx().stage() {
-            kernels_cuda::ArgValue::Ptr(ptr) => ptr,
+            crate::kernels_cuda::ArgValue::Ptr(ptr) => ptr,
             _ => 0,
         };
         let ctx = PieEnqueueCtx {
@@ -1762,7 +1759,7 @@ fn map_dtype(dt: Dtype) -> PieDtype {
     }
 }
 
-fn tensor_to_view(t: kernels_cuda::Tensor, mutable: bool) -> PieTensorView {
+fn tensor_to_view(t: crate::kernels_cuda::Tensor, mutable: bool) -> PieTensorView {
     let mut flags = PIE_TENSOR_FLAG_CONTIGUOUS;
     if mutable {
         flags |= PIE_TENSOR_FLAG_MUTABLE;

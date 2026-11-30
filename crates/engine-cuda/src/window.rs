@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use crate::device::conditional::Kind;
 use crate::device::graph::Event;
-use kernels_cuda::Tensor;
+use crate::kernels_cuda::Tensor;
 use poem_compiler::{CompiledModel, Lowering, Phase, Region};
 use poem_exec::fire::{EventId, MaskSpan, Sink, WindowTable, fallback};
 use poem_exec::store::check::{self, rebase};
@@ -1014,7 +1014,7 @@ pub const BODY: u32 = u32::MAX;
 pub struct Conditionals<'a> {
     pub main: *mut core::ffi::c_void,
     pub body: *mut core::ffi::c_void,
-    pub setter: &'a kernels_cuda::Ctx,
+    pub setter: &'a crate::kernels_cuda::Ctx,
     pub windows: &'a Windows,
     pub at: &'a Cell<u32>,
 }
@@ -1261,13 +1261,13 @@ impl Sink for Cursor<'_> {
             match kind {
                 Kind::If => {
                     let (indptr, lanes, absent, win) = self.count_of(cond, region);
-                    kernels_cuda::runtime::graph::set_conditional(
+                    crate::kernels_cuda::runtime::graph::set_conditional(
                         cond.setter,
                         handle,
                         indptr,
                         lanes,
                         absent,
-                        kernels_cuda::runtime::graph::Arm::Set,
+                        crate::kernels_cuda::runtime::graph::Arm::Set,
                         win,
                     )
                     .map_err(|why| Fault::Unbound {
@@ -1282,13 +1282,13 @@ impl Sink for Cursor<'_> {
                         if absent {
                             return Err(unlowered(lowering));
                         }
-                        kernels_cuda::runtime::graph::set_switch(
+                        crate::kernels_cuda::runtime::graph::set_switch(
                             cond.setter,
                             handle,
                             arm,
                             indptr,
                             lanes,
-                            kernels_cuda::runtime::graph::Arm::Set,
+                            crate::kernels_cuda::runtime::graph::Arm::Set,
                             win,
                         )
                         .map_err(|why| Fault::Unbound {

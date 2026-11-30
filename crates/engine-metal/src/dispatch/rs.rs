@@ -1,7 +1,7 @@
-use kernels_metal::runtime::blit;
-use kernels_metal::ssm;
-use kernels_metal::ssm::Committed;
-use kernels_metal::{Error, Tensor};
+use crate::kernels_metal::runtime::blit;
+use crate::kernels_metal::ssm;
+use crate::kernels_metal::ssm::Committed;
+use crate::kernels_metal::{Error, Tensor};
 use poem_ir::{Operation, Ssm, ValueId};
 
 use crate::rs::{Convolved, Seat};

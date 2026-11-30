@@ -45,7 +45,7 @@ impl FrameShell for Shell {
         let ahead = self.rs_ahead.clone();
         // Nor does it carry any set's written end.
         let written = self.written.clone();
-        let built = kernels_cuda::tally::counts().built;
+        let built = crate::kernels_cuda::tally::counts().built;
         let prepared = self.prepare_step(step);
         self.count_built_in_fire(built);
         if prepared.is_err() {
@@ -64,7 +64,7 @@ impl FrameShell for Shell {
             .slot
             .take()
             .expect("a `Prepared` holds its staging slot until `enqueue` borrows it");
-        let built = kernels_cuda::tally::counts().built;
+        let built = crate::kernels_cuda::tally::counts().built;
         let enqueued = self.enqueue_on(&mut p, &slot);
         self.count_built_in_fire(built);
         match enqueued {
@@ -101,7 +101,7 @@ impl Shell {
         if self.arming || !self.cache.bodies_sealed() {
             return;
         }
-        let built = kernels_cuda::tally::counts().built - before;
+        let built = crate::kernels_cuda::tally::counts().built - before;
         if built == 0 {
             return;
         }
@@ -238,7 +238,7 @@ fn readout_extent(rows: u32, bucket: u32, readouts: usize) -> u64 {
     if readouts == 0 {
         return 0;
     }
-    let pad = kernels_cuda::Pad { rows, bucket };
+    let pad = crate::kernels_cuda::Pad { rows, bucket };
     u64::from(pad.extent(u32::try_from(readouts).unwrap_or(u32::MAX)))
 }
 
@@ -1942,7 +1942,7 @@ impl Shell {
             if moves { "do" } else { "do not" }
         );
         // A decoding lane replays its carried rows in its decode step's own
-        // kernels (`dispatch::ssm`, `kernels_cuda::ssm::Carry`), in the body
+        // kernels (`dispatch::ssm`, `crate::kernels_cuda::ssm::Carry`), in the body
         // that buffers; only a wider lane's replay runs extended.
         let rs_extends = composition
             .lanes()
@@ -1963,14 +1963,14 @@ impl Shell {
             _ if rs_lands => record::RsBody::Buffers,
             _ => record::RsBody::Folds,
         };
-        let mut rs_lanes: Vec<kernels_cuda::runtime::channel::RsLane> = Vec::new();
+        let mut rs_lanes: Vec<crate::kernels_cuda::runtime::channel::RsLane> = Vec::new();
         // The slot addresses of the pages the lanes alone on their sets read
         // or write, a lane's after another's.
         let mut lane_pages: Vec<u64> = Vec::new();
         // Each lane's replayed rows as (start, count) spans of its buffer
-        // tokens, in order (`kernels_cuda::ssm::Carry::replay_spans`).
+        // tokens, in order (`crate::kernels_cuda::ssm::Carry::replay_spans`).
         let mut rs_spans: Vec<u32> = Vec::new();
-        let mut rs_folds: Vec<kernels_cuda::ssm::GroupFold> = Vec::new();
+        let mut rs_folds: Vec<crate::kernels_cuda::ssm::GroupFold> = Vec::new();
         if rs_body.buffers() {
             let buffers = self.buffers.as_ref().ok_or_else(|| Fault::Unbound {
                 what: "the rs buffer of a fire whose lanes buffer recurrent rows, against a \
@@ -1988,9 +1988,9 @@ impl Shell {
                     0
                 } + row.rows;
                 let RsMove::Scatter { pages, at, .. } = verb else {
-                    rs_lanes.push(kernels_cuda::runtime::channel::RsLane {
+                    rs_lanes.push(crate::kernels_cuda::runtime::channel::RsLane {
                         ext: begin,
-                        ..kernels_cuda::runtime::channel::RsLane::INERT
+                        ..crate::kernels_cuda::runtime::channel::RsLane::INERT
                     });
                     continue;
                 };
@@ -2004,7 +2004,7 @@ impl Shell {
                 // the beams' sets' pages (`PageWork::bases`).
                 let (page_off, skip) = if group_of[row.source as usize].is_some() {
                     (
-                        kernels_cuda::runtime::channel::RsLane::ROWS
+                        crate::kernels_cuda::runtime::channel::RsLane::ROWS
                             | beam_row[row.source as usize],
                         0,
                     )
@@ -2039,7 +2039,7 @@ impl Shell {
                 for span in &rs_reads[fire_lane] {
                     rs_spans.extend([span.start - skip, span.end - span.start]);
                 }
-                rs_lanes.push(kernels_cuda::runtime::channel::RsLane {
+                rs_lanes.push(crate::kernels_cuda::runtime::channel::RsLane {
                     at: *at - skip,
                     replay: rs_replays[fire_lane],
                     replay_off,
@@ -2050,7 +2050,7 @@ impl Shell {
             // Each beam group's fold rows, past every lane's replayed
             // ones, read through its representative lane's pages.
             for (lane, rows) in &group_folds {
-                rs_folds.push(kernels_cuda::ssm::GroupFold {
+                rs_folds.push(crate::kernels_cuda::ssm::GroupFold {
                     lane: *lane as u32,
                     fold_off: rs_spans.len() as u32,
                     rows: rows.len() as u32,

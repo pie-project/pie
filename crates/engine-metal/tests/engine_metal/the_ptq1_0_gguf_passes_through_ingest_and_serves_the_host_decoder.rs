@@ -44,9 +44,9 @@ use poem::{Dtype, Platform, Weight};
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use kernels_metal::linear::qmv;
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use engine_metal::kernels_metal::linear::qmv;
 use poem_ir::Dtype as IrDtype;
 
 // The M1a oracle: `ForkBlock { tensor, block_index, bytes: [u8;28], .. }` +

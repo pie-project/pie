@@ -29,6 +29,7 @@ serde = "1.0"
 thiserror = "2.0"
 
 [build-dependencies]
+blake3 = "1.8"
 poem = { package = "pie-poem", path = "../poem", features = ["star"] }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 rmp-serde = "1.3"

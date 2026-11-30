@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::rs::{LanePlan, Run};
-use kernels_slang::{Segments, Tensor};
+use crate::kernels_slang::{Segments, Tensor};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
 use crate::backend::{Backend, Buffer as _};
@@ -504,7 +504,7 @@ pub struct Seat {
 
     pub commit: Tensor,
 
-    /// The fire's staged rs table (`kernels_slang::ssm::Carry`).
+    /// The fire's staged rs table (`crate::kernels_slang::ssm::Carry`).
     pub carry: Tensor,
 
     pub slots: Tensor,
@@ -534,7 +534,7 @@ pub struct Seat {
     pub rows_ext: u32,
 
     /// The most runs a recurrent copy of the fire moves
-    /// ([`kernels_slang::gather::rows::copy_runs`]): every lane's rows over
+    /// ([`crate::kernels_slang::gather::rows::copy_runs`]): every lane's rows over
     /// the most pages its rung's rows span, twice, and a run of its own
     /// each. The rung's, so every fire of a body copies alike.
     pub run_most: usize,
@@ -551,7 +551,7 @@ pub struct Seat {
 }
 
 /// A fire's beam groups' folds as a carried step's fold twin reads them:
-/// a rs table (`kernels_slang::ssm::Carry`) and slot table of their own,
+/// a rs table (`crate::kernels_slang::ssm::Carry`) and slot table of their own,
 /// a lane a group's set, and their count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Folds {
@@ -757,7 +757,7 @@ impl Seat {
     }
 
     /// The staged rs table as the window from fire lane `lane0` reads it.
-    pub fn carry(&self, lane0: u32) -> Result<kernels_slang::ssm::Carry> {
+    pub fn carry(&self, lane0: u32) -> Result<crate::kernels_slang::ssm::Carry> {
         let stride_words = u32::try_from(self.stride / 4)
             .ok()
             .filter(|_| self.stride.is_multiple_of(4))
@@ -766,7 +766,7 @@ impl Seat {
                 need: self.stride,
                 have: u64::from(u32::MAX),
             })?;
-        Ok(kernels_slang::ssm::Carry {
+        Ok(crate::kernels_slang::ssm::Carry {
             table: self.carry,
             slots: self.slots,
             lane0,
@@ -779,13 +779,13 @@ impl Seat {
     /// lies in an rs page, in words.
     /// The beam groups' folds' rs table from fold `lane0`, as their fold
     /// twins read it.
-    pub fn fold_carry(&self, folds: &Folds, lane0: u32) -> Result<kernels_slang::ssm::Carry> {
+    pub fn fold_carry(&self, folds: &Folds, lane0: u32) -> Result<crate::kernels_slang::ssm::Carry> {
         let stride_words = u32::try_from(self.stride / 4).map_err(|_| Fault::Ceiling {
             what: "words an rs page id counts",
             need: self.stride / 4,
             have: u64::from(u32::MAX),
         })?;
-        Ok(kernels_slang::ssm::Carry {
+        Ok(crate::kernels_slang::ssm::Carry {
             table: folds.table,
             slots: folds.slots,
             lane0,
@@ -794,7 +794,7 @@ impl Seat {
         })
     }
 
-    pub fn carry_plane(&self, cache: u32, role: Role) -> Result<kernels_slang::ssm::CarryPlane> {
+    pub fn carry_plane(&self, cache: u32, role: Role) -> Result<crate::kernels_slang::ssm::CarryPlane> {
         let plane = *self.layout.by_role.get(&(cache, role)).ok_or_else(|| Fault::Unbound {
             what: format!(
                 "the {role:?} plane of state cache row {cache}, which this load buffers no rows of"
@@ -812,7 +812,7 @@ impl Seat {
                     ),
                 })
         };
-        Ok(kernels_slang::ssm::CarryPlane {
+        Ok(crate::kernels_slang::ssm::CarryPlane {
             at: words(at)?,
             row: words(row)?,
         })
@@ -856,7 +856,7 @@ impl Seat {
             .bufs
             .get(segment)
             .copied()
-            .filter(|&handle| handle != kernels_slang::ABSENT)
+            .filter(|&handle| handle != crate::kernels_slang::ABSENT)
             .ok_or(Fault::Ceiling {
                 what: "committed segments of the state pool",
                 need: segment as u64 + 1,
@@ -867,7 +867,7 @@ impl Seat {
 }
 
 /// The snapshot rows one lane lands in a fire (`Lane::rs_snapshots`):
-/// [`kernels_slang::ssm::RS_SNAPSHOTS`] where the trace holds state rows and
+/// [`crate::kernels_slang::ssm::RS_SNAPSHOTS`] where the trace holds state rows and
 /// every op that reads one is a causal conv, a gated delta or a KDA scan,
 /// whose chunked and committed arms land them; else none, and the runtime
 /// cuts a pass at each.
@@ -896,7 +896,7 @@ pub fn snapshots(trace: &poem_ir::Trace) -> u32 {
         )
     });
     if lands && any {
-        kernels_slang::ssm::RS_SNAPSHOTS
+        crate::kernels_slang::ssm::RS_SNAPSHOTS
     } else {
         0
     }
@@ -920,7 +920,7 @@ pub fn run_most(rung_rows: u32, page_tokens: u32, max_lanes: u32) -> usize {
 #[must_use]
 pub fn run_tables(copies: usize, top_rows: u32, max_lanes: u32) -> (u64, u64) {
     let most = run_most(top_rows, 1, max_lanes);
-    let (runs, _, dispatches) = kernels_slang::gather::rows::copy_runs_plan(most);
+    let (runs, _, dispatches) = crate::kernels_slang::gather::rows::copy_runs_plan(most);
     let tables = u64::try_from(copies.saturating_mul(dispatches)).unwrap_or(u64::MAX);
     (tables, 16 + 16 * runs as u64)
 }

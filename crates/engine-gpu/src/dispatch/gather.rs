@@ -12,7 +12,7 @@ impl<B: Backend> DispatchGather for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
-    fn gather(&mut self, op: &Gather) -> Result<(), kernels_slang::Error> {
+    fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_slang::Error> {
         match op {
             Gather::NgramIds {
                 ids,
@@ -33,20 +33,20 @@ impl<B: Backend> Run<'_, B> {
                 // kept as of the fold, as a committed conv's history is.
                 const OP: &str = "gather.ngram_ids_committed";
                 if map.is_some() {
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
                 let seat = self.rs_seat().expect("guarded");
                 let ext_ids = self.rs_extend(OP, &seat, *ids)?;
                 let pool = self.recurrent(*state);
-                kernels_slang::gather::ngram::ngram_ids_committed(
+                crate::kernels_slang::gather::ngram::ngram_ids_committed(
                     self.ctx,
                     ext_ids,
                     self.qo_indptr(),
                     &self.rs_committed(&seat),
-                    &kernels_slang::ssm::StatePool {
+                    &crate::kernels_slang::ssm::StatePool {
                         bank: pool.state,
                         slots: pool.slots,
                         pool: pool.pool,
@@ -79,13 +79,13 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 if map.is_some() {
                     // Engram's id map is not carried by this backend's hasher yet.
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 }
                 let Some(hash) = self.ple_hash(mults, primes, offsets) else {
-                    return Err(kernels_slang::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                 };
                 let pool = self.recurrent(*state);
-                let state_pool = kernels_slang::ssm::StatePool {
+                let state_pool = crate::kernels_slang::ssm::StatePool {
                     bank: pool.state,
                     slots: pool.slots,
                     pool: pool.pool,
@@ -97,7 +97,7 @@ impl<B: Backend> Run<'_, B> {
                     snapshots: None,
                 };
                 if self.is_step_window() {
-                    kernels_slang::gather::ngram::ngram_ids(
+                    crate::kernels_slang::gather::ngram::ngram_ids(
                         self.ctx,
                         self.tensor(*ids),
                         &state_pool,
@@ -111,7 +111,7 @@ impl<B: Backend> Run<'_, B> {
                     )
                 } else {
                     let ids = self.ragged(*ids);
-                    kernels_slang::gather::ngram::ngram_ids_chunked(
+                    crate::kernels_slang::gather::ngram::ngram_ids_chunked(
                         self.ctx,
                         ids.data,
                         ids.indptr,
@@ -139,7 +139,7 @@ impl<B: Backend> Run<'_, B> {
                 // A bank past one binding lands a run of its rows at a time.
                 Some(_) if !self.bank_pieces(*table).is_empty() => {
                     for &(first, bank) in self.bank_pieces(*table) {
-                        kernels_slang::gather::embed::embed_banked_rows(
+                        crate::kernels_slang::gather::embed::embed_banked_rows(
                             self.ctx,
                             self.tensor(*ids),
                             bank,
@@ -150,7 +150,7 @@ impl<B: Backend> Run<'_, B> {
                     }
                     Ok(())
                 }
-                Some(bank) => kernels_slang::gather::embed::embed_banked(
+                Some(bank) => crate::kernels_slang::gather::embed::embed_banked(
                     self.ctx,
                     self.tensor(*ids),
                     bank,
@@ -159,7 +159,7 @@ impl<B: Backend> Run<'_, B> {
                 ),
                 // A table the weight cache streams by its rows.
                 None if let Some(rows) = self.row_table(*table, *ids)? => {
-                    kernels_slang::gather::embed::embed_tabled(
+                    crate::kernels_slang::gather::embed::embed_tabled(
                         self.ctx,
                         self.tensor(*ids),
                         &rows,
@@ -167,7 +167,7 @@ impl<B: Backend> Run<'_, B> {
                         self.tensor(*y),
                     )
                 }
-                None => kernels_slang::gather::embed::embed(
+                None => crate::kernels_slang::gather::embed::embed(
                     self.ctx,
                     self.tensor(*ids),
                     self.tensor(*table),
@@ -181,7 +181,7 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 concat: true,
                 ..
-            } => Err(kernels_slang::Error::Unsupported {
+            } => Err(crate::kernels_slang::Error::Unsupported {
                 op: "gather.embed(mxfp8)",
             }),
             Gather::Embed {
@@ -199,7 +199,7 @@ impl<B: Backend> Run<'_, B> {
                         None => (bank, self.tensor(*ids)),
                     };
                     let guard = bank.codes.rows.min(*vocab);
-                    kernels_slang::gather::embed::embed_concat_banked(
+                    crate::kernels_slang::gather::embed::embed_concat_banked(
                         self.ctx,
                         ids,
                         bank,
@@ -210,7 +210,7 @@ impl<B: Backend> Run<'_, B> {
                 None => {
                     let plane = self.tensor(*table);
                     let guard = plane.rows.min(*vocab);
-                    kernels_slang::gather::embed::embed_concat(
+                    crate::kernels_slang::gather::embed::embed_concat(
                         self.ctx,
                         self.tensor(*ids),
                         plane,
@@ -226,7 +226,7 @@ impl<B: Backend> Run<'_, B> {
                 q,
                 k,
                 v,
-            } => kernels_slang::gather::rows::split_qkv(
+            } => crate::kernels_slang::gather::rows::split_qkv(
                 self.ctx,
                 self.tensor(*packed),
                 *q_width,
@@ -240,7 +240,7 @@ impl<B: Backend> Run<'_, B> {
                 head_dim,
                 q,
                 gate,
-            } => kernels_slang::gather::rows::split_q_gate(
+            } => crate::kernels_slang::gather::rows::split_q_gate(
                 self.ctx,
                 self.tensor(*packed),
                 *head_dim,
@@ -252,7 +252,7 @@ impl<B: Backend> Run<'_, B> {
                 width,
                 left,
                 right,
-            } => kernels_slang::gather::rows::split_rows(
+            } => crate::kernels_slang::gather::rows::split_rows(
                 self.ctx,
                 self.tensor(*x),
                 *width,
@@ -260,14 +260,14 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*right),
             ),
 
-            Gather::PoolRows { x, side, y } => kernels_slang::gather::rows::pool_rows(
+            Gather::PoolRows { x, side, y } => crate::kernels_slang::gather::rows::pool_rows(
                 self.ctx,
                 self.tensor(*x),
                 *side,
                 self.tensor(*y),
             ),
 
-            Gather::MergeRows { x, side, y } => kernels_slang::gather::rows::merge_rows(
+            Gather::MergeRows { x, side, y } => crate::kernels_slang::gather::rows::merge_rows(
                 self.ctx,
                 self.tensor(*x),
                 *side,
@@ -282,7 +282,7 @@ impl<B: Backend> Run<'_, B> {
                 order,
                 temporal,
                 y,
-            } => kernels_slang::gather::pixels::pixels(
+            } => crate::kernels_slang::gather::pixels::pixels(
                 self.ctx,
                 self.tensor(*x),
                 *patch,
@@ -299,7 +299,7 @@ impl<B: Backend> Run<'_, B> {
                 groups,
                 lanes,
                 y,
-            } => kernels_slang::conv::rule::group_first(
+            } => crate::kernels_slang::conv::rule::group_first(
                 self.ctx,
                 self.tensor(*x),
                 self.tensor(*csr),
@@ -312,7 +312,7 @@ impl<B: Backend> Run<'_, B> {
                 groups,
                 lanes,
                 y,
-            } => kernels_slang::conv::rule::group_rows(
+            } => crate::kernels_slang::conv::rule::group_rows(
                 self.ctx,
                 self.tensor(*csr),
                 self.tensor(*groups),
@@ -323,7 +323,7 @@ impl<B: Backend> Run<'_, B> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
                     if x0.dtype == poem_ir::Dtype::Bf16 {
-                        return kernels_slang::elemwise::hc::expand(
+                        return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
                             xs.len() as u32,
@@ -332,9 +332,9 @@ impl<B: Backend> Run<'_, B> {
                     }
                 }
                 let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
-                kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
+                crate::kernels_slang::gather::rows::concat_cols(self.ctx, &xs, self.tensor(*y))
             }
-            Gather::SplitQkvPadded { .. } => Err(kernels_slang::Error::Unsupported {
+            Gather::SplitQkvPadded { .. } => Err(crate::kernels_slang::Error::Unsupported {
                 op: "gather.split_qkv_padded",
             }),
             Gather::GridTaps {
@@ -345,7 +345,7 @@ impl<B: Backend> Run<'_, B> {
                 side,
                 ids,
                 weights,
-            } => kernels_slang::gather::pixels::grid_taps(
+            } => crate::kernels_slang::gather::pixels::grid_taps(
                 self.ctx,
                 self.tensor(*positions),
                 self.tensor(*grids),
@@ -361,7 +361,7 @@ impl<B: Backend> Run<'_, B> {
                 routes,
                 y,
                 y_out: _,
-            } => kernels_slang::gather::rows::scatter_live_rows(
+            } => crate::kernels_slang::gather::rows::scatter_live_rows(
                 self.ctx,
                 self.tensor(*src),
                 self.tensor(*routes),
@@ -377,7 +377,7 @@ impl<B: Backend> Run<'_, B> {
                 scales: None,
                 concat: false,
                 ..
-            } => kernels_slang::gather::embed::embed_weighted(
+            } => crate::kernels_slang::gather::embed::embed_weighted(
                 self.ctx,
                 self.tensor(*ids),
                 self.tensor(*weights),
@@ -387,32 +387,32 @@ impl<B: Backend> Run<'_, B> {
             ),
 
             // The forms no builder makes.
-            Gather::Embed { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Gather::ScatterRows {
                 src,
                 routes,
                 y,
                 y_out: _,
-            } => kernels_slang::gather::rows::scatter_rows(
+            } => crate::kernels_slang::gather::rows::scatter_rows(
                 self.ctx,
                 self.tensor(*src),
                 self.tensor(*routes),
                 self.uncut(*y),
             ),
 
-            Gather::PackRows { x, perm, y } => kernels_slang::gather::rows::pack_rows(
+            Gather::PackRows { x, perm, y } => crate::kernels_slang::gather::rows::pack_rows(
                 self.ctx,
                 self.uncut(*x),
                 self.tensor(*perm),
                 self.tensor(*y),
             ),
-            Gather::UnpackRows { x, perm, y } => kernels_slang::gather::rows::unpack_rows(
+            Gather::UnpackRows { x, perm, y } => crate::kernels_slang::gather::rows::unpack_rows(
                 self.ctx,
                 self.tensor(*x),
                 self.tensor(*perm),
                 self.uncut(*y),
             ),
-            Gather::Rows { x, rows, y } => kernels_slang::gather::rows::gather_rows(
+            Gather::Rows { x, rows, y } => crate::kernels_slang::gather::rows::gather_rows(
                 self.ctx,
                 self.uncut(*x),
                 self.tensor(*rows),
@@ -423,7 +423,7 @@ impl<B: Backend> Run<'_, B> {
                 layer,
                 width,
                 y,
-            } => kernels_slang::gather::rows::select(
+            } => crate::kernels_slang::gather::rows::select(
                 self.ctx,
                 self.tensor(*table),
                 *layer,
@@ -431,7 +431,7 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*y),
             ),
             Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }
     }

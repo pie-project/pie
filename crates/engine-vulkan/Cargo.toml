@@ -19,8 +19,6 @@ toml = "1.1"
 
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 
-kernels-slang = { path = "../kernels-slang" }
-
 engine = { path = "../engine" }
 engine-gpu = { path = "../engine-gpu" }
 
@@ -64,8 +62,8 @@ test-limits = []
 vulkan = [
     "dep:ash",
     "dep:naga",
-    "kernels-slang/spirv",
-    "kernels-slang/probe",
+    "engine-gpu/spirv",
+    "engine-gpu/probe",
 ]
 
 [lints]

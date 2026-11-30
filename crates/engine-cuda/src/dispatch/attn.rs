@@ -1,11 +1,11 @@
-use kernels_cuda::attn::compressed::pool;
-use kernels_cuda::attn::dense;
-use kernels_cuda::attn::dense::voxel;
+use crate::kernels_cuda::attn::compressed::pool;
+use crate::kernels_cuda::attn::dense;
+use crate::kernels_cuda::attn::dense::voxel;
 #[cfg(not(feature = "rocm"))]
-use kernels_cuda::attn::fa2;
+use crate::kernels_cuda::attn::fa2;
 #[cfg(feature = "rocm")]
-use kernels_cuda::attn::paged;
-use kernels_cuda::attn::{self, index, mla, plan, selected};
+use crate::kernels_cuda::attn::paged;
+use crate::kernels_cuda::attn::{self, index, mla, plan, selected};
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operation, StructKind};
@@ -31,17 +31,17 @@ impl Run<'_> {
     fn capture_rows(
         &self,
         op: &'static str,
-    ) -> Result<kernels_cuda::attn::score::CaptureRows, kernels_cuda::Error> {
+    ) -> Result<crate::kernels_cuda::attn::score::CaptureRows, crate::kernels_cuda::Error> {
         self.bindings()
             .score_rows
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: "this load captures no attention scores, so it laid no row tables"
                     .to_string(),
             })
     }
 
-    pub(super) fn attention(&mut self, op: &Attn) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn attention(&mut self, op: &Attn) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Attn::ScoreCapture {
                 q,
@@ -57,7 +57,7 @@ impl Run<'_> {
             } => {
                 let mut q_rows = self.ragged(*q);
                 q_rows.data = self.windowed(q_rows.data);
-                kernels_cuda::attn::score::capture(
+                crate::kernels_cuda::attn::score::capture(
                     self.ctx(),
                     q_rows,
                     self.prefill_plan(*plan),
@@ -74,7 +74,7 @@ impl Run<'_> {
             }
             Attn::ScorePages { .. } => {
                 let span = self.window().span();
-                kernels_cuda::attn::score::pages(
+                crate::kernels_cuda::attn::score::pages(
                     self.ctx(),
                     self.capture_rows("attn.score_pages")?,
                     span.lane_offset,
@@ -488,7 +488,7 @@ impl Run<'_> {
                     );
                 }
                 if floor.is_some() && self.ctx().tuning().compressed_replay() {
-                    return Err(kernels_cuda::Error::Backend {
+                    return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
                         detail: "the window is held above a replay floor, which only the fused \
                                  `fused.pool_attention` reads"
@@ -496,7 +496,7 @@ impl Run<'_> {
                     });
                 }
                 if attn::compressed::decode::ds_rows(&self.pool(*cache)) {
-                    return Err(kernels_cuda::Error::Backend {
+                    return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
                         detail: "the cache holds DeepSeek's quantized rows, which only the fused \
                                  `fused.pool_attention` and `fused.lse_sink` read"
@@ -802,7 +802,7 @@ impl Run<'_> {
                 state,
                 mark,
                 floor,
-            } => kernels_cuda::attn::kv_window::floor(
+            } => crate::kernels_cuda::attn::kv_window::floor(
                 self.ctx(),
                 self.ragged_lanes(*positions),
                 &self.recurrent_absolute(*state),
@@ -818,11 +818,11 @@ impl Run<'_> {
                 // the window that reads these ends does.
                 let pool = self
                     .pool_whole(*cache)
-                    .ok_or_else(|| kernels_cuda::Error::Backend {
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "attn.kv_ends",
                         detail: "a cache over gathered seats".to_string(),
                     })?;
-                kernels_cuda::attn::kv_window::kv_ends(
+                crate::kernels_cuda::attn::kv_window::kv_ends(
                     self.ctx(),
                     self.tensor(*request_of_token),
                     &pool,
@@ -845,12 +845,12 @@ impl Run<'_> {
                 // fire's tables, as DeepSeek's fused decode does.
                 let pool = self
                     .pool_whole(*cache)
-                    .ok_or_else(|| kernels_cuda::Error::Backend {
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: OP,
                         detail: "a window over gathered seats".to_string(),
                     })?;
                 let q = self.tensor(*q);
-                kernels_cuda::attn::compressed::decode::decode(
+                crate::kernels_cuda::attn::compressed::decode::decode(
                     self.ctx(),
                     q,
                     self.tensor(*positions),
@@ -921,7 +921,7 @@ impl Run<'_> {
                 selection,
             } => {
                 if weights.is_some() {
-                    return Err(kernels_cuda::Error::Unsupported {
+                    return Err(crate::kernels_cuda::Error::Unsupported {
                         op: "attn.index_topk",
                     });
                 }
@@ -1161,7 +1161,7 @@ impl Run<'_> {
                     .and_then(|(q, kv)| self.group_mask(q, kv));
                 let mask = match (mask, stated) {
                     (poem_ir::RaggedMask::Stated, Some(stated)) => {
-                        kernels_cuda::attn::ragged::RaggedMask::Custom {
+                        crate::kernels_cuda::attn::ragged::RaggedMask::Custom {
                             bits: stated.bits,
                             indptr: stated.indptr,
                         }
@@ -1171,18 +1171,18 @@ impl Run<'_> {
                         | poem_ir::RaggedMask::GroupBlockDiagonal
                         | poem_ir::RaggedMask::Stated,
                         None,
-                    ) => kernels_cuda::attn::ragged::RaggedMask::None,
+                    ) => crate::kernels_cuda::attn::ragged::RaggedMask::None,
                     (
                         poem_ir::RaggedMask::None | poem_ir::RaggedMask::GroupBlockDiagonal,
                         Some(_),
                     ) => {
-                        return Err(kernels_cuda::Error::Backend {
+                        return Err(crate::kernels_cuda::Error::Backend {
                             op: "attn.ragged",
                             detail: STATED_ONLY.to_string(),
                         });
                     }
                     (poem_ir::RaggedMask::RelativeBias { .. }, Some(_)) => {
-                        return Err(kernels_cuda::Error::Backend {
+                        return Err(crate::kernels_cuda::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention the \
                                   model already biases (a relative bias); the two do not \
@@ -1191,13 +1191,13 @@ impl Run<'_> {
                         });
                     }
                     (poem_ir::RaggedMask::RelativeBias { table, max_len }, None) => {
-                        kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
+                        crate::kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
                             table: self.tensor(*table),
                             max_len: *max_len,
                         }
                     }
                 };
-                kernels_cuda::attn::ragged::ragged(
+                crate::kernels_cuda::attn::ragged::ragged(
                     self.ctx(),
                     self.fire_wide(*q),
                     self.fire_wide(*k),
@@ -1216,7 +1216,7 @@ impl Run<'_> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(kernels_cuda::Error::Unsupported {
+            | Attn::PagedReadout { .. } => Err(crate::kernels_cuda::Error::Unsupported {
                 op: poem_ir::Operands::name(op),
             }),
         }
@@ -1229,7 +1229,7 @@ impl Run<'_> {
     pub(crate) fn applied_masks(
         &self,
         mask: Option<poem_ir::ValueId>,
-    ) -> Option<kernels_cuda::Tensor> {
+    ) -> Option<crate::kernels_cuda::Tensor> {
         mask.map(|mask| self.tensor(mask))
     }
 
@@ -1239,11 +1239,11 @@ impl Run<'_> {
         w: poem_ir::ValueId,
         n: u32,
         k: u32,
-    ) -> Result<kernels_cuda::Tensor, kernels_cuda::Error> {
+    ) -> Result<crate::kernels_cuda::Tensor, crate::kernels_cuda::Error> {
         match self.maybe_planes(w) {
             #[cfg(not(feature = "rocm"))]
             Some((codes, ..)) if codes.dtype == poem_ir::Dtype::E4m3tensor => {
-                Err(kernels_cuda::Error::Backend {
+                Err(crate::kernels_cuda::Error::Backend {
                     op,
                     detail: "a per-tensor e4m3 plane is read by the n-gram gather alone"
                         .to_string(),
@@ -1251,7 +1251,7 @@ impl Run<'_> {
             }
             #[cfg(not(feature = "rocm"))]
             Some((codes, scales, biases)) if codes.dtype == poem_ir::Dtype::Nvfp4 => {
-                kernels_cuda::linear::dequant::nvfp4_plane(
+                crate::kernels_cuda::linear::dequant::nvfp4_plane(
                     self.ctx(),
                     op,
                     codes,
@@ -1259,29 +1259,29 @@ impl Run<'_> {
                     super::linear::tensor_scales(op, biases)?,
                     n,
                     k,
-                    kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                    crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
                 )
             }
             #[cfg(not(feature = "rocm"))]
-            Some((codes, scales, biases)) => kernels_cuda::linear::dequant::decoded_plane(
+            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
                 self.ctx(),
                 op,
                 codes,
                 scales,
-                kernels_cuda::linear::affine::OffsetKind::Post,
+                crate::kernels_cuda::linear::affine::OffsetKind::Post,
                 biases,
                 poem_ir::Dtype::Bf16,
                 n,
                 k,
-                kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
             ),
             #[cfg(feature = "rocm")]
-            Some((codes, scales, biases)) => kernels_cuda::linear::dequant::decoded_plane(
+            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
                 self.ctx(),
                 op,
                 codes,
                 scales,
-                kernels_cuda::linear::affine::OffsetKind::Post,
+                crate::kernels_cuda::linear::affine::OffsetKind::Post,
                 biases,
                 poem_ir::Dtype::Bf16,
                 n,

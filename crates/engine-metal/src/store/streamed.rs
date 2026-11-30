@@ -55,9 +55,9 @@
 //! no weight shape.
 
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightShape};
-use kernels_metal::Tensor;
-use kernels_metal::gather::RowTable;
-use kernels_metal::linear::moe::ExpertTable;
+use crate::kernels_metal::Tensor;
+use crate::kernels_metal::gather::RowTable;
+use crate::kernels_metal::linear::moe::ExpertTable;
 
 /// The address table a streamed weight is read through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +66,10 @@ pub enum Streamed {
     Experts(ExpertTable),
     /// A quantized routed bank's planes (codes, scales, zero points, its
     /// select's bias), at its codes param.
-    Bank(kernels_metal::linear::moe::BankTable),
+    Bank(crate::kernels_metal::linear::moe::BankTable),
     /// A quantized table's planes (codes, scales, zero points), at its
     /// codes param.
-    BankRows(kernels_metal::gather::BankRows),
+    BankRows(crate::kernels_metal::gather::BankRows),
 }
 use poem_compiler::chunk::ChunkRecipe;
 use poem_ir::{Def, Operands, Operation, Trace};
@@ -157,7 +157,7 @@ pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
 /// through an expert table: affine codes at 64/{2,4,8}, 32/2, 128/2 and
-/// MXFP4 (`kernels_metal::linear::moe::BankTable`).
+/// MXFP4 (`crate::kernels_metal::linear::moe::BankTable`).
 fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
     use poem_ir::Dtype;
     matches!(
@@ -506,7 +506,7 @@ impl Shape {
                     && (!used.is_multiple_of(16)
                         || (piece_rows < rows
                             && !piece_rows.is_multiple_of(u64::from(
-                                kernels_metal::linear::moe::BankTable::ROWS,
+                                crate::kernels_metal::linear::moe::BankTable::ROWS,
                             ))))
                 {
                     return None;

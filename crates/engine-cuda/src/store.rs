@@ -13,7 +13,7 @@ mod tier;
 pub use self::tier::*;
 
 use engine::transfer::KvRun;
-use kernels_cuda::{KvPool, RecurrentPool, Tensor};
+use crate::kernels_cuda::{KvPool, RecurrentPool, Tensor};
 use poem_ir::{CacheRow, Def, Dtype, Operands, Trace};
 
 use crate::device::elastic::{self, Commit, PhysicalPool};
@@ -306,7 +306,7 @@ pub struct Seats {
     pub write_state_mask: Tensor,
     pub commit_len: Tensor,
     pub begin_at: Tensor,
-    pub snapshots: kernels_cuda::Snapshots,
+    pub snapshots: crate::kernels_cuda::Snapshots,
 }
 
 impl Seats {
@@ -325,7 +325,7 @@ impl Seats {
     }
 
     #[must_use]
-    pub fn snapshotting(mut self, snapshots: kernels_cuda::Snapshots) -> Seats {
+    pub fn snapshotting(mut self, snapshots: crate::kernels_cuda::Snapshots) -> Seats {
         self.snapshots = snapshots;
         self
     }
@@ -1234,7 +1234,7 @@ impl Pools {
                         slot_stride_elems: step,
                         conv_slab: slab,
                         conv_stride: step,
-                        segments: kernels_cuda::Segments {
+                        segments: crate::kernels_cuda::Segments {
                             table: Tensor::ABSENT,
                             seg_chunks: 0,
                             pieces: row.pieces,
@@ -1747,7 +1747,7 @@ impl Pools {
     /// The planes a full-context kv page holds, as [`Self::copy_kv`] copies
     /// them: where each lies in the page and the bytes a token holds in it.
     #[must_use]
-    pub fn page_planes(&self) -> Vec<kernels_cuda::runtime::channel::PagePlane> {
+    pub fn page_planes(&self) -> Vec<crate::kernels_cuda::runtime::channel::PagePlane> {
         let mut planes = Vec::new();
         for shape in &self.shapes {
             let Shape::Kv {
@@ -1765,7 +1765,7 @@ impl Pools {
             let element = u64::from(elem_size(dtype));
             for (at, &offset) in offsets.iter().enumerate().take(values_plane + 1) {
                 let width = if at == 0 { keys_width } else { values_width };
-                planes.push(kernels_cuda::runtime::channel::PagePlane {
+                planes.push(crate::kernels_cuda::runtime::channel::PagePlane {
                     offset,
                     cell: width * element,
                 });
@@ -2477,11 +2477,11 @@ fn pages_in(
 const GUEST_SHAPES: u64 = 2;
 
 /// Whether this device's kernels map a located table's window by TMA
-/// (`kernels_cuda::linear::moe::windows_mapped`); none does off CUDA.
+/// (`crate::kernels_cuda::linear::moe::windows_mapped`); none does off CUDA.
 fn windows_mapped() -> bool {
     #[cfg(feature = "cuda")]
     {
-        kernels_cuda::linear::moe::windows_mapped()
+        crate::kernels_cuda::linear::moe::windows_mapped()
     }
     #[cfg(not(feature = "cuda"))]
     {

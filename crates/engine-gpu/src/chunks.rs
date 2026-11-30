@@ -72,7 +72,7 @@ pub const RING_ALIGN: u64 = 256;
 
 /// This backend's ring hook: the plain per-layer rings, each layer's W rows
 /// of its keys then as many of its values at [`RING_ALIGN`]
-/// (`kernels_slang::Ring`), row `r` at place `r % W`.
+/// (`crate::kernels_slang::Ring`), row `r` at place `r % W`.
 pub struct Rings;
 
 impl poem_compiler::chunk::RingLayout for Rings {

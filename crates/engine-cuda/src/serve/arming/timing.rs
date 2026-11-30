@@ -18,10 +18,10 @@ impl Shell {
     /// step's median ns and spread.
     pub(in super::super) fn routes_by_body(
         &mut self,
-        base: std::sync::Arc<kernels_cuda::linear::routes::Routes>,
+        base: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>,
         wanted: &std::collections::BTreeMap<
-            kernels_cuda::linear::routes::Shape,
-            kernels_cuda::linear::routes::Wanted,
+            crate::kernels_cuda::linear::routes::Shape,
+            crate::kernels_cuda::linear::routes::Wanted,
         >,
     ) -> Result<crate::rates::ProductTimes> {
         // A load that decodes nothing chooses no decode product's kernel.

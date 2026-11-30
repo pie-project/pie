@@ -44,7 +44,7 @@ pub struct Staged {
 }
 
 /// The boundary of a row stating no mask: past every key.
-pub const NONE: u32 = kernels_slang::attn::sdpa::MASK_NONE;
+pub const NONE: u32 = crate::kernels_slang::attn::sdpa::MASK_NONE;
 
 /// The most a boundary can be in a row's word: one short of [`NONE`].
 const ORIGIN_MAX: u32 = NONE - 1;

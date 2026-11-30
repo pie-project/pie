@@ -1,7 +1,7 @@
-use kernels_metal::Tensor;
-use kernels_metal::gather::ngram;
-use kernels_metal::linear::moe::{self, RegisterRooms, RoutedScratch};
-use kernels_metal::linear::qmm;
+use crate::kernels_metal::Tensor;
+use crate::kernels_metal::gather::ngram;
+use crate::kernels_metal::linear::moe::{self, RegisterRooms, RoutedScratch};
+use crate::kernels_metal::linear::qmm;
 use poem_compiler::{Budget, Budgets, CompiledModel, Fallback, FireRows};
 use poem_exec::fire::fallback;
 use poem_exec::store::arena::rect;
@@ -162,7 +162,7 @@ impl Scratch {
         compiled: &CompiledModel,
         budgets: &Budgets,
         paging: Paging,
-        tuning: &kernels_metal::Tuning,
+        tuning: &crate::kernels_metal::Tuning,
     ) -> Result<Scratch> {
         let budget = &budgets.tokens;
         let map = &compiled.arena;
@@ -276,7 +276,7 @@ impl Scratch {
             .max()
             .map(|n| {
                 // MPP splits up to twice `split_rows` rows, padded to 32.
-                let kernels_metal::tuning::QmmMpp { split_rows, .. } = tuning.qmm_mpp_tiles();
+                let crate::kernels_metal::tuning::QmmMpp { split_rows, .. } = tuning.qmm_mpp_tiles();
                 let mpp_rows = u64::from(2 * split_rows).div_ceil(32) * 32;
                 let slices = u64::from(tuning.qmm_splitk_max());
                 split_partial_room(
@@ -347,7 +347,7 @@ impl Scratch {
             .filter(|groups| *groups > 0)
             .map(|groups| {
                 let clips = budgets.max_clips().max(1);
-                let floats = kernels_metal::conv::group_norm::scratch_floats(clips, groups);
+                let floats = crate::kernels_metal::conv::group_norm::scratch_floats(clips, groups);
                 let mut at = 0u64;
                 Room::lay(&mut at, floats.div_ceil(4).max(1), 4, Dtype::F32)
             });
@@ -486,7 +486,7 @@ impl Scratch {
         groups: u32,
     ) -> Option<Result<(Tensor, Tensor)>> {
         let room = self.spatial?;
-        let splits = kernels_metal::conv::group_norm::SPLITS;
+        let splits = crate::kernels_metal::conv::group_norm::SPLITS;
         let partial_floats = u64::from(clips) * u64::from(splits) * u64::from(groups) * 4;
         let stat_floats = u64::from(clips) * u64::from(groups) * 2;
         if partial_floats + stat_floats > u64::from(room.rows) * u64::from(room.width) {

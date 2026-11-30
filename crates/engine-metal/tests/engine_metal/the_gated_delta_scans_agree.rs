@@ -2,15 +2,15 @@
 
 //! The gated-delta scans agree: each kernel fired directly from its file
 //! (`ssm/gated_delta.metal`'s per-step and committed entries) and each
-//! through `kernels_metal::ssm`'s dispatch (the step, committed and chunked
+//! through `engine_metal::kernels_metal::ssm`'s dispatch (the step, committed and chunked
 //! scans, plain and staged) leave the same bank and output, row by row.
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use kernels_metal::ssm::{self, Committed};
-use kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use kernels_metal::{StateMap, Tensor};
+use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use engine_metal::kernels_metal::ssm::{self, Committed};
+use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const K_HEADS: u32 = 16;

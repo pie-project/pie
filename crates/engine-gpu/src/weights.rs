@@ -11,7 +11,7 @@ use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_s
 use checkpoint::serving::Stamp;
 use checkpoint::types::{ScaleForm, TensorId};
 use engine::load::Tiers;
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 use poem_ir::{Dtype, ParamSource, Trace};
 
 use crate::backend::{Backend, Buffer as _, Context as _, Memory};
@@ -107,7 +107,7 @@ pub struct NgramHashes<B: Backend> {
 
 impl<B: Backend> NgramHashes<B> {
     pub fn write(device: &B::Context, trace: &Trace) -> Result<NgramHashes<B>> {
-        use kernels_slang::gather::ngram;
+        use crate::kernels_slang::gather::ngram;
         use poem_ir::{Gather, Operation};
         let mut held: Vec<(Box<[u64]>, u64)> = Vec::new();
         let mut at = 0u64;
@@ -151,7 +151,7 @@ impl<B: Backend> NgramHashes<B> {
         primes: &[u64],
         offsets: &[u64],
     ) -> Option<Result<Tensor>> {
-        let want = kernels_slang::gather::ngram::hash_constants(mults, primes, offsets);
+        let want = crate::kernels_slang::gather::ngram::hash_constants(mults, primes, offsets);
         let (key, start) = self.held.iter().find(|(key, _)| **key == *want)?;
         let plane = self.plane.as_ref()?;
         let bytes = 8 * key.len() as u64;
@@ -319,7 +319,7 @@ impl<B: Backend> Weights<B> {
                 Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
             };
             weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
-                Some(pairing) => WeightRow::Planes(kernels_slang::Bank {
+                Some(pairing) => WeightRow::Planes(crate::kernels_slang::Bank {
                     codes: dense(place, at)?,
                     scales: dense(&places[pairing.scales], pairing.scales)?,
                     biases: pairing.biases.map(|b| dense(&places[b], b)).transpose()?,
@@ -878,7 +878,7 @@ fn bank_pieces<B: Backend>(
     at: usize,
     pairing: &Pairing,
     ceiling: u64,
-) -> Result<Vec<(u32, kernels_slang::Bank)>> {
+) -> Result<Vec<(u32, crate::kernels_slang::Bank)>> {
     const STEP: u64 = 256;
     let planes: Vec<&Place> = [Some(at), Some(pairing.scales), pairing.biases]
         .into_iter()
@@ -924,7 +924,7 @@ fn bank_pieces<B: Backend>(
         let n = per.min(rows - first);
         out.push((
             u32::try_from(first).unwrap_or(u32::MAX),
-            kernels_slang::Bank {
+            crate::kernels_slang::Bank {
                 codes: view(&places[at], first, n)?,
                 scales: view(&places[pairing.scales], first, n)?,
                 biases: pairing

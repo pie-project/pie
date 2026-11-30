@@ -1,5 +1,5 @@
 //! flux2-mini's VAE decode on the wafer: its `vae.decode` reading compiled by the grid compiler
-//! (`kernels_cerebras::compile::stream::grid`) from the trace alone. On the host, the compile's own
+//! (`engine_cerebras::kernels_cerebras::compile::stream::grid`) from the trace alone. On the host, the compile's own
 //! program (`grid::emulate`) is engine-cpu's decode within the bf16 tolerance;
 //! `flux_2_minis_vae_on_the_fabric` (ignored) runs it on a fabric (`READING_OUT`, `READING_CLIP`).
 
@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use engine_cpu::Forward;
 use engine_cpu::forward::{StreamLane, StreamStep, Values};
-use kernels_cerebras::compile::stream::{grid, tiled};
+use engine_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
 use poem_ir::ValueId;
 
 /// diffusers' decode of the pipeline's latent: 64 x 64 pixels.
@@ -61,7 +61,7 @@ fn forward(trace: &poem_ir::Trace, ckpt: &Path) -> Forward {
     let landed = engine_cerebras::prepare::land(trace, &contract, ckpt).expect("it lands");
     Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as kernels_cerebras::compile::tiles::Params>::get(
+            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));

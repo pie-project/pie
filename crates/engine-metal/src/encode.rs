@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use kernels_metal::{ArgValue, Encode, Error, Fire};
+use crate::kernels_metal::{ArgValue, Encode, Error, Fire};
 
 use crate::device::ctx::Frame;
 use crate::device::{Context, Handles, Pipelines, handles::NIL};
@@ -18,7 +18,7 @@ pub struct Sink<'a> {
     /// The event a `signal` or `wait` fences the frame on; none unless this
     /// load hands work to the Neural Engine.
     #[cfg(target_vendor = "apple")]
-    handoff: Option<&'a kernels_metal::ane::Handoff>,
+    handoff: Option<&'a crate::kernels_metal::ane::Handoff>,
     /// The frame is dropped uncommitted: a hand-off's fences are left out.
     #[cfg(target_vendor = "apple")]
     dry: bool,
@@ -237,7 +237,7 @@ impl<'a> Sink<'a> {
     /// Arms the hand-off `signal` and `wait` fence on.
     #[cfg(target_vendor = "apple")]
     #[must_use]
-    pub fn with_handoff(mut self, handoff: Option<&'a kernels_metal::ane::Handoff>) -> Self {
+    pub fn with_handoff(mut self, handoff: Option<&'a crate::kernels_metal::ane::Handoff>) -> Self {
         self.handoff = handoff;
         self
     }

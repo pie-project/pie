@@ -1,5 +1,5 @@
-use kernels_metal::Tensor;
-use kernels_metal::gather;
+use crate::kernels_metal::Tensor;
+use crate::kernels_metal::gather;
 use poem_compiler::Region;
 use poem_exec::KernelError;
 use poem_exec::fire::{Serve, fallback};
@@ -162,7 +162,7 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn move_rows(&self, region: &Region, out: bool) -> Result<(), kernels_metal::Error> {
+    fn move_rows(&self, region: &Region, out: bool) -> Result<(), crate::kernels_metal::Error> {
         let index = self.gathered_rows(region)?;
         for slot in &self.staged_copy().slots {
             let moving = if out { slot.written } else { slot.read };
@@ -181,12 +181,12 @@ impl Run<'_> {
     /// The row map a copied region's window carries. `Windows::of` and
     /// `Serve::copies` read the same table, so a copied window without one
     /// is a mis-carved fire, refused by name.
-    fn gathered_rows(&self, region: &Region) -> Result<Tensor, kernels_metal::Error> {
+    fn gathered_rows(&self, region: &Region) -> Result<Tensor, crate::kernels_metal::Error> {
         self.window()?
             .gathered
             .as_ref()
             .map(|gathered| gathered.rows)
-            .ok_or_else(|| kernels_metal::Error::Backend {
+            .ok_or_else(|| crate::kernels_metal::Error::Backend {
                 op: "copy",
                 detail: format!(
                     "region {} is copied and its window carries no row map",

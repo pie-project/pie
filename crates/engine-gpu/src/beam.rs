@@ -3,7 +3,7 @@
 //! the host knows (each group's working set's reserve and frozen slots, the
 //! slot its beams write, its lanes' staged tables) and run on the device
 //! from the group's resident state and the parents its last epilogue wrote
-//! (`kernels_slang::runtime::beam`: the step, then the page copies), ahead
+//! (`crate::kernels_slang::runtime::beam`: the step, then the page copies), ahead
 //! of the fire's forward in queue order: the fire's feed frame
 //! (`Shell::feed`), behind the passes that wrote the parents.
 //!
@@ -29,7 +29,7 @@
 
 use engine::program::ScratchPlace;
 use eta_compiler::codegen::launch::LaunchPackage;
-use kernels_slang::runtime::beam as kb;
+use crate::kernels_slang::runtime::beam as kb;
 
 use crate::backend::{Backend, Buffer as _};
 use crate::error::{Fault, Result};
@@ -41,7 +41,7 @@ use crate::store::layout::INSTANCE;
 
 /// The ints a lane's header takes in the staged rs table.
 fn kb_carry_header() -> usize {
-    kernels_slang::ssm::CARRY_HEADER as usize
+    crate::kernels_slang::ssm::CARRY_HEADER as usize
 }
 
 fn refused(why: String) -> Fault {
@@ -214,7 +214,7 @@ pub struct Staged<'a> {
 }
 
 /// What a hybrid's fire stages that a plan reads (§11): the staged rs
-/// table (`kernels_slang::ssm::Carry`) and its first word in the store, each
+/// table (`crate::kernels_slang::ssm::Carry`) and its first word in the store, each
 /// lane's header in it and whether its decode steps carry its rows, each
 /// lane's buffer base and its set's rs pages (units), the rows an rs page
 /// holds, the rs planes (first word in a page, words a row) and the pool

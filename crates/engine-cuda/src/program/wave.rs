@@ -1,4 +1,4 @@
-use kernels_cuda::runtime::channel::{self, BumpLane, PublishLane, PullLane, SettleLane, Ticket};
+use crate::kernels_cuda::runtime::channel::{self, BumpLane, PublishLane, PullLane, SettleLane, Ticket};
 
 use crate::device::Context;
 use crate::error::Result;
@@ -238,7 +238,7 @@ impl Wave {
 #[cfg(test)]
 mod tests {
     use super::Wave;
-    use kernels_cuda::runtime::channel::{BumpLane, PublishLane, PullLane, SettleLane, Ticket};
+    use crate::kernels_cuda::runtime::channel::{BumpLane, PublishLane, PullLane, SettleLane, Ticket};
 
     fn ticket(slot: u32) -> Ticket {
         Ticket {

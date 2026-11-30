@@ -1,9 +1,5 @@
 //! engine-cuda's integration tests, one binary: each module was a test file.
 
-// On ROCm the engine's kernels are kernels-rocm's, under kernels-cuda's name.
-#[cfg(feature = "rocm")]
-extern crate kernels_rocm as kernels_cuda;
-
 pub use common::POOL;
 
 mod bound;
@@ -57,6 +53,8 @@ mod a_guest_slot_parks_on_the_host_and_comes_back;
 mod a_k2_single_pass_poem_kernels_gate_a;
 #[cfg(feature = "cuda")]
 mod a_k3_macro_p2p_and_tier2_so_gate;
+#[cfg(feature = "cuda")]
+mod a_k4_consensus_and_overlay_fallback_gate;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
 mod a_lane_reads_no_slot_its_set_has_not_written;

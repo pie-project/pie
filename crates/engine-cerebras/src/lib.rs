@@ -12,6 +12,8 @@ pub mod device;
 mod facts;
 pub mod floor;
 pub mod guest;
+#[path = "kernels_cerebras/lib.rs"]
+pub mod kernels_cerebras;
 pub mod prepare;
 pub mod reading;
 pub mod sdk;

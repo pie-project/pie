@@ -619,7 +619,7 @@ impl Pipelines {
     }
 
     /// The pipeline of kernels-slang's module `key` (an instantiation at a
-    /// tier, `kernels_slang::key`), from `file`; built on first use.
+    /// tier, `engine_gpu::kernels_slang::key`), from `file`; built on first use.
     pub fn get(
         &self,
         device: &Context,
@@ -636,7 +636,7 @@ impl Pipelines {
         #[cfg(target_arch = "wasm32")]
         tracing::info!(
             key,
-            form = if one && kernels_slang::wgsl_one_segment(key).is_some() {
+            form = if one && engine_gpu::kernels_slang::wgsl_one_segment(key).is_some() {
                 "s1"
             } else {
                 "4"
@@ -693,16 +693,16 @@ impl Pipelines {
 /// the pool laid whole in one binding.
 #[must_use]
 pub fn one_segment(limit: u32) -> bool {
-    limit < kernels_slang::POOL_OWN_MAX + kernels_slang::SEGMENTS as u32
+    limit < engine_gpu::kernels_slang::POOL_OWN_MAX + engine_gpu::kernels_slang::SEGMENTS as u32
 }
 
 /// kernels-slang's module `key` of `file`, as this shell compiles it: its
 /// one-segment form where `one` (and `key` binds the pool).
 fn module(file: &'static str, key: &'static str, one: bool) -> Result<String> {
-    if one && let Some(wgsl) = kernels_slang::wgsl_one_segment(key) {
+    if one && let Some(wgsl) = engine_gpu::kernels_slang::wgsl_one_segment(key) {
         return Ok(without_subgroup_enable(&promote_storage(wgsl)));
     }
-    let wgsl = kernels_slang::wgsl(key).ok_or(Fault::Shader {
+    let wgsl = engine_gpu::kernels_slang::wgsl(key).ok_or(Fault::Shader {
         file,
         entrypoint: key,
         why: "kernels-slang holds no WGSL module by that key (built without \

@@ -11,7 +11,7 @@ pub mod rows;
 
 use engine::chunk::{ChunkFacts, ChunkTable, Evacuation, ShapeId, SlotCopy};
 use engine::transfer::{KvRun, MemoryDomain};
-use kernels_slang::{KvPool, Segments, Tensor};
+use crate::kernels_slang::{KvPool, Segments, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
@@ -84,7 +84,7 @@ pub struct Seats {
 
     /// `4 + pieces` ints a lane where the fire reads windowed rows: its
     /// folded index, buffer base, first row of the fire, folded index after
-    /// it, and its record's units (`kernels_slang::Ring::lanes`).
+    /// it, and its record's units (`crate::kernels_slang::Ring::lanes`).
     pub ring_lanes: Tensor,
 }
 
@@ -1458,7 +1458,7 @@ impl<B: Backend> Pools<B> {
                     let words = self.unit(paged.shape())? / 4;
                     let plane = |width: u64| {
                         Tensor::new(
-                            kernels_slang::ABSENT,
+                            crate::kernels_slang::ABSENT,
                             cells,
                             u32::try_from(width).unwrap_or(u32::MAX),
                             dtype,
@@ -1479,7 +1479,7 @@ impl<B: Backend> Pools<B> {
                             u32::try_from(keys / 4).unwrap_or(u32::MAX),
                             u32::try_from(values / 4).unwrap_or(u32::MAX),
                         ],
-                        ring: ring.map(|ring| kernels_slang::Ring {
+                        ring: ring.map(|ring| crate::kernels_slang::Ring {
                             lanes: seats.ring_lanes,
                             rows: ring.rows,
                             piece: ring.piece,
@@ -1500,7 +1500,7 @@ impl<B: Backend> Pools<B> {
                     ..
                 } => CachePool::Recurrent(RecurrentPool {
                     state: Tensor::new(
-                        kernels_slang::ABSENT,
+                        crate::kernels_slang::ABSENT,
                         self.paging.slots,
                         u32::try_from(stride).unwrap_or(u32::MAX),
                         dtype,
@@ -1522,7 +1522,7 @@ impl<B: Backend> Pools<B> {
                 let stride = u32::try_from(self.unit(state.paged.shape())? / 4).unwrap_or(u32::MAX);
                 Ok((
                     state.row,
-                    kernels_slang::attn::pool::PoolState {
+                    crate::kernels_slang::attn::pool::PoolState {
                         pool: segments,
                         origin: [
                             u32::try_from(state.kv / 4).unwrap_or(u32::MAX),

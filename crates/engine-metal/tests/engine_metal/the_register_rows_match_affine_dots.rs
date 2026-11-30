@@ -3,8 +3,8 @@
 use crate::common::{bf16, noise};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::linear::qmm;
-use kernels_metal::{Bank, Tensor};
+use engine_metal::kernels_metal::linear::qmm;
+use engine_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 #[test]
@@ -334,7 +334,7 @@ fn a_norm_lays_the_table_its_projections_read() {
                 (tensor(&x_b), tensor(&plain_out_b), tensor(&laid_out_b));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            kernels_metal::elemwise::norm::residual_add_rmsnorm(
+            engine_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm(
                 &sink,
                 x_t,
                 tensor(&plain_res_b),
@@ -344,7 +344,7 @@ fn a_norm_lays_the_table_its_projections_read() {
                 plain_out,
             )
             .expect("norm");
-            kernels_metal::elemwise::norm::residual_add_rmsnorm_table(
+            engine_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm_table(
                 &sink,
                 x_t,
                 tensor(&laid_res_b),
@@ -469,8 +469,8 @@ fn a_swiglu_lays_the_table_its_down_reads() {
             let yh = bind(&upload(&vec![0x5a; (m * n * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain).expect("swiglu");
-            kernels_metal::linear::mlp::swiglu_table(
+            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain).expect("swiglu");
+            engine_metal::kernels_metal::linear::mlp::swiglu_table(
                 &sink,
                 packed_t,
                 k,
@@ -636,8 +636,8 @@ fn a_gate_lays_the_table_its_out_projection_reads() {
             let th = bind(&upload(&vec![0xa5; (table_rows * k * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain).expect("gate");
-            kernels_metal::elemwise::gate::sigmoid_mul_table(
+            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain).expect("gate");
+            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul_table(
                 &sink,
                 gate,
                 laid,
@@ -696,12 +696,12 @@ fn a_plain_norm_lays_the_table_its_projections_read() {
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
             if plus_one {
-                kernels_metal::elemwise::norm::rmsnorm_plus_one(&sink, x_t, w_t, 1e-6, plain)
+                engine_metal::kernels_metal::elemwise::norm::rmsnorm_plus_one(&sink, x_t, w_t, 1e-6, plain)
             } else {
-                kernels_metal::elemwise::norm::rmsnorm(&sink, x_t, w_t, 1e-6, plain)
+                engine_metal::kernels_metal::elemwise::norm::rmsnorm(&sink, x_t, w_t, 1e-6, plain)
             }
             .expect("norm");
-            kernels_metal::elemwise::norm::rmsnorm_table(
+            engine_metal::kernels_metal::elemwise::norm::rmsnorm_table(
                 &sink,
                 x_t,
                 w_t,

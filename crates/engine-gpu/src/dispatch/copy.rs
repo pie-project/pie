@@ -1,5 +1,5 @@
-use kernels_slang::Tensor;
-use kernels_slang::gather::rows;
+use crate::kernels_slang::Tensor;
+use crate::kernels_slang::gather::rows;
 use poem_compiler::Region;
 use poem_exec::KernelError;
 use poem_exec::fire::{Serve, fallback};
@@ -142,7 +142,7 @@ impl<B: Backend> Run<'_, B> {
         Ok(())
     }
 
-    fn move_rows(&self, region: &Region, out: bool) -> Result<(), kernels_slang::Error> {
+    fn move_rows(&self, region: &Region, out: bool) -> Result<(), crate::kernels_slang::Error> {
         let index = self.gathered_rows(region);
         for slot in &self.staged_copy().slots {
             let moving = if out { slot.written } else { slot.read };

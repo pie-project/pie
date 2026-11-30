@@ -158,7 +158,7 @@ impl Pipelines {
     pub(crate) fn at(
         &self,
         device: &ProtocolObject<dyn MTLDevice>,
-        fire: kernels_metal::Fire,
+        fire: crate::kernels_metal::Fire,
     ) -> Result<Pipeline> {
         let key = (fire.file, fire.entrypoint, fire.stamp, fire.page_strides);
         if let Some(pipeline) = self.pipelines.borrow().get(&key) {
@@ -293,7 +293,7 @@ impl Pipelines {
         Ok(pipeline)
     }
 
-    pub fn warm(&self, device: &super::Context, fire: kernels_metal::Fire) -> Result<()> {
+    pub fn warm(&self, device: &super::Context, fire: crate::kernels_metal::Fire) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
             self.at(device.device(), fire).map(|_| ())
@@ -308,7 +308,7 @@ impl Pipelines {
     pub fn entrypoints(&self, device: &super::Context, file: &'static str) -> Result<Vec<String>> {
         #[cfg(target_vendor = "apple")]
         {
-            let library = self.library(device.device(), kernels_metal::Fire::at(file, ""))?;
+            let library = self.library(device.device(), crate::kernels_metal::Fire::at(file, ""))?;
             Ok(library
                 .functionNames()
                 .iter()
@@ -326,13 +326,13 @@ impl Pipelines {
     fn library(
         &self,
         device: &ProtocolObject<dyn MTLDevice>,
-        fire: kernels_metal::Fire,
+        fire: crate::kernels_metal::Fire,
     ) -> Result<Library> {
         let key = (fire.file, fire.stamp);
         if let Some(library) = self.libraries.borrow().get(&key) {
             return Ok(library.clone());
         }
-        let mut flat = kernels_metal::resolve(fire.file).map_err(|missing| Fault::Shader {
+        let mut flat = crate::kernels_metal::resolve(fire.file).map_err(|missing| Fault::Shader {
             file: fire.file,
             entrypoint: fire.entrypoint,
             why: format!("includes `{missing}`, which this crate does not ship"),

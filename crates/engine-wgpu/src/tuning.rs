@@ -43,7 +43,7 @@ pub enum Qmm {
 impl Qmm {
     fn fits_shape(&self, at: &QmmAt) -> bool {
         match self {
-            Qmm::Tiled { .. } => at.k % i64::from(kernels_slang::linear::qmm::TILE_K) == 0,
+            Qmm::Tiled { .. } => at.k % i64::from(engine_gpu::kernels_slang::linear::qmm::TILE_K) == 0,
             Qmm::Qmv => true,
         }
     }
@@ -157,7 +157,7 @@ impl Tuning {
     #[cfg(feature = "wgpu")]
     pub fn hold_decodes(
         &mut self,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         decodes: &[(u32, bool)],
         windowed: &[(u32, bool)],
         limit: u32,
@@ -172,15 +172,15 @@ impl Tuning {
             .chain(windowed.iter().map(|&decode| (decode, true)));
         let mut unsplit: Vec<(u32, bool)> = Vec::new();
         for ((head_dim, lse), ring) in forms {
-            let [whole, split] = kernels_slang::attn::sdpa::decode_kernels(
-                kernels_slang::Target::Wgsl,
+            let [whole, split] = engine_gpu::kernels_slang::attn::sdpa::decode_kernels(
+                engine_gpu::kernels_slang::Target::Wgsl,
                 self.sdpa(tier, head_dim),
                 head_dim,
                 lse,
                 ring,
             )?
             .map(|fire| {
-                let key = kernels_slang::key(fire.entrypoint, fire.tier).ok_or(
+                let key = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or(
                     engine_gpu::Fault::Shader {
                         file: fire.file,
                         entrypoint: fire.entrypoint,
@@ -275,8 +275,8 @@ impl Tuning {
 }
 
 /// WGSL has no subgroup tier; four strips a workgroup (kernels-slang.md §15).
-const KQUANT: kernels_slang::linear::kquant::Tactic = kernels_slang::linear::kquant::Tactic {
-    tier: kernels_slang::Tier::Baseline,
+const KQUANT: engine_gpu::kernels_slang::linear::kquant::Tactic = engine_gpu::kernels_slang::linear::kquant::Tactic {
+    tier: engine_gpu::kernels_slang::Tier::Baseline,
     slices: 4,
 };
 
@@ -288,8 +288,8 @@ const KQUANT: kernels_slang::linear::kquant::Tactic = kernels_slang::linear::kqu
 /// its adapter from wgpu, so every tab pays for them, about 3% of a prefill.
 const TAB_PREFILL_WORK: u64 = 1 << 19;
 
-fn qmm_rung(rung: Qmm) -> kernels_slang::linear::qmm::Qmm {
-    use kernels_slang::linear::qmm::Qmm as Rung;
+fn qmm_rung(rung: Qmm) -> engine_gpu::kernels_slang::linear::qmm::Qmm {
+    use engine_gpu::kernels_slang::linear::qmm::Qmm as Rung;
     match rung {
         Qmm::Tiled { crossover_tg } => Rung::Tiled { crossover_tg },
         Qmm::Qmv => Rung::Qmv { vecs: 2 },
@@ -310,8 +310,8 @@ impl engine_gpu::backend::Tactics for Tuning {
         rows: u32,
         columns: u32,
         contraction: u32,
-        bank: kernels_slang::Bank,
-    ) -> Vec<kernels_slang::linear::qmm::Qmm> {
+        bank: engine_gpu::kernels_slang::Bank,
+    ) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
         let at = self.qmm_at(rows, columns, contraction, bank.bits, bank.group);
         self.qmm(&at).into_iter().map(qmm_rung).collect()
     }
@@ -321,8 +321,8 @@ impl engine_gpu::backend::Tactics for Tuning {
         capacity: u32,
         columns: u32,
         contraction: u32,
-        bank: kernels_slang::Bank,
-    ) -> Vec<kernels_slang::linear::qmm::Qmm> {
+        bank: engine_gpu::kernels_slang::Bank,
+    ) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
         let at = |rows| self.qmm_at(rows, columns, contraction, bank.bits, bank.group);
         self.qmm_between(&at(1), &at(capacity.max(1)))
             .into_iter()
@@ -330,14 +330,14 @@ impl engine_gpu::backend::Tactics for Tuning {
             .collect()
     }
 
-    fn kquant(&self) -> kernels_slang::linear::kquant::Tactic {
+    fn kquant(&self) -> engine_gpu::kernels_slang::linear::kquant::Tactic {
         KQUANT
     }
 
     /// The vector kernel folds by shuffles where the adapter's subgroups
     /// hold a 32-lane strip.
-    fn gemm(&self, tier: kernels_slang::Tier, _rows: u32) -> kernels_slang::linear::gemm::Tactic {
-        kernels_slang::linear::gemm::Tactic {
+    fn gemm(&self, tier: engine_gpu::kernels_slang::Tier, _rows: u32) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
+        engine_gpu::kernels_slang::linear::gemm::Tactic {
             tier,
             vector: 0,
             wide: true,
@@ -347,31 +347,31 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// One tactic at every row count.
     fn gemm_tactics(
         &self,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         _capacity: u32,
-    ) -> Vec<kernels_slang::linear::gemm::Tactic> {
-        vec![kernels_slang::linear::gemm::Tactic {
+    ) -> Vec<engine_gpu::kernels_slang::linear::gemm::Tactic> {
+        vec![engine_gpu::kernels_slang::linear::gemm::Tactic {
             tier,
             vector: 0,
             wide: true,
         }]
     }
 
-    fn batch(&self, pairs: u32, experts: u32) -> kernels_slang::linear::moe::select::Batch {
-        kernels_slang::linear::moe::select::Batch {
+    fn batch(&self, pairs: u32, experts: u32) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
+        engine_gpu::kernels_slang::linear::moe::select::Batch {
             tile: self.moe_tile_rows(pairs, experts),
             padded: self.moe_sorted_rows(pairs, experts),
-            tier: kernels_slang::Tier::Baseline,
+            tier: engine_gpu::kernels_slang::Tier::Baseline,
             sort_lanes: 256,
         }
     }
 
-    fn routed_tier(&self, tier: kernels_slang::Tier) -> kernels_slang::Tier {
+    fn routed_tier(&self, tier: engine_gpu::kernels_slang::Tier) -> engine_gpu::kernels_slang::Tier {
         tier
     }
 
-    fn lora_tier(&self) -> kernels_slang::Tier {
-        kernels_slang::Tier::Baseline
+    fn lora_tier(&self) -> engine_gpu::kernels_slang::Tier {
+        engine_gpu::kernels_slang::Tier::Baseline
     }
 
     /// The adapter's tier (its subgroup prefill tile where every subgroup
@@ -379,8 +379,8 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// 26-61% slower through wgpu on an RTX 4090) and prefill tiles of 16
     /// rows of 16 lanes, the 256 invocations WebGPU's default workgroup
     /// holds.
-    fn sdpa(&self, tier: kernels_slang::Tier, _head_dim: u32) -> kernels_slang::attn::sdpa::Tactic {
-        kernels_slang::attn::sdpa::Tactic {
+    fn sdpa(&self, tier: engine_gpu::kernels_slang::Tier, _head_dim: u32) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
+        engine_gpu::kernels_slang::attn::sdpa::Tactic {
             tier,
             narrow: false,
             decode_threads: 256,
@@ -405,9 +405,9 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// The recurrences fold their norms through workgroup memory, as WGSL
     /// does everywhere; a chunked or committed recurrence holds its state in
     /// registers from 64 rows, the threshold this engine has always run at.
-    fn recurrent(&self) -> kernels_slang::ssm::gdn_recurrent::Tactic {
-        kernels_slang::ssm::gdn_recurrent::Tactic {
-            tier: kernels_slang::Tier::Baseline,
+    fn recurrent(&self) -> engine_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
+        engine_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
+            tier: engine_gpu::kernels_slang::Tier::Baseline,
             register_min_rows: 64,
         }
     }
@@ -463,11 +463,11 @@ mod tests {
 
     /// An adapter binding a stage too few storage buffers for every pool
     /// kernel's own beside four segments (fewer than
-    /// `kernels_slang::POOL_OWN_MAX` + 4) takes the one-segment forms: the
+    /// `engine_gpu::kernels_slang::POOL_OWN_MAX` + 4) takes the one-segment forms: the
     /// pool is one binding.
     #[test]
     fn the_pool_is_one_segment_below_every_kernels_four() {
-        let four = kernels_slang::POOL_OWN_MAX + kernels_slang::SEGMENTS as u32;
+        let four = engine_gpu::kernels_slang::POOL_OWN_MAX + engine_gpu::kernels_slang::SEGMENTS as u32;
         for (limit, one) in [
             (8, true),
             (10, true),
@@ -492,11 +492,11 @@ mod tests {
     fn an_adapter_of_10_storage_buffers_takes_the_one_segment_decode() {
         let mut tuning = tuning();
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &[(64, false)], &[], 10)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &[(64, false)], &[], 10)
             .unwrap();
         assert!(!tuning.binds_split(64, false));
         let refused = tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &[(64, false)], &[], 8)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &[(64, false)], &[], 8)
             .unwrap_err();
         assert_eq!(
             refused.to_string(),
@@ -515,14 +515,14 @@ mod tests {
         let decodes = [(64, false), (64, true)];
         let mut tuning = tuning();
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &[], 16)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &[], 16)
             .unwrap();
         assert!(tuning.binds_split(64, false) && tuning.binds_split(64, true));
         // A decode the load did not hold is not split.
         assert!(!tuning.binds_split(128, false));
         for limit in [14, 13, 12] {
             tuning
-                .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &[], limit)
+                .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &[], limit)
                 .unwrap();
             assert!(
                 tuning.binds_split(64, false) && tuning.binds_split(64, true),
@@ -530,11 +530,11 @@ mod tests {
             );
         }
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &[], 11)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &[], 11)
             .unwrap();
         assert!(tuning.binds_split(64, false) && !tuning.binds_split(64, true));
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &[], 10)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &[], 10)
             .unwrap();
         assert!(!tuning.binds_split(64, false) && !tuning.binds_split(64, true));
     }
@@ -548,16 +548,16 @@ mod tests {
         let mut tuning = tuning();
         for limit in [12, 14, 15] {
             tuning
-                .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &decodes, limit)
+                .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, limit)
                 .unwrap();
             assert!(tuning.binds_split(64, false), "at {limit}");
         }
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &decodes, 11)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, 11)
             .unwrap();
         assert!(!tuning.binds_split(64, false));
         tuning
-            .hold_decodes(kernels_slang::Tier::Baseline, &decodes, &decodes, 10)
+            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, 10)
             .unwrap();
         assert!(!tuning.binds_split(64, false));
     }

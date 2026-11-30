@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine::rs::{LanePlan, Run};
-use kernels_metal::Tensor;
+use crate::kernels_metal::Tensor;
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
 use crate::device::{Buffer, Handles};
@@ -113,10 +113,10 @@ pub fn compact(trace: &Trace) -> bool {
                 dilation,
                 ..
             }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
-                kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
+                crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
             Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
-                kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim)
+                crate::kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim)
             }
             _ => false,
         }
@@ -125,7 +125,7 @@ pub fn compact(trace: &Trace) -> bool {
 }
 
 /// The snapshot rows one lane lands in a fire (`Lane::rs_snapshots`):
-/// [`kernels_metal::ssm::RS_SNAPSHOTS`] where every op that reads a
+/// [`crate::kernels_metal::ssm::RS_SNAPSHOTS`] where every op that reads a
 /// state slot is a conv or gated-delta scan, whose prompt arms land them;
 /// else none, and a pass is cut at each.
 #[must_use]
@@ -153,7 +153,7 @@ pub fn snapshots(trace: &Trace) -> u32 {
         )
     });
     if lands && any {
-        kernels_metal::ssm::RS_SNAPSHOTS
+        crate::kernels_metal::ssm::RS_SNAPSHOTS
     } else {
         0
     }
@@ -758,7 +758,7 @@ pub struct Seat {
     /// The fire's beam groups' folds before each recurrent layer's step,
     /// read through `pages`; `None` where no group
     /// folds this fire.
-    pub folds: Option<kernels_metal::ssm::GroupFolds>,
+    pub folds: Option<crate::kernels_metal::ssm::GroupFolds>,
     pub ext: RefCell<HashMap<u32, Tensor>>,
     /// The gate preps whose gates the verify scan derives as it stages its
     /// rows, by the gates value: the `[b | a]` projection, `dt_bias` and
@@ -873,7 +873,7 @@ impl Seat {
             rows_ext,
             pages,
             page_ints,
-            folds: folds.map(|(table, count)| kernels_metal::ssm::GroupFolds { table, count }),
+            folds: folds.map(|(table, count)| crate::kernels_metal::ssm::GroupFolds { table, count }),
             ext: RefCell::new(HashMap::new()),
             prepped: RefCell::new(HashMap::new()),
         })
@@ -881,14 +881,14 @@ impl Seat {
 
     /// The buffer of the plane `value` is read into, as a verify arm reads
     /// it through the page table; `None` without a page table or a plane.
-    pub fn paged(&self, handles: &Handles, value: ValueId) -> Option<kernels_metal::ssm::Paged> {
+    pub fn paged(&self, handles: &Handles, value: ValueId) -> Option<crate::kernels_metal::ssm::Paged> {
         let pages = self.pages?;
         let plane = *self.layout.in_of.get(&value.0)?;
         let at = self.plane_at[plane];
         let view = handles
             .cut(*self.pool.first()?, at, self.first_bytes.checked_sub(at)?)
             .ok()?;
-        Some(kernels_metal::ssm::Paged {
+        Some(crate::kernels_metal::ssm::Paged {
             slab: Tensor::new(view, 1, 1, Dtype::U8),
             pages,
             page_tokens: self.page_tokens,

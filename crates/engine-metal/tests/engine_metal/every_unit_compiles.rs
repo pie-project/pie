@@ -18,7 +18,7 @@ fn every_unit_compiles() {
     let pipelines = Pipelines::new();
     let mut failed = Vec::new();
     let mut units = 0;
-    for (file, _) in kernels_metal::SOURCES {
+    for (file, _) in engine_metal::kernels_metal::SOURCES {
         if !file.ends_with(".metal") {
             continue;
         }

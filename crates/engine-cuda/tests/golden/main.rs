@@ -3,8 +3,6 @@
 //! read their fixtures.
 
 // On ROCm the engine's kernels are kernels-rocm's, under kernels-cuda's name.
-#[cfg(feature = "rocm")]
-extern crate kernels_rocm as kernels_cuda;
 
 #[cfg(feature = "device")]
 #[path = "../engine_cuda/common/boot.rs"]

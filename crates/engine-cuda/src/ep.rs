@@ -9,8 +9,8 @@
 //! launches can wait on a peer spinning for the rank that waits.
 #![allow(unsafe_code)]
 
-use kernels_cuda::Tensor;
-use kernels_cuda::collective::{EP_MAX_RANKS, EP_SIGNAL_BYTES, Ep, Landing, ep_scratch_bytes};
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::collective::{EP_MAX_RANKS, EP_SIGNAL_BYTES, Ep, Landing, ep_scratch_bytes};
 
 use crate::error::{Fault, Result};
 use crate::run::SlotTable;
@@ -379,7 +379,7 @@ pub fn wire(ordinals: &[i32], widest: Widest, queues: u32) -> Result<Vec<Wire>> 
     for &a in ordinals {
         bases.push(carve(a, ordinals, &parts)?);
         crate::device::ctx::bind_thread(a)?;
-        kernels_cuda::collective::load_ep().map_err(crate::error::kernel)?;
+        crate::kernels_cuda::collective::load_ep().map_err(crate::error::kernel)?;
     }
     let mut signals = [0u64; EP_MAX_RANKS as usize];
     for (s, b) in signals.iter_mut().zip(&bases) {
@@ -445,7 +445,7 @@ pub mod rebalance;
 /// One MoE layer's placement on a rank's device: the table its dispatches
 /// read, and where in the rank's loads they add each local slot's rows.
 struct Layer {
-    place: kernels_cuda::collective::Placement,
+    place: crate::kernels_cuda::collective::Placement,
     table: crate::device::Buffer,
     /// The byte offset of the layer's `slots` u32 counters in
     /// [`EpRank::loads`].
@@ -510,7 +510,7 @@ impl EpRank {
                 .collect();
             let mut table = crate::device::Buffer::zeroed(bytes.len())?;
             table.write(0, &bytes)?;
-            let place = kernels_cuda::collective::Placement {
+            let place = crate::kernels_cuda::collective::Placement {
                 table: table.ptr(),
                 stride,
                 experts,
@@ -653,7 +653,7 @@ impl EpRank {
     }
 
     #[must_use]
-    pub fn placement(&self, layer: u32) -> Option<kernels_cuda::collective::Placement> {
+    pub fn placement(&self, layer: u32) -> Option<crate::kernels_cuda::collective::Placement> {
         self.layers.get(&layer).map(|l| l.place)
     }
 }

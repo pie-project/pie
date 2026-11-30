@@ -17,7 +17,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             };
             match call.symbol.as_str() {
                 "fused.softcap" => {
-                    kernels_slang::attn::merge::logit_softcap(
+                    crate::kernels_slang::attn::merge::logit_softcap(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         call.attr(0).as_f32(),
@@ -26,7 +26,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.mla_latents" => {
-                    kernels_slang::attn::mla::latents(
+                    crate::kernels_slang::attn::mla::latents(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -39,7 +39,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.mla_latents_rope" => {
-                    kernels_slang::attn::mla::latents_rope(
+                    crate::kernels_slang::attn::mla::latents_rope(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -55,7 +55,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.hc_mix" => {
-                    kernels_slang::elemwise::hc::mix(
+                    crate::kernels_slang::elemwise::hc::mix(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -69,9 +69,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     let o_t = self.tensor(call.req_in(0));
                     let hyper_t = self.tensor(call.req_in(2));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[hyper_t], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[hyper_t], dst)
                         .and_then(|()| {
-                            kernels_slang::elemwise::hc::inject(
+                            crate::kernels_slang::elemwise::hc::inject(
                                 self.ctx,
                                 o_t,
                                 self.tensor(call.req_in(1)),
@@ -88,17 +88,17 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     if let (Some(lo), Some(hi)) =
                         (call.attr(0).as_opt_f32(), call.attr(1).as_opt_f32())
                     {
-                        kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                             .and_then(|()| {
-                                kernels_slang::elemwise::pointwise::clamp(self.ctx, lo, hi, dst)
+                                crate::kernels_slang::elemwise::pointwise::clamp(self.ctx, lo, hi, dst)
                             })
                             .map_err(crate::error::kernel)?;
                         return Ok(true);
                     }
                     if let (Some(lo), Some(hi)) = (call.opt_in(1), call.opt_in(2)) {
-                        kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                             .and_then(|()| {
-                                kernels_slang::elemwise::pointwise::clamp_learned(
+                                crate::kernels_slang::elemwise::pointwise::clamp_learned(
                                     self.ctx,
                                     self.tensor(lo),
                                     self.tensor(hi),
@@ -112,9 +112,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.standardize" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::elemwise::norm::standardize(
+                            crate::kernels_slang::elemwise::norm::standardize(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
                                 self.tensor(call.req_in(2)),
@@ -127,9 +127,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.snake" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::elemwise::pointwise::snake(
+                            crate::kernels_slang::elemwise::pointwise::snake(
                                 self.ctx,
                                 dst,
                                 self.tensor(call.req_in(1)),
@@ -140,7 +140,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.ple_gate" => {
-                    kernels_slang::elemwise::hc::ple_gate(
+                    crate::kernels_slang::elemwise::hc::ple_gate(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -152,7 +152,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.hc_rmsnorm_f32" => {
-                    kernels_slang::elemwise::hc::rmsnorm_f32(
+                    crate::kernels_slang::elemwise::hc::rmsnorm_f32(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         call.attr(0).as_f32(),
@@ -162,7 +162,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.hc_collapse" => {
-                    kernels_slang::elemwise::hc::collapse(
+                    crate::kernels_slang::elemwise::hc::collapse(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -179,9 +179,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.gate_sigmoid_mul" if !call.attr(0).as_bool() => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::elemwise::pointwise::sigmoid_mul(
+                            crate::kernels_slang::elemwise::pointwise::sigmoid_mul(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
                                 dst,
@@ -191,7 +191,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.hc_fold" => {
-                    kernels_slang::elemwise::hc::fold(
+                    crate::kernels_slang::elemwise::hc::fold(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -203,7 +203,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.merge_lse" => {
-                    kernels_slang::attn::merge::merge_lse(
+                    crate::kernels_slang::attn::merge::merge_lse(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -220,9 +220,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.index_layernorm_rope" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::attn::index::layernorm_rope(
+                            crate::kernels_slang::attn::index::layernorm_rope(
                                 self.ctx,
                                 dst,
                                 self.tensor(call.req_in(1)),
@@ -239,9 +239,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.index_rope" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::attn::index::rope(
+                            crate::kernels_slang::attn::index::rope(
                                 self.ctx,
                                 dst,
                                 self.tensor(call.req_in(1)),
@@ -255,7 +255,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     return Ok(true);
                 }
                 "fused.moe_sigmoid_gate_add" => {
-                    kernels_slang::linear::moe::combine::sigmoid_gate_add(
+                    crate::kernels_slang::linear::moe::combine::sigmoid_gate_add(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -267,14 +267,14 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 }
                 "fused.modulate" => {
                     let form = match call.attr(0).as_str() {
-                        "scale_shift" => kernels_slang::elemwise::modulate::Form::ScaleShift,
-                        "scale" => kernels_slang::elemwise::modulate::Form::Scale,
-                        "tanh_gate" => kernels_slang::elemwise::modulate::Form::TanhGate,
+                        "scale_shift" => crate::kernels_slang::elemwise::modulate::Form::ScaleShift,
+                        "scale" => crate::kernels_slang::elemwise::modulate::Form::Scale,
+                        "tanh_gate" => crate::kernels_slang::elemwise::modulate::Form::TanhGate,
                         _ => continue,
                     };
                     let m = call.req_in(1);
                     let lanes = call.opt_in(2);
-                    kernels_slang::elemwise::modulate::modulate(
+                    crate::kernels_slang::elemwise::modulate::modulate(
                         self.ctx,
                         form,
                         self.tensor(call.req_in(0)),
@@ -295,7 +295,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                         .expert_table("linear.moe_bias_sum", None, Some(bias), routes_t)
                         .map_err(crate::error::kernel)?
                     {
-                        Some(table) => kernels_slang::linear::moe::combine::bias_sum_tabled(
+                        Some(table) => crate::kernels_slang::linear::moe::combine::bias_sum_tabled(
                             self.ctx,
                             self.tensor(call.req_in(0)),
                             &table,
@@ -303,7 +303,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                             self.tensor(call.req_in(3)),
                             self.tensor(call.req_out(0)),
                         ),
-                        None => kernels_slang::linear::moe::combine::bias_sum(
+                        None => crate::kernels_slang::linear::moe::combine::bias_sum(
                             self.ctx,
                             self.tensor(call.req_in(0)),
                             self.tensor(bias),
@@ -319,12 +319,12 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     let src = self.tensor(call.req_in(1));
                     let dst = self.tensor(call.req_out(0));
                     if src.buf != dst.buf {
-                        kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                             .map_err(crate::error::kernel)?;
                     }
                     if let Some(g) = call.opt_in(2) {
                         let lanes = call.opt_in(3);
-                        kernels_slang::elemwise::modulate::gated_residual_add(
+                        crate::kernels_slang::elemwise::modulate::gated_residual_add(
                             self.ctx,
                             dst,
                             match lanes {
@@ -336,7 +336,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                         )
                         .map_err(crate::error::kernel)?;
                     } else {
-                        kernels_slang::elemwise::pointwise::residual_add(
+                        crate::kernels_slang::elemwise::pointwise::residual_add(
                             self.ctx,
                             self.tensor(call.req_in(0)),
                             dst,
@@ -348,9 +348,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 "fused.add_bias" => {
                     let src = self.tensor(call.req_in(0));
                     let dst = self.tensor(call.req_out(0));
-                    kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                         .and_then(|()| {
-                            kernels_slang::elemwise::pointwise::add_bias(
+                            crate::kernels_slang::elemwise::pointwise::add_bias(
                                 self.ctx,
                                 self.tensor(call.req_in(1)),
                                 dst,
@@ -371,7 +371,7 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                 }
                 // Combined form (comb=true, i.e. !independent) only; independent runs on loop floor.
                 "fused.hc_gates" if !call.attr(0).as_bool() => {
-                    kernels_slang::elemwise::hc::gates(
+                    crate::kernels_slang::elemwise::hc::gates(
                         self.ctx,
                         self.tensor(call.req_in(0)),
                         self.tensor(call.req_in(1)),
@@ -493,8 +493,8 @@ impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
-    fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), kernels_slang::Error> {
-        use kernels_slang::conv::{conv3d, group_norm, resample, rule};
+    fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
+        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
         use poem_ir::Conv;
         let ctx = self.ctx;
         let t = |id: poem_ir::ValueId| self.tensor(id);
@@ -549,7 +549,7 @@ impl<B: Backend> Run<'_, B> {
                 y,
             } => {
                 if cache.is_some() {
-                    return Err(kernels_slang::Error::Unsupported {
+                    return Err(crate::kernels_slang::Error::Unsupported {
                         op: "conv.conv3d (with a frame cache)",
                     });
                 }
@@ -589,7 +589,7 @@ impl<B: Backend> Run<'_, B> {
             } => {
                 let clips = self.tensor(*grid).rows;
                 let (partials, stats) = self.spatial_moments(clips, *groups).ok_or_else(|| {
-                    kernels_slang::Error::Backend {
+                    crate::kernels_slang::Error::Backend {
                         op: "conv.group_norm",
                         detail: format!(
                             "this load reserved no moment plane for {clips} clip(s) at \
@@ -722,7 +722,7 @@ impl<B: Backend> Run<'_, B> {
                 t(*y),
                 self.grid_base(*tgrid, *y),
             ),
-            Conv::CacheStore { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Conv::CacheStore { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
         }
     }
 }

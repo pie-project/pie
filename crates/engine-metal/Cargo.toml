@@ -27,9 +27,10 @@ fault-injection = []
 test-limits = []
 
 [dependencies]
+dtype = { package = "pie-dtype", path = "../dtype" }
+poem-loop = { path = "../poem-loop" }
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-kernels-metal = { path = "../kernels-metal" }
 
 engine = { path = "../engine" }
 
@@ -93,6 +94,9 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "MTL4CommandQueue",
     "MTLResourceStateCommandEncoder",
 ] }
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 engine-metal = { path = ".", features = ["fault-injection", "test-limits"] }

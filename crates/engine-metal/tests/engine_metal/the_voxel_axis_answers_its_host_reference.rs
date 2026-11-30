@@ -3,9 +3,9 @@
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::attn::voxel;
-use kernels_metal::conv::{conv3d, group_norm, resample, rule};
-use kernels_metal::{StateMap, Tensor};
+use engine_metal::kernels_metal::attn::voxel;
+use engine_metal::kernels_metal::conv::{conv3d, group_norm, resample, rule};
+use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 type Case = (

@@ -1,4 +1,4 @@
-use kernels_metal::attn;
+use crate::kernels_metal::attn;
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::{Attn, IndexScore, Operands, RaggedMask, StructKind};
 
@@ -18,16 +18,16 @@ impl Run<'_> {
 
     /// The fire's capturing lanes' rows: a score op runs only in a fire one
     /// of whose lanes captures.
-    fn capture_seat(&self) -> Result<crate::run::CaptureSeat, kernels_metal::Error> {
+    fn capture_seat(&self) -> Result<crate::run::CaptureSeat, crate::kernels_metal::Error> {
         self.bindings()
             .capture
-            .ok_or_else(|| kernels_metal::Error::Backend {
+            .ok_or_else(|| crate::kernels_metal::Error::Backend {
                 op: "attn.score_capture",
                 detail: "this fire runs a score capture and none of its lanes captures".to_string(),
             })
     }
 
-    fn attention(&mut self, op: &Attn) -> Result<(), kernels_metal::Error> {
+    fn attention(&mut self, op: &Attn) -> Result<(), crate::kernels_metal::Error> {
         match op {
             Attn::ScoreCapture {
                 q,
@@ -109,7 +109,7 @@ impl Run<'_> {
                 match self.declared(*plan)? {
                     StructKind::AttnPlan => {}
                     other => {
-                        return Err(kernels_metal::Error::Backend {
+                        return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.plan",
                             detail: format!("it defines a {other:?}, which is no attn plan kind"),
                         });
@@ -226,7 +226,7 @@ impl Run<'_> {
             ),
             // A DSpark stage's windows are served on CUDA.
             Attn::KvEnds { .. } | Attn::WindowSink { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
                 // A selection's arm reads no per-lane mask: a lane stating
@@ -581,7 +581,7 @@ impl Run<'_> {
                 lse: Some(_),
                 selection: None,
                 ..
-            } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::MlaDecode {
                 window: Some(_),
                 selection: None,
@@ -591,7 +591,7 @@ impl Run<'_> {
                 window: Some(_),
                 selection: None,
                 ..
-            } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::MlaDecode {
                 q,
                 plan: _,
@@ -722,7 +722,7 @@ impl Run<'_> {
                 bias: Some(_),
                 lse: None,
                 ..
-            } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::Ragged {
                 q,
                 k,
@@ -744,7 +744,7 @@ impl Run<'_> {
                         indptr: stated.indptr,
                     },
                     (RaggedMask::None | RaggedMask::GroupBlockDiagonal, Some(_)) => {
-                        return Err(kernels_metal::Error::Backend {
+                        return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention its model states \
                                      none on: only an attention the model text spells \
@@ -757,7 +757,7 @@ impl Run<'_> {
                         None,
                     ) => attn::ragged::RaggedMask::Segments,
                     (RaggedMask::RelativeBias { .. }, Some(_)) => {
-                        return Err(kernels_metal::Error::Backend {
+                        return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.ragged",
                             detail: "a lane states an attention mask over an attention the \
                                      model already biases (a relative bias); the two do not \
@@ -799,7 +799,7 @@ impl Run<'_> {
                 selection,
             } => {
                 let Some(scores) = self.index_scores()? else {
-                    return Err(kernels_metal::Error::Unsupported {
+                    return Err(crate::kernels_metal::Error::Unsupported {
                         op: "attn.index_topk",
                     });
                 };
@@ -837,7 +837,7 @@ impl Run<'_> {
                 selection,
             } => {
                 let Some(scores) = self.index_scores()? else {
-                    return Err(kernels_metal::Error::Unsupported {
+                    return Err(crate::kernels_metal::Error::Unsupported {
                         op: "attn.index_topk",
                     });
                 };
@@ -860,7 +860,7 @@ impl Run<'_> {
             Attn::IndexTopk {
                 score: IndexScore::BlockMax,
                 ..
-            } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::IndexKvAppend {
                 k,
                 keys,
@@ -932,7 +932,7 @@ impl Run<'_> {
                 entries,
             } => {
                 let Some(state) = self.pool_state(*pages)? else {
-                    return Err(kernels_metal::Error::Unsupported {
+                    return Err(crate::kernels_metal::Error::Unsupported {
                         op: "attn.pool_gather",
                     });
                 };
@@ -958,7 +958,7 @@ impl Run<'_> {
                 ratio,
             } => {
                 let Some(state) = self.pool_state(*pages)? else {
-                    return Err(kernels_metal::Error::Unsupported {
+                    return Err(crate::kernels_metal::Error::Unsupported {
                         op: "attn.pool_state_write",
                     });
                 };
@@ -1050,7 +1050,7 @@ impl Run<'_> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
         }
     }
 }

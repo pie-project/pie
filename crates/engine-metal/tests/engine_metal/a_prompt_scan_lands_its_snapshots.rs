@@ -7,9 +7,9 @@
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::ssm::{self, Committed, RS_SNAPSHOTS, Snapshots};
-use kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use kernels_metal::{StateMap, Tensor};
+use engine_metal::kernels_metal::ssm::{self, Committed, RS_SNAPSHOTS, Snapshots};
+use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const K_HEADS: u32 = 16;
@@ -106,7 +106,7 @@ impl Gpu {
 /// the rows before each; slot 5 runs it whole with none. Slot 7 runs the
 /// committed scan whole, landing the first snapshot in slot 6, against slot
 /// 8's committed scan that keeps the state as of that row.
-fn gated_delta(gpu: &Gpu, dim: u32, tuning: &kernels_metal::Tuning, what: &str) {
+fn gated_delta(gpu: &Gpu, dim: u32, tuning: &engine_metal::kernels_metal::Tuning, what: &str) {
     let qkv_width = 2 * K_HEADS * dim + V_HEADS * dim;
     let bank_floats = u64::from(V_HEADS * dim * dim);
     let slots = 9u32;

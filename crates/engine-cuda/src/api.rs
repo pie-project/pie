@@ -876,7 +876,7 @@ impl Engine for Cuda {
                     .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 // A lane's replayed rows are spans of its buffer and a beam's
-                // resolve through its group's list (`kernels_cuda::ssm::Carry`):
+                // resolve through its group's list (`crate::kernels_cuda::ssm::Carry`):
                 // no table holds a row, so a fire replays what its lanes'
                 // contexts hold.
                 replayed_rows: shell.fire_lanes().saturating_mul(paging.context()),

@@ -1,4 +1,4 @@
-use kernels_slang::collective::band;
+use crate::kernels_slang::collective::band;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 
@@ -12,11 +12,11 @@ impl<B: Backend> DispatchCollective for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
-    fn collective(&mut self, op: &Collective) -> Result<(), kernels_slang::Error> {
+    fn collective(&mut self, op: &Collective) -> Result<(), crate::kernels_slang::Error> {
         let t = |id| self.tensor(id);
         match op {
             Collective::AllReduce { buf, .. } if capture_row(self.values(), *buf) => {
-                Err(kernels_slang::Error::Backend {
+                Err(crate::kernels_slang::Error::Backend {
                     op: "collective.all_reduce",
                     detail: "the ranks' score rows lie in each capturing lane's score room, \
                              not in the arena, and this backend has no sum through it yet"
@@ -27,9 +27,9 @@ impl<B: Backend> Run<'_, B> {
             Collective::AllGather { x, y } => band::all_gather(self.ctx, t(*x), t(*y)),
             Collective::ReduceScatter { x, y } => band::reduce_scatter(self.ctx, t(*x), t(*y)),
             Collective::Dispatch { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: "dispatch" })
+                Err(crate::kernels_slang::Error::Unsupported { op: "dispatch" })
             }
-            Collective::Combine { .. } => Err(kernels_slang::Error::Unsupported { op: "combine" }),
+            Collective::Combine { .. } => Err(crate::kernels_slang::Error::Unsupported { op: "combine" }),
         }
     }
 }

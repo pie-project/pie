@@ -1,4 +1,4 @@
-use kernels_metal::collective;
+use crate::kernels_metal::collective;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 
@@ -11,7 +11,7 @@ impl DispatchCollective for Run<'_> {
 }
 
 impl Run<'_> {
-    fn collective(&mut self, op: &Collective) -> Result<(), kernels_metal::Error> {
+    fn collective(&mut self, op: &Collective) -> Result<(), crate::kernels_metal::Error> {
         match op {
             Collective::AllReduce { buf, buf_out: _ } => {
                 collective::all_reduce(self.ctx(), self.tensor(*buf)?)
@@ -23,9 +23,9 @@ impl Run<'_> {
                 collective::reduce_scatter(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
             }
             Collective::Dispatch { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: "dispatch" })
+                Err(crate::kernels_metal::Error::Unsupported { op: "dispatch" })
             }
-            Collective::Combine { .. } => Err(kernels_metal::Error::Unsupported { op: "combine" }),
+            Collective::Combine { .. } => Err(crate::kernels_metal::Error::Unsupported { op: "combine" }),
         }
     }
 }

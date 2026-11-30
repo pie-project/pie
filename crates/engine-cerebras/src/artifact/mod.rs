@@ -9,10 +9,10 @@ pub mod place;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kernels_cerebras::compile::artifact::Artifact;
-use kernels_cerebras::compile::emit::host::HostLayout;
-use kernels_cerebras::compile::floor;
-use kernels_cerebras::compile::npy::Npy;
+use crate::kernels_cerebras::compile::artifact::Artifact;
+use crate::kernels_cerebras::compile::emit::host::HostLayout;
+use crate::kernels_cerebras::compile::floor;
+use crate::kernels_cerebras::compile::npy::Npy;
 
 use crate::device::Device;
 use crate::sdk::Rect;

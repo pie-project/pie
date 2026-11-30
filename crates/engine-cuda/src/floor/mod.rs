@@ -892,16 +892,16 @@ pub fn floor_func(
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, kernels_cuda::Error> {
+fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
     let mut ord = 0i32;
     let rc = unsafe { cudarc::runtime::sys::cudaGetDevice(&raw mut ord) };
     if rc != cudarc::runtime::sys::cudaError::cudaSuccess {
-        return Err(kernels_cuda::Error::Backend {
+        return Err(crate::kernels_cuda::Error::Backend {
             op: "floor",
             detail: format!("cudaGetDevice failed: {}", rc as i32),
         });
     }
-    floor_func(ord, 8, 0, entry).map_err(|detail| kernels_cuda::Error::Backend { op: "floor", detail })
+    floor_func(ord, 8, 0, entry).map_err(|detail| crate::kernels_cuda::Error::Backend { op: "floor", detail })
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -919,11 +919,11 @@ fn dtype_tag(dt: poem_ir::Dtype) -> Option<u32> {
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
 fn launch_1d(
-    ctx: &kernels_cuda::Ctx,
+    ctx: &crate::kernels_cuda::Ctx,
     entry: &str,
     total_elems: u64,
     params: &mut [*mut core::ffi::c_void],
-) -> Result<(), kernels_cuda::Error> {
+) -> Result<(), crate::kernels_cuda::Error> {
     // Pre-compile/load the FloorModule even during sizing dry-walks so CUDA
     // Graph capture never triggers NVRTC or `cuModuleLoadData` mid-capture.
     let func = current_floor_func(entry)?;
@@ -932,7 +932,7 @@ fn launch_1d(
     }
     let block = 256u32;
     let grid = u32::try_from(total_elems.div_ceil(u64::from(block)))
-        .map_err(|_| kernels_cuda::Error::Backend {
+        .map_err(|_| crate::kernels_cuda::Error::Backend {
             op: "floor",
             detail: format!("grid overflow for {total_elems} elements"),
         })?;
@@ -952,7 +952,7 @@ fn launch_1d(
         )
     };
     if rc != crate::device::dr::CUresult::CUDA_SUCCESS {
-        return Err(kernels_cuda::Error::Backend {
+        return Err(crate::kernels_cuda::Error::Backend {
             op: "floor",
             detail: format!("cuLaunchKernel({entry}) failed: {}", rc as i32),
         });
@@ -962,21 +962,21 @@ fn launch_1d(
 
 /// Layer 0 Reference Floor dispatch for any `Elemwise::Binary`.
 pub fn dispatch_binary(
-    ctx: &kernels_cuda::Ctx,
-    x: kernels_cuda::Tensor,
+    ctx: &crate::kernels_cuda::Ctx,
+    x: crate::kernels_cuda::Tensor,
     x_is_weight: bool,
-    y: kernels_cuda::Tensor,
+    y: crate::kernels_cuda::Tensor,
     y_is_weight: bool,
-    z: kernels_cuda::Tensor,
+    z: crate::kernels_cuda::Tensor,
     op: poem_ir::BinaryOp,
-) -> Result<(), kernels_cuda::Error> {
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         use poem_ir::BinaryOp as B;
         let (Some(mut x_dt), Some(mut y_dt), Some(mut z_dt)) =
             (dtype_tag(x.dtype), dtype_tag(y.dtype), dtype_tag(z.dtype))
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.binary" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.binary" });
         };
         let mut op_code: u32 = match op {
             B::Add => 0,
@@ -1020,20 +1020,20 @@ pub fn dispatch_binary(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, x_is_weight, y, y_is_weight, z, op);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.binary" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.binary" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for any `Elemwise::Cast`.
 pub fn dispatch_cast(
-    ctx: &kernels_cuda::Ctx,
-    x: kernels_cuda::Tensor,
-    y: kernels_cuda::Tensor,
-) -> Result<(), kernels_cuda::Error> {
+    ctx: &crate::kernels_cuda::Ctx,
+    x: crate::kernels_cuda::Tensor,
+    y: crate::kernels_cuda::Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.cast" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.cast" });
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1050,22 +1050,22 @@ pub fn dispatch_cast(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, y);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.cast" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.cast" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for any `Elemwise::Unary`.
 pub fn dispatch_unary(
-    ctx: &kernels_cuda::Ctx,
-    x: kernels_cuda::Tensor,
-    y: kernels_cuda::Tensor,
+    ctx: &crate::kernels_cuda::Ctx,
+    x: crate::kernels_cuda::Tensor,
+    y: crate::kernels_cuda::Tensor,
     op: poem_ir::UnaryOp,
-) -> Result<(), kernels_cuda::Error> {
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         use poem_ir::UnaryOp as U;
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.unary" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.unary" });
         };
         let mut op_code: u32 = match op {
             U::Exp => 0,
@@ -1102,21 +1102,21 @@ pub fn dispatch_unary(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, y, op);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.unary" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.unary" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Select`.
 pub fn dispatch_select(
-    ctx: &kernels_cuda::Ctx,
-    cond: kernels_cuda::Tensor,
+    ctx: &crate::kernels_cuda::Ctx,
+    cond: crate::kernels_cuda::Tensor,
     c_is_weight: bool,
-    a: kernels_cuda::Tensor,
+    a: crate::kernels_cuda::Tensor,
     a_is_weight: bool,
-    b: kernels_cuda::Tensor,
+    b: crate::kernels_cuda::Tensor,
     b_is_weight: bool,
-    y: kernels_cuda::Tensor,
-) -> Result<(), kernels_cuda::Error> {
+    y: crate::kernels_cuda::Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut c_dt), Some(mut a_dt), Some(mut b_dt), Some(mut y_dt)) = (
@@ -1125,7 +1125,7 @@ pub fn dispatch_select(
             dtype_tag(b.dtype),
             dtype_tag(y.dtype),
         ) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.select" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.select" });
         };
         let (mut pc, mut pa, mut pb, mut py) = (cond.ptr, a.ptr, b.ptr, y.ptr);
         let (mut cr, mut cc, mut cw) = (cond.rows, cond.width, u32::from(c_is_weight));
@@ -1158,21 +1158,21 @@ pub fn dispatch_select(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, cond, c_is_weight, a, a_is_weight, b, b_is_weight, y);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.select" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.select" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Fill`.
 pub fn dispatch_fill(
-    ctx: &kernels_cuda::Ctx,
-    y: kernels_cuda::Tensor,
+    ctx: &crate::kernels_cuda::Ctx,
+    y: crate::kernels_cuda::Tensor,
     value: f32,
-) -> Result<(), kernels_cuda::Error> {
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let mut value = value;
         let Some(mut y_dt) = dtype_tag(y.dtype) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.fill" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.fill" });
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1188,19 +1188,19 @@ pub fn dispatch_fill(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, y, value);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.fill" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.fill" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Iota`.
 pub fn dispatch_iota(
-    ctx: &kernels_cuda::Ctx,
-    y: kernels_cuda::Tensor,
-) -> Result<(), kernels_cuda::Error> {
+    ctx: &crate::kernels_cuda::Ctx,
+    y: crate::kernels_cuda::Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let Some(mut y_dt) = dtype_tag(y.dtype) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.iota" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.iota" });
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1215,23 +1215,23 @@ pub fn dispatch_iota(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, y);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.iota" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.iota" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Peer`.
 pub fn dispatch_peer(
-    ctx: &kernels_cuda::Ctx,
-    x: kernels_cuda::Tensor,
-    at: kernels_cuda::Tensor,
-    y: kernels_cuda::Tensor,
-) -> Result<(), kernels_cuda::Error> {
+    ctx: &crate::kernels_cuda::Ctx,
+    x: crate::kernels_cuda::Tensor,
+    at: crate::kernels_cuda::Tensor,
+    y: crate::kernels_cuda::Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut x_dt), Some(mut at_dt), Some(mut y_dt)) =
             (dtype_tag(x.dtype), dtype_tag(at.dtype), dtype_tag(y.dtype))
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.peer" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.peer" });
         };
         let (mut px, mut pat, mut py) = (x.ptr, at.ptr, y.ptr);
         let (mut rows, mut xc, mut yc) = (y.rows, x.width, y.width);
@@ -1251,22 +1251,22 @@ pub fn dispatch_peer(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, at, y);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.peer" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.peer" })
     }
 }
 
 /// Layer 0 Reference Floor dispatch for `Elemwise::Reduce` (`Row`, `Head`, `Stride`).
 pub fn dispatch_reduce(
-    ctx: &kernels_cuda::Ctx,
-    x: kernels_cuda::Tensor,
-    y: kernels_cuda::Tensor,
+    ctx: &crate::kernels_cuda::Ctx,
+    x: crate::kernels_cuda::Tensor,
+    y: crate::kernels_cuda::Tensor,
     op: poem_ir::ReduceOp,
     axis: poem_ir::ReduceAxis,
-) -> Result<(), kernels_cuda::Error> {
+) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(kernels_cuda::Error::Unsupported { op: "elemwise.reduce" });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.reduce" });
         };
         let (mut axis_kind, mut axis_param): (u32, u32) = match axis {
             poem_ir::ReduceAxis::Row => (0, 0),
@@ -1297,7 +1297,7 @@ pub fn dispatch_reduce(
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, y, op, axis);
-        Err(kernels_cuda::Error::Unsupported { op: "elemwise.reduce" })
+        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.reduce" })
     }
 }
 

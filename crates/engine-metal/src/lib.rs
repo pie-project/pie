@@ -23,6 +23,8 @@ pub mod encode;
 mod error;
 pub mod experts;
 pub mod floor;
+#[path = "kernels_metal/lib.rs"]
+pub mod kernels_metal;
 pub mod weight_store;
 
 pub mod decoded;

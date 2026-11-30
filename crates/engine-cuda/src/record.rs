@@ -417,7 +417,7 @@ pub struct Tiers {
 /// data the body reads (`inputs::RsHandles`), not part of the key. A
 /// buffering fire where a decoding lane carries more than one chunk of rows
 /// splits each carried read over the device's spare blocks
-/// (`kernels_cuda::ssm::Carry::split`), a grid only such a fire launches.
+/// (`crate::kernels_cuda::ssm::Carry::split`), a grid only such a fire launches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RsBody {
     #[default]

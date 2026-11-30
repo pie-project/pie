@@ -258,7 +258,7 @@ fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
     );
     #[cfg(not(feature = "rocm"))]
     let trace = {
-        let tuning = kernels_cuda::tuning::Tuning::of(chip);
+        let tuning = crate::kernels_cuda::tuning::Tuning::of(chip);
         crate::narrow::gdn_out_bf16(trace, || tuning.ssm_gdn_out_bf16())
     };
     #[cfg(not(feature = "rocm"))]

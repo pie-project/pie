@@ -1,5 +1,5 @@
-use kernels_metal::elemwise::gate;
-use kernels_metal::gather;
+use crate::kernels_metal::elemwise::gate;
+use crate::kernels_metal::gather;
 use poem_exec::{DispatchGather, KernelError};
 use poem_ir::Gather;
 use poem_ir::Operands;
@@ -13,7 +13,7 @@ impl DispatchGather for Run<'_> {
 }
 
 impl Run<'_> {
-    fn gather(&mut self, op: &Gather) -> Result<(), kernels_metal::Error> {
+    fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
         match op {
             Gather::NgramIds {
                 ids,
@@ -29,7 +29,7 @@ impl Run<'_> {
                 const OP: &str = "gather.ngram_ids_committed";
                 let seat = self.rs_seat().expect("guarded");
                 let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(kernels_metal::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
                 };
                 let ext_ids = self.rs_extend(OP, &seat, *ids)?;
                 gather::ngram::ngram_ids_committed(
@@ -60,7 +60,7 @@ impl Run<'_> {
                 ngram_ids,
             } => {
                 let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(kernels_metal::Error::Unsupported { op: op.name() });
+                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
                 };
                 if self.is_step_window() {
                     gather::ngram::ngram_ids(
@@ -124,7 +124,7 @@ impl Run<'_> {
                 weights: None,
                 concat: true,
                 ..
-            } => Err(kernels_metal::Error::Unsupported {
+            } => Err(crate::kernels_metal::Error::Unsupported {
                 op: "gather.embed(mxfp8)",
             }),
             Gather::Embed {
@@ -230,7 +230,7 @@ impl Run<'_> {
                 groups,
                 lanes,
                 y,
-            } => kernels_metal::conv::rule::group_first(
+            } => crate::kernels_metal::conv::rule::group_first(
                 self.ctx(),
                 self.tensor(*x)?,
                 self.tensor(*csr)?,
@@ -243,7 +243,7 @@ impl Run<'_> {
                 groups,
                 lanes,
                 y,
-            } => kernels_metal::conv::rule::group_rows(
+            } => crate::kernels_metal::conv::rule::group_rows(
                 self.ctx(),
                 self.tensor(*csr)?,
                 self.tensor(*groups)?,
@@ -254,7 +254,7 @@ impl Run<'_> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0])?;
                     if x0.dtype == poem_ir::Dtype::Bf16 {
-                        return kernels_metal::elemwise::hc::expand(
+                        return crate::kernels_metal::elemwise::hc::expand(
                             self.ctx(),
                             x0,
                             xs.len() as u32,
@@ -268,7 +268,7 @@ impl Run<'_> {
                     .collect::<crate::run::Ran<Vec<_>>>()?;
                 gather::concat_cols(self.ctx(), &xs, self.tensor(*y)?)
             }
-            Gather::SplitQkvPadded { .. } => Err(kernels_metal::Error::Unsupported {
+            Gather::SplitQkvPadded { .. } => Err(crate::kernels_metal::Error::Unsupported {
                 op: "gather.split_qkv_padded",
             }),
             Gather::GridTaps {
@@ -318,7 +318,7 @@ impl Run<'_> {
                 self.tensor(*y)?,
             ),
             // The forms no builder makes.
-            Gather::Embed { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Gather::ScatterRows {
                 src,
                 routes,
@@ -361,7 +361,7 @@ impl Run<'_> {
                 self.tensor(*y)?,
             ),
             Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }
     }

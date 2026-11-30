@@ -36,9 +36,9 @@
 //! tables, gates, outputs and the launch probe stay as laid.
 
 use engine::rates::{AttnShape, SCAN_SHAPE, Touched};
-use kernels_metal::linear::gemm;
-use kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use kernels_metal::{KvPool, PrefillPlan, StateMap, Tensor, Tuning, attn, ssm};
+use crate::kernels_metal::linear::gemm;
+use crate::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use crate::kernels_metal::{KvPool, PrefillPlan, StateMap, Tensor, Tuning, attn, ssm};
 use poem_ir::Dtype;
 use profile::rates::Rates;
 
@@ -154,7 +154,7 @@ impl Bench<'_> {
     fn frame_of(
         &self,
         turn: &engine::rates::Rotation,
-        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), kernels_metal::Error>,
+        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
         k: u32,
     ) -> Result<f64, String> {
         let frame = self.device.frame().map_err(|e| e.to_string())?;
@@ -170,7 +170,7 @@ impl Bench<'_> {
     /// device never runs (its frame is dropped uncommitted).
     fn groups_of(
         &self,
-        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), kernels_metal::Error>,
+        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
     ) -> Result<u64, String> {
         let frame = self.device.frame().map_err(|e| e.to_string())?;
         let sink = Sink::new(self.device, &frame, &self.pipelines, &self.handles);
@@ -207,7 +207,7 @@ impl Bench<'_> {
         &self,
         touched: &Touched,
         sets: usize,
-        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), kernels_metal::Error>,
+        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
     ) -> Result<f64, String> {
         let turn = engine::rates::Rotation::default();
         engine::rates::touch_once(
@@ -299,8 +299,8 @@ impl Bench<'_> {
         }
         let seconds = self.timed(&Touched::default(), sets.len(), &|sink, at| {
             let (x, normed, packed, y) = sets[at as usize % sets.len()];
-            kernels_metal::elemwise::norm::rmsnorm(sink, x, wt, 1e-6, normed)?;
-            kernels_metal::linear::mlp::swiglu(sink, packed, width, y)
+            crate::kernels_metal::elemwise::norm::rmsnorm(sink, x, wt, 1e-6, normed)?;
+            crate::kernels_metal::linear::mlp::swiglu(sink, packed, width, y)
         })?;
         drop(held);
         engine::rates::rate_from(

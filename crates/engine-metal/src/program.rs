@@ -158,7 +158,7 @@ pub struct Plane {
     /// in flight.
     beam_bounds: (u32, u32),
     /// The widest beam group the device's threadgroup memory holds for the
-    /// head step (`kernels_metal::runtime::beam::max_lanes`), set at load.
+    /// head step (`crate::kernels_metal::runtime::beam::max_lanes`), set at load.
     beam_max_lanes: u32,
     /// Whether a decode envelope's positions are copied from their cell on
     /// the device ([`Session::positions_cell`]) rather than read on the
@@ -187,7 +187,7 @@ impl BeamLayout {
     /// The state's bytes.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
-        kernels_metal::runtime::beam::beam_state_words(self.lanes, self.cap, self.frames) * 4
+        crate::kernels_metal::runtime::beam::beam_state_words(self.lanes, self.cap, self.frames) * 4
     }
 }
 
@@ -789,7 +789,7 @@ impl Plane {
     /// The pages a beam group's lists span (the context's) and the frames
     /// its freed pages wait (the frames in flight).
     /// The widest beam group the head step runs on this device
-    /// (`kernels_metal::runtime::beam::max_lanes`): a bind past it is
+    /// (`crate::kernels_metal::runtime::beam::max_lanes`): a bind past it is
     /// refused by name.
     pub fn set_beam_max_lanes(&mut self, lanes: u32) {
         self.beam_max_lanes = lanes;

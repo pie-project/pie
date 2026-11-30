@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use kernels_cerebras::compile::toolchain::Toolchain;
+use crate::kernels_cerebras::compile::toolchain::Toolchain;
 use serde::{Deserialize, Serialize};
 
 /// The wafer generation.

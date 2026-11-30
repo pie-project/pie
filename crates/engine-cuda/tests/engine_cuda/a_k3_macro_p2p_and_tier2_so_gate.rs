@@ -750,10 +750,10 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
         }
     }
 
-    // --- 3d. `collective/all_reduce.cu` (`pie_p2p_all_reduce_bf16`) ---
+    // --- 3d. `collective/all_reduce_k3.cu` (`pie_p2p_all_reduce_bf16`) ---
     {
         let m = NvrtcMod::compile(
-            "cuda/collective/all_reduce.cu",
+            "cuda/collective/all_reduce_k3.cu",
             &arch,
             &["pie_p2p_all_reduce_bf16"],
         );

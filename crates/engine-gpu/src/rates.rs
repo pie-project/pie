@@ -57,7 +57,7 @@
 //! first (measurements are kept at that first clock).
 
 use engine::rates::{SCAN_SHAPE, Touched, attn_flops, gemm_flops, scan_elements, weights_at};
-use kernels_slang::{KvPool, Tensor};
+use crate::kernels_slang::{KvPool, Tensor};
 use poem_ir::Dtype;
 use profile::rates::Rates;
 
@@ -352,15 +352,15 @@ fn timed_rows(top: u32) -> Vec<u32> {
 /// chooses among both).
 #[must_use]
 pub fn dense_kernels<T: Tactics + ?Sized>(
-    target: kernels_slang::Target,
+    target: crate::kernels_slang::Target,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     top: u32,
-) -> Vec<kernels_slang::linear::gemm::Tactic> {
-    let mut all: Vec<kernels_slang::linear::gemm::Tactic> =
-        kernels_slang::linear::gemm::VECTOR_ROWS
+) -> Vec<crate::kernels_slang::linear::gemm::Tactic> {
+    let mut all: Vec<crate::kernels_slang::linear::gemm::Tactic> =
+        crate::kernels_slang::linear::gemm::VECTOR_ROWS
             .iter()
-            .map(|&rows| kernels_slang::linear::gemm::Tactic {
+            .map(|&rows| crate::kernels_slang::linear::gemm::Tactic {
                 vector: rows,
                 ..tactics.gemm(tier, 1)
             })
@@ -380,15 +380,15 @@ pub fn dense_kernels<T: Tactics + ?Sized>(
 /// a workgroup carries, a tiled one by its row tile at the plane.
 #[must_use]
 pub fn curve_key(
-    target: kernels_slang::Target,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    target: crate::kernels_slang::Target,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     n: u32,
     k: u32,
 ) -> (u32, u32) {
     if tactic.vector > 0 {
         (profile::curves::KernelCurve::VECTOR, tactic.vector)
     } else {
-        let tile = kernels_slang::linear::gemm::tile_for(target, tactic, n, k).row_tile();
+        let tile = crate::kernels_slang::linear::gemm::tile_for(target, tactic, n, k).row_tile();
         (profile::curves::KernelCurve::TILE, tile.max(1))
     }
 }
@@ -399,13 +399,13 @@ pub fn curve_key(
 /// Two kernels read as one curve at a shape are measured once.
 #[must_use]
 pub fn lacking(
-    target: kernels_slang::Target,
-    kernels: &[kernels_slang::linear::gemm::Tactic],
+    target: crate::kernels_slang::Target,
+    kernels: &[crate::kernels_slang::linear::gemm::Tactic],
     stated: &Rates,
     shapes: &[(u32, u32)],
     top: u32,
-) -> Vec<(kernels_slang::linear::gemm::Tactic, u32, u32)> {
-    let mut out: Vec<(kernels_slang::linear::gemm::Tactic, u32, u32)> = Vec::new();
+) -> Vec<(crate::kernels_slang::linear::gemm::Tactic, u32, u32)> {
+    let mut out: Vec<(crate::kernels_slang::linear::gemm::Tactic, u32, u32)> = Vec::new();
     let mut seen: Vec<(u32, u32, u32, u32)> = Vec::new();
     for &(n, k) in shapes {
         for &tactic in kernels {
@@ -606,7 +606,7 @@ pub fn grown(measured: &[Fired], probe: Option<Fired>, work: Work) -> Option<f64
     probe.map(|p| p.ns * work.times(&p.work).max(1.0))
 }
 
-fn fault(call: &'static str) -> impl Fn(kernels_slang::Error) -> Fault {
+fn fault(call: &'static str) -> impl Fn(crate::kernels_slang::Error) -> Fault {
     move |e| Fault::Device {
         call,
         why: e.to_string(),
@@ -713,27 +713,27 @@ struct Rig<'a, B: Serve> {
 /// A sink that fires through `inner` and keeps each kernel it fires: a
 /// measurement's kernels, as it fired them.
 struct Recording<'s, 'c> {
-    inner: &'s kernels_slang::Ctx<'c>,
+    inner: &'s crate::kernels_slang::Ctx<'c>,
     fired: &'s std::cell::RefCell<std::collections::BTreeSet<crate::naming::Kernel>>,
 }
 
-impl kernels_slang::Encode for Recording<'_, '_> {
+impl crate::kernels_slang::Encode for Recording<'_, '_> {
     fn fire(
         &self,
-        fire: kernels_slang::Fire,
-        args: &[kernels_slang::ArgValue],
-    ) -> std::result::Result<(), kernels_slang::Error> {
+        fire: crate::kernels_slang::Fire,
+        args: &[crate::kernels_slang::ArgValue],
+    ) -> std::result::Result<(), crate::kernels_slang::Error> {
         self.fired
             .borrow_mut()
             .insert(crate::naming::Kernel::of(fire)?);
         self.inner.fire(fire, args)
     }
 
-    fn absent(&self) -> std::result::Result<kernels_slang::ArgValue, kernels_slang::Error> {
+    fn absent(&self) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
         self.inner.absent()
     }
 
-    fn target(&self) -> kernels_slang::Target {
+    fn target(&self) -> crate::kernels_slang::Target {
         self.inner.target()
     }
 
@@ -744,15 +744,15 @@ impl kernels_slang::Encode for Recording<'_, '_> {
     fn comm(
         &self,
         op: &'static str,
-    ) -> std::result::Result<kernels_slang::Comm, kernels_slang::Error> {
+    ) -> std::result::Result<crate::kernels_slang::Comm, crate::kernels_slang::Error> {
         self.inner.comm(op)
     }
 
-    fn rendezvous(&self, op: &'static str) -> std::result::Result<(), kernels_slang::Error> {
+    fn rendezvous(&self, op: &'static str) -> std::result::Result<(), crate::kernels_slang::Error> {
         self.inner.rendezvous(op)
     }
 
-    fn naming(&self) -> Option<&dyn kernels_slang::Naming> {
+    fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         self.inner.naming()
     }
 }
@@ -817,7 +817,7 @@ impl<'a, B: Serve> Rig<'a, B> {
     /// submits before anything is measured (its time is what every later
     /// fire's estimate grows from, [`grown`]), and the clock every
     /// measurement is kept at.
-    fn lay_probe(&mut self, tactic: kernels_slang::linear::gemm::Tactic) -> Result<()> {
+    fn lay_probe(&mut self, tactic: crate::kernels_slang::linear::gemm::Tactic) -> Result<()> {
         if self.max_submit.is_none() {
             return Ok(());
         }
@@ -1087,7 +1087,7 @@ impl<'a, B: Serve> Rig<'a, B> {
         &self,
         timer: Timer<'_, B>,
         count: u32,
-        fire: &dyn Fn(&kernels_slang::Ctx<'_>) -> Result<()>,
+        fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
         then: &dyn Fn(&mut B::Frame) -> Result<()>,
     ) -> Result<(Option<u64>, u64)> {
         // A frame follows an idle device: re-timed first, under a bound.
@@ -1254,7 +1254,7 @@ impl<'a, B: Serve> Rig<'a, B> {
         timer: Timer<'_, B>,
         touched: &Touched,
         sets: usize,
-        fire: &dyn Fn(&kernels_slang::Ctx<'_>) -> Result<()>,
+        fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
     ) -> Result<u64> {
         let nothing = |_: &mut B::Frame| Ok(());
         let fitted = |n: u32| -> Result<f64> {
@@ -1303,7 +1303,7 @@ impl<'a, B: Serve> Rig<'a, B> {
         timer: Timer<'_, B>,
         touched: &Touched,
         sets: usize,
-        fire: &dyn Fn(&kernels_slang::Ctx<'_>) -> Result<()>,
+        fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
     ) -> Result<u64> {
         let nothing = |_: &mut B::Frame| Ok(());
         let wall = |count: u32| -> Result<u64> {
@@ -1428,11 +1428,11 @@ fn median(mut v: Vec<u64>) -> u64 {
 pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
     launch: f64,
-    kernels: &[kernels_slang::linear::gemm::Tactic],
+    kernels: &[crate::kernels_slang::linear::gemm::Tactic],
     pieces: &[u32],
     (n, k): (u32, u32),
     rows: u32,
@@ -1475,14 +1475,14 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                 format!("matmul {rows}x{cols}x{k}"),
                 Work::matmul(rows, cols, k),
             );
-            let fire = |sink: &kernels_slang::Ctx<'_>| {
-                kernels_slang::linear::gemm::matmul(
+            let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
+                crate::kernels_slang::linear::gemm::matmul(
                     sink,
                     tactic,
                     a,
                     w,
                     out,
-                    kernels_slang::ssm::RowSpan::whole(a),
+                    crate::kernels_slang::ssm::RowSpan::whole(a),
                 )
                 .map_err(fault("rates: matmul"))
             };
@@ -1520,14 +1520,14 @@ pub fn time_kernels<B: Serve, T: Tactics + ?Sized>(
                     Work::matmul(rows, cols, k),
                 );
                 // One fire, one submission.
-                let fire = |sink: &kernels_slang::Ctx<'_>| {
-                    kernels_slang::linear::gemm::matmul(
+                let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
+                    crate::kernels_slang::linear::gemm::matmul(
                         sink,
                         tactic,
                         a,
                         w,
                         out,
-                        kernels_slang::ssm::RowSpan::whole(a),
+                        crate::kernels_slang::ssm::RowSpan::whole(a),
                     )
                     .map_err(fault("rates: matmul"))
                 };
@@ -1593,12 +1593,12 @@ pub const CURVE_METHOD: u32 = 1;
 pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
     worst: Option<f64>,
     stated: &Rates,
-    wanted: &[(kernels_slang::linear::gemm::Tactic, u32, u32)],
+    wanted: &[(crate::kernels_slang::linear::gemm::Tactic, u32, u32)],
     model: Option<u64>,
     top: u32,
     say: &mut dyn FnMut(&str),
@@ -1705,7 +1705,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         // of the rows they fit, each point a view of its rows, the weight
         // planes read once untimed for every point over them.
         struct Timed {
-            tactic: kernels_slang::linear::gemm::Tactic,
+            tactic: crate::kernels_slang::linear::gemm::Tactic,
             kind: u32,
             key: u32,
             name: String,
@@ -1759,7 +1759,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         // among its kernels (so of every kernel's), and no narrower.
         let floor = timed
             .iter()
-            .map(|t| kernels_slang::linear::gemm::tile_for(B::TARGET, t.tactic, n, k).col_tile())
+            .map(|t| crate::kernels_slang::linear::gemm::tile_for(B::TARGET, t.tactic, n, k).col_tile())
             .max()
             .unwrap_or(1);
         let slice = |split: u32| n.div_ceil(floor).div_ceil(split) * floor;
@@ -2047,7 +2047,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
                 );
             }
             // Keyed by its method and its kernel's code (`crate::stored`).
-            let kernel = kernels_slang::linear::gemm::entry(B::TARGET, c.tactic, n, k)
+            let kernel = crate::kernels_slang::linear::gemm::entry(B::TARGET, c.tactic, n, k)
                 .and_then(crate::naming::Kernel::of)
                 .map_err(fault("rates: a curve's kernel"))?;
             let by = crate::stored::by(B::TARGET, profile::rates::KERNEL_CURVES, [&kernel])?;
@@ -2096,7 +2096,7 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
 pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
     chip: profile::Profile,
@@ -2110,7 +2110,7 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
     let stated = chip.rates();
     let kernels = dense_kernels(B::TARGET, tactics, tier, top);
     let wanted = lacking(B::TARGET, &kernels, &stated, shapes, top);
-    let name = |&(tactic, n, k): &(kernels_slang::linear::gemm::Tactic, u32, u32)| {
+    let name = |&(tactic, n, k): &(crate::kernels_slang::linear::gemm::Tactic, u32, u32)| {
         let (kind, key) = curve_key(B::TARGET, tactic, n, k);
         format!("{kind}/{key} at {n}x{k}")
     };
@@ -2308,7 +2308,7 @@ fn without_rates(text: &str) -> String {
 pub fn measure<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
     stated: &Rates,
@@ -2356,7 +2356,7 @@ impl Wanted {
 pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
     stated: &Rates,
@@ -2399,7 +2399,7 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     ));
     // The matmul curve at each width of `engine::rates::GEMM_WIDTHS` (n = k)
     // and each row count of `engine::rates::GEMM_ROWS`, through the kernel this
-    // backend picks at that shape (`kernels_slang::linear::gemm::tile_for`);
+    // backend picks at that shape (`crate::kernels_slang::linear::gemm::tile_for`);
     // the rows are multiples of every kernel's row tile, so the estimate's
     // padding to it (`row_tile`) lies between them.
     let mut gemm = Vec::new();
@@ -2879,16 +2879,16 @@ fn elementwise<B: Serve>(rig: &mut Rig<'_, B>, timer: Timer<'_, B>, launch: f64)
     let ns = rig.each(timer, &Touched::default(), sets.len(), &|sink| {
         let (x, normed, packed, y) = sets[next.get() % sets.len()];
         next.set(next.get() + 1);
-        kernels_slang::elemwise::norm::rmsnorm(
+        crate::kernels_slang::elemwise::norm::rmsnorm(
             sink,
             x,
             weight,
             1e-6,
             normed,
-            kernels_slang::ssm::RowSpan::whole(x),
+            crate::kernels_slang::ssm::RowSpan::whole(x),
         )
         .map_err(fault("rates: rmsnorm"))?;
-        kernels_slang::linear::glu::swiglu(sink, packed, width, y).map_err(fault("rates: swiglu"))
+        crate::kernels_slang::linear::glu::swiglu(sink, packed, width, y).map_err(fault("rates: swiglu"))
     })?;
     engine::rates::rate_from(
         "per-row ops",
@@ -2922,7 +2922,7 @@ pub const SUBMIT_METHOD: u32 = 1;
 /// the cube halves and the warm-up goes on at it.
 fn warm<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic_at: &dyn Fn(u32) -> kernels_slang::linear::gemm::Tactic,
+    tactic_at: &dyn Fn(u32) -> crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
 ) -> Result<(u32, engine::rates::Warmed, f64)> {
     // The cube's side, walked up by real fires under the device's bound on
@@ -2934,14 +2934,14 @@ fn warm<B: Serve>(
         let w = rig.operand(p, p, Dtype::Bf16)?;
         let y = rig.zeros(p, p, Dtype::Bf16)?;
         let tactic = tactic_at(p);
-        let fire = |sink: &kernels_slang::Ctx<'_>| {
-            kernels_slang::linear::gemm::matmul(
+        let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
+            crate::kernels_slang::linear::gemm::matmul(
                 sink,
                 tactic,
                 act,
                 w,
                 y,
-                kernels_slang::ssm::RowSpan::whole(act),
+                crate::kernels_slang::ssm::RowSpan::whole(act),
             )
             .map_err(fault("rates: matmul"))
         };
@@ -3010,7 +3010,7 @@ fn warm<B: Serve>(
 fn warm_at<B: Serve>(
     rig: &mut Rig<'_, B>,
     side: u32,
-    tactic_at: &dyn Fn(u32) -> kernels_slang::linear::gemm::Tactic,
+    tactic_at: &dyn Fn(u32) -> crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     walk_worst: f64,
 ) -> Result<Option<engine::rates::Warmed>> {
@@ -3025,16 +3025,16 @@ fn warm_at<B: Serve>(
     let y = rig.zeros(m, n, Dtype::Bf16)?;
     let tactic = tactic_at(m);
     let next = std::cell::Cell::new(0usize);
-    let fire = |sink: &kernels_slang::Ctx<'_>| {
+    let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
         let w = weights[next.get() % weights.len()];
         next.set(next.get() + 1);
-        kernels_slang::linear::gemm::matmul(
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             act,
             w,
             y,
-            kernels_slang::ssm::RowSpan::whole(act),
+            crate::kernels_slang::ssm::RowSpan::whole(act),
         )
         .map_err(fault("rates: matmul"))
     };
@@ -3153,7 +3153,7 @@ pub const GEMM_METHOD: u32 = 1;
 /// weight planes, past the last-level cache.
 fn matmul<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     (m, n, k): (u32, u32, u32),
     launch: f64,
@@ -3181,7 +3181,7 @@ fn matmul<B: Serve>(
 /// device did nothing wrong.
 fn matmul_on<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     (act, weights, ys): (Tensor, &[Tensor], &[Tensor]),
     touched: Option<&Touched>,
@@ -3190,17 +3190,17 @@ fn matmul_on<B: Serve>(
     let (m, n, k) = (act.rows, ys[0].width, act.width);
     let next = std::cell::Cell::new(0usize);
     rig.step(format!("matmul {m}x{n}x{k}"), Work::matmul(m, n, k));
-    let fire = |sink: &kernels_slang::Ctx<'_>| {
+    let fire = |sink: &crate::kernels_slang::Ctx<'_>| {
         let at = next.get();
         next.set(at + 1);
         let (w, y) = (weights[at % weights.len()], ys[at % ys.len()]);
-        kernels_slang::linear::gemm::matmul(
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             act,
             w,
             y,
-            kernels_slang::ssm::RowSpan::whole(act),
+            crate::kernels_slang::ssm::RowSpan::whole(act),
         )
         .map_err(fault("rates: matmul"))
     };
@@ -3231,7 +3231,7 @@ pub const RESIDENT_METHOD: u32 = 1;
 fn resident_workgroups<B: Serve, T: Tactics + ?Sized>(
     rig: &mut Rig<'_, B>,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     curve: &[(u32, f64)],
     w: u32,
@@ -3244,7 +3244,7 @@ fn resident_workgroups<B: Serve, T: Tactics + ?Sized>(
         .ok_or_else(|| refused("the matmul curve has no point".into()))?;
     let tactic = tactics.gemm(tier, peak_rows);
     let groups = |m: u32, n: u32| {
-        kernels_slang::linear::gemm::workgroups(B::TARGET, tactic, m, n, w)
+        crate::kernels_slang::linear::gemm::workgroups(B::TARGET, tactic, m, n, w)
             .map_err(fault("rates: resident workgroups"))
     };
     let (mut m, mut n) = (peak_rows, w);
@@ -3282,7 +3282,7 @@ pub const ATTN_METHOD: u32 = 1;
 fn attention<B: Serve, T: Tactics + ?Sized>(
     rig: &mut Rig<'_, B>,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     s: engine::rates::AttnShape,
     launch: f64,
@@ -3332,7 +3332,7 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
     // `rows` of the `keys`, each attending every key held before it and
     // its own rows up to itself (a square shape attends itself).
     let positions: Vec<u32> = (s.keys.saturating_sub(s.rows)..s.keys).collect();
-    let tables = kernels_slang::attn::sdpa::Tables {
+    let tables = crate::kernels_slang::attn::sdpa::Tables {
         positions: rig.words(&positions, s.rows, 1, Dtype::I32)?,
         request_of_token: rig.zeros(s.rows, 1, Dtype::I32)?,
         mask: rig.zeros(1, 4, Dtype::U8)?,
@@ -3359,11 +3359,11 @@ fn attention<B: Serve, T: Tactics + ?Sized>(
         let (q, pool) = (*q, pool);
         next.set(next.get() + 1);
         if tiled {
-            kernels_slang::attn::sdpa::prefill(
+            crate::kernels_slang::attn::sdpa::prefill(
                 sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None,
             )
         } else {
-            kernels_slang::attn::sdpa::decode(
+            crate::kernels_slang::attn::sdpa::decode(
                 sink, tactic, q, &tables, pool, None, s.head_dim, scale, o, None, None,
             )
         }
@@ -3391,7 +3391,7 @@ pub const SCAN_METHOD: u32 = 1;
 /// state slot.
 fn scan<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic: kernels_slang::ssm::gdn_recurrent::Tactic,
+    tactic: crate::kernels_slang::ssm::gdn_recurrent::Tactic,
     timer: Timer<'_, B>,
     s: engine::rates::ScanShape,
     launch: f64,
@@ -3412,12 +3412,12 @@ fn scan<B: Serve>(
             let scan_bank = rig.operand(1, s.v_heads * s.k_dim * s.v_dim, Dtype::F32)?;
             Ok((
                 raw,
-                kernels_slang::ssm::StatePool::bank(conv_bank, slots),
-                kernels_slang::ssm::StatePool::bank(scan_bank, slots),
+                crate::kernels_slang::ssm::StatePool::bank(conv_bank, slots),
+                crate::kernels_slang::ssm::StatePool::bank(scan_bank, slots),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let csr = kernels_slang::ssm::Csr {
+    let csr = crate::kernels_slang::ssm::Csr {
         table: indptr,
         at: 0,
         lanes: indptr.rows.saturating_sub(1),
@@ -3438,7 +3438,7 @@ fn scan<B: Serve>(
         let (raw, conv_state, scan_state) = &sets[next.get() % sets.len()];
         let raw = *raw;
         next.set(next.get() + 1);
-        kernels_slang::ssm::conv1d::conv1d_chunked(
+        crate::kernels_slang::ssm::conv1d::conv1d_chunked(
             sink,
             raw,
             csr,
@@ -3450,7 +3450,7 @@ fn scan<B: Serve>(
             0,
         )
         .map_err(fault("rates: conv"))?;
-        kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
+        crate::kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
             sink,
             tactic,
             qkv,
@@ -3462,7 +3462,7 @@ fn scan<B: Serve>(
             s.k_dim,
             s.v_dim,
             y,
-            kernels_slang::ssm::RowSpan::whole(qkv),
+            crate::kernels_slang::ssm::RowSpan::whole(qkv),
         )
         .map_err(fault("rates: scan"))
     })?;
@@ -3528,21 +3528,21 @@ pub const LAUNCH_METHOD: u32 = 1;
 /// narrowest matmul back to back in one frame against one alone.
 fn copy_and_launch<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     say: &mut dyn FnMut(&str),
 ) -> Result<(f64, u64)> {
     let act = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
     let w = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
     let y = rig.zeros(LAUNCH, LAUNCH, Dtype::Bf16)?;
-    let tiny = |sink: &kernels_slang::Ctx<'_>| {
-        kernels_slang::linear::gemm::matmul(
+    let tiny = |sink: &crate::kernels_slang::Ctx<'_>| {
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             act,
             w,
             y,
-            kernels_slang::ssm::RowSpan::whole(act),
+            crate::kernels_slang::ssm::RowSpan::whole(act),
         )
         .map_err(fault("rates: matmul"))
     };
@@ -3595,7 +3595,7 @@ fn copy_and_launch<B: Serve>(
 /// rows (`engine::rates::launch_from`).
 fn launch_gap<B: Serve>(
     rig: &mut Rig<'_, B>,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     (act, w, y): (Tensor, Tensor, Tensor),
     n: u32,
@@ -3605,35 +3605,35 @@ fn launch_gap<B: Serve>(
     let wide = rig.zeros(LAUNCH * n, LAUNCH, Dtype::Bf16)?;
     let wide_y = rig.zeros(LAUNCH * n, LAUNCH, Dtype::Bf16)?;
     let next = std::cell::Cell::new(0u32);
-    let chained = |sink: &kernels_slang::Ctx<'_>| {
+    let chained = |sink: &crate::kernels_slang::Ctx<'_>| {
         let (from, into) = if next.get().is_multiple_of(2) {
             (act, y)
         } else {
             (y, act)
         };
         next.set(next.get() + 1);
-        kernels_slang::linear::gemm::matmul(
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             from,
             w,
             into,
-            kernels_slang::ssm::RowSpan::whole(from),
+            crate::kernels_slang::ssm::RowSpan::whole(from),
         )
         .map_err(fault("rates: matmul"))
     };
-    let one = |sink: &kernels_slang::Ctx<'_>| {
-        kernels_slang::linear::gemm::matmul(
+    let one = |sink: &crate::kernels_slang::Ctx<'_>| {
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             wide,
             w,
             wide_y,
-            kernels_slang::ssm::RowSpan::whole(wide),
+            crate::kernels_slang::ssm::RowSpan::whole(wide),
         )
         .map_err(fault("rates: matmul"))
     };
-    let wall = |count: u32, fire: &dyn Fn(&kernels_slang::Ctx<'_>) -> Result<()>| {
+    let wall = |count: u32, fire: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>| {
         rig.frame(timer, count, fire, &nothing)?;
         Ok::<u64, Fault>(median(
             (0..ROUNDS)
@@ -3659,7 +3659,7 @@ fn launch_gap<B: Serve>(
 fn copy_after<B: Serve>(
     rig: &mut Rig<'_, B>,
     timer: Timer<'_, B>,
-    tiny: &dyn Fn(&kernels_slang::Ctx<'_>) -> Result<()>,
+    tiny: &dyn Fn(&crate::kernels_slang::Ctx<'_>) -> Result<()>,
     single: u64,
     launch: u64,
 ) -> Result<f64> {
@@ -3726,7 +3726,7 @@ fn copy_after<B: Serve>(
 pub fn attention_rate<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     shape: engine::rates::AttnShape,
     launch: f64,
@@ -3747,7 +3747,7 @@ pub fn attention_rate<B: Serve, T: Tactics + ?Sized>(
 /// of the estimate times the model's own planes with it.
 pub fn gemm_rate<B: Serve>(
     device: &B::Context,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
     timer: Timer<'_, B>,
     (m, n, k): (u32, u32, u32),
 ) -> Result<f64> {
@@ -3757,13 +3757,13 @@ pub fn gemm_rate<B: Serve>(
     let y = rig.zeros(m, n, Dtype::Bf16)?;
     rig.step(format!("check matmul {m}x{n}x{k}"), Work::matmul(m, n, k));
     let ns = rig.each(timer, &Touched::default(), 1, &|sink| {
-        kernels_slang::linear::gemm::matmul(
+        crate::kernels_slang::linear::gemm::matmul(
             sink,
             tactic,
             act,
             w,
             y,
-            kernels_slang::ssm::RowSpan::whole(act),
+            crate::kernels_slang::ssm::RowSpan::whole(act),
         )
         .map_err(fault("rates: matmul"))
     })?;
@@ -3786,9 +3786,9 @@ pub struct ForBound {
     /// weight reads and matmuls are timed over.
     pub plane: (u32, u32),
     /// The dense kernel the load serves at `rows` over `plane`.
-    pub wide: kernels_slang::linear::gemm::Tactic,
+    pub wide: crate::kernels_slang::linear::gemm::Tactic,
     /// The dense kernel the load serves at one row over `plane`.
-    pub narrow: kernels_slang::linear::gemm::Tactic,
+    pub narrow: crate::kernels_slang::linear::gemm::Tactic,
     /// The model's width: the matmul curve's (`[rates]
     /// gemm_tflops_by_rows`).
     pub width: u32,
@@ -3858,7 +3858,7 @@ impl BoundTimes {
 pub fn for_bound<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: std::time::Duration,
     at: &ForBound,
@@ -3956,7 +3956,7 @@ pub const RESIDENT_ROWS: u32 = 1024;
 pub fn resident_for_skip<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
     tactics: &T,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     timer: Timer<'_, B>,
     max_submit: Option<std::time::Duration>,
 ) -> Result<(f64, u128)> {
@@ -4006,7 +4006,7 @@ pub use engine::rates::{ClockRead, clock_moved, throttled};
 /// one read, as a phase's after read is taken.
 pub fn clock_read<B: Serve>(
     device: &B::Context,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
 ) -> Result<ClockRead> {
     let probe = crate::submit::Probe::<B>::new(device, tactic)?;
     read_clock(device, &probe)
@@ -4031,7 +4031,7 @@ fn read_clock<B: Serve>(device: &B::Context, probe: &crate::submit::Probe<B>) ->
 /// above the clock it sustains (a desktop's).
 pub fn clock_warmed<B: Serve>(
     device: &B::Context,
-    tactic: kernels_slang::linear::gemm::Tactic,
+    tactic: crate::kernels_slang::linear::gemm::Tactic,
 ) -> Result<ClockRead> {
     let probe = crate::submit::Probe::<B>::new(device, tactic)?;
     warmed(|| read_clock(device, &probe))

@@ -1,6 +1,6 @@
-use kernels_metal::attn::mla::MlaPlan;
-use kernels_metal::linear::moe::RoutedScratch;
-use kernels_metal::{
+use crate::kernels_metal::attn::mla::MlaPlan;
+use crate::kernels_metal::linear::moe::RoutedScratch;
+use crate::kernels_metal::{
     Bank, Ctx, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor,
 };
 use poem_exec::fire::At;
@@ -13,14 +13,14 @@ use crate::scratch::Scratch;
 use crate::window::{Window, Windows};
 
 /// What a run's accessor answers: a value it cannot resolve refuses the
-/// fire by name (`kernels_metal::Error::Backend`), never panics.
-pub(crate) type Ran<T> = std::result::Result<T, kernels_metal::Error>;
+/// fire by name (`crate::kernels_metal::Error::Backend`), never panics.
+pub(crate) type Ran<T> = std::result::Result<T, crate::kernels_metal::Error>;
 
 /// A refusal of the fire from the run's accessors. A predicate that only
 /// chooses a fused path reads values with `.ok()?`: one that does not
 /// resolve declines the fusion, and the plain path refuses it by name.
-pub(crate) fn run_fault(detail: String) -> kernels_metal::Error {
-    kernels_metal::Error::Backend { op: "run", detail }
+pub(crate) fn run_fault(detail: String) -> crate::kernels_metal::Error {
+    crate::kernels_metal::Error::Backend { op: "run", detail }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +103,7 @@ pub struct FireTables {
 }
 
 /// A compressor's state beside the kv row its gather keys by.
-pub type PoolSlabs = kernels_metal::attn::pool::PoolState;
+pub type PoolSlabs = crate::kernels_metal::attn::pool::PoolState;
 
 #[derive(Clone, Debug)]
 pub struct FireBindings {
@@ -156,7 +156,7 @@ pub struct FireBindings {
     pub rs: Option<std::sync::Arc<crate::rs::Seat>>,
 
     /// The fire's recurrent snapshot table, when a lane snapshots
-    /// (`kernels_metal::ssm::Snapshots`).
+    /// (`crate::kernels_metal::ssm::Snapshots`).
     pub rs_snaps: Option<Tensor>,
     /// Each band's snapshot table (`crate::store::Pools::bands`), when a lane
     /// of the fire snapshots.
@@ -223,7 +223,7 @@ pub struct Run<'c> {
     dry: bool,
 
     /// The chip profile and model facts this load's kernels run under.
-    tuning: &'c kernels_metal::Tuning,
+    tuning: &'c crate::kernels_metal::Tuning,
 
     /// A routed MLP whose rows stay sorted from gate-up to the fold.
     chain: std::cell::Cell<Option<Chain>>,
@@ -245,7 +245,7 @@ pub struct Run<'c> {
     /// ([`Run::precast_for`], [`Run::partials_for`]): the callback answers an
     /// `Option`, so the fault waits here and refuses the node once the kernel
     /// returns ([`Run::settled`]).
-    deferred: std::cell::Cell<Option<kernels_metal::Error>>,
+    deferred: std::cell::Cell<Option<crate::kernels_metal::Error>>,
 
     /// The compiled regions the walk's place indexes, when the encode names
     /// them: a segment launch takes only nodes of the region it runs in.
@@ -348,11 +348,11 @@ enum TiledStep {
 /// tiles' combine lands.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SharedTile {
-    gate_up: kernels_metal::Bank,
-    down: kernels_metal::Bank,
+    gate_up: crate::kernels_metal::Bank,
+    down: crate::kernels_metal::Bank,
     y: ValueId,
     gate: ValueId,
-    gate_bank: kernels_metal::Bank,
+    gate_bank: crate::kernels_metal::Bank,
     out: ValueId,
 }
 
@@ -379,7 +379,7 @@ impl<'c> Run<'c> {
         windows: &'c Windows,
         place: &'c At,
         scratch: &'c Scratch,
-        tuning: &'c kernels_metal::Tuning,
+        tuning: &'c crate::kernels_metal::Tuning,
     ) -> Self {
         Self {
             ctx,
@@ -570,11 +570,11 @@ impl<'c> Run<'c> {
         let at = self
             .tuning
             .qmm_at(x.rows, columns, x.width, bank.bits, bank.group);
-        if self.tuning.qmm(&at).first() != Some(&kernels_metal::tuning::Qmm::Register) {
+        if self.tuning.qmm(&at).first() != Some(&crate::kernels_metal::tuning::Qmm::Register) {
             return None;
         }
         let (cols, k) = (i32::try_from(columns).ok()?, i32::try_from(x.width).ok()?);
-        let split = kernels_metal::linear::qmm::sg::register_split(cols, k, self.tuning.cores());
+        let split = crate::kernels_metal::linear::qmm::sg::register_split(cols, k, self.tuning.cores());
         Some(if split > 1 { columns / 64 } else { 0 })
     }
 
@@ -593,8 +593,8 @@ impl<'c> Run<'c> {
         bank: ValueId,
         routes: ValueId,
         y: ValueId,
-    ) -> Ran<kernels_metal::linear::moe::Sorted> {
-        use kernels_metal::linear::moe::Sorted;
+    ) -> Ran<crate::kernels_metal::linear::moe::Sorted> {
+        use crate::kernels_metal::linear::moe::Sorted;
         use poem_ir::{Linear, Operation};
         if let Some(chain) = self.chain.get()
             && chain.step == ChainStep::Swiglu
@@ -669,7 +669,7 @@ impl<'c> Run<'c> {
             return Ok(Sorted::default());
         }
         let stack = |x: ValueId, bank: ValueId, y: ValueId| -> Ran<Option<(u32, u32)>> {
-            Ok(kernels_metal::linear::moe::sorted_stack(
+            Ok(crate::kernels_metal::linear::moe::sorted_stack(
                 self.tensor(x)?,
                 self.planes(bank)?,
                 self.tensor(y)?,
@@ -685,7 +685,7 @@ impl<'c> Run<'c> {
             return Ok(Sorted::default());
         }
         let sums_tile = match self.routed_scratch()? {
-            Some(scratch) => kernels_metal::linear::moe::mpp_sums_tile(
+            Some(scratch) => crate::kernels_metal::linear::moe::mpp_sums_tile(
                 self.tensor(hidden)?,
                 self.planes(*down_bank)?,
                 self.tensor(*routed)?,
@@ -783,7 +783,7 @@ impl<'c> Run<'c> {
     }
 
     /// The register expert tiles' rooms, which overlap the precast room.
-    pub(crate) fn register_rooms(&self) -> Ran<Option<kernels_metal::linear::moe::RegisterRooms>> {
+    pub(crate) fn register_rooms(&self) -> Ran<Option<crate::kernels_metal::linear::moe::RegisterRooms>> {
         self.table.set(None);
         self.scratch
             .register(self.handles)
@@ -809,8 +809,8 @@ impl<'c> Run<'c> {
         bank: ValueId,
         routes: ValueId,
         y: ValueId,
-    ) -> Result<bool, kernels_metal::Error> {
-        use kernels_metal::linear::moe;
+    ) -> Result<bool, crate::kernels_metal::Error> {
+        use crate::kernels_metal::linear::moe;
         use poem_ir::{Linear, Operation};
         self.tiles.set(None);
         if !self.tuning.moe_register() {
@@ -963,7 +963,7 @@ impl<'c> Run<'c> {
         inter: u32,
         columns: u32,
     ) -> Option<SharedTile> {
-        use kernels_metal::linear::moe;
+        use crate::kernels_metal::linear::moe;
         use poem_ir::{Linear, Operation};
         if !self.walks_in_turn(fold_at, fold_at + 3) {
             return None;
@@ -1185,7 +1185,7 @@ impl<'c> Run<'c> {
         bank: ValueId,
         routes: ValueId,
         y: ValueId,
-    ) -> Result<bool, kernels_metal::Error> {
+    ) -> Result<bool, crate::kernels_metal::Error> {
         if !self.tiles_at(TiledStep::Swiglu, |t| {
             t.hidden == x && t.routes == routes && t.routed == y
         }) {
@@ -1200,7 +1200,7 @@ impl<'c> Run<'c> {
         })?;
         let table = self.bank_table(bank);
         self.count_bank(table, self.tensor(routes)?)?;
-        kernels_metal::linear::moe::register_down(
+        crate::kernels_metal::linear::moe::register_down(
             self.ctx(),
             self.planes(bank)?,
             table,
@@ -1210,7 +1210,7 @@ impl<'c> Run<'c> {
             tiled.tiles,
             self.experts(routes),
             rooms,
-            kernels_metal::linear::moe::REGISTER_CUT,
+            crate::kernels_metal::linear::moe::REGISTER_CUT,
         )?;
         self.tiles_step(TiledStep::Down);
         Ok(true)
@@ -1268,7 +1268,7 @@ impl<'c> Run<'c> {
 
     /// Lands the gated add's `y` from the register chain's rooms, when it is
     /// the chain's: true where it ran, which ends the chain.
-    pub(crate) fn tiles_gate_add(&self, y: ValueId) -> Result<bool, kernels_metal::Error> {
+    pub(crate) fn tiles_gate_add(&self, y: ValueId) -> Result<bool, crate::kernels_metal::Error> {
         if !self.tiles_at(TiledStep::Gated, |t| t.shared.is_some_and(|s| s.out == y)) {
             return Ok(false);
         }
@@ -1280,7 +1280,7 @@ impl<'c> Run<'c> {
         let rooms = self.register_rooms()?.ok_or_else(|| {
             run_fault("the register chain began over no rooms the load reserved".into())
         })?;
-        kernels_metal::linear::moe::register_combine(
+        crate::kernels_metal::linear::moe::register_combine(
             self.ctx(),
             rooms,
             tiled.tiles,
@@ -1328,7 +1328,7 @@ impl<'c> Run<'c> {
         tiled.region == here || (whole(tiled.region.0) && whole(here.0))
     }
 
-    pub(crate) fn tuning(&self) -> &'c kernels_metal::Tuning {
+    pub(crate) fn tuning(&self) -> &'c crate::kernels_metal::Tuning {
         self.tuning
     }
 
@@ -1567,7 +1567,7 @@ impl<'c> Run<'c> {
     pub(crate) fn rs_snapshots(
         &self,
         state: ValueId,
-    ) -> Ran<Option<kernels_metal::ssm::Snapshots>> {
+    ) -> Ran<Option<crate::kernels_metal::ssm::Snapshots>> {
         let lane0 = self.window()?.span.lane_offset;
         let band = match &self.values[state.0 as usize].def {
             Def::Cache(row) => self.caches.band_of.get(*row as usize).copied().flatten(),
@@ -1579,7 +1579,7 @@ impl<'c> Run<'c> {
             .get(band.unwrap_or(0))
             .copied()
             .or(self.fire.rs_snaps)
-            .map(|table| kernels_metal::ssm::Snapshots { table, lane0 }))
+            .map(|table| crate::kernels_metal::ssm::Snapshots { table, lane0 }))
     }
 
     pub(crate) fn ctx(&self) -> &'c Ctx<'c> {
@@ -1936,7 +1936,7 @@ impl<'c> Run<'c> {
 
     /// The address table weight `id` is read through, where the weight
     /// cache streams it (by its rows, or an expert at a time).
-    pub(crate) fn row_table(&self, id: ValueId) -> Option<kernels_metal::gather::RowTable> {
+    pub(crate) fn row_table(&self, id: ValueId) -> Option<crate::kernels_metal::gather::RowTable> {
         match self.streamed(id)? {
             crate::store::streamed::Streamed::Rows(table) => Some(table),
             _ => None,
@@ -1948,7 +1948,7 @@ impl<'c> Run<'c> {
     pub(crate) fn expert_table(
         &self,
         id: ValueId,
-    ) -> Option<kernels_metal::linear::moe::ExpertTable> {
+    ) -> Option<crate::kernels_metal::linear::moe::ExpertTable> {
         match self.streamed(id)? {
             crate::store::streamed::Streamed::Experts(table) => Some(table),
             _ => None,
@@ -1957,7 +1957,7 @@ impl<'c> Run<'c> {
 
     /// The tables a quantized table `id` is read through, where the weight
     /// cache streams it by its rows.
-    pub(crate) fn bank_rows(&self, id: ValueId) -> Option<kernels_metal::gather::BankRows> {
+    pub(crate) fn bank_rows(&self, id: ValueId) -> Option<crate::kernels_metal::gather::BankRows> {
         match self.streamed(id)? {
             crate::store::streamed::Streamed::BankRows(table) => Some(table),
             _ => None,
@@ -1966,7 +1966,7 @@ impl<'c> Run<'c> {
 
     /// The tables a quantized routed bank `id` is read through, where the
     /// weight cache streams it an expert at a time.
-    pub(crate) fn bank_table(&self, id: ValueId) -> Option<kernels_metal::linear::moe::BankTable> {
+    pub(crate) fn bank_table(&self, id: ValueId) -> Option<crate::kernels_metal::linear::moe::BankTable> {
         match self.streamed(id)? {
             crate::store::streamed::Streamed::Bank(table) => Some(table),
             _ => None,
@@ -1977,11 +1977,11 @@ impl<'c> Run<'c> {
     /// its bank's use record (the weight cache's hit counters).
     pub(crate) fn count_bank(
         &self,
-        table: Option<kernels_metal::linear::moe::BankTable>,
-        routes: kernels_metal::Tensor,
-    ) -> Result<(), kernels_metal::Error> {
+        table: Option<crate::kernels_metal::linear::moe::BankTable>,
+        routes: crate::kernels_metal::Tensor,
+    ) -> Result<(), crate::kernels_metal::Error> {
         match table.and_then(|table| table.hits) {
-            Some(hits) => kernels_metal::linear::moe::count_routes(self.ctx(), routes, hits),
+            Some(hits) => crate::kernels_metal::linear::moe::count_routes(self.ctx(), routes, hits),
             None => Ok(()),
         }
     }

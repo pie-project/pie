@@ -53,8 +53,8 @@ impl Now for Keys {
     /// The file's source with every header it includes, as the compiler
     /// reads it: a header's change moves each file that includes it.
     fn code(&self, kernel: &str) -> Option<u32> {
-        kernels_metal::sources::source(kernel)?;
-        kernels_metal::sources::resolve(kernel)
+        crate::kernels_metal::sources::source(kernel)?;
+        crate::kernels_metal::sources::resolve(kernel)
             .ok()
             .map(|text| profile::rates::fingerprint(text.as_bytes()))
     }

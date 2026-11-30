@@ -15,8 +15,8 @@ use std::cell::RefCell;
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::linear::qmm;
-use kernels_metal::{Bank, Tensor};
+use engine_metal::kernels_metal::linear::qmm;
+use engine_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 /// The whole bank: `N` output rows over `K_FULL` columns in groups of 64.

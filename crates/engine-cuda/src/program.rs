@@ -303,7 +303,7 @@ pub struct Plane {
     /// The pages and frames a beam group's state is laid for.
     beam_bounds: (u32, u32),
     /// The widest beam group the device's step holds
-    /// (`kernels_cuda::runtime::channel::beam_max_lanes`).
+    /// (`crate::kernels_cuda::runtime::channel::beam_max_lanes`).
     beam_max_lanes: u32,
     /// Where each live instance's own state lies, by device address: a
     /// bind or a rebind over another's is refused by name before it writes
@@ -392,7 +392,7 @@ impl PairRoom {
         self.beam.map_or(0, |beam| {
             launch::SPAN_ALIGN
                 + beam.at
-                + kernels_cuda::runtime::channel::beam_state_words(
+                + crate::kernels_cuda::runtime::channel::beam_state_words(
                     beam.lanes,
                     beam.cap,
                     beam.frames,

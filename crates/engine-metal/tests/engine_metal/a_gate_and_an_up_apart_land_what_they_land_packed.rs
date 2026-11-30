@@ -7,8 +7,8 @@
 use crate::common::bf16_bytes;
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::linear::mlp;
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::linear::mlp;
 use poem_ir::Dtype;
 
 fn unit(at: u64) -> f32 {

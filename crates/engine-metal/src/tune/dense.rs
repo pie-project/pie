@@ -5,9 +5,9 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use kernels_metal::linear::gemm;
-use kernels_metal::tuning::Dense;
-use kernels_metal::{Encode, Tensor, Tuning};
+use crate::kernels_metal::linear::gemm;
+use crate::kernels_metal::tuning::Dense;
+use crate::kernels_metal::{Encode, Tensor, Tuning};
 use poem_ir::Dtype;
 use profile::search::Line;
 use profile::tune::{Candidate, Options, Sample};
@@ -675,7 +675,7 @@ fn points_of(
     curves: &[profile::curves::KernelCurve],
     candidates: &[Dense],
     shapes: &[(u32, u32)],
-    today: &kernels_metal::Tuning,
+    today: &crate::kernels_metal::Tuning,
 ) -> Measured {
     let mut points = Vec::new();
     for &(n, k) in shapes {
@@ -738,7 +738,7 @@ fn points_of(
 /// one that won a neighbouring row count (below first), else `today`'s, so a
 /// repeat measurement cannot flip it on noise. Returns the ladder (closed by
 /// the simdgroup tiles, which run anywhere) and what to say of it.
-fn winners(measured: &Measured, today: &kernels_metal::Tuning) -> (String, String) {
+fn winners(measured: &Measured, today: &crate::kernels_metal::Tuning) -> (String, String) {
     let mut shapes: Vec<(u32, u32)> = measured.points.iter().map(|p| (p.n, p.k)).collect();
     shapes.dedup();
     let mut rungs = Vec::new();
@@ -1027,7 +1027,7 @@ pub(crate) fn at_load(
     if fitted.is_empty() {
         return Ok(chip);
     }
-    let today = kernels_metal::Tuning::new(chip.clone(), false, device.cores()).with_family(family);
+    let today = crate::kernels_metal::Tuning::new(chip.clone(), false, device.cores()).with_family(family);
     let points = points_of(&curves, &candidates, &fitted, &today);
     let (ladder, said) = winners(&points, &today);
     tracing::info!(

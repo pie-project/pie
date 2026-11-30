@@ -1,8 +1,8 @@
 #![allow(unsafe_code)]
 use core::ffi::c_void;
 
-use kernels_cuda::attn::plan::{Device, Toggles};
-use kernels_cuda::{Ctx, Slabs};
+use crate::kernels_cuda::attn::plan::{Device, Toggles};
+use crate::kernels_cuda::{Ctx, Slabs};
 
 use crate::error::{Fault, Result};
 
@@ -110,9 +110,9 @@ impl Context {
                 #[cfg(feature = "rocm")]
                 {
                     let at = ordinal.unsigned_abs();
-                    let all = kernels_cuda::hip::all_multiprocessors(at)
+                    let all = crate::kernels_cuda::hip::all_multiprocessors(at)
                         .map_err(|error| Fault::Unsupported(error.to_string()))?;
-                    kernels_cuda::hip::hold_queue_units(
+                    crate::kernels_cuda::hip::hold_queue_units(
                         at,
                         crate::program::launch::masked_units(all, at),
                     );
@@ -338,7 +338,7 @@ impl Context {
                 ctx: Ctx::on(stream)
                     .with_cublas(cublas)
                     .with_slabs(self.slabs)
-                    .with_tuning(kernels_cuda::tuning::Tuning {
+                    .with_tuning(crate::kernels_cuda::tuning::Tuning {
                         pdl: false,
                         ..self.ctx.tuning()
                     })
@@ -428,16 +428,16 @@ impl Context {
 
     /// Lay a load's kernel decisions on this context, before it opens side
     /// streams.
-    pub fn set_tuning(&mut self, tuning: kernels_cuda::tuning::Tuning) {
+    pub fn set_tuning(&mut self, tuning: crate::kernels_cuda::tuning::Tuning) {
         self.ctx.set_tuning(tuning);
     }
 
     /// Lay the device's measured product times on this context
-    /// (`kernels_cuda::linear::routes`).
+    /// (`crate::kernels_cuda::linear::routes`).
     /// The side streams' contexts take it too: a kernel the table picks (a
     /// decode product's) launches on whichever stream its fire places it,
     /// and reads the same choice there.
-    pub fn set_routes(&mut self, routes: std::sync::Arc<kernels_cuda::linear::routes::Routes>) {
+    pub fn set_routes(&mut self, routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>) {
         for side in self.side.iter_mut().chain(self.conditional.as_mut()) {
             side.ctx.set_routes(routes.clone());
         }
@@ -646,7 +646,7 @@ pub fn bind_thread(ordinal: i32) -> Result<()> {
         // The kernels' own per-thread binding here, not at a kernel's first
         // resolution mid-fire, where its `cudaFree` waits on the device.
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-        kernels_cuda::jit::bind_context().map_err(crate::error::kernel)?;
+        crate::kernels_cuda::jit::bind_context().map_err(crate::error::kernel)?;
         Ok(())
     }
     #[cfg(not(feature = "device"))]

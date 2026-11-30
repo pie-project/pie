@@ -65,9 +65,9 @@ fn the_rates_step_stays_under_a_simulated_bound() {
     // A model's planes: a 1024-wide layer's and its output head's.
     let shapes = [(3072, 1024), (1024, 3072), (151_936, 1024)];
     let kernels =
-        engine_gpu::rates::dense_kernels(kernels_slang::Target::Spirv, &tuning, tier, TOP);
+        engine_gpu::rates::dense_kernels(engine_gpu::kernels_slang::Target::Spirv, &tuning, tier, TOP);
     let wanted = engine_gpu::rates::lacking(
-        kernels_slang::Target::Spirv,
+        engine_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,
@@ -113,7 +113,7 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         ..stated
     };
     assert!(
-        engine_gpu::rates::lacking(kernels_slang::Target::Spirv, &kernels, &saved, &shapes, TOP)
+        engine_gpu::rates::lacking(engine_gpu::kernels_slang::Target::Spirv, &kernels, &saved, &shapes, TOP)
             .is_empty()
     );
 }
@@ -142,9 +142,9 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
     };
     let shapes = [(3072, 1024), (1024, 3072)];
     let kernels =
-        engine_gpu::rates::dense_kernels(kernels_slang::Target::Spirv, &tuning, tier, TOP);
+        engine_gpu::rates::dense_kernels(engine_gpu::kernels_slang::Target::Spirv, &tuning, tier, TOP);
     let wanted = engine_gpu::rates::lacking(
-        kernels_slang::Target::Spirv,
+        engine_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,
@@ -194,7 +194,7 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
         .collect();
     let rungs = [1, 16, 256, TOP];
     engine_gpu::dense::choose(
-        kernels_slang::Target::Spirv,
+        engine_gpu::kernels_slang::Target::Spirv,
         &rungs,
         |rows| engine_gpu::backend::Tactics::gemm(&tuning, tier, rows),
         &rates,
@@ -232,9 +232,9 @@ fn a_head_past_the_bound_is_timed_on_slices_of_its_columns() {
     let top = 4;
     let shapes = [(151_936, 1024)];
     let kernels =
-        engine_gpu::rates::dense_kernels(kernels_slang::Target::Spirv, &tuning, tier, top);
+        engine_gpu::rates::dense_kernels(engine_gpu::kernels_slang::Target::Spirv, &tuning, tier, top);
     let wanted = engine_gpu::rates::lacking(
-        kernels_slang::Target::Spirv,
+        engine_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,

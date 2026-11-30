@@ -1,4 +1,4 @@
-use kernels_cuda::{Tensor, gather};
+use crate::kernels_cuda::{Tensor, gather};
 use poem_compiler::Region;
 use poem_exec::KernelError;
 use poem_exec::fire::Serve;
@@ -118,7 +118,7 @@ impl Run<'_> {
         plan
     }
 
-    fn move_rows(&mut self, region: &Region, out: bool) -> Result<(), kernels_cuda::Error> {
+    fn move_rows(&mut self, region: &Region, out: bool) -> Result<(), crate::kernels_cuda::Error> {
         let mut plan = self.copy_plan(region);
         if plan.slots.is_empty() {
             self.set_copy(plan);

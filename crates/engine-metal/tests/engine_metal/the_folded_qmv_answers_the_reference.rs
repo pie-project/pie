@@ -22,9 +22,9 @@
 use crate::common::{bf16, noise};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use kernels_metal::linear::qmv;
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use engine_metal::kernels_metal::linear::qmv;
 use poem_ir::Dtype;
 
 const K: u32 = 2048; // contraction; a multiple of every group size and pack width

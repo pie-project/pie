@@ -1,13 +1,13 @@
 //! A load's own kernels, named before any is built: the walk a fire makes,
 //! run against a sink that fires nothing. Each kernel a dispatch asks for is
 //! one name; a host that picks by the fire's rows names every kernel its
-//! widths allow ([`kernels_slang::Naming`]), so the set a load's walks leave
+//! widths allow ([`crate::kernels_slang::Naming`]), so the set a load's walks leave
 //! is every pipeline a fire of it can ask for.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use kernels_slang::{ArgValue, Error, Fire, Target};
+use crate::kernels_slang::{ArgValue, Error, Fire, Target};
 
 /// One kernel as a pipeline is built from it: the unit its module is
 /// compiled from and its key at the tier it runs.
@@ -21,7 +21,7 @@ impl Kernel {
     /// The kernel `fire` asks for; refused where it is not instantiated at
     /// the fire's tier, in the words a backend's sink refuses it.
     pub fn of(fire: Fire) -> Result<Kernel, Error> {
-        let key = kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| Error::Backend {
+        let key = crate::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| Error::Backend {
             op: fire.entrypoint,
             detail: format!("not instantiated at the {} tier", fire.tier.name()),
         })?;
@@ -56,7 +56,7 @@ pub struct Names {
     /// The most rows a fire of the load may bring ([`Names::bound_rows`]).
     most_rows: std::cell::Cell<u32>,
     /// Whether the device the walk names for binds overlapping views
-    /// ([`kernels_slang::Encode::binds_overlap`]), its sink states it.
+    /// ([`crate::kernels_slang::Encode::binds_overlap`]), its sink states it.
     pub(crate) binds_overlap: std::cell::Cell<bool>,
 }
 
@@ -135,7 +135,7 @@ impl Names {
     }
 }
 
-impl kernels_slang::Encode for Names {
+impl crate::kernels_slang::Encode for Names {
     fn fire(&self, fire: Fire, _args: &[ArgValue]) -> Result<(), Error> {
         let kernel = Kernel::of(fire)?;
         let mut named = self.named.borrow_mut();
@@ -152,7 +152,7 @@ impl kernels_slang::Encode for Names {
         self.target
     }
 
-    fn naming(&self) -> Option<&dyn kernels_slang::Naming> {
+    fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         Some(self)
     }
 
@@ -161,7 +161,7 @@ impl kernels_slang::Encode for Names {
     }
 }
 
-impl kernels_slang::Naming for Names {
+impl crate::kernels_slang::Naming for Names {
     fn either(&self, alternatives: &[Fire]) -> Result<(), Error> {
         let kernels = alternatives
             .iter()

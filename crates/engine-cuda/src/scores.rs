@@ -10,7 +10,7 @@
 //! touches), and the score kernels write through them; the reader reads its
 //! own rows.
 
-use kernels_cuda::attn::score::CaptureRows;
+use crate::kernels_cuda::attn::score::CaptureRows;
 use poem_ir::ClassSet;
 
 use crate::device::Buffer;

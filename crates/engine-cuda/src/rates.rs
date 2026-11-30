@@ -189,7 +189,7 @@ fn ensure_by(
 /// What a load measured of its decode products (`Shell::routes_by_body`):
 /// each shape under each kernel, the median ns of the decode step whose
 /// body serves it so, and the interquartile spread of the rounds.
-pub type ProductTimes = Vec<(kernels_cuda::linear::routes::Shape, u32, f64, f64)>;
+pub type ProductTimes = Vec<(crate::kernels_cuda::linear::routes::Shape, u32, f64, f64)>;
 
 /// `held` (the profile's product times under a matching key) with
 /// `measured` in place of each entry of the same key: the table a load's
@@ -199,7 +199,7 @@ pub fn joined_product_times(
     held: &[profile::rates::ProductTime],
     measured: &ProductTimes,
 ) -> Vec<profile::rates::ProductTime> {
-    let fresh = kernels_cuda::linear::routes::product_times(measured);
+    let fresh = crate::kernels_cuda::linear::routes::product_times(measured);
     let mut joined: Vec<profile::rates::ProductTime> = held
         .iter()
         .filter(|old| fresh.iter().all(|new| new.key() != old.key()))
@@ -278,7 +278,7 @@ pub fn save_landing(
 
 /// The rows `few_row_tflops` is timed at: the most the backend's few-rows
 /// kernel takes (`linear::gemm::FEW_ROWS`).
-pub const FEW_ROWS: u32 = kernels_cuda::linear::gemm::FEW_ROWS;
+pub const FEW_ROWS: u32 = crate::kernels_cuda::linear::gemm::FEW_ROWS;
 
 /// The kv cache's page, as a served load pages it.
 pub const PAGE: u32 = engine::load::CUDA_PAGE_SIZE;
@@ -350,8 +350,8 @@ mod on_device {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use kernels_cuda::attn::plan::{Live, Shape, Workspace};
-    use kernels_cuda::{Ctx, KvPool, RaggedTensor, RecurrentPool, Slabs, Tensor};
+    use crate::kernels_cuda::attn::plan::{Live, Shape, Workspace};
+    use crate::kernels_cuda::{Ctx, KvPool, RaggedTensor, RecurrentPool, Slabs, Tensor};
     use poem_ir::Dtype;
 
     use super::*;
@@ -393,7 +393,7 @@ mod on_device {
         }
     }
 
-    type Kernel = kernels_cuda::Error;
+    type Kernel = crate::kernels_cuda::Error;
 
     fn say<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
         move |e| format!("rates: {what}: {e}")
@@ -586,7 +586,7 @@ mod on_device {
 
     pub(super) fn measure(ordinal: i32, chip: &profile::Profile) -> Result<Measured, String> {
         let mut device = Context::bind(ordinal, None).map_err(say("the device"))?;
-        device.set_tuning(kernels_cuda::tuning::Tuning::of(chip));
+        device.set_tuning(crate::kernels_cuda::tuning::Tuning::of(chip));
         measure_on(&device, device.ctx(), &KEYS, None)
     }
 
@@ -731,14 +731,14 @@ mod on_device {
         let weight = random.operand(width as usize * 2)?;
         let fire = |i: usize| {
             let at = |b: &Buffer, bytes: usize| b.ptr() + ((i % sets) * bytes) as u64;
-            kernels_cuda::elemwise::norm::rmsnorm(
+            crate::kernels_cuda::elemwise::norm::rmsnorm(
                 ctx,
                 Tensor::new(at(&x, row), rows, width, Dtype::Bf16),
                 Tensor::new(weight.ptr(), 1, width, Dtype::Bf16),
                 1e-6,
                 &mut Tensor::new(at(&normed, row), rows, width, Dtype::Bf16),
             )?;
-            kernels_cuda::linear::glu::swiglu(
+            crate::kernels_cuda::linear::glu::swiglu(
                 ctx,
                 Tensor::new(at(&packed, 2 * row), rows, 2 * width, Dtype::Bf16),
                 width,
@@ -781,7 +781,7 @@ mod on_device {
 
         fn fire(&self, ctx: &Ctx, w: usize) -> Result<(), Kernel> {
             let (m, n, k) = engine::rates::WARM_SHAPE;
-            kernels_cuda::linear::gemm::matmul(
+            crate::kernels_cuda::linear::gemm::matmul(
                 ctx,
                 Tensor::new(self.act.ptr(), m, k, Dtype::Bf16),
                 Tensor::new(
@@ -875,7 +875,7 @@ mod on_device {
             let planes = self.weights.len();
             let weights = &self.weights;
             let fire = |w: usize| {
-                kernels_cuda::linear::gemm::matmul(
+                crate::kernels_cuda::linear::gemm::matmul(
                     ctx,
                     Tensor::new(act.ptr(), m, k, Dtype::Bf16),
                     Tensor::new(weights[w % planes].ptr(), n, k, Dtype::Bf16),
@@ -998,7 +998,7 @@ mod on_device {
             float_ptr: float.ptr(),
             float_bytes: float.bytes(),
         };
-        let plan = kernels_cuda::attn::plan::plan_prefill(
+        let plan = crate::kernels_cuda::attn::plan::plan_prefill(
             &qo,
             &kv_indptr,
             &[rows as i32],
@@ -1018,7 +1018,7 @@ mod on_device {
         let pools: Vec<KvPool> = (0..sets).map(pool).collect();
         let fire = |i: usize| {
             let set = i % sets;
-            kernels_cuda::attn::prefill(
+            crate::kernels_cuda::attn::prefill(
                 ctx,
                 RaggedTensor {
                     data: Tensor::new(
@@ -1095,8 +1095,8 @@ mod on_device {
             commit_len: Tensor::ABSENT,
             begin_at: Tensor::ABSENT,
             fused_decay: false,
-            segments: kernels_cuda::Segments::ONE,
-            snapshots: kernels_cuda::Snapshots::NONE,
+            segments: crate::kernels_cuda::Segments::ONE,
+            snapshots: crate::kernels_cuda::Snapshots::NONE,
         };
         // The scan lands bf16 where the device's tuning narrows it, as a
         // served load's trace does (`narrow::gdn_out_bf16`).
@@ -1111,7 +1111,7 @@ mod on_device {
         let pools: Vec<RecurrentPool> = (0..sets).map(pool).collect();
         let fire = |i: usize| {
             let set = i % sets;
-            kernels_cuda::ssm::causal_conv1d_chunked(
+            crate::kernels_cuda::ssm::causal_conv1d_chunked(
                 ctx,
                 ragged(x.ptr() + (set * x_bytes) as u64),
                 Tensor::new(weight.ptr(), channels, conv_width, Dtype::Bf16),
@@ -1121,7 +1121,7 @@ mod on_device {
                 1,
                 &mut Tensor::new(conv_y.ptr(), tokens, channels, Dtype::Bf16),
             )?;
-            kernels_cuda::ssm::gated_delta_chunked(
+            crate::kernels_cuda::ssm::gated_delta_chunked(
                 ctx,
                 ragged(conv_y.ptr()),
                 Tensor::ABSENT,
@@ -1164,7 +1164,7 @@ mod on_device {
         let weight = random.operand(w as usize * w as usize * 2)?;
         let y = zeroed(m as usize * w as usize * 2)?;
         let fire = || {
-            kernels_cuda::linear::gemm::matmul(
+            crate::kernels_cuda::linear::gemm::matmul(
                 ctx,
                 Tensor::new(act.ptr(), m, w, Dtype::Bf16),
                 Tensor::new(weight.ptr(), w, w, Dtype::Bf16),
@@ -1183,7 +1183,7 @@ mod on_device {
             gap,
             engine::rates::gemm_flops(m, w, w),
         )?;
-        let resident = kernels_cuda::linear::gemm::few_rows_resident_blocks(ctx, m, w, w)
+        let resident = crate::kernels_cuda::linear::gemm::few_rows_resident_blocks(ctx, m, w, w)
             .map_err(say("the few-rows kernel's occupancy"))?;
         Ok((rate, resident))
     }
@@ -1194,7 +1194,7 @@ mod on_device {
         let sink = zeroed(CACHED_BLOCKS as usize * 4)?;
         let packs = (CACHED_SET_BYTES / 16) as u32;
         let ns = clock.burst(ROUNDS, &Touched::default(), 1, &mut |_| {
-            kernels_cuda::linear::cached_read_probe(
+            crate::kernels_cuda::linear::cached_read_probe(
                 ctx,
                 sets.ptr(),
                 packs,
@@ -1244,7 +1244,7 @@ mod on_device {
         let (x, y) = (zeroed(256)?, zeroed(256)?);
         let (wide_x, wide_y) = (zeroed(16 * most)?, zeroed(16 * most)?);
         let add = |from: &Buffer, into: &Buffer, width: u32| {
-            kernels_cuda::elemwise::pointwise::residual_add(
+            crate::kernels_cuda::elemwise::pointwise::residual_add(
                 ctx,
                 Tensor::new(from.ptr(), 1, width, Dtype::Bf16),
                 &mut Tensor::new(into.ptr(), 1, width, Dtype::Bf16),
@@ -1261,7 +1261,7 @@ mod on_device {
                 exec.launch(stream).map_err(say("the launch's graph"))
             })
         };
-        let unsupported = |e: kernels_cuda::Error| crate::error::Fault::Unsupported(e.to_string());
+        let unsupported = |e: crate::kernels_cuda::Error| crate::error::Fault::Unsupported(e.to_string());
         let mut gaps = Vec::new();
         for n in engine::rates::LAUNCH_CHAINS {
             let chain = timed(&|| {

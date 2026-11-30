@@ -465,8 +465,8 @@ mod tests {
 
     #[test]
     fn every_shipped_module_binds_storage_buffers_only() {
-        assert!(!kernels_slang::SPIRV.is_empty());
-        for (key, _, code) in kernels_slang::SPIRV {
+        assert!(!engine_gpu::kernels_slang::SPIRV.is_empty());
+        for (key, _, code) in engine_gpu::kernels_slang::SPIRV {
             let words = words(code).unwrap_or_else(|why| panic!("{key}: {why}"));
             declared(&words).unwrap_or_else(|why| panic!("{key}: {why}"));
         }

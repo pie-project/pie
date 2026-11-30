@@ -3,8 +3,8 @@
 use crate::common::{bf16, noise};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::linear::moe::{self, RoutedScratch};
-use kernels_metal::{Bank, Tensor};
+use engine_metal::kernels_metal::linear::moe::{self, RoutedScratch};
+use engine_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 #[test]

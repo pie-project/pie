@@ -63,7 +63,7 @@ pub struct Facts {
     outside: u64,
     memory: engine::DeviceMemory,
     table_align: u64,
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
     books: Arc<Books>,
     /// The device's pool's segments and whether it binds overlapping views:
     /// the kernels a walk names follow both.
@@ -391,24 +391,24 @@ impl Drop for Naming<'_> {
     }
 }
 
-impl kernels_slang::Encode for Naming<'_> {
+impl crate::kernels_slang::Encode for Naming<'_> {
     fn fire(
         &self,
-        fire: kernels_slang::Fire,
-        args: &[kernels_slang::ArgValue],
-    ) -> std::result::Result<(), kernels_slang::Error> {
+        fire: crate::kernels_slang::Fire,
+        args: &[crate::kernels_slang::ArgValue],
+    ) -> std::result::Result<(), crate::kernels_slang::Error> {
         self.0.fire(fire, args)
     }
 
-    fn absent(&self) -> std::result::Result<kernels_slang::ArgValue, kernels_slang::Error> {
+    fn absent(&self) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
         self.0.absent()
     }
 
-    fn target(&self) -> kernels_slang::Target {
+    fn target(&self) -> crate::kernels_slang::Target {
         self.0.target()
     }
 
-    fn naming(&self) -> Option<&dyn kernels_slang::Naming> {
+    fn naming(&self) -> Option<&dyn crate::kernels_slang::Naming> {
         self.0.naming()
     }
 
@@ -452,7 +452,7 @@ impl<B: Serve> Serve for Named<B> {
 
     const NAMES: bool = true;
 
-    const TARGET: kernels_slang::Target = B::TARGET;
+    const TARGET: crate::kernels_slang::Target = B::TARGET;
 
     fn table_align(device: &Facts) -> u64 {
         device.table_align
@@ -470,10 +470,10 @@ impl<B: Serve> Serve for Named<B> {
     fn time_kernels(
         _device: &Self::Context,
         _tuning: &Self::Tuning,
-        _tier: kernels_slang::Tier,
+        _tier: crate::kernels_slang::Tier,
         _max_submit: Option<std::time::Duration>,
         _launch: f64,
-        kernels: &[kernels_slang::linear::gemm::Tactic],
+        kernels: &[crate::kernels_slang::linear::gemm::Tactic],
         _pieces: &[u32],
         _plane: (u32, u32),
         _rows: u32,
@@ -492,7 +492,7 @@ impl<B: Serve> Serve for Named<B> {
     fn time_for_bound(
         _device: &Facts,
         _tuning: &B::Tuning,
-        _tier: kernels_slang::Tier,
+        _tier: crate::kernels_slang::Tier,
         _max_submit: std::time::Duration,
         _at: &crate::rates::ForBound,
     ) -> Result<crate::rates::BoundTimes> {
@@ -528,7 +528,7 @@ impl<B: Serve> Serve for Named<B> {
         B::submit_bound(boot)
     }
 
-    fn tier(device: &Facts) -> kernels_slang::Tier {
+    fn tier(device: &Facts) -> crate::kernels_slang::Tier {
         device.tier
     }
 

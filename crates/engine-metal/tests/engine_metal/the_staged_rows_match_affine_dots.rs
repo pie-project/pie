@@ -3,8 +3,8 @@
 use crate::common::{bf16, noise};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::linear::qmm;
-use kernels_metal::{Bank, Tensor};
+use engine_metal::kernels_metal::linear::qmm;
+use engine_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 /// The device, where it is an Apple10 GPU: the staged tile fills its
@@ -234,7 +234,7 @@ fn the_coop_swiglu_is_the_matmul_then_the_swiglu() {
                 8,
             )
             .expect("gate and up");
-            kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two).expect("swiglu");
+            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two).expect("swiglu");
             assert!(
                 qmm::staged::coop_swiglu(&sink, &tuning, act, bank, intermediate, one, 8)
                     .expect("fused"),

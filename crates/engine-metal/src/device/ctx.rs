@@ -349,13 +349,13 @@ impl Context {
             let mut counters = super::Buffer::zeroed(self, 16).ok()?;
             counters.write(0, &[0u8; 16]).ok()?;
             let sink = super::Buffer::zeroed(self, 16).ok()?;
-            let counted = kernels_metal::Tensor::new(
+            let counted = crate::kernels_metal::Tensor::new(
                 handles.bind(&counters, 0, 16).ok()?,
                 1,
                 4,
                 poem_ir::Dtype::U32,
             );
-            let sunk = kernels_metal::Tensor::new(
+            let sunk = crate::kernels_metal::Tensor::new(
                 handles.bind(&sink, 0, 16).ok()?,
                 1,
                 4,
@@ -363,7 +363,7 @@ impl Context {
             );
             let frame = self.frame().ok()?;
             let encoder = crate::encode::Sink::new(self, &frame, &pipelines, &handles);
-            kernels_metal::runtime::resident::resident_groups(
+            crate::kernels_metal::runtime::resident::resident_groups(
                 &encoder, counted, sunk, GROUPS, ITERS,
             )
             .ok()?;
@@ -1249,7 +1249,7 @@ pub(crate) fn threadgroup(
 #[cfg(target_vendor = "apple")]
 pub(crate) fn group_of(
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
-    fire: kernels_metal::Fire,
+    fire: crate::kernels_metal::Fire,
 ) -> Result<MTLSize> {
     if fire.group == [0, 0, 0] {
         return Ok(threadgroup(pipeline, fire.lanes));

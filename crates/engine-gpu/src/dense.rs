@@ -21,8 +21,8 @@
 
 use engine::load::Counts;
 use engine::roofline::Constants;
-use kernels_slang::Target;
-use kernels_slang::linear::gemm::{self, Tactic};
+use crate::kernels_slang::Target;
+use crate::kernels_slang::linear::gemm::{self, Tactic};
 
 /// The tactic a matmul of some rows runs: at each of the model's planes its
 /// own pick, else the pick weighed over the model's planes together.
@@ -191,12 +191,12 @@ impl Dense {
 }
 
 /// A tier as a number, as a settle's rows state it.
-fn tier_code(tier: kernels_slang::Tier) -> u32 {
+fn tier_code(tier: crate::kernels_slang::Tier) -> u32 {
     match tier {
-        kernels_slang::Tier::Baseline => 0,
-        kernels_slang::Tier::Subgroup => 1,
-        kernels_slang::Tier::Fp16 => 2,
-        kernels_slang::Tier::Coopmat => 3,
+        crate::kernels_slang::Tier::Baseline => 0,
+        crate::kernels_slang::Tier::Subgroup => 1,
+        crate::kernels_slang::Tier::Fp16 => 2,
+        crate::kernels_slang::Tier::Coopmat => 3,
     }
 }
 
@@ -301,7 +301,7 @@ pub fn settle_pick(samples: &[Vec<f64>]) -> Option<usize> {
 /// The name a kernel is said by.
 pub(crate) fn name(tactic: &Tactic) -> String {
     match (tactic.vector, tactic.tier, tactic.wide) {
-        (0, kernels_slang::Tier::Coopmat, _) => "coopmat".to_owned(),
+        (0, crate::kernels_slang::Tier::Coopmat, _) => "coopmat".to_owned(),
         (0, _, false) => "tiled".to_owned(),
         (0, _, true) => "wide tiled".to_owned(),
         (rows, ..) => format!("gemv x{rows}"),
@@ -396,7 +396,7 @@ fn rows_a_workgroup(target: Target, tactic: &Tactic) -> u32 {
 /// under SPIR-V's cooperative-matrix tier, else the narrow and the wide.
 #[must_use]
 pub fn tiled_kernels(target: Target, base: Tactic) -> Vec<Tactic> {
-    if target == Target::Spirv && base.tier == kernels_slang::Tier::Coopmat {
+    if target == Target::Spirv && base.tier == crate::kernels_slang::Tier::Coopmat {
         vec![Tactic { vector: 0, ..base }]
     } else {
         [false, true]
@@ -1118,7 +1118,7 @@ pub fn by_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernels_slang::Tier;
+    use crate::kernels_slang::Tier;
 
     fn counts() -> Counts {
         Counts {
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn a_cover_s_picks_are_the_one_row_kernels() {
         let of = |vector| Tactic {
-            tier: kernels_slang::Tier::Baseline,
+            tier: crate::kernels_slang::Tier::Baseline,
             vector,
             wide: false,
         };

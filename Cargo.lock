@@ -1774,7 +1774,6 @@ dependencies = [
  "engine-cpu",
  "eta-compiler",
  "eta-exec",
- "kernels-cerebras",
  "libc",
  "libloading 0.9.0",
  "pie-dtype",
@@ -1785,6 +1784,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -1821,14 +1821,14 @@ dependencies = [
  "eta-compiler",
  "eta-exec",
  "inferlet",
- "kernels-cuda",
- "kernels-rocm",
  "libc",
+ "libloading 0.9.0",
  "memmap2",
+ "miniz_oxide 0.9.1",
+ "pie-dtype",
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-kernel-abi",
- "pie-kernels-cuda",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-exec",
@@ -1840,6 +1840,7 @@ dependencies = [
  "toml",
  "tracing",
  "windows-sys 0.61.2",
+ "zstd 0.14.3",
  "ztensor",
  "ztensor-compat",
 ]
@@ -1848,19 +1849,21 @@ dependencies = [
 name = "engine-gpu"
 version = "0.6.0"
 dependencies = [
+ "ash",
  "checkpoint",
  "engine",
  "eta-compiler",
  "eta-exec",
- "kernels-slang",
  "libc",
  "memmap2",
+ "pie-dtype",
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem-compiler",
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "tracing",
  "web-std",
  "windows-sys 0.61.2",
@@ -1871,18 +1874,19 @@ name = "engine-metal"
 version = "0.6.0"
 dependencies = [
  "block2",
+ "cc",
  "checkpoint",
  "engine",
  "engine-cpu",
  "engine-metal",
  "eta-compiler",
  "eta-exec",
- "kernels-metal",
  "libc",
  "media",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "pie-dtype",
  "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
@@ -1890,6 +1894,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "poem-loop",
  "serde_json",
  "toml",
  "tracing",
@@ -1909,7 +1914,6 @@ dependencies = [
  "engine-vulkan",
  "eta-compiler",
  "eta-exec",
- "kernels-slang",
  "libc",
  "memmap2",
  "naga",
@@ -1937,7 +1941,6 @@ dependencies = [
  "engine-wgpu",
  "eta-compiler",
  "eta-exec",
- "kernels-slang",
  "naga",
  "pie-eta-ir",
  "pie-poem",
@@ -3119,68 +3122,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kernels-cerebras"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "pie-poem-compiler",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kernels-cuda"
-version = "0.6.0"
-dependencies = [
- "cudarc",
- "engine",
- "pie-dtype",
- "pie-profile",
- "poem-loop",
- "tracing",
-]
-
-[[package]]
-name = "kernels-metal"
-version = "0.6.0"
-dependencies = [
- "block2",
- "cc",
- "objc2",
- "objc2-metal",
- "pie-dtype",
- "pie-profile",
- "poem-loop",
-]
-
-[[package]]
-name = "kernels-rocm"
-version = "0.6.0"
-dependencies = [
- "engine",
- "kernels-rocm",
- "libloading 0.9.0",
- "miniz_oxide 0.9.1",
- "pie-dtype",
- "pie-profile",
- "poem-loop",
- "tracing",
- "zstd 0.14.3",
-]
-
-[[package]]
-name = "kernels-slang"
-version = "0.6.0"
-dependencies = [
- "ash",
- "pie-dtype",
- "poem-loop",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4304,33 +4245,6 @@ version = "0.6.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "pie-kernels-cuda"
-version = "0.6.0"
-dependencies = [
- "kernels-cuda",
- "pie-dtype",
- "pie-kernel-abi",
-]
-
-[[package]]
-name = "pie-kernels-metal"
-version = "0.6.0"
-dependencies = [
- "kernels-metal",
- "pie-dtype",
- "pie-kernel-abi",
-]
-
-[[package]]
-name = "pie-kernels-rocm"
-version = "0.6.0"
-dependencies = [
- "kernels-rocm",
- "pie-dtype",
- "pie-kernel-abi",
 ]
 
 [[package]]

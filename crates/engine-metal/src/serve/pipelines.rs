@@ -19,7 +19,7 @@ impl Shell {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             })
         };
-        let kernels = kernels_metal::sources::SOURCES.iter().fold(
+        let kernels = crate::kernels_metal::sources::SOURCES.iter().fold(
             0xcbf2_9ce4_8422_2325u64,
             |h, (name, text)| {
                 name.bytes()
@@ -143,10 +143,10 @@ impl Shell {
         let before = self.pipelines.compiled();
         for (file, entry, stamp, strides) in keys {
             let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
-            let fire = kernels_metal::Fire {
+            let fire = crate::kernels_metal::Fire {
                 stamp: leak(stamp),
                 page_strides: *strides,
-                ..kernels_metal::Fire::at(leak(file), leak(entry))
+                ..crate::kernels_metal::Fire::at(leak(file), leak(entry))
             };
             self.pipelines.warm(&self.device, fire)?;
         }
@@ -166,7 +166,7 @@ impl Shell {
     }
 
     /// Seals the pipelines built ([`Shell::warm_pipelines`]), with every
-    /// fixed pipeline beside them (`kernels_metal::runtime::fixed_pipelines`:
+    /// fixed pipeline beside them (`crate::kernels_metal::runtime::fixed_pipelines`:
     /// a beam group's head step and copies, and on a load buffering
     /// recurrent rows its row copies and carried scans), which a fire names
     /// by its lanes' shape and no walked rung keys. Refuses the load by name
@@ -174,7 +174,7 @@ impl Shell {
     /// before ready or the load fails: no fire builds one after ready, and
     /// none meets one the load lacks.
     pub fn seal_pipelines(&self) -> Result<()> {
-        for fire in kernels_metal::runtime::fixed_pipelines(self.rs_layout.is_some()) {
+        for fire in crate::kernels_metal::runtime::fixed_pipelines(self.rs_layout.is_some()) {
             self.pipelines.warm(&self.device, fire).map_err(|fault| Fault::Device {
                 call: "building a fixed pipeline before ready",
                 why: format!(
@@ -327,10 +327,10 @@ impl Shell {
         let rungs = self.arena.rung_tokens();
         let octaves = engine::load::armed::scored_buckets(&rungs);
         // Every band start of the matmul routing
-        // (`kernels_metal::linear::gemm::row_bands`: the fixed bands and
+        // (`crate::kernels_metal::linear::gemm::row_bands`: the fixed bands and
         // where the profile's `kernel.dense` changes its pick): a shape's
         // rows, and its readouts, reach every band its span holds.
-        let bands = kernels_metal::linear::gemm::row_bands(&self.tuning);
+        let bands = crate::kernels_metal::linear::gemm::row_bands(&self.tuning);
         // A fire the Neural Engine shares leaves the rows past a whole
         // procedure to the GPU: their kernels turn on the tail's rows alone,
         // so one tail in each band, and at each few-rows top, builds them. A
@@ -433,7 +433,7 @@ impl Shell {
         let readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(&self.budgets.tokens))
             .unwrap_or(u32::MAX)
             .max(1);
-        let _ = kernels_metal::linear::gemm::record_shapes(true);
+        let _ = crate::kernels_metal::linear::gemm::record_shapes(true);
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
@@ -488,7 +488,7 @@ impl Shell {
             Ok(fires)
         })();
         self.warming = false;
-        let shapes = kernels_metal::linear::gemm::record_shapes(false);
+        let shapes = crate::kernels_metal::linear::gemm::record_shapes(false);
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
         // stood, its staged regions zeroed as the load laid them.
@@ -513,7 +513,7 @@ impl Shell {
         for &(columns, contraction, f32_out, most) in &shapes {
             for rows in 1..=most {
                 let entry =
-                    kernels_metal::linear::gemm::route(tuning, rows, columns, contraction, f32_out);
+                    crate::kernels_metal::linear::gemm::route(tuning, rows, columns, contraction, f32_out);
                 if !built.contains(&entry) {
                     unbuilt.push(format!("{entry} at {rows} x {columns} x {contraction}"));
                 }
@@ -545,7 +545,7 @@ impl Shell {
 /// profile resolves, rung by rung (a source's name does not tell a decision
 /// that changed under it), and the facts that route beside them. Not the
 /// tuning's Debug: it holds the dense picks read so far, in no order.
-fn routing(tuning: &kernels_metal::Tuning, family: u32) -> String {
+fn routing(tuning: &crate::kernels_metal::Tuning, family: u32) -> String {
     let decisions: String = tuning
         .profile()
         .entries()

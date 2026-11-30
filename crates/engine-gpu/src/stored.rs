@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use kernels_slang::Target;
+use crate::kernels_slang::Target;
 use profile::rates::{MeasuredBy, Now};
 
 use crate::error::{Fault, Result};
@@ -89,12 +89,12 @@ pub fn by<'k>(
 }
 
 /// The fingerprint of `kernel`'s compiled module for `target` in this
-/// build (`kernels_slang::key`'s key), `None` where it carries none.
+/// build (`crate::kernels_slang::key`'s key), `None` where it carries none.
 #[must_use]
 pub fn code(target: Target, kernel: &str) -> Option<u32> {
     let bytes = match target {
-        Target::Spirv => kernels_slang::spirv(kernel)?,
-        Target::Wgsl => kernels_slang::wgsl(kernel)?.as_bytes(),
+        Target::Spirv => crate::kernels_slang::spirv(kernel)?,
+        Target::Wgsl => crate::kernels_slang::wgsl(kernel)?.as_bytes(),
     };
     Some(profile::rates::fingerprint(bytes))
 }
@@ -185,19 +185,19 @@ mod tests {
     /// build does not carry has none, and a key naming it is refused.
     #[test]
     fn a_kernels_code_is_its_modules_fingerprint() {
-        for (target, key) in kernels_slang::SPIRV
+        for (target, key) in crate::kernels_slang::SPIRV
             .iter()
             .map(|(key, ..)| (Target::Spirv, *key))
             .chain(
-                kernels_slang::WGSL
+                crate::kernels_slang::WGSL
                     .iter()
                     .map(|(key, ..)| (Target::Wgsl, *key)),
             )
             .take(4)
         {
             let bytes = match target {
-                Target::Spirv => kernels_slang::spirv(key).unwrap(),
-                Target::Wgsl => kernels_slang::wgsl(key).unwrap().as_bytes(),
+                Target::Spirv => crate::kernels_slang::spirv(key).unwrap(),
+                Target::Wgsl => crate::kernels_slang::wgsl(key).unwrap().as_bytes(),
             };
             assert_eq!(code(target, key), Some(profile::rates::fingerprint(bytes)));
         }

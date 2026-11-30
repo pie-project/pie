@@ -18,7 +18,7 @@ use std::path::Path;
 
 use engine_cerebras::artifact::{ArtifactModel, Weights, argmax, read};
 use engine_cerebras::sdk::{Platform, Rect, Runtime, Sdk, Simulator, Target};
-use kernels_cerebras::compile::emit::stamps::{self, Probe, Read};
+use engine_cerebras::kernels_cerebras::compile::emit::stamps::{self, Probe, Read};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: wafer-bench --program <dir> --weights <dir>[:<prefix>] --golden \

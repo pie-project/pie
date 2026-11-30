@@ -237,7 +237,7 @@ fn logits(
     let mut shell = staged.finish().expect("the row arms");
     shell.open(0).unwrap();
     let word = trace.facts.word(&Request::new(prompt.len() as u32, false));
-    let before = kernels_cuda::jit::fire_counts();
+    let before = engine_cuda::kernels_cuda::jit::fire_counts();
     let began = std::time::Instant::now();
     let mut out = shell
         .fire(&[Lane {
@@ -247,7 +247,7 @@ fn logits(
         }])
         .unwrap();
     let took = began.elapsed();
-    let fires = kernels_cuda::jit::fire_counts()
+    let fires = engine_cuda::kernels_cuda::jit::fire_counts()
         .into_iter()
         .map(|(op, n)| (op, n - before.get(op).copied().unwrap_or(0)))
         .filter(|(_, n)| *n > 0)
@@ -493,7 +493,7 @@ fn a_fired_router_and_mega_moe_answer_what_their_legs_answer() {
         );
         return;
     }
-    kernels_cuda::jit::count_fires();
+    engine_cuda::kernels_cuda::jit::count_fires();
     let failed: Vec<String> = ROWS
         .iter()
         .filter_map(|&(name, mega_takes)| {

@@ -26,7 +26,7 @@ def _rmsnorm_bf16(call, dev):
     vecs = (head_dim + 7) // 8
     block_x = 32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256))
     return launch(
-        source = "norm.cu",
+        source = "norm_k1.cu",
         entry = "pie_rmsnorm_bf16",
         grid = [call.bucket_rows, heads, 1],
         block = [block_x, 1, 1],

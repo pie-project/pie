@@ -1,4 +1,4 @@
-use kernels_slang::{Error, Tensor};
+use crate::kernels_slang::{Error, Tensor};
 use poem_ir::ValueId;
 
 use crate::backend::{Backend, Buffer as _};
@@ -20,7 +20,7 @@ fn extended_origin(
 }
 
 /// The arena buffers a fire's batched recurrent copies read and write, each
-/// bound whole ([`kernels_slang::gather::rows::copy_runs`]): at most two, by
+/// bound whole ([`crate::kernels_slang::gather::rows::copy_runs`]): at most two, by
 /// their buffer.
 #[derive(Default)]
 struct Arenas {
@@ -36,8 +36,8 @@ impl<B: Backend> Run<'_, B> {
         arenas: &mut Arenas,
         (handle, at): (u32, u64),
         bytes: u64,
-    ) -> Result<(kernels_slang::gather::rows::Space, u32), Error> {
-        use kernels_slang::gather::rows::Space;
+    ) -> Result<(crate::kernels_slang::gather::rows::Space, u32), Error> {
+        use crate::kernels_slang::gather::rows::Space;
         let (buffer, base) = {
             let binding = self.handles().get(handle).ok_or_else(|| Error::Backend {
                 op,
@@ -112,9 +112,9 @@ impl<B: Backend> Run<'_, B> {
         row0: u32,
         into_slab: bool,
         arenas: &mut Arenas,
-        runs: &mut Vec<kernels_slang::gather::rows::CopyRun>,
+        runs: &mut Vec<crate::kernels_slang::gather::rows::CopyRun>,
     ) -> Result<(), Error> {
-        use kernels_slang::gather::rows::{CopyRun, Space};
+        use crate::kernels_slang::gather::rows::{CopyRun, Space};
         let row_bytes = seat.layout.planes[plane].row_bytes;
         let mut done = 0u32;
         while done < run.count {
@@ -147,16 +147,16 @@ impl<B: Backend> Run<'_, B> {
         Ok(())
     }
 
-    /// Moves `runs` in one dispatch a [`kernels_slang::gather::rows::COPY_RUNS`].
+    /// Moves `runs` in one dispatch a [`crate::kernels_slang::gather::rows::COPY_RUNS`].
     fn rs_flush(
         &self,
         seat: &Seat,
         arenas: &Arenas,
-        runs: &[kernels_slang::gather::rows::CopyRun],
+        runs: &[crate::kernels_slang::gather::rows::CopyRun],
     ) -> Result<(), Error> {
         // A fire moving no run still dispatches its copies, empty, beside
         // the arena its planes lie in: its commands are its family's.
-        use kernels_slang::gather::rows::Space;
+        use crate::kernels_slang::gather::rows::Space;
         let Some(&(first, a)) = arenas.bound.first() else {
             return Ok(());
         };
@@ -168,7 +168,7 @@ impl<B: Backend> Run<'_, B> {
         // the pool's buffer would overlap it. An arena named twice (one
         // buffer only) binds once.
         if let Some(pool) = seat.one_buffer {
-            let nil = kernels_slang::Tensor::new(kernels_slang::ABSENT, 1, 1, poem_ir::Dtype::U32);
+            let nil = crate::kernels_slang::Tensor::new(crate::kernels_slang::ABSENT, 1, 1, poem_ir::Dtype::U32);
             let in_pool = |slab: u64| slab == pool;
             let remap = |space: Space| match space {
                 Space::ArenaA if in_pool(first) => Space::Segment(0),
@@ -184,7 +184,7 @@ impl<B: Backend> Run<'_, B> {
             };
             let runs: Vec<_> = runs
                 .iter()
-                .map(|run| kernels_slang::gather::rows::CopyRun {
+                .map(|run| crate::kernels_slang::gather::rows::CopyRun {
                     from: (remap(run.from.0), run.from.1),
                     to: (remap(run.to.0), run.to.1),
                     words: run.words,
@@ -196,7 +196,7 @@ impl<B: Backend> Run<'_, B> {
             } else {
                 b
             };
-            return kernels_slang::gather::rows::copy_runs(
+            return crate::kernels_slang::gather::rows::copy_runs(
                 self.ctx,
                 a,
                 b,
@@ -215,13 +215,13 @@ impl<B: Backend> Run<'_, B> {
             };
             let runs: Vec<_> = runs
                 .iter()
-                .map(|run| kernels_slang::gather::rows::CopyRun {
+                .map(|run| crate::kernels_slang::gather::rows::CopyRun {
                     from: (swap(run.from.0), run.from.1),
                     to: (swap(run.to.0), run.to.1),
                     words: run.words,
                 })
                 .collect();
-            return kernels_slang::gather::rows::copy_runs(
+            return crate::kernels_slang::gather::rows::copy_runs(
                 self.ctx,
                 b,
                 a,
@@ -230,7 +230,7 @@ impl<B: Backend> Run<'_, B> {
                 seat.run_most,
             );
         }
-        kernels_slang::gather::rows::copy_runs(self.ctx, a, b, seat.pool_whole, runs, seat.run_most)
+        crate::kernels_slang::gather::rows::copy_runs(self.ctx, a, b, seat.pool_whole, runs, seat.run_most)
     }
 
     fn kernel(fault: crate::error::Fault, op: &'static str) -> Error {
@@ -240,8 +240,8 @@ impl<B: Backend> Run<'_, B> {
         }
     }
 
-    pub(crate) fn rs_committed(&self, seat: &Seat) -> kernels_slang::ssm::Committed {
-        kernels_slang::ssm::Committed {
+    pub(crate) fn rs_committed(&self, seat: &Seat) -> crate::kernels_slang::ssm::Committed {
+        crate::kernels_slang::ssm::Committed {
             replay: seat.replay,
             commit: seat.commit,
             slots: seat.slots,
@@ -300,7 +300,7 @@ impl<B: Backend> Run<'_, B> {
                     (ext.buf, u64::from(begin + replay) * row_bytes),
                     bytes,
                 )?;
-                runs.push(kernels_slang::gather::rows::CopyRun {
+                runs.push(crate::kernels_slang::gather::rows::CopyRun {
                     from,
                     to,
                     words: u32::try_from(bytes / 4).unwrap_or(u32::MAX),
@@ -411,7 +411,7 @@ impl<B: Backend> Run<'_, B> {
                 (target.buf, u64::from(indptr[r].max(0) as u32) * row_bytes),
                 bytes,
             )?;
-            runs.push(kernels_slang::gather::rows::CopyRun {
+            runs.push(crate::kernels_slang::gather::rows::CopyRun {
                 from,
                 to,
                 words: u32::try_from(bytes / 4).unwrap_or(u32::MAX),

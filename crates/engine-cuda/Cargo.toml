@@ -13,6 +13,7 @@ name = "engine_cuda"
 path = "src/lib.rs"
 
 [dependencies]
+dtype = { package = "pie-dtype", path = "../dtype" }
 state = { path = "../state" }
 blake3 = "1"
 memmap2 = "0.9"
@@ -21,10 +22,7 @@ tracing = "0.1"
 libc = "0.2"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 pie-kernel-abi = { path = "../pie-kernel-abi" }
-kernels-cuda = { path = "../kernels-cuda", optional = true }
-pie-kernels-cuda = { path = "../pie-kernels-cuda", optional = true }
 poem-loop = { path = "../poem-loop" }
-kernels-rocm = { path = "../kernels-rocm", optional = true }
 
 engine = { path = "../engine" }
 
@@ -45,22 +43,27 @@ cudarc = { version = "0.19.8", optional = true, default-features = false, featur
     "driver",
     "runtime",
     "nvrtc",
+    "cublas",
+    "cublaslt",
     "nccl",
     "fallback-dynamic-loading",
 ] }
+libloading = { version = "0.9", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+zstd = { version = "0.14", optional = true }
 
 [features]
-# Without a device runtime the engine builds over kernels-cuda, as a
-# runtimeless build.
-default = ["probe", "dep:kernels-cuda", "dep:pie-kernels-cuda"]
+default = ["probe"]
 
 probe = []
 
-cuda = ["device", "dep:cudarc", "dep:kernels-cuda", "dep:pie-kernels-cuda", "kernels-cuda/cuda", "pie-kernels-cuda/cuda", "cudarc/cuda-13000", "cudarc/cupti"]
+cuda = ["device", "dep:cudarc", "cudarc/cuda-13000", "cudarc/cupti"]
 
-# The same engine on AMD GPUs over HIP: kernels-rocm's kernels, hiprtc and
-# the HIP runtime in place of kernels-cuda, NVRTC and the CUDA runtime.
-rocm = ["device", "dep:kernels-rocm", "kernels-rocm/rocm"]
+# The same engine on AMD GPUs over HIP: internalized ROCm runtime, hiprtc and
+# the HIP runtime in place of NVRTC and the CUDA runtime.
+rocm = ["device", "dep:libloading", "dep:miniz_oxide", "dep:zstd"]
+
+test-support = []
 
 # A device runtime, either one; enable `cuda` or `rocm`.
 device = []

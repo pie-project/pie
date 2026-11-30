@@ -589,19 +589,19 @@ pub fn storage_buffers(kernel: &str, own: u32, pool: u32, limit: u32) -> Result<
     Ok(())
 }
 
-impl From<kernels_slang::Error> for Fault {
-    fn from(error: kernels_slang::Error) -> Self {
+impl From<crate::kernels_slang::Error> for Fault {
+    fn from(error: crate::kernels_slang::Error) -> Self {
         Fault::from(kernel(error))
     }
 }
 
-pub fn kernel(error: kernels_slang::Error) -> KernelError {
+pub fn kernel(error: crate::kernels_slang::Error) -> KernelError {
     match error {
-        kernels_slang::Error::Unsupported { op } => KernelError::Unsupported { op },
-        kernels_slang::Error::DtypeUnsupported { op, dtype } => {
+        crate::kernels_slang::Error::Unsupported { op } => KernelError::Unsupported { op },
+        crate::kernels_slang::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        kernels_slang::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        crate::kernels_slang::Error::Backend { op, detail } => KernelError::Backend { op, detail },
     }
 }
 

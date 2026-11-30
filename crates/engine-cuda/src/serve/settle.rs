@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 use engine::fire::Readout;
-use kernels_cuda::runtime::channel::WordRun;
+use crate::kernels_cuda::runtime::channel::WordRun;
 
 use crate::error::{Fault, Result};
 use crate::program::Fired;
@@ -12,7 +12,7 @@ pub(crate) struct Readback {
     /// The output each lane reads back, and where its rows are when it is
     /// not laid out by clips of its own.
     pub(crate) names: Vec<String>,
-    pub(crate) lanes: Vec<Option<(String, kernels_cuda::Tensor)>>,
+    pub(crate) lanes: Vec<Option<(String, crate::kernels_cuda::Tensor)>>,
     /// Each lane's rows of its output's plane, in the order its readout
     /// names them: readout-gathered outputs at the lane's readout indices,
     /// row outputs at its own token rows.
@@ -22,8 +22,8 @@ pub(crate) struct Readback {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PixelsReadback {
-    pub(crate) plane: kernels_cuda::Tensor,
-    pub(crate) grid: kernels_cuda::Tensor,
+    pub(crate) plane: crate::kernels_cuda::Tensor,
+    pub(crate) grid: crate::kernels_cuda::Tensor,
     pub(crate) lane_clips: Vec<(u32, u32)>,
 }
 
@@ -101,7 +101,7 @@ impl Shell {
     where
         Self: 'a,
     {
-        let built = kernels_cuda::tally::counts().built;
+        let built = crate::kernels_cuda::tally::counts().built;
         let settled = self.settle_fire(enqueued, done);
         self.count_built_in_fire(built);
         settled
@@ -360,7 +360,7 @@ impl Shell {
                     table.len() * size_of::<WordRun>(),
                 );
             }
-            kernels_cuda::runtime::channel::gather_words(
+            crate::kernels_cuda::runtime::channel::gather_words(
                 self.device.ctx(),
                 tap.device() + table_at as u64,
                 tap.device(),
@@ -387,7 +387,7 @@ impl Shell {
         let mut raw = Vec::new();
         for lane in 0..lanes {
             let logits = readback.lanes[lane].as_ref().map_or_else(
-                || kernels_cuda::Tensor::new(0, 0, 0, poem_ir::Dtype::Bf16),
+                || crate::kernels_cuda::Tensor::new(0, 0, 0, poem_ir::Dtype::Bf16),
                 |(_, plane)| *plane,
             );
             let width = logits.width as usize;

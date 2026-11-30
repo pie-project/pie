@@ -11,7 +11,7 @@
 //! ([`ExpertCaches::residency`]); the engine fills a newly named slot from
 //! the host and points the atom's entry at it. Every routed kernel reads an
 //! expert through its atom's entry
-//! ([`kernels_slang::linear::moe::select::ExpertTable`]) on every arm.
+//! ([`crate::kernels_slang::linear::moe::select::ExpertTable`]) on every arm.
 //!
 //! **An expert no slot holds is staged.** Before the first select of a
 //! layer whose experts are not all resident reads them, the frame so far
@@ -38,8 +38,8 @@
 use std::collections::BTreeMap;
 
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
-use kernels_slang::Tensor;
-use kernels_slang::linear::moe::select::ExpertTable;
+use crate::kernels_slang::Tensor;
+use crate::kernels_slang::linear::moe::select::ExpertTable;
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
 use poem_ir::{Def, Dtype, Linear, Operands, Operation, ParamSource, Trace};
 
@@ -745,7 +745,7 @@ impl<B: Backend> ExpertCaches<B> {
         routes: Tensor,
         at: (u32, u32),
         read: &std::cell::RefCell<Staged<B>>,
-        pool: kernels_slang::Segments,
+        pool: crate::kernels_slang::Segments,
     ) -> Result<Option<ExpertTable>> {
         let Some(lead) = planes.iter().flatten().next() else {
             return Ok(None);

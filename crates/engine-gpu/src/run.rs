@@ -1,7 +1,7 @@
-use kernels_slang::attn::mla::MlaPlan;
-use kernels_slang::attn::sdpa::Tables;
-use kernels_slang::linear::moe::select::RoutedScratch;
-use kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
+use crate::kernels_slang::attn::mla::MlaPlan;
+use crate::kernels_slang::attn::sdpa::Tables;
+use crate::kernels_slang::linear::moe::select::RoutedScratch;
+use crate::kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
 use poem_exec::fire::At;
 use poem_ir::{Def, Dim, Dtype, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
@@ -96,7 +96,7 @@ impl Scored {
     }
 
     /// The capture table a fire stages for its kernels
-    /// (`kernels_slang::attn::score::TABLE_INTS` a capturing lane): each
+    /// (`crate::kernels_slang::attn::score::TABLE_INTS` a capturing lane): each
     /// capturing lane's fire lane, its first and end query row by `indptr`
     /// (the fire's), and the base of its key row and of its page row (or
     /// -1), in f32s from the start of the rows the fire binds: `keys` and
@@ -132,7 +132,7 @@ pub enum CachePool {
 pub struct CacheTable(
     pub Vec<CachePool>,
     /// Each compressor's state, by the kv row its gather keys by.
-    pub Vec<(u32, kernels_slang::attn::pool::PoolState)>,
+    pub Vec<(u32, crate::kernels_slang::attn::pool::PoolState)>,
 );
 
 #[derive(Clone, Copy, Debug, Default, Hash)]
@@ -211,7 +211,7 @@ pub struct FireBindings {
     pub window_tables: Vec<(u32, usize)>,
 
     /// The fold's job table of the fire's windowed rows and the most jobs
-    /// its grid takes (`kernels_slang::attn::ring::fold`), where the load
+    /// its grid takes (`crate::kernels_slang::attn::ring::fold`), where the load
     /// has them.
     pub ring_jobs: Option<(Tensor, u32)>,
 
@@ -274,7 +274,7 @@ pub struct Run<'c, B: Backend> {
     row_caches: Option<&'c crate::store::rows::RowCaches<B>>,
     expert_caches: Option<&'c crate::store::experts::ExpertCaches<B>>,
     cached_planes: std::collections::BTreeMap<usize, &'c crate::experts::HostPlane>,
-    cache_pool: Option<kernels_slang::Segments>,
+    cache_pool: Option<crate::kernels_slang::Segments>,
     row_ids: std::cell::RefCell<Option<(u32, Vec<i32>)>>,
     staged_layer: std::cell::RefCell<crate::store::experts::Staged<B>>,
 
@@ -311,7 +311,7 @@ pub struct Run<'c, B: Backend> {
 
     /// The highest kernels-slang tier the adapter runs, where the backend's
     /// tactics read it.
-    tier: kernels_slang::Tier,
+    tier: crate::kernels_slang::Tier,
 
     /// The dense matmul's tactic at each rung.
     dense: &'c crate::dense::Dense,
@@ -338,7 +338,7 @@ impl<'c, B: Backend> Run<'c, B> {
         scratch: FireScratch<'c, B>,
         hashes: &'c crate::weights::NgramHashes<B>,
         tuning: &'c B::Tuning,
-        tier: kernels_slang::Tier,
+        tier: crate::kernels_slang::Tier,
         dense: &'c crate::dense::Dense,
         rows: Option<&'c crate::experts::Gathered<B>>,
         host: Option<&'c crate::experts::HostTier<B>>,
@@ -375,7 +375,7 @@ impl<'c, B: Backend> Run<'c, B> {
         }
     }
 
-    pub fn tier(&self) -> kernels_slang::Tier {
+    pub fn tier(&self) -> crate::kernels_slang::Tier {
         self.tier
     }
 
@@ -460,9 +460,9 @@ impl<'c, B: Backend> Run<'c, B> {
     /// The window's query CSR as the scans bind it: the fire's packed
     /// windows table whole (one view whatever window a fire cuts), the
     /// window's boundaries from their int in it.
-    pub fn csr(&self) -> kernels_slang::ssm::Csr {
+    pub fn csr(&self) -> crate::kernels_slang::ssm::Csr {
         let window = self.window();
-        kernels_slang::ssm::Csr {
+        crate::kernels_slang::ssm::Csr {
             table: self.windows.table(),
             at: window.indptr_at,
             lanes: u32::try_from(window.indptr_host.len().saturating_sub(1)).unwrap_or(u32::MAX),
@@ -536,8 +536,8 @@ impl<'c, B: Backend> Run<'c, B> {
 
     /// The window's rows of what [`Self::attended`] binds, from
     /// [`Self::row0`].
-    pub fn row_span(&self) -> kernels_slang::ssm::RowSpan {
-        kernels_slang::ssm::RowSpan {
+    pub fn row_span(&self) -> crate::kernels_slang::ssm::RowSpan {
+        crate::kernels_slang::ssm::RowSpan {
             row0: self.row0(),
             rows: self.window_rows(),
         }
@@ -569,10 +569,10 @@ impl<'c, B: Backend> Run<'c, B> {
 
     /// The snapshot table this window's scans read, when a lane of the fire
     /// snapshots: its requests from the window's first lane.
-    pub fn rs_snapshots(&self) -> Option<kernels_slang::ssm::Snapshots> {
+    pub fn rs_snapshots(&self) -> Option<crate::kernels_slang::ssm::Snapshots> {
         self.fire
             .rs_snaps
-            .map(|table| kernels_slang::ssm::Snapshots {
+            .map(|table| crate::kernels_slang::ssm::Snapshots {
                 table,
                 lane0: self.window().span.lane_offset,
             })
@@ -760,13 +760,13 @@ impl<'c, B: Backend> Run<'c, B> {
 
     /// Row-shaped values as a kernel that adds one first row to each of
     /// their rows binds them ([`Self::rowed`]), and the window's rows of
-    /// them from it ([`kernels_slang::ssm::RowSpan`]), the first's. Where
+    /// them from it ([`crate::kernels_slang::ssm::RowSpan`]), the first's. Where
     /// their first rows part, each is cut as [`Self::tensor`] cuts it and
     /// the span starts at 0.
     pub fn windowed<const N: usize>(
         &self,
         ids: [ValueId; N],
-    ) -> ([Tensor; N], kernels_slang::ssm::RowSpan) {
+    ) -> ([Tensor; N], crate::kernels_slang::ssm::RowSpan) {
         let bound = ids.map(|id| self.rowed(id));
         let (row0, rows) = bound
             .first()
@@ -774,12 +774,12 @@ impl<'c, B: Backend> Run<'c, B> {
         if bound.iter().all(|&(_, at, _)| at == row0) {
             return (
                 bound.map(|(t, _, _)| t),
-                kernels_slang::ssm::RowSpan { row0, rows },
+                crate::kernels_slang::ssm::RowSpan { row0, rows },
             );
         }
         let cut = ids.map(|id| self.tensor(id));
         let rows = cut.first().map_or(0, |t| t.rows);
-        (cut, kernels_slang::ssm::RowSpan { row0: 0, rows })
+        (cut, crate::kernels_slang::ssm::RowSpan { row0: 0, rows })
     }
 
     fn compacted(&self, id: ValueId, handle: Tensor) -> Tensor {
@@ -1134,7 +1134,7 @@ impl<'c, B: Backend> Run<'c, B> {
         rows: &'c crate::store::rows::RowCaches<B>,
         experts: &'c crate::store::experts::ExpertCaches<B>,
         planes: std::collections::BTreeMap<usize, &'c crate::experts::HostPlane>,
-        pool: kernels_slang::Segments,
+        pool: crate::kernels_slang::Segments,
     ) -> Self {
         if !rows.is_empty() {
             self.row_caches = Some(rows);
@@ -1158,7 +1158,7 @@ impl<'c, B: Backend> Run<'c, B> {
         bank: Option<ValueId>,
         bias: Option<ValueId>,
         routes: Tensor,
-    ) -> Result<Option<kernels_slang::linear::moe::select::ExpertTable>, kernels_slang::Error> {
+    ) -> Result<Option<crate::kernels_slang::linear::moe::select::ExpertTable>, crate::kernels_slang::Error> {
         let (Some(experts), Some(pool), Some(host)) =
             (self.expert_caches, self.cache_pool, self.host)
         else {
@@ -1184,7 +1184,7 @@ impl<'c, B: Backend> Run<'c, B> {
                 &self.staged_layer,
                 pool,
             )
-            .map_err(|why| kernels_slang::Error::Backend {
+            .map_err(|why| crate::kernels_slang::Error::Backend {
                 op,
                 detail: why.to_string(),
             })
@@ -1216,7 +1216,7 @@ impl<'c, B: Backend> Run<'c, B> {
         &self,
         table: ValueId,
         ids_value: ValueId,
-    ) -> Result<Option<kernels_slang::gather::embed::RowTable>, kernels_slang::Error> {
+    ) -> Result<Option<crate::kernels_slang::gather::embed::RowTable>, crate::kernels_slang::Error> {
         let ids = self.tensor(ids_value);
         // The fire's own token ids, this window's rows of them: the host
         // staged their misses in the arm's stage before the fire, which the
@@ -1270,7 +1270,7 @@ impl<'c, B: Backend> Run<'c, B> {
             &self.row_ids,
             pool,
         )
-        .map_err(|why| kernels_slang::Error::Backend {
+        .map_err(|why| crate::kernels_slang::Error::Backend {
             op: "gather.embed",
             detail: why.to_string(),
         })
@@ -1280,12 +1280,12 @@ impl<'c, B: Backend> Run<'c, B> {
         &self,
         bank: Bank,
         ids: Tensor,
-    ) -> Result<Option<(Bank, Tensor)>, kernels_slang::Error> {
+    ) -> Result<Option<(Bank, Tensor)>, crate::kernels_slang::Error> {
         let (Some(rows), Some(host)) = (self.rows, self.host) else {
             return Ok(None);
         };
         rows.stage(self.handles, host, bank, ids)
-            .map_err(|why| kernels_slang::Error::Backend {
+            .map_err(|why| crate::kernels_slang::Error::Backend {
                 op: "gather.embed",
                 detail: why.to_string(),
             })
@@ -1335,13 +1335,13 @@ impl<'c, B: Backend> Run<'c, B> {
         }))
     }
 
-    pub fn split_scratch(&self) -> Option<kernels_slang::attn::sdpa::Split> {
+    pub fn split_scratch(&self) -> Option<crate::kernels_slang::attn::sdpa::Split> {
         Some(self.scratch.split(self.handles)?.unwrap_or_else(|fault| {
             panic!("the split partials this load reserved do not mint: {fault}")
         }))
     }
 
-    pub fn pool_state(&self, pages: ValueId) -> Option<kernels_slang::attn::pool::PoolState> {
+    pub fn pool_state(&self, pages: ValueId) -> Option<crate::kernels_slang::attn::pool::PoolState> {
         let at = pages.0 as usize;
         let Some(Def::Cache(row)) = self.values.get(at).map(|v| &v.def) else {
             panic!("value {at} is not a cache row; the pooled state is keyed by one")

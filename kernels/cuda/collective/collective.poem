@@ -12,7 +12,7 @@ def _p2p_all_reduce_bf16(call, dev):
         return None
     block_x = 64 if w <= 64 else (128 if w <= 128 else 256)
     return launch(
-        source = "all_reduce.cu",
+        source = "all_reduce_k3.cu",
         entry = "pie_p2p_all_reduce_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [block_x, 1, 1],

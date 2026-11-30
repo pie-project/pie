@@ -14,7 +14,7 @@
 //! settle.
 
 use crate::error::{Fault, Result};
-use kernels_cuda::runtime::channel::PagePlane;
+use crate::kernels_cuda::runtime::channel::PagePlane;
 
 /// A beam group of a fire: one instance's lanes, as `prepare` seated them.
 #[derive(Clone, Debug)]
@@ -155,7 +155,7 @@ pub struct RsCopyPlan {
 /// holds, each source lane's buffer base and its set's rs pages, and the
 /// planes a page's rows lie in.
 pub struct RsFire<'a> {
-    pub lanes: &'a [kernels_cuda::runtime::channel::RsLane],
+    pub lanes: &'a [crate::kernels_cuda::runtime::channel::RsLane],
     pub order: &'a [u32],
     pub page_tokens: u32,
     pub base: &'a dyn Fn(usize) -> Option<u32>,
@@ -360,7 +360,7 @@ pub fn plan(
         for &p in pool {
             work.bases.push(page_base(p)?);
         }
-        let copies = kernels_cuda::runtime::channel::beam_copies_word(
+        let copies = crate::kernels_cuda::runtime::channel::beam_copies_word(
             group.layout.lanes,
             group.layout.cap,
             group.layout.frames,
@@ -412,12 +412,12 @@ fn rs_lists(
     page: u32,
     slot: u32,
 ) -> Result<Option<(u32, u32, u32)>> {
-    let lane_of = |source: usize| -> Option<kernels_cuda::runtime::channel::RsLane> {
+    let lane_of = |source: usize| -> Option<crate::kernels_cuda::runtime::channel::RsLane> {
         let fire_lane = *rs.order.get(source)? as usize;
         rs.lanes
             .get(fire_lane)
             .copied()
-            .filter(|lane| lane.at != kernels_cuda::runtime::channel::RsLane::NONE)
+            .filter(|lane| lane.at != crate::kernels_cuda::runtime::channel::RsLane::NONE)
     };
     let first = &group.lanes[0];
     let (Some(_lane0), Some(base)) = (lane_of(first.source), (rs.base)(first.source)) else {
@@ -456,7 +456,7 @@ fn rs_lists(
             entry: group.rows_at + beam as u32,
             list: group.state
                 + u64::from(
-                    kernels_cuda::runtime::channel::BEAM_HEADER + beam as u32 * group.layout.cap,
+                    crate::kernels_cuda::runtime::channel::BEAM_HEADER + beam as u32 * group.layout.cap,
                 ) * 4,
             cap: group.layout.cap,
             f0,

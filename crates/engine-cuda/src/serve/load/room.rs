@@ -686,7 +686,7 @@ pub(super) fn decoded_weight_planes(
             #[cfg(feature = "rocm")]
             let decoded = true;
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-            let decoded = !kernels_cuda::linear::gemm_sm100::supported();
+            let decoded = !crate::kernels_cuda::linear::gemm_sm100::supported();
             #[cfg(any(feature = "rocm", feature = "cuda"))]
             if decoded
                 && let poem_ir::Operation::Linear(poem_ir::Linear::Matmul {

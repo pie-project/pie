@@ -143,7 +143,7 @@ pub struct Buffers {
     rows: Vec<u64>,
     ext_row_bytes: u64,
     /// The room a gated-delta decode step splits a lane's carried rows in
-    /// (`kernels_cuda::ssm::carry_split_bytes`), zeroed at the load: its
+    /// (`crate::kernels_cuda::ssm::carry_split_bytes`), zeroed at the load: its
     /// counters return to zero after each step.
     split: Option<crate::device::Buffer>,
 }
@@ -214,9 +214,9 @@ impl Buffers {
         let ext_row_bytes = ext_row_bytes(trace)?;
         let reach = RsScratch::need(Self::rows_ext(max_rows), ext_row_bytes);
         #[cfg(feature = "cuda")]
-        let split = kernels_cuda::linear::gemm::multiprocessors()
+        let split = crate::kernels_cuda::linear::gemm::multiprocessors()
             .map(|sms| {
-                crate::device::Buffer::zeroed(kernels_cuda::ssm::carry_split_bytes(sms) as usize)
+                crate::device::Buffer::zeroed(crate::kernels_cuda::ssm::carry_split_bytes(sms) as usize)
             })
             .transpose()?;
         #[cfg(not(feature = "cuda"))]
@@ -727,7 +727,7 @@ impl Buffers {
     pub fn splits(&self, carried: u32) -> bool {
         #[cfg(feature = "cuda")]
         {
-            self.split.is_some() && carried > kernels_cuda::ssm::CARRY_CHUNK
+            self.split.is_some() && carried > crate::kernels_cuda::ssm::CARRY_CHUNK
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -743,7 +743,7 @@ impl Buffers {
     }
 
     /// Where `plane`'s rows lie in an rs buffer page's slot.
-    pub fn place(&self, plane: Plane) -> Result<kernels_cuda::runtime::channel::RsPlane> {
+    pub fn place(&self, plane: Plane) -> Result<crate::kernels_cuda::runtime::channel::RsPlane> {
         let run = self
             .rows
             .get(plane.layer as usize)
@@ -753,7 +753,7 @@ impl Buffers {
                 need: u64::from(plane.layer) + 1,
                 have: self.rows.len() as u64,
             })?;
-        Ok(kernels_cuda::runtime::channel::RsPlane {
+        Ok(crate::kernels_cuda::runtime::channel::RsPlane {
             off: run + plane.at * ELEMENT,
             stride: plane.width * ELEMENT,
         })
@@ -762,13 +762,13 @@ impl Buffers {
     /// Every buffered plane as a page copy spans it: its rows' place in a
     /// page's slot and the bytes a token's row takes (a beam's fork copies a
     /// page's first rows of each).
-    pub fn page_planes(&self) -> Result<Vec<kernels_cuda::runtime::channel::PagePlane>> {
+    pub fn page_planes(&self) -> Result<Vec<crate::kernels_cuda::runtime::channel::PagePlane>> {
         self.planes
             .all()
             .into_iter()
             .map(|plane| {
                 let place = self.place(plane)?;
-                Ok(kernels_cuda::runtime::channel::PagePlane {
+                Ok(crate::kernels_cuda::runtime::channel::PagePlane {
                     offset: place.off,
                     cell: place.stride,
                 })
@@ -988,8 +988,8 @@ impl Predicate {
     }
 
     #[must_use]
-    pub fn mask(&self, lanes: u32) -> kernels_cuda::Tensor {
-        kernels_cuda::Tensor::new(self.region.ptr() + self.at_mask, lanes, 1, Dtype::U8)
+    pub fn mask(&self, lanes: u32) -> crate::kernels_cuda::Tensor {
+        crate::kernels_cuda::Tensor::new(self.region.ptr() + self.at_mask, lanes, 1, Dtype::U8)
     }
 
     /// The lanes a gate's mask holds at most.
@@ -1011,9 +1011,9 @@ impl Predicate {
         &mut self,
         stream: *mut core::ffi::c_void,
         table: &SnapTable,
-    ) -> Result<kernels_cuda::Snapshots> {
+    ) -> Result<crate::kernels_cuda::Snapshots> {
         let Some(at_snap) = self.at_snap else {
-            return Ok(kernels_cuda::Snapshots::NONE);
+            return Ok(crate::kernels_cuda::Snapshots::NONE);
         };
         let entries = u64::from(self.lanes) * u64::from(SNAPSHOTS);
         if table.rows.len() as u64 > entries {
@@ -1038,9 +1038,9 @@ impl Predicate {
             self.snap_dirty = 0;
         }
         let planes =
-            at_snap.map(|at| kernels_cuda::Tensor::new(self.region.ptr() + at, 1, 1, Dtype::I32));
+            at_snap.map(|at| crate::kernels_cuda::Tensor::new(self.region.ptr() + at, 1, 1, Dtype::I32));
         let [indptr, rows, slots] = planes;
-        Ok(kernels_cuda::Snapshots {
+        Ok(crate::kernels_cuda::Snapshots {
             indptr,
             rows,
             slots,

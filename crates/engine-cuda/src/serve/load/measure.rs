@@ -7,7 +7,7 @@ use super::*;
 impl Shell {
     /// A measuring load's second fit: the bodies armed over the least range
     /// The decode product shapes the armed bodies met with no measured time
-    /// (`kernels_cuda::linear::routes`): each chosen by its decode body's
+    /// (`crate::kernels_cuda::linear::routes`): each chosen by its decode body's
     /// time under each kernel (`Shell::routes_by_body`), saved in the
     /// device's user profile, and the lattice left armed under the choices.
     /// A load whose profile holds every shape measures nothing.
@@ -251,8 +251,8 @@ impl Shell {
 /// times them again; nothing times them before ready or behind serving.
 pub(super) fn say_stale_banks(
     noted: &std::collections::BTreeMap<
-        kernels_cuda::linear::routes::Shape,
-        kernels_cuda::linear::routes::Wanted,
+        crate::kernels_cuda::linear::routes::Shape,
+        crate::kernels_cuda::linear::routes::Wanted,
     >,
 ) {
     if noted.is_empty() {

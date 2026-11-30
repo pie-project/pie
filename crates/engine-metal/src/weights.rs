@@ -13,7 +13,7 @@ use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile};
 use checkpoint::serving::{self, Stamp};
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
-use kernels_metal::Tensor;
+use crate::kernels_metal::Tensor;
 use poem_ir::{Dtype, ParamSource, Trace};
 
 use crate::device::{Buffer, Context, Handles};
@@ -245,7 +245,7 @@ impl Weights {
                 Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
             };
             weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
-                Some(pairing) => WeightRow::Planes(kernels_metal::Bank {
+                Some(pairing) => WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
                     codes: dense(at)?,
                     scales: dense(pairing.scales)?,
@@ -261,7 +261,7 @@ impl Weights {
                 // bf16. The decode-in-dot kernel keys off `codes.dtype == Ptq1_0`
                 // and never touches `scales`/`group`/`bits`, so the codes plane
                 // doubles as the (unused) scales placeholder.
-                None if place.dtype == Dtype::Ptq1_0 => WeightRow::Planes(kernels_metal::Bank {
+                None if place.dtype == Dtype::Ptq1_0 => WeightRow::Planes(crate::kernels_metal::Bank {
                     codes: dense(at)?,
                     scales: dense(at)?,
                     biases: None,
@@ -637,7 +637,7 @@ impl Weights {
     ) -> Result<()> {
         use crate::device::Pipelines;
         use crate::encode::Sink;
-        use kernels_metal::encode::{Arg, Encode, Fire, Grid};
+        use crate::kernels_metal::encode::{Arg, Encode, Fire, Grid};
         if layout != crate::chip::WeightsLayout::MppPacked {
             return Ok(());
         }
@@ -1312,7 +1312,7 @@ fn warm(
         let entry = match pairings.get(param.name.as_str()) {
             Some(pairing) => {
                 let codes = row(index)?;
-                WeightRow::Planes(kernels_metal::Bank {
+                WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
                     ld: codes.width,
                     codes,
@@ -1331,7 +1331,7 @@ fn warm(
             // as the (unused) scales placeholder.
             None if param.dtype == Dtype::Ptq1_0 => {
                 let codes = row(index)?;
-                WeightRow::Planes(kernels_metal::Bank {
+                WeightRow::Planes(crate::kernels_metal::Bank {
                     ld: codes.width,
                     codes,
                     scales: row(index)?,

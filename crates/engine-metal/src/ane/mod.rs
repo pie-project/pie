@@ -17,13 +17,13 @@ pub(crate) use banks::{
 pub use private::Private as Ane;
 
 #[cfg(target_vendor = "apple")]
-use kernels_metal::ane::Allotment;
-use kernels_metal::{Bank, Tensor};
+use crate::kernels_metal::ane::Allotment;
+use crate::kernels_metal::{Bank, Tensor};
 /// Without the Neural Engine a plan is never made; its values are nothing.
 #[cfg(not(target_vendor = "apple"))]
 type Allotment = ();
 #[cfg(not(target_vendor = "apple"))]
-use kernels_metal::{Ctx, Error};
+use crate::kernels_metal::{Ctx, Error};
 
 use crate::device::{Context, Handles};
 use crate::error::Result;
@@ -159,7 +159,7 @@ pub fn load(
             AneProjections::Gpu => Vec::new(),
             AneProjections::Share { .. } => banks::projections(trace, weights, min_columns, &mlps),
         };
-        if (mlps.is_empty() && projections.is_empty()) || kernels_metal::ane::available().is_err() {
+        if (mlps.is_empty() && projections.is_empty()) || crate::kernels_metal::ane::available().is_err() {
             return Ok(None);
         }
         private::load(

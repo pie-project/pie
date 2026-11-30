@@ -1,5 +1,5 @@
-use kernels_cuda::collective::{self, Landing, Tokens};
-use kernels_cuda::{Error, Tensor};
+use crate::kernels_cuda::collective::{self, Landing, Tokens};
+use crate::kernels_cuda::{Error, Tensor};
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 

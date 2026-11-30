@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kernels_metal::linear::qmm;
-use kernels_metal::tuning::{Qmm, QmmFp16};
-use kernels_metal::{ArgValue, Encode, Error, Fire, Tensor, Tuning};
+use crate::kernels_metal::linear::qmm;
+use crate::kernels_metal::tuning::{Qmm, QmmFp16};
+use crate::kernels_metal::{ArgValue, Encode, Error, Fire, Tensor, Tuning};
 use poem_ir::Dtype;
 use profile::search::{self, Bench, CONTEXT, Check, Entries, LANES, Line, PROMPT, STEPS, Serving};
 use profile::tune::{Candidate, Options, Sample};
@@ -442,7 +442,7 @@ fn fit(
         .map(|p| Sample {
             at: vec![
                 i64::from(p.rows),
-                kernels_metal::tuning::fill(p.rows, p.n, cores),
+                crate::kernels_metal::tuning::fill(p.rows, p.n, cores),
                 i64::from(p.n),
                 i64::from(p.k),
                 i64::from(p.bank.bits),
@@ -1188,7 +1188,7 @@ fn measure(
                 done += 1;
                 let launch = |sink: &dyn Encode, tuning: &Tuning, copy: usize| {
                     let copy = copy % w.codes.len();
-                    let b = kernels_metal::Bank {
+                    let b = crate::kernels_metal::Bank {
                         mpp_codes: None,
                         codes: Tensor::new(w.codes[copy], n, k, dtype(bank.bits, bank.group)),
                         scales: Tensor::new(w.scales[copy], n, k / bank.group, Dtype::Bf16),
@@ -1672,8 +1672,8 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let chip = takes("a tune");
         assert_eq!(
-            chip.ladder::<kernels_metal::tuning::Qmm>().values().next(),
-            Some(&kernels_metal::tuning::Qmm::Tiled { crossover_tg: 120 }),
+            chip.ladder::<crate::kernels_metal::tuning::Qmm>().values().next(),
+            Some(&crate::kernels_metal::tuning::Qmm::Tiled { crossover_tg: 120 }),
             "the tuned decision is there"
         );
         let _ = std::fs::remove_dir_all(&home);
@@ -1901,7 +1901,7 @@ mod tests {
             &crate::chip::facts(9, Some(40), 10, true),
             None,
         );
-        let tuning = kernels_metal::Tuning::new(base.clone(), false, Some(40));
+        let tuning = crate::kernels_metal::Tuning::new(base.clone(), false, Some(40));
         let _ = tuning.qmm_mpp();
         assert!(
             base.read().is_empty(),

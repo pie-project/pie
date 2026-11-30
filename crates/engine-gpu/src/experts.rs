@@ -9,7 +9,7 @@ use poem_ir::{Def, Operation, Trace, ValueId};
 use crate::backend::{Backend, Buffer as _, Frame as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 
 /// Staging slots a gather cycles through: one filled on the host while the
 /// other's copy is in flight; a third would wait on the same flush.
@@ -855,9 +855,9 @@ impl<B: Backend> Gathered<B> {
         &self,
         handles: &Handles<B>,
         host: &HostTier<B>,
-        bank: kernels_slang::Bank,
+        bank: crate::kernels_slang::Bank,
         ids: Tensor,
-    ) -> Result<Option<(kernels_slang::Bank, Tensor)>> {
+    ) -> Result<Option<(crate::kernels_slang::Bank, Tensor)>> {
         if host.plane(bank.codes.buf).is_none() {
             return Ok(None);
         }

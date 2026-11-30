@@ -1,5 +1,5 @@
 #![allow(unsafe_code)]
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 use poem_compiler::Budget;
 use poem_ir::Dtype;
 
@@ -148,7 +148,7 @@ pub struct Handles {
 
     pub rs_replay: Option<Tensor>,
     pub rs_commit: Option<Tensor>,
-    /// The fire's staged rs table (`kernels_slang::ssm::Carry`), bound at
+    /// The fire's staged rs table (`crate::kernels_slang::ssm::Carry`), bound at
     /// its room whatever the fire stages: one view for every fire.
     pub rs_carry: Option<Tensor>,
     /// The fire's beam groups' folds' rs table and slot table (§11.3).
@@ -161,8 +161,8 @@ pub struct Handles {
     /// The fire's capture table, where a lane of it captures scores.
     pub capture: Option<Tensor>,
     /// Where the load has windowed rows (CONTRACT-BC 19, 21): four ints a
-    /// lane (folded, base, first, folded after; `kernels_slang::Ring::lanes`), and the
-    /// fold's job table, bound whole (`kernels_slang::attn::ring::fold`).
+    /// lane (folded, base, first, folded after; `crate::kernels_slang::Ring::lanes`), and the
+    /// fold's job table, bound whole (`crate::kernels_slang::attn::ring::fold`).
     pub ring_lanes: Tensor,
     pub ring_jobs: Option<(Tensor, u32)>,
 }
@@ -509,7 +509,7 @@ impl Laid {
             }
         });
         let capture = capture.then(|| {
-            let ints = lanes * u64::from(kernels_slang::attn::score::TABLE_INTS);
+            let ints = lanes * u64::from(crate::kernels_slang::attn::score::TABLE_INTS);
             (take(ints * 4), ints)
         });
         // A fire's beam groups: each a group of at least one of its lanes,
@@ -517,7 +517,7 @@ impl Laid {
         // `B (c + 2) + B F + 1` (BEAM-PAGE-LISTS §3), `c` its column, at
         // most a lane's pages; its set's rs entries cover its pages' slots.
         let beams = beams.map(|facts| {
-            use kernels_slang::runtime::beam as kb;
+            use crate::kernels_slang::runtime::beam as kb;
             let tables = page_tables.len() as u64;
             let frames = u64::from(facts.frames.max(1));
             let columns = u64::from(paging.pages_per_slot.max(table_pages)) + 2;
@@ -564,7 +564,7 @@ impl Laid {
         let ring = rings.map(|rings| {
             let most = crate::ring::most_jobs(budget.max_tokens, budget.max_tokens);
             let lanes_at = take(lanes * (crate::ring::LANE_INTS as u64 + u64::from(pieces)) * 4);
-            let layer_ints = u64::from(rings) * u64::from(kernels_slang::attn::ring::LAYER_INTS);
+            let layer_ints = u64::from(rings) * u64::from(crate::kernels_slang::attn::ring::LAYER_INTS);
             let jobs_at = take((layer_ints + 1 + 4 * u64::from(most)) * 4);
             (lanes_at, jobs_at, most, rings)
         });
@@ -865,7 +865,7 @@ impl<B: Backend> Inputs<B> {
         };
         let ring_jobs = match self.laid.ring {
             Some((lanes_at, jobs_at, most, rings)) => {
-                let layer_ints = rings as usize * kernels_slang::attn::ring::LAYER_INTS as usize;
+                let layer_ints = rings as usize * crate::kernels_slang::attn::ring::LAYER_INTS as usize;
                 if fire.ring_lanes.len()
                     > (crate::ring::LANE_INTS as u32 + self.laid.pieces) as usize * lanes as usize
                     || fire.ring_jobs.len() > 1 + 4 * most as usize
@@ -915,7 +915,7 @@ impl<B: Backend> Inputs<B> {
                 ((crate::ring::LANE_INTS as u32 + self.laid.pieces) * lanes).max(1),
                 self.laid.room(lanes_at)?,
             )?,
-            None => Tensor::new(kernels_slang::ABSENT, 0, 1, Dtype::I32),
+            None => Tensor::new(crate::kernels_slang::ABSENT, 0, 1, Dtype::I32),
         };
         let rs_tables = match (fire.rs_replay, fire.rs_commit) {
             (Some(replay), Some(commit)) => {
@@ -1558,8 +1558,8 @@ impl<B: Backend> Inputs<B> {
 }
 
 /// The ints a beam fold's header takes in its table: a lane's of the rs
-/// table (`kernels_slang::ssm::CARRY_HEADER`).
-pub const FOLD_HEADER: u32 = kernels_slang::ssm::CARRY_HEADER;
+/// table (`crate::kernels_slang::ssm::CARRY_HEADER`).
+pub const FOLD_HEADER: u32 = crate::kernels_slang::ssm::CARRY_HEADER;
 
 /// The ints a fire's staged rs table holds for fires of `lanes` lanes and
 /// `rows` tokens over rs pages of `page_tokens`: a header a lane, as many
@@ -1568,7 +1568,7 @@ pub const FOLD_HEADER: u32 = kernels_slang::ssm::CARRY_HEADER;
 #[must_use]
 pub fn rs_carry_ints(lanes: u64, rows: u64, page_tokens: u32) -> u64 {
     let pages = (2 * rows).div_ceil(u64::from(page_tokens.max(1))) + 2 * lanes;
-    lanes * u64::from(kernels_slang::ssm::CARRY_HEADER) + rows + pages
+    lanes * u64::from(crate::kernels_slang::ssm::CARRY_HEADER) + rows + pages
 }
 
 fn i32s<B: Backend>(

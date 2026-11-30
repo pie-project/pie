@@ -1,9 +1,13 @@
 #[cfg(all(feature = "cuda", feature = "rocm"))]
 compile_error!("`cuda` and `rocm` are each this engine's device runtime; a build carries one");
 
-// The engine names its kernels `kernels_cuda`; on ROCm they are kernels-rocm's.
+// The engine names its kernels `kernels_cuda`; on ROCm they are the internalized ROCm runtime.
+#[cfg(not(feature = "rocm"))]
+#[path = "kernels_cuda/lib.rs"]
+pub mod kernels_cuda;
 #[cfg(feature = "rocm")]
-extern crate kernels_rocm as kernels_cuda;
+#[path = "kernels_rocm/lib.rs"]
+pub mod kernels_cuda;
 
 pub mod adapter;
 pub mod api;
@@ -113,7 +117,7 @@ fn reads(op: &poem_ir::Operation) -> Reads {
                 shared: Some(_), ..
             },
         ) => Reads::Nothing,
-        _ => kernels_cuda::seat::reads(poem_ir::Operands::name(op)),
+        _ => crate::kernels_cuda::seat::reads(poem_ir::Operands::name(op)),
     }
 }
 
@@ -133,7 +137,7 @@ pub use api::{ContractFor, Cuda, DeviceBoot, World};
 pub use boot::{open, ordinal_of};
 pub use error::{Fault, Result};
 pub use group::{Group, open_group};
-pub use kernels_cuda::{EntryInfo, Reads};
+pub use crate::kernels_cuda::{EntryInfo, Reads};
 pub use mask::{LaneMask, Staged as StagedMask};
 pub use program::{Fired, Plane as ProgramPlane, Session as ProgramSession};
 pub use record::{
@@ -164,7 +168,7 @@ mod tests {
     /// back without a word.
     #[test]
     fn every_name_keyed_entry_names_an_op() {
-        let stale: Vec<&str> = kernels_cuda::seat::ENTRIES
+        let stale: Vec<&str> = crate::kernels_cuda::seat::ENTRIES
             .iter()
             .map(|entry| entry.name)
             .chain(super::GROUPED)

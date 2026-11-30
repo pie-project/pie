@@ -9,7 +9,7 @@
 pub(crate) mod abi;
 pub mod sys;
 
-pub use kernels_cerebras::compile::toolchain::Arch;
+pub use crate::kernels_cerebras::compile::toolchain::Arch;
 
 impl From<Target> for Arch {
     fn from(t: Target) -> Self {
@@ -108,7 +108,7 @@ pub struct Sdk {
 impl Sdk {
     /// Default library directory: the SDK image's `/cbcore/lib`.
     pub fn default_lib_dir() -> PathBuf {
-        kernels_cerebras::compile::toolchain::Toolchain::default().sdk_lib()
+        crate::kernels_cerebras::compile::toolchain::Toolchain::default().sdk_lib()
     }
 
     pub fn open() -> Result<Arc<Self>> {

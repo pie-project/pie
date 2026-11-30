@@ -125,11 +125,11 @@ mod tests {
         assert_eq!(offset_of!(PieStateRows, pad_), 52);
         assert_eq!(
             size_of::<PieStateRows>(),
-            size_of::<kernels_cuda::StateRows>()
+            size_of::<crate::kernels_cuda::StateRows>()
         );
         assert_eq!(
             align_of::<PieStateRows>(),
-            align_of::<kernels_cuda::StateRows>()
+            align_of::<crate::kernels_cuda::StateRows>()
         );
 
         assert_eq!(size_of::<PieStore>(), 56);

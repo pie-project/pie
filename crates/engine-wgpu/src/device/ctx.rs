@@ -939,7 +939,7 @@ impl Context {
         if self.core.one_segment() {
             1
         } else {
-            kernels_slang::SEGMENTS as u32
+            engine_gpu::kernels_slang::SEGMENTS as u32
         }
     }
 

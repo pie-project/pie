@@ -44,7 +44,7 @@ impl KeepAlive {
 
     #[cfg(target_vendor = "apple")]
     pub fn start(device: &Context) -> Result<KeepAlive> {
-        use kernels_metal::encode::{Fire, Grid};
+        use crate::kernels_metal::encode::{Fire, Grid};
         use objc2_metal::{
             MTLCommandBuffer as _, MTLCommandEncoder as _, MTLCommandQueue as _,
             MTLComputeCommandEncoder as _, MTLDevice as _,

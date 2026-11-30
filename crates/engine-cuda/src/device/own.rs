@@ -227,11 +227,11 @@ fn held(device: i32) -> std::result::Result<u64, Unread> {
 
 /// The bytes of the bound device KFD counts as this process's: every
 /// allocation it holds there, the driver's own for its queues among them
-/// ([`kernels_cuda::hip::kfd::process_vram`] reads the device the thread is
+/// ([`crate::kernels_cuda::hip::kfd::process_vram`] reads the device the thread is
 /// bound to, which [`bound`] named).
 #[cfg(feature = "rocm")]
 fn held(_device: i32) -> std::result::Result<u64, Unread> {
-    use kernels_cuda::hip::kfd;
+    use crate::kernels_cuda::hip::kfd;
     if let Some(bytes) = kfd::process_vram() {
         return Ok(bytes);
     }

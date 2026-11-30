@@ -11,14 +11,14 @@
 
 use engine_cuda::device::{Buffer, Context};
 use engine_cuda::ep::{Widest, wire};
-use kernels_cuda::collective::{Placement, Tokens, combine, dispatch};
-use kernels_cuda::{Ctx, Tensor};
+use engine_cuda::kernels_cuda::collective::{Placement, Tokens, combine, dispatch};
+use engine_cuda::kernels_cuda::{Ctx, Tensor};
 use poem_ir::Dtype;
 
 use crate::micro::{ordinals, ranks};
 
 fn down<T: Copy + Default>(at: u64, count: usize) -> Vec<T> {
-    use kernels_cuda::cudarc::runtime::sys as rt;
+    use engine_cuda::kernels_cuda::cudarc::runtime::sys as rt;
     let mut out = vec![T::default(); count];
     // SAFETY: `out` holds `count` elements; `at` is a device range of at
     // least that many the wire carved; the copy is synchronous.

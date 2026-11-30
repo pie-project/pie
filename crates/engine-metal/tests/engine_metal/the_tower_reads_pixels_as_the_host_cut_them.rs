@@ -8,8 +8,8 @@
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
-use kernels_metal::gather;
+use engine_metal::kernels_metal::Tensor;
+use engine_metal::kernels_metal::gather;
 use media::front::{Image, Rgb8};
 use poem_ir::Dtype;
 

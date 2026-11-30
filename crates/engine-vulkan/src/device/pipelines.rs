@@ -108,7 +108,7 @@ impl Pipelines {
     }
 
     /// The pipeline of kernels-slang's module `key` (an instantiation at a
-    /// tier, `kernels_slang::key`), from `file`; built on first use.
+    /// tier, `engine_gpu::kernels_slang::key`), from `file`; built on first use.
     pub fn get(
         &self,
         device: &Context,
@@ -118,7 +118,7 @@ impl Pipelines {
         if let Some(pipeline) = self.built.borrow().get(key) {
             return Ok(Arc::clone(pipeline));
         }
-        let code = kernels_slang::spirv(key).ok_or(Fault::Shader {
+        let code = engine_gpu::kernels_slang::spirv(key).ok_or(Fault::Shader {
             file,
             entrypoint: key,
             why: "kernels-slang holds no SPIR-V module by that key (built without \
@@ -141,7 +141,7 @@ impl Pipelines {
             entrypoint: key,
             why,
         };
-        let code = kernels_slang::spirv(key).ok_or_else(|| {
+        let code = engine_gpu::kernels_slang::spirv(key).ok_or_else(|| {
             shader(
                 "kernels-slang holds no SPIR-V module by that key (built without \
                  `kernels-slang/spirv`, or the instantiation is limited to WGSL)"

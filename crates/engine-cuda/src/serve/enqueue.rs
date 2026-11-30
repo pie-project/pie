@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use kernels_cuda::attn::plan::Shape;
+use crate::kernels_cuda::attn::plan::Shape;
 use poem_compiler::{Budget, CompiledModel};
 use poem_exec::fire::{Filter, walk};
 use poem_ir::{Dtype, Trace};
@@ -257,7 +257,7 @@ impl Shell {
             ));
         };
         table.copy(device.stream(), runs, |at, count| {
-            kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count).map_err(Fault::from)
+            crate::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count).map_err(Fault::from)
         })
     }
 }
@@ -314,7 +314,7 @@ struct Staged {
     handles: Handles,
     patches: Option<PatchHandles>,
     voxels: Option<crate::voxels::Handles>,
-    mrope: Option<kernels_cuda::Tensor>,
+    mrope: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
     slots: SlotTable,
@@ -568,10 +568,10 @@ impl FireCtx<'_> {
                 let at = dest.ptr + u64::from(feed.first) * row_bytes;
                 let (source, _) = self.programs.feed_cell(feed.instance, feed.channel)?;
                 if feed.cast {
-                    kernels_cuda::linear::cast::cast_fp32_to(
+                    crate::kernels_cuda::linear::cast::cast_fp32_to(
                         self.device.ctx(),
-                        kernels_cuda::Tensor::new(source, feed.rows, feed.width, Dtype::F32),
-                        &mut kernels_cuda::Tensor::new(at, feed.rows, feed.width, Dtype::Bf16),
+                        crate::kernels_cuda::Tensor::new(source, feed.rows, feed.width, Dtype::F32),
+                        &mut crate::kernels_cuda::Tensor::new(at, feed.rows, feed.width, Dtype::Bf16),
                     )
                     .map_err(Fault::from)?;
                 } else {
@@ -603,10 +603,10 @@ impl FireCtx<'_> {
                     })?;
             let at = rectangle.ptr + u64::from(feed.first) * feed.seat.row_bytes();
             if feed.cast {
-                kernels_cuda::linear::cast::cast_fp32_to(
+                crate::kernels_cuda::linear::cast::cast_fp32_to(
                     self.device.ctx(),
-                    kernels_cuda::Tensor::new(source, feed.rows, feed.seat.width, Dtype::F32),
-                    &mut kernels_cuda::Tensor::new(at, feed.rows, feed.seat.width, Dtype::Bf16),
+                    crate::kernels_cuda::Tensor::new(source, feed.rows, feed.seat.width, Dtype::F32),
+                    &mut crate::kernels_cuda::Tensor::new(at, feed.rows, feed.seat.width, Dtype::Bf16),
                 )
                 .map_err(Fault::from)?;
             } else {
@@ -745,7 +745,7 @@ impl FireCtx<'_> {
         let commit_len = if p.rs.truncates {
             self.inputs.gate_lens(lane_count)
         } else {
-            kernels_cuda::Tensor::ABSENT
+            crate::kernels_cuda::Tensor::ABSENT
         };
         let seats = self
             .inputs
@@ -755,7 +755,7 @@ impl FireCtx<'_> {
                 if p.rs.predicated {
                     self.predicate.mask(lane_count)
                 } else {
-                    kernels_cuda::Tensor::ABSENT
+                    crate::kernels_cuda::Tensor::ABSENT
                 },
                 commit_len,
             )
@@ -904,7 +904,7 @@ impl FireCtx<'_> {
                 windows: &p.windows,
                 at: &stream,
             });
-        let armed = kernels_cuda::Pad {
+        let armed = crate::kernels_cuda::Pad {
             rows: p.composition.rows(),
             bucket: super::launched_rows(
                 self.pad,
@@ -913,7 +913,7 @@ impl FireCtx<'_> {
                 p.composition.bucket(),
             ),
         };
-        let armed_patches = kernels_cuda::Pad {
+        let armed_patches = crate::kernels_cuda::Pad {
             rows: p.composition.patch_rows(),
             bucket: super::launched_rows(
                 self.pad,
@@ -922,7 +922,7 @@ impl FireCtx<'_> {
                 p.composition.patch_bucket(),
             ),
         };
-        let armed_voxels = kernels_cuda::Pad {
+        let armed_voxels = crate::kernels_cuda::Pad {
             rows: p.composition.voxel_rows(),
             bucket: p.composition.voxel_rows(),
         };
@@ -998,7 +998,7 @@ impl FireCtx<'_> {
             })?;
             run = run.buffered(RsSeat {
                 buffers,
-                tables: kernels_cuda::runtime::channel::RsTables {
+                tables: crate::kernels_cuda::runtime::channel::RsTables {
                     lanes: tables.lanes,
                     pages: tables.pages,
                     lane_rows: tables.lane_rows,
@@ -1038,7 +1038,7 @@ impl FireCtx<'_> {
         // fire takes its slabs eagerly, and only a walk lays them.
         #[cfg(feature = "rocm")]
         let (rocm_before, compiled_before) = (
-            kernels_rocm::tally::counts(),
+            crate::kernels_cuda::tally::counts(),
             self.live.tallied(engine::live::Tally::Compiled),
         );
         let walked = if records && crate::sizing::active() {
@@ -1173,9 +1173,14 @@ impl FireCtx<'_> {
     /// fire still served (a fire that failed is counted where its frame is
     /// refused).
     #[cfg(feature = "rocm")]
-    fn tally_rocm(&self, before: kernels_rocm::tally::Counts, compiled_before: u64, served: bool) {
+    fn tally_rocm(
+        &self,
+        before: crate::kernels_cuda::tally::Counts,
+        compiled_before: u64,
+        served: bool,
+    ) {
         use engine::live::Tally;
-        let after = kernels_rocm::tally::counts();
+        let after = crate::kernels_cuda::tally::counts();
         if after.built > before.built && self.live.tallied(Tally::Compiled) == compiled_before {
             self.live.tally(Tally::Compiled, 1);
         }
@@ -1219,7 +1224,7 @@ impl FireCtx<'_> {
                     .collect()
             }
         };
-        let plane_of = |value: poem_ir::ValueId, name: &str| -> Result<kernels_cuda::Tensor> {
+        let plane_of = |value: poem_ir::ValueId, name: &str| -> Result<crate::kernels_cuda::Tensor> {
             slots.slots[value.0 as usize].ok_or_else(|| Fault::Unbound {
                 what: format!(
                     "value {}, of output `{name}`, which the carve gave no rectangle",
@@ -1251,7 +1256,7 @@ impl FireCtx<'_> {
             }
         };
 
-        let mut lane_planes: Vec<Option<(String, kernels_cuda::Tensor)>> = vec![None; lane_count];
+        let mut lane_planes: Vec<Option<(String, crate::kernels_cuda::Tensor)>> = vec![None; lane_count];
         let mut names = vec![String::new(); lane_count];
         let mut rows = vec![Vec::new(); lane_count];
         let mut pixels = None;
@@ -1392,7 +1397,7 @@ impl FireCtx<'_> {
         k: u32,
         at: usize,
         out: &poem_exec::feeds::ClassOutput,
-        plane_of: &dyn Fn(poem_ir::ValueId, &str) -> Result<kernels_cuda::Tensor>,
+        plane_of: &dyn Fn(poem_ir::ValueId, &str) -> Result<crate::kernels_cuda::Tensor>,
         storage_of: &dyn Fn(Dtype) -> Result<u32>,
         rows_of: &dyn Fn(usize) -> Vec<u32>,
         end: usize,

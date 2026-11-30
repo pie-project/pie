@@ -3,7 +3,7 @@
 //! leading `keep` columns of down by a row stride wider than the width.
 #![allow(unsafe_code)]
 
-use kernels_metal::{Bank, Tensor};
+use crate::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 use crate::device::{Buffer, Context, Handles};
@@ -177,8 +177,8 @@ pub fn projections(
         };
         let (k, n) = (bank.codes.width, bank.codes.rows);
         if n < min_columns
-            || !n.is_multiple_of(kernels_metal::ane::ffn::UNIT)
-            || kernels_metal::ane::mil::segment_of(k).is_none()
+            || !n.is_multiple_of(crate::kernels_metal::ane::ffn::UNIT)
+            || crate::kernels_metal::ane::mil::segment_of(k).is_none()
         {
             continue;
         }

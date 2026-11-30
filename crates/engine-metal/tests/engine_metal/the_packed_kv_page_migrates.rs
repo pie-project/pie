@@ -22,7 +22,7 @@ use engine_metal::run::CachePool;
 use engine_metal::store::kv::{Facts, Paging, SpaceFacts};
 use engine_metal::store::layout::{LIST, Layout};
 use engine_metal::store::{Pools, Rows, Seats, TableSeat};
-use kernels_metal::Tensor;
+use engine_metal::kernels_metal::Tensor;
 use poem_compiler::chunk::{ChunkProfile, ChunkRecipe, RowId, SlotLayout, TokenRun};
 use poem_ir::{CacheRow, Dtype, Platform, Trace};
 
@@ -273,7 +273,7 @@ fn migrate_case(rig: &mut Rig, head_dim: usize) {
     {
         let frame = rig.device.frame().expect("a frame");
         let sink = Sink::new(&rig.device, &frame, &rig.pipelines, &rig.handles);
-        kernels_metal::attn::kv_append(&sink, kt, vt, &pool_planes, wpt, wot)
+        engine_metal::kernels_metal::attn::kv_append(&sink, kt, vt, &pool_planes, wpt, wot)
             .expect("kv_append launch");
         frame.commit().expect("commit append");
     }

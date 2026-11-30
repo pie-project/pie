@@ -1,12 +1,12 @@
 //! The generated row kernels a load fires: one for each `fused.region`
 //! region (poem-loop's, as the compiler folded it) and width its trace
 //! holds (`compiler.synth_regions`), each held to the row skeleton's contract
-//! ([`kernels_cuda::synth::supports`]), printed by kernels-cuda and loaded
+//! ([`crate::kernels_cuda::synth::supports`]), printed by kernels-cuda and loaded
 //! with the model, so that no fire compiles one or loads its module.
 //!
 //! And the contraction skeletons' epilogues a load fires: one for each
 //! `fused.anchored` anchored region (`compiler.synth_anchors`), formed only
-//! where kernels-cuda serves it ([`kernels_cuda::linear::skeleton::serves`])
+//! where kernels-cuda serves it ([`crate::kernels_cuda::linear::skeleton::serves`])
 //! and its every kernel loaded with the model.
 //!
 //! The fold forms only regions the skeleton takes; one it does not is the
@@ -22,8 +22,8 @@ use poem_ir::{RegionRead, Trace, ValueId};
 use crate::error::{Fault, Result};
 
 #[cfg(not(feature = "rocm"))]
-use kernels_cuda::linear::skeleton::Epilogue;
-use kernels_cuda::synth::{In, Out, Synthesized};
+use crate::kernels_cuda::linear::skeleton::Epilogue;
+use crate::kernels_cuda::synth::{In, Out, Synthesized};
 
 type Variants = Vec<(Vec<In>, Synthesized)>;
 
@@ -65,7 +65,7 @@ pub fn annotate_anchors_with(trace: Trace, skinny: bool) -> (Trace, BTreeMap<u64
             || !anchored.windows.is_empty()
             || anchored.contraction.layout != poem_loop::Layout::Dense
             || anchored.contraction.acc.is_none();
-        worth && kernels_cuda::linear::skeleton::serves(anchored, ins, outs).is_ok()
+        worth && crate::kernels_cuda::linear::skeleton::serves(anchored, ins, outs).is_ok()
     })
 }
 
@@ -82,14 +82,14 @@ pub fn serves_region_fast(
     outs: &[poem_compiler::fuse::chain::Out],
 ) -> bool {
     region.width > 0
-        && region.width <= kernels_cuda::synth::MAX_WIDTH
+        && region.width <= crate::kernels_cuda::synth::MAX_WIDTH
         && region.width.is_multiple_of(8)
         && serves_region(region, ins, outs)
 }
 
 /// Whether this backend's row kernels serve `region` over a chain's planes
 /// as it stores them (`chain::fold`'s `serves`): the row skeleton's own
-/// contract ([`kernels_cuda::synth::supports`]).
+/// contract ([`crate::kernels_cuda::synth::supports`]).
 #[must_use]
 pub fn serves_region(
     region: &Region,
@@ -114,7 +114,7 @@ pub fn serves_region(
             })
             .collect();
         let results: Vec<Out> = outs.iter().map(|out| Out::Rows(out.dtype)).collect();
-        kernels_cuda::synth::supports(region, &forms, &results).is_ok()
+        crate::kernels_cuda::synth::supports(region, &forms, &results).is_ok()
     }
 }
 
@@ -197,7 +197,7 @@ impl Regions {
         trace: &Trace,
         regions_of: &BTreeMap<u64, Region>,
         anchored_of: &BTreeMap<u64, Anchored>,
-        tuning: &kernels_cuda::tuning::Tuning,
+        tuning: &crate::kernels_cuda::tuning::Tuning,
     ) -> Result<Regions> {
         #[cfg(feature = "rocm")]
         {
@@ -212,7 +212,7 @@ impl Regions {
         #[cfg(not(feature = "rocm"))]
         let mut anchors = BTreeMap::new();
         #[cfg(not(feature = "rocm"))]
-        let mut batch_kernels: Vec<&'static kernels_cuda::jit::Kernel> = Vec::new();
+        let mut batch_kernels: Vec<&'static crate::kernels_cuda::jit::Kernel> = Vec::new();
         #[cfg(not(feature = "rocm"))]
         for (node, key, ins, outs, landed) in anchored(trace) {
             let broken = |why: String| Fault::Region {
@@ -238,7 +238,7 @@ impl Regions {
                     .collect::<Result<Vec<Dtype>>>()
             };
             let read = stored(ins)?;
-            kernels_cuda::linear::skeleton::serves(held, &read, &stored(outs)?)
+            crate::kernels_cuda::linear::skeleton::serves(held, &read, &stored(outs)?)
                 .map_err(|why| broken(why.to_string()))?;
             let epi = Epilogue::interned_stored(held, &read)?;
             let c = &held.contraction;
@@ -275,7 +275,7 @@ impl Regions {
                 .iter()
                 .map(|&v| stored(v).map(Out::Rows))
                 .collect::<Result<Vec<Out>>>()?;
-            kernels_cuda::synth::supports(region, &forms, &results)
+            crate::kernels_cuda::synth::supports(region, &forms, &results)
                 .map_err(|why| broken(why.to_string()))?;
             if region.width != width {
                 return Err(broken(format!(
@@ -284,7 +284,7 @@ impl Regions {
             }
             let held: &mut Variants = kernels.entry((body, width)).or_default();
             if !held.iter().any(|(stored, _)| *stored == forms) {
-                let kernel = kernels_cuda::synth::synth_typed(region, &forms, &results)?;
+                let kernel = crate::kernels_cuda::synth::synth_typed(region, &forms, &results)?;
                 #[cfg(not(feature = "rocm"))]
                 kernel.push_kernels(&mut batch_kernels);
                 #[cfg(feature = "rocm")]
@@ -293,7 +293,7 @@ impl Regions {
             }
         }
         #[cfg(not(feature = "rocm"))]
-        kernels_cuda::jit::load_batch(&batch_kernels)?;
+        crate::kernels_cuda::jit::load_batch(&batch_kernels)?;
         Ok(Regions {
             kernels,
             #[cfg(not(feature = "rocm"))]

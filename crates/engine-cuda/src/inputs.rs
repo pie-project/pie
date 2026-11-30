@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
-use kernels_cuda::Tensor;
-use kernels_cuda::attn::plan::{Device, Toggles, Workspace, prefill_graph_float_bytes};
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::attn::plan::{Device, Toggles, Workspace, prefill_graph_float_bytes};
 use poem_compiler::Budget;
 use poem_ir::{Dtype, StructKind};
 
@@ -238,8 +238,8 @@ pub struct Handles {
 }
 
 /// Where a fire's staged rs tables lie on the device: a
-/// [`kernels_cuda::runtime::channel::RsLane`] a lane (padded lanes inert),
-/// each buffering lane's rs rows ([`kernels_cuda::runtime::channel::RsRows`]),
+/// [`crate::kernels_cuda::runtime::channel::RsLane`] a lane (padded lanes inert),
+/// each buffering lane's rs rows ([`crate::kernels_cuda::runtime::channel::RsRows`]),
 /// and each lane's replayed rows as spans of its buffer tokens. Fixed for the
 /// load, so a recorded body reads whatever rows the fire it serves names.
 #[derive(Debug, Clone, Copy)]
@@ -248,10 +248,10 @@ pub struct RsHandles {
     /// The slot addresses of the pages its lanes alone on their sets read or
     /// write (`PagesAt::bases`, a lane's from its [`RsLane::page_off`]).
     ///
-    /// [`RsLane::page_off`]: kernels_cuda::runtime::channel::RsLane::page_off
+    /// [`RsLane::page_off`]: crate::kernels_cuda::runtime::channel::RsLane::page_off
     pub pages: u64,
     /// The fire's beams' rs rows, an entry a beam
-    /// ([`kernels_cuda::runtime::channel::RsRows`]).
+    /// ([`crate::kernels_cuda::runtime::channel::RsRows`]).
     pub lane_rows: u64,
     pub replay_spans: u64,
     /// The beam groups' folds, [`RsHandles::fold_entries`] of them,
@@ -260,9 +260,9 @@ pub struct RsHandles {
     pub fold_entries: u32,
 }
 
-const RS_LANE_BYTES: u64 = size_of::<kernels_cuda::runtime::channel::RsLane>() as u64;
+const RS_LANE_BYTES: u64 = size_of::<crate::kernels_cuda::runtime::channel::RsLane>() as u64;
 
-const FOLD_BYTES: u64 = size_of::<kernels_cuda::ssm::GroupFold>() as u64;
+const FOLD_BYTES: u64 = size_of::<crate::kernels_cuda::ssm::GroupFold>() as u64;
 
 /// The bytes the staged rs lane table of `lanes` lanes takes: what the slab
 /// lays, what a fire writes and what it copies to the device, one figure.
@@ -273,10 +273,10 @@ const fn rs_lane_table_bytes(lanes: u64) -> u64 {
 /// A buffering fire's rs tables, as `write_host` stages them.
 #[derive(Debug, Clone, Copy)]
 pub struct RsFire<'a> {
-    pub lanes: &'a [kernels_cuda::runtime::channel::RsLane],
+    pub lanes: &'a [crate::kernels_cuda::runtime::channel::RsLane],
     pub replay_spans: &'a [u32],
     /// The fire's beam group folds.
-    pub folds: &'a [kernels_cuda::ssm::GroupFold],
+    pub folds: &'a [crate::kernels_cuda::ssm::GroupFold],
 }
 
 /// Where a fire's fold gate lies (`crate::store::rs::Predicate`): a lane's
@@ -644,19 +644,19 @@ fn gather_injects(
     injects: &[TokenInject],
 ) -> Result<()> {
     let stream = device.stream();
-    let table: Vec<kernels_cuda::runtime::channel::WordRun> = injects
+    let table: Vec<crate::kernels_cuda::runtime::channel::WordRun> = injects
         .iter()
-        .map(|inject| kernels_cuda::runtime::channel::WordRun {
+        .map(|inject| crate::kernels_cuda::runtime::channel::WordRun {
             src: inject.src,
             dst_word: u32::try_from(inject.dst_off / 4).unwrap_or(u32::MAX),
             words: u32::try_from(inject.bytes / 4).unwrap_or(u32::MAX),
         })
         .collect();
-    let bytes = table.len() * size_of::<kernels_cuda::runtime::channel::WordRun>();
+    let bytes = table.len() * size_of::<crate::kernels_cuda::runtime::channel::WordRun>();
     // SAFETY: `WordRun` is plain `repr(C)` data, read as its bytes.
     let raw = unsafe { core::slice::from_raw_parts(table.as_ptr().cast::<u8>(), bytes) };
     store.stage(stream, at, raw)?;
-    kernels_cuda::runtime::channel::gather_words(
+    crate::kernels_cuda::runtime::channel::gather_words(
         device.ctx(),
         store.ptr() + at,
         tokens,
@@ -677,7 +677,7 @@ fn inject_masks(
     let stream = device.stream();
     if injects.len() < GATHERED_INJECTS || crate::device::alloc::is_capturing(stream) {
         for inject in injects {
-            kernels_cuda::runtime::channel::gather_bits(
+            crate::kernels_cuda::runtime::channel::gather_bits(
                 device.ctx(),
                 inject.src,
                 mask + inject.dst_off,
@@ -686,20 +686,20 @@ fn inject_masks(
         }
         return Ok(());
     }
-    let table: Vec<kernels_cuda::runtime::channel::BitRun> = injects
+    let table: Vec<crate::kernels_cuda::runtime::channel::BitRun> = injects
         .iter()
-        .map(|inject| kernels_cuda::runtime::channel::BitRun {
+        .map(|inject| crate::kernels_cuda::runtime::channel::BitRun {
             src: inject.src,
             dst_byte: inject.dst_off,
             bits: inject.bits,
             _pad: 0,
         })
         .collect();
-    let bytes = table.len() * size_of::<kernels_cuda::runtime::channel::BitRun>();
+    let bytes = table.len() * size_of::<crate::kernels_cuda::runtime::channel::BitRun>();
     // SAFETY: `BitRun` is plain `repr(C)` data, read as its bytes.
     let raw = unsafe { core::slice::from_raw_parts(table.as_ptr().cast::<u8>(), bytes) };
     store.stage(stream, at, raw)?;
-    kernels_cuda::runtime::channel::gather_bit_runs(
+    crate::kernels_cuda::runtime::channel::gather_bit_runs(
         device.ctx(),
         store.ptr() + at,
         mask,
@@ -723,7 +723,7 @@ fn stage_pages(
     work: &crate::serve::pages::PageWork,
     slot: u32,
 ) -> Result<Option<u64>> {
-    use kernels_cuda::runtime::channel::{
+    use crate::kernels_cuda::runtime::channel::{
         BeamListRun, BeamStepRun, PageCopyRun, PagePlane, RsCopyRun, RsRows,
     };
     if work.is_empty() {
@@ -935,8 +935,8 @@ fn stage_pages(
     // The fire's lanes' fault words, zero before its kernels write them.
     crate::device::zero_span_on(stream, base + faults, work.faults.len() * 4)?;
     let width = groups.iter().map(|group| group.lanes).max().unwrap_or(1);
-    kernels_cuda::runtime::channel::beam_step(device.ctx(), groups_at, groups.len() as u32, width)?;
-    kernels_cuda::runtime::channel::copy_pages(
+    crate::kernels_cuda::runtime::channel::beam_step(device.ctx(), groups_at, groups.len() as u32, width)?;
+    crate::kernels_cuda::runtime::channel::copy_pages(
         device.ctx(),
         copies_at,
         planes,
@@ -947,7 +947,7 @@ fn stage_pages(
             .max()
             .unwrap_or(0),
     )?;
-    kernels_cuda::runtime::channel::copy_rs_rows(
+    crate::kernels_cuda::runtime::channel::copy_rs_rows(
         device.ctx(),
         rs_copies_at,
         planes,
@@ -1034,7 +1034,7 @@ struct PagesAt {
     faults: u64,
     faults_cap: u64,
     /// The buffering lanes' rs rows, an entry each
-    /// ([`kernels_cuda::runtime::channel::RsRows`]), at a fixed place.
+    /// ([`crate::kernels_cuda::runtime::channel::RsRows`]), at a fixed place.
     rs: u64,
     trans: u64,
     trans_cap: u64,
@@ -1138,10 +1138,10 @@ impl Inputs {
         };
         let mask_bits = take(mask_bytes);
         // A lane feeds its tokens, and its mask, from the device in one run.
-        let inject_runs = take(lanes * size_of::<kernels_cuda::runtime::channel::WordRun>() as u64);
-        let mask_runs = take(lanes * size_of::<kernels_cuda::runtime::channel::BitRun>() as u64);
+        let inject_runs = take(lanes * size_of::<crate::kernels_cuda::runtime::channel::WordRun>() as u64);
+        let mask_runs = take(lanes * size_of::<crate::kernels_cuda::runtime::channel::BitRun>() as u64);
         let pages_at = {
-            use kernels_cuda::runtime::channel::{
+            use crate::kernels_cuda::runtime::channel::{
                 BeamListRun, BeamStepRun, PageCopyRun, PagePlane, RsCopyRun, RsRows,
             };
             // A hybrid's beams also resolve and copy their rs rows: the
@@ -1691,7 +1691,7 @@ impl Inputs {
                 let mut lanes_tab = tables.lanes.to_vec();
                 lanes_tab.resize(
                     (table_lanes as usize).max(tables.lanes.len()),
-                    kernels_cuda::runtime::channel::RsLane::INERT,
+                    crate::kernels_cuda::runtime::channel::RsLane::INERT,
                 );
                 // SAFETY: `RsLane` is plain `repr(C)` data, read as its bytes.
                 let raw = unsafe {
@@ -1718,7 +1718,7 @@ impl Inputs {
                 let mut folds = tables.folds.to_vec();
                 folds.resize(
                     at.folds_cap as usize,
-                    kernels_cuda::ssm::GroupFold::default(),
+                    crate::kernels_cuda::ssm::GroupFold::default(),
                 );
                 // SAFETY: `GroupFold` is plain `repr(C)` data, read as its bytes.
                 let raw = unsafe {
@@ -2288,7 +2288,7 @@ impl Inputs {
             write_state_mask: Tensor::ABSENT,
             commit_len: Tensor::ABSENT,
             begin_at: Tensor::ABSENT,
-            snapshots: kernels_cuda::Snapshots::NONE,
+            snapshots: crate::kernels_cuda::Snapshots::NONE,
         }
     }
 }

@@ -1,8 +1,8 @@
 //! A `fused.region`'s launch, the same on every build: the generated row
 //! kernel the load made for its body over the planes of its values.
 
-use kernels_cuda::Tensor;
-use kernels_cuda::synth::Plane;
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::synth::Plane;
 use poem_ir::ValueId;
 
 use crate::run::Run;
@@ -17,9 +17,9 @@ impl Run<'_> {
         width: u32,
         body: u64,
         outs: &[ValueId],
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "fused.region";
-        let broken = |detail: String| kernels_cuda::Error::Backend { op: OP, detail };
+        let broken = |detail: String| crate::kernels_cuda::Error::Backend { op: OP, detail };
         let forms = crate::synth::forms(self.values(), ins, reads, |v| Some(self.tensor(v).dtype))
             .map_err(broken)?;
         let kernel = self.region_kernel(body, width, &forms).ok_or_else(|| {
@@ -51,11 +51,11 @@ impl Run<'_> {
             let t = self.tensor(v);
             let read = reads.get(k).copied().unwrap_or_default();
             planes.push(match form {
-                kernels_cuda::synth::In::Shared(_) | kernels_cuda::synth::In::One(_) => {
+                crate::kernels_cuda::synth::In::Shared(_) | crate::kernels_cuda::synth::In::One(_) => {
                     Plane::shared(&t)
                 }
                 // a table's rows, each row reading the one its id picks
-                kernels_cuda::synth::In::Gathered(_) => {
+                crate::kernels_cuda::synth::In::Gathered(_) => {
                     let by = read.by.and_then(|by| ins.get(by as usize)).ok_or_else(|| {
                         broken(format!("parameter {k} is picked by no input of the region"))
                     })?;

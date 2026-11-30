@@ -1,4 +1,4 @@
-use kernels_cuda::gather;
+use crate::kernels_cuda::gather;
 use poem_exec::{DispatchGather, KernelError};
 use poem_ir::{Gather, Operands};
 
@@ -11,7 +11,7 @@ impl DispatchGather for Run<'_> {
 }
 
 impl Run<'_> {
-    fn gather(&mut self, op: &Gather) -> Result<(), kernels_cuda::Error> {
+    fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Gather::NgramIds {
                 ids,
@@ -25,7 +25,7 @@ impl Run<'_> {
                 ngram_ids,
             } => {
                 if self.is_step_window() {
-                    return kernels_cuda::gather::ngram_ids(
+                    return crate::kernels_cuda::gather::ngram_ids(
                         self.ctx(),
                         self.tensor(*ids),
                         &self.recurrent(*state),
@@ -39,7 +39,7 @@ impl Run<'_> {
                     );
                 }
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::gather::ngram_ids_chunked(
+                crate::kernels_cuda::gather::ngram_ids_chunked(
                     self.ctx(),
                     self.ragged_lanes(*ids),
                     &self.recurrent_absolute(*state),
@@ -52,7 +52,7 @@ impl Run<'_> {
                     &mut self.tensor(*ngram_ids),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
-                kernels_cuda::gather::ngram_ids_chunked(
+                crate::kernels_cuda::gather::ngram_ids_chunked(
                     self.ctx(),
                     self.ragged_lanes(*ids),
                     &tail,
@@ -81,7 +81,7 @@ impl Run<'_> {
                         poem_ir::Dtype::Nvfp4 | poem_ir::Dtype::E4m3tensor
                     ) =>
                 {
-                    Err(kernels_cuda::Error::Backend {
+                    Err(crate::kernels_cuda::Error::Backend {
                         op: "gather.embed",
                         detail: "an nvfp4 table has no cuda gather; its rows are read as \
                                  bf16 or affine codes"
@@ -89,18 +89,18 @@ impl Run<'_> {
                     })
                 }
                 #[cfg(not(feature = "rocm"))]
-                Some((codes, scales, biases)) => kernels_cuda::gather::embed_mlx_affine(
+                Some((codes, scales, biases)) => crate::kernels_cuda::gather::embed_mlx_affine(
                     self.ctx(),
                     self.tensor(*ids),
                     codes,
                     scales,
                     biases,
                     *vocab,
-                    kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                    crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
                     &mut self.tensor(*y),
                 ),
                 #[cfg(feature = "rocm")]
-                Some((codes, scales, biases)) => kernels_cuda::gather::embed_mlx_affine(
+                Some((codes, scales, biases)) => crate::kernels_cuda::gather::embed_mlx_affine(
                     self.ctx(),
                     self.tensor(*ids),
                     codes,
@@ -132,7 +132,7 @@ impl Run<'_> {
                 y,
                 weights: None,
                 concat: true,
-            } => kernels_cuda::gather::embed_concat_mxfp8(
+            } => crate::kernels_cuda::gather::embed_concat_mxfp8(
                 self.ctx(),
                 self.tensor(*ids),
                 self.tensor(*table),
@@ -151,7 +151,7 @@ impl Run<'_> {
             } => match self.maybe_planes(*table) {
                 #[cfg(not(feature = "rocm"))]
                 Some((codes, ..)) if codes.dtype == poem_ir::Dtype::Nvfp4 => {
-                    Err(kernels_cuda::Error::Backend {
+                    Err(crate::kernels_cuda::Error::Backend {
                         op: "gather.embed",
                         detail: "an nvfp4 table has no cuda gather; its rows are read as \
                                  bf16 or affine codes"
@@ -160,7 +160,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 Some((codes, scales, _)) if codes.dtype == poem_ir::Dtype::E4m3tensor => {
-                    kernels_cuda::gather::embed_concat_e4m3(
+                    crate::kernels_cuda::gather::embed_concat_e4m3(
                         self.ctx(),
                         self.tensor(*ids),
                         codes,
@@ -170,18 +170,18 @@ impl Run<'_> {
                     )
                 }
                 #[cfg(not(feature = "rocm"))]
-                Some((codes, scales, biases)) => kernels_cuda::gather::embed_concat_mlxu4(
+                Some((codes, scales, biases)) => crate::kernels_cuda::gather::embed_concat_mlxu4(
                     self.ctx(),
                     self.tensor(*ids),
                     codes,
                     scales,
                     biases,
                     *vocab,
-                    kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                    crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
                     &mut self.tensor(*y),
                 ),
                 #[cfg(feature = "rocm")]
-                Some((codes, scales, biases)) => kernels_cuda::gather::embed_concat_mlxu4(
+                Some((codes, scales, biases)) => crate::kernels_cuda::gather::embed_concat_mlxu4(
                     self.ctx(),
                     self.tensor(*ids),
                     codes,
@@ -190,7 +190,7 @@ impl Run<'_> {
                     *vocab,
                     &mut self.tensor(*y),
                 ),
-                None => kernels_cuda::gather::embed_concat(
+                None => crate::kernels_cuda::gather::embed_concat(
                     self.ctx(),
                     self.tensor(*ids),
                     self.tensor(*table),
@@ -265,7 +265,7 @@ impl Run<'_> {
                 scales: None,
                 concat: false,
                 ..
-            } => kernels_cuda::gather::embed_weighted(
+            } => crate::kernels_cuda::gather::embed_weighted(
                 self.ctx(),
                 self.tensor(*ids),
                 self.tensor(*weights),
@@ -274,14 +274,14 @@ impl Run<'_> {
                 &mut self.tensor(*y),
             ),
             // The forms no builder makes.
-            Gather::Embed { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
-            Gather::PoolRows { x, side, y } => kernels_cuda::gather::pool_rows(
+            Gather::Embed { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Gather::PoolRows { x, side, y } => crate::kernels_cuda::gather::pool_rows(
                 self.ctx(),
                 self.tensor(*x),
                 *side,
                 &mut self.tensor(*y),
             ),
-            Gather::MergeRows { x, side, y } => kernels_cuda::gather::merge_rows(
+            Gather::MergeRows { x, side, y } => crate::kernels_cuda::gather::merge_rows(
                 self.ctx(),
                 self.tensor(*x),
                 *side,
@@ -295,7 +295,7 @@ impl Run<'_> {
                 order,
                 temporal,
                 y,
-            } => kernels_cuda::gather::pixels(
+            } => crate::kernels_cuda::gather::pixels(
                 self.ctx(),
                 self.tensor(*x),
                 *patch,
@@ -310,7 +310,7 @@ impl Run<'_> {
                 groups,
                 lanes,
                 y,
-            } => kernels_cuda::elemwise::posenc::group_rows(
+            } => crate::kernels_cuda::elemwise::posenc::group_rows(
                 self.ctx(),
                 self.tensor(*csr),
                 self.tensor(*groups),
@@ -323,7 +323,7 @@ impl Run<'_> {
                 groups,
                 lanes,
                 y,
-            } => kernels_cuda::elemwise::posenc::group_first(
+            } => crate::kernels_cuda::elemwise::posenc::group_first(
                 self.ctx(),
                 self.tensor(*x),
                 self.tensor(*csr),
@@ -335,7 +335,7 @@ impl Run<'_> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
                     if x0.dtype == poem_ir::Dtype::Bf16 {
-                        return kernels_cuda::elemwise::hc::expand(
+                        return crate::kernels_cuda::elemwise::hc::expand(
                             self.ctx(),
                             x0,
                             xs.len() as u32,
@@ -344,7 +344,7 @@ impl Run<'_> {
                     }
                 }
                 let xs: Vec<_> = xs.iter().map(|x| self.tensor(*x)).collect();
-                kernels_cuda::gather::concat_cols(self.ctx(), &xs, &mut self.tensor(*y))
+                crate::kernels_cuda::gather::concat_cols(self.ctx(), &xs, &mut self.tensor(*y))
             }
             Gather::GridTaps {
                 positions,
@@ -354,7 +354,7 @@ impl Run<'_> {
                 side,
                 ids,
                 weights,
-            } => kernels_cuda::gather::grid_taps(
+            } => crate::kernels_cuda::gather::grid_taps(
                 self.ctx(),
                 self.tensor(*positions),
                 self.tensor(*grids),
@@ -369,7 +369,7 @@ impl Run<'_> {
                 routes,
                 y,
                 y_out: _,
-            } => kernels_cuda::gather::scatter_live_rows(
+            } => crate::kernels_cuda::gather::scatter_live_rows(
                 self.ctx(),
                 self.tensor(*src),
                 self.tensor(*routes),
@@ -399,7 +399,7 @@ impl Run<'_> {
                     self.ctx(),
                     packed,
                     self.tensor(*perm),
-                    &mut kernels_cuda::Tensor::new(
+                    &mut crate::kernels_cuda::Tensor::new(
                         whole.ptr,
                         packed.rows,
                         whole.width,
@@ -446,7 +446,7 @@ impl Run<'_> {
                 #[cfg(feature = "rocm")]
                 {
                     let _ = (x, offset, width, y);
-                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                    Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
                 }
             }
             Gather::Transpose { x, dims, perm, y } => {
@@ -463,10 +463,10 @@ impl Run<'_> {
                 #[cfg(feature = "rocm")]
                 {
                     let _ = (x, dims, perm, y);
-                    Err(kernels_cuda::Error::Unsupported { op: op.name() })
+                    Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
                 }
             }
-            Gather::CodebookLut { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Gather::CodebookLut { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
 }

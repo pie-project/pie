@@ -54,7 +54,7 @@ impl Target {
             device: context.ordinal() as u64,
             rtc: rtc_version()?,
             #[cfg(feature = "rocm")]
-            arch: kernels_cuda::jit::cache::arch(context.ordinal()).ok_or(Fault::Compile(
+            arch: crate::kernels_cuda::jit::cache::arch(context.ordinal()).ok_or(Fault::Compile(
                 Failure::Retryable {
                     reason: format!("device {} answered no gfx architecture", context.ordinal()),
                 },
@@ -90,12 +90,12 @@ pub fn arch_flag(major: i32, minor: i32) -> String {
 pub fn rtc_version() -> Result<(i32, i32)> {
     #[cfg(feature = "rocm")]
     {
-        let api = kernels_cuda::hip::sys::api()
+        let api = crate::kernels_cuda::hip::sys::api()
             .map_err(|reason| Fault::Compile(Failure::Retryable { reason }))?;
         let (mut major, mut minor) = (0, 0);
         // SAFETY: both out-parameters are live `i32`s for the call's duration.
         let status = unsafe { (api.rtc.hiprtcVersion)(&raw mut major, &raw mut minor) };
-        if status == kernels_cuda::hip::sys::HIPRTC_SUCCESS {
+        if status == crate::kernels_cuda::hip::sys::HIPRTC_SUCCESS {
             Ok((major, minor))
         } else {
             Err(Fault::Compile(Failure::Retryable {
@@ -162,7 +162,7 @@ fn compile_options() -> Vec<&'static [u8]> {
 pub fn compile(source: &str, architecture: &str) -> std::result::Result<Vec<u8>, Failure> {
     #[cfg(feature = "rocm")]
     {
-        use kernels_cuda::hip::{self, CompileError, code_object};
+        use crate::kernels_cuda::hip::{self, CompileError, code_object};
         // A region states no launch bounds, so hiprtc emits it for the
         // widest block and holds it to that block's registers; one that
         // needs more spills, and its scratch is a buffer the runtime would
@@ -1434,7 +1434,7 @@ const REGION_SYMBOL: &str = "ptir_region";
 /// modules ask for neither.
 fn late_memory(cubin: &[u8]) -> std::result::Result<(), String> {
     #[cfg(feature = "rocm")]
-    kernels_cuda::hip::code_object::refuse_late_buffers(cubin)?;
+    crate::kernels_cuda::hip::code_object::refuse_late_buffers(cubin)?;
     #[cfg(not(feature = "rocm"))]
     let _ = cubin;
     Ok(())
@@ -1478,7 +1478,7 @@ mod tests {
             minor: 4,
             device: 0,
             rtc: rtc_version().expect("hiprtc answers its version"),
-            arch: kernels_cuda::jit::cache::arch(0).expect("a gfx device"),
+            arch: crate::kernels_cuda::jit::cache::arch(0).expect("a gfx device"),
         }
     }
 

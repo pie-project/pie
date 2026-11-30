@@ -1,4 +1,4 @@
-use kernels_cuda::{Tensor, elemwise};
+use crate::kernels_cuda::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands, RopeForm};
 use poem_ir::{NormAxis, NormWeight};
@@ -33,18 +33,18 @@ impl Run<'_> {
         op: &'static str,
         src: poem_ir::ValueId,
         dst: poem_ir::ValueId,
-    ) -> Result<Tensor, kernels_cuda::Error> {
+    ) -> Result<Tensor, crate::kernels_cuda::Error> {
         let s = self.tensor(src);
         let d = self.tensor(dst);
         if s.ptr != d.ptr {
             let row_bytes = s
                 .dtype
                 .row_bytes(s.width)
-                .ok_or(kernels_cuda::Error::Unsupported { op })?
+                .ok_or(crate::kernels_cuda::Error::Unsupported { op })?
                 as usize;
             let bytes = (s.rows as usize) * row_bytes;
             crate::device::alloc::copy_d2d(self.ctx().stream(), d.ptr, s.ptr, bytes).map_err(
-                |e| kernels_cuda::Error::Backend {
+                |e| crate::kernels_cuda::Error::Backend {
                     op,
                     detail: format!("inplace copy_d2d failed: {e}"),
                 },
@@ -65,7 +65,7 @@ impl Run<'_> {
         positions: poem_ir::ValueId,
         pairs: (u32, u32, bool, Option<[u32; 3]>),
         freqs: &poem_ir::RopeFreqs,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let (head_dim, span, interleaved, sections) = pairs;
         let mut q = self.inplace_target(op, q.0, q.1)?;
         let mut k = match k {
@@ -101,11 +101,11 @@ impl Run<'_> {
         _positions: poem_ir::ValueId,
         _pairs: (u32, u32, bool, Option<[u32; 3]>),
         _freqs: &poem_ir::RopeFreqs,
-    ) -> Result<(), kernels_cuda::Error> {
-        Err(kernels_cuda::Error::Unsupported { op })
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        Err(crate::kernels_cuda::Error::Unsupported { op })
     }
 
-    pub(super) fn elemwise(&self, op: &Elemwise) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn elemwise(&self, op: &Elemwise) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Elemwise::Act {
                 scale: Some(s),
@@ -211,7 +211,7 @@ impl Run<'_> {
                 k: Some(_),
                 turn: poem_ir::Turn::Mrope { .. },
                 ..
-            } => Err(kernels_cuda::Error::Unsupported {
+            } => Err(crate::kernels_cuda::Error::Unsupported {
                 op: "elemwise.rope",
             }),
             Elemwise::Rope {
@@ -293,7 +293,7 @@ impl Run<'_> {
                     MropeForm::Split => elemwise::rope::split,
                     #[cfg(not(feature = "rocm"))]
                     MropeForm::Split => {
-                        return Err(kernels_cuda::Error::Unsupported {
+                        return Err(crate::kernels_cuda::Error::Unsupported {
                             op: "elemwise.rope",
                         });
                     }
@@ -416,7 +416,7 @@ impl Run<'_> {
                 rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
             }
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -477,7 +477,7 @@ impl Run<'_> {
                 ..
             } if *tanh => {
                 let fan = self.plane_fan(*x_out);
-                kernels_cuda::linear::glu::gelu_tanh(
+                crate::kernels_cuda::linear::glu::gelu_tanh(
                     self.ctx(),
                     self.tensor(*x),
                     fan,
@@ -510,7 +510,7 @@ impl Run<'_> {
                 ..
             } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
             // The forms no builder makes.
-            Elemwise::Act { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::Act { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Binary {
                 x,
                 y,
@@ -564,11 +564,11 @@ impl Run<'_> {
                 let src = self.tensor(*x);
                 let mut dst = self.tensor(*y);
                 if src.dtype == dst.dtype {
-                    kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                    crate::kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
                 } else if src.dtype == poem_ir::Dtype::F32
                     && matches!(dst.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16)
                 {
-                    kernels_cuda::linear::cast::cast_fp32_to(self.ctx(), src, &mut dst)
+                    crate::kernels_cuda::linear::cast::cast_fp32_to(self.ctx(), src, &mut dst)
                 } else {
                     crate::floor::dispatch_cast(self.ctx(), src, dst)
                 }
@@ -611,7 +611,7 @@ impl Run<'_> {
                 self.tensor(*at),
                 self.tensor(*y),
             ),
-            Elemwise::BitUnpack { .. } => Err(kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::BitUnpack { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -640,7 +640,7 @@ impl Run<'_> {
         }
     }
 
-    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), kernels_cuda::Error> {
+    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), crate::kernels_cuda::Error> {
         match (m.weight, m.axis) {
             (NormWeight::Scale(weight), NormAxis::Row) => elemwise::norm::rmsnorm(
                 self.ctx(),
@@ -693,7 +693,7 @@ impl Run<'_> {
                     &mut self.tensor(m.y),
                 )
             }
-            _ => Err(kernels_cuda::Error::Unsupported {
+            _ => Err(crate::kernels_cuda::Error::Unsupported {
                 op: "fused.rmsnorm",
             }),
         }
@@ -703,7 +703,7 @@ impl Run<'_> {
     pub(super) fn layernorm_op(
         &self,
         m: &poem_ir::LayernormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         match (m.weight, m.bias) {
             (None, None) => elemwise::norm::layernorm_no_scale(
                 self.ctx(),
@@ -719,7 +719,7 @@ impl Run<'_> {
                 m.eps,
                 &mut self.tensor(m.y),
             ),
-            _ => Err(kernels_cuda::Error::Unsupported {
+            _ => Err(crate::kernels_cuda::Error::Unsupported {
                 op: "elemwise.layernorm",
             }),
         }
@@ -728,7 +728,7 @@ impl Run<'_> {
     pub(super) fn norm_gate_op(
         &self,
         m: &poem_ir::NormGateMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         elemwise::modulate::norm_gate(
             self.ctx(),
             self.tensor(m.x),
@@ -752,7 +752,7 @@ impl Run<'_> {
     pub(super) fn rmsnorm_gated_op(
         &self,
         m: &poem_ir::RmsnormGatedMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let x = self.tensor(m.x);
         if let Some(w) = m.weight
             && matches!(m.act, poem_ir::GateActivation::Sigmoid)
@@ -787,7 +787,7 @@ impl Run<'_> {
     pub(super) fn res_blend_op(
         &self,
         m: &poem_ir::ResBlendMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let blocks: Vec<Tensor> = m.blocks.iter().map(|b| self.tensor(*b)).collect();
         elemwise::modulate::res_blend(
             self.ctx(),

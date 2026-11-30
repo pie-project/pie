@@ -1,5 +1,5 @@
-use kernels_cuda::conv;
-use kernels_cuda::tensor::Tensor;
+use crate::kernels_cuda::conv;
+use crate::kernels_cuda::tensor::Tensor;
 use poem_exec::{DispatchConv, KernelError};
 use poem_ir::{Conv, GridRule, TimePad};
 
@@ -11,7 +11,7 @@ impl DispatchConv for Run<'_> {
     }
 }
 
-fn rule(rule: GridRule) -> kernels_cuda::elemwise::posenc::GridRule {
+fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
     match rule {
         GridRule::Conv {
             k,
@@ -19,7 +19,7 @@ fn rule(rule: GridRule) -> kernels_cuda::elemwise::posenc::GridRule {
             pad,
             pad_back,
             causal_t,
-        } => kernels_cuda::elemwise::posenc::GridRule::Conv {
+        } => crate::kernels_cuda::elemwise::posenc::GridRule::Conv {
             k,
             stride,
             pad,
@@ -29,24 +29,24 @@ fn rule(rule: GridRule) -> kernels_cuda::elemwise::posenc::GridRule {
         GridRule::Upsample {
             factor,
             keep_first_frame,
-        } => kernels_cuda::elemwise::posenc::GridRule::Upsample {
+        } => crate::kernels_cuda::elemwise::posenc::GridRule::Upsample {
             factor,
             keep_first_frame,
         },
         GridRule::Shuffle { r, trim_t } => {
-            kernels_cuda::elemwise::posenc::GridRule::Shuffle { r, trim_t }
+            crate::kernels_cuda::elemwise::posenc::GridRule::Shuffle { r, trim_t }
         }
-        GridRule::Unshuffle { r } => kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r },
+        GridRule::Unshuffle { r } => crate::kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r },
         GridRule::AvgDown { factor } => {
-            kernels_cuda::elemwise::posenc::GridRule::AvgDown { factor }
+            crate::kernels_cuda::elemwise::posenc::GridRule::AvgDown { factor }
         }
     }
 }
 
 impl Run<'_> {
-    fn conv(&mut self, op: &Conv) -> Result<(), kernels_cuda::Error> {
+    fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Conv::Grid { grid, rule: how, y } => kernels_cuda::elemwise::posenc::derive_grid(
+            Conv::Grid { grid, rule: how, y } => crate::kernels_cuda::elemwise::posenc::derive_grid(
                 self.ctx(),
                 self.tensor(*grid),
                 rule(*how),
@@ -71,7 +71,7 @@ impl Run<'_> {
             } => {
                 #[cfg(feature = "rocm")]
                 if *dilation != [1, 1, 1] || *depthwise {
-                    return Err(kernels_cuda::Error::Unsupported {
+                    return Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.conv3d (dilated or depthwise)",
                     });
                 }
@@ -113,7 +113,7 @@ impl Run<'_> {
                 let (clip_lanes, lane_base) =
                     self.clip_lanes()
                         .ok_or_else(|| {
-                            kernels_cuda::Error::Backend {
+                            crate::kernels_cuda::Error::Backend {
                         op: "conv.conv3d",
                         detail:
                             "a causal convolution with a frame cache needs the fire's clip lane \
@@ -171,7 +171,7 @@ impl Run<'_> {
                 eps,
                 silu,
                 y,
-            } => kernels_cuda::elemwise::norm::group_norm(
+            } => crate::kernels_cuda::elemwise::norm::group_norm(
                 self.ctx(),
                 self.tensor(*x),
                 self.tensor(*grid),
@@ -262,7 +262,7 @@ impl Run<'_> {
                 let pool = self.recurrent(*cache);
                 let (clip_lanes, lane_base) = self
                     .clip_lanes()
-                    .ok_or_else(|| kernels_cuda::Error::Backend {
+                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                         op: "conv.cache_store",
                         detail:
                             "a frame-cache store needs the fire's clip lane table, which no lane                              of it staged"
@@ -315,7 +315,7 @@ impl Run<'_> {
                 positions,
                 axis,
                 y,
-            } => kernels_cuda::elemwise::posenc::cells(
+            } => crate::kernels_cuda::elemwise::posenc::cells(
                 self.ctx(),
                 self.tensor(*tgrid),
                 self.tensor(*positions),

@@ -1,6 +1,6 @@
 use crate::backend::{Backend, Buffer as _, Tactics as _};
 use crate::run::Run;
-use kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
+use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
 
@@ -36,8 +36,8 @@ impl<B: Backend> Run<'_, B> {
         seat: &crate::rs::Seat,
         state: ValueId,
     ) -> Vec<(
-        kernels_slang::ssm::Csr,
-        kernels_slang::ssm::Committed,
+        crate::kernels_slang::ssm::Csr,
+        crate::kernels_slang::ssm::Committed,
         StatePool,
         u32,
     )> {
@@ -49,19 +49,19 @@ impl<B: Backend> Run<'_, B> {
         while first < csr.lanes {
             let lanes = batch.min(csr.lanes - first);
             out.push((
-                kernels_slang::ssm::Csr {
+                crate::kernels_slang::ssm::Csr {
                     at: csr.at + first,
                     lanes,
                     ..csr
                 },
-                kernels_slang::ssm::Committed {
+                crate::kernels_slang::ssm::Committed {
                     lane0: committed.lane0 + first,
                     ..committed
                 },
                 {
                     let pool = self.state_pool(state);
                     StatePool {
-                        snapshots: pool.snapshots.map(|snaps| kernels_slang::ssm::Snapshots {
+                        snapshots: pool.snapshots.map(|snaps| crate::kernels_slang::ssm::Snapshots {
                             lane0: snaps.lane0 + first,
                             ..snaps
                         }),
@@ -81,7 +81,7 @@ impl<B: Backend> Run<'_, B> {
         out
     }
 
-    fn slang_of(&self, id: ValueId) -> kernels_slang::Tensor {
+    fn slang_of(&self, id: ValueId) -> crate::kernels_slang::Tensor {
         self.tensor(id)
     }
 
@@ -100,10 +100,10 @@ impl<B: Backend> Run<'_, B> {
     }
 
     /// The state cache row value `id` reads.
-    fn state_cache(&self, op: &'static str, id: ValueId) -> Result<u32, kernels_slang::Error> {
+    fn state_cache(&self, op: &'static str, id: ValueId) -> Result<u32, crate::kernels_slang::Error> {
         match self.values().get(id.0 as usize).map(|decl| &decl.def) {
             Some(poem_ir::Def::Cache(row)) => Ok(*row),
-            _ => Err(kernels_slang::Error::Backend {
+            _ => Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: format!(
                     "value {} is read as a recurrent state and is no cache row",
@@ -121,9 +121,9 @@ impl<B: Backend> Run<'_, B> {
         seat: &crate::rs::Seat,
         state: ValueId,
         role: crate::rs::Role,
-    ) -> Result<(kernels_slang::ssm::Carry, kernels_slang::ssm::CarryPlane), kernels_slang::Error>
+    ) -> Result<(crate::kernels_slang::ssm::Carry, crate::kernels_slang::ssm::CarryPlane), crate::kernels_slang::Error>
     {
-        let fault = |fault: crate::error::Fault| kernels_slang::Error::Backend {
+        let fault = |fault: crate::error::Fault| crate::kernels_slang::Error::Backend {
             op,
             detail: fault.to_string(),
         };
@@ -146,7 +146,7 @@ impl<B: Backend> Run<'_, B> {
                 .zip(&seat.pool.bufs)
                 .all(|(&a, &b)| same(a, b))
         {
-            return Err(kernels_slang::Error::Backend {
+            return Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: "the state and the rs list lie in different pools, and a carried step \
                          addresses both by the state's"
@@ -168,9 +168,9 @@ impl<B: Backend> Run<'_, B> {
         &self,
         op: &'static str,
         seat: &crate::rs::Seat,
-        fold: impl FnOnce(u32, &kernels_slang::ssm::Carry) -> Result<(), kernels_slang::Error>,
-    ) -> Result<(), kernels_slang::Error> {
-        let fault = |fault: crate::error::Fault| kernels_slang::Error::Backend {
+        fold: impl FnOnce(u32, &crate::kernels_slang::ssm::Carry) -> Result<(), crate::kernels_slang::Error>,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        let fault = |fault: crate::error::Fault| crate::kernels_slang::Error::Backend {
             op,
             detail: fault.to_string(),
         };
@@ -207,14 +207,14 @@ impl<B: Backend> Run<'_, B> {
         &self,
         op: &'static str,
         gates: ValueId,
-    ) -> Result<gdn_recurrent::Gated, kernels_slang::Error> {
+    ) -> Result<gdn_recurrent::Gated, crate::kernels_slang::Error> {
         match poem_ir::gdn_gates_of_slices(self.nodes(), self.values(), gates) {
             Some((_, m)) => Ok(gdn_recurrent::Gated {
                 ba: self.attended(m.ba),
                 dt_bias: self.slang_of(m.dt_bias),
                 a_log: self.slang_of(m.a_log),
             }),
-            None => Err(kernels_slang::Error::Backend {
+            None => Err(crate::kernels_slang::Error::Backend {
                 op,
                 detail: format!(
                     "the gates value {} no gate prep forms, which a carried step forms its \
@@ -231,7 +231,7 @@ impl<B: Backend> Run<'_, B> {
         dt_bias: ValueId,
         a_log: ValueId,
         gates: ValueId,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         if let Some(seat) = self.rs_extending() {
             const OP: &str = "ssm.gdn_gates";
             let ext_ba = self.rs_extend(OP, &seat, ba)?;
@@ -242,7 +242,7 @@ impl<B: Backend> Run<'_, B> {
                 self.slang_of(dt_bias),
                 self.slang_of(a_log),
                 ext_gates,
-                kernels_slang::ssm::RowSpan::whole(ext_ba),
+                crate::kernels_slang::ssm::RowSpan::whole(ext_ba),
             )?;
             return self.rs_land(OP, &seat, ext_gates, gates);
         }
@@ -259,8 +259,8 @@ impl<B: Backend> Run<'_, B> {
     #[allow(clippy::too_many_arguments)]
     fn kda_gates(
         &self,
-        f: kernels_slang::Tensor,
-        b: kernels_slang::Tensor,
+        f: crate::kernels_slang::Tensor,
+        b: crate::kernels_slang::Tensor,
         dt_bias: ValueId,
         a_log: ValueId,
         heads: u32,
@@ -280,11 +280,11 @@ impl<B: Backend> Run<'_, B> {
         }
     }
 
-    fn ssm(&mut self, op: &Ssm) -> Result<(), kernels_slang::Error> {
+    fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
             Ssm::Mamba2 { .. } | Ssm::DynConv { .. } | Ssm::ShortConv { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Ssm::CausalConv1d {
                 x,
@@ -339,7 +339,7 @@ impl<B: Backend> Run<'_, B> {
             Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. }
                 if self.rs_carrying().is_some() && !self.is_step_window() =>
             {
-                Err(kernels_slang::Error::Backend {
+                Err(crate::kernels_slang::Error::Backend {
                     op: op.name(),
                     detail: "a window whose decode steps carry its lanes' buffered rows runs a \
                              chunked recurrence, which reads them extended"

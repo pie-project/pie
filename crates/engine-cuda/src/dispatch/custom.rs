@@ -107,7 +107,7 @@ impl Run<'_> {
         &mut self,
         y: poem_ir::ValueId,
         emits: bool,
-    ) -> Result<Option<[u64; 2]>, kernels_cuda::Error> {
+    ) -> Result<Option<[u64; 2]>, crate::kernels_cuda::Error> {
         #[cfg(feature = "cuda")]
         if emits {
             return Ok(Some(self.hold_e4m3(y)?));
@@ -127,7 +127,7 @@ impl Run<'_> {
         project: HcProjectSpec,
         gates: HcGatesSpec,
         rmsnorm: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         if gates.comb
             && let poem_ir::RmsnormMatch {
                 weight: NormWeight::Scale(weight),
@@ -141,7 +141,7 @@ impl Run<'_> {
         {
             let emits = self.tensor(*y).width.is_multiple_of(256);
             let held = self.hc_pre_held(*y, emits)?;
-            let seam = kernels_cuda::elemwise::hc::Seam {
+            let seam = crate::kernels_cuda::elemwise::hc::Seam {
                 x: self.tensor(fold.x),
                 streams: self.tensor(fold.streams),
                 post_mix: self.tensor(fold.post_mix),
@@ -149,7 +149,7 @@ impl Run<'_> {
                 mix_eps: norm.eps,
                 hc_fn: self.tensor(project.weight),
                 stream_count: project.stream_count,
-                gate: kernels_cuda::elemwise::hc::Gate {
+                gate: crate::kernels_cuda::elemwise::hc::Gate {
                     scale: self.tensor(gates.scale),
                     base: self.tensor(gates.base),
                     gate_eps: gates.gate_eps,
@@ -159,7 +159,7 @@ impl Run<'_> {
                 weight: self.tensor(*weight),
                 norm_eps: *eps,
             };
-            if kernels_cuda::elemwise::hc::fold_pre(
+            if crate::kernels_cuda::elemwise::hc::fold_pre(
                 self.ctx(),
                 seam,
                 &mut self.tensor(fold.y),
@@ -176,7 +176,7 @@ impl Run<'_> {
                 self.drop_held();
             }
         }
-        kernels_cuda::elemwise::hc::fold(
+        crate::kernels_cuda::elemwise::hc::fold(
             self.ctx(),
             self.tensor(fold.x),
             self.tensor(fold.streams),
@@ -195,7 +195,7 @@ impl Run<'_> {
         project: HcProjectSpec,
         gates: HcGatesSpec,
         rmsnorm: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         self.pre_mix(norm, project, gates, rmsnorm)
     }
 
@@ -206,13 +206,13 @@ impl Run<'_> {
         project: HcProjectSpec,
         gates: HcGatesSpec,
         rmsnorm: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         // A prefill's rows: the one-pass projection, then the gates and the
         // norm apart, whose 16-byte forms stream a long fire faster than the
         // block-a-row pre-mix.
         if self.ctx().tuning().hc_tile()
-            && self.tensor(norm.streams).rows >= kernels_cuda::elemwise::hc::PRE_WIDE_FROM
-            && kernels_cuda::elemwise::hc_project::prenorm_project(
+            && self.tensor(norm.streams).rows >= crate::kernels_cuda::elemwise::hc::PRE_WIDE_FROM
+            && crate::kernels_cuda::elemwise::hc_project::prenorm_project(
                 self.ctx(),
                 self.tensor(norm.streams),
                 norm.eps,
@@ -237,7 +237,7 @@ impl Run<'_> {
                 && self.tensor(*y).width == 4096
             {
                 let planes = self.hold_e4m3(*y)?;
-                if kernels_cuda::linear::act_quant::rmsnorm_act_quant_e4m3(
+                if crate::kernels_cuda::linear::act_quant::rmsnorm_act_quant_e4m3(
                     self.ctx(),
                     self.tensor(*x),
                     self.tensor(*weight),
@@ -260,7 +260,7 @@ impl Run<'_> {
                 axis: NormAxis::Row,
                 ..
             } = rmsnorm
-            && let emits = kernels_cuda::elemwise::hc::pre_emits(
+            && let emits = crate::kernels_cuda::elemwise::hc::pre_emits(
                 &self.tensor(norm.streams),
                 &self.tensor(project.weight),
                 &self.tensor(project.mixes),
@@ -269,14 +269,14 @@ impl Run<'_> {
                 &self.tensor(*y),
             )
             && let held = self.hc_pre_held(*y, emits)?
-            && kernels_cuda::elemwise::hc::pre(
+            && crate::kernels_cuda::elemwise::hc::pre(
                 self.ctx(),
                 self.tensor(norm.streams),
                 norm.eps,
                 self.tensor(project.weight),
                 project.stream_count,
                 &mut self.tensor(project.mixes),
-                kernels_cuda::elemwise::hc::Gate {
+                crate::kernels_cuda::elemwise::hc::Gate {
                     scale: self.tensor(gates.scale),
                     base: self.tensor(gates.base),
                     gate_eps: gates.gate_eps,
@@ -293,13 +293,13 @@ impl Run<'_> {
         {
             return Ok(());
         }
-        kernels_cuda::elemwise::hc::rmsnorm_f32(
+        crate::kernels_cuda::elemwise::hc::rmsnorm_f32(
             self.ctx(),
             self.tensor(norm.streams),
             norm.eps,
             &mut self.tensor(norm.y),
         )?;
-        kernels_cuda::elemwise::hc_project::project(
+        crate::kernels_cuda::elemwise::hc_project::project(
             self.ctx(),
             self.tensor(project.normed),
             self.tensor(project.weight),
@@ -317,7 +317,7 @@ impl Run<'_> {
         &mut self,
         blend: &poem_ir::ResBlendMatch,
         norm: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         if let poem_ir::RmsnormMatch {
             weight: NormWeight::Scale(weight),
             eps,
@@ -327,9 +327,9 @@ impl Run<'_> {
         } = norm
             && self.ctx().tuning().attn_res_fused_norm()
         {
-            let blocks: Vec<kernels_cuda::tensor::Tensor> =
+            let blocks: Vec<crate::kernels_cuda::tensor::Tensor> =
                 blend.blocks.iter().map(|b| self.tensor(*b)).collect();
-            if kernels_cuda::elemwise::modulate::res_blend_norm(
+            if crate::kernels_cuda::elemwise::modulate::res_blend_norm(
                 self.ctx(),
                 self.tensor(blend.prefix),
                 &blocks,
@@ -347,8 +347,8 @@ impl Run<'_> {
         self.rmsnorm_op(norm)
     }
 
-    pub(super) fn hc_gates_op(&mut self, g: HcGatesSpec) -> Result<(), kernels_cuda::Error> {
-        kernels_cuda::elemwise::hc::gates(
+    pub(super) fn hc_gates_op(&mut self, g: HcGatesSpec) -> Result<(), crate::kernels_cuda::Error> {
+        crate::kernels_cuda::elemwise::hc::gates(
             self.ctx(),
             self.tensor(g.normed),
             self.tensor(g.streams),
@@ -369,7 +369,7 @@ impl Run<'_> {
         &mut self,
         gates: HcGatesSpec,
         norm: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let poem_ir::RmsnormMatch {
             weight: NormWeight::Scale(weight),
             eps,
@@ -382,12 +382,12 @@ impl Run<'_> {
             return self.rmsnorm_op(norm);
         };
         if gates.comb && self.ctx().tuning().hc_tile() {
-            let landed = kernels_cuda::elemwise::hc::gates_norm(
+            let landed = crate::kernels_cuda::elemwise::hc::gates_norm(
                 self.ctx(),
                 self.tensor(gates.normed),
                 self.tensor(gates.streams),
                 gates.stream_count,
-                kernels_cuda::elemwise::hc::Gate {
+                crate::kernels_cuda::elemwise::hc::Gate {
                     scale: self.tensor(gates.scale),
                     base: self.tensor(gates.base),
                     gate_eps: gates.gate_eps,
@@ -414,9 +414,9 @@ impl Run<'_> {
         &mut self,
         norm: HcNormSpec,
         project: HcProjectSpec,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         if self.ctx().tuning().hc_tile() {
-            let landed = kernels_cuda::elemwise::hc_project::prenorm_project(
+            let landed = crate::kernels_cuda::elemwise::hc_project::prenorm_project(
                 self.ctx(),
                 self.tensor(norm.streams),
                 norm.eps,
@@ -428,13 +428,13 @@ impl Run<'_> {
                 return Ok(());
             }
         }
-        kernels_cuda::elemwise::hc::rmsnorm_f32(
+        crate::kernels_cuda::elemwise::hc::rmsnorm_f32(
             self.ctx(),
             self.tensor(norm.streams),
             norm.eps,
             &mut self.tensor(norm.y),
         )?;
-        kernels_cuda::elemwise::hc_project::project(
+        crate::kernels_cuda::elemwise::hc_project::project(
             self.ctx(),
             self.tensor(project.normed),
             self.tensor(project.weight),
@@ -451,7 +451,7 @@ impl Run<'_> {
         absorb_q: &Attn,
         prefill: &Attn,
         absorb_out: &Attn,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         #[cfg(feature = "cuda")]
         if let (
             Attn::MlaAbsorbQ {
@@ -476,7 +476,7 @@ impl Run<'_> {
             Attn::MlaAbsorbOut { o, .. },
         ) = (absorb_q, prefill, absorb_out)
         {
-            use kernels_cuda::attn::mla::{
+            use crate::kernels_cuda::attn::mla::{
                 self,
                 expand::{ExpandedQ, Heads},
             };
@@ -539,7 +539,7 @@ impl Run<'_> {
         merge: MergeLseSpec,
         sinked: &Attn,
         rotate: Option<&Elemwise>,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let turned = self.pool_attention_core(window, pool, merge, sinked, rotate)?;
         if let Some(rotate) = rotate
             && !turned
@@ -559,7 +559,7 @@ impl Run<'_> {
         merge: MergeLseSpec,
         sinked: &Attn,
         rotate: Option<&Elemwise>,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         const OP: &str = "fused.pool_attention";
         let Attn::Sink {
             sink,
@@ -568,7 +568,7 @@ impl Run<'_> {
             ..
         } = sinked
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: OP });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: OP });
         };
         // The output's tail turned back with the output where the turn is
         // DeepSeek-V4's (interleaved, inverse, at the pool's positions).
@@ -601,10 +601,10 @@ impl Run<'_> {
                     ..
                 },
             ) if q == o_out && at == positions && d == head_dim => {
-                Some(kernels_cuda::attn::compressed::decode::Turn {
+                Some(crate::kernels_cuda::attn::compressed::decode::Turn {
                     dim: *rotary_dim,
                     theta: *theta,
-                    yarn: yarn.map(|y| kernels_cuda::elemwise::rope::Yarn {
+                    yarn: yarn.map(|y| crate::kernels_cuda::elemwise::rope::Yarn {
                         factor: y.factor,
                         beta_fast: y.beta_fast,
                         beta_slow: y.beta_slow,
@@ -676,7 +676,7 @@ impl Run<'_> {
             },
         ) = (window, pool)
         {
-            use kernels_cuda::attn::compressed::prefill::{self, Pooled};
+            use crate::kernels_cuda::attn::compressed::prefill::{self, Pooled};
             let from = self.ctx().tuning().compressed_prefill_from();
             let mut out = self.tensor(*o_out);
             // Its request ids index the whole fire's page tables too.
@@ -735,7 +735,7 @@ impl Run<'_> {
         let lse1_t = self.tensor(merge.lse1);
         let heads = lse1_t.width;
         let head_dim = o1_t.width / heads;
-        kernels_cuda::attn::merge::merge_lse(
+        crate::kernels_cuda::attn::merge::merge_lse(
             self.ctx(),
             o1_t,
             lse1_t,
@@ -758,7 +758,7 @@ impl Run<'_> {
         merge: MergeLseSpec,
         sink: poem_ir::ValueId,
         o_out: poem_ir::ValueId,
-    ) -> Result<bool, kernels_cuda::Error> {
+    ) -> Result<bool, crate::kernels_cuda::Error> {
         let poem_ir::Attn::PoolLse {
             q,
             positions,
@@ -780,7 +780,7 @@ impl Run<'_> {
             (None, None) => None,
             _ => return Ok(false),
         };
-        kernels_cuda::attn::compressed::pool_lse::pool_merge_sink(
+        crate::kernels_cuda::attn::compressed::pool_lse::pool_merge_sink(
             self.ctx(),
             self.tensor(*q),
             self.tensor(*positions),
@@ -804,8 +804,8 @@ impl Run<'_> {
         from > 0
             && rows >= from
             && matches!(*window, poem_ir::Attn::Paged { cache, mask: None, selection: None, bias: None, lse: Some(_), .. }
-                if matches!(kernels_cuda::attn::compressed::decode::rows_of(&self.pool(cache)),
-                    Some(kernels_cuda::attn::compressed::decode::Rows::Mx8)))
+                if matches!(crate::kernels_cuda::attn::compressed::decode::rows_of(&self.pool(cache)),
+                    Some(crate::kernels_cuda::attn::compressed::decode::Rows::Mx8)))
     }
 
     /// Whether `window`'s cache holds DeepSeek's quantized rows.
@@ -818,7 +818,7 @@ impl Run<'_> {
                 bias: None,
                 lse: Some(_),
                 ..
-            } => kernels_cuda::attn::compressed::decode::ds_rows(&self.pool(cache)),
+            } => crate::kernels_cuda::attn::compressed::decode::ds_rows(&self.pool(cache)),
             _ => false,
         }
     }
@@ -840,9 +840,9 @@ impl Run<'_> {
         pool: Option<&poem_ir::Attn>,
         sink: poem_ir::ValueId,
         o_out: poem_ir::ValueId,
-        turn: Option<kernels_cuda::attn::compressed::decode::Turn>,
-    ) -> Option<Result<(), kernels_cuda::Error>> {
-        use kernels_cuda::attn::compressed::decode;
+        turn: Option<crate::kernels_cuda::attn::compressed::decode::Turn>,
+    ) -> Option<Result<(), crate::kernels_cuda::Error>> {
+        use crate::kernels_cuda::attn::compressed::decode;
         let poem_ir::Attn::Paged {
             q,
             cache,
@@ -945,8 +945,8 @@ impl Run<'_> {
         window: &poem_ir::Attn,
         sink: poem_ir::ValueId,
         o_out: poem_ir::ValueId,
-    ) -> Option<Result<(), kernels_cuda::Error>> {
-        use kernels_cuda::attn::compressed::prefill;
+    ) -> Option<Result<(), crate::kernels_cuda::Error>> {
+        use crate::kernels_cuda::attn::compressed::prefill;
         let poem_ir::Attn::Paged {
             q,
             cache,
@@ -999,7 +999,7 @@ impl Run<'_> {
         attn: &Attn,
         sink: ValueId,
         o_out: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "fused.lse_sink";
         // DeepSeek-V4's window and sinks (its layers without a pool, its
         // draft head): the one launch at a decode's rows; over fp8 rows that
@@ -1051,7 +1051,7 @@ impl Run<'_> {
                 rel: None,
             } => {
                 if self.is_decode_plan(plan) {
-                    kernels_cuda::attn::decode_lse_sink(
+                    crate::kernels_cuda::attn::decode_lse_sink(
                         self.ctx(),
                         self.ragged_q(q),
                         self.decode_plan(plan),
@@ -1065,7 +1065,7 @@ impl Run<'_> {
                         self.applied_masks(mask),
                     )
                 } else {
-                    kernels_cuda::attn::prefill_lse_sink(
+                    crate::kernels_cuda::attn::prefill_lse_sink(
                         self.ctx(),
                         self.ragged_q(q),
                         self.prefill_plan(plan),
@@ -1081,7 +1081,7 @@ impl Run<'_> {
                     )
                 }
             }
-            _ => Err(kernels_cuda::Error::Unsupported { op: OP }),
+            _ => Err(crate::kernels_cuda::Error::Unsupported { op: OP }),
         }
     }
 
@@ -1097,9 +1097,9 @@ impl Run<'_> {
         latent: ValueId,
         rotate: &Elemwise,
         append: &Attn,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "fused.pool_compress";
-        use kernels_cuda::elemwise::{norm_rope, rope};
+        use crate::kernels_cuda::elemwise::{norm_rope, rope};
         // The state written in the same launch where every request holds
         // one row of this fire (its boundary gathers only its own row of
         // it); else written first, as the trace had it.
@@ -1118,7 +1118,7 @@ impl Run<'_> {
                 write_page,
                 write_offset,
                 ..
-            }) if one_a_request => Some(kernels_cuda::attn::compressed::pool::StateRows {
+            }) if one_a_request => Some(crate::kernels_cuda::attn::compressed::pool::StateRows {
                 kv: self.tensor(*kv),
                 score: self.tensor(*score),
                 write_page: self.tensor(*write_page),
@@ -1157,7 +1157,7 @@ impl Run<'_> {
             Attn::PoolKvAppend { pool: into, .. },
         ) = (gather, rotate, append)
         else {
-            return Err(kernels_cuda::Error::Unsupported { op: OP });
+            return Err(crate::kernels_cuda::Error::Unsupported { op: OP });
         };
         let yarn = yarn.map(|y| rope::Yarn {
             factor: y.factor,
@@ -1169,7 +1169,7 @@ impl Run<'_> {
         let state = self.pool(*pages);
         let out = self.pool(*into);
         let gather_ape = ape.map_or(slabs.ape, |id| self.tensor(id));
-        let landed = kernels_cuda::attn::compressed::pool::compress(
+        let landed = crate::kernels_cuda::attn::compressed::pool::compress(
             self.ctx(),
             self.tensor(*boundary_pos),
             self.tensor(*boundary_req),
@@ -1221,7 +1221,7 @@ impl Run<'_> {
         &mut self,
         rotate: &Elemwise,
         rank: &Attn,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         if let (
             Elemwise::Rope {
                 q,
@@ -1253,18 +1253,18 @@ impl Run<'_> {
         ) = (rotate, rank)
             && head_dim == rank_dim
         {
-            let turn = kernels_cuda::attn::index::QueryTurn {
+            let turn = crate::kernels_cuda::attn::index::QueryTurn {
                 positions: self.tensor(*positions),
                 dim: *rotary_dim,
                 theta: *theta,
-                yarn: yarn.map(|y| kernels_cuda::elemwise::rope::Yarn {
+                yarn: yarn.map(|y| crate::kernels_cuda::elemwise::rope::Yarn {
                     factor: y.factor,
                     beta_fast: y.beta_fast,
                     beta_slow: y.beta_slow,
                     original_max_position: y.original_max_position,
                 }),
             };
-            let landed = kernels_cuda::attn::index::topk_turned(
+            let landed = crate::kernels_cuda::attn::index::topk_turned(
                 self.ctx(),
                 self.ragged_lanes(*q),
                 weights.map(|w| self.tensor(w)),
@@ -1291,8 +1291,8 @@ impl Run<'_> {
         &mut self,
         q: NormRopeTailSpec,
         kv: NormRopeLastAppendSpec,
-    ) -> Result<(), kernels_cuda::Error> {
-        use kernels_cuda::elemwise::{norm_rope, rope};
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        use crate::kernels_cuda::elemwise::{norm_rope, rope};
         let alike = q.weight.is_none()
             && q.positions == kv.positions
             && q.rotary_dim == kv.rotary_dim
@@ -1304,7 +1304,7 @@ impl Run<'_> {
             && q.yarn == kv.yarn;
         if alike {
             let pool = self.pool(kv.cache);
-            let fp8 = kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
+            let fp8 = crate::kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
             let yarn = q.yarn.map(|y| rope::Yarn {
                 factor: y.factor,
                 beta_fast: y.beta_fast,
@@ -1340,9 +1340,9 @@ impl Run<'_> {
                 if fp8 {
                     return Ok(());
                 }
-                if kernels_cuda::attn::compressed::decode::ds_rows(&pool) {
+                if crate::kernels_cuda::attn::compressed::decode::ds_rows(&pool) {
                     // V4.1's rows: the write quantizes them apart.
-                    return kernels_cuda::attn::compressed::kv_fp8::append(
+                    return crate::kernels_cuda::attn::compressed::kv_fp8::append(
                         self.ctx(),
                         self.ragged_lanes(kv.y).data,
                         &pool,
@@ -1350,7 +1350,7 @@ impl Run<'_> {
                         self.tensor(kv.write_offset),
                     );
                 }
-                return kernels_cuda::attn::kv_append_shared(
+                return crate::kernels_cuda::attn::kv_append_shared(
                     self.ctx(),
                     self.ragged_lanes(kv.y),
                     &pool,
@@ -1386,8 +1386,8 @@ impl Run<'_> {
     pub(super) fn norm_rope_last_append(
         &mut self,
         spec: NormRopeLastAppendSpec,
-    ) -> Result<(), kernels_cuda::Error> {
-        use kernels_cuda::elemwise::{norm_rope, rope};
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        use crate::kernels_cuda::elemwise::{norm_rope, rope};
         let pool = self.pool(spec.cache);
         let yarn = spec.yarn.map(|y| rope::Yarn {
             factor: y.factor,
@@ -1395,7 +1395,7 @@ impl Run<'_> {
             beta_slow: y.beta_slow,
             original_max_position: y.original_max_position,
         });
-        let fp8 = kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
+        let fp8 = crate::kernels_cuda::attn::compressed::decode::fp8_ds(&pool);
         let landed = norm_rope::norm_rope_last_append(
             self.ctx(),
             self.tensor(spec.x),
@@ -1432,8 +1432,8 @@ impl Run<'_> {
             yarn,
             &mut self.tensor(spec.y),
         )?;
-        if kernels_cuda::attn::compressed::decode::ds_rows(&pool) {
-            kernels_cuda::attn::compressed::kv_fp8::append(
+        if crate::kernels_cuda::attn::compressed::decode::ds_rows(&pool) {
+            crate::kernels_cuda::attn::compressed::kv_fp8::append(
                 self.ctx(),
                 self.ragged_lanes(spec.y).data,
                 &pool,
@@ -1441,7 +1441,7 @@ impl Run<'_> {
                 self.tensor(spec.write_offset),
             )
         } else {
-            kernels_cuda::attn::kv_append_shared(
+            crate::kernels_cuda::attn::kv_append_shared(
                 self.ctx(),
                 self.ragged_lanes(spec.y),
                 &pool,
@@ -1454,8 +1454,8 @@ impl Run<'_> {
 
 /// A read of DeepSeek's fp8 rows nothing here takes: refused, as no other
 /// reader knows the plane.
-fn fp8_unread(op: &'static str) -> kernels_cuda::Error {
-    kernels_cuda::Error::Backend {
+fn fp8_unread(op: &'static str) -> crate::kernels_cuda::Error {
+    crate::kernels_cuda::Error::Backend {
         op,
         detail: "the cache holds DeepSeek's fp8 rows and only `attn::compressed::decode::decode` reads them; \
                  it does not take this shape or this region's gathered seats"

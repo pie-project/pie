@@ -107,7 +107,7 @@ pub(crate) fn order_fp8_spans(
         return Ok(());
     };
     // SAFETY: `stream` is the caller's live stream.
-    let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
     // A run of whole strips: as many as the staging span holds of the
     // widest K, at least one.
     let strip = 16 * widest_k;
@@ -123,7 +123,7 @@ pub(crate) fn order_fp8_spans(
             let at = codes + first * k;
             let bytes = usize::try_from(take * k).unwrap_or(usize::MAX);
             crate::device::copy_any(stream, input, at, bytes)?;
-            kernels_cuda::linear::act_quant::e4m3fn_shuffle(
+            crate::kernels_cuda::linear::act_quant::e4m3fn_shuffle(
                 &ctx,
                 "linear.matmul",
                 input,
@@ -201,7 +201,7 @@ pub(super) fn group_row_factors(
             .collect();
         crate::device::copy_any(stream, t.ptr, folded.as_ptr() as u64, folded.len() * 4)?;
         crate::device::ctx::sync(stream)?;
-        table[at] = Some(WeightRow::Dense(kernels_cuda::Tensor::new(
+        table[at] = Some(WeightRow::Dense(crate::kernels_cuda::Tensor::new(
             t.ptr,
             u32::try_from(groups.len()).unwrap_or(u32::MAX),
             t.width,
@@ -330,7 +330,7 @@ pub(super) fn order_fp8b_planes(
             factors.len() * 4,
         )?;
         crate::device::ctx::sync(stream)?;
-        table[exps] = Some(WeightRow::Dense(kernels_cuda::Tensor::new(
+        table[exps] = Some(WeightRow::Dense(crate::kernels_cuda::Tensor::new(
             buffer.ptr(),
             t.rows,
             t.width,
@@ -340,13 +340,13 @@ pub(super) fn order_fp8b_planes(
     }
     let planes: Vec<usize> = found.iter().map(|&(at, _, _)| at).collect();
     // SAFETY: `stream` is the load's stream, live for the load.
-    let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
     let staging = Buffer::zeroed(usize::try_from(widest).unwrap_or(usize::MAX))?;
     let nans = Buffer::zeroed(4)?;
     for &at in &planes {
         let (rows, k) = (trace.params[at].shape[0], trace.params[at].shape[1]);
         let plane = address(tier, store, places[at].offset, at)?;
-        kernels_cuda::linear::act_quant::e4m3fn_shuffle(
+        crate::kernels_cuda::linear::act_quant::e4m3fn_shuffle(
             &ctx,
             "linear.matmul",
             plane,
@@ -436,7 +436,7 @@ pub(super) fn order_mxfp4_banks(
         return Ok(());
     };
     // SAFETY: `stream` is the load's stream, live for the load.
-    let ctx = unsafe { kernels_cuda::Ctx::on(stream.cast()) };
+    let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
     // An expert's codes (half a byte an element) then exponents (one a 32).
     let per_expert = widest / 2 + widest / 32;
     let run = (STAGED / per_expert).max(1);
@@ -480,7 +480,7 @@ pub(super) fn order_mxfp4_banks(
             } else {
                 (c, e)
             };
-            kernels_cuda::linear::moe::mxfp4_lanes(
+            crate::kernels_cuda::linear::moe::mxfp4_lanes(
                 &ctx,
                 "linear.moe_select",
                 src_c,

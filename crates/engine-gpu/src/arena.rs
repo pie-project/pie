@@ -17,7 +17,7 @@
 //! capturing lane in lane order and one page row for each of those whose
 //! program reads pages ([`CaptureRows`]).
 
-use kernels_slang::Tensor;
+use crate::kernels_slang::Tensor;
 use poem_compiler::{ArenaMap, Budgets, CompiledModel, FireRows, Placement};
 use poem_exec::store::arena::rect;
 use poem_ir::{Dim, Dtype, Trace, Ty, ValueId};

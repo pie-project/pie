@@ -1,4 +1,4 @@
-use kernels_metal::linear;
+use crate::kernels_metal::linear;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Linear, Operands, ValueId};
 
@@ -22,7 +22,7 @@ impl Run<'_> {
         packed: ValueId,
         h: ValueId,
         y: ValueId,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         // The shared expert rides along on the routed register tiles: its rows
         // are tile 0 of their down, which the gated add reads.
         if self.tiles_shared(y) {
@@ -106,7 +106,7 @@ impl Run<'_> {
     /// alone: `h` lands as the matmul and the swiglu land it, and the packed
     /// plane between them is left unwritten (nothing past the MLP reads it).
     /// False where they run as their own launches.
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_metal::Error> {
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::kernels_metal::Error> {
         match op {
             // The register chain's gate-up landed its SwiGLU already.
             poem_ir::GluMatch {
@@ -318,7 +318,7 @@ impl Run<'_> {
                 *up_cap,
                 self.tensor(*y)?,
             ),
-            poem_ir::GluMatch { .. } => Err(kernels_metal::Error::Unsupported { op: "linear.glu" }),
+            poem_ir::GluMatch { .. } => Err(crate::kernels_metal::Error::Unsupported { op: "linear.glu" }),
         }
     }
 
@@ -328,7 +328,7 @@ impl Run<'_> {
         gate_up: poem_ir::ValueId,
         intermediate: u32,
         h: poem_ir::ValueId,
-    ) -> Result<bool, kernels_metal::Error> {
+    ) -> Result<bool, crate::kernels_metal::Error> {
         let Some(bank) = self.banked(gate_up)? else {
             return Ok(false);
         };
@@ -388,7 +388,7 @@ impl Run<'_> {
         plan: &crate::ane::Columns,
         act: poem_ir::ValueId,
         y: poem_ir::ValueId,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         let x = self.tensor(act)?;
         let out = self.tensor(y)?;
         ane.before_columns(self.ctx(), plan, x)?;
@@ -423,9 +423,9 @@ impl Run<'_> {
         packed: poem_ir::ValueId,
         h: poem_ir::ValueId,
         y: poem_ir::ValueId,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         let (Some(gate_up), Some(down)) = (self.banked(gate_up)?, self.banked(down)?) else {
-            return Err(kernels_metal::Error::Unsupported {
+            return Err(crate::kernels_metal::Error::Unsupported {
                 op: "fused.matmul_swiglu_matmul",
             });
         };
@@ -476,22 +476,22 @@ impl Run<'_> {
         packed: poem_ir::ValueId,
         h: poem_ir::ValueId,
         y: poem_ir::ValueId,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         let keep = plan.split.keep;
-        let x = kernels_metal::Tensor {
+        let x = crate::kernels_metal::Tensor {
             rows: plan.rows,
             ..self.tensor(act)?
         };
-        let out = kernels_metal::Tensor {
+        let out = crate::kernels_metal::Tensor {
             rows: plan.rows,
             ..self.tensor(y)?
         };
-        let gate = kernels_metal::Tensor {
+        let gate = crate::kernels_metal::Tensor {
             width: keep,
             rows: plan.rows,
             ..self.tensor(packed)?
         };
-        let h_gpu = kernels_metal::Tensor {
+        let h_gpu = crate::kernels_metal::Tensor {
             width: keep,
             rows: plan.rows,
             ..self.tensor(h)?
@@ -556,7 +556,7 @@ impl Run<'_> {
         act: poem_ir::ValueId,
         w: poem_ir::ValueId,
         y: poem_ir::ValueId,
-    ) -> Result<bool, kernels_metal::Error> {
+    ) -> Result<bool, crate::kernels_metal::Error> {
         use linear::qmm::sg::{Segment, register_split};
         use poem_ir::Operation;
         let Some((nodes, one_pass)) = self.region_nodes() else {
@@ -711,7 +711,7 @@ impl Run<'_> {
         // wave rather than trail the wide ones'.
         segments.sort_by_key(|s| s.y.width);
         // Every output its own bytes, apart from each other and the activation.
-        let span = |t: kernels_metal::Tensor| {
+        let span = |t: crate::kernels_metal::Tensor| {
             self.address(t.buf)
                 .map(|(slab, at)| (slab, at, at + u64::from(t.rows) * u64::from(t.width) * 2))
         };
@@ -789,7 +789,7 @@ impl Run<'_> {
         Ok(true)
     }
 
-    fn linear(&mut self, op: &Linear) -> Result<(), kernels_metal::Error> {
+    fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_metal::Error> {
         // The register expert tiles' grouping landed the riding shared
         // expert's gate.
         if let Linear::Matmul { y, .. } = op
@@ -812,7 +812,7 @@ impl Run<'_> {
                     && let Some(m) = (1..=8u32)
                         .find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == 2 * m || w_t.rows == m)
                 {
-                    kernels_metal::elemwise::hc::project(self.ctx(), act_t, w_t, m, y_t)
+                    crate::kernels_metal::elemwise::hc::project(self.ctx(), act_t, w_t, m, y_t)
                 } else {
                     linear::lane_gemm::act_x_wt(self.ctx(), "linear.matmul", act_t, w_t, y_t)
                 }
@@ -923,9 +923,9 @@ impl Run<'_> {
                 weights: None,
                 shared: Some(_),
                 ..
-            } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -1072,7 +1072,7 @@ impl Run<'_> {
                 self.tensor(*weights)?,
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::GroupRoutes { groups, routes } => {
                 linear::moe::group_routes(self.ctx(), *groups, self.tensor(*routes)?)
             }
@@ -1216,7 +1216,7 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::LoraCorrect {
                 x,
                 bank_a,
@@ -1264,7 +1264,7 @@ impl Run<'_> {
                 ),
             },
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
         }
     }
 }

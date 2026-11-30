@@ -1,5 +1,5 @@
 use crate::run::{Run, one_token};
-use kernels_cuda::RaggedTensor;
+use crate::kernels_cuda::RaggedTensor;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::Ssm;
 use poem_ir::ValueId;
@@ -11,7 +11,7 @@ impl DispatchSsm for Run<'_> {
 }
 
 impl Run<'_> {
-    fn ssm(&mut self, op: &Ssm) -> Result<(), kernels_cuda::Error> {
+    fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Ssm::CausalConv1d {
                 x,
@@ -34,7 +34,7 @@ impl Run<'_> {
                             *y,
                         );
                     }
-                    return kernels_cuda::ssm::causal_conv1d(
+                    return crate::kernels_cuda::ssm::causal_conv1d(
                         self.ctx(),
                         self.tensor(*x),
                         self.tensor(*weight),
@@ -59,7 +59,7 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::causal_conv1d_chunked(
+                crate::kernels_cuda::ssm::causal_conv1d_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
@@ -70,7 +70,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
-                kernels_cuda::ssm::causal_conv1d_chunked(
+                crate::kernels_cuda::ssm::causal_conv1d_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
@@ -89,7 +89,7 @@ impl Run<'_> {
                 y,
             } => {
                 if self.is_step_window() {
-                    return kernels_cuda::ssm::short_conv(
+                    return crate::kernels_cuda::ssm::short_conv(
                         self.ctx(),
                         self.tensor(*x),
                         self.tensor(*weight),
@@ -100,7 +100,7 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.short_conv", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::short_conv_chunked(
+                crate::kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
@@ -109,7 +109,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
-                kernels_cuda::ssm::short_conv_chunked(
+                crate::kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
                     self.tensor(*weight),
@@ -135,7 +135,7 @@ impl Run<'_> {
                             .rs_step_gates(*gates)
                             .then(|| self.gdn_gated(*gates))
                             .flatten()
-                            .ok_or_else(|| kernels_cuda::Error::Backend {
+                            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                                 op: "ssm.gated_delta",
                                 detail: format!(
                                     "a buffering fire's decode step whose gates (value {}) no \
@@ -147,7 +147,7 @@ impl Run<'_> {
                             *qkv, *gates, gated, *state, *k_heads, *v_heads, *k_dim, *v_dim, *y,
                         );
                     }
-                    return kernels_cuda::ssm::gated_delta(
+                    return crate::kernels_cuda::ssm::gated_delta(
                         self.ctx(),
                         self.tensor(*qkv),
                         self.tensor(*z),
@@ -178,7 +178,7 @@ impl Run<'_> {
                     self.rs_move("ssm.gated_delta", ba, self.tensor(ba))?;
                 }
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::gated_delta_chunked(
+                crate::kernels_cuda::ssm::gated_delta_chunked(
                     self.ctx(),
                     self.ragged_lanes(*qkv),
                     self.tensor(*z),
@@ -191,7 +191,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )?;
                 if let Some(tail) = tail {
-                    kernels_cuda::ssm::gated_delta_chunked(
+                    crate::kernels_cuda::ssm::gated_delta_chunked(
                         self.ctx(),
                         self.ragged_lanes(*qkv),
                         self.tensor(*z),
@@ -243,7 +243,7 @@ impl Run<'_> {
                             *y,
                         );
                     }
-                    return kernels_cuda::ssm::kda(
+                    return crate::kernels_cuda::ssm::kda(
                         self.ctx(),
                         self.tensor(*mixed),
                         self.tensor(*f),
@@ -277,7 +277,7 @@ impl Run<'_> {
                 self.rs_move("ssm.kda", *f, self.tensor(*f))?;
                 self.rs_move("ssm.kda", *b, self.tensor(*b))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                kernels_cuda::ssm::kda_chunked(
+                crate::kernels_cuda::ssm::kda_chunked(
                     self.ctx(),
                     self.ragged_lanes(*mixed),
                     self.tensor(*f),
@@ -292,7 +292,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )?;
                 if let Some(tail) = tail {
-                    kernels_cuda::ssm::kda_chunked(
+                    crate::kernels_cuda::ssm::kda_chunked(
                         self.ctx(),
                         self.ragged_lanes(*mixed),
                         self.tensor(*f),
@@ -334,7 +334,7 @@ impl Run<'_> {
                 y,
             } => {
                 let chunked = !self.is_step_window();
-                let m = kernels_cuda::ssm::Mamba2 {
+                let m = crate::kernels_cuda::ssm::Mamba2 {
                     a_log: self.tensor(*a_log),
                     dt_bias: self.tensor(*dt_bias),
                     d: self.tensor(*d),
@@ -362,7 +362,7 @@ impl Run<'_> {
                 let dt_id = *dt;
                 let (dt, z) = (self.tensor(*dt), self.tensor(*z));
                 if !chunked {
-                    return kernels_cuda::ssm::mamba2(
+                    return crate::kernels_cuda::ssm::mamba2(
                         self.ctx(),
                         self.tensor(*xbc),
                         dt,
@@ -373,7 +373,7 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     );
                 }
-                kernels_cuda::ssm::mamba2_chunked(
+                crate::kernels_cuda::ssm::mamba2_chunked(
                     self.ctx(),
                     self.ragged_lanes(*xbc),
                     dt,
@@ -402,7 +402,7 @@ impl Run<'_> {
                 taps,
                 group,
                 y,
-            } => kernels_cuda::ssm::dyn_conv(
+            } => crate::kernels_cuda::ssm::dyn_conv(
                 self.ctx(),
                 self.ragged(*x),
                 self.tensor(*coeff),
@@ -423,14 +423,14 @@ impl Run<'_> {
         dt_bias: ValueId,
         a_log: ValueId,
         gates: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let step = self.rs_step_gates(gates);
         if self.rs_extended() && !step {
             const OP: &str = "ssm.gdn_gates";
             self.rs_begin();
             let ba_ext = self.rs_extend(OP, ba, true)?;
             let mut gates_ext = self.rs_out(OP, gates)?;
-            kernels_cuda::ssm::gdn_gates(
+            crate::kernels_cuda::ssm::gdn_gates(
                 self.rs_ext_ctx(OP)?,
                 ba_ext,
                 self.tensor(dt_bias),
@@ -442,7 +442,7 @@ impl Run<'_> {
         if !step {
             self.rs_move("ssm.gdn_gates", ba, self.tensor(ba))?;
         }
-        kernels_cuda::ssm::gdn_gates(
+        crate::kernels_cuda::ssm::gdn_gates(
             self.ctx(),
             self.tensor(ba),
             self.tensor(dt_bias),
@@ -465,11 +465,11 @@ impl Run<'_> {
         op: &'static str,
         ba: ValueId,
         y: ValueId,
-    ) -> Result<Vec<crate::store::rs::Plane>, kernels_cuda::Error> {
+    ) -> Result<Vec<crate::store::rs::Plane>, crate::kernels_cuda::Error> {
         let corrected = self
             .rs_planes()
             .and_then(|planes| planes.corrected(y))
-            .ok_or_else(|| kernels_cuda::Error::Backend {
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!(
                     "the recurrence landing value {} keeps no corrected rows in its buffer, so \
@@ -487,20 +487,20 @@ impl Run<'_> {
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_tail(
         &self,
-        qkv: kernels_cuda::Tensor,
-        gates_rows: kernels_cuda::Tensor,
+        qkv: crate::kernels_cuda::Tensor,
+        gates_rows: crate::kernels_cuda::Tensor,
         gates: ValueId,
         ext: bool,
         state: ValueId,
         (k_heads, v_heads, k_dim, v_dim): (u32, u32, u32, u32),
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.gated_delta_chunked";
         if self.rs_planes().is_none() {
             return Ok(());
         }
         let Some((ba, dt_bias, a_log)) = self.gdn_gated(gates) else {
-            return Err(kernels_cuda::Error::Backend {
+            return Err(crate::kernels_cuda::Error::Backend {
                 op: OP,
                 detail: "a buffering fire's chunked recurrence whose gates no gate prep forms"
                     .to_string(),
@@ -508,7 +508,7 @@ impl Run<'_> {
         };
         let pool = self.recurrent_absolute(state);
         let carry = self.rs_carry(OP, &self.gdn_planes(OP, ba, y)?, &pool)?;
-        kernels_cuda::ssm::gated_delta_tail(
+        crate::kernels_cuda::ssm::gated_delta_tail(
             self.ctx(),
             qkv,
             gates_rows,
@@ -531,7 +531,7 @@ impl Run<'_> {
     /// this fire's, so each layer's state is folded before any of the
     /// fire's steps reads it, by stream order alone. Each layer's state once,
     /// whichever of its decode ops names it.
-    pub(crate) fn fold_groups_ahead(&self) -> Result<(), kernels_cuda::Error> {
+    pub(crate) fn fold_groups_ahead(&self) -> Result<(), crate::kernels_cuda::Error> {
         use poem_ir::Operation;
         let mut folded: Vec<ValueId> = Vec::new();
         let mut first = |state: ValueId| {
@@ -563,7 +563,7 @@ impl Run<'_> {
                     ..
                 }) if first(*state) => {
                     let gated = self.gdn_gated(*gates).ok_or_else(|| {
-                        kernels_cuda::Error::Backend {
+                        crate::kernels_cuda::Error::Backend {
                             op: "ssm.gated_delta",
                             detail: format!(
                                 "a beam group's fold over a step whose gates (value {}) no gate \
@@ -595,7 +595,7 @@ impl Run<'_> {
                     const OP: &str = "ssm.kda";
                     let planes = self.rs_step_planes(OP, &[*f, *b], *mixed, Some(*y))?;
                     if let Some((carry, folds, groups)) = self.rs_group_folds(OP, &planes)? {
-                        kernels_cuda::ssm::kda_fold(
+                        crate::kernels_cuda::ssm::kda_fold(
                             self.ctx(),
                             &one_token(self.recurrent_absolute(*state)),
                             *heads,
@@ -624,7 +624,7 @@ impl Run<'_> {
                     ..
                 }) if first(*state) => {
                     const OP: &str = "ssm.mamba2";
-                    let m = kernels_cuda::ssm::Mamba2 {
+                    let m = crate::kernels_cuda::ssm::Mamba2 {
                         a_log: self.tensor(*a_log),
                         dt_bias: self.tensor(*dt_bias),
                         d: self.tensor(*d),
@@ -635,7 +635,7 @@ impl Run<'_> {
                     };
                     let planes = self.rs_step_planes(OP, &[*dt], *xbc, None)?;
                     if let Some((carry, folds, count)) = self.rs_group_folds(OP, &planes)? {
-                        kernels_cuda::ssm::mamba2_fold(
+                        crate::kernels_cuda::ssm::mamba2_fold(
                             self.ctx(),
                             &one_token(self.recurrent_absolute(*state)),
                             m,
@@ -658,13 +658,13 @@ impl Run<'_> {
         state: ValueId,
         conv_width: u32,
         dilation: u32,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.causal_conv1d";
         let Some((carry, folds, groups)) = self.rs_group_folds(OP, &[self.rs_plane(OP, x)?])?
         else {
             return Ok(());
         };
-        kernels_cuda::ssm::conv1d_fold(
+        crate::kernels_cuda::ssm::conv1d_fold(
             self.ctx(),
             &one_token(self.recurrent_absolute(state)),
             self.tensor(x).width,
@@ -684,13 +684,13 @@ impl Run<'_> {
         state: ValueId,
         (k_heads, v_heads, k_dim, v_dim): (u32, u32, u32, u32),
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.gated_delta";
         let Some((carry, folds, groups)) = self.rs_group_folds(OP, &self.gdn_planes(OP, ba, y)?)?
         else {
             return Ok(());
         };
-        kernels_cuda::ssm::gated_delta_fold(
+        crate::kernels_cuda::ssm::gated_delta_fold(
             self.ctx(),
             &one_token(self.recurrent_absolute(state)),
             k_heads,
@@ -707,7 +707,7 @@ impl Run<'_> {
 
     /// A decode conv of a buffering fire: each lane's own row reads its
     /// window from the committed cells and its last carried rows
-    /// ([`kernels_cuda::ssm::Carry`]), and lands in its buffer the channels
+    /// ([`crate::kernels_cuda::ssm::Carry`]), and lands in its buffer the channels
     /// its recurrence reads a buffered row by (a gated-delta or KDA layer's
     /// keys, a Mamba-2 layer's `x | B`); a lone conv's outputs nothing
     /// reads.
@@ -721,7 +721,7 @@ impl Run<'_> {
         conv_width: u32,
         dilation: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.causal_conv1d";
         let pool = self.recurrent_absolute(state);
         let x_plane = self.rs_plane(OP, x)?;
@@ -729,7 +729,7 @@ impl Run<'_> {
             Some((k_plane, k_off, k_len)) => (vec![x_plane, k_plane], Some((k_off, k_len))),
             None if self.rs_lone(x) => (vec![x_plane], None),
             None => {
-                return Err(kernels_cuda::Error::Backend {
+                return Err(crate::kernels_cuda::Error::Backend {
                     op: OP,
                     detail: format!(
                         "the decode conv landing value {} feeds a recurrence that keeps none \
@@ -740,7 +740,7 @@ impl Run<'_> {
             }
         };
         let carry = self.rs_carry(OP, &planes, &pool)?;
-        kernels_cuda::ssm::causal_conv1d_carried(
+        crate::kernels_cuda::ssm::causal_conv1d_carried(
             self.ctx(),
             self.tensor(x),
             self.tensor(weight),
@@ -769,13 +769,13 @@ impl Run<'_> {
         k_dim: u32,
         v_dim: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.gated_delta";
         let _ = (dt_bias, a_log);
         let pool = self.recurrent_absolute(state);
         let _ = qkv;
         let carry = self.rs_carry(OP, &self.gdn_planes(OP, ba, y)?, &pool)?;
-        kernels_cuda::ssm::gated_delta_carried(
+        crate::kernels_cuda::ssm::gated_delta_carried(
             self.ctx(),
             self.tensor(qkv),
             self.tensor(gates),
@@ -785,7 +785,7 @@ impl Run<'_> {
             k_dim,
             v_dim,
             &mut self.tensor(y),
-            kernels_cuda::ssm::GdnGated {
+            crate::kernels_cuda::ssm::GdnGated {
                 ba: self.tensor(ba),
                 dt_bias: self.tensor(dt_bias),
                 a_log: self.tensor(a_log),
@@ -804,8 +804,8 @@ impl Run<'_> {
         reads: &[ValueId],
         conv_y: ValueId,
         y: Option<ValueId>,
-    ) -> Result<Vec<crate::store::rs::Plane>, kernels_cuda::Error> {
-        let missing = |what: &str, id: ValueId| kernels_cuda::Error::Backend {
+    ) -> Result<Vec<crate::store::rs::Plane>, crate::kernels_cuda::Error> {
+        let missing = |what: &str, id: ValueId| crate::kernels_cuda::Error::Backend {
             op,
             detail: format!(
                 "value {} keeps no {what} in its buffer, so a buffered row's step cannot be \
@@ -848,12 +848,12 @@ impl Run<'_> {
         norm_eps: f32,
         gate_floor: f32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.kda";
         let pool = self.recurrent_absolute(state);
         let planes = self.rs_step_planes(OP, &[f, b], mixed, Some(y))?;
         let carry = self.rs_carry(OP, &planes, &pool)?;
-        kernels_cuda::ssm::kda_carried(
+        crate::kernels_cuda::ssm::kda_carried(
             self.ctx(),
             self.tensor(mixed),
             self.tensor(f),
@@ -877,14 +877,14 @@ impl Run<'_> {
     #[allow(clippy::too_many_arguments)]
     fn kda_tail(
         &self,
-        rows: [kernels_cuda::Tensor; 3],
+        rows: [crate::kernels_cuda::Tensor; 3],
         ext: bool,
         [mixed, f, b, y]: [ValueId; 4],
         dt_bias: ValueId,
         a_log: ValueId,
         state: ValueId,
         (heads, head_dim, norm_eps, gate_floor): (u32, u32, f32, f32),
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.kda_chunked";
         if self.rs_planes().is_none() {
             return Ok(());
@@ -896,7 +896,7 @@ impl Run<'_> {
             &pool,
         )?;
         let [mixed_rows, f_rows, b_rows] = rows;
-        kernels_cuda::ssm::kda_tail(
+        crate::kernels_cuda::ssm::kda_tail(
             self.ctx(),
             mixed_rows,
             f_rows,
@@ -923,16 +923,16 @@ impl Run<'_> {
         xbc: ValueId,
         dt: ValueId,
         z: ValueId,
-        m: kernels_cuda::ssm::Mamba2,
+        m: crate::kernels_cuda::ssm::Mamba2,
         state: ValueId,
         state_dim: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.mamba2";
         let pool = self.recurrent_absolute(state);
         let planes = self.rs_step_planes(OP, &[dt], xbc, None)?;
         let carry = self.rs_carry(OP, &planes, &pool)?;
-        kernels_cuda::ssm::mamba2_carried(
+        crate::kernels_cuda::ssm::mamba2_carried(
             self.ctx(),
             self.tensor(xbc),
             self.tensor(dt),
@@ -951,20 +951,20 @@ impl Run<'_> {
     /// with `ext` its extended run's).
     fn mamba2_tail(
         &self,
-        xbc_rows: kernels_cuda::Tensor,
+        xbc_rows: crate::kernels_cuda::Tensor,
         ext: bool,
         [xbc, dt]: [ValueId; 2],
-        m: kernels_cuda::ssm::Mamba2,
+        m: crate::kernels_cuda::ssm::Mamba2,
         state: ValueId,
         state_dim: u32,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "ssm.mamba2_chunked";
         if self.rs_planes().is_none() {
             return Ok(());
         }
         let pool = self.recurrent_absolute(state);
         let carry = self.rs_carry(OP, &self.rs_step_planes(OP, &[dt], xbc, None)?, &pool)?;
-        kernels_cuda::ssm::mamba2_tail(
+        crate::kernels_cuda::ssm::mamba2_tail(
             self.ctx(),
             xbc_rows,
             m,
@@ -992,7 +992,7 @@ impl Run<'_> {
         conv_width: u32,
         dilation: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         let bias = bias.map(|b| self.tensor(b));
         self.rs_begin();
         // A conv no recurrence reads is a layer of its own.
@@ -1004,7 +1004,7 @@ impl Run<'_> {
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
         let tail = self.recurrent_tail_absolute(state);
-        kernels_cuda::ssm::causal_conv1d_chunked(
+        crate::kernels_cuda::ssm::causal_conv1d_chunked(
             self.rs_ext_ctx(op)?,
             RaggedTensor {
                 data: x_ext,
@@ -1018,7 +1018,7 @@ impl Run<'_> {
             &mut y_ext,
         )?;
         if let Some(tail) = tail {
-            kernels_cuda::ssm::causal_conv1d_chunked(
+            crate::kernels_cuda::ssm::causal_conv1d_chunked(
                 self.rs_ext_ctx(op)?,
                 RaggedTensor {
                     data: x_ext,
@@ -1052,7 +1052,7 @@ impl Run<'_> {
         k_dim: u32,
         v_dim: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         self.rs_begin();
         let qkv_ext = self.rs_ext_of(op, qkv)?;
         let gates_ext = match self.rs_ext_of(op, gates) {
@@ -1060,7 +1060,7 @@ impl Run<'_> {
             Err(_) => {
                 let (ba, dt_bias, a_log) =
                     self.gdn_gated(gates)
-                        .ok_or_else(|| kernels_cuda::Error::Backend {
+                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                             op,
                             detail: format!(
                                 "value {} was not landed extended and has no gdn_gates prep",
@@ -1069,7 +1069,7 @@ impl Run<'_> {
                         })?;
                 let ba_ext = self.rs_extend(op, ba, true)?;
                 let mut out = self.rs_out(op, gates)?;
-                kernels_cuda::ssm::gdn_gates(
+                crate::kernels_cuda::ssm::gdn_gates(
                     self.rs_ext_ctx(op)?,
                     ba_ext,
                     self.tensor(dt_bias),
@@ -1083,7 +1083,7 @@ impl Run<'_> {
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
         let tail = self.recurrent_tail_absolute(state);
-        kernels_cuda::ssm::gated_delta_chunked(
+        crate::kernels_cuda::ssm::gated_delta_chunked(
             self.rs_ext_ctx(op)?,
             RaggedTensor {
                 data: qkv_ext,
@@ -1099,7 +1099,7 @@ impl Run<'_> {
             &mut y_ext,
         )?;
         if let Some(tail) = tail {
-            kernels_cuda::ssm::gated_delta_chunked(
+            crate::kernels_cuda::ssm::gated_delta_chunked(
                 self.rs_ext_ctx(op)?,
                 RaggedTensor {
                     data: qkv_ext,
@@ -1139,18 +1139,18 @@ impl Run<'_> {
         xbc: ValueId,
         dt: ValueId,
         z: ValueId,
-        m: kernels_cuda::ssm::Mamba2,
+        m: crate::kernels_cuda::ssm::Mamba2,
         state: ValueId,
         state_dim: u32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         self.rs_begin();
         let xbc_ext = self.rs_ext_of(op, xbc)?;
         let dt_ext = self.rs_extend(op, dt, true)?;
         let z_ext = self.rs_extend(op, z, false)?;
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
-        kernels_cuda::ssm::mamba2_chunked(
+        crate::kernels_cuda::ssm::mamba2_chunked(
             self.rs_ext_ctx(op)?,
             RaggedTensor {
                 data: xbc_ext,
@@ -1185,7 +1185,7 @@ impl Run<'_> {
         norm_eps: f32,
         gate_floor: f32,
         y: ValueId,
-    ) -> Result<(), kernels_cuda::Error> {
+    ) -> Result<(), crate::kernels_cuda::Error> {
         self.rs_begin();
         let mixed_ext = self.rs_ext_of(op, mixed)?;
         let f_ext = self.rs_extend(op, f, true)?;
@@ -1193,7 +1193,7 @@ impl Run<'_> {
         let csr = self.rs_ext_csr(op)?;
         let mut y_ext = self.rs_out(op, y)?;
         let tail = self.recurrent_tail_absolute(state);
-        kernels_cuda::ssm::kda_chunked(
+        crate::kernels_cuda::ssm::kda_chunked(
             self.rs_ext_ctx(op)?,
             RaggedTensor {
                 data: mixed_ext,
@@ -1211,7 +1211,7 @@ impl Run<'_> {
             &mut y_ext,
         )?;
         if let Some(tail) = tail {
-            kernels_cuda::ssm::kda_chunked(
+            crate::kernels_cuda::ssm::kda_chunked(
                 self.rs_ext_ctx(op)?,
                 RaggedTensor {
                     data: mixed_ext,
@@ -1248,8 +1248,8 @@ impl Run<'_> {
 /// of its body ([`Run::fold_groups_ahead`]), each kind once: a load makes
 /// their kernels before ready, since no arming fire carries a beam group's
 /// fold.
-pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<kernels_cuda::ssm::FoldKernel> {
-    use kernels_cuda::ssm::FoldKernel;
+pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ssm::FoldKernel> {
+    use crate::kernels_cuda::ssm::FoldKernel;
     use poem_ir::Operation;
     let mut folds = Vec::new();
     let mut add = |fold: FoldKernel| {

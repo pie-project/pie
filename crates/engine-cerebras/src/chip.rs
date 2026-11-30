@@ -1,7 +1,7 @@
 //! The chip's profile: the CS-3's calibration (`profiles/cs3.toml`), which a load's programs are
-//! priced under ([`kernels_cerebras::tuning`]).
+//! priced under ([`crate::kernels_cerebras::tuning`]).
 
-use kernels_cerebras::tuning::{self, Tuning, registry};
+use crate::kernels_cerebras::tuning::{self, Tuning, registry};
 use profile::Shelf;
 
 /// The CS-3's checked-in profile.

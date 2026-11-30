@@ -19,7 +19,7 @@ static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// caches share the same on-disk directory.
 pub fn install(root: Option<&Path>) {
     let _ = ROOT.set(root.map(Path::to_path_buf));
-    kernels_cuda::disk::install(root);
+    crate::kernels_cuda::disk::install(root);
 }
 
 /// Resolves a named subdirectory inside the installed cache root.

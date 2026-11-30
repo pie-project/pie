@@ -2,7 +2,7 @@
 //! the host knows (each group's working set's reserve and frozen slots, the
 //! slot its beams write, its lanes' staged tables), run on the device from
 //! the group's resident state and the parents its last epilogue wrote
-//! (`kernels_metal::runtime::beam`: `beam_step`, then `beam_copy_pages`),
+//! (`crate::kernels_metal::runtime::beam`: `beam_step`, then `beam_copy_pages`),
 //! in the fire's own command buffer ahead of its first append or read.
 //!
 //! The host stages each beam's page table as for any envelope lane; the
@@ -17,7 +17,7 @@
 use crate::error::{Fault, Result};
 use crate::inputs::{BeamAddresses, BeamRecords};
 use crate::program::BeamLayout;
-use kernels_metal::runtime::beam::{
+use crate::kernels_metal::runtime::beam::{
     self as kbeam, BeamListRun, BeamRsRun, BeamStepRun, PageCopyRun, RsCopyRun,
 };
 

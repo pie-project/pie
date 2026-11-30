@@ -3,7 +3,7 @@ use poem_ir::{Linear, Operands, ValueId};
 
 use crate::backend::{Backend, Tactics as _};
 use crate::run::Run;
-use kernels_slang::linear::moe::select;
+use crate::kernels_slang::linear::moe::select;
 
 impl<B: Backend> DispatchLinear for Run<'_, B> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
@@ -12,7 +12,7 @@ impl<B: Backend> DispatchLinear for Run<'_, B> {
 }
 
 impl<B: Backend> Run<'_, B> {
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), kernels_slang::Error> {
+    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::kernels_slang::Error> {
         match op {
             poem_ir::GluMatch {
                 packed: Some(packed),
@@ -23,7 +23,7 @@ impl<B: Backend> Run<'_, B> {
                 limit: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => kernels_slang::linear::glu::swiglu(
+            } => crate::kernels_slang::linear::glu::swiglu(
                 self.ctx,
                 self.tensor(*packed),
                 *intermediate,
@@ -38,7 +38,7 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => kernels_slang::linear::glu::swiglu_clamp(
+            } => crate::kernels_slang::linear::glu::swiglu_clamp(
                 self.ctx,
                 self.tensor(*packed),
                 *intermediate,
@@ -54,7 +54,7 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
                 ..
-            } => kernels_slang::linear::glu::swiglu_clamp_alpha(
+            } => crate::kernels_slang::linear::glu::swiglu_clamp_alpha(
                 self.ctx,
                 self.tensor(*packed),
                 *intermediate,
@@ -71,7 +71,7 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 act: poem_ir::GluAct::Swiglu,
                 ..
-            } => kernels_slang::linear::glu::swiglu_clamp_split(
+            } => crate::kernels_slang::linear::glu::swiglu_clamp_split(
                 self.ctx,
                 self.tensor(*gate),
                 self.tensor(*up),
@@ -87,7 +87,7 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 act: poem_ir::GluAct::SwigluAlpha { alpha, .. },
                 ..
-            } => kernels_slang::linear::glu::swiglu_clamp_alpha_split(
+            } => crate::kernels_slang::linear::glu::swiglu_clamp_alpha_split(
                 self.ctx,
                 self.tensor(*gate),
                 self.tensor(*up),
@@ -104,7 +104,7 @@ impl<B: Backend> Run<'_, B> {
                 limit: None,
                 act: poem_ir::GluAct::Situ { beta, up_cap, .. },
                 ..
-            } => kernels_slang::linear::glu::situ_split(
+            } => crate::kernels_slang::linear::glu::situ_split(
                 self.ctx,
                 self.tensor(*gate),
                 self.tensor(*up),
@@ -121,7 +121,7 @@ impl<B: Backend> Run<'_, B> {
                 limit: None,
                 act: poem_ir::GluAct::GegluTanh,
                 ..
-            } => kernels_slang::linear::glu::geglu_tanh(
+            } => crate::kernels_slang::linear::glu::geglu_tanh(
                 self.ctx,
                 self.tensor(*gate),
                 self.tensor(*up),
@@ -136,7 +136,7 @@ impl<B: Backend> Run<'_, B> {
                 limit: None,
                 act: poem_ir::GluAct::GegluTanh,
                 ..
-            } => kernels_slang::linear::glu::geglu_tanh_packed(
+            } => crate::kernels_slang::linear::glu::geglu_tanh_packed(
                 self.ctx,
                 self.tensor(*packed),
                 *intermediate,
@@ -151,7 +151,7 @@ impl<B: Backend> Run<'_, B> {
                 limit: None,
                 act: poem_ir::GluAct::Situ { beta, up_cap, .. },
                 ..
-            } => kernels_slang::linear::glu::situ(
+            } => crate::kernels_slang::linear::glu::situ(
                 self.ctx,
                 self.tensor(*packed),
                 *intermediate,
@@ -160,7 +160,7 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*y),
             ),
             poem_ir::GluMatch { .. } => {
-                Err(kernels_slang::Error::Unsupported { op: "linear.glu" })
+                Err(crate::kernels_slang::Error::Unsupported { op: "linear.glu" })
             }
         }
     }
@@ -170,13 +170,13 @@ impl<B: Backend> Run<'_, B> {
     /// their columns of `y` side by side.
     fn logits_by_pieces(
         &self,
-        act: kernels_slang::Tensor,
-        pieces: &[(u32, kernels_slang::Bank)],
-        y: kernels_slang::Tensor,
+        act: crate::kernels_slang::Tensor,
+        pieces: &[(u32, crate::kernels_slang::Bank)],
+        y: crate::kernels_slang::Tensor,
         capacity: u32,
-    ) -> Result<(), kernels_slang::Error> {
+    ) -> Result<(), crate::kernels_slang::Error> {
         const OP: &str = "linear.matmul";
-        let backend = |detail: String| kernels_slang::Error::Backend { op: OP, detail };
+        let backend = |detail: String| crate::kernels_slang::Error::Backend { op: OP, detail };
         let room = self.logits_scratch().ok_or_else(|| {
             backend("its bank outgrows one binding, and the load reserved no logits room".into())
         })?;
@@ -189,7 +189,7 @@ impl<B: Backend> Run<'_, B> {
                 continue;
             }
             let bytes = u64::from(capacity) * u64::from(width) * y.dtype.bytes_ceil();
-            let run = kernels_slang::Tensor::new(
+            let run = crate::kernels_slang::Tensor::new(
                 self.handles()
                     .cut(room.buf, skip, bytes)
                     .map_err(|fault| backend(fault.to_string()))?,
@@ -199,13 +199,13 @@ impl<B: Backend> Run<'_, B> {
             );
             skip += bytes.next_multiple_of(256);
             let ladder = self.qmm_ladder(act, run, bank, capacity);
-            kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, run, capacity)?;
+            crate::kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, run, capacity)?;
             runs.push(run);
         }
-        kernels_slang::gather::rows::concat_cols(self.ctx, &runs, y)
+        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &runs, y)
     }
 
-    fn linear(&mut self, op: &Linear) -> Result<(), kernels_slang::Error> {
+    fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_slang::Error> {
         match op {
             Linear::Matmul {
                 act,
@@ -220,9 +220,9 @@ impl<B: Backend> Run<'_, B> {
                     && y_t.dtype == poem_ir::Dtype::F32
                     && let Some(m) = (1..=8u32).find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == m)
                 {
-                    kernels_slang::elemwise::hc_project::project(self.ctx, act_t, w_t, m, y_t)
+                    crate::kernels_slang::elemwise::hc_project::project(self.ctx, act_t, w_t, m, y_t)
                 } else {
-                    kernels_slang::linear::gemm::lane(
+                    crate::kernels_slang::linear::gemm::lane(
                         self.ctx,
                         "linear.matmul",
                         act_t,
@@ -243,11 +243,11 @@ impl<B: Backend> Run<'_, B> {
                     let capacity = self.capacity(*act).min(self.capacity(*y));
                     let (act, y) = (self.tensor(*act), self.tensor(*y));
                     let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    kernels_slang::linear::qmm::matmul(self.ctx, &ladder, act, bank, y, capacity)
+                    crate::kernels_slang::linear::qmm::matmul(self.ctx, &ladder, act, bank, y, capacity)
                 }
 
                 None => match self.maybe_stored(*w) {
-                    Some(block) => kernels_slang::linear::kquant::matmul(
+                    Some(block) => crate::kernels_slang::linear::kquant::matmul(
                         self.ctx,
                         self.tuning().kquant(),
                         self.tensor(*act),
@@ -256,7 +256,7 @@ impl<B: Backend> Run<'_, B> {
                     ),
                     None => self.gemm(*act, *w, |tactic| {
                         let ([act, y], window) = self.windowed([*act, *y]);
-                        kernels_slang::linear::gemm::matmul(
+                        crate::kernels_slang::linear::gemm::matmul(
                             self.ctx,
                             tactic,
                             act,
@@ -283,11 +283,11 @@ impl<B: Backend> Run<'_, B> {
                         return self.logits_by_pieces(act, pieces, y, capacity);
                     }
                     let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, y, capacity)
+                    crate::kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, y, capacity)
                 }
 
                 None => match self.maybe_stored(*w) {
-                    Some(block) => kernels_slang::linear::kquant::lm_head(
+                    Some(block) => crate::kernels_slang::linear::kquant::lm_head(
                         self.ctx,
                         self.tuning().kquant(),
                         self.tensor(*act),
@@ -296,7 +296,7 @@ impl<B: Backend> Run<'_, B> {
                     ),
                     None => self.gemm(*act, *w, |tactic| {
                         let ([act, y], window) = self.windowed([*act, *y]);
-                        kernels_slang::linear::gemm::lm_head(
+                        crate::kernels_slang::linear::gemm::lm_head(
                             self.ctx,
                             tactic,
                             act,
@@ -332,9 +332,9 @@ impl<B: Backend> Run<'_, B> {
                 weights: None,
                 shared: Some(_),
                 ..
-            } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -344,7 +344,7 @@ impl<B: Backend> Run<'_, B> {
                 scale: None,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => kernels_slang::linear::moe::route::topk_softmax(
+            } => crate::kernels_slang::linear::moe::route::topk_softmax(
                 self.ctx,
                 self.tensor(*logits),
                 *experts,
@@ -361,7 +361,7 @@ impl<B: Backend> Run<'_, B> {
                 weights,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => kernels_slang::linear::moe::route::topk_softmax_scaled(
+            } => crate::kernels_slang::linear::moe::route::topk_softmax_scaled(
                 self.ctx,
                 self.tensor(*logits),
                 self.tensor(*scale),
@@ -387,7 +387,7 @@ impl<B: Backend> Run<'_, B> {
                     },
                 ..
             } => match bias {
-                Some(bias) => kernels_slang::linear::moe::route::topk_sigmoid_biased(
+                Some(bias) => crate::kernels_slang::linear::moe::route::topk_sigmoid_biased(
                     self.ctx,
                     self.tensor(*logits),
                     self.tensor(*bias),
@@ -398,7 +398,7 @@ impl<B: Backend> Run<'_, B> {
                     self.tensor(*routes),
                     self.tensor(*weights),
                 ),
-                None => kernels_slang::linear::moe::route::topk_sigmoid(
+                None => crate::kernels_slang::linear::moe::route::topk_sigmoid(
                     self.ctx,
                     self.tensor(*logits),
                     *experts,
@@ -418,7 +418,7 @@ impl<B: Backend> Run<'_, B> {
                 weights,
                 score: poem_ir::RouteScore::Predict,
                 ..
-            } => kernels_slang::linear::moe::route::predict_route(
+            } => crate::kernels_slang::linear::moe::route::predict_route(
                 self.ctx,
                 self.tensor(*logits),
                 self.tensor(*bias),
@@ -443,7 +443,7 @@ impl<B: Backend> Run<'_, B> {
                         ..
                     },
                 ..
-            } => kernels_slang::linear::moe::route::topk_sqrt_softplus(
+            } => crate::kernels_slang::linear::moe::route::topk_sqrt_softplus(
                 self.ctx,
                 self.tensor(*logits),
                 self.tensor(*bias),
@@ -471,7 +471,7 @@ impl<B: Backend> Run<'_, B> {
                         ..
                     },
                 ..
-            } => kernels_slang::linear::moe::route::hash_route(
+            } => crate::kernels_slang::linear::moe::route::hash_route(
                 self.ctx,
                 self.tensor(*ids),
                 self.tensor(*tid2eid),
@@ -484,9 +484,9 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*weights),
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::GroupRoutes { groups, routes } => {
-                kernels_slang::linear::moe::route::group_routes(
+                crate::kernels_slang::linear::moe::route::group_routes(
                     self.ctx,
                     *groups,
                     self.tensor(*routes),
@@ -499,14 +499,14 @@ impl<B: Backend> Run<'_, B> {
                 routes,
                 groups,
                 y,
-            } => kernels_slang::linear::moe::select::matmul_grouped(
+            } => crate::kernels_slang::linear::moe::select::matmul_grouped(
                 self.ctx,
                 self.tuning().routed_tier(self.tier()),
                 self.tensor(*x),
                 match self.banked(*w) {
-                    Some(bank) => kernels_slang::linear::moe::select::GroupedPlane::Bank(bank),
+                    Some(bank) => crate::kernels_slang::linear::moe::select::GroupedPlane::Bank(bank),
                     None => {
-                        kernels_slang::linear::moe::select::GroupedPlane::Dense(self.tensor(*w))
+                        crate::kernels_slang::linear::moe::select::GroupedPlane::Dense(self.tensor(*w))
                     }
                 },
                 self.tensor(*routes),
@@ -526,7 +526,7 @@ impl<B: Backend> Run<'_, B> {
                 const OP: &str = "linear.moe_select";
                 let routes = self.tensor(*routes);
                 match self.expert_table(OP, Some(*bank), None, routes)? {
-                    Some(table) => kernels_slang::linear::moe::select::matmul_select_tabled(
+                    Some(table) => crate::kernels_slang::linear::moe::select::matmul_select_tabled(
                         self.ctx,
                         self.tuning().routed_tier(self.tier()),
                         self.tensor(*x),
@@ -534,7 +534,7 @@ impl<B: Backend> Run<'_, B> {
                         routes,
                         self.tensor(*y),
                     ),
-                    None => kernels_slang::linear::moe::select::matmul_select(
+                    None => crate::kernels_slang::linear::moe::select::matmul_select(
                         self.ctx,
                         self.tuning().routed_tier(self.tier()),
                         self.tensor(*x),
@@ -632,7 +632,7 @@ impl<B: Backend> Run<'_, B> {
             }
 
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::LoraCorrect {
                 x,
                 bank_a,
@@ -640,7 +640,7 @@ impl<B: Backend> Run<'_, B> {
                 routes,
                 y: _,
                 y_out,
-            } => kernels_slang::linear::lora::correct(
+            } => crate::kernels_slang::linear::lora::correct(
                 self.ctx,
                 self.tuning().lora_tier(),
                 self.tensor(*x),
@@ -655,7 +655,7 @@ impl<B: Backend> Run<'_, B> {
                 y,
                 shared: None,
                 ..
-            } => kernels_slang::linear::moe::combine::weighted_sum(
+            } => crate::kernels_slang::linear::moe::combine::weighted_sum(
                 self.ctx,
                 self.tensor(*routed),
                 self.tensor(*weights),
@@ -663,7 +663,7 @@ impl<B: Backend> Run<'_, B> {
             ),
 
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
         }
     }
 }
@@ -677,8 +677,8 @@ impl<B: Backend> Run<'_, B> {
         &self,
         act: ValueId,
         w: ValueId,
-        matmul: impl Fn(kernels_slang::linear::gemm::Tactic) -> Result<(), kernels_slang::Error>,
-    ) -> Result<(), kernels_slang::Error> {
+        matmul: impl Fn(crate::kernels_slang::linear::gemm::Tactic) -> Result<(), crate::kernels_slang::Error>,
+    ) -> Result<(), crate::kernels_slang::Error> {
         let Some(names) = self.ctx.naming() else {
             let (rows, plane) = (self.tactic_rows(act), self.tensor(w));
             let tactic = self.dense().at(rows, plane.rows, plane.width);
@@ -715,11 +715,11 @@ impl<B: Backend> Run<'_, B> {
     /// naming sink every rung a batch of up to the load's most rows reaches.
     fn qmm_ladder(
         &self,
-        act: kernels_slang::Tensor,
-        y: kernels_slang::Tensor,
-        bank: kernels_slang::Bank,
+        act: crate::kernels_slang::Tensor,
+        y: crate::kernels_slang::Tensor,
+        bank: crate::kernels_slang::Bank,
         capacity: u32,
-    ) -> Vec<kernels_slang::linear::qmm::Qmm> {
+    ) -> Vec<crate::kernels_slang::linear::qmm::Qmm> {
         match self.ctx.naming() {
             Some(names) => {
                 self.tuning()
@@ -756,9 +756,9 @@ impl<B: Backend> Run<'_, B> {
         capacity: u32,
         pairs: u32,
         experts: u32,
-        batched: impl Fn(select::RoutedScratch, select::Batch) -> Result<bool, kernels_slang::Error>,
-        select: impl FnOnce() -> Result<(), kernels_slang::Error>,
-    ) -> Result<(), kernels_slang::Error> {
+        batched: impl Fn(select::RoutedScratch, select::Batch) -> Result<bool, crate::kernels_slang::Error>,
+        select: impl FnOnce() -> Result<(), crate::kernels_slang::Error>,
+    ) -> Result<(), crate::kernels_slang::Error> {
         let Some(scratch) = self.routed_scratch() else {
             return select();
         };

@@ -43,7 +43,7 @@ fn a_small_ring_table_copies_what_a_large_one_does() {
         table
             .copy(device.stream(), &runs, |at, count| {
                 launches += 1;
-                kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count)
+                engine_cuda::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count)
                     .map_err(engine_cuda::Fault::from)
             })
             .expect("the runs go out");

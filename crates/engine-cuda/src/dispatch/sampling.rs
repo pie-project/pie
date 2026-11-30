@@ -10,14 +10,14 @@ impl DispatchSampling for Run<'_> {
 }
 
 impl Run<'_> {
-    fn sampling(&mut self, op: &Sampling) -> Result<(), kernels_cuda::Error> {
+    fn sampling(&mut self, op: &Sampling) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Sampling::TopK {
                 x,
                 k,
                 values,
                 indices,
-            } => kernels_cuda::sampling::top_k(
+            } => crate::kernels_cuda::sampling::top_k(
                 self.ctx(),
                 self.tensor(*x),
                 *k,
@@ -26,7 +26,7 @@ impl Run<'_> {
             ),
             Sampling::Argmax { xs, y } => {
                 for (column, x) in xs.iter().enumerate() {
-                    kernels_cuda::sampling::argmax(
+                    crate::kernels_cuda::sampling::argmax(
                         self.ctx(),
                         self.tensor(*x),
                         u32::try_from(column).expect("a draft depth inside u32"),
@@ -45,7 +45,7 @@ impl Run<'_> {
                 block,
                 biased,
                 picks,
-            } => kernels_cuda::sampling::markov_walk(
+            } => crate::kernels_cuda::sampling::markov_walk(
                 self.ctx(),
                 self.tensor(*logits),
                 self.tensor(*tokens),
@@ -66,7 +66,7 @@ impl Run<'_> {
                 succ,
                 first,
                 picks,
-            } => kernels_cuda::sampling::selector_walk(
+            } => crate::kernels_cuda::sampling::selector_walk(
                 self.ctx(),
                 self.ragged(*cand),
                 self.tensor(*unary),

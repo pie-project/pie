@@ -89,7 +89,7 @@ fn forget_stream(stream: *mut core::ffi::c_void) {
     #[cfg(feature = "rocm")]
     {
         crate::device::hip::held::forget_stream(at);
-        kernels_cuda::attn::plan::forget_stream(stream);
+        crate::kernels_cuda::attn::plan::forget_stream(stream);
     }
 }
 
@@ -453,11 +453,11 @@ pub fn heap_mark() {
     #[cfg(feature = "rocm")]
     {
         MALLOC_MARK.store(
-            kernels_cuda::hip::rt::malloced_bytes(),
+            crate::kernels_cuda::hip::rt::malloced_bytes(),
             std::sync::atomic::Ordering::Relaxed,
         );
         LT_MARK.store(
-            kernels_cuda::hip::lt::held_bytes(),
+            crate::kernels_cuda::hip::lt::held_bytes(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -470,7 +470,7 @@ pub fn heap_mark() {
 pub fn blas_library_since() -> u64 {
     #[cfg(feature = "rocm")]
     {
-        kernels_cuda::hip::lt::held_bytes()
+        crate::kernels_cuda::hip::lt::held_bytes()
             .saturating_sub(LT_MARK.load(std::sync::atomic::Ordering::Relaxed))
     }
     #[cfg(not(feature = "rocm"))]
@@ -490,7 +490,7 @@ pub fn malloced_since() -> Option<u64> {
     #[cfg(feature = "rocm")]
     {
         Some(
-            kernels_cuda::hip::rt::malloced_bytes()
+            crate::kernels_cuda::hip::rt::malloced_bytes()
                 .saturating_sub(MALLOC_MARK.load(std::sync::atomic::Ordering::Relaxed)),
         )
     }

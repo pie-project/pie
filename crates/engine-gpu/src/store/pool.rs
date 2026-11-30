@@ -1,5 +1,5 @@
 //! The state pool: `total_chunks` chunks of `chunk_bytes` in up to
-//! [`kernels_slang::SEGMENTS`] segments, each a buffer of its own no larger
+//! [`crate::kernels_slang::SEGMENTS`] segments, each a buffer of its own no larger
 //! than the device binds (SPEC 11: Vulkan and WebGPU bind no buffer past
 //! their limit, so the pool is cut where Metal and CUDA map one range).
 //! Physical chunk `p` lies in segment `p / segment_chunks` at `(p %
@@ -20,7 +20,7 @@
 //! ([`Pool::evacuate`]) moves bytes and never renames a held slot.
 
 use engine::chunk::{ChunkTable, Evacuation, Growth};
-use kernels_slang::{SEGMENTS, Segments};
+use crate::kernels_slang::{SEGMENTS, Segments};
 
 use crate::backend::{Backend, Buffer as _, Frame as _};
 use crate::error::{Fault, Result};
@@ -479,7 +479,7 @@ impl<B: Backend> Pool<B> {
     /// fire's activations lie past it, in their own bindings, and the
     /// state below it, so no two views of the buffer overlap.
     pub fn bind(&self, handles: &Handles<B>, below: Option<u64>) -> Result<Segments> {
-        let mut bufs = [kernels_slang::ABSENT; SEGMENTS];
+        let mut bufs = [crate::kernels_slang::ABSENT; SEGMENTS];
         let last = self.segments.len().saturating_sub(1);
         for (at, segment) in self.segments.iter().enumerate() {
             if let Some(buffer) = segment.as_ref().or(self.stand_ins.get(at)) {

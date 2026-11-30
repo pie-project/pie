@@ -5,7 +5,7 @@ use poem_ir::Dtype;
 
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
-use kernels_cuda::Tensor;
+use crate::kernels_cuda::Tensor;
 
 #[derive(Debug, Clone)]
 pub struct Seat {
@@ -411,7 +411,7 @@ pub(crate) fn relabel_conv_weights(
         crate::device::alloc::copy_d2d(device.stream(), aside.ptr(), handle.ptr, bytes)?;
         let natural = Tensor::new(aside.ptr(), handle.rows, handle.width, handle.dtype);
         let mut relabelled = handle;
-        kernels_cuda::conv::conv_weight_taps_major(
+        crate::kernels_cuda::conv::conv_weight_taps_major(
             device.ctx(),
             natural,
             c_in,

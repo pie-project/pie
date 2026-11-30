@@ -49,7 +49,7 @@ impl Keys {
     /// The keys of a device stated as `on`, for a test with no device.
     #[cfg(test)]
     pub(crate) fn stated(on: &str) -> Keys {
-        use kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
+        use crate::kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
         Keys {
             on: on.to_string(),
             codes: vec![(LIBRARY_KERNELS, 1), (BLASLT, 2)],
@@ -129,17 +129,17 @@ fn method(what: &str) -> Option<u32> {
 
 #[cfg(feature = "rocm")]
 mod backend {
-    use kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
+    use crate::kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
 
     /// The device as its measurements depend on it, and the code of each
     /// kernel a measurement names: the carried library, and hipBLASLt.
     pub(super) fn keys(ordinal: i32, device: &str) -> (String, Vec<(&'static str, u32)>) {
-        let on = match kernels_cuda::stored::on(ordinal) {
+        let on = match crate::kernels_cuda::stored::on(ordinal) {
             Some(on) => format!("{device} {on}"),
             None => format!("{device} hip (no runtime version)"),
         };
-        let mut codes = vec![(LIBRARY_KERNELS, kernels_cuda::stored::library_code())];
-        if let Some(code) = kernels_cuda::stored::blaslt_code() {
+        let mut codes = vec![(LIBRARY_KERNELS, crate::kernels_cuda::stored::library_code())];
+        if let Some(code) = crate::kernels_cuda::stored::blaslt_code() {
             codes.push((BLASLT, code));
         }
         (on, codes)
@@ -160,17 +160,17 @@ mod backend {
 
 #[cfg(not(feature = "rocm"))]
 mod backend {
-    use kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
+    use crate::kernels_cuda::stored::{BLASLT, LIBRARY_KERNELS};
 
     /// The device as its measurements depend on it, and the code of each
     /// kernel a measurement names: the carried library, and cuBLASLt.
     pub(super) fn keys(ordinal: i32, device: &str) -> (String, Vec<(&'static str, u32)>) {
-        let blaslt = kernels_cuda::stored::blaslt_code();
-        let on = match kernels_cuda::stored::on(ordinal) {
+        let blaslt = crate::kernels_cuda::stored::blaslt_code();
+        let on = match crate::kernels_cuda::stored::on(ordinal) {
             Some(on) => format!("{device} {on}"),
             None => format!("{device} cuda (no driver version)"),
         };
-        let mut codes = vec![(LIBRARY_KERNELS, kernels_cuda::stored::library_code())];
+        let mut codes = vec![(LIBRARY_KERNELS, crate::kernels_cuda::stored::library_code())];
         if let Some(code) = blaslt {
             codes.push((BLASLT, code));
         }

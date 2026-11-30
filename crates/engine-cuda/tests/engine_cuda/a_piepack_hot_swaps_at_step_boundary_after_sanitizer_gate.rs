@@ -143,19 +143,19 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     // Launch ONLY over the live slice `offset..(offset + live)` via byte offset pointer.
     let row_bytes = (win.width * size_of::<f32>()) as u64;
     let live_offset_bytes = (win.offset as u64) * row_bytes;
-    let x_live = kernels_cuda::Tensor::new(
+    let x_live = engine_cuda::kernels_cuda::Tensor::new(
         d_in.ptr() + live_offset_bytes,
         win.live as u32,
         win.width as u32,
         Dtype::F32,
     );
-    let mut o_live = kernels_cuda::Tensor::new(
+    let mut o_live = engine_cuda::kernels_cuda::Tensor::new(
         d_out.ptr() + live_offset_bytes,
         win.live as u32,
         win.width as u32,
         Dtype::F32,
     );
-    kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_live, &mut o_live)
+    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_live, &mut o_live)
         .expect("silu live slice");
     device.synchronize().expect("sync sanitizer launch");
 
@@ -174,10 +174,10 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     // and overwrites padding rows: gate MUST reject with PaddingClobbered!
     d_out.write(0, &poison_bytes).expect("reset poison output");
     let x_bad =
-        kernels_cuda::Tensor::new(d_in.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
+        engine_cuda::kernels_cuda::Tensor::new(d_in.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
     let mut o_bad =
-        kernels_cuda::Tensor::new(d_out.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
-    kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bad, &mut o_bad)
+        engine_cuda::kernels_cuda::Tensor::new(d_out.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
+    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bad, &mut o_bad)
         .expect("bad silu full bucket");
     device.synchronize().expect("sync bad launch");
 

@@ -23,13 +23,13 @@ use checkpoint::file::read::parse_metadata;
 use checkpoint::file::zt;
 use checkpoint::plan::{StorageTarget, compile_streaming};
 use checkpoint::types::BackendKind;
-use kernels_cerebras::compile::build::{self, EMITS, Fabric, ProgramKey};
-use kernels_cerebras::compile::emit::params::Levers;
-use kernels_cerebras::compile::plan::Plan;
-use kernels_cerebras::compile::program::Program;
-use kernels_cerebras::compile::target::{self, Ask};
-use kernels_cerebras::compile::tiles::{self, Param, Params};
-use kernels_cerebras::compile::toolchain::{Arch, Cslc};
+use crate::kernels_cerebras::compile::build::{self, EMITS, Fabric, ProgramKey};
+use crate::kernels_cerebras::compile::emit::params::Levers;
+use crate::kernels_cerebras::compile::plan::Plan;
+use crate::kernels_cerebras::compile::program::Program;
+use crate::kernels_cerebras::compile::target::{self, Ask};
+use crate::kernels_cerebras::compile::tiles::{self, Param, Params};
+use crate::kernels_cerebras::compile::toolchain::{Arch, Cslc};
 use poem_ir::Trace;
 
 use crate::artifact::Weights;
@@ -241,7 +241,7 @@ pub fn prepare(
     let planned = target::plan(trace, &ask).map_err(|e| format!("{}: {e}", trace.name))?;
     let plan = planned.plan;
     tracing::info!(
-        kernels = kernels_cerebras::compile::kernels::KernelSet::of_shape(&plan.shape).name(),
+        kernels = crate::kernels_cerebras::compile::kernels::KernelSet::of_shape(&plan.shape).name(),
         preset = %planned.preset.name,
         positions = plan.contract.positions,
         "cerebras: the wafer program's plan"
@@ -357,7 +357,7 @@ pub fn stream_programs(
     host: bool,
     voxels: Option<u32>,
 ) -> R<Option<Vec<(PathBuf, PathBuf)>>> {
-    use kernels_cerebras::compile::stream;
+    use crate::kernels_cerebras::compile::stream;
     if trace.facts.declared("reading").is_none() {
         return Ok(None);
     }
@@ -425,9 +425,9 @@ pub fn stream_programs(
     };
     hasher.update(fabric.as_bytes());
     hasher.update(b"coresident-v1");
-    for (n, src) in kernels_cerebras::sources::OPS
+    for (n, src) in crate::kernels_cerebras::sources::OPS
         .iter()
-        .chain(kernels_cerebras::sources::stream_ops())
+        .chain(crate::kernels_cerebras::sources::stream_ops())
     {
         hasher.update(n.as_bytes());
         hasher.update(src.as_bytes());
@@ -456,7 +456,7 @@ pub fn stream_programs(
             std::fs::rename(&from, &dir).map_err(io(&dir))?;
         }
         // the readings co-resident: one program, a reading's launch its PEs alone
-        let placed = kernels_cerebras::compile::stream::coresident::combine(tmp, &slugs)?;
+        let placed = crate::kernels_cerebras::compile::stream::coresident::combine(tmp, &slugs)?;
         tracing::info!(readings = ?placed.iter().map(|p| (&p.name, p.x, p.w, p.h)).collect::<Vec<_>>(), "cerebras: the stream readings co-resident");
         let progs = [tmp.to_path_buf()];
         if let Some(cslc) = &cslc {
@@ -490,11 +490,11 @@ fn link_stream(cfg: &Config, cslc: &Cslc, dir: &Path) -> R<()> {
         _ => return Err(format!("{}: fabric.txt is not `w h bf16`", dir.display())),
     };
     let (mut fabric_dims, fabric_offsets) =
-        kernels_cerebras::compile::toolchain::memcpy_fabric(w, h);
+        crate::kernels_cerebras::compile::toolchain::memcpy_fabric(w, h);
     if cfg.cmaddr.is_some() {
         fabric_dims = arch(cfg.target).system_fabric();
     }
-    cslc.compile(&kernels_cerebras::compile::toolchain::Compile {
+    cslc.compile(&crate::kernels_cerebras::compile::toolchain::Compile {
         arch: arch(cfg.target),
         layout: dir.join("layout.csl"),
         fabric_dims,
@@ -530,7 +530,7 @@ pub fn unit_program(
     positions: Option<u32>,
     lanes: Lanes,
 ) -> R<(PathBuf, PathBuf, u32)> {
-    use kernels_cerebras::compile::stream;
+    use crate::kernels_cerebras::compile::stream;
     let cache = Cache::open(cfg)?;
     let cslc = Cslc::find(&cfg.toolchain).map_err(|e| e.to_string())?;
     let fabric = if cfg.cmaddr.is_some() {
@@ -544,11 +544,11 @@ pub fn unit_program(
         .map_err(io(&cache.root))?;
     let dir = stage.path().join("decode");
     // the search's placement while sizing; the annealer, if asked, for the program kept alone
-    let compile = |at: u32, b: u32, a: &kernels_cerebras::compile::place::anneal::Anneal| {
+    let compile = |at: u32, b: u32, a: &crate::kernels_cerebras::compile::place::anneal::Anneal| {
         let _ = std::fs::remove_dir_all(&dir);
         stream::compile_decode(trace, at, b, true, None, a, &dir)
     };
-    let off = kernels_cerebras::compile::place::anneal::Anneal::off();
+    let off = crate::kernels_cerebras::compile::place::anneal::Anneal::off();
     // the most positions that fit one lane, by bisection (or the stated ones)
     let (mut hi, mut lo) = match positions {
         Some(p) => (p, p),
@@ -580,7 +580,7 @@ pub fn unit_program(
             while b <= most.max(1) {
                 if let Ok(p) = compile(at, b, &off) {
                     let per =
-                        kernels_cerebras::compile::cost::stream::time(&p).cycles / f64::from(b);
+                        crate::kernels_cerebras::compile::cost::stream::time(&p).cycles / f64::from(b);
                     tracing::info!(
                         lanes = b,
                         cycles_a_token = per,
@@ -608,9 +608,9 @@ pub fn unit_program(
         );
         hasher.update(&std::fs::read(&f).map_err(io(&f))?);
     }
-    for (n, src) in kernels_cerebras::sources::OPS
+    for (n, src) in crate::kernels_cerebras::sources::OPS
         .iter()
-        .chain(kernels_cerebras::sources::stream_ops())
+        .chain(crate::kernels_cerebras::sources::stream_ops())
     {
         hasher.update(n.as_bytes());
         hasher.update(src.as_bytes());
@@ -631,7 +631,7 @@ pub fn unit_program(
             let to = tmp.join(e.file_name());
             std::fs::rename(e.path(), &to).map_err(io(&to))?;
         }
-        kernels_cerebras::compile::stream::coresident::ops(tmp, &[])?;
+        crate::kernels_cerebras::compile::stream::coresident::ops(tmp, &[])?;
         let t0 = std::time::Instant::now();
         link_stream(cfg, &cslc, tmp)?;
         tracing::info!(
@@ -705,7 +705,7 @@ pub fn take_plane(landed: &mut Landed, name: &str, count: usize) -> Vec<f32> {
 
 /// A checkpoint plane's values as f32 (`landed` holds it bf16 or f32 as the contract lands it).
 pub fn plane(landed: &Landed, name: &str, count: usize) -> Vec<f32> {
-    use kernels_cerebras::compile::tiles::Params;
+    use crate::kernels_cerebras::compile::tiles::Params;
     let Some(p) = landed.get(name) else {
         return Vec::new();
     };
@@ -728,8 +728,8 @@ pub fn plane(landed: &Landed, name: &str, count: usize) -> Vec<f32> {
 }
 
 /// The annealing placer as `cfg` asks (`wafer.anneal`: moves a block, seed 1; off unless stated).
-fn anneal(cfg: &Config) -> kernels_cerebras::compile::place::anneal::Anneal {
-    kernels_cerebras::compile::place::anneal::Anneal {
+fn anneal(cfg: &Config) -> crate::kernels_cerebras::compile::place::anneal::Anneal {
+    crate::kernels_cerebras::compile::place::anneal::Anneal {
         per_block: cfg.wafer.anneal.unwrap_or(0),
         seed: 1,
         units: false,

@@ -10,9 +10,9 @@
 use std::path::PathBuf;
 
 use engine_cerebras::prepare::{Landed, land};
-use kernels_cerebras::compile::plan::Plan;
-use kernels_cerebras::compile::target::{self, Ask};
-use kernels_cerebras::compile::tiles;
+use engine_cerebras::kernels_cerebras::compile::plan::Plan;
+use engine_cerebras::kernels_cerebras::compile::target::{self, Ask};
+use engine_cerebras::kernels_cerebras::compile::tiles;
 
 const USAGE: &str = "usage: wafer-stage --model <deployment> --checkpoint <dir | .zt> --out <dir> \
                      [--set K=V,...] [--positions N]\n       \

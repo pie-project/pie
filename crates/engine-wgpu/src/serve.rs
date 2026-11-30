@@ -77,7 +77,7 @@ impl Serve for Api {
     /// fire may be on the queue by then: they read the arm's seat.
     const READS_SPAN: bool = false;
 
-    const TARGET: kernels_slang::Target = kernels_slang::Target::Wgsl;
+    const TARGET: engine_gpu::kernels_slang::Target = engine_gpu::kernels_slang::Target::Wgsl;
 
     fn table_align(device: &Context) -> u64 {
         device.table_align()
@@ -136,10 +136,10 @@ impl Serve for Api {
     fn time_kernels(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         max_submit: Option<std::time::Duration>,
         launch: f64,
-        kernels: &[kernels_slang::linear::gemm::Tactic],
+        kernels: &[engine_gpu::kernels_slang::linear::gemm::Tactic],
         pieces: &[u32],
         plane: (u32, u32),
         rows: u32,
@@ -160,7 +160,7 @@ impl Serve for Api {
     fn time_for_bound(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         max_submit: std::time::Duration,
         at: &engine_gpu::rates::ForBound,
     ) -> Result<engine_gpu::rates::BoundTimes> {
@@ -214,11 +214,11 @@ impl Serve for Api {
         }
     }
 
-    fn tier(device: &Context) -> kernels_slang::Tier {
+    fn tier(device: &Context) -> engine_gpu::kernels_slang::Tier {
         if device.chip().subgroups_32() {
-            kernels_slang::Tier::Subgroup
+            engine_gpu::kernels_slang::Tier::Subgroup
         } else {
-            kernels_slang::Tier::Baseline
+            engine_gpu::kernels_slang::Tier::Baseline
         }
     }
 
@@ -229,7 +229,7 @@ impl Serve for Api {
     fn admit(
         device: &Context,
         tuning: &mut crate::tuning::Tuning,
-        tier: kernels_slang::Tier,
+        tier: engine_gpu::kernels_slang::Tier,
         trace: &poem_ir::Trace,
     ) -> Result<()> {
         tuning.hold_decodes(

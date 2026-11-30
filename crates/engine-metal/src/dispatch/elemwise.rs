@@ -1,4 +1,4 @@
-use kernels_metal::{Tensor, elemwise};
+use crate::kernels_metal::{Tensor, elemwise};
 use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands, RopeForm, ValueId};
 use poem_ir::{NormAxis, NormWeight};
@@ -20,7 +20,7 @@ impl Run<'_> {
         plus_one: bool,
         eps: f32,
         out: ValueId,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         // The normed rows' projections on the register tile read
         // their input table as this norm lays it.
         if let Some((table, counters)) = self.producer_table(out)? {
@@ -47,12 +47,12 @@ impl Run<'_> {
         )
     }
 
-    fn elemwise(&mut self, op: &Elemwise) -> Result<(), kernels_metal::Error> {
+    fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_metal::Error> {
         match op {
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
             // served on CUDA.
             Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(kernels_metal::Error::Unsupported { op: op.name() })
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Elemwise::Sinusoid {
                 t,
@@ -123,7 +123,7 @@ impl Run<'_> {
                     poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
                     poem_ir::BinaryOp::Div => elemwise::pointwise::div,
                     poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
-                    _ => return Err(kernels_metal::Error::Unsupported { op: op.name() }),
+                    _ => return Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
                 };
                 f(
                     self.ctx(),
@@ -136,11 +136,11 @@ impl Run<'_> {
                 let src = self.tensor(*x)?;
                 let dst = self.tensor(*y)?;
                 if src.dtype == dst.dtype {
-                    kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                    crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
                 } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
                     elemwise::pointwise::cast_f32_to_bf16(self.ctx(), src, dst)
                 } else {
-                    Err(kernels_metal::Error::Unsupported { op: op.name() })
+                    Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
                 }
             }
             Elemwise::Unary { .. }
@@ -149,7 +149,7 @@ impl Run<'_> {
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            | Elemwise::BitUnpack { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -216,7 +216,7 @@ impl Run<'_> {
                 ..
             } => elemwise::pointwise::scale(self.ctx(), self.tensor(*s)?, self.tensor(*x)?),
             // The forms no builder makes.
-            Elemwise::Act { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Elemwise::Act { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,
@@ -436,14 +436,14 @@ impl Run<'_> {
             ),
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(kernels_metal::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
         }
     }
 
     pub(super) fn rmsnorm_op(
         &mut self,
         m: &poem_ir::RmsnormMatch,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         match (m.weight, m.axis) {
             (NormWeight::Scale(weight), NormAxis::Row) => {
                 match (self.tensor(m.x)?.width == self.tensor(m.y)?.width)
@@ -550,7 +550,7 @@ impl Run<'_> {
                     self.tensor(m.y)?,
                 )
             }
-            _ => Err(kernels_metal::Error::Unsupported {
+            _ => Err(crate::kernels_metal::Error::Unsupported {
                 op: "fused.rmsnorm",
             }),
         }
@@ -559,7 +559,7 @@ impl Run<'_> {
     pub(super) fn layernorm_op(
         &self,
         m: &poem_ir::LayernormMatch,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         match (m.weight, m.bias) {
             (Some(weight), Some(bias)) => elemwise::norm::layernorm(
                 self.ctx(),
@@ -575,7 +575,7 @@ impl Run<'_> {
                 m.eps,
                 self.tensor(m.y)?,
             ),
-            _ => Err(kernels_metal::Error::Unsupported {
+            _ => Err(crate::kernels_metal::Error::Unsupported {
                 op: "elemwise.layernorm",
             }),
         }
@@ -584,7 +584,7 @@ impl Run<'_> {
     pub(super) fn norm_gate_op(
         &self,
         m: &poem_ir::NormGateMatch,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         elemwise::norm::norm_gate(
             self.ctx(),
             self.tensor(m.x)?,
@@ -610,7 +610,7 @@ impl Run<'_> {
     pub(super) fn rmsnorm_gated_op(
         &self,
         m: &poem_ir::RmsnormGatedMatch,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         let sigmoid = matches!(m.act, poem_ir::GateActivation::Sigmoid);
         let Some(weight) = m.weight else {
             return elemwise::norm::rmsnorm_gated(
@@ -668,14 +668,14 @@ impl Run<'_> {
     pub(super) fn res_blend_op(
         &self,
         m: &poem_ir::ResBlendMatch,
-    ) -> Result<(), kernels_metal::Error> {
+    ) -> Result<(), crate::kernels_metal::Error> {
         let planes = m
             .blocks
             .iter()
             .map(|b| self.tensor(*b))
             .collect::<crate::run::Ran<Vec<Tensor>>>()?;
         let Some(first) = planes.first().copied() else {
-            return Err(kernels_metal::Error::Backend {
+            return Err(crate::kernels_metal::Error::Backend {
                 op: "elemwise.res_blend",
                 detail: "a blend of no candidate blocks".to_string(),
             });

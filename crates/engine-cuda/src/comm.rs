@@ -57,7 +57,7 @@ pub struct Comm {
     raw: *mut c_void,
     rank: u32,
     size: u32,
-    peers: Option<kernels_cuda::collective::Peers>,
+    peers: Option<crate::kernels_cuda::collective::Peers>,
     quiet: Option<&'static crate::ep::Quiet>,
 }
 
@@ -127,11 +127,11 @@ impl Comm {
     }
 
     #[must_use]
-    pub fn peers(&self) -> Option<kernels_cuda::collective::Peers> {
+    pub fn peers(&self) -> Option<crate::kernels_cuda::collective::Peers> {
         self.peers
     }
 
-    pub fn set_peers(&mut self, peers: kernels_cuda::collective::Peers) {
+    pub fn set_peers(&mut self, peers: crate::kernels_cuda::collective::Peers) {
         self.peers = Some(peers);
     }
 
@@ -191,7 +191,7 @@ const PROBE_BYTES: u64 = 256;
 /// `None` otherwise, and the collectives stay on NCCL; always `None` on ROCm,
 /// which has no peer kernels and carries every message on RCCL.
 #[must_use]
-pub fn open_peers(ordinals: &[i32]) -> Option<Vec<kernels_cuda::collective::Peers>> {
+pub fn open_peers(ordinals: &[i32]) -> Option<Vec<crate::kernels_cuda::collective::Peers>> {
     #[cfg(feature = "cuda")]
     {
         match wire_peers(ordinals) {
@@ -233,7 +233,7 @@ pub fn reach(ordinals: &[i32]) -> Result<()> {
 }
 
 #[cfg(feature = "cuda")]
-fn wire_peers(ordinals: &[i32]) -> Result<Option<Vec<kernels_cuda::collective::Peers>>> {
+fn wire_peers(ordinals: &[i32]) -> Result<Option<Vec<crate::kernels_cuda::collective::Peers>>> {
     use crate::device::rt;
 
     let off = |why: String| Fault::program("comm::open_peers", why);
@@ -276,7 +276,7 @@ fn wire_peers(ordinals: &[i32]) -> Result<Option<Vec<kernels_cuda::collective::P
 /// other's, once each pair of devices reaches the other and a handshake
 /// through the mapping finds what was posted.
 #[cfg(feature = "cuda")]
-fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<kernels_cuda::collective::Peers>> {
+fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<crate::kernels_cuda::collective::Peers>> {
     use crate::device::rt;
 
     use crate::device::ctx::check;
@@ -329,14 +329,14 @@ fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<kernels_cuda::collec
         // just allocated on device `a`.
         unsafe {
             check("cudaSetDevice", rt::cudaSetDevice(a))?;
-            let signal_bytes = kernels_cuda::collective::SIGNAL_BYTES as usize + table;
+            let signal_bytes = crate::kernels_cuda::collective::SIGNAL_BYTES as usize + table;
             let stage =
                 crate::device::elastic::shared(a, ordinals, stage_bytes + signal_bytes as u64)?;
             let signal = stage + stage_bytes;
             crate::device::zero_span(signal, signal_bytes)?;
             stages[rank] = stage;
             signals[rank] = signal;
-            tables.push(signal + kernels_cuda::collective::SIGNAL_BYTES);
+            tables.push(signal + crate::kernels_cuda::collective::SIGNAL_BYTES);
         }
     }
     let mut bytes = Vec::with_capacity(table);
@@ -371,7 +371,7 @@ fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<kernels_cuda::collec
             )?;
             crate::device::ctx::sync(own)?;
         }
-        peers.push(kernels_cuda::collective::Peers {
+        peers.push(crate::kernels_cuda::collective::Peers {
             rank: rank as u32,
             world,
             stage: stages[rank],
@@ -396,7 +396,7 @@ fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<kernels_cuda::collec
             crate::device::ctx::bind_thread(a)?;
             // SAFETY: this thread's own stream on the device; the stages and
             // tables are live.
-            let ctx = unsafe { kernels_cuda::Ctx::on(crate::device::alloc::OWN_STREAM) };
+            let ctx = unsafe { crate::kernels_cuda::Ctx::on(crate::device::alloc::OWN_STREAM) };
             peers
                 .answer(&ctx, status.ptr())
                 .map_err(crate::error::kernel)?;

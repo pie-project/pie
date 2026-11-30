@@ -126,15 +126,15 @@ pub trait Context<B: Backend> {
     fn max_buffer(&self) -> u64;
 
     /// The segments the state pool is laid in, as the kernels this device
-    /// runs bind it: [`kernels_slang::SEGMENTS`], or one where a stage
+    /// runs bind it: [`crate::kernels_slang::SEGMENTS`], or one where a stage
     /// binds too few storage buffers for four beside a kernel's own (the
     /// kernels' one-segment form, `kernels/prim/pool.slang`).
     fn pool_segments(&self) -> u32 {
-        kernels_slang::SEGMENTS as u32
+        crate::kernels_slang::SEGMENTS as u32
     }
 
     /// Whether two arguments of one dispatch may bind overlapping views of
-    /// a buffer ([`kernels_slang::Encode::binds_overlap`]): false where the
+    /// a buffer ([`crate::kernels_slang::Encode::binds_overlap`]): false where the
     /// device's API refuses them (a browser's WebGPU).
     fn binds_overlap(&self) -> bool {
         true
@@ -299,8 +299,8 @@ pub trait Tactics: std::fmt::Debug {
         rows: u32,
         columns: u32,
         contraction: u32,
-        bank: kernels_slang::Bank,
-    ) -> Vec<kernels_slang::linear::qmm::Qmm>;
+        bank: crate::kernels_slang::Bank,
+    ) -> Vec<crate::kernels_slang::linear::qmm::Qmm>;
 
     /// Every `kernel.qmm` rung some batch of 1 to `capacity` rows reaches
     /// at this shape: [`Tactics::qmm_ladder`]'s answers over those rows.
@@ -309,35 +309,35 @@ pub trait Tactics: std::fmt::Debug {
         capacity: u32,
         columns: u32,
         contraction: u32,
-        bank: kernels_slang::Bank,
-    ) -> Vec<kernels_slang::linear::qmm::Qmm>;
+        bank: crate::kernels_slang::Bank,
+    ) -> Vec<crate::kernels_slang::linear::qmm::Qmm>;
 
-    fn kquant(&self) -> kernels_slang::linear::kquant::Tactic;
+    fn kquant(&self) -> crate::kernels_slang::linear::kquant::Tactic;
 
     /// The tiled dense matmul tactic at `rows` activation rows; whether a
     /// rung takes the vector kernels instead is the load's choice
     /// ([`crate::dense`]).
-    fn gemm(&self, tier: kernels_slang::Tier, rows: u32) -> kernels_slang::linear::gemm::Tactic;
+    fn gemm(&self, tier: crate::kernels_slang::Tier, rows: u32) -> crate::kernels_slang::linear::gemm::Tactic;
 
     /// Every dense matmul tactic some fire of 1 to `capacity` rows takes:
     /// [`Tactics::gemm`]'s answers over those rows, each once.
     fn gemm_tactics(
         &self,
-        tier: kernels_slang::Tier,
+        tier: crate::kernels_slang::Tier,
         capacity: u32,
-    ) -> Vec<kernels_slang::linear::gemm::Tactic>;
+    ) -> Vec<crate::kernels_slang::linear::gemm::Tactic>;
 
     /// The tiles and sort a batched route of `pairs` over `experts` runs at.
-    fn batch(&self, pairs: u32, experts: u32) -> kernels_slang::linear::moe::select::Batch;
+    fn batch(&self, pairs: u32, experts: u32) -> crate::kernels_slang::linear::moe::select::Batch;
 
     /// The tier a grouped or routed matmul runs at.
-    fn routed_tier(&self, tier: kernels_slang::Tier) -> kernels_slang::Tier;
+    fn routed_tier(&self, tier: crate::kernels_slang::Tier) -> crate::kernels_slang::Tier;
 
     /// The tier a LoRA correction runs at.
-    fn lora_tier(&self) -> kernels_slang::Tier;
+    fn lora_tier(&self) -> crate::kernels_slang::Tier;
 
     /// Paged attention for `head_dim`-wide heads.
-    fn sdpa(&self, tier: kernels_slang::Tier, head_dim: u32) -> kernels_slang::attn::sdpa::Tactic;
+    fn sdpa(&self, tier: crate::kernels_slang::Tier, head_dim: u32) -> crate::kernels_slang::attn::sdpa::Tactic;
 
     /// Whether the device binds the split walk of a decode of
     /// `head_dim`-wide heads (`lse` where it lands its LSE), its planes
@@ -347,7 +347,7 @@ pub trait Tactics: std::fmt::Debug {
     }
 
     /// The recurrences' fold and register-state threshold.
-    fn recurrent(&self) -> kernels_slang::ssm::gdn_recurrent::Tactic;
+    fn recurrent(&self) -> crate::kernels_slang::ssm::gdn_recurrent::Tactic;
 
     fn moe_tile_rows(&self, pairs: u32, experts: u32) -> u32 {
         if experts == 0 {
