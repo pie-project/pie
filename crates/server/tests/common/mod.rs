@@ -1,17 +1,17 @@
 //! Shared helpers for `crates/worker/tests/*` integration gates.
 #![allow(dead_code)]
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
 use std::path::Path;
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub const CUDA_ZT: &str =
     "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub const PAGE_SIZE: u32 = 16;
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub const DECODE_STEPS: usize = 32;
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub const PROMPT_TOKENS: [u32; 24] = [
     151644, 872, 198, 840, 20772, 1246, 264, 15971, 15897, 36000, 12951, 3941, 14635, 304, 2326,
     2805, 22994, 13, 151645, 198, 151644, 77091, 198, 32313,
@@ -36,7 +36,7 @@ pub fn argmax(logits: &[f32]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub fn gpu_load_req(
     deployment: &str,
     platform: poem_ir::Platform,
@@ -75,7 +75,7 @@ pub fn gpu_load_req(
     }
 }
 
-#[cfg(all(feature = "cuda", feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), feature = "net"))]
 pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
     let boot = engine_cuda::DeviceBoot {
         ordinal: 0,
@@ -97,13 +97,13 @@ pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
     Box::new(engine_vulkan::open(boot.as_bytes(), runtime::engine::load::contract_for).expect("open engine_vulkan"))
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub trait TestRunner {
     fn alloc_kv(&mut self, pages: &[u32]);
     fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32>;
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 impl TestRunner for shard::Shard {
     fn alloc_kv(&mut self, pages: &[u32]) {
         self.alloc_pages(engine::wire::PageKind::Kv, pages)
@@ -118,7 +118,7 @@ impl TestRunner for shard::Shard {
     }
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 impl TestRunner for shard::group::ShardGroup {
     fn alloc_kv(&mut self, pages: &[u32]) {
         self.alloc_pages(engine::wire::PageKind::Kv, pages)
@@ -133,7 +133,7 @@ impl TestRunner for shard::group::ShardGroup {
     }
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub fn run_teacher_forced<R: TestRunner + ?Sized>(
     eng: &mut R,
     loaded: &engine::load::Loaded,
@@ -205,7 +205,7 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
     (generated, all_logits)
 }
 
-#[cfg(all(any(feature = "cuda", feature = "vulkan"), feature = "net"))]
+#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
 pub fn assert_recorded_tallies(group: &shard::group::ShardGroup, label: &str, expected_fires: u64) {
     let per = group.per_shard_live().expect("per_shard_live");
     for (sid, (kind, tallies)) in &per {
