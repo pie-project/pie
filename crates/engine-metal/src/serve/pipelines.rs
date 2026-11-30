@@ -330,7 +330,9 @@ impl Shell {
         // (`kernels_metal::linear::gemm::row_bands`: the fixed bands and
         // where the profile's `kernel.dense` changes its pick): a shape's
         // rows, and its readouts, reach every band its span holds.
-        let bands = kernels_metal::linear::gemm::row_bands(&self.tuning);
+        // The quantized matmul also changes its MPP tile within these spans.
+        let mut bands = kernels_metal::linear::gemm::row_bands(&self.tuning);
+        bands.extend(kernels_metal::tuning::MPP_ROW_BANDS.map(|(start, _)| start));
         // A fire the Neural Engine shares leaves the rows past a whole
         // procedure to the GPU: their kernels turn on the tail's rows alone,
         // so one tail in each band, and at each few-rows top, builds them. A
