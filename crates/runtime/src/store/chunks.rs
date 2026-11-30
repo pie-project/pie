@@ -494,6 +494,9 @@ impl<I: PoolId> ShapePool<I> {
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
+        if self.vm_kv_target().is_some() && n > self.available() {
+            return None;
+        }
         let credits: Vec<u32> = match &mut self.slots {
             Backing::Own(pool) => pool
                 .acquire(STORE, 0, n as u64)
@@ -619,8 +622,29 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(0, |segment| segment + 1)
     }
 
-    /// Free ids.
+    /// Free ids. A VM kv pool frees no more than the shard last stated it
+    /// can hand out ([`Self::capacity`]).
     pub fn available(&self) -> usize {
+        let raw = self.raw_available();
+        match self.vm_kv_target() {
+            Some(target) => raw.saturating_sub(self.raw_capacity().saturating_sub(target) as usize),
+            None => raw,
+        }
+    }
+
+    /// The kv pages the VM shard last stated it can hand out, for a pool
+    /// whose pages the shard backs: guest state and a trimmed budget take
+    /// chunks beside kv, so this falls below the pool's own count.
+    fn vm_kv_target(&self) -> Option<u32> {
+        match &self.vm {
+            Some((tracker, ::engine::wire::PageKind::Kv)) => {
+                Some(tracker.target_capacity_pages()).filter(|&target| target > 0)
+            }
+            _ => None,
+        }
+    }
+
+    fn raw_available(&self) -> usize {
         match &self.slots {
             Backing::Own(pool) => pool.available(0) as usize,
             Backing::Shape(shared, shape) => {
@@ -648,6 +672,11 @@ impl<I: PoolId> ShapePool<I> {
     /// Ids that may be out at once: a shared pool's under its current
     /// rung (a smaller rung's room counts once the rung is lowered).
     pub fn capacity(&self) -> u32 {
+        let raw = self.raw_capacity();
+        self.vm_kv_target().map_or(raw, |target| raw.min(target))
+    }
+
+    fn raw_capacity(&self) -> u32 {
         match &self.slots {
             Backing::Own(_) => self.capacity,
             Backing::Shape(shared, shape) => shared
@@ -1173,6 +1202,89 @@ mod seats_tests {
                 && message.contains("without state slots"),
             "{message}"
         );
+    }
+
+    /// A VM kv pool hands out no more than the shard last stated it can back:
+    /// guest state and a trimmed budget take chunks beside kv, and a page past
+    /// that is refused at the shard (`kv_pages exhausted`) with the frame
+    /// already built, where a refusal here is a shortage the planner preempts
+    /// for.
+    #[test]
+    fn a_vm_kv_pool_holds_to_the_capacity_the_shard_states() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::store::kv::page_table::PhysicalKvPageId;
+        use crate::store::shared::SharedPool;
+        use crate::store::vm::VmTracker;
+        use ::engine::CapacityUpdate;
+        use ::engine::chunk::{
+            ChunkFacts, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
+        };
+
+        let facts = ChunkFacts {
+            chunk_bytes: 4096,
+            total_chunks: 4,
+            segment_chunks: 1,
+            segments: SegmentFacts {
+                committed: 4,
+                max: 4,
+                ..SegmentFacts::default()
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![SlotShape {
+                id: ShapeId(1),
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                slot_bytes: 1024,
+                slots_per_chunk: 4,
+                sets_per_working_set: 1,
+                rows: vec![],
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            ..ChunkFacts::default()
+        };
+        let shared = Arc::new(Mutex::new(
+            SharedPool::new(&facts, 256).expect("shared pool"),
+        ));
+        let list = shared.lock().unwrap().list().expect("list shape");
+        let mut pool: super::ShapePool<PhysicalKvPageId> = super::ShapePool::shared(&shared, list);
+        let tracker = Arc::new(VmTracker::new(16));
+        pool.attach_vm(Arc::clone(&tracker), ::engine::wire::PageKind::Kv);
+        assert_eq!(
+            (pool.capacity(), pool.available()),
+            (12, 12),
+            "no capacity stated yet"
+        );
+
+        let stated = |target| CapacityUpdate {
+            target_capacity_pages: target,
+            pinned_pages: 0,
+            max_fire_tokens: 0,
+            pressure: 0.0,
+            host_room: None,
+        };
+        tracker.on_capacity(stated(7));
+        assert_eq!((pool.capacity(), pool.available()), (7, 7));
+        let held = pool.try_alloc_n(5).expect("5 of the 7 stated");
+        assert!(
+            pool.try_alloc_n(3).is_none(),
+            "3 past the 2 the shard still backs"
+        );
+        assert_eq!(pool.available(), 2);
+
+        // Guest state closed: the shard states its room back, and it is handed out.
+        tracker.on_capacity(stated(12));
+        assert_eq!(pool.available(), 7);
+        assert_eq!(pool.try_alloc_n(7).map(|ids| ids.len()), Some(7));
+        assert_eq!(held.len(), 5);
     }
 
     #[test]

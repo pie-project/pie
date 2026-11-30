@@ -36,6 +36,7 @@ mod a_guest_over_two_lanes_reads_each_lanes_own_row;
 mod a_lagged_window_fold_serves_the_folded_logits;
 mod a_load_measuring_nothing_admits_its_own_pool;
 mod a_load_walks_every_readout_tier_its_set_states;
+mod a_pipeline_stage_ahead_of_the_last_loads_and_walks;
 mod a_parked_lane_serves_the_never_parked_logits;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_q8_pool_takes_every_route_and_matches_fp64;

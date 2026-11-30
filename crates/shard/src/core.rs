@@ -574,7 +574,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         prewarm_batch.clear();
                         results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
                     }
-                    results.push(self.apply_one(other)?);
+                    let result = self.apply_one(other);
+                    if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+                        self.emit(event);
+                    }
+                    results.push(result?);
                 }
             }
         }
