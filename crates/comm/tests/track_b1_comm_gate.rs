@@ -58,11 +58,15 @@ fn exercise_collectives(addr: &TransportAddr, comm: CommId, world: u32, secret: 
 
                 // 1. HostCollective u64 all_reduce (Sum / Min / Max) + all_gather
                 assert_eq!(
-                    client.all_reduce_u64(comm, ReduceOp::Sum, u64::from(rank + 1)).unwrap(),
+                    client
+                        .all_reduce_u64(comm, ReduceOp::Sum, u64::from(rank + 1))
+                        .unwrap(),
                     u64::from(world * (world + 1) / 2)
                 );
                 assert_eq!(
-                    client.all_reduce_u64(comm, ReduceOp::Min, u64::from(100 + rank)).unwrap(),
+                    client
+                        .all_reduce_u64(comm, ReduceOp::Min, u64::from(100 + rank))
+                        .unwrap(),
                     100
                 );
                 assert_eq!(
@@ -72,7 +76,9 @@ fn exercise_collectives(addr: &TransportAddr, comm: CommId, world: u32, secret: 
 
                 // 2. CollectiveBackend all_reduce_f32
                 let mut fbuf = vec![(rank + 1) as f32, ((rank + 1) * 2) as f32];
-                client.all_reduce_f32(comm, ReduceOp::Sum, &mut fbuf).unwrap();
+                client
+                    .all_reduce_f32(comm, ReduceOp::Sum, &mut fbuf)
+                    .unwrap();
                 let sum_n = (world * (world + 1) / 2) as f32;
                 assert_eq!(fbuf, vec![sum_n, sum_n * 2.0]);
 
@@ -335,7 +341,8 @@ fn track_b1_killed_peer_and_abort_watchdog_recovery() {
     let dir = temp_dir("killed_peer");
     let sock = dir.join("kill.sock");
     let comm = CommId(9);
-    let coord = HostCoordinator::bind_uds(&sock, HandshakePolicy::open_loopback(comm, 2), None).unwrap();
+    let coord =
+        HostCoordinator::bind_uds(&sock, HandshakePolicy::open_loopback(comm, 2), None).unwrap();
 
     let mut child = Command::new(&exe)
         .arg("--exact")

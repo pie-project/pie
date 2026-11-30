@@ -162,7 +162,10 @@ impl VmTracker {
             Some(ShardMutation::AllocPages { kind: k, pages }) if *k == kind => {
                 pages.extend_from_slice(ids);
             }
-            _ => s.ops.push(ShardMutation::AllocPages { kind, pages: ids.to_vec() }),
+            _ => s.ops.push(ShardMutation::AllocPages {
+                kind,
+                pages: ids.to_vec(),
+            }),
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -177,7 +180,10 @@ impl VmTracker {
             Some(ShardMutation::FreePages { kind: k, pages }) if *k == kind => {
                 pages.extend_from_slice(ids);
             }
-            _ => s.ops.push(ShardMutation::FreePages { kind, pages: ids.to_vec() }),
+            _ => s.ops.push(ShardMutation::FreePages {
+                kind,
+                pages: ids.to_vec(),
+            }),
         }
         self.has_pending.store(true, Ordering::Release);
     }
@@ -204,12 +210,18 @@ impl VmTracker {
                 .fetch_add(newly_unpinned.len() as u64, Ordering::Relaxed);
         }
         match s.ops.last_mut() {
-            Some(ShardMutation::UnpinPages { kind: k, pages, mode: m })
-                if *k == kind && *m == mode =>
-            {
+            Some(ShardMutation::UnpinPages {
+                kind: k,
+                pages,
+                mode: m,
+            }) if *k == kind && *m == mode => {
                 pages.extend(newly_unpinned);
             }
-            _ => s.ops.push(ShardMutation::UnpinPages { kind, pages: newly_unpinned, mode }),
+            _ => s.ops.push(ShardMutation::UnpinPages {
+                kind,
+                pages: newly_unpinned,
+                mode,
+            }),
         }
         if kind == PageKind::Kv {
             self.has_idle_unpinned.store(true, Ordering::Release);
@@ -236,9 +248,9 @@ impl VmTracker {
                     }
                 }
             }
-            s.ops.retain(|op| {
-                !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty())
-            });
+            s.ops.retain(
+                |op| !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty()),
+            );
             if s.ops.is_empty() {
                 self.has_pending.store(false, Ordering::Release);
             }
@@ -251,7 +263,11 @@ impl VmTracker {
 
     /// Flushes prior pending ops and then applies explicit `PinPages` ops
     /// directly without leaving failed pins in the pending queue.
-    pub fn apply_vm_pins(&self, engine: &mut ShardGroup, pin_ops: Vec<ShardMutation>) -> Result<()> {
+    pub fn apply_vm_pins(
+        &self,
+        engine: &mut ShardGroup,
+        pin_ops: Vec<ShardMutation>,
+    ) -> Result<()> {
         let _ = self.flush_pending_ops(engine)?;
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
@@ -364,13 +380,7 @@ impl VmTracker {
             return Ok(());
         }
 
-        let (
-            queued_ops,
-            re_pinned,
-            prev_budget_gen,
-            prev_applied_budget,
-            budget_update,
-        ) = {
+        let (queued_ops, re_pinned, prev_budget_gen, prev_applied_budget, budget_update) = {
             let mut s = self.state.lock().unwrap();
             self.has_pending.store(false, Ordering::Release);
             let ops = std::mem::take(&mut s.ops);
@@ -599,7 +609,10 @@ mod tests {
     use crate::store::kv::KvStore;
     use crate::store::kv::write::PageCommit;
     use engine::Error;
-    use engine::caps::{Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts};
+    use engine::caps::{
+        Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes,
+        PoolFacts,
+    };
     use engine::chunk::ChunkFacts;
     use engine::fire::{FrameSubmission, Lane, Step};
     use engine::load::{Budgets, Checkpoint, LoadFacts, LoadRequest, Loaded, Residency};
@@ -677,7 +690,10 @@ mod tests {
             Ok(ShardFacts {
                 kind: "mock-vm".into(),
                 page_size: 16,
-                loaded: Loaded { caps, facts: LoadFacts::default() },
+                loaded: Loaded {
+                    caps,
+                    facts: LoadFacts::default(),
+                },
                 device_facts: None,
                 readout_facts: ReadoutFacts::default(),
                 fire_ceiling: None,
@@ -712,7 +728,9 @@ mod tests {
             }
             let n = ops.len();
             self.seen.lock().unwrap().extend(ops);
-            Ok(ApplyAck { results: vec![ApplyResult::Unit; n] })
+            Ok(ApplyAck {
+                results: vec![ApplyResult::Unit; n],
+            })
         }
         fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
             Ok(FrameAck {
@@ -724,7 +742,9 @@ mod tests {
         }
     }
 
-    fn open_mock_vm_group(reject_pin: bool) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
+    fn open_mock_vm_group(
+        reject_pin: bool,
+    ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
         let reject = Arc::new(AtomicBool::new(reject_pin));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut group = ShardGroup::solo(Shard::local(Box::new(RejectPinBackend {
@@ -775,7 +795,9 @@ mod tests {
             let ws = store.create_shared_working_set();
             store.reserve(ws, 1).expect("reserve 1 page");
             let need = store.write_demand(ws, &[0]).expect("write demand");
-            let mut granted = store.reserve_device_pages(need).expect("reserve device page");
+            let mut granted = store
+                .reserve_device_pages(need)
+                .expect("reserve device page");
             let prepared = store
                 .prepare_write_reserved(ws, &[0], &mut granted)
                 .expect("prepare write");

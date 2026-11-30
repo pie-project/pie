@@ -756,9 +756,11 @@ impl Shell {
         // the next armed rung of its kind and replays its recorded body there.
         if forced.is_none()
             && !self.budget.buckets.is_empty()
-            && lanes
-                .iter()
-                .any(|seated| self.trace.facts.holds(seated.lane.word, poem_ir::Builtin::Scores))
+            && lanes.iter().any(|seated| {
+                self.trace
+                    .facts
+                    .holds(seated.lane.word, poem_ir::Builtin::Scores)
+            })
         {
             let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
             let all_decode = lane_rows.iter().all(|&r| r == 1);

@@ -88,16 +88,32 @@ pub trait Policy {
 
 impl Prefix {
     pub fn all(working_set: impl Into<WorkingSetId>) -> Prefix {
-        Prefix { working_set: working_set.into(), tokens: None }
+        Prefix {
+            working_set: working_set.into(),
+            tokens: None,
+        }
     }
     pub fn upto(working_set: impl Into<WorkingSetId>, tokens: u32) -> Prefix {
-        Prefix { working_set: working_set.into(), tokens: Some(tokens) }
+        Prefix {
+            working_set: working_set.into(),
+            tokens: Some(tokens),
+        }
     }
 }
 
 impl Value {
-    pub fn boolean(&self) -> Option<bool> { match self { Value::Boolean(b) => Some(*b), _ => None } }
-    pub fn int(&self) -> Option<i64> { match self { Value::Int(i) => Some(*i), _ => None } }
+    pub fn boolean(&self) -> Option<bool> {
+        match self {
+            Value::Boolean(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
     pub fn float(&self) -> Option<f64> {
         match self {
             Value::Float(f) => Some(*f),
@@ -105,7 +121,12 @@ impl Value {
             _ => None,
         }
     }
-    pub fn text(&self) -> Option<&str> { match self { Value::Text(t) => Some(t), _ => None } }
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Value::Text(t) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 pub trait Reading {
@@ -116,10 +137,18 @@ pub trait Reading {
 }
 
 impl Reading for Option<Value> {
-    fn boolean(&self) -> Option<bool> { self.as_ref()?.boolean() }
-    fn int(&self) -> Option<i64> { self.as_ref()?.int() }
-    fn float(&self) -> Option<f64> { self.as_ref()?.float() }
-    fn text(&self) -> Option<&str> { self.as_ref()?.text() }
+    fn boolean(&self) -> Option<bool> {
+        self.as_ref()?.boolean()
+    }
+    fn int(&self) -> Option<i64> {
+        self.as_ref()?.int()
+    }
+    fn float(&self) -> Option<f64> {
+        self.as_ref()?.float()
+    }
+    fn text(&self) -> Option<&str> {
+        self.as_ref()?.text()
+    }
 }
 
 pub fn hint(process: &str, name: &str) -> Option<Value> {
@@ -142,27 +171,52 @@ pub fn cached_on(working_set: &str, worker: &str) -> u32 {
 }
 
 pub fn hint_or_session(process: &snapshot::Process, name: &str) -> Option<Value> {
-    hint(&process.id, name)
-        .or_else(|| process.session.as_deref().and_then(|s| session_hint(s, name)))
+    hint(&process.id, name).or_else(|| {
+        process
+            .session
+            .as_deref()
+            .and_then(|s| session_hint(s, name))
+    })
 }
 
 impl snapshot::Process {
-    pub fn live(&self) -> bool { self.state != ProcessState::Exited }
-    pub fn queued(&self) -> bool { matches!(self.state, ProcessState::Pending | ProcessState::Waiting) }
-    pub fn running(&self) -> bool { self.state == ProcessState::Running }
-    pub fn started(&self) -> bool { self.live() && !self.queued() }
-    pub fn tenant(&self) -> &str { self.tenant.as_deref().unwrap_or("default") }
+    pub fn live(&self) -> bool {
+        self.state != ProcessState::Exited
+    }
+    pub fn queued(&self) -> bool {
+        matches!(self.state, ProcessState::Pending | ProcessState::Waiting)
+    }
+    pub fn running(&self) -> bool {
+        self.state == ProcessState::Running
+    }
+    pub fn started(&self) -> bool {
+        self.live() && !self.queued()
+    }
+    pub fn tenant(&self) -> &str {
+        self.tenant.as_deref().unwrap_or("default")
+    }
 }
 
 impl snapshot::Worker {
-    pub fn room(&self, tier: Tier) -> Option<&snapshot::Room> { self.tiers.iter().find(|r| r.tier == tier) }
-    pub fn device(&self) -> Option<&snapshot::Room> { self.room(Tier::Device) }
+    pub fn room(&self, tier: Tier) -> Option<&snapshot::Room> {
+        self.tiers.iter().find(|r| r.tier == tier)
+    }
+    pub fn device(&self) -> Option<&snapshot::Room> {
+        self.room(Tier::Device)
+    }
 }
 
 impl snapshot::WorkingSet {
-    pub fn retained(&self) -> bool { self.owner.is_none() }
+    pub fn retained(&self) -> bool {
+        self.owner.is_none()
+    }
     pub fn on(&self, worker: &str) -> u32 {
-        self.copies.iter().filter(|c| c.worker == worker).map(|c| c.tokens).max().unwrap_or(0)
+        self.copies
+            .iter()
+            .filter(|c| c.worker == worker)
+            .map(|c| c.tokens)
+            .max()
+            .unwrap_or(0)
     }
 }
 

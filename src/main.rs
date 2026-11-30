@@ -356,15 +356,24 @@ fn synthesize_cli_toml(args: &ServeArgs) -> Result<String> {
     eng.insert("type".into(), toml::Value::String(engine.to_string()));
     eng.insert("device".into(), toml::Value::Array(devices));
     if let Some(max_ctx) = args.max_context {
-        eng.insert("max_context".into(), toml::Value::Integer(i64::from(max_ctx)));
+        eng.insert(
+            "max_context".into(),
+            toml::Value::Integer(i64::from(max_ctx)),
+        );
     }
     if args.budget_device.is_some() || args.budget_host.is_some() {
         let mut mem = toml::Table::new();
         if let Some(bytes) = args.budget_device {
-            mem.insert("budget_device".into(), toml::Value::String(format!("{bytes}B")));
+            mem.insert(
+                "budget_device".into(),
+                toml::Value::String(format!("{bytes}B")),
+            );
         }
         if let Some(bytes) = args.budget_host {
-            mem.insert("budget_host".into(), toml::Value::String(format!("{bytes}B")));
+            mem.insert(
+                "budget_host".into(),
+                toml::Value::String(format!("{bytes}B")),
+            );
             mem.insert("budget_disk".into(), toml::Value::String("0B".into()));
         }
         eng.insert("memory".into(), toml::Value::Table(mem));
@@ -537,10 +546,14 @@ fn apply_serve_overrides(
     args: &ServeArgs,
 ) -> Result<()> {
     if args.pp.is_some() && !args.pp_shards.is_empty() {
-        bail!("`--pp` and `--pp-shards` are mutually exclusive; stage count is derived from `--pp-shards`");
+        bail!(
+            "`--pp` and `--pp-shards` are mutually exclusive; stage count is derived from `--pp-shards`"
+        );
     }
     if args.tp.is_some() && !args.tp_shards.is_empty() {
-        bail!("`--tp` and `--tp-shards` are mutually exclusive; rank count is derived from `--tp-shards`");
+        bail!(
+            "`--tp` and `--tp-shards` are mutually exclusive; rank count is derived from `--tp-shards`"
+        );
     }
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
@@ -606,7 +619,9 @@ async fn serve_multi_process(
         listen: ctrl_addr.to_string(),
         ..controller::Config::default()
     };
-    let ctrl = controller::run(ctrl_cfg).await.context("start controller")?;
+    let ctrl = controller::run(ctrl_cfg)
+        .await
+        .context("start controller")?;
 
     let listen = args
         .listen
@@ -773,10 +788,7 @@ mod tests {
         let args = empty_serve_args();
         let raw = synthesize_cli_toml(&args).expect("synthesize");
         let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
-        assert_eq!(
-            parsed["model"]["source"].as_str(),
-            args.model.as_deref()
-        );
+        assert_eq!(parsed["model"]["source"].as_str(), args.model.as_deref());
     }
 
     #[test]
@@ -825,8 +837,14 @@ yield = 0.25
         no_cli.budget_host = None;
         no_cli.yield_ratio = None;
         apply_serve_overrides(&mut cfg, None, &no_cli).unwrap();
-        assert_eq!(cfg.engine.memory.residency().device.budget, Some(8u64 << 30));
-        assert_eq!(cfg.engine.memory.residency().host_kv_budget, Some(4u64 << 30));
+        assert_eq!(
+            cfg.engine.memory.residency().device.budget,
+            Some(8u64 << 30)
+        );
+        assert_eq!(
+            cfg.engine.memory.residency().host_kv_budget,
+            Some(4u64 << 30)
+        );
         assert_eq!(cfg.engine.memory.yield_share, Some(0.25));
 
         // 2. CLI flags set -> CLI overrides config (`CLI > config`).
@@ -835,8 +853,14 @@ yield = 0.25
         with_cli.budget_host = Some(1_500_000_000);
         with_cli.yield_ratio = Some(0.75);
         apply_serve_overrides(&mut cfg, None, &with_cli).unwrap();
-        assert_eq!(cfg.engine.memory.residency().device.budget, Some(2_300_000_000));
-        assert_eq!(cfg.engine.memory.residency().host_kv_budget, Some(1_500_000_000));
+        assert_eq!(
+            cfg.engine.memory.residency().device.budget,
+            Some(2_300_000_000)
+        );
+        assert_eq!(
+            cfg.engine.memory.residency().host_kv_budget,
+            Some(1_500_000_000)
+        );
         assert_eq!(cfg.engine.memory.yield_share, Some(0.75));
     }
 }

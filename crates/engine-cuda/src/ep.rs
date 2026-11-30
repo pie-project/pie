@@ -529,7 +529,10 @@ pub fn wire_ipc_bootstrap(
     // SAFETY: allocates `total_bytes` on the bound CUDA device, zeroes the
     // signal region, and exports a 64-byte IPC handle for peer OS processes.
     unsafe {
-        check("cudaMalloc(ep_ipc)", rt::cudaMalloc(&raw mut own_raw, total_bytes))?;
+        check(
+            "cudaMalloc(ep_ipc)",
+            rt::cudaMalloc(&raw mut own_raw, total_bytes),
+        )?;
         check(
             "cudaMemset(ep_ipc_signals)",
             rt::cudaMemset(own_raw, 0, EP_SIGNAL_BYTES as usize),
@@ -796,7 +799,9 @@ impl EpRank {
 
     /// Exports movable per-layer expert weight planes for [`comm::GpuExpertExchanger`].
     #[must_use]
-    pub fn expert_planes_for_comm(&self) -> std::collections::BTreeMap<u32, Vec<comm::ExpertPlane>> {
+    pub fn expert_planes_for_comm(
+        &self,
+    ) -> std::collections::BTreeMap<u32, Vec<comm::ExpertPlane>> {
         self.banks
             .iter()
             .filter_map(|(&layer, res)| {

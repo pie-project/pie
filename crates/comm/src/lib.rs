@@ -36,9 +36,7 @@ pub use host::{HostClient, HostCoordinator, TransportAddr};
 pub use rebalance::{
     ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
 };
-pub use rendezvous::{
-    EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous,
-};
+pub use rendezvous::{EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
@@ -363,6 +361,9 @@ mod tests {
                 },
             ],
         };
-        assert!(matches!(dup_id.validate(), Err(CommError::InvalidConfig(_))));
+        assert!(matches!(
+            dup_id.validate(),
+            Err(CommError::InvalidConfig(_))
+        ));
     }
 }

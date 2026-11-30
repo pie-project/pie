@@ -758,7 +758,13 @@ pub(crate) fn build_frame_submission(
         flattened.extend(group);
     }
 
-    (FrameFire { steps, wave_slot: 0 }, flattened)
+    (
+        FrameFire {
+            steps,
+            wave_slot: 0,
+        },
+        flattened,
+    )
 }
 
 #[cfg(test)]

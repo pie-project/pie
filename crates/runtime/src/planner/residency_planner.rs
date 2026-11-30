@@ -2125,7 +2125,8 @@ impl ResidencyPlanner {
         let mut preempted = Vec::with_capacity(picks.len());
 
         for (pid, _expected) in picks {
-            let ws_ids = crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
+            let ws_ids =
+                crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
             let rs_ws_ids =
                 crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
             let pages: Vec<u32> = if let Some(stores) = &stores

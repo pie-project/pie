@@ -128,7 +128,9 @@ fn create_exported_device_buffer(
     // SAFETY: valid allocation info on `core.device`.
     let memory = unsafe { core.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
         // SAFETY: cleaning up `buffer` created above before returning error.
-        unsafe { core.device.destroy_buffer(buffer, None); }
+        unsafe {
+            core.device.destroy_buffer(buffer, None);
+        }
         core.fault("vkAllocateMemory(VkIpc)", e)
     })?;
     // SAFETY: binding `memory` to `buffer` at offset 0.
@@ -154,7 +156,14 @@ fn create_exported_device_buffer(
     })?;
     // SAFETY: Vulkan transfers ownership of the fresh POSIX FD to us.
     let owned = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd) };
-    Ok((ExportedBuffer { buffer, memory, size: req.size }, owned))
+    Ok((
+        ExportedBuffer {
+            buffer,
+            memory,
+            size: req.size,
+        },
+        owned,
+    ))
 }
 
 fn import_peer_device_buffer(
@@ -216,7 +225,11 @@ fn import_peer_device_buffer(
         }
         core.fault("vkBindBufferMemory(VkIpc import)", e)
     })?;
-    Ok(ExportedBuffer { buffer, memory, size: alloc_size.max(req.size) })
+    Ok(ExportedBuffer {
+        buffer,
+        memory,
+        size: alloc_size.max(req.size),
+    })
 }
 
 fn create_exported_semaphore(
@@ -235,7 +248,9 @@ fn create_exported_semaphore(
     // SAFETY: semaphore was created with `OPAQUE_FD` export flag.
     let raw_fd = unsafe { ext_sem_fd.get_semaphore_fd(&fd_info) }.map_err(|e| {
         // SAFETY: cleaning up `sem` created above before returning error.
-        unsafe { core.device.destroy_semaphore(sem, None); }
+        unsafe {
+            core.device.destroy_semaphore(sem, None);
+        }
         core.fault("vkGetSemaphoreFdKHR(VkIpc)", e)
     })?;
     // SAFETY: Vulkan hands ownership of `raw_fd` to us.
@@ -283,7 +298,9 @@ impl VkIpcGroup {
         if !enabled.external_memory_fd || !enabled.external_semaphore_fd {
             return Err(Fault::Device {
                 call: "VkIpcGroup::open",
-                why: "Vulkan device lacks VK_KHR_external_memory_fd or VK_KHR_external_semaphore_fd".into(),
+                why:
+                    "Vulkan device lacks VK_KHR_external_memory_fd or VK_KHR_external_semaphore_fd"
+                        .into(),
             });
         }
         let rank = handshake.rank;
@@ -304,15 +321,19 @@ impl VkIpcGroup {
         let (local_buf, local_mem_fd) = create_exported_device_buffer(&core, &ext_mem_fd, slab)?;
         let local_alloc_size = local_buf.size;
 
-        let mut ready_sems: Vec<Vec<Option<vk::Semaphore>>> =
-            (0..world).map(|_| (0..world).map(|_| None).collect()).collect();
-        let mut done_sems: Vec<Vec<Option<vk::Semaphore>>> =
-            (0..world).map(|_| (0..world).map(|_| None).collect()).collect();
+        let mut ready_sems: Vec<Vec<Option<vk::Semaphore>>> = (0..world)
+            .map(|_| (0..world).map(|_| None).collect())
+            .collect();
+        let mut done_sems: Vec<Vec<Option<vk::Semaphore>>> = (0..world)
+            .map(|_| (0..world).map(|_| None).collect())
+            .collect();
 
         let mut owned_fds: Vec<OwnedFd> = Vec::with_capacity(1 + 2 * (world as usize - 1));
         owned_fds.push(local_mem_fd);
         for p in 0..world {
-            if p == rank { continue; }
+            if p == rank {
+                continue;
+            }
             let (rs, rfd) = create_exported_semaphore(&core, &ext_sem_fd)?;
             let (ds, dfd) = create_exported_semaphore(&core, &ext_sem_fd)?;
             ready_sems[rank as usize][p as usize] = Some(rs);
@@ -354,7 +375,9 @@ impl VkIpcGroup {
             peer_buffers.push(import_peer_device_buffer(&core, slab, peer_alloc, mem_fd)?);
             // Peer `r` exported `(ready[r->p], done[p->r])` for every `p != r` in ascending order.
             for p in 0..world {
-                if p == r as u32 { continue; }
+                if p == r as u32 {
+                    continue;
+                }
                 let rfd = it.next().ok_or_else(|| Fault::Device {
                     call: "VkIpcGroup::open",
                     why: format!("peer {r} missing ready semaphore FD"),
@@ -364,8 +387,10 @@ impl VkIpcGroup {
                     why: format!("peer {r} missing done semaphore FD"),
                 })?;
                 if p == rank {
-                    ready_sems[r][rank as usize] = Some(import_peer_semaphore(&core, &ext_sem_fd, rfd)?);
-                    done_sems[rank as usize][r] = Some(import_peer_semaphore(&core, &ext_sem_fd, dfd)?);
+                    ready_sems[r][rank as usize] =
+                        Some(import_peer_semaphore(&core, &ext_sem_fd, rfd)?);
+                    done_sems[rank as usize][r] =
+                        Some(import_peer_semaphore(&core, &ext_sem_fd, dfd)?);
                 }
             }
         }
@@ -471,7 +496,13 @@ impl VkIpcGroup {
     /// Direct GPU-to-GPU P2P send from `local_src` (`vk::Buffer` on this rank)
     /// into this rank's exported IPC slab, signaling `dst_rank` via `VK_KHR_external_semaphore_fd`
     /// and waiting for `dst_rank`'s `done` semaphore.
-    pub fn send_d2d(&self, dst_rank: u32, local_src: vk::Buffer, src_off: u64, bytes: u64) -> Result<()> {
+    pub fn send_d2d(
+        &self,
+        dst_rank: u32,
+        local_src: vk::Buffer,
+        src_off: u64,
+        bytes: u64,
+    ) -> Result<()> {
         if dst_rank >= self.world || dst_rank == self.rank || bytes == 0 {
             return Ok(());
         }
@@ -490,7 +521,13 @@ impl VkIpcGroup {
 
     /// Direct GPU-to-GPU P2P recv from `src_rank`'s imported IPC slab directly into
     /// `local_dst` (`vk::Buffer` on this rank) via `vkCmdCopyBuffer` + external semaphores.
-    pub fn recv_d2d(&self, src_rank: u32, local_dst: vk::Buffer, dst_off: u64, bytes: u64) -> Result<()> {
+    pub fn recv_d2d(
+        &self,
+        src_rank: u32,
+        local_dst: vk::Buffer,
+        dst_off: u64,
+        bytes: u64,
+    ) -> Result<()> {
         if src_rank >= self.world || src_rank == self.rank || bytes == 0 {
             return Ok(());
         }
@@ -500,7 +537,15 @@ impl VkIpcGroup {
         let mut off = 0u64;
         while off < bytes {
             let chunk = (bytes - off).min(self.slab_bytes);
-            self.submit_copy_with_sems(peer_slab, 0, local_dst, dst_off + off, chunk, &[ready], &[done])?;
+            self.submit_copy_with_sems(
+                peer_slab,
+                0,
+                local_dst,
+                dst_off + off,
+                chunk,
+                &[ready],
+                &[done],
+            )?;
             off += chunk;
         }
         Ok(())

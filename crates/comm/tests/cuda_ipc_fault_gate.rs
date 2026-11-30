@@ -47,8 +47,8 @@ fn run_rank1_child(addr: &str) {
         }],
         auth: CommAuth::None,
     };
-    let gpu = GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0)
-        .expect("rank 1 open GpuComm");
+    let gpu =
+        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 1 open GpuComm");
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();
     // SAFETY: allocating a small test device buffer and stream on device 0.
@@ -84,7 +84,10 @@ fn run_rank1_child(addr: &str) {
         .expect("rank 1 step 1 all_reduce");
         // SAFETY: draining step 1 before parking.
         unsafe {
-            assert_eq!(rt::cudaStreamSynchronize(stream), rt::cudaError::cudaSuccess);
+            assert_eq!(
+                rt::cudaStreamSynchronize(stream),
+                rt::cudaError::cudaSuccess
+            );
         }
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(101);
@@ -135,8 +138,8 @@ fn verify_mid_collective_peer_death(coord: HostCoordinator, label: &str) {
         }],
         auth: CommAuth::None,
     };
-    let gpu = GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0)
-        .expect("rank 0 open GpuComm");
+    let gpu =
+        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");
 
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();
@@ -164,7 +167,11 @@ fn verify_mid_collective_peer_death(coord: HostCoordinator, label: &str) {
     // abort pump, this call hangs forever inside `cuStreamWaitValue32_v2`.
     let sync_rc = unsafe { rt::cudaStreamSynchronize(stream) };
     let elapsed = t0.elapsed();
-    assert_eq!(sync_rc, rt::cudaError::cudaSuccess, "[{label}] stream sync failed");
+    assert_eq!(
+        sync_rc,
+        rt::cudaError::cudaSuccess,
+        "[{label}] stream sync failed"
+    );
     assert!(
         elapsed < Duration::from_secs(5),
         "[{label}] stream unblock took too long: {elapsed:?}"
@@ -182,9 +189,9 @@ fn verify_mid_collective_peer_death(coord: HostCoordinator, label: &str) {
     while gpu.abort_reason().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let reason = gpu
-        .abort_reason()
-        .unwrap_or_else(|| panic!("[{label}] expected GpuComm::abort_reason() to be Some after peer exit"));
+    let reason = gpu.abort_reason().unwrap_or_else(|| {
+        panic!("[{label}] expected GpuComm::abort_reason() to be Some after peer exit")
+    });
     eprintln!("[{label}] mid-collective peer exit unblocked in {elapsed:?}; abort_reason={reason}");
 
     // Any subsequent collective must fail immediately with structured CommError::Disconnected.
@@ -226,10 +233,8 @@ fn cuda_ipc_mid_collective_peer_exit_unblocks_over_tcp_and_uds() {
 
     #[cfg(unix)]
     {
-        let sock_dir = std::env::temp_dir().join(format!(
-            "pie-cuda-ipc-fault-uds-{}",
-            std::process::id()
-        ));
+        let sock_dir =
+            std::env::temp_dir().join(format!("pie-cuda-ipc-fault-uds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&sock_dir);
         let uds_coord = HostCoordinator::bind_uds(
             sock_dir.join("tp.sock"),
@@ -281,8 +286,8 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
         }],
         auth: CommAuth::None,
     };
-    let gpu = GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0)
-        .expect("rank 0 open GpuComm");
+    let gpu =
+        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");
 
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();
@@ -308,7 +313,10 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
             rt::cudaStreamCreateWithFlags(&raw mut stream, rt::cudaStreamNonBlocking),
             rt::cudaError::cudaSuccess
         );
-        for (g, ge) in [(&raw mut graph1, &raw mut exec1), (&raw mut graph2, &raw mut exec2)] {
+        for (g, ge) in [
+            (&raw mut graph1, &raw mut exec1),
+            (&raw mut graph2, &raw mut exec2),
+        ] {
             assert_eq!(
                 rt::cudaStreamBeginCapture(
                     stream,
@@ -325,7 +333,10 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
                 stream as usize as u64,
             )
             .expect("capture all_reduce");
-            assert_eq!(rt::cudaStreamEndCapture(stream, g), rt::cudaError::cudaSuccess);
+            assert_eq!(
+                rt::cudaStreamEndCapture(stream, g),
+                rt::cudaError::cudaSuccess
+            );
             assert_eq!(
                 rt::cudaGraphInstantiate(ge, *g, 0),
                 rt::cudaError::cudaSuccess
@@ -333,8 +344,14 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
         }
 
         // Step 1 (healthy): launch captured graph 1 and verify exact 1.5 + 2.0 = 3.5 sum.
-        assert_eq!(rt::cudaGraphLaunch(exec1, stream), rt::cudaError::cudaSuccess);
-        assert_eq!(rt::cudaStreamSynchronize(stream), rt::cudaError::cudaSuccess);
+        assert_eq!(
+            rt::cudaGraphLaunch(exec1, stream),
+            rt::cudaError::cudaSuccess
+        );
+        assert_eq!(
+            rt::cudaStreamSynchronize(stream),
+            rt::cudaError::cudaSuccess
+        );
         let mut out = [0.0f32; 16];
         assert_eq!(
             rt::cudaMemcpy(
@@ -379,7 +396,9 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
     let _ = child.kill();
     let _ = child.wait();
 
-    fire_thread.join().expect("fire thread must unblock without deadlock");
+    fire_thread
+        .join()
+        .expect("fire thread must unblock without deadlock");
     let elapsed = t_kill.elapsed();
     assert!(
         elapsed < Duration::from_secs(5),

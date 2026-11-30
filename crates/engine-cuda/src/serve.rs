@@ -1698,11 +1698,8 @@ impl Shell {
     /// [`crate::window::Admit::Island`] so surrounding compute layers capture
     /// and replay as CUDA graphs.
     pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
-        self.host_comm_regions = crate::exports::regions_host_comm(
-            &self.trace,
-            &self.compiled,
-            host_comm.as_deref(),
-        );
+        self.host_comm_regions =
+            crate::exports::regions_host_comm(&self.trace, &self.compiled, host_comm.as_deref());
         self.segments.clear();
         self.host_comm = host_comm;
     }

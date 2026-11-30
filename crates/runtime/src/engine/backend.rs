@@ -268,15 +268,28 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         map: Arc<Mutex<HashMap<::engine::fire::FrameId, ::engine::fire::FrameId>>>,
     }
     impl<E: ::engine::Engine> ::engine::driver::DeviceDriver for TestEngineDriver<E> {
-        fn kind(&self) -> &'static str { self.inner.kind() }
-        fn bind_thread(&mut self) -> ::engine::Result<()> { self.inner.bind_thread() }
-        fn load(&mut self, req: ::engine::load::LoadRequest) -> ::engine::Result<::engine::driver::DriverLoaded> {
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        fn bind_thread(&mut self) -> ::engine::Result<()> {
+            self.inner.bind_thread()
+        }
+        fn load(
+            &mut self,
+            req: ::engine::load::LoadRequest,
+        ) -> ::engine::Result<::engine::driver::DriverLoaded> {
             let loaded = self.inner.load(req)?;
             ::engine::driver::driver_loaded_from_engine(&mut self.inner, loaded)
         }
-        fn live(&self) -> ::engine::live::Live { self.inner.live() }
-        fn host_room(&self) -> Option<::engine::HostRoom> { self.inner.host_room() }
-        fn committed_covers(&self) -> &'static [&'static str] { self.inner.committed_covers() }
+        fn live(&self) -> ::engine::live::Live {
+            self.inner.live()
+        }
+        fn host_room(&self) -> Option<::engine::HostRoom> {
+            self.inner.host_room()
+        }
+        fn committed_covers(&self) -> &'static [&'static str] {
+            self.inner.committed_covers()
+        }
         fn on_complete(&mut self, sink: ::engine::CompletionSink) {
             if let Some(c) = self.inner.completion() {
                 let (cur, map) = (Arc::clone(&self.cur_client), Arc::clone(&self.map));
@@ -288,7 +301,11 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                         .copied()
                         .unwrap_or_else(|| {
                             let c = cur.load(Ordering::Acquire);
-                            if c != u64::MAX { ::engine::fire::FrameId(c) } else { done.frame }
+                            if c != u64::MAX {
+                                ::engine::fire::FrameId(c)
+                            } else {
+                                done.frame
+                            }
                         });
                     done.frame = mapped;
                     sink(done, outcome);
@@ -296,62 +313,136 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             }
         }
         fn expect_fire(&mut self, step: &::engine::fire::Step) {
-            if let Some(c) = self.inner.completion() { c.expect_fire(step); }
+            if let Some(c) = self.inner.completion() {
+                c.expect_fire(step);
+            }
         }
-        fn submit(&mut self, id: ::engine::fire::FrameId, f: &::engine::fire::FrameSubmission) -> ::engine::Result<::engine::fire::FrameTicket> {
+        fn submit(
+            &mut self,
+            id: ::engine::fire::FrameId,
+            f: &::engine::fire::FrameSubmission,
+        ) -> ::engine::Result<::engine::fire::FrameTicket> {
             self.cur_client.store(id.0, Ordering::Release);
             let res = self.inner.submit(f);
             self.cur_client.store(u64::MAX, Ordering::Release);
-            if let Ok(ref t) = res && !t.steps.is_empty() {
+            if let Ok(ref t) = res
+                && !t.steps.is_empty()
+            {
                 self.map.lock().unwrap().insert(t.id, id);
             }
             res
         }
-        fn settle_frame(&mut self, t: &mut ::engine::fire::FrameTicket) -> ::engine::Result<()> { self.inner.settle_frame(t) }
+        fn settle_frame(&mut self, t: &mut ::engine::fire::FrameTicket) -> ::engine::Result<()> {
+            self.inner.settle_frame(t)
+        }
         fn publish_landed(&mut self) -> ::engine::Result<()> {
-            if let Some(c) = self.inner.completion() { c.publish_landed() } else { Ok(()) }
+            if let Some(c) = self.inner.completion() {
+                c.publish_landed()
+            } else {
+                Ok(())
+            }
         }
-        fn prewarm_programs(&mut self, regs: &[::engine::ProgramRegistration]) -> ::engine::Result<()> {
+        fn prewarm_programs(
+            &mut self,
+            regs: &[::engine::ProgramRegistration],
+        ) -> ::engine::Result<()> {
             let k = self.inner.kind();
-            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "prewarm_programs"))?.prewarm(regs)
+            self.inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "prewarm_programs"))?
+                .prewarm(regs)
         }
-        fn register_program(&mut self, reg: &::engine::ProgramRegistration) -> ::engine::Result<(::engine::ProgramId, ::engine::FireFacts)> {
+        fn register_program(
+            &mut self,
+            reg: &::engine::ProgramRegistration,
+        ) -> ::engine::Result<(::engine::ProgramId, ::engine::FireFacts)> {
             let k = self.inner.kind();
-            let id = self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "register_program"))?.register(reg)?;
-            let ff = self.inner.programs_ref().and_then(|p| p.fire_facts(id, &::engine::BindExtents::default()).ok()).unwrap_or_default();
+            let id = self
+                .inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "register_program"))?
+                .register(reg)?;
+            let ff = self
+                .inner
+                .programs_ref()
+                .and_then(|p| p.fire_facts(id, &::engine::BindExtents::default()).ok())
+                .unwrap_or_default();
             Ok((id, ff))
         }
         fn close_program(&mut self, id: ::engine::ProgramId) -> ::engine::Result<()> {
             let k = self.inner.kind();
-            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "close_program"))?.close_program(id)
+            self.inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "close_program"))?
+                .close_program(id)
         }
-        fn bind_instance(&mut self, b: &::engine::InstanceBinding) -> ::engine::Result<::engine::BoundInstance> {
+        fn bind_instance(
+            &mut self,
+            b: &::engine::InstanceBinding,
+        ) -> ::engine::Result<::engine::BoundInstance> {
             let k = self.inner.kind();
-            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "bind_instance"))?.bind(b)
+            self.inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "bind_instance"))?
+                .bind(b)
         }
         fn close_instance(&mut self, id: ::engine::InstanceId) -> ::engine::Result<u64> {
             let k = self.inner.kind();
-            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "close_instance"))?.close(id)
+            self.inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "close_instance"))?
+                .close(id)
         }
-        fn beam_list(&mut self, inst: ::engine::InstanceId, beam: u32) -> ::engine::Result<Vec<u32>> {
+        fn beam_list(
+            &mut self,
+            inst: ::engine::InstanceId,
+            beam: u32,
+        ) -> ::engine::Result<Vec<u32>> {
             let k = self.inner.kind();
-            self.inner.programs().ok_or_else(|| ::engine::Error::unsupported(k, "beam_list"))?.beam_list(inst, beam)
+            self.inner
+                .programs()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "beam_list"))?
+                .beam_list(inst, beam)
         }
-        fn open_channel(&mut self, reg: &::engine::ChannelRegistration) -> ::engine::Result<::engine::RegisteredChannel> {
+        fn open_channel(
+            &mut self,
+            reg: &::engine::ChannelRegistration,
+        ) -> ::engine::Result<::engine::RegisteredChannel> {
             let k = self.inner.kind();
-            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "open_channel"))?.open(reg)
+            self.inner
+                .channels()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "open_channel"))?
+                .open(reg)
         }
         fn close_channel(&mut self, id: ::engine::ChannelId) -> ::engine::Result<()> {
             let k = self.inner.kind();
-            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "close_channel"))?.close(id)
+            self.inner
+                .channels()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "close_channel"))?
+                .close(id)
         }
-        fn publish_channel(&mut self, inst: ::engine::InstanceId, ch: u32, cell: &[u8]) -> ::engine::Result<bool> {
+        fn publish_channel(
+            &mut self,
+            inst: ::engine::InstanceId,
+            ch: u32,
+            cell: &[u8],
+        ) -> ::engine::Result<bool> {
             let k = self.inner.kind();
-            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "publish_channel"))?.publish(inst, ch, cell)
+            self.inner
+                .channels()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "publish_channel"))?
+                .publish(inst, ch, cell)
         }
-        fn take_channel(&mut self, inst: ::engine::InstanceId, ch: u32) -> ::engine::Result<Option<Vec<u8>>> {
+        fn take_channel(
+            &mut self,
+            inst: ::engine::InstanceId,
+            ch: u32,
+        ) -> ::engine::Result<Option<Vec<u8>>> {
             let k = self.inner.kind();
-            self.inner.channels().ok_or_else(|| ::engine::Error::unsupported(k, "take_channel"))?.take(inst, ch)
+            self.inner
+                .channels()
+                .ok_or_else(|| ::engine::Error::unsupported(k, "take_channel"))?
+                .take(inst, ch)
         }
     }
 

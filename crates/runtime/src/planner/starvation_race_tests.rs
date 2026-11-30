@@ -7478,9 +7478,7 @@ async fn the_test_pause_policy_parks_a_set_in_its_window_and_resumes_it_after() 
     let component = builtins::policy("test-pause").expect("built with test-policies");
     let imports = host.load("test-pause", component.component).unwrap();
     assert!(
-        imports
-            .iter()
-            .any(|i| i == ::policy::tables::SCHEDULE_HOLD),
+        imports.iter().any(|i| i == ::policy::tables::SCHEDULE_HOLD),
         "it writes schedule/hold: {imports:?}"
     );
     // Each round's committed hold rows, enacted as the port enacts them.

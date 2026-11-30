@@ -28,7 +28,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::dispatch::{dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply};
+use crate::dispatch::{
+    dispatch_async_fire, dispatch_sync, dispatch_sync_fire, encode_sync_fire_reply,
+};
 
 pub const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(2);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,7 +48,8 @@ fn heartbeat_timeout_for_tx_bytes(tx_bytes: usize) -> Duration {
     if tx_bytes <= LARGE_TX_GRACE_THRESHOLD {
         return HEARTBEAT_TIMEOUT;
     }
-    let extra_secs = ((tx_bytes / LARGE_TX_FLOOR_BYTES_PER_SEC) as u64).clamp(1, LARGE_TX_MAX_GRACE_SECS);
+    let extra_secs =
+        ((tx_bytes / LARGE_TX_FLOOR_BYTES_PER_SEC) as u64).clamp(1, LARGE_TX_MAX_GRACE_SECS);
     HEARTBEAT_TIMEOUT + Duration::from_secs(extra_secs)
 }
 
@@ -64,13 +67,25 @@ fn shared_remote_runtime() -> Result<&'static tokio::runtime::Handle> {
     static RT: OnceLock<std::result::Result<tokio::runtime::Handle, String>> = OnceLock::new();
     match RT.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new().name("pie-shard-remote-io".into()).spawn(move || {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => { let _ = tx.send(Ok(rt.handle().clone())); rt.block_on(std::future::pending::<()>()); }
-                Err(e) => { let _ = tx.send(Err(format!("build shard remote tokio rt: {e}"))); }
-            }
-        }).map_err(|e| format!("spawn shard remote io thread: {e}"))?;
-        rx.recv().map_err(|_| "shard remote io thread exited during init".to_string())?
+        thread::Builder::new()
+            .name("pie-shard-remote-io".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let _ = tx.send(Ok(rt.handle().clone()));
+                        rt.block_on(std::future::pending::<()>());
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("build shard remote tokio rt: {e}")));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn shard remote io thread: {e}"))?;
+        rx.recv()
+            .map_err(|_| "shard remote io thread exited during init".to_string())?
     }) {
         Ok(h) => Ok(h),
         Err(msg) => Err(Error::Load(msg.clone())),
@@ -78,9 +93,15 @@ fn shared_remote_runtime() -> Result<&'static tokio::runtime::Handle> {
 }
 
 pub fn load_auth_token_file(path: &Path) -> Result<String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| Error::Load(format!("cannot read auth token {}: {e}", path.display())))?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| Error::Load(format!("cannot read auth token {}: {e}", path.display())))?;
     let tok = raw.trim().to_string();
-    if tok.is_empty() { return Err(Error::Load(format!("shard auth token file {} is empty", path.display()))); }
+    if tok.is_empty() {
+        return Err(Error::Load(format!(
+            "shard auth token file {} is empty",
+            path.display()
+        )));
+    }
     Ok(tok)
 }
 
@@ -93,10 +114,17 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RejectCode { AuthFailed, AbiMismatch, Internal }
+pub enum RejectCode {
+    AuthFailed,
+    AbiMismatch,
+    Internal,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ClientHello { handshake: ShardHandshake, auth_token: String }
+struct ClientHello {
+    handshake: ShardHandshake,
+    auth_token: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ServerHello {
@@ -115,7 +143,12 @@ pub struct RemoteConnectConfig {
 impl RemoteConnectConfig {
     #[must_use]
     pub fn new(auth_token: impl Into<String>) -> Self {
-        Self { auth_token: auth_token.into(), handshake: ShardHandshake::default(), expected_cert_sha256: None, connect_timeout: Duration::from_secs(15) }
+        Self {
+            auth_token: auth_token.into(),
+            handshake: ShardHandshake::default(),
+            expected_cert_sha256: None,
+            connect_timeout: Duration::from_secs(15),
+        }
     }
 }
 
@@ -147,17 +180,24 @@ fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 5);
     out.push(tag);
     let len = body.len();
-    if len < 0x80 { out.push(len as u8); }
-    else if len <= 0xff { out.extend_from_slice(&[0x81, len as u8]); }
-    else if len <= 0xffff { out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]); }
-    else { out.extend_from_slice(&[0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]); }
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.extend_from_slice(&[0x81, len as u8]);
+    } else if len <= 0xffff {
+        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    } else {
+        out.extend_from_slice(&[0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    }
     out.extend_from_slice(body);
     out
 }
 
 fn der_seq(items: &[&[u8]]) -> Vec<u8> {
     let mut body = Vec::with_capacity(items.iter().map(|s| s.len()).sum());
-    for item in items { body.extend_from_slice(item); }
+    for item in items {
+        body.extend_from_slice(item);
+    }
     der_tlv(0x30, &body)
 }
 
@@ -169,11 +209,22 @@ fn der_bits(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn generate_self_signed_ed25519_cert() -> Result<(Vec<u8>, Vec<u8>, [u8; 32])> {
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| Error::Load("generate Ed25519 keypair".into()))?;
-    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| Error::Load("parse Ed25519 PKCS#8".into()))?;
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| Error::Load("generate Ed25519 keypair".into()))?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| Error::Load("parse Ed25519 PKCS#8".into()))?;
     let alg = der_seq(&[&der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
-    let name = der_seq(&[&der_tlv(0x31, &der_seq(&[&der_tlv(0x06, &[0x55, 0x04, 0x03]), &der_tlv(0x0c, b"pie-shard")]))]);
-    let validity = der_seq(&[&der_tlv(0x17, b"200101000000Z"), &der_tlv(0x17, b"491231235959Z")]);
+    let name = der_seq(&[&der_tlv(
+        0x31,
+        &der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            &der_tlv(0x0c, b"pie-shard"),
+        ]),
+    )]);
+    let validity = der_seq(&[
+        &der_tlv(0x17, b"200101000000Z"),
+        &der_tlv(0x17, b"491231235959Z"),
+    ]);
     let spki = der_seq(&[&alg, &der_bits(kp.public_key().as_ref())]);
     let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
     let serial = der_tlv(0x02, &[0x01]);
@@ -184,7 +235,9 @@ fn generate_self_signed_ed25519_cert() -> Result<(Vec<u8>, Vec<u8>, [u8; 32])> {
     Ok((cert_der, pkcs8.as_ref().to_vec(), sha256))
 }
 
-fn ensure_crypto_provider() { let _ = rustls::crypto::ring::default_provider().install_default(); }
+fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 #[derive(Debug)]
 struct ShardCertVerifier {
@@ -194,23 +247,43 @@ struct ShardCertVerifier {
 
 impl ServerCertVerifier for ShardCertVerifier {
     fn verify_server_cert(
-        &self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>],
-        _: &ServerName<'_>, _: &[u8], _: UnixTime,
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if let Some(expected) = &self.expected_sha256
             && !ct_eq(digest(&SHA256, end_entity.as_ref()).as_ref(), expected)
         {
-            return Err(rustls::Error::General("remote shard TLS certificate SHA-256 mismatch".into()));
+            return Err(rustls::Error::General(
+                "remote shard TLS certificate SHA-256 mismatch".into(),
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is disabled; TLS 1.3 required".into()))
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 is disabled; TLS 1.3 required".into(),
+        ))
     }
-    fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(msg, cert, dss, &self.algs)
     }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { self.algs.supported_schemes() }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
 }
 
 fn build_server_tls_config() -> Result<(Arc<rustls::ServerConfig>, [u8; 32])> {
@@ -218,7 +291,10 @@ fn build_server_tls_config() -> Result<(Arc<rustls::ServerConfig>, [u8; 32])> {
     let (cert_der, pkcs8_der, sha256) = generate_self_signed_ed25519_cert()?;
     let cfg = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)))
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+        )
         .map_err(|e| Error::Load(format!("build shard TLS 1.3 server config: {e}")))?;
     Ok((Arc::new(cfg), sha256))
 }
@@ -228,16 +304,27 @@ fn build_client_tls_config(expected_sha256: Option<[u8; 32]>) -> Result<Arc<rust
     let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
     let cfg = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(ShardCertVerifier { expected_sha256, algs }))
+        .with_custom_certificate_verifier(Arc::new(ShardCertVerifier {
+            expected_sha256,
+            algs,
+        }))
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
 // --- Async length-prefixed framing ---
 
-async fn write_tagged_frame<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let total = payload.len().checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
-    let len = u32::try_from(total).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32"))?;
+async fn write_tagged_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let total = payload
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+    let len = u32::try_from(total)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32"))?;
     w.write_all(&len.to_le_bytes()).await?;
     w.write_all(&[tag]).await?;
     w.write_all(payload).await?;
@@ -250,8 +337,12 @@ async fn write_tagged_frame_timed<W: tokio::io::AsyncWrite + Unpin>(
     payload: &[u8],
     chunk_timeout: Duration,
 ) -> io::Result<()> {
-    let total = payload.len().checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
-    let len = u32::try_from(total).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32"))?;
+    let total = payload
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+    let len = u32::try_from(total)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame exceeds u32"))?;
     let mut hdr = [0u8; 5];
     hdr[..4].copy_from_slice(&len.to_le_bytes());
     hdr[4] = tag;
@@ -261,7 +352,9 @@ async fn write_tagged_frame_timed<W: tokio::io::AsyncWrite + Unpin>(
     for chunk in payload.chunks(64 * 1024) {
         tokio::time::timeout(chunk_timeout, w.write_all(chunk))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "frame payload write timed out"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "frame payload write timed out")
+            })??;
     }
     tokio::time::timeout(chunk_timeout, w.flush())
         .await
@@ -277,7 +370,10 @@ async fn read_tagged_frame_bounded<R: tokio::io::AsyncRead + Unpin>(
     r.read_exact(&mut hdr).await?;
     let len = u32::from_le_bytes(hdr) as usize;
     if len == 0 || len > max_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid frame length {len}")));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length {len}"),
+        ));
     }
     let mut tag = [0u8; 1];
     r.read_exact(&mut tag).await?;
@@ -286,21 +382,34 @@ async fn read_tagged_frame_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok((tag[0], buf))
 }
 
-async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+async fn read_tagged_frame<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<(u8, Vec<u8>)> {
     read_tagged_frame_bounded(r, MAX_FRAME_BYTES).await
 }
 
-async fn write_msg<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
-    let payload = rmp_serde::to_vec_named(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+async fn write_msg<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(
+    w: &mut W,
+    msg: &T,
+) -> io::Result<()> {
+    let payload = rmp_serde::to_vec_named(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     write_tagged_frame(w, 0x00, &payload).await
 }
 
-async fn read_msg<R: tokio::io::AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(r: &mut R) -> io::Result<T> {
+async fn read_msg<R: tokio::io::AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+) -> io::Result<T> {
     let (_, payload) = read_tagged_frame_bounded(r, MAX_HANDSHAKE_BYTES).await?;
-    rmp_serde::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    rmp_serde::from_slice(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
-async fn timed_io<T>(dur: Duration, label: &str, fut: impl std::future::Future<Output = io::Result<T>>) -> Result<T> {
+async fn timed_io<T>(
+    dur: Duration,
+    label: &str,
+    fut: impl std::future::Future<Output = io::Result<T>>,
+) -> Result<T> {
     match tokio::time::timeout(dur, fut).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(Error::Disconnected(format!("{label}: {e}"))),
@@ -310,14 +419,28 @@ async fn timed_io<T>(dur: Duration, label: &str, fut: impl std::future::Future<O
 
 // --- RemoteClient ---
 
-enum ClientOutMsg { Frame { tag: u8, payload: Vec<u8> }, Ping, Shutdown }
-enum ClientWriteEv { PingFlushed, Failed(String) }
+enum ClientOutMsg {
+    Frame { tag: u8, payload: Vec<u8> },
+    Ping,
+    Shutdown,
+}
+enum ClientWriteEv {
+    PingFlushed,
+    Failed(String),
+}
 enum PingState {
     Idle,
     Queued,
-    AwaitingPong { sent_at: tokio::time::Instant, timeout: Duration },
+    AwaitingPong {
+        sent_at: tokio::time::Instant,
+        timeout: Duration,
+    },
 }
-enum ClientInReply { Sync(Vec<u8>), Fire(Vec<u8>), Disconnected(String) }
+enum ClientInReply {
+    Sync(Vec<u8>),
+    Fire(Vec<u8>),
+    Disconnected(String),
+}
 
 pub(crate) struct RemoteClient {
     addr: String,
@@ -339,25 +462,68 @@ async fn connect_and_handshake(
     addr: &str,
     tls_cfg: Arc<rustls::ClientConfig>,
     cfg: &RemoteConnectConfig,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, String, ProtocolVersion)> {
-    let tcp = timed_io(cfg.connect_timeout, &format!("connect {addr}"), TcpStream::connect(addr)).await?;
+) -> Result<(
+    tokio_rustls::client::TlsStream<TcpStream>,
+    String,
+    ProtocolVersion,
+)> {
+    let tcp = timed_io(
+        cfg.connect_timeout,
+        &format!("connect {addr}"),
+        TcpStream::connect(addr),
+    )
+    .await?;
     let _ = tcp.set_nodelay(true);
     let sn = ServerName::try_from("pie-shard.local").expect("static DNS name");
-    let mut tls = match tokio::time::timeout(cfg.connect_timeout, TlsConnector::from(tls_cfg).connect(sn, tcp)).await {
+    let mut tls = match tokio::time::timeout(
+        cfg.connect_timeout,
+        TlsConnector::from(tls_cfg).connect(sn, tcp),
+    )
+    .await
+    {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(Error::Load(format!("TLS 1.3 handshake with {addr} failed: {e}"))),
-        Err(_) => return Err(Error::Disconnected(format!("TLS 1.3 handshake with {addr} timed out"))),
+        Ok(Err(e)) => {
+            return Err(Error::Load(format!(
+                "TLS 1.3 handshake with {addr} failed: {e}"
+            )));
+        }
+        Err(_) => {
+            return Err(Error::Disconnected(format!(
+                "TLS 1.3 handshake with {addr} timed out"
+            )));
+        }
     };
-    let proto = tls.get_ref().1.protocol_version().unwrap_or(ProtocolVersion::Unknown(0));
+    let proto = tls
+        .get_ref()
+        .1
+        .protocol_version()
+        .unwrap_or(ProtocolVersion::Unknown(0));
     if proto != ProtocolVersion::TLSv1_3 {
-        return Err(Error::Load(format!("remote shard {addr} did not negotiate TLS 1.3 (got {proto:?})")));
+        return Err(Error::Load(format!(
+            "remote shard {addr} did not negotiate TLS 1.3 (got {proto:?})"
+        )));
     }
-    let hello = ClientHello { handshake: cfg.handshake.clone(), auth_token: cfg.auth_token.clone() };
-    timed_io(cfg.connect_timeout, &format!("send handshake to {addr}"), write_msg(&mut tls, &hello)).await?;
-    let resp: ServerHello = timed_io(cfg.connect_timeout, &format!("read handshake from {addr}"), read_msg(&mut tls)).await?;
+    let hello = ClientHello {
+        handshake: cfg.handshake.clone(),
+        auth_token: cfg.auth_token.clone(),
+    };
+    timed_io(
+        cfg.connect_timeout,
+        &format!("send handshake to {addr}"),
+        write_msg(&mut tls, &hello),
+    )
+    .await?;
+    let resp: ServerHello = timed_io(
+        cfg.connect_timeout,
+        &format!("read handshake from {addr}"),
+        read_msg(&mut tls),
+    )
+    .await?;
     match resp {
         ServerHello::Accepted { backend_kind } => Ok((tls, backend_kind, proto)),
-        ServerHello::Rejected { code, reason } => Err(Error::Load(format!("remote shard {addr} rejected ({code:?}): {reason}"))),
+        ServerHello::Rejected { code, reason } => Err(Error::Load(format!(
+            "remote shard {addr} rejected ({code:?}): {reason}"
+        ))),
     }
 }
 
@@ -372,10 +538,16 @@ impl RemoteClient {
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let (sink, events, disconnected) = (
-            Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicBool::new(false)),
         );
         let (sink_io, events_io, disc_io, addr_io, out_tx_hb) = (
-            Arc::clone(&sink), Arc::clone(&events), Arc::clone(&disconnected), addr_owned.clone(), out_tx.clone(),
+            Arc::clone(&sink),
+            Arc::clone(&events),
+            Arc::clone(&disconnected),
+            addr_owned.clone(),
+            out_tx.clone(),
         );
 
         let io_task = rt.spawn(async move {
@@ -516,38 +688,64 @@ impl RemoteClient {
             let _ = done_tx.send(());
         });
 
-        let (backend_kind, _tls_version) = init_rx.recv()
-            .map_err(|_| Error::Disconnected("shard remote io task exited during handshake".into()))??;
+        let (backend_kind, _tls_version) = init_rx.recv().map_err(|_| {
+            Error::Disconnected("shard remote io task exited during handshake".into())
+        })??;
         Ok(Self {
-            addr: addr_owned, backend_kind,
+            addr: addr_owned,
+            backend_kind,
             #[cfg(test)]
             tls_version: _tls_version,
-            out_tx, reply_rx, sink, events, disconnected,
-            shutdown_tx: Some(shutdown_tx), done_rx: Some(done_rx), io_task: Some(io_task),
+            out_tx,
+            reply_rx,
+            sink,
+            events,
+            disconnected,
+            shutdown_tx: Some(shutdown_tx),
+            done_rx: Some(done_rx),
+            io_task: Some(io_task),
             live: engine::live::Live::default(),
         })
     }
 
-    pub(crate) fn backend_kind(&self) -> &str { &self.backend_kind }
-    #[cfg(test)] pub(crate) fn tls_version(&self) -> ProtocolVersion { self.tls_version }
-    pub(crate) fn live(&self) -> engine::live::Live { self.live.clone() }
+    pub(crate) fn backend_kind(&self) -> &str {
+        &self.backend_kind
+    }
+    #[cfg(test)]
+    pub(crate) fn tls_version(&self) -> ProtocolVersion {
+        self.tls_version
+    }
+    pub(crate) fn live(&self) -> engine::live::Live {
+        self.live.clone()
+    }
 
     fn send_frame(&self, tag: u8, payload: Vec<u8>) -> Result<()> {
         if self.disconnected.load(Ordering::Acquire) {
-            return Err(Error::Disconnected(format!("remote shard {} is disconnected", self.addr)));
+            return Err(Error::Disconnected(format!(
+                "remote shard {} is disconnected",
+                self.addr
+            )));
         }
-        self.out_tx.send(ClientOutMsg::Frame { tag, payload })
+        self.out_tx
+            .send(ClientOutMsg::Frame { tag, payload })
             .map_err(|_| Error::Disconnected(format!("remote shard {} closed", self.addr)))
     }
 
     fn call_sync(&mut self, request: WireRequest) -> Result<WireResponse> {
-        let payload = rmp_serde::to_vec_named(&request).map_err(|e| Error::Invalid(format!("remote shard encode: {e}")))?;
+        let payload = rmp_serde::to_vec_named(&request)
+            .map_err(|e| Error::Invalid(format!("remote shard encode: {e}")))?;
         self.send_frame(TAG_SYNC_REQ, payload)?;
         match self.reply_rx.recv() {
-            Ok(ClientInReply::Sync(raw)) => rmp_serde::from_slice(&raw).map_err(|e| Error::Invalid(format!("remote shard decode: {e}"))),
+            Ok(ClientInReply::Sync(raw)) => rmp_serde::from_slice(&raw)
+                .map_err(|e| Error::Invalid(format!("remote shard decode: {e}"))),
             Ok(ClientInReply::Disconnected(r)) => Err(Error::Disconnected(r)),
-            Ok(ClientInReply::Fire(_)) => Err(Error::Invalid("protocol desync: Fire reply for Sync".into())),
-            Err(_) => Err(Error::Disconnected(format!("remote shard {} dropped reply channel", self.addr))),
+            Ok(ClientInReply::Fire(_)) => Err(Error::Invalid(
+                "protocol desync: Fire reply for Sync".into(),
+            )),
+            Err(_) => Err(Error::Disconnected(format!(
+                "remote shard {} dropped reply channel",
+                self.addr
+            ))),
         }
     }
 
@@ -555,7 +753,9 @@ impl RemoteClient {
         match self.call_sync(WireRequest::Open(Box::new(plan)))? {
             WireResponse::Opened(Ok(f)) => Ok(*f),
             WireResponse::Opened(Err(e)) => Err(e.into_engine_error()),
-            other => Err(Error::Invalid(format!("unexpected remote Open response: {other:?}"))),
+            other => Err(Error::Invalid(format!(
+                "unexpected remote Open response: {other:?}"
+            ))),
         }
     }
 
@@ -563,12 +763,15 @@ impl RemoteClient {
         match self.call_sync(WireRequest::Apply(mutations))? {
             WireResponse::Applied(Ok(a)) => Ok(a),
             WireResponse::Applied(Err(e)) => Err(e.into_engine_error()),
-            other => Err(Error::Invalid(format!("unexpected remote Apply response: {other:?}"))),
+            other => Err(Error::Invalid(format!(
+                "unexpected remote Apply response: {other:?}"
+            ))),
         }
     }
 
     pub(crate) fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
-        let payload = rmp_serde::to_vec(&packet).map_err(|e| Error::Invalid(format!("remote fire encode: {e}")))?;
+        let payload = rmp_serde::to_vec(&packet)
+            .map_err(|e| Error::Invalid(format!("remote fire encode: {e}")))?;
         self.send_frame(TAG_SYNC_FIRE, payload)?;
         match self.reply_rx.recv() {
             Ok(ClientInReply::Fire(raw)) => {
@@ -577,21 +780,34 @@ impl RemoteClient {
                 res.map_err(WireError::into_engine_error)
             }
             Ok(ClientInReply::Disconnected(r)) => Err(Error::Disconnected(r)),
-            Ok(ClientInReply::Sync(_)) => Err(Error::Invalid("protocol desync: Sync reply for Fire".into())),
-            Err(_) => Err(Error::Disconnected(format!("remote shard {} dropped fire reply channel", self.addr))),
+            Ok(ClientInReply::Sync(_)) => Err(Error::Invalid(
+                "protocol desync: Sync reply for Fire".into(),
+            )),
+            Err(_) => Err(Error::Disconnected(format!(
+                "remote shard {} dropped fire reply channel",
+                self.addr
+            ))),
         }
     }
 
     pub(crate) fn fire_async(&mut self, packet: FramePacket) -> Result<FrameAck> {
         let (frame_id, step_count) = (packet.frame_id, packet.steps.len());
-        let payload = rmp_serde::to_vec(&packet).map_err(|e| Error::Invalid(format!("remote async fire encode: {e}")))?;
+        let payload = rmp_serde::to_vec(&packet)
+            .map_err(|e| Error::Invalid(format!("remote async fire encode: {e}")))?;
         self.send_frame(TAG_ASYNC_FIRE, payload)?;
-        Ok(FrameAck { frame_id, steps: vec![FireTicket::default(); step_count], refused: Vec::new(), live_tallies: Vec::new() })
+        Ok(FrameAck {
+            frame_id,
+            steps: vec![FireTicket::default(); step_count],
+            refused: Vec::new(),
+            live_tallies: Vec::new(),
+        })
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<ShardEvent> {
         let mut out = std::mem::take(&mut *self.events.lock().unwrap());
-        if let Ok(WireResponse::Events(more)) = self.call_sync(WireRequest::DrainEvents) { out.extend(more); }
+        if let Ok(WireResponse::Events(more)) = self.call_sync(WireRequest::DrainEvents) {
+            out.extend(more);
+        }
         out
     }
 
@@ -600,14 +816,18 @@ impl RemoteClient {
             *self.sink.lock().unwrap() = Some(Arc::clone(&sink));
             std::mem::take(&mut *self.events.lock().unwrap())
         };
-        for ev in buffered { sink(ev); }
+        for ev in buffered {
+            sink(ev);
+        }
     }
 }
 
 impl Drop for RemoteClient {
     fn drop(&mut self) {
         let _ = self.out_tx.send(ClientOutMsg::Shutdown);
-        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(done_rx) = self.done_rx.take()
             && done_rx.recv_timeout(DROP_SHUTDOWN_GRACE).is_err()
             && let Some(task) = self.io_task.take()
@@ -617,8 +837,16 @@ impl Drop for RemoteClient {
     }
 }
 
-fn push_client_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
-    if let Some(cb) = sink.lock().unwrap().as_ref().cloned() { cb(ev); } else { events.lock().unwrap().push(ev); }
+fn push_client_event(
+    sink: &Arc<Mutex<Option<EventSink>>>,
+    events: &Arc<Mutex<Vec<ShardEvent>>>,
+    ev: ShardEvent,
+) {
+    if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
+        cb(ev);
+    } else {
+        events.lock().unwrap().push(ev);
+    }
 }
 
 // --- ShardServer ---
@@ -633,11 +861,20 @@ pub struct ShardServer {
 }
 
 impl ShardServer {
-    pub fn bind(addr: SocketAddr, factory: BackendFactory, cfg: RemoteServerConfig) -> Result<Self> {
+    pub fn bind(
+        addr: SocketAddr,
+        factory: BackendFactory,
+        cfg: RemoteServerConfig,
+    ) -> Result<Self> {
         let (tls_cfg, cert_sha256) = build_server_tls_config()?;
-        let std_listener = StdTcpListener::bind(addr).map_err(|e| Error::Load(format!("bind shard listener {addr}: {e}")))?;
-        std_listener.set_nonblocking(true).map_err(|e| Error::Load(format!("set nonblocking: {e}")))?;
-        let bound_addr = std_listener.local_addr().map_err(|e| Error::Load(format!("local_addr: {e}")))?;
+        let std_listener = StdTcpListener::bind(addr)
+            .map_err(|e| Error::Load(format!("bind shard listener {addr}: {e}")))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| Error::Load(format!("set nonblocking: {e}")))?;
+        let bound_addr = std_listener
+            .local_addr()
+            .map_err(|e| Error::Load(format!("local_addr: {e}")))?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let thread = thread::Builder::new().name(format!("pie-shard-server-{bound_addr}")).spawn(move || {
@@ -666,40 +903,80 @@ impl ShardServer {
             });
         }).map_err(|e| Error::Load(format!("spawn shard server: {e}")))?;
 
-        Ok(Self { bound_addr, cert_sha256, shutdown_tx: Some(shutdown_tx), thread: Some(thread) })
+        Ok(Self {
+            bound_addr,
+            cert_sha256,
+            shutdown_tx: Some(shutdown_tx),
+            thread: Some(thread),
+        })
     }
 
-    #[must_use] pub fn bound_addr(&self) -> SocketAddr { self.bound_addr }
-    #[must_use] pub fn cert_sha256(&self) -> [u8; 32] { self.cert_sha256 }
-    fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
-        if let Some(h) = self.thread.take() { let _ = h.join(); }
+    #[must_use]
+    pub fn bound_addr(&self) -> SocketAddr {
+        self.bound_addr
     }
-    pub fn shutdown(mut self) { self.stop(); }
+    #[must_use]
+    pub fn cert_sha256(&self) -> [u8; 32] {
+        self.cert_sha256
+    }
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
 }
 
 impl Drop for ShardServer {
-    fn drop(&mut self) { self.stop(); }
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
-enum ServerWorkerReq { Sync(Vec<u8>), SyncFire(Vec<u8>), AsyncFire(Vec<u8>), Close }
+enum ServerWorkerReq {
+    Sync(Vec<u8>),
+    SyncFire(Vec<u8>),
+    AsyncFire(Vec<u8>),
+    Close,
+}
 
 async fn handle_connection(
-    stream: TcpStream, peer_addr: SocketAddr, acceptor: TlsAcceptor,
-    factory: BackendFactory, cfg: Arc<RemoteServerConfig>,
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    factory: BackendFactory,
+    cfg: Arc<RemoteServerConfig>,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let hs_timeout = cfg.handshake_timeout;
-    let Ok(Ok(mut tls)) = tokio::time::timeout(hs_timeout, acceptor.accept(stream)).await else { return; };
-    let Ok(Ok(hello)) = tokio::time::timeout(hs_timeout, read_msg::<_, ClientHello>(&mut tls)).await else { return; };
+    let Ok(Ok(mut tls)) = tokio::time::timeout(hs_timeout, acceptor.accept(stream)).await else {
+        return;
+    };
+    let Ok(Ok(hello)) =
+        tokio::time::timeout(hs_timeout, read_msg::<_, ClientHello>(&mut tls)).await
+    else {
+        return;
+    };
     drop(handshake_permit);
 
-    let reject = async |tls: &mut tokio_rustls::server::TlsStream<TcpStream>, code: RejectCode, reason: String| {
+    let reject = async |tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+                        code: RejectCode,
+                        reason: String| {
         tracing::warn!(%peer_addr, ?code, %reason, "shard rejected connection");
         let _ = write_msg(tls, &ServerHello::Rejected { code, reason }).await;
     };
     if !ct_eq(hello.auth_token.as_bytes(), cfg.auth_token.as_bytes()) {
-        reject(&mut tls, RejectCode::AuthFailed, "invalid bearer auth token".into()).await;
+        reject(
+            &mut tls,
+            RejectCode::AuthFailed,
+            "invalid bearer auth token".into(),
+        )
+        .await;
         return;
     }
     if let Err(err) = hello.handshake.verify(&cfg.handshake) {
@@ -708,10 +985,23 @@ async fn handle_connection(
     }
     let mut backend = match factory() {
         Ok(b) => b,
-        Err(err) => { reject(&mut tls, RejectCode::Internal, err.to_string()).await; return; }
+        Err(err) => {
+            reject(&mut tls, RejectCode::Internal, err.to_string()).await;
+            return;
+        }
     };
     let backend_kind = backend.kind().to_string();
-    if write_msg(&mut tls, &ServerHello::Accepted { backend_kind: backend_kind.clone() }).await.is_err() { return; }
+    if write_msg(
+        &mut tls,
+        &ServerHello::Accepted {
+            backend_kind: backend_kind.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
     tracing::info!(%peer_addr, backend = %backend_kind, "remote shard session authenticated (TLS 1.3)");
 
     let (mut rd, mut wr) = tokio::io::split(tls);
@@ -723,39 +1013,58 @@ async fn handle_connection(
     let ev_tx = out_tx.clone();
     backend.set_piggyback_channels(true);
     backend.set_event_sink(Arc::new(move |ev: ShardEvent| {
-        if let Ok(p) = rmp_serde::to_vec(&ev) { let _ = ev_tx.send((TAG_EVENT, p)); }
+        if let Ok(p) = rmp_serde::to_vec(&ev) {
+            let _ = ev_tx.send((TAG_EVENT, p));
+        }
     }));
 
     let (ev_tx_err, resp_tx) = (out_tx.clone(), out_tx.clone());
-    let worker = thread::Builder::new().name(format!("pie-shard-session-{peer_addr}")).spawn(move || {
-        let _ = backend.bind_thread();
-        while let Ok(msg) = req_rx.recv() {
-            match msg {
-                ServerWorkerReq::Sync(buf) => {
-                    let (response, opened_ok) = dispatch_sync(backend.as_mut(), &buf);
-                    if opened_ok { opened_worker.store(true, Ordering::Release); }
-                    let payload = rmp_serde::to_vec_named(&response).unwrap_or_else(|e| {
-                        rmp_serde::to_vec_named(&WireResponse::Applied(Err(WireError::Invalid(format!("encode failed: {e}"))))).unwrap_or_default()
-                    });
-                    if resp_tx.send((TAG_SYNC_RESP, payload)).is_err() { break; }
+    let worker = thread::Builder::new()
+        .name(format!("pie-shard-session-{peer_addr}"))
+        .spawn(move || {
+            let _ = backend.bind_thread();
+            while let Ok(msg) = req_rx.recv() {
+                match msg {
+                    ServerWorkerReq::Sync(buf) => {
+                        let (response, opened_ok) = dispatch_sync(backend.as_mut(), &buf);
+                        if opened_ok {
+                            opened_worker.store(true, Ordering::Release);
+                        }
+                        let payload = rmp_serde::to_vec_named(&response).unwrap_or_else(|e| {
+                            rmp_serde::to_vec_named(&WireResponse::Applied(Err(
+                                WireError::Invalid(format!("encode failed: {e}")),
+                            )))
+                            .unwrap_or_default()
+                        });
+                        if resp_tx.send((TAG_SYNC_RESP, payload)).is_err() {
+                            break;
+                        }
+                    }
+                    ServerWorkerReq::SyncFire(buf) => {
+                        let res = dispatch_sync_fire(backend.as_mut(), &buf);
+                        let mut payload = Vec::new();
+                        encode_sync_fire_reply(&res, &mut payload);
+                        if resp_tx.send((TAG_FIRE_RESP, payload)).is_err() {
+                            break;
+                        }
+                    }
+                    ServerWorkerReq::AsyncFire(buf) => {
+                        dispatch_async_fire(backend.as_mut(), &buf, |ev| {
+                            if let Ok(p) = rmp_serde::to_vec(&ev) {
+                                let _ = ev_tx_err.send((TAG_EVENT, p));
+                            }
+                        })
+                    }
+                    ServerWorkerReq::Close => break,
                 }
-                ServerWorkerReq::SyncFire(buf) => {
-                    let res = dispatch_sync_fire(backend.as_mut(), &buf);
-                    let mut payload = Vec::new();
-                    encode_sync_fire_reply(&res, &mut payload);
-                    if resp_tx.send((TAG_FIRE_RESP, payload)).is_err() { break; }
-                }
-                ServerWorkerReq::AsyncFire(buf) => dispatch_async_fire(backend.as_mut(), &buf, |ev| {
-                    if let Ok(p) = rmp_serde::to_vec(&ev) { let _ = ev_tx_err.send((TAG_EVENT, p)); }
-                }),
-                ServerWorkerReq::Close => break,
             }
-        }
-    });
+        });
 
     let write_task = tokio::spawn(async move {
         while let Some((tag, payload)) = out_rx.recv().await {
-            if write_tagged_frame(&mut wr, tag, &payload).await.is_err() { break; }
+            if write_tagged_frame(&mut wr, tag, &payload).await.is_err() {
+                break;
+            }
         }
     });
 
@@ -766,13 +1075,24 @@ async fn handle_connection(
             TAG_SYNC_FIRE => ServerWorkerReq::SyncFire(payload),
             TAG_ASYNC_FIRE => ServerWorkerReq::AsyncFire(payload),
             TAG_PING => {
-                if out_tx.send((TAG_PONG, Vec::new())).is_err() { break; }
+                if out_tx.send((TAG_PONG, Vec::new())).is_err() {
+                    break;
+                }
                 continue;
             }
-            TAG_SHUTDOWN => { clean_shutdown = true; let _ = req_tx.send(ServerWorkerReq::Close); break; }
-            other => { tracing::warn!(%peer_addr, tag = other, "unknown frame tag"); break; }
+            TAG_SHUTDOWN => {
+                clean_shutdown = true;
+                let _ = req_tx.send(ServerWorkerReq::Close);
+                break;
+            }
+            other => {
+                tracing::warn!(%peer_addr, tag = other, "unknown frame tag");
+                break;
+            }
         };
-        if req_tx.send(msg).is_err() { break; }
+        if req_tx.send(msg).is_err() {
+            break;
+        }
     }
 
     drop(req_tx);
@@ -781,11 +1101,15 @@ async fn handle_connection(
         tracing::error!(%peer_addr, abort_grace_ms = cfg.abort_grace.as_millis() as u64, "fatal coordinator disconnect; arming ABORT_GRACE watchdog");
         if cfg.exit_on_fatal_disconnect {
             let _wd = AbortWatchdog::arm(cfg.abort_grace, 2);
-            if let Ok(h) = worker { let _ = h.join(); }
+            if let Ok(h) = worker {
+                let _ = h.join();
+            }
             comm::hard_exit(2);
         }
     }
-    if let Ok(h) = worker { let _ = h.join(); }
+    if let Ok(h) = worker {
+        let _ = h.join();
+    }
 }
 
 #[cfg(test)]
@@ -794,16 +1118,25 @@ mod tests {
 
     struct DummyBackend;
     impl Backend for DummyBackend {
-        fn kind(&self) -> &str { "cpu" }
+        fn kind(&self) -> &str {
+            "cpu"
+        }
         fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
             plan.handshake.verify(&ShardHandshake::default())?;
             Err(Error::unsupported("cpu", "dummy_open"))
         }
         fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-            Ok(ApplyAck { results: vec![engine::wire::ApplyResult::Unit; mutations.len()] })
+            Ok(ApplyAck {
+                results: vec![engine::wire::ApplyResult::Unit; mutations.len()],
+            })
         }
         fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
-            Ok(FrameAck { frame_id: p.frame_id, steps: vec![FireTicket::default(); p.steps.len()], refused: Vec::new(), live_tallies: Vec::new() })
+            Ok(FrameAck {
+                frame_id: p.frame_id,
+                steps: vec![FireTicket::default(); p.steps.len()],
+                refused: Vec::new(),
+                live_tallies: Vec::new(),
+            })
         }
     }
 
@@ -813,16 +1146,35 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             Arc::new(|| Ok(Box::new(DummyBackend))),
             RemoteServerConfig::new("top-secret-token-42"),
-        ).unwrap();
+        )
+        .unwrap();
         let addr = server.bound_addr().to_string();
 
-        assert!(RemoteClient::connect(&addr, RemoteConnectConfig::new("wrong-token")).err().unwrap().to_string().contains("AuthFailed"));
+        assert!(
+            RemoteClient::connect(&addr, RemoteConnectConfig::new("wrong-token"))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("AuthFailed")
+        );
         let mut bad_schema = RemoteConnectConfig::new("top-secret-token-42");
         bad_schema.handshake.poem_ir_schema_hash ^= 0xdead_beef;
-        assert!(RemoteClient::connect(&addr, bad_schema).err().unwrap().to_string().contains("AbiMismatch"));
+        assert!(
+            RemoteClient::connect(&addr, bad_schema)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("AbiMismatch")
+        );
         let mut bad_abi = RemoteConnectConfig::new("top-secret-token-42");
         bad_abi.handshake.build_abi_stamp = "99.99.99-bad".into();
-        assert!(RemoteClient::connect(&addr, bad_abi).err().unwrap().to_string().contains("AbiMismatch"));
+        assert!(
+            RemoteClient::connect(&addr, bad_abi)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("AbiMismatch")
+        );
         let mut bad_pin = RemoteConnectConfig::new("top-secret-token-42");
         bad_pin.expected_cert_sha256 = Some([0xAA; 32]);
         assert!(RemoteClient::connect(&addr, bad_pin).is_err());
@@ -830,8 +1182,18 @@ mod tests {
         let mut ok_cfg = RemoteConnectConfig::new("top-secret-token-42");
         ok_cfg.expected_cert_sha256 = Some(server.cert_sha256());
         let mut client = RemoteClient::connect(&addr, ok_cfg).unwrap();
-        assert_eq!((client.tls_version(), client.backend_kind()), (ProtocolVersion::TLSv1_3, "cpu"));
-        assert_eq!(client.apply(vec![ShardMutation::EnsureFireTokens(1)]).unwrap().results.len(), 1);
+        assert_eq!(
+            (client.tls_version(), client.backend_kind()),
+            (ProtocolVersion::TLSv1_3, "cpu")
+        );
+        assert_eq!(
+            client
+                .apply(vec![ShardMutation::EnsureFireTokens(1)])
+                .unwrap()
+                .results
+                .len(),
+            1
+        );
         drop(client);
         server.shutdown();
     }
@@ -849,7 +1211,13 @@ mod tests {
                 && let Ok(mut tls) = TlsAcceptor::from(tls_cfg).accept(s).await
                 && read_msg::<_, ClientHello>(&mut tls).await.is_ok()
             {
-                let _ = write_msg(&mut tls, &ServerHello::Accepted { backend_kind: "cpu".into() }).await;
+                let _ = write_msg(
+                    &mut tls,
+                    &ServerHello::Accepted {
+                        backend_kind: "cpu".into(),
+                    },
+                )
+                .await;
                 let _ = rel_rx.await;
             }
         });
@@ -858,7 +1226,10 @@ mod tests {
         let client = RemoteClient::connect(&addr.to_string(), cfg).unwrap();
         let t0 = std::time::Instant::now();
         drop(client);
-        assert!(t0.elapsed() < Duration::from_secs(1), "RemoteClient::drop hung");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "RemoteClient::drop hung"
+        );
         let _ = rel_tx.send(());
         peer_task.abort();
     }
@@ -867,7 +1238,10 @@ mod tests {
     fn heartbeat_grants_wire_grace_for_large_sync_frames() {
         assert_eq!(heartbeat_timeout_for_tx_bytes(0), HEARTBEAT_TIMEOUT);
         assert_eq!(heartbeat_timeout_for_tx_bytes(64 * 1024), HEARTBEAT_TIMEOUT);
-        assert!(heartbeat_timeout_for_tx_bytes(1024 * 1024) >= HEARTBEAT_TIMEOUT + Duration::from_secs(8));
+        assert!(
+            heartbeat_timeout_for_tx_bytes(1024 * 1024)
+                >= HEARTBEAT_TIMEOUT + Duration::from_secs(8)
+        );
         assert_eq!(
             heartbeat_timeout_for_tx_bytes(128 * 1024 * 1024),
             HEARTBEAT_TIMEOUT + Duration::from_secs(LARGE_TX_MAX_GRACE_SECS)
@@ -883,13 +1257,22 @@ mod tests {
             if let Ok((s, _)) = l.accept().await
                 && let Ok(mut tls) = TlsAcceptor::from(tls_cfg).accept(s).await
                 && read_msg::<_, ClientHello>(&mut tls).await.is_ok()
-                && write_msg(&mut tls, &ServerHello::Accepted { backend_kind: "cpu".into() }).await.is_ok()
+                && write_msg(
+                    &mut tls,
+                    &ServerHello::Accepted {
+                        backend_kind: "cpu".into(),
+                    },
+                )
+                .await
+                .is_ok()
             {
                 let (tag, _payload) = read_tagged_frame(&mut tls).await.unwrap();
                 assert_eq!(tag, TAG_SYNC_REQ);
                 // Simulate a slow WAN transit exceeding the base 5s HEARTBEAT_TIMEOUT.
                 tokio::time::sleep(HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
-                let ack = WireResponse::Applied(Ok(ApplyAck { results: Vec::new() }));
+                let ack = WireResponse::Applied(Ok(ApplyAck {
+                    results: Vec::new(),
+                }));
                 let raw = rmp_serde::to_vec_named(&ack).unwrap();
                 let _ = write_tagged_frame(&mut tls, TAG_SYNC_RESP, &raw).await;
                 let _ = rel_rx.await;
@@ -901,7 +1284,9 @@ mod tests {
         let mut client = RemoteClient::connect(&addr.to_string(), cfg).unwrap();
         // > 1 MiB Sync request so wire_grace >= 8s covers the 6s simulated WAN transit.
         let big_batch = vec![ShardMutation::EnsureFireTokens(1); 120_000];
-        let ack = client.apply(big_batch).expect("large slow WAN sync frame must not trigger false heartbeat timeout");
+        let ack = client
+            .apply(big_batch)
+            .expect("large slow WAN sync frame must not trigger false heartbeat timeout");
         assert!(ack.results.is_empty());
         drop(client);
         let _ = rel_tx.send(());

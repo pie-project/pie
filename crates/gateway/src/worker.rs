@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use fabric::control::WorkerStatus;
+use fabric::gateway::{
+    Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
+    accept_gateway_link, dispatch_codec,
+};
 use futures::StreamExt;
 use ids::{ReqId, WorkerId};
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::watch;
-use fabric::gateway::{
-    Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
-    accept_gateway_link, dispatch_codec,
-};
 
 use crate::session::Sessions;
 

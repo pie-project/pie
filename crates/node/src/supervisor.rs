@@ -193,7 +193,14 @@ impl NodeSupervisor {
         };
 
         let mut cmd = Command::new(&pie_bin);
-        cmd.args(["serve", &req.source, "--listen", &listen_addr, "--engine", &req.engine]);
+        cmd.args([
+            "serve",
+            &req.source,
+            "--listen",
+            &listen_addr,
+            "--engine",
+            &req.engine,
+        ]);
         for dev in &req.devices {
             cmd.args(["--device", dev]);
         }
@@ -220,7 +227,10 @@ impl NodeSupervisor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .env(crate::watchdog::WATCH_PARENT_PID_ENV, std::process::id().to_string());
+            .env(
+                crate::watchdog::WATCH_PARENT_PID_ENV,
+                std::process::id().to_string(),
+            );
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -352,7 +362,12 @@ impl NodeSupervisor {
         };
         push_live_memory_budget(&listen_addr, shard, req.device_bytes, req.yield_ratio)
             .await
-            .map_err(|e| format!("push live memory budget to `{}` ({listen_addr}): {e}", req.name))
+            .map_err(|e| {
+                format!(
+                    "push live memory budget to `{}` ({listen_addr}): {e}",
+                    req.name
+                )
+            })
     }
 }
 
@@ -436,10 +451,9 @@ async fn push_live_memory_budget(
         "POST /v1/policy/memory-budget HTTP/1.1\r\nHost: {listen_addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(listen_addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(listen_addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
@@ -474,9 +488,8 @@ async fn probe_models_ready(listen_addr: &str, attempt_timeout: Duration) -> boo
     else {
         return false;
     };
-    let req = format!(
-        "GET /v1/models HTTP/1.1\r\nHost: {listen_addr}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /v1/models HTTP/1.1\r\nHost: {listen_addr}\r\nConnection: close\r\n\r\n");
     if tokio::time::timeout(attempt_timeout, stream.write_all(req.as_bytes()))
         .await
         .ok()
@@ -493,7 +506,8 @@ async fn probe_models_ready(listen_addr: &str, attempt_timeout: Duration) -> boo
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
-        match tokio::time::timeout(rem, tokio::io::AsyncReadExt::read(&mut stream, &mut chunk)).await
+        match tokio::time::timeout(rem, tokio::io::AsyncReadExt::read(&mut stream, &mut chunk))
+            .await
         {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
@@ -516,7 +530,10 @@ async fn probe_models_ready(listen_addr: &str, attempt_timeout: Duration) -> boo
         return false;
     }
     let trimmed = body.trim();
-    let json_body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let json_body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         // Minimal single-chunk/multi-chunk HTTP/1.1 decoder for `/v1/models`.
         let mut out = String::new();
         let mut rest = trimmed;
@@ -531,7 +548,9 @@ async fn probe_models_ready(listen_addr: &str, attempt_timeout: Duration) -> boo
                 return false;
             }
             out.push_str(&after_len[..sz]);
-            rest = after_len[sz..].strip_prefix("\r\n").unwrap_or(&after_len[sz..]);
+            rest = after_len[sz..]
+                .strip_prefix("\r\n")
+                .unwrap_or(&after_len[sz..]);
         }
         out
     } else {
@@ -653,10 +672,8 @@ pub async fn serve_tcp(
 async fn accept_loop<S, T>(incoming: S, server: NodeSupervisor, cancel: CancellationToken)
 where
     S: Stream<Item = io::Result<T>> + Send + 'static,
-    T: tarpc::Transport<
-            tarpc::Response<NodeResponse>,
-            tarpc::ClientMessage<NodeRequest>,
-        > + Send
+    T: tarpc::Transport<tarpc::Response<NodeResponse>, tarpc::ClientMessage<NodeRequest>>
+        + Send
         + 'static,
 {
     tokio::pin!(incoming);
@@ -897,9 +914,15 @@ mod tests {
                 let mut req_buf = [0u8; 512];
                 let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
                 let resp = match attempt {
-                    0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    1 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}",
-                    _ => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"qwen3\"}]}",
+                    0 => {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    1 => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}"
+                    }
+                    _ => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"qwen3\"}]}"
+                    }
                 };
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
@@ -909,14 +932,20 @@ mod tests {
         #[cfg(unix)]
         let mut child = Command::new("sleep").arg("10").spawn().unwrap();
         #[cfg(windows)]
-        let mut child = Command::new("cmd").args(["/C", "timeout /T 10 /NOBREAK"]).spawn().unwrap();
+        let mut child = Command::new("cmd")
+            .args(["/C", "timeout /T 10 /NOBREAK"])
+            .spawn()
+            .unwrap();
 
         let res = wait_for_ready(&mut child, &addr, Duration::from_secs(5)).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
         let _ = srv.await;
 
-        assert!(res.is_ok(), "wait_for_ready must succeed once model is listed: {res:?}");
+        assert!(
+            res.is_ok(),
+            "wait_for_ready must succeed once model is listed: {res:?}"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             3,

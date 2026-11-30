@@ -707,7 +707,12 @@ impl Windows {
         if self.axis_of(region) == poem_ir::RowAxis::Voxels {
             return Admit::Island;
         }
-        if staging.always.get(region as usize).copied().unwrap_or(false) {
+        if staging
+            .always
+            .get(region as usize)
+            .copied()
+            .unwrap_or(false)
+        {
             return Admit::Island;
         }
         // A staging attention at a prefill's width launches eagerly: what it

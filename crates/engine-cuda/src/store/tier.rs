@@ -1148,7 +1148,11 @@ impl Pools {
             for &(at, bytes) in &all {
                 let len = usize::try_from(bytes).unwrap_or(0);
                 let on_device = self.plane_span(at, d, bytes)?;
-                crate::device::alloc::copy_d2h_on(stream, on_device, &mut out[cursor..cursor + len])?;
+                crate::device::alloc::copy_d2h_on(
+                    stream,
+                    on_device,
+                    &mut out[cursor..cursor + len],
+                )?;
                 cursor += len;
             }
         }

@@ -390,14 +390,9 @@ impl Pool {
         inner.next_handle_id += 1;
         let reservation_id = inner.next_handle_id;
         let offsets = allocs.iter().map(|(off, _)| *off as u64).collect();
-        inner.reservations.insert(
-            reservation_id,
-            WriteReservation {
-                keys,
-                from,
-                allocs,
-            },
-        );
+        inner
+            .reservations
+            .insert(reservation_id, WriteReservation { keys, from, allocs });
         Ok(RdmaReservation {
             reservation_id,
             base_addr: info.base_addr,
@@ -458,11 +453,7 @@ impl Pool {
         let meta_arc = Arc::new(meta);
         {
             let mut inner = self.inner.lock().unwrap();
-            for (at, (key, (off, len))) in res.keys[res.from..]
-                .iter()
-                .zip(res.allocs)
-                .enumerate()
-            {
+            for (at, (key, (off, len))) in res.keys[res.from..].iter().zip(res.allocs).enumerate() {
                 if inner.is_pinned(key) && inner.pages.contains_key(key) {
                     if let Some(slab) = inner.slab.as_mut() {
                         slab.free(off, len);

@@ -2526,10 +2526,9 @@ fn stepdown_segments(already: u32, target: u32, growth: u64, spare: u64) -> u32 
         return already;
     }
     let extra = target - already;
-    let fit_extra = u32::try_from(
-        u128::from(extra).saturating_mul(u128::from(spare)) / u128::from(growth),
-    )
-    .unwrap_or(0);
+    let fit_extra =
+        u32::try_from(u128::from(extra).saturating_mul(u128::from(spare)) / u128::from(growth))
+            .unwrap_or(0);
     already.saturating_add(fit_extra).min(target - 1)
 }
 

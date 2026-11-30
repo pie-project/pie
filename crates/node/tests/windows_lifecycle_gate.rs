@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
 const ROLE: &str = "PIE_WIN_LIFECYCLE_ROLE";
 const PID_FILE: &str = "PIE_WIN_LIFECYCLE_PID_FILE";
@@ -48,7 +50,10 @@ fn lifecycle_helper_entry() {
             if role == "middle-watchdog" {
                 cmd.env(node::WATCH_PARENT_PID_ENV, std::process::id().to_string());
             }
-            #[allow(clippy::zombie_processes, reason = "the leaf outlives this process by design")]
+            #[allow(
+                clippy::zombie_processes,
+                reason = "the leaf outlives this process by design"
+            )]
             let leaf = cmd.spawn().unwrap();
             if role == "middle-job" {
                 node::watchdog::adopt_child(leaf.id());
@@ -92,10 +97,16 @@ fn leaf_dies_with_killed_middle(role: &str) {
         {
             break pid;
         }
-        assert!(t0.elapsed() < Duration::from_secs(30), "middle never reported its leaf");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "middle never reported its leaf"
+        );
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(!exits_within(leaf, Duration::from_millis(300)), "leaf exited on its own");
+    assert!(
+        !exits_within(leaf, Duration::from_millis(300)),
+        "leaf exited on its own"
+    );
 
     middle.kill().unwrap(); // TerminateProcess: no cleanup runs in the middle
     middle.wait().unwrap();
@@ -131,16 +142,26 @@ fn a_stop_request_ends_a_waiting_process_gracefully() {
         .unwrap();
     let t0 = Instant::now();
     while !node::stop::request_stop(child.id()) {
-        assert!(t0.elapsed() < Duration::from_secs(30), "the stop event never appeared");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the stop event never appeared"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let t1 = Instant::now();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(7), "stopped by something other than the request");
+            assert_eq!(
+                status.code(),
+                Some(7),
+                "stopped by something other than the request"
+            );
             break;
         }
-        assert!(t1.elapsed() < Duration::from_secs(5), "a requested stop did not end the process");
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "a requested stop did not end the process"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

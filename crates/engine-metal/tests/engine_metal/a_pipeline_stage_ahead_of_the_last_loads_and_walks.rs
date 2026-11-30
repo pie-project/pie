@@ -33,7 +33,12 @@ fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
         )),
         "stage 0 hands its hidden state on"
     );
-    let scored = first.trace.facts.requests().iter().any(|request| request.captures_scores());
+    let scored = first
+        .trace
+        .facts
+        .requests()
+        .iter()
+        .any(|request| request.captures_scores());
     let fixture = fixture_from(first.trace, "qwen3-micro-text-pp0of2");
     let mut shell = load_with(&fixture, 256);
     let steps = shell.step_shapes();
@@ -115,13 +120,20 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
                 max_voxels: None,
                 max_clips: None,
             },
-            residency: Residency { device: engine::Allowance::WHOLE, ..Residency::default() },
+            residency: Residency {
+                device: engine::Allowance::WHOLE,
+                ..Residency::default()
+            },
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
         })
         .expect("the miniature loads");
-    engine.shell_mut().expect("loaded").raise_whole().expect("the widest rung");
+    engine
+        .shell_mut()
+        .expect("loaded")
+        .raise_whole()
+        .expect("the widest rung");
     let step = Step {
         lanes: vec![Lane {
             slot: 0,

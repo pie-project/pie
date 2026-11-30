@@ -20,15 +20,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use ::policy::host::{Config, Delta, Host as PlexHost};
+use ::policy::runtime::wit::Tier;
+use ::policy::tables::{self, Refusal, Subject, Value};
 use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
 use fabric::control::{
     BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
     Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
 };
 use ids::{GatewayId, WorkerId};
-use ::policy::host::{Config, Delta, Host as PlexHost};
-use ::policy::runtime::wit::Tier;
-use ::policy::tables::{self, Refusal, Subject, Value};
 use tokio::sync::watch;
 
 /// The columns a cluster of pie gateways enacts. Every worker that links to

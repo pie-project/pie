@@ -173,14 +173,20 @@ fn check_layer_compat(src: &LayerLayout, dst: &LayerLayout) -> Result<(), Reshar
         None
     };
     if let Some(reason) = mismatch {
-        return Err(ReshardError::IncompatibleLayer { layer: dst.layer, reason });
+        return Err(ReshardError::IncompatibleLayer {
+            layer: dst.layer,
+            reason,
+        });
     }
     Ok(())
 }
 
 /// Plans direct `Shard -> Shard` / `Shard -> Pool` state transfers from
 /// `src_shards` to `dst_shards`.
-pub fn plan(src_shards: &[ShardLayout], dst_shards: &[ShardLayout]) -> Result<ReshardPlan, ReshardError> {
+pub fn plan(
+    src_shards: &[ShardLayout],
+    dst_shards: &[ShardLayout],
+) -> Result<ReshardPlan, ReshardError> {
     if src_shards.is_empty() {
         return Err(ReshardError::EmptySource);
     }
@@ -200,7 +206,10 @@ pub fn plan(src_shards: &[ShardLayout], dst_shards: &[ShardLayout]) -> Result<Re
     let mut src_by_layer: BTreeMap<u32, Vec<(&ShardLayout, &LayerLayout)>> = BTreeMap::new();
     for shard in src_shards {
         for layer in &shard.layers {
-            src_by_layer.entry(layer.layer).or_default().push((shard, layer));
+            src_by_layer
+                .entry(layer.layer)
+                .or_default()
+                .push((shard, layer));
         }
     }
     for entries in src_by_layer.values_mut() {
@@ -250,8 +259,9 @@ pub fn plan(src_shards: &[ShardLayout], dst_shards: &[ShardLayout]) -> Result<Re
                     if !matches!(src_layer.heads, HeadDistribution::Replicated) {
                         return Err(ReshardError::IncompatibleLayer {
                             layer: dst_layer.layer,
-                            reason: "cannot transfer HeadSharded source into Replicated destination"
-                                .into(),
+                            reason:
+                                "cannot transfer HeadSharded source into Replicated destination"
+                                    .into(),
                         });
                     }
                     ops.push(TransferOp {
@@ -327,10 +337,8 @@ pub fn plan(src_shards: &[ShardLayout], dst_shards: &[ShardLayout]) -> Result<Re
                         }
                         // Prefer widest contiguous span, breaking ties by round-robin across dst tp_rank.
                         let max_chunk = matches.iter().map(|m| m.3).max().unwrap_or(0);
-                        let best: Vec<_> = matches
-                            .into_iter()
-                            .filter(|m| m.3 == max_chunk)
-                            .collect();
+                        let best: Vec<_> =
+                            matches.into_iter().filter(|m| m.3 == max_chunk).collect();
                         let (src_shard, src_layer, src_head_offset, chunk) =
                             best[(dst_shard.tp_rank as usize) % best.len()];
 
@@ -554,9 +562,8 @@ mod tests {
         ));
 
         let mut bad_enc = dense_grid(1, 2, 1, 8, PageAxisOrder::Nhd);
-        bad_enc[0].layers[0].encoding = ElementEncoding::BlockScaled(BlockScaleFormat::Fp8 {
-            width: 128,
-        });
+        bad_enc[0].layers[0].encoding =
+            ElementEncoding::BlockScaled(BlockScaleFormat::Fp8 { width: 128 });
         assert!(matches!(
             plan(&src, &bad_enc),
             Err(ReshardError::IncompatibleLayer { layer: 0, .. })
@@ -597,6 +604,10 @@ mod tests {
         let dst = dense_grid(1, 2, 1, 4, PageAxisOrder::Nhd);
         let balanced = plan(&dup_src, &dst).unwrap();
         let src_ids: HashSet<u32> = balanced.ops.iter().map(|o| o.src_shard).collect();
-        assert_eq!(src_ids.len(), 2, "must load-balance across identical source shards");
+        assert_eq!(
+            src_ids.len(),
+            2,
+            "must load-balance across identical source shards"
+        );
     }
 }

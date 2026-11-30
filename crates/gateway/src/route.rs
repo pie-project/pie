@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use fabric::control::{EpGroupId, Health, Role, RoutingTable};
+use fabric::gateway::{Accepted, Request};
 use ids::WorkerId;
 use tokio::sync::watch;
-use fabric::gateway::{Accepted, Request};
 
 use crate::admission::{AdmissionDecision, admit};
 
@@ -72,10 +72,7 @@ impl RoutingHandle {
     // Only a launch takes a seat on a worker: a ping, an upload, a query or
     // a terminate holds no KV and no lane, so it is never refused here.
     pub fn admit(&self, req: &Request) -> AdmissionDecision {
-        if !matches!(
-            &req.message,
-            client::ClientMessage::LaunchProcess { .. }
-        ) {
+        if !matches!(&req.message, client::ClientMessage::LaunchProcess { .. }) {
             return AdmissionDecision::Admit;
         }
         admit(&self.routing.borrow())
@@ -88,11 +85,7 @@ impl RoutingHandle {
 
     /// The eligible workers matching `want_model` (if specified), in the table's order.
     pub fn select_worker_for(&self, want_model: Option<&str>) -> Vec<WorkerId> {
-        select_candidates(
-            &self.routing.borrow(),
-            &self.connected.borrow(),
-            want_model,
-        )
+        select_candidates(&self.routing.borrow(), &self.connected.borrow(), want_model)
     }
 
     /// Healthy `Role::Prefill` executors matching `want_model` (stripping `-tpN`,
@@ -242,9 +235,9 @@ mod tests {
     use super::*;
     use client::ClientMessage;
     use fabric::control::{RoutableWorker, WorkerStatus};
+    use fabric::gateway::Priority;
     use ids::{ReqId, SessionId, TenantId};
     use std::sync::Mutex;
-    use fabric::gateway::Priority;
 
     fn worker(id: u64, model: &str, health: Health, kv: u8, inflight: u32) -> RoutableWorker {
         RoutableWorker {

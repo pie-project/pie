@@ -462,9 +462,11 @@ mod tests {
         staged.memory_budgets.set(t1_shard.clone(), d1);
         staged.memory_budgets.set(t2_all.clone(), d2);
         staged.memory_budgets.set_default(d2);
-        staged
-            .notes
-            .push((Subject::Worker("rt:1".into()), "k".into(), Some(Value::Int(1))));
+        staged.notes.push((
+            Subject::Worker("rt:1".into()),
+            "k".into(),
+            Some(Value::Int(1)),
+        ));
 
         assert!(tables.commit("gov", staged));
         assert_eq!(tables.memory_budgets.rows.len(), 3);

@@ -71,7 +71,12 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
             override_toml,
         ))));
         let loaded = shard
-            .load(gpu_load_req("qwen3-0.6b-bf16-kv-bf16", Platform::Cuda, &cuda_zt, 1))
+            .load(gpu_load_req(
+                "qwen3-0.6b-bf16-kv-bf16",
+                Platform::Cuda,
+                &cuda_zt,
+                1,
+            ))
             .expect("load 1-rank cuda");
         run_teacher_forced(&mut shard, &loaded, teacher)
     };

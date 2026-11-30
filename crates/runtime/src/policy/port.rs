@@ -20,10 +20,10 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use client::Props;
 use ::policy::host::{Config, Counter, Delta, Host};
 use ::policy::runtime::wit::Tier as WitTier;
 use ::policy::tables::{Subject, Value};
+use client::Props;
 
 use super::{By, Event, Outcome, retention, schedule};
 use crate::inferlet::process::{self, ProcessId};

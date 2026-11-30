@@ -1,8 +1,8 @@
+#[cfg(feature = "tcp")]
+pub mod agent;
 pub mod backends;
 pub mod core;
 pub mod error;
-#[cfg(feature = "tcp")]
-pub mod agent;
 #[cfg(feature = "tcp")]
 pub mod reshard;
 #[cfg(feature = "tcp")]

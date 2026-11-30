@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use axum::Router;
 use fabric::control::GatewayInfo;
+use fabric::gateway::Request;
 use ids::{ReqId, SessionId, WorkerId};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
-use fabric::gateway::Request;
 
 use crate::admission::AdmissionDecision;
 use crate::blob::{BlobStore, GatewayOriginStore};

@@ -10,10 +10,10 @@ use serde::Deserialize;
 pub use runtime::sys;
 #[cfg(not(target_arch = "wasm32"))]
 mod server;
-#[cfg(not(target_arch = "wasm32"))]
-pub use server::Server;
 pub use crate::boot::{Embedded, Engine, Loaded, Summary};
 pub use crate::config::{ByteSize, Config, EngineKind, Runahead};
+#[cfg(not(target_arch = "wasm32"))]
+pub use server::Server;
 
 /// The knobs an app sets (`PieServer.Configuration` in Swift and Kotlin, the
 /// browser's boot config), laid onto a worker [`Config`] sized for a phone or

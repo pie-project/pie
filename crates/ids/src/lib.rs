@@ -59,7 +59,9 @@ impl MemberId {
     #[must_use]
     pub fn from_plex_worker_id(tag: &str) -> Option<Self> {
         if let Some(rest) = tag.strip_prefix("rt:") {
-            rest.parse::<u64>().ok().map(|n| MemberId::Runtime(WorkerId(n)))
+            rest.parse::<u64>()
+                .ok()
+                .map(|n| MemberId::Runtime(WorkerId(n)))
         } else if let Some(rest) = tag.strip_prefix("pool:") {
             rest.parse::<u64>().ok().map(|n| MemberId::Pool(PoolId(n)))
         } else {

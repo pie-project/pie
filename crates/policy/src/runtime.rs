@@ -591,8 +591,7 @@ impl pie::policy::memory_budgets::Host for Ctx {
         &mut self,
         value: pie::policy::memory_budgets::BudgetDirective,
     ) -> Result<(), wit::ErrorCode> {
-        let directive =
-            from_wit_budget_directive(value).ok_or(wit::ErrorCode::InvalidArgument)?;
+        let directive = from_wit_budget_directive(value).ok_or(wit::ErrorCode::InvalidArgument)?;
         self.call().staged.memory_budgets.set_default(directive);
         Ok(())
     }
@@ -601,9 +600,7 @@ impl pie::policy::memory_budgets::Host for Ctx {
         self.call().staged.memory_budgets.clear();
     }
 
-    fn get_refused(
-        &mut self,
-    ) -> Vec<(pie::policy::memory_budgets::BudgetTarget, wit::ErrorCode)> {
+    fn get_refused(&mut self) -> Vec<(pie::policy::memory_budgets::BudgetTarget, wit::ErrorCode)> {
         let call = self.call();
         let tables = call.tables.lock().unwrap();
         tables

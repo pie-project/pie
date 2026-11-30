@@ -30,8 +30,8 @@ pub mod serve;
 pub mod shard_host;
 #[cfg(feature = "standalone")]
 pub mod standalone;
-pub mod translate;
 pub mod tp_gate;
+pub mod translate;
 pub mod weights;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,9 +47,9 @@ pub use fabric::control::Role;
 #[cfg(feature = "net")]
 pub use link::control::ControlLink;
 #[cfg(feature = "net")]
-pub use pool::{PoolStore, run as run_pool};
-#[cfg(feature = "net")]
 pub use link::reshard;
+#[cfg(feature = "net")]
+pub use pool::{PoolStore, run as run_pool};
 #[cfg(feature = "net")]
 pub use serve::{WorkerHandle, run, run_with};
 
@@ -65,9 +65,9 @@ pub async fn reload_policy(config: &Config) -> anyhow::Result<()> {
         .map_err(|why| anyhow::anyhow!("reload the worker policy: {why}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use embed::Server;
 pub use embed::{
     ByteSize, Embedded, Engine, EngineKind, Loaded, Runahead, Settings, Summary, recv_frames,
     send_frame, sys,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use embed::Server;

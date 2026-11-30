@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use clap::Args;
 use fabric::control::BudgetScope;
 use fabric::supervisor::{LaunchModelRequest, MemoryOverride};
-use node::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
 #[cfg(unix)]
 use node::serve_unix;
+use node::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
 use tokio_util::sync::CancellationToken;
 
 use crate::args::GlobalArgs;

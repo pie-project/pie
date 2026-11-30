@@ -188,7 +188,9 @@ mod imp {
             // nothing stays queued behind a dead peer.
             self.ready.0.setSignaledValue(PAST_ALL);
             let gates: Vec<Arc<Gate>> =
-                std::mem::take(&mut *self.gates.lock().expect("gates lock")).into_values().collect();
+                std::mem::take(&mut *self.gates.lock().expect("gates lock"))
+                    .into_values()
+                    .collect();
             for gate in gates {
                 gate.release();
             }
@@ -210,7 +212,10 @@ mod imp {
         /// One look at deaths: `block` waits for one (or the doorbell) with
         /// no timeout; otherwise it only polls.
         fn deaths(&self, block: bool) -> Option<String> {
-            let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let zero = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             // SAFETY: `kevent` is a plain C struct, valid zeroed.
             let mut out: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
             // SAFETY: `kq` is live; `out` holds 8 events.
@@ -229,7 +234,9 @@ mod imp {
                 match filter {
                     libc::EVFILT_PROC => return Some(format!("TP peer process {ident} exited")),
                     libc::EVFILT_READ if flags & libc::EV_EOF != 0 => {
-                        return Some(format!("TP death descriptor {ident} closed (peer or coordinator gone)"));
+                        return Some(format!(
+                            "TP death descriptor {ident} closed (peer or coordinator gone)"
+                        ));
                     }
                     _ => {}
                 }
@@ -249,7 +256,9 @@ mod imp {
                 if self.poison_flag.load(Ordering::Acquire) {
                     return;
                 }
-                if !unlinked && (0..self.world).all(|r| hdr.attached[r].load(Ordering::Acquire) != 0) {
+                if !unlinked
+                    && (0..self.world).all(|r| hdr.attached[r].load(Ordering::Acquire) != 0)
+                {
                     // SAFETY: the name is this group's; every rank has mapped it.
                     unsafe { libc::shm_unlink(self.name.as_ptr()) };
                     unlinked = true;
@@ -271,7 +280,9 @@ mod imp {
                     let due: Vec<Arc<Gate>> = {
                         let mut gates = self.gates.lock().expect("gates lock");
                         let later = gates.split_off(&(reached + 1));
-                        std::mem::replace(&mut *gates, later).into_values().collect()
+                        std::mem::replace(&mut *gates, later)
+                            .into_values()
+                            .collect()
                     };
                     for gate in due {
                         gate.release();
@@ -335,11 +346,17 @@ mod imp {
     fn page() -> usize {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(ps).ok().filter(|&p| p >= 4096).unwrap_or(16384)
+        usize::try_from(ps)
+            .ok()
+            .filter(|&p| p >= 4096)
+            .unwrap_or(16384)
     }
 
     fn os(call: &'static str) -> Fault {
-        Fault::Device { call, why: std::io::Error::last_os_error().to_string() }
+        Fault::Device {
+            call,
+            why: std::io::Error::last_os_error().to_string(),
+        }
     }
 
     impl TpGroup {
@@ -348,22 +365,36 @@ mod imp {
         /// it alike, from the same `slot_bytes`: no rank waits on another to
         /// open. Rank 0's relay unlinks the name once every rank attached.
         pub fn open(ctx: &Context, spec: &GroupSpec) -> Result<TpGroup> {
-            let refuse = |why: String| Fault::Device { call: "TpGroup::open", why };
+            let refuse = |why: String| Fault::Device {
+                call: "TpGroup::open",
+                why,
+            };
             if spec.world < 2 || spec.world as usize > MAX_RANKS || spec.rank >= spec.world {
-                return Err(refuse(format!("rank {} of {} (at most {MAX_RANKS})", spec.rank, spec.world)));
+                return Err(refuse(format!(
+                    "rank {} of {} (at most {MAX_RANKS})",
+                    spec.rank, spec.world
+                )));
             }
             if !spec.shm_name.starts_with('/') || spec.shm_name.len() > 30 {
-                return Err(refuse(format!("shm name `{}`: '/' then at most 29 bytes", spec.shm_name)));
+                return Err(refuse(format!(
+                    "shm name `{}`: '/' then at most 29 bytes",
+                    spec.shm_name
+                )));
             }
             let name = CString::new(spec.shm_name.clone()).map_err(|e| refuse(e.to_string()))?;
             let ps = page();
             let header_bytes = ps;
             let slot_bytes = (spec.slot_bytes.max(1) as usize).next_multiple_of(ps) as u64;
             let data_bytes = 2 * u64::from(spec.world) * slot_bytes;
-            let map_len = header_bytes + usize::try_from(data_bytes).map_err(|_| refuse("too large".into()))?;
+            let map_len = header_bytes
+                + usize::try_from(data_bytes).map_err(|_| refuse("too large".into()))?;
             // SAFETY: plain POSIX calls on a name we own; results checked.
             let fd = unsafe {
-                let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600 as libc::c_uint);
+                let fd = libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR,
+                    0o600 as libc::c_uint,
+                );
                 if fd >= 0 {
                     // macOS sizes a shared-memory object once; a later rank
                     // finds it sized and checks it below.
@@ -379,7 +410,10 @@ mod imp {
                         let err = std::io::Error::last_os_error();
                         if err.raw_os_error() != Some(libc::EINVAL) {
                             libc::close(fd);
-                            return Err(Fault::Device { call: "ftruncate(TpGroup)", why: err.to_string() });
+                            return Err(Fault::Device {
+                                call: "ftruncate(TpGroup)",
+                                why: err.to_string(),
+                            });
                         }
                     }
                     libc::fstat(fd, &mut st);
@@ -398,7 +432,14 @@ mod imp {
             }
             // SAFETY: map the segment shared; `fd` is closed once mapped.
             let raw = unsafe {
-                let raw = libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+                let raw = libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                );
                 libc::close(fd);
                 raw
             };
@@ -409,20 +450,30 @@ mod imp {
             // SAFETY: the header lies at the mapping's page-aligned start.
             let hdr = unsafe { &*base.as_ptr().cast::<Header>() };
             // The first rank in stamps the header; every rank checks it.
-            match hdr.magic.compare_exchange(0, MAGIC, Ordering::AcqRel, Ordering::Acquire) {
+            match hdr
+                .magic
+                .compare_exchange(0, MAGIC, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => hdr.world.store(spec.world, Ordering::Release),
                 Err(MAGIC) => {}
                 Err(_) => {
                     // SAFETY: undo the mapping made above.
                     unsafe { libc::munmap(raw, map_len) };
-                    return Err(refuse(format!("`{}` is not a TP group segment", spec.shm_name)));
+                    return Err(refuse(format!(
+                        "`{}` is not a TP group segment",
+                        spec.shm_name
+                    )));
                 }
             }
             hdr.attached[spec.rank as usize].store(1, Ordering::Release);
             // SAFETY: the data region is page-aligned and page-rounded, and
             // `Drop` drops `data` before it unmaps.
             let data = unsafe {
-                Buffer::foreign(ctx, NonNull::new(base.as_ptr().add(header_bytes)).expect("in map"), data_bytes)
+                Buffer::foreign(
+                    ctx,
+                    NonNull::new(base.as_ptr().add(header_bytes)).expect("in map"),
+                    data_bytes,
+                )
             }?;
             let event = || {
                 ctx.device()
@@ -465,10 +516,13 @@ mod imp {
             }
             for change in &changes {
                 // SAFETY: one registration on the live kqueue.
-                if unsafe { libc::kevent(kq, change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+                if unsafe { libc::kevent(kq, change, 1, std::ptr::null_mut(), 0, std::ptr::null()) }
+                    < 0
+                {
                     let err = std::io::Error::last_os_error();
                     // A peer already gone is a death, not an error to open on.
-                    if change.filter != libc::EVFILT_PROC || err.raw_os_error() != Some(libc::ESRCH) {
+                    if change.filter != libc::EVFILT_PROC || err.raw_os_error() != Some(libc::ESRCH)
+                    {
                         // SAFETY: close the kqueue made above.
                         unsafe { libc::close(kq) };
                         return Err(refuse(format!("kevent registration: {err}")));
@@ -553,7 +607,10 @@ mod imp {
         /// Opens the next exchange: its sequence, and its slots' parity.
         pub(crate) fn begin(&self) -> Result<(u64, u64)> {
             if let Some(why) = self.poisoned() {
-                return Err(Fault::Device { call: "tp.exchange", why });
+                return Err(Fault::Device {
+                    call: "tp.exchange",
+                    why,
+                });
             }
             let seq = self.next.get() + 1;
             self.next.set(seq);
@@ -573,12 +630,19 @@ mod imp {
         /// Registers `seq`'s gate and wakes the relay: from here the relay
         /// owes the buffer the gate will hold its commit.
         pub(crate) fn gate(&self, seq: u64) -> Arc<Gate> {
-            let gate = Arc::new(Gate { seq, state: Mutex::new(GateState::default()) });
+            let gate = Arc::new(Gate {
+                seq,
+                state: Mutex::new(GateState::default()),
+            });
             if self.shared.poison_flag.load(Ordering::Acquire) {
                 gate.release();
                 return gate;
             }
-            self.shared.gates.lock().expect("gates lock").insert(seq, Arc::clone(&gate));
+            self.shared
+                .gates
+                .lock()
+                .expect("gates lock")
+                .insert(seq, Arc::clone(&gate));
             self.shared.issued.fetch_max(seq, Ordering::AcqRel);
             self.shared.ring();
             // A poison that landed between the check and the insert took the
@@ -599,7 +663,9 @@ mod imp {
             }
             // Nothing queued may wait on a group that is gone.
             self.shared.ready.0.setSignaledValue(PAST_ALL);
-            for gate in std::mem::take(&mut *self.shared.gates.lock().expect("gates lock")).into_values() {
+            for gate in
+                std::mem::take(&mut *self.shared.gates.lock().expect("gates lock")).into_values()
+            {
                 gate.release();
             }
             self.data = None;
@@ -624,9 +690,9 @@ mod tests {
     use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
 
+    use kernels_metal::Tensor;
     use kernels_metal::collective::{self, TpSlots};
     use kernels_metal::encode::Encode;
-    use kernels_metal::Tensor;
     use poem_ir::Dtype;
 
     use super::{GroupSpec, TpGroup};
@@ -640,8 +706,16 @@ mod tests {
     fn slots(handles: &Handles, g: &TpGroup, parity: u64) -> TpSlots {
         let stride = (g.slot_bytes() / 4) as u32;
         let base = g.parity_offset(parity);
-        let all = handles.bind(g.data(), base, u64::from(g.world()) * g.slot_bytes()).unwrap();
-        let own = handles.bind(g.data(), base + u64::from(g.rank()) * g.slot_bytes(), g.slot_bytes()).unwrap();
+        let all = handles
+            .bind(g.data(), base, u64::from(g.world()) * g.slot_bytes())
+            .unwrap();
+        let own = handles
+            .bind(
+                g.data(),
+                base + u64::from(g.rank()) * g.slot_bytes(),
+                g.slot_bytes(),
+            )
+            .unwrap();
         TpSlots {
             slots: Tensor::new(all, g.world(), stride, Dtype::F32),
             own: Tensor::new(own, 1, stride, Dtype::F32),
@@ -679,7 +753,9 @@ mod tests {
             gather_rows(rank, &ctx, &group, &pipelines, &handles);
             return;
         }
-        let mut bufs: Vec<Buffer> = (0..ITERS).map(|_| Buffer::zeroed(&ctx, u64::from(N) * 4).unwrap()).collect();
+        let mut bufs: Vec<Buffer> = (0..ITERS)
+            .map(|_| Buffer::zeroed(&ctx, u64::from(N) * 4).unwrap())
+            .collect();
         let mut pending = Vec::new();
         for (iter, buf) in bufs.iter_mut().enumerate() {
             let iter = iter as u32;
@@ -689,12 +765,19 @@ mod tests {
             if mode == "death" && rank == 1 && iter == 5 {
                 std::process::abort();
             }
-            let raw: Vec<u8> = (0..N).flat_map(|i| value(rank, iter, i).to_le_bytes()).collect();
+            let raw: Vec<u8> = (0..N)
+                .flat_map(|i| value(rank, iter, i).to_le_bytes())
+                .collect();
             buf.write(0, &raw).unwrap();
             let frame = ctx.frame().unwrap();
             {
                 let sink = Sink::new(&ctx, &frame, &pipelines, &handles).with_tp(Some(&group));
-                let x = Tensor::new(handles.bind(buf, 0, u64::from(N) * 4).unwrap(), 1, N, Dtype::F32);
+                let x = Tensor::new(
+                    handles.bind(buf, 0, u64::from(N) * 4).unwrap(),
+                    1,
+                    N,
+                    Dtype::F32,
+                );
                 let (seq, parity) = match group.begin() {
                     Ok(s) => s,
                     Err(why) => {
@@ -732,18 +815,39 @@ mod tests {
     /// A column-split 3 x 4 operand on each rank, gathered row by row into
     /// rows 1..4 of a 4 x 8 output (a chunk past the first row): each row
     /// is every rank's row side by side, in rank order.
-    fn gather_rows(rank: u32, ctx: &Context, group: &TpGroup, pipelines: &Pipelines, handles: &Handles) {
+    fn gather_rows(
+        rank: u32,
+        ctx: &Context,
+        group: &TpGroup,
+        pipelines: &Pipelines,
+        handles: &Handles,
+    ) {
         let (rows, width) = (3u32, 4u32);
         let cell = |w: u32, r: u32, c: u32| (w * 1000 + r * 10 + c) as f32;
         let mut x = Buffer::zeroed(ctx, u64::from(rows * width) * 4).unwrap();
-        x.write(0, &(0..rows * width).flat_map(|i| cell(rank, i / width, i % width).to_le_bytes()).collect::<Vec<u8>>())
-            .unwrap();
+        x.write(
+            0,
+            &(0..rows * width)
+                .flat_map(|i| cell(rank, i / width, i % width).to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
         let y = Buffer::zeroed(ctx, u64::from((rows + 1) * 2 * width) * 4).unwrap();
         let frame = ctx.frame().unwrap();
         {
             let sink = Sink::new(ctx, &frame, pipelines, handles).with_tp(Some(group));
-            let tx = Tensor::new(handles.bind(&x, 0, x.bytes()).unwrap(), rows, width, Dtype::F32);
-            let ty = Tensor::new(handles.bind(&y, 0, y.bytes()).unwrap(), rows + 1, 2 * width, Dtype::F32);
+            let tx = Tensor::new(
+                handles.bind(&x, 0, x.bytes()).unwrap(),
+                rows,
+                width,
+                Dtype::F32,
+            );
+            let ty = Tensor::new(
+                handles.bind(&y, 0, y.bytes()).unwrap(),
+                rows + 1,
+                2 * width,
+                Dtype::F32,
+            );
             let (seq, parity) = group.begin().unwrap();
             let s = slots(handles, group, parity);
             collective::tp_publish(&sink, tx, s).unwrap();
@@ -751,7 +855,9 @@ mod tests {
             collective::tp_gather_rows(&sink, s, rows, width, 1, ty).unwrap();
         }
         frame.commit().unwrap();
-        let got = y.as_slice(0, ((rows + 1) * 2 * width * 4) as usize).unwrap();
+        let got = y
+            .as_slice(0, ((rows + 1) * 2 * width * 4) as usize)
+            .unwrap();
         let mut bad = 0;
         for r in 0..rows {
             for w in 0..2 {
@@ -782,7 +888,12 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let spawn = |rank: u32| {
             Command::new(&exe)
-                .args(["tp::tests::tp_pair_worker", "--exact", "--nocapture", "--test-threads=1"])
+                .args([
+                    "tp::tests::tp_pair_worker",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env("PIE_TP_TEST_RANK", rank.to_string())
                 .env("PIE_TP_TEST_SHM", &shm)
                 .env("PIE_TP_TEST_MODE", mode)
@@ -795,7 +906,10 @@ mod tests {
         writeln!(a.stdin.take().unwrap(), "{}", b.id()).unwrap();
         writeln!(b.stdin.take().unwrap(), "{}", a.id()).unwrap();
         let (oa, ob) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
-        (String::from_utf8_lossy(&oa.stdout).into_owned(), String::from_utf8_lossy(&ob.stdout).into_owned())
+        (
+            String::from_utf8_lossy(&oa.stdout).into_owned(),
+            String::from_utf8_lossy(&ob.stdout).into_owned(),
+        )
     }
 
     /// The worker's entry: inert unless the pair test spawned it.
@@ -843,7 +957,10 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         let (a, _) = run_pair("death");
-        assert!(a.contains("rank 0: poisoned") || a.contains("rank 0: refused"), "rank 0: {a}");
+        assert!(
+            a.contains("rank 0: poisoned") || a.contains("rank 0: refused"),
+            "rank 0: {a}"
+        );
         assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no hang");
     }
 }

@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use client::{ClientMessage, ServerMessage};
+use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use tokio::sync::{mpsc, watch};
-use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 
 use crate::policy::By;
 use fabric::control::Outcome;

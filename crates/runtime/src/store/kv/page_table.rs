@@ -1670,11 +1670,7 @@ impl KvPageTable {
 
     /// Returns true if any owned resident page along `terminal`'s trie path
     /// matches a shard-evicted page ID in `evicted`.
-    pub fn path_holds_any_device_page(
-        &self,
-        terminal: NodeId,
-        evicted: &HashSet<u32>,
-    ) -> bool {
+    pub fn path_holds_any_device_page(&self, terminal: NodeId, evicted: &HashSet<u32>) -> bool {
         let mut cursor = Some(terminal);
         while let Some(node_id) = cursor {
             let Some(node) = self.nodes.get(node_id) else {

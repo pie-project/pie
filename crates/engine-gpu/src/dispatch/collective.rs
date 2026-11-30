@@ -2,9 +2,9 @@ use kernels_slang::collective::band;
 use poem_exec::{DispatchCollective, KernelError};
 use poem_ir::Collective;
 
-use crate::backend::GpuApi;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::Buffer as _;
+use crate::backend::GpuApi;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::run::HostCommMode;
 use crate::run::Run;
@@ -28,7 +28,10 @@ fn tensor_bytes(t: kernels_slang::Tensor) -> Result<usize, kernels_slang::Error>
     let elem = poem_compiler::arena::elem_bytes(t.dtype).ok_or_else(|| {
         backend_err(
             "collective",
-            format!("unsupported dtype {:?} for host-bridged collective", t.dtype),
+            format!(
+                "unsupported dtype {:?} for host-bridged collective",
+                t.dtype
+            ),
         )
     })? as usize;
     (t.rows as usize)
@@ -180,7 +183,11 @@ impl<B: GpuApi> Run<'_, B> {
                         let mut recv_raw = vec![0u8; tensor_bytes(dst)?];
                         comm::encode_f32_to_bytes(dst.dtype, &recv_f32, &mut recv_raw)
                             .map_err(|e| backend_err("collective.reduce_scatter", e))?;
-                        return self.write_tensor_bytes("collective.reduce_scatter", dst, &recv_raw);
+                        return self.write_tensor_bytes(
+                            "collective.reduce_scatter",
+                            dst,
+                            &recv_raw,
+                        );
                     }
                     _ => {}
                 }

@@ -1729,14 +1729,16 @@ fn fire_refusing_frame(
     let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut lane = Lane::spawn(
         0,
-        Some(crate::engine::backend::wrap_test_engine(LaneRefusalEngine {
-            sink: None,
-            asynchronous,
-            fired: Arc::clone(&fired),
-            next: 0,
-            reorder,
-            held: Vec::new(),
-        })),
+        Some(crate::engine::backend::wrap_test_engine(
+            LaneRefusalEngine {
+                sink: None,
+                asynchronous,
+                fired: Arc::clone(&fired),
+                next: 0,
+                reorder,
+                held: Vec::new(),
+            },
+        )),
         Arc::new(SchedulerStats::default()),
     );
     let flat: Vec<_> = completions.iter().flatten().cloned().collect();

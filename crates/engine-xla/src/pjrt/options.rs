@@ -42,12 +42,7 @@ pub const TPU_FLAGS: [(&str, bool); 1] = [("xla_tpu_prefer_conditional_same_over
 /// Builds `CompileOptionsProto` bytes for `num_replicas` x `num_partitions`
 /// (enabling SPMD partitioning when requested or when `num_partitions > 1`).
 #[must_use]
-pub fn multi_device(
-    tpu: bool,
-    num_replicas: i64,
-    num_partitions: i64,
-    use_spmd: bool,
-) -> Vec<u8> {
+pub fn multi_device(tpu: bool, num_replicas: i64, num_partitions: i64, use_spmd: bool) -> Vec<u8> {
     let env_option_overrides = if tpu {
         TPU_FLAGS
             .iter()

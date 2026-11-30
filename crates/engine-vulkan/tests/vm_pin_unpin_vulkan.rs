@@ -24,7 +24,7 @@ use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Trace, Weight, ops};
-use shard::{ShardCore, Shard};
+use shard::{Shard, ShardCore};
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -242,14 +242,19 @@ fn run_vm_shard_check(
     let loaded = shard
         .load(load_request(trace.clone(), checkpoint.to_path_buf()))
         .expect("vulkan shard vm load");
-    assert!(shard.supports_vm_memory(), "Vulkan VM shard exposes VM memory");
+    assert!(
+        shard.supports_vm_memory(),
+        "Vulkan VM shard exposes VM memory"
+    );
 
     let kv_shape = loaded
         .caps
         .chunks
         .shapes
         .iter()
-        .find(|s| s.role == SlotRole::State && matches!(s.kind, SlotKind::List { window: None, .. }))
+        .find(|s| {
+            s.role == SlotRole::State && matches!(s.kind, SlotKind::List { window: None, .. })
+        })
         .expect("kv shape")
         .id;
 
@@ -278,7 +283,11 @@ fn run_vm_shard_check(
             pages.clone(),
         );
         for (i, (&a, &b)) in l.iter().zip(expected).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "step {step_idx} logit[{i}] mismatch");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "step {step_idx} logit[{i}] mismatch"
+            );
         }
         next_tok = argmax(&l);
         held += 1;
@@ -307,11 +316,12 @@ fn run_vm_shard_check(
             }],
             ..Step::default()
         }));
-        assert!(refused.is_err(), "Fire on unpinned Vulkan pages must be refused");
+        assert!(
+            refused.is_err(),
+            "Fire on unpinned Vulkan pages must be refused"
+        );
     }
-    shard
-        .pin_pages(PageKind::Kv, &pages)
-        .expect("warm re-pin");
+    shard.pin_pages(PageKind::Kv, &pages).expect("warm re-pin");
     let l5 = step_logits(
         &mut shard,
         kv_shape,
@@ -322,7 +332,11 @@ fn run_vm_shard_check(
         pages.clone(),
     );
     for (i, (&a, &b)) in l5.iter().zip(&direct_logits[5]).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "warm re-pin step 5 logit[{i}] mismatch");
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "warm re-pin step 5 logit[{i}] mismatch"
+        );
     }
     next_tok = argmax(&l5);
     held += 1;
@@ -331,13 +345,12 @@ fn run_vm_shard_check(
     shard
         .unpin_pages(PageKind::Kv, &pages, UnpinMode::Preserve)
         .expect("unpin preserve");
-    shard
-        .update_budget(Some(1), 1.0)
-        .expect("shrink budget");
-    assert!(!cap_log.lock().unwrap().is_empty(), "UpdateBudget emitted CapacityChanged");
-    shard
-        .update_budget(None, 0.0)
-        .expect("restore budget");
+    shard.update_budget(Some(1), 1.0).expect("shrink budget");
+    assert!(
+        !cap_log.lock().unwrap().is_empty(),
+        "UpdateBudget emitted CapacityChanged"
+    );
+    shard.update_budget(None, 0.0).expect("restore budget");
     shard
         .pin_pages(PageKind::Kv, &pages)
         .expect("pin back after preserve swap");
@@ -389,7 +402,9 @@ fn vulkan_vm_pin_unpin_shard_local_and_loopback_bitwise_gate() {
         .chunks
         .shapes
         .iter()
-        .find(|s| s.role == SlotRole::State && matches!(s.kind, SlotKind::List { window: None, .. }))
+        .find(|s| {
+            s.role == SlotRole::State && matches!(s.kind, SlotKind::List { window: None, .. })
+        })
         .expect("kv shape")
         .id;
     let first_chunk = loaded

@@ -155,11 +155,13 @@ fn compute_local_shape(
 }
 
 fn write_u32(w: &mut impl Write, v: u32) -> Result<(), Error> {
-    w.write_all(&v.to_le_bytes()).map_err(|e| io_err("write u32", e))
+    w.write_all(&v.to_le_bytes())
+        .map_err(|e| io_err("write u32", e))
 }
 
 fn write_u64(w: &mut impl Write, v: u64) -> Result<(), Error> {
-    w.write_all(&v.to_le_bytes()).map_err(|e| io_err("write u64", e))
+    w.write_all(&v.to_le_bytes())
+        .map_err(|e| io_err("write u64", e))
 }
 
 fn read_u32(r: &mut impl Read) -> Result<u32, Error> {
@@ -200,10 +202,7 @@ struct PreparedObject {
     digest: u64,
 }
 
-fn rewrite_stamp_backend_if_plain(
-    attrs: &mut ztensor::format::cbor::Value,
-    target_backend: &str,
-) {
+fn rewrite_stamp_backend_if_plain(attrs: &mut ztensor::format::cbor::Value, target_backend: &str) {
     let ztensor::format::cbor::Value::Map(top) = attrs else {
         return;
     };
@@ -382,11 +381,17 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         let needs_slice = param.cut.is_some() && req.tp_world > 1;
         let obj = if needs_slice {
             let Some(leaf) = tensor.term().and_then(|t| t.leaf()) else {
-                send_err(&mut stream, &format!("tensor `{obj_name}` has non-leaf encoding"));
+                send_err(
+                    &mut stream,
+                    &format!("tensor `{obj_name}` has non-leaf encoding"),
+                );
                 return;
             };
             let Some(elem_bytes) = leaf.width() else {
-                send_err(&mut stream, &format!("tensor `{obj_name}` has sub-byte leaf unsupported for streaming"));
+                send_err(
+                    &mut stream,
+                    &format!("tensor `{obj_name}` has sub-byte leaf unsupported for streaming"),
+                );
                 return;
             };
             let raw = match tensor.bytes() {
@@ -460,7 +465,10 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
                 Ok(a) => a,
                 Err(e) => {
-                    send_err(&mut stream, &format!("encode tensor attrs `{obj_name}`: {e}"));
+                    send_err(
+                        &mut stream,
+                        &format!("encode tensor attrs `{obj_name}`: {e}"),
+                    );
                     return;
                 }
             };
@@ -553,8 +561,11 @@ impl SliceStreamServer {
         zt_path: PathBuf,
         auth_token: Option<String>,
     ) -> Result<Self, Error> {
-        let listener = TcpListener::bind(listen_addr).map_err(|e| io_err("bind slice stream", e))?;
-        let addr = listener.local_addr().map_err(|e| io_err("slice stream local_addr", e))?;
+        let listener =
+            TcpListener::bind(listen_addr).map_err(|e| io_err("bind slice stream", e))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| io_err("slice stream local_addr", e))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let active = Arc::new(AtomicUsize::new(0));
@@ -596,7 +607,11 @@ impl SliceStreamServer {
                 }
             })
             .map_err(|e| io_err("spawn slice stream thread", e))?;
-        Ok(Self { addr, stop, handle: Some(handle) })
+        Ok(Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        })
     }
 
     #[must_use]
@@ -672,18 +687,26 @@ pub fn fetch_rank_slices_to_cache(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
     let req_bytes = serde_json::to_vec(&wire_req).map_err(|e| io_err("encode request", e))?;
-    stream.write_all(MAGIC).map_err(|e| io_err("write magic", e))?;
+    stream
+        .write_all(MAGIC)
+        .map_err(|e| io_err("write magic", e))?;
     write_u32(&mut stream, req_bytes.len() as u32)?;
-    stream.write_all(&req_bytes).map_err(|e| io_err("write request", e))?;
+    stream
+        .write_all(&req_bytes)
+        .map_err(|e| io_err("write request", e))?;
     stream.flush().map_err(|e| io_err("flush request", e))?;
 
     let mut status = [0u8; 1];
-    stream.read_exact(&mut status).map_err(|e| io_err("read status", e))?;
+    stream
+        .read_exact(&mut status)
+        .map_err(|e| io_err("read status", e))?;
     match status[0] {
         STATUS_ERR => {
             let len = read_u32(&mut stream)? as usize;
             let mut msg = vec![0u8; len.min(4096)];
-            stream.read_exact(&mut msg).map_err(|e| io_err("read err", e))?;
+            stream
+                .read_exact(&mut msg)
+                .map_err(|e| io_err("read err", e))?;
             Err(Error::Checkpoint(format!(
                 "remote weight stream error: {}",
                 String::from_utf8_lossy(&msg)
@@ -710,12 +733,16 @@ pub fn fetch_rank_slices_to_cache(
         STATUS_STREAM => {
             let key_len = read_u32(&mut stream)? as usize;
             if key_len == 0 || key_len > MAX_KEY_BYTES {
-                return Err(Error::Checkpoint(format!("invalid streamed manifest key length {key_len}")));
+                return Err(Error::Checkpoint(format!(
+                    "invalid streamed manifest key length {key_len}"
+                )));
             }
             let mut key_buf = vec![0u8; key_len];
-            stream.read_exact(&mut key_buf).map_err(|e| io_err("read manifest_key", e))?;
-            let manifest_key = String::from_utf8(key_buf)
-                .map_err(|e| io_err("utf8 manifest_key", e))?;
+            stream
+                .read_exact(&mut key_buf)
+                .map_err(|e| io_err("read manifest_key", e))?;
+            let manifest_key =
+                String::from_utf8(key_buf).map_err(|e| io_err("utf8 manifest_key", e))?;
             let attrs_len = read_u32(&mut stream)? as usize;
             if attrs_len > MAX_ATTRS_BYTES {
                 return Err(Error::Checkpoint(format!(
@@ -739,7 +766,11 @@ pub fn fetch_rank_slices_to_cache(
             let is_serving_artifact = file_attrs
                 .as_ref()
                 .is_some_and(|a| crate::serving::stated_profile(a).is_some());
-            let tmp_zt = cache_dir.join(format!("stream-{}-{}.tmp", std::process::id(), xxh3_64(manifest_key.as_bytes())));
+            let tmp_zt = cache_dir.join(format!(
+                "stream-{}-{}.tmp",
+                std::process::id(),
+                xxh3_64(manifest_key.as_bytes())
+            ));
             let mut writer = if is_serving_artifact {
                 ztensor::Writer::options()
                     .canonical(false)
@@ -762,7 +793,9 @@ pub fn fetch_rank_slices_to_cache(
                 let hdr_len = read_u32(&mut stream)? as usize;
                 if hdr_len == 0 || hdr_len > MAX_HDR_BYTES {
                     writer.abandon();
-                    return Err(Error::Checkpoint(format!("invalid streamed tensor header length {hdr_len}")));
+                    return Err(Error::Checkpoint(format!(
+                        "invalid streamed tensor header length {hdr_len}"
+                    )));
                 }
                 let mut hdr_buf = vec![0u8; hdr_len];
                 if let Err(e) = stream.read_exact(&mut hdr_buf) {
@@ -808,7 +841,10 @@ pub fn fetch_rank_slices_to_cache(
                 };
                 if payload_len > MAX_TENSOR_PAYLOAD_BYTES {
                     writer.abandon();
-                    return Err(Error::Checkpoint(format!("streamed tensor `{}` payload too large ({payload_len} bytes)", hdr.name)));
+                    return Err(Error::Checkpoint(format!(
+                        "streamed tensor `{}` payload too large ({payload_len} bytes)",
+                        hdr.name
+                    )));
                 }
                 let mut payload = vec![0u8; payload_len as usize];
                 if let Err(e) = stream.read_exact(&mut payload) {
@@ -864,7 +900,9 @@ pub fn fetch_rank_slices_to_cache(
                 cache_hit: false,
             })
         }
-        other => Err(Error::Checkpoint(format!("unknown weight stream status {other}"))),
+        other => Err(Error::Checkpoint(format!(
+            "unknown weight stream status {other}"
+        ))),
     }
 }
 
@@ -886,8 +924,22 @@ mod tests {
         let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
 
         let mut writer = ztensor::Writer::create(&zt_path).unwrap();
-        writer.add("col_proj", vec![4, 8], ztensor::Leaf::F32, &to_bytes(&w_col)).unwrap();
-        writer.add("row_proj", vec![4, 8], ztensor::Leaf::F32, &to_bytes(&w_row)).unwrap();
+        writer
+            .add(
+                "col_proj",
+                vec![4, 8],
+                ztensor::Leaf::F32,
+                &to_bytes(&w_col),
+            )
+            .unwrap();
+        writer
+            .add(
+                "row_proj",
+                vec![4, 8],
+                ztensor::Leaf::F32,
+                &to_bytes(&w_row),
+            )
+            .unwrap();
         writer.finish().unwrap();
 
         let head_bytes_before: u64 = fs::read_dir(&head_dir)
@@ -907,12 +959,20 @@ mod tests {
             ParamSliceRequest {
                 name: "col_proj".into(),
                 block_group: 1,
-                cut: Some(ParamCut { axis: 0, segments: vec![4], heads: vec![] }),
+                cut: Some(ParamCut {
+                    axis: 0,
+                    segments: vec![4],
+                    heads: vec![],
+                }),
             },
             ParamSliceRequest {
                 name: "row_proj".into(),
                 block_group: 4,
-                cut: Some(ParamCut { axis: 1, segments: vec![8], heads: vec![] }),
+                cut: Some(ParamCut {
+                    axis: 1,
+                    segments: vec![8],
+                    heads: vec![],
+                }),
             },
         ];
 
@@ -938,7 +998,10 @@ mod tests {
             auth_token: Some("secret-token".into()),
             target_backend: None,
         };
-        let req_r1 = RankSliceRequest { tp_rank: 1, ..req_r0.clone() };
+        let req_r1 = RankSliceRequest {
+            tp_rank: 1,
+            ..req_r0.clone()
+        };
 
         let mat0 = fetch_rank_slices_to_cache(&addr, &req_r0, &cache_r0, 1 << 20).unwrap();
         let mat1 = fetch_rank_slices_to_cache(&addr, &req_r1, &cache_r1, 1 << 20).unwrap();
@@ -953,13 +1016,22 @@ mod tests {
         let s1 = ztensor::Source::open(&mat1.path).unwrap();
         assert_eq!(s0.tensor("col_proj").unwrap().shape(), &[2, 8]);
         assert_eq!(s0.tensor("row_proj").unwrap().shape(), &[4, 4]);
-        assert_eq!(s0.tensor("col_proj").unwrap().bytes().unwrap().as_ref(), &to_bytes(&w_col[0..16]));
-        assert_eq!(s1.tensor("col_proj").unwrap().bytes().unwrap().as_ref(), &to_bytes(&w_col[16..32]));
+        assert_eq!(
+            s0.tensor("col_proj").unwrap().bytes().unwrap().as_ref(),
+            &to_bytes(&w_col[0..16])
+        );
+        assert_eq!(
+            s1.tensor("col_proj").unwrap().bytes().unwrap().as_ref(),
+            &to_bytes(&w_col[16..32])
+        );
         let mut want_row0 = Vec::new();
         for r in 0..4 {
             want_row0.extend_from_slice(&w_row[r * 8..r * 8 + 4]);
         }
-        assert_eq!(s0.tensor("row_proj").unwrap().bytes().unwrap().as_ref(), &to_bytes(&want_row0));
+        assert_eq!(
+            s0.tensor("row_proj").unwrap().bytes().unwrap().as_ref(),
+            &to_bytes(&want_row0)
+        );
 
         // 3. Warm restart hits BlobCache with 0 tensor bytes transferred!
         let warm0 = fetch_rank_slices_to_cache(&addr, &req_r0, &cache_r0, 1 << 20).unwrap();
@@ -987,25 +1059,67 @@ mod tests {
             (0..n).flat_map(|i| (at + i as f32).to_le_bytes()).collect()
         };
         let mut writer = ztensor::Writer::create(&zt_path).unwrap();
-        writer.add("layers.0.q_norm", vec![4], ztensor::Leaf::F32, &bytes(4, 0.0)).unwrap();
-        writer.add("layers.0.qkv", vec![2, 4], ztensor::Leaf::F32, &bytes(8, 10.0)).unwrap();
+        writer
+            .add(
+                "layers.0.q_norm",
+                vec![4],
+                ztensor::Leaf::F32,
+                &bytes(4, 0.0),
+            )
+            .unwrap();
+        writer
+            .add(
+                "layers.0.qkv",
+                vec![2, 4],
+                ztensor::Leaf::F32,
+                &bytes(8, 10.0),
+            )
+            .unwrap();
         writer.finish().unwrap();
-        let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
-        let whole = |name: &str| ParamSliceRequest { name: name.into(), block_group: 1, cut: None };
+        let srv =
+            SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
+        let whole = |name: &str| ParamSliceRequest {
+            name: name.into(),
+            block_group: 1,
+            cut: None,
+        };
         let req = RankSliceRequest {
             model_tag: "order".into(),
             tp_rank: 0,
             tp_world: 1,
-            params: vec![whole("layers.0.qkv"), whole("layers.0.q_norm"), whole("layers.0.qkv")],
+            params: vec![
+                whole("layers.0.qkv"),
+                whole("layers.0.q_norm"),
+                whole("layers.0.qkv"),
+            ],
             have_key: None,
             auth_token: None,
             target_backend: None,
         };
-        let mat = fetch_rank_slices_to_cache(&srv.addr().to_string(), &req, &tmp.path().join("blobs"), 1 << 20)
-            .unwrap_or_else(|why| panic!("an out-of-order request materializes: {why}"));
+        let mat = fetch_rank_slices_to_cache(
+            &srv.addr().to_string(),
+            &req,
+            &tmp.path().join("blobs"),
+            1 << 20,
+        )
+        .unwrap_or_else(|why| panic!("an out-of-order request materializes: {why}"));
         let src = ztensor::Source::open(&mat.path).unwrap();
-        assert_eq!(src.tensor("layers.0.q_norm").unwrap().bytes().unwrap().as_ref(), &bytes(4, 0.0));
-        assert_eq!(src.tensor("layers.0.qkv").unwrap().bytes().unwrap().as_ref(), &bytes(8, 10.0));
+        assert_eq!(
+            src.tensor("layers.0.q_norm")
+                .unwrap()
+                .bytes()
+                .unwrap()
+                .as_ref(),
+            &bytes(4, 0.0)
+        );
+        assert_eq!(
+            src.tensor("layers.0.qkv")
+                .unwrap()
+                .bytes()
+                .unwrap()
+                .as_ref(),
+            &bytes(8, 10.0)
+        );
     }
 
     #[test]
@@ -1019,7 +1133,10 @@ mod tests {
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
-        provenance.insert(crate::file::meta::SOURCE_KEY.to_string(), "Qwen/Qwen3-0.6B".to_string());
+        provenance.insert(
+            crate::file::meta::SOURCE_KEY.to_string(),
+            "Qwen/Qwen3-0.6B".to_string(),
+        );
 
         crate::file::emit::write(
             &canonical,
@@ -1044,12 +1161,8 @@ mod tests {
         )
         .unwrap();
 
-        let srv = SliceStreamServer::bind(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            canonical,
-            None,
-        )
-        .unwrap();
+        let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), canonical, None)
+            .unwrap();
         let req = RankSliceRequest {
             model_tag: "qwen3-0.6b-bf16-kv-bf16-pp1of2".into(),
             tp_rank: 0,
@@ -1079,7 +1192,10 @@ mod tests {
         assert_eq!(got_stamp.package, "qwen3_dense");
         assert_eq!(got_stamp.package_digest, "sha256:abc123");
         got_stamp
-            .check(&crate::serving::Stamp::of("metal", "qwen3-0.6b-bf16-kv-bf16-pp1of2"))
+            .check(&crate::serving::Stamp::of(
+                "metal",
+                "qwen3-0.6b-bf16-kv-bf16-pp1of2",
+            ))
             .expect("PP stage deployment matches canonical serving stamp");
 
         // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.
@@ -1087,7 +1203,9 @@ mod tests {
         assert!(crate::serving::tiling_fault(&artifact.spans(), artifact.alignment()).is_none());
         assert!(artifact.blocks("layers.0.qkv").is_ok());
         assert_eq!(
-            artifact.object(&crate::file::meta::meta_name("config.json")).unwrap(),
+            artifact
+                .object(&crate::file::meta::meta_name("config.json"))
+                .unwrap(),
             meta_cfg
         );
         assert_eq!(artifact.plane("layers.0.qkv").unwrap(), layer_w.as_slice());

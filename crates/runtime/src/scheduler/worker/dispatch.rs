@@ -359,7 +359,10 @@ impl BatchScheduler {
                 if scan.drain_eligible.is_empty() {
                     break;
                 }
-                (::engine::wire::WaveSlot(0), vec![scan.drain_eligible.clone()])
+                (
+                    ::engine::wire::WaveSlot(0),
+                    vec![scan.drain_eligible.clone()],
+                )
             } else if !scan.untracked.is_empty() {
                 let Some(slot) = frame_policy.claim_rider_wave_slot() else {
                     break;

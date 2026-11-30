@@ -956,10 +956,9 @@ impl<'c> Run<'c> {
     #[must_use]
     pub(crate) fn has_gpu_overlay(&self) -> bool {
         match self.gpu_comm {
-            GpuCommMode::CaptureOnly(gc) | GpuCommMode::Live(gc) => {
-                gc.channel_of_kind(comm::CommGroupKind::OverlayFeedback)
-                    .is_some()
-            }
+            GpuCommMode::CaptureOnly(gc) | GpuCommMode::Live(gc) => gc
+                .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                .is_some(),
             GpuCommMode::Disabled => false,
         }
     }

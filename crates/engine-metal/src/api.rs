@@ -761,7 +761,8 @@ impl Engine for Metal {
         #[cfg(target_vendor = "apple")]
         if coord.tp_size > 1
             && let Some(ch) = comm_cfg.channels.iter().find(|ch| {
-                ch.kind == comm::CommGroupKind::Tp && ch.transport == comm::CommTransportKind::MetalShm
+                ch.kind == comm::CommGroupKind::Tp
+                    && ch.transport == comm::CommTransportKind::MetalShm
             })
         {
             let boot = comm::metal_tp::bootstrap(ch, auth_token).map_err(|why| {
@@ -954,12 +955,11 @@ impl Engine for Metal {
 
             accounting(weights, scratch).admit().map_err(fault)?;
 
-            prepared
-                .set_residency(
-                    experts::Plan::default()
-                        .with_weights_held(residency.weights_held)
-                        .with_partition(self.tp.0, self.tp.1),
-                );
+            prepared.set_residency(
+                experts::Plan::default()
+                    .with_weights_held(residency.weights_held)
+                    .with_partition(self.tp.0, self.tp.1),
+            );
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,

@@ -519,12 +519,8 @@ pub(crate) fn registered(
         Some(holder(by)),
         |engine, plan| {
             Ok(
-                super::calls::serve(
-                    engine,
-                    ::engine::Engine::channels,
-                    "register_channel",
-                )?
-                .open(plan)?,
+                super::calls::serve(engine, ::engine::Engine::channels, "register_channel")?
+                    .open(plan)?,
             )
         },
     )

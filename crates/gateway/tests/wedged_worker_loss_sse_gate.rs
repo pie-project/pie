@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use client::{ClientMessage, ServerMessage};
 use fabric::control::{
-    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Health, ProcessEvent, Role,
-    RoutingTable, StateReport, WorkerInfo, WorkerStatus,
+    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Health, ProcessEvent, Role, RoutingTable,
+    StateReport, WorkerInfo, WorkerStatus,
 };
 use fabric::gateway::{
     Accepted, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControl,
@@ -366,7 +366,10 @@ async fn wedged_streaming_turn_flushes_structured_sse_error_and_clean_eof_within
         headers.starts_with("HTTP/1.1 200 OK"),
         "expected HTTP 200 SSE response, got:\n{headers}"
     );
-    let body_text = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body_text = if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         assert!(
             raw_body.ends_with("0\r\n\r\n"),
             "chunked SSE stream must end with clean terminator, got:\n{raw_body:?}"
@@ -397,7 +400,8 @@ async fn wedged_streaming_turn_flushes_structured_sse_error_and_clean_eof_within
 }
 
 #[tokio::test]
-async fn wedged_non_streaming_turn_flushes_structured_http_error_and_clean_eof_within_drain_grace() {
+async fn wedged_non_streaming_turn_flushes_structured_http_error_and_clean_eof_within_drain_grace()
+{
     let rig = setup_rig(0).await;
 
     let mut stream = TcpStream::connect(rig.listen_addr)

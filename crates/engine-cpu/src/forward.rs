@@ -319,9 +319,8 @@ impl Forward {
                         match layer.axis_order {
                             state::PageAxisOrder::Nhd => {
                                 for tok in 0..page_tokens {
-                                    let row = src_plane
-                                        .get(base_pos + tok)
-                                        .and_then(Option::as_deref);
+                                    let row =
+                                        src_plane.get(base_pos + tok).and_then(Option::as_deref);
                                     for h in 0..heads {
                                         for d in 0..hd {
                                             let idx = h * hd + d;
@@ -422,11 +421,7 @@ impl Forward {
                         lane.v.resize(end_pos, None);
                     }
                     for plane in 0..planes {
-                        let dst_plane = if plane == 0 {
-                            &mut lane.k
-                        } else {
-                            &mut lane.v
-                        };
+                        let dst_plane = if plane == 0 { &mut lane.k } else { &mut lane.v };
                         for tok in 0..page_tokens {
                             let slot = &mut dst_plane[base_pos + tok];
                             if slot.as_ref().is_none_or(|v| v.len() != row_width) {
@@ -484,7 +479,16 @@ impl Forward {
     ) -> Result<Forward, String> {
         let (tp_rank, tp_world, ep_rank, ep_world) =
             (mesh.tp_rank, mesh.tp_world, mesh.ep_rank, mesh.ep_world);
-        Self::build(trace, None, Some(mesh), tp_rank, tp_world, ep_rank, ep_world, plane)
+        Self::build(
+            trace,
+            None,
+            Some(mesh),
+            tp_rank,
+            tp_world,
+            ep_rank,
+            ep_world,
+            plane,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -509,7 +513,9 @@ impl Forward {
             }) = node.op
             {
                 if ep as usize != ep_world {
-                    return Err(format!("a dispatch over {ep} ranks in a group of {ep_world}"));
+                    return Err(format!(
+                        "a dispatch over {ep} ranks in a group of {ep_world}"
+                    ));
                 }
                 placed
                     .entry(layer)
@@ -613,7 +619,10 @@ impl Forward {
             changed = false;
             for node in &trace.nodes {
                 if let Operation::Linear(Linear::LoraCorrect { y, y_out, .. }) = node.op
-                    && pre_allreduce.get(y_out.0 as usize).copied().unwrap_or(false)
+                    && pre_allreduce
+                        .get(y_out.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
                     && let Some(slot) = pre_allreduce.get_mut(y.0 as usize)
                     && !*slot
                 {
@@ -908,7 +917,11 @@ impl Run<'_> {
                 v.len()
             ));
         }
-        let keep_f32 = self.pre_allreduce.get(id.0 as usize).copied().unwrap_or(false);
+        let keep_f32 = self
+            .pre_allreduce
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false);
         let v = match ty {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
@@ -1469,7 +1482,11 @@ impl Run<'_> {
                 if a.width != w.width {
                     return Err(format!("a product of {} by {}", a.width, w.width));
                 }
-                let keep_f64 = self.pre_allreduce.get(y.0 as usize).copied().unwrap_or(false);
+                let keep_f64 = self
+                    .pre_allreduce
+                    .get(y.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
                 let rows = a.rows;
                 if keep_f64 {
                     let mut out64 = Vec::with_capacity(rows * w.rows);

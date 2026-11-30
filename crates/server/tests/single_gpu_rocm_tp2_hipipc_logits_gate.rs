@@ -36,8 +36,7 @@ use shard::{Shard, ShardCore};
 
 const TOKEN: &str = "single-gpu-rocm-tp2-hipipc-logits-secret";
 const CHILD_ENV: &str = "PIE_ROCM_TP2_CHILD";
-const ROCM_BENIGN_NUDGE: &str =
-    "[kernel]\ndense.batch_until = 64\ndense.batch_weight_mi = 0\ndense.batch_weight_max_mi = 65536\n";
+const ROCM_BENIGN_NUDGE: &str = "[kernel]\ndense.batch_until = 64\ndense.batch_weight_mi = 0\ndense.batch_weight_max_mi = 65536\n";
 
 fn open_cuda_profile(
     cache_dir: &Path,

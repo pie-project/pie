@@ -24,7 +24,10 @@ impl Run<'_> {
     /// ops (`Live`, or `CaptureOnly` while recording a CUDA Graph). Returns
     /// `Ok(None)` when `comm` is a GPU channel in non-capturing arming warmup
     /// (clean no-op), or `Err(())` when `comm` is not a GPU transport channel.
-    fn gpu_comm_for(&self, comm: poem_ir::CommId) -> std::result::Result<Option<&comm::GpuComm>, ()> {
+    fn gpu_comm_for(
+        &self,
+        comm: poem_ir::CommId,
+    ) -> std::result::Result<Option<&comm::GpuComm>, ()> {
         match self.gpu_comm() {
             crate::run::GpuCommMode::Disabled => Err(()),
             crate::run::GpuCommMode::CaptureOnly(gc) if gc.has_channel(comm) => {
@@ -109,24 +112,16 @@ impl Run<'_> {
                     crate::run::HostCommMode::Live(hc) if hc.has_channel(*comm) => {
                         let nbytes = elements.saturating_mul(size_of::<f32>());
                         let mut raw = vec![0u8; nbytes];
-                        crate::device::alloc::copy_d2h_on(
-                            self.ctx().stream(),
-                            stage_ptr,
-                            &mut raw,
-                        )
-                        .map_err(|e| backend("collective.all_reduce", e))?;
+                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), stage_ptr, &mut raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
                         let mut vals = comm::decode_bytes_to_f32(poem_ir::Dtype::F32, &raw)
                             .map_err(|e| backend("collective.all_reduce", e))?;
                         hc.all_reduce_f32(*comm, comm::ReduceOp::Sum, &mut vals)
                             .map_err(|e| backend("collective.all_reduce", e))?;
                         comm::encode_f32_to_bytes(poem_ir::Dtype::F32, &vals, &mut raw)
                             .map_err(|e| backend("collective.all_reduce", e))?;
-                        crate::device::alloc::copy_h2d_on(
-                            self.ctx().stream(),
-                            stage_ptr,
-                            &raw,
-                        )
-                        .map_err(|e| backend("collective.all_reduce", e))?;
+                        crate::device::alloc::copy_h2d_on(self.ctx().stream(), stage_ptr, &raw)
+                            .map_err(|e| backend("collective.all_reduce", e))?;
                         if !intermediate {
                             kernels_cuda::attn::score::scatter(
                                 self.ctx(),
@@ -300,8 +295,12 @@ impl Run<'_> {
                         let dst = self.tensor(*y);
                         let mut send_raw = vec![0u8; tensor_bytes(src)?];
                         let mut recv_raw = vec![0u8; tensor_bytes(dst)?];
-                        crate::device::alloc::copy_d2h_on(self.ctx().stream(), src.ptr, &mut send_raw)
-                            .map_err(|e| backend("collective.reduce_scatter", e))?;
+                        crate::device::alloc::copy_d2h_on(
+                            self.ctx().stream(),
+                            src.ptr,
+                            &mut send_raw,
+                        )
+                        .map_err(|e| backend("collective.reduce_scatter", e))?;
                         let send_f32 = comm::decode_bytes_to_f32(src.dtype, &send_raw)
                             .map_err(|e| backend("collective.reduce_scatter", e))?;
                         let recv_elems = (dst.rows as usize).saturating_mul(dst.width as usize);
@@ -388,7 +387,13 @@ impl Run<'_> {
                     let t = self.tensor(*x);
                     let nbytes = tensor_bytes(t)?;
                     return gc
-                        .send_pp(*comm, *tag, t.ptr, nbytes, self.ctx().stream() as usize as u64)
+                        .send_pp(
+                            *comm,
+                            *tag,
+                            t.ptr,
+                            nbytes,
+                            self.ctx().stream() as usize as u64,
+                        )
                         .map_err(|e| backend("collective.send", e));
                 }
                 match self.host_comm() {
@@ -500,7 +505,13 @@ impl Run<'_> {
                     let t = self.tensor(*y);
                     let nbytes = tensor_bytes(t)?;
                     return gc
-                        .recv_pp(*comm, *tag, t.ptr, nbytes, self.ctx().stream() as usize as u64)
+                        .recv_pp(
+                            *comm,
+                            *tag,
+                            t.ptr,
+                            nbytes,
+                            self.ctx().stream() as usize as u64,
+                        )
                         .map_err(|e| backend("collective.recv", e));
                 }
                 match self.host_comm() {
@@ -522,7 +533,10 @@ impl Run<'_> {
                                 "collective.recv",
                                 format!(
                                     "P2P recv byte size mismatch on {comm:?}: expected {expected} ({}x{} {:?}), got {}",
-                                    t.rows, t.width, t.dtype, raw.len()
+                                    t.rows,
+                                    t.width,
+                                    t.dtype,
+                                    raw.len()
                                 ),
                             ));
                         }

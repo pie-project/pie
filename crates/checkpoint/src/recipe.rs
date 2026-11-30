@@ -125,7 +125,10 @@ impl SlicePlan {
         cursor: &mut usize,
     ) -> Result<(), Error> {
         match self {
-            SlicePlan::Contiguous { file_offset, byte_len } => Self::copy_range(
+            SlicePlan::Contiguous {
+                file_offset,
+                byte_len,
+            } => Self::copy_range(
                 source_bytes,
                 dst,
                 cursor,
@@ -167,9 +170,18 @@ impl SlicePlan {
                     for &(seg_off, seg_len) in segments {
                         let start = Self::to_usize(seg_off, "segment offset")?
                             .checked_add(row_base)
-                            .ok_or_else(|| Error::Checkpoint("strided segment start overflow".into()))?;
+                            .ok_or_else(|| {
+                                Error::Checkpoint("strided segment start overflow".into())
+                            })?;
                         let rlen = Self::to_usize(seg_len, "segment len")?;
-                        Self::copy_range(source_bytes, dst, cursor, start, rlen, "strided segment")?;
+                        Self::copy_range(
+                            source_bytes,
+                            dst,
+                            cursor,
+                            start,
+                            rlen,
+                            "strided segment",
+                        )?;
                     }
                 }
                 Ok(())
@@ -510,10 +522,8 @@ mod tests {
 
     #[test]
     fn local_zt_tp_recipes_read_zero_extra_disk_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "pie_recipe_zero_cache_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pie_recipe_zero_cache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let zt_path = dir.join("model.zt");
@@ -521,16 +531,24 @@ mod tests {
         // Write a real .zt file with an axis-0 cut weight [4, 8] and an axis-1 cut weight [4, 8] (f32).
         let w_col: Vec<f32> = (0..32).map(|i| i as f32).collect();
         let w_row: Vec<f32> = (100..132).map(|i| i as f32).collect();
-        let to_bytes = |v: &[f32]| -> Vec<u8> {
-            v.iter().flat_map(|x| x.to_le_bytes()).collect()
-        };
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
 
         let mut writer = ztensor::Writer::create(&zt_path).unwrap();
         writer
-            .add("col_proj", vec![4, 8], ztensor::Leaf::F32, &to_bytes(&w_col))
+            .add(
+                "col_proj",
+                vec![4, 8],
+                ztensor::Leaf::F32,
+                &to_bytes(&w_col),
+            )
             .unwrap();
         writer
-            .add("row_proj", vec![4, 8], ztensor::Leaf::F32, &to_bytes(&w_row))
+            .add(
+                "row_proj",
+                vec![4, 8],
+                ztensor::Leaf::F32,
+                &to_bytes(&w_row),
+            )
             .unwrap();
         writer.finish().unwrap();
 
@@ -638,17 +656,18 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().metadata().unwrap().len())
             .sum();
-        assert_eq!(disk_after - disk_before, 0, "local .zt TP load must add 0 extra cache bytes");
+        assert_eq!(
+            disk_after - disk_before,
+            0,
+            "local .zt TP load must add 0 extra cache bytes"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn blob_cache_evicts_lru_within_budget() {
-        let dir = std::env::temp_dir().join(format!(
-            "pie_blob_cache_lru_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("pie_blob_cache_lru_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut cache = BlobCache::open(&dir, 10).unwrap();
         let k1 = BlobCache::key_for("a", &[1, 2, 3, 4, 5]);
@@ -716,10 +735,8 @@ mod tests {
 
     #[test]
     fn blob_cache_rejects_oversized_put_without_wiping_existing_entries() {
-        let dir = std::env::temp_dir().join(format!(
-            "pie_blob_cache_oversize_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pie_blob_cache_oversize_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut cache = BlobCache::open(&dir, 8).unwrap();
         let k1 = BlobCache::key_for("keep", &[1, 2, 3, 4]);

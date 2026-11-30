@@ -329,9 +329,10 @@ pub fn apply_shared(
         // or none. Under shard-autonomous VmPool, emit logical `[run, cow]`
         // record IDs with sentinel `ShapeId(u32::MAX)` for `VmPool::translate_step`.
         lane.record = match records {
-            Some((run, cow)) if vm_active => {
-                ::engine::LaneRecord::Pieces(vec![(::engine::chunk::ShapeId(u32::MAX), vec![[run, cow]])])
-            }
+            Some((run, cow)) if vm_active => ::engine::LaneRecord::Pieces(vec![(
+                ::engine::chunk::ShapeId(u32::MAX),
+                vec![[run, cow]],
+            )]),
             Some((run, cow)) => ::engine::LaneRecord::Pieces(pool.lane_fixed(run, cow)),
             None if pool.holds_records() => ::engine::LaneRecord::Null,
             None => ::engine::LaneRecord::Unstated,

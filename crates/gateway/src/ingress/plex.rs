@@ -37,7 +37,11 @@ pub async fn memory_budget(
     let directive = BudgetDirective {
         device_bytes: req.device_bytes,
         yield_ratio: req.yield_ratio,
-        lease_ms: if req.lease_ms == 0 { 60_000 } else { req.lease_ms },
+        lease_ms: if req.lease_ms == 0 {
+            60_000
+        } else {
+            req.lease_ms
+        },
     };
     let (rows, default) = match (req.worker, req.shard) {
         (Some(worker), Some(shard)) => (

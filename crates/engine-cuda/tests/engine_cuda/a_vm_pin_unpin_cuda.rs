@@ -20,7 +20,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
-use shard::{ShardCore, Shard};
+use shard::{Shard, ShardCore};
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -340,18 +340,14 @@ fn run_vm_suite(
         .unpin_pages(PageKind::Kv, &lane_a_pages, UnpinMode::Preserve)
         .expect("unpin lane A Preserve");
 
-    shard
-        .update_budget(Some(1), 1.0)
-        .expect("shrink budget");
+    shard.update_budget(Some(1), 1.0).expect("shrink budget");
     assert!(
         !cap_log.lock().unwrap().is_empty(),
         "UpdateBudget emitted CapacityChanged"
     );
 
     // Restore full budget and pin Lane A back (restores from HostPinned if swapped).
-    shard
-        .update_budget(None, 0.0)
-        .expect("restore budget");
+    shard.update_budget(None, 0.0).expect("restore budget");
     shard
         .pin_pages(PageKind::Kv, &lane_a_pages)
         .expect("pin Lane A back after budget shrink/restore");
@@ -468,8 +464,22 @@ fn a_vm_pin_unpin_cuda() {
     drop(direct);
 
     // Run full Phase 0b VM Pin/Unpin hardware verification on BOTH Shard::local and Shard::loopback!
-    run_vm_suite(dir.path(), &trace, &path, &direct_logits, &direct_tokens, false);
-    run_vm_suite(dir.path(), &trace, &path, &direct_logits, &direct_tokens, true);
+    run_vm_suite(
+        dir.path(),
+        &trace,
+        &path,
+        &direct_logits,
+        &direct_tokens,
+        false,
+    );
+    run_vm_suite(
+        dir.path(),
+        &trace,
+        &path,
+        &direct_logits,
+        &direct_tokens,
+        true,
+    );
 }
 
 #[test]
@@ -503,10 +513,7 @@ fn cuda_shard_group_publishes_shard_layout_and_plans_reshard() {
     };
 
     let mut shards = std::collections::BTreeMap::new();
-    shards.insert(
-        0,
-        Shard::loopback(Box::new(ShardCore::new(cuda))),
-    );
+    shards.insert(0, Shard::loopback(Box::new(ShardCore::new(cuda))));
     let mut shard_plans = std::collections::BTreeMap::new();
     shard_plans.insert(
         0,

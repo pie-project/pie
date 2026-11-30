@@ -37,7 +37,11 @@ fn commit_boot_activation_span(
     }
 }
 
-fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
+fn push_event(
+    sink: &Arc<Mutex<Option<EventSink>>>,
+    events: &Arc<Mutex<Vec<ShardEvent>>>,
+    ev: ShardEvent,
+) {
     if let Some(cb) = sink.lock().unwrap().as_ref().cloned() {
         cb(ev);
     } else {
@@ -139,7 +143,11 @@ impl<D: DeviceDriver> ShardCore<D> {
             fire_ceiling: info.fire_ceiling,
             tap_groups: info.tap_groups,
             cover_fingerprint: info.cover_fingerprint,
-            committed_covers: info.committed_covers.iter().map(|s| (*s).to_string()).collect(),
+            committed_covers: info
+                .committed_covers
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             skips_measuring: info.skips_measuring,
             measured_at_load: info.measured_at_load,
             asynchronous: info.asynchronous,
@@ -161,7 +169,11 @@ impl<D: DeviceDriver> ShardCore<D> {
 
     fn run_vm<T>(
         &mut self,
-        f: impl FnOnce(&mut crate::vm_pool::VmPool, &mut dyn DeviceDriver, &mut Vec<ShardEvent>) -> Result<T>,
+        f: impl FnOnce(
+            &mut crate::vm_pool::VmPool,
+            &mut dyn DeviceDriver,
+            &mut Vec<ShardEvent>,
+        ) -> Result<T>,
     ) -> Result<T> {
         let mut evs = Vec::new();
         let res = f(&mut self.vm_pool, &mut self.driver, &mut evs);
@@ -174,7 +186,10 @@ impl<D: DeviceDriver> ShardCore<D> {
     #[cfg(not(target_arch = "wasm32"))]
     fn translate_kv_pages(&self, pages: Vec<u32>) -> Result<Vec<u32>> {
         if self.vm_pool.is_initialized() {
-            pages.iter().map(|&p| self.vm_pool.translate_kv_page(p)).collect()
+            pages
+                .iter()
+                .map(|&p| self.vm_pool.translate_kv_page(p))
+                .collect()
         } else {
             Ok(pages)
         }
@@ -187,24 +202,26 @@ impl<D: DeviceDriver> ShardCore<D> {
             Arc::clone(&self.sync_frame),
             Arc::clone(&self.sync_emitted),
         );
-        self.driver.on_complete(Arc::new(move |done: StepDone, outcome: StepOutcome| {
-            if done.frame.0 == sync_frame.load(Ordering::Acquire) {
-                sync_emitted.fetch_add(1, Ordering::AcqRel);
-            }
-            push_event(
-                &sink,
-                &events,
-                ShardEvent::StepSettled {
-                    done,
-                    outcome,
-                    outbound_cells: Vec::new(),
-                    outbound_drained: false,
-                },
-            );
-        }));
-        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
         self.driver
-            .on_tapped(Arc::new(move |t| push_event(&sink, &events, ShardEvent::Tapped(t))));
+            .on_complete(Arc::new(move |done: StepDone, outcome: StepOutcome| {
+                if done.frame.0 == sync_frame.load(Ordering::Acquire) {
+                    sync_emitted.fetch_add(1, Ordering::AcqRel);
+                }
+                push_event(
+                    &sink,
+                    &events,
+                    ShardEvent::StepSettled {
+                        done,
+                        outcome,
+                        outbound_cells: Vec::new(),
+                        outbound_drained: false,
+                    },
+                );
+            }));
+        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
+        self.driver.on_tapped(Arc::new(move |t| {
+            push_event(&sink, &events, ShardEvent::Tapped(t))
+        }));
     }
 
     fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {
@@ -252,7 +269,9 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
             ShardMutation::BeamList { instance, beam } => {
                 let phys = self.driver.beam_list(instance, beam)?;
-                Ok(ApplyResult::U32Vec(self.vm_pool.reverse_translate_kv_pages(phys)))
+                Ok(ApplyResult::U32Vec(
+                    self.vm_pool.reverse_translate_kv_pages(phys),
+                ))
             }
             ShardMutation::RegisterAdapter(reg) => {
                 self.driver.register_adapter(&reg)?;
@@ -279,13 +298,21 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.vm_pool.release_channel(id);
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::PublishChannel { instance, channel, cell } => {
-                Ok(ApplyResult::Bool(self.driver.publish_channel(instance, channel, &cell)?))
-            }
-            ShardMutation::TakeChannel { instance, channel } => {
-                Ok(ApplyResult::OptBytes(self.driver.take_channel(instance, channel)?))
-            }
-            ShardMutation::ExportKvToPool { pool_addr, logical_keys, pages } => {
+            ShardMutation::PublishChannel {
+                instance,
+                channel,
+                cell,
+            } => Ok(ApplyResult::Bool(
+                self.driver.publish_channel(instance, channel, &cell)?,
+            )),
+            ShardMutation::TakeChannel { instance, channel } => Ok(ApplyResult::OptBytes(
+                self.driver.take_channel(instance, channel)?,
+            )),
+            ShardMutation::ExportKvToPool {
+                pool_addr,
+                logical_keys,
+                pages,
+            } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if !self.supports_peers {
@@ -297,9 +324,13 @@ impl<D: DeviceDriver> ShardCore<D> {
                         .ok_or_else(|| Error::Invalid("ExportKvToPool before Open".into()))?;
                     let phys = self.translate_kv_pages(pages)?;
                     let data = self.driver.read_device_kv_bytes(&phys)?;
-                    let bytes_transferred =
-                        transport::reshard::push_shard_to_pool_sync(&pool_addr, &layout, &logical_keys, data)
-                            .map_err(Error::Device)?;
+                    let bytes_transferred = transport::reshard::push_shard_to_pool_sync(
+                        &pool_addr,
+                        &layout,
+                        &logical_keys,
+                        data,
+                    )
+                    .map_err(Error::Device)?;
                     Ok(ApplyResult::KvExported {
                         bytes_transferred,
                         layout: Box::new(layout),
@@ -311,7 +342,12 @@ impl<D: DeviceDriver> ShardCore<D> {
                     Err(Error::unsupported(kind, "export_kv_to_pool"))
                 }
             }
-            ShardMutation::ImportKvFromPool { pool_addr, src_layouts, logical_keys, local_pages } => {
+            ShardMutation::ImportKvFromPool {
+                pool_addr,
+                src_layouts,
+                logical_keys,
+                local_pages,
+            } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if !self.supports_peers {
@@ -323,8 +359,13 @@ impl<D: DeviceDriver> ShardCore<D> {
                         .ok_or_else(|| Error::Invalid("ImportKvFromPool before Open".into()))?;
                     let phys = self.translate_kv_pages(local_pages)?;
                     let (buf, bytes_transferred) =
-                        transport::reshard::fetch_resharded_from_pool_sync(&pool_addr, &src_layouts, &layout, &logical_keys)
-                            .map_err(Error::Device)?;
+                        transport::reshard::fetch_resharded_from_pool_sync(
+                            &pool_addr,
+                            &src_layouts,
+                            &layout,
+                            &logical_keys,
+                        )
+                        .map_err(Error::Device)?;
                     self.driver.write_device_kv_bytes(&phys, &buf)?;
                     Ok(ApplyResult::KvImported { bytes_transferred })
                 }
@@ -342,7 +383,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                     self.driver.resolve_step_control(&step, control)?,
                 )))
             }
-            ShardMutation::AllocPages { kind: PageKind::Record, pages } => {
+            ShardMutation::AllocPages {
+                kind: PageKind::Record,
+                pages,
+            } => {
                 self.run_vm(|vm, d, evs| {
                     for &id in &pages {
                         vm.alloc_record(d, id, evs)?;
@@ -355,7 +399,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.alloc_pages(d, kind, &pages, evs))?;
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::ClonePages { kind: PageKind::Record, pairs } => {
+            ShardMutation::ClonePages {
+                kind: PageKind::Record,
+                pairs,
+            } => {
                 self.run_vm(|vm, d, evs| {
                     for &(src, dst) in &pairs {
                         vm.fork_record(d, src, dst, evs)?;
@@ -368,7 +415,11 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.clone_pages(d, kind, &pairs, evs))?;
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::UnpinPages { kind: PageKind::Record, pages, mode } => {
+            ShardMutation::UnpinPages {
+                kind: PageKind::Record,
+                pages,
+                mode,
+            } => {
                 self.run_vm(|vm, d, evs| vm.unpin_records(d, &pages, mode, evs))?;
                 Ok(ApplyResult::Unit)
             }
@@ -376,7 +427,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.unpin_pages(d, kind, &pages, mode, evs))?;
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::PinPages { kind: PageKind::Record, pages } => {
+            ShardMutation::PinPages {
+                kind: PageKind::Record,
+                pages,
+            } => {
                 self.run_vm(|vm, d, evs| vm.pin_records(d, &pages, evs))?;
                 Ok(ApplyResult::Unit)
             }
@@ -384,7 +438,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.pin_pages(d, kind, &pages, evs))?;
                 Ok(ApplyResult::Unit)
             }
-            ShardMutation::FreePages { kind: PageKind::Record, pages } => {
+            ShardMutation::FreePages {
+                kind: PageKind::Record,
+                pages,
+            } => {
                 self.vm_pool.free_records(&pages)?;
                 Ok(ApplyResult::Unit)
             }
@@ -393,9 +450,14 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::EnsureFireTokens(tokens) => {
-                Ok(ApplyResult::U32(self.run_vm(|vm, d, evs| vm.ensure_fire_tokens(d, tokens, evs))?))
+                Ok(ApplyResult::U32(self.run_vm(|vm, d, evs| {
+                    vm.ensure_fire_tokens(d, tokens, evs)
+                })?))
             }
-            ShardMutation::UpdateBudget { device_bytes, yield_ratio } => {
+            ShardMutation::UpdateBudget {
+                device_bytes,
+                yield_ratio,
+            } => {
                 self.run_vm(|vm, d, evs| vm.update_budget(d, device_bytes, yield_ratio, evs))?;
                 Ok(ApplyResult::Unit)
             }
@@ -409,13 +471,17 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn open(&mut self, mut plan: ShardLoadPlan) -> Result<ShardFacts> {
-        plan.handshake.verify(&engine::wire::ShardHandshake::default())?;
+        plan.handshake
+            .verify(&engine::wire::ShardHandshake::default())?;
         self.install_sinks();
         self.multi_shard = plan.coord.pp_size > 1 || plan.coord.tp_size > 1;
         if let Some(ckpt) = &self.checkpoint_override {
             plan.request.checkpoint = engine::load::Checkpoint::Path(ckpt.clone());
-        } else if let engine::load::Checkpoint::Remote { local_path, stream_addr, model_tag } =
-            &plan.request.checkpoint
+        } else if let engine::load::Checkpoint::Remote {
+            local_path,
+            stream_addr,
+            model_tag,
+        } = &plan.request.checkpoint
         {
             let force_stream = std::env::var_os("PIE_FORCE_WEIGHT_STREAM").is_some();
             if !force_stream && local_path.is_file() {
@@ -437,13 +503,15 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                             name: p.name.clone(),
                             block_group: 1,
                             cut: match &p.shard {
-                                poem_ir::Split::Cut { axis, segments, heads } => {
-                                    Some(checkpoint::stream::ParamCut {
-                                        axis: *axis,
-                                        segments: segments.clone(),
-                                        heads: heads.clone(),
-                                    })
-                                }
+                                poem_ir::Split::Cut {
+                                    axis,
+                                    segments,
+                                    heads,
+                                } => Some(checkpoint::stream::ParamCut {
+                                    axis: *axis,
+                                    segments: segments.clone(),
+                                    heads: heads.clone(),
+                                }),
                                 _ => None,
                             },
                         })
@@ -485,8 +553,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         self.driver
             .configure_shard(plan.coord, &plan.comm, self.auth_token.as_deref())?;
         let page_size = plan.request.budgets.page_size.max(1);
-        let shard_layout =
-            Some(engine::wire::shard_layout_from_trace(&plan.request.trace, plan.coord, page_size));
+        let shard_layout = Some(engine::wire::shard_layout_from_trace(
+            &plan.request.trace,
+            plan.coord,
+            page_size,
+        ));
         self.shard_layout = shard_layout.clone();
 
         let mut info = self.driver.load(plan.request)?;
@@ -565,7 +636,10 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
             match m {
-                ShardMutation::RegisterProgram { reg, prewarm_only: true } => {
+                ShardMutation::RegisterProgram {
+                    reg,
+                    prewarm_only: true,
+                } => {
                     prewarm_batch.push(reg);
                 }
                 other => {
@@ -666,7 +740,10 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             self.sync_frame.store(client_frame_id.0, Ordering::Release);
         }
         let step_shapes: Vec<_> = steps.iter().map(|s| s.shape).collect();
-        let mut ticket = match self.driver.submit(client_frame_id, &FrameSubmission { steps }) {
+        let mut ticket = match self
+            .driver
+            .submit(client_frame_id, &FrameSubmission { steps })
+        {
             Ok(t) => {
                 let live = self.driver.live();
                 for shape in step_shapes.into_iter().take(t.steps.len()) {
@@ -843,7 +920,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
 mod tests {
     use super::*;
     use engine::fire::{FrameId, FrameTicket};
-    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     #[derive(Debug)]
     struct MirrorProbe(Arc<[AtomicU64; 2]>);
@@ -895,10 +972,19 @@ mod tests {
         fn close_channel(&mut self, _: engine::channel::ChannelId) -> Result<()> {
             Ok(())
         }
-        fn publish_channel(&mut self, _: engine::program::InstanceId, _: u32, _: &[u8]) -> Result<bool> {
+        fn publish_channel(
+            &mut self,
+            _: engine::program::InstanceId,
+            _: u32,
+            _: &[u8],
+        ) -> Result<bool> {
             Ok(true)
         }
-        fn take_channel(&mut self, _: engine::program::InstanceId, _: u32) -> Result<Option<Vec<u8>>> {
+        fn take_channel(
+            &mut self,
+            _: engine::program::InstanceId,
+            _: u32,
+        ) -> Result<Option<Vec<u8>>> {
             let h = self.words[0].load(Ordering::Acquire);
             let t = self.words[1].load(Ordering::Acquire);
             if h < t {
@@ -916,7 +1002,9 @@ mod tests {
     /// the runtime's own pool, which raises on demand.
     #[test]
     fn boot_leaves_the_first_rung_and_a_fire_raises_only_to_its_rung() {
-        use engine::chunk::{ChunkFacts, ChunkTable, Growth, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape};
+        use engine::chunk::{
+            ChunkFacts, ChunkTable, Growth, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
+        };
         struct RungDriver {
             rungs: Vec<(u32, u32)>,
             spans: Vec<u32>,
@@ -952,10 +1040,18 @@ mod tests {
             chunk_bytes: 2048,
             total_chunks: 8,
             segment_chunks: 8,
-            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
             shapes: vec![SlotShape {
                 id: ShapeId(0),
-                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
                 slot_bytes: 1024,
                 slots_per_chunk: 2,
                 sets_per_working_set: 1,
@@ -966,22 +1062,36 @@ mod tests {
             act_chunks: act.clone(),
             ..ChunkFacts::default()
         };
-        let mut drv = RungDriver { rungs: Vec::new(), spans: Vec::new(), table: ChunkTable::identity(8) };
+        let mut drv = RungDriver {
+            rungs: Vec::new(),
+            spans: Vec::new(),
+            table: ChunkTable::identity(8),
+        };
         let mut pool = crate::vm_pool::VmPool::new();
         pool.set_capabilities(true, false);
         pool.init(
             &facts,
-            engine::transfer::MemoryDomain::Device { ordinal: 0, reach: engine::transfer::DeviceReach::Private },
+            engine::transfer::MemoryDomain::Device {
+                ordinal: 0,
+                reach: engine::transfer::DeviceReach::Private,
+            },
             Some(drv.table.clone()),
         );
         // What `open` does for a pooled driver.
         commit_boot_activation_span(&mut drv, &act, true, 8, None);
         pool.set_current_rung_idx(0);
         assert_eq!(drv.spans, vec![1], "the span is still backed at boot");
-        assert!(drv.rungs.is_empty(), "boot arms no wider rung: {:?}", drv.rungs);
+        assert!(
+            drv.rungs.is_empty(),
+            "boot arms no wider rung: {:?}",
+            drv.rungs
+        );
         assert_eq!(pool.max_fire_tokens(), 1);
         let mut events = Vec::new();
-        assert_eq!(pool.ensure_fire_tokens(&mut drv, 55, &mut events).unwrap(), 64);
+        assert_eq!(
+            pool.ensure_fire_tokens(&mut drv, 55, &mut events).unwrap(),
+            64
+        );
         assert_eq!(drv.rungs, vec![(1, 64)]);
     }
 
@@ -997,7 +1107,9 @@ mod tests {
             frame_id: FrameId(42),
             wave_slot: engine::wire::WaveSlot(0),
             steps: vec![engine::wire::StepPacket {
-                control: engine::wire::ControlPlan::Inline(engine::wire::StepControl::from_step(&step, 16)),
+                control: engine::wire::ControlPlan::Inline(engine::wire::StepControl::from_step(
+                    &step, 16,
+                )),
                 step,
                 inbound_cells: vec![],
             }],
@@ -1007,7 +1119,14 @@ mod tests {
         let evs = core.drain_events();
         assert!(matches!(
             evs.as_slice(),
-            [ShardEvent::StepSettled { done: StepDone { frame: FrameId(42), step: 0 }, outbound_drained: false, .. }]
+            [ShardEvent::StepSettled {
+                done: StepDone {
+                    frame: FrameId(42),
+                    step: 0
+                },
+                outbound_drained: false,
+                ..
+            }]
         ));
         assert_eq!(words[0].load(Ordering::Acquire), 0);
         assert_eq!(words[1].load(Ordering::Acquire), 1);
@@ -1085,8 +1204,15 @@ mod tests {
             fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
                 Err(Error::unsupported("cuda", "load"))
             }
-            fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
-                self.submitted.lock().unwrap().push((frame_id, frame.steps.len()));
+            fn submit(
+                &mut self,
+                frame_id: FrameId,
+                frame: &FrameSubmission,
+            ) -> Result<FrameTicket> {
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((frame_id, frame.steps.len()));
                 Ok(FrameTicket {
                     id: frame_id,
                     steps: vec![engine::fire::FireTicket::default(); frame.steps.len()],
@@ -1122,7 +1248,10 @@ mod tests {
         assert_eq!(*submitted.lock().unwrap(), vec![(FrameId(42), 1)]);
         assert_eq!(
             *settled.lock().unwrap(),
-            vec![StepDone { frame: FrameId(42), step: 0 }]
+            vec![StepDone {
+                frame: FrameId(42),
+                step: 0
+            }]
         );
         assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
     }

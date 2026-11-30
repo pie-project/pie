@@ -40,29 +40,51 @@ fn run_worker(rank: u32, sock: &str) {
     // 1. P2P D2D transfer: rank 0 -> rank 1 (4096 u32s = 16 KiB).
     let count = 4096usize;
     let nbytes = (count * 4) as u64;
-    let mut buf = Buffer::with(&ctx, nbytes, Memory::Device, engine_gpu::books::owners::COLLECTIVE)
-        .expect("alloc device buffer");
-    let expected_p2p: Vec<u32> = (0..count as u32).map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A).collect();
+    let mut buf = Buffer::with(
+        &ctx,
+        nbytes,
+        Memory::Device,
+        engine_gpu::books::owners::COLLECTIVE,
+    )
+    .expect("alloc device buffer");
+    let expected_p2p: Vec<u32> = (0..count as u32)
+        .map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A)
+        .collect();
     if rank == 0 {
         let raw: Vec<u8> = expected_p2p.iter().flat_map(|v| v.to_le_bytes()).collect();
         buf.write(0, &raw).expect("upload rank 0 p2p payload");
-        group.send_d2d(1, buf.vk_buffer(), 0, nbytes).expect("send_d2d");
+        group
+            .send_d2d(1, buf.vk_buffer(), 0, nbytes)
+            .expect("send_d2d");
     } else {
-        group.recv_d2d(0, buf.vk_buffer(), 0, nbytes).expect("recv_d2d");
+        group
+            .recv_d2d(0, buf.vk_buffer(), 0, nbytes)
+            .expect("recv_d2d");
         let mut got_raw = vec![0u8; nbytes as usize];
-        buf.read(0, &mut got_raw).expect("readback rank 1 p2p payload");
+        buf.read(0, &mut got_raw)
+            .expect("readback rank 1 p2p payload");
         let got: Vec<u32> = got_raw
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        assert_eq!(got, expected_p2p, "2-process Vulkan VkIpc P2P D2D payload must match bitwise");
+        assert_eq!(
+            got, expected_p2p,
+            "2-process Vulkan VkIpc P2P D2D payload must match bitwise"
+        );
     }
 
     // 2. ControlPlan::Overlay D2D broadcast: root=1 -> rank 0 (128 token IDs).
-    let ov_tokens: Vec<u32> = (0..128u32).map(|i| 151644u32.wrapping_sub(i * 13)).collect();
+    let ov_tokens: Vec<u32> = (0..128u32)
+        .map(|i| 151644u32.wrapping_sub(i * 13))
+        .collect();
     let ov_bytes = (ov_tokens.len() * 4) as u64;
-    let mut tok_buf = Buffer::with(&ctx, ov_bytes, Memory::Device, engine_gpu::books::owners::COLLECTIVE)
-        .expect("alloc overlay token buffer");
+    let mut tok_buf = Buffer::with(
+        &ctx,
+        ov_bytes,
+        Memory::Device,
+        engine_gpu::books::owners::COLLECTIVE,
+    )
+    .expect("alloc overlay token buffer");
     if rank == 1 {
         let raw: Vec<u8> = ov_tokens.iter().flat_map(|v| v.to_le_bytes()).collect();
         tok_buf.write(0, &raw).expect("upload overlay root tokens");
@@ -72,12 +94,17 @@ fn run_worker(rank: u32, sock: &str) {
         .expect("broadcast_overlay_d2d");
     if rank == 0 {
         let mut got_raw = vec![0u8; ov_bytes as usize];
-        tok_buf.read(0, &mut got_raw).expect("readback overlay tokens");
+        tok_buf
+            .read(0, &mut got_raw)
+            .expect("readback overlay tokens");
         let got: Vec<u32> = got_raw
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        assert_eq!(got, ov_tokens, "2-process Vulkan VkIpc Overlay broadcast must match bitwise");
+        assert_eq!(
+            got, ov_tokens,
+            "2-process Vulkan VkIpc Overlay broadcast must match bitwise"
+        );
     }
 }
 

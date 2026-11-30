@@ -6,8 +6,8 @@ use fabric::control::{Role, WorkerInfo};
 use ids::WorkerId;
 use std::path::Path;
 
-use crate::config;
 use crate::boot::{Embedded, Engine, Summary};
+use crate::config;
 use crate::link::client;
 use crate::link::control::{self, ControlLink};
 use crate::link::{gateway, peer};

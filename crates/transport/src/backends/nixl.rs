@@ -16,16 +16,16 @@ use ffi::{
     nixl_capi_agent_t, nixl_capi_backend_t, nixl_capi_create_agent, nixl_capi_create_backend,
     nixl_capi_create_reg_dlist, nixl_capi_create_xfer_dlist, nixl_capi_create_xfer_req,
     nixl_capi_deregister_mem, nixl_capi_destroy_agent, nixl_capi_destroy_backend,
-    nixl_capi_destroy_reg_dlist,
-    nixl_capi_destroy_xfer_dlist, nixl_capi_destroy_xfer_req, nixl_capi_get_local_md,
-    nixl_capi_get_plugin_params, nixl_capi_get_xfer_status, nixl_capi_load_remote_md,
-    nixl_capi_mem_list_t, nixl_capi_mem_type_t, nixl_capi_mem_type_t_NIXL_CAPI_MEM_DRAM,
-    nixl_capi_mem_type_t_NIXL_CAPI_MEM_VRAM, nixl_capi_params_t, nixl_capi_post_xfer_req,
-    nixl_capi_reg_dlist_add_desc, nixl_capi_reg_dlist_t, nixl_capi_register_mem,
-    nixl_capi_release_xfer_req, nixl_capi_status_t, nixl_capi_status_t_NIXL_CAPI_IN_PROG,
-    nixl_capi_status_t_NIXL_CAPI_SUCCESS, nixl_capi_xfer_dlist_add_desc, nixl_capi_xfer_dlist_t,
-    nixl_capi_xfer_op_t, nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_READ,
-    nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_WRITE, nixl_capi_xfer_req_t,
+    nixl_capi_destroy_reg_dlist, nixl_capi_destroy_xfer_dlist, nixl_capi_destroy_xfer_req,
+    nixl_capi_get_local_md, nixl_capi_get_plugin_params, nixl_capi_get_xfer_status,
+    nixl_capi_load_remote_md, nixl_capi_mem_list_t, nixl_capi_mem_type_t,
+    nixl_capi_mem_type_t_NIXL_CAPI_MEM_DRAM, nixl_capi_mem_type_t_NIXL_CAPI_MEM_VRAM,
+    nixl_capi_params_t, nixl_capi_post_xfer_req, nixl_capi_reg_dlist_add_desc,
+    nixl_capi_reg_dlist_t, nixl_capi_register_mem, nixl_capi_release_xfer_req, nixl_capi_status_t,
+    nixl_capi_status_t_NIXL_CAPI_IN_PROG, nixl_capi_status_t_NIXL_CAPI_SUCCESS,
+    nixl_capi_xfer_dlist_add_desc, nixl_capi_xfer_dlist_t, nixl_capi_xfer_op_t,
+    nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_READ, nixl_capi_xfer_op_t_NIXL_CAPI_XFER_OP_WRITE,
+    nixl_capi_xfer_req_t,
 };
 
 const OK: nixl_capi_status_t = nixl_capi_status_t_NIXL_CAPI_SUCCESS;
@@ -230,9 +230,8 @@ impl NixlBackend {
         if st != OK {
             return Err(err("create_reg_dlist(raw)", st));
         }
-        let st = unsafe {
-            nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0)
-        };
+        let st =
+            unsafe { nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0) };
         if st != OK {
             unsafe { nixl_capi_destroy_reg_dlist(dl) };
             return Err(err("reg_dlist_add_desc(raw)", st));
@@ -274,9 +273,8 @@ impl NixlBackend {
         if st != OK {
             return Err(err("create_reg_dlist(dereg)", st));
         }
-        let st = unsafe {
-            nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0)
-        };
+        let st =
+            unsafe { nixl_capi_reg_dlist_add_desc(dl, base as usize, len, device, ptr::null(), 0) };
         if st != OK {
             unsafe { nixl_capi_destroy_reg_dlist(dl) };
             return Err(err("reg_dlist_add_desc(dereg)", st));

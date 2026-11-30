@@ -1789,14 +1789,14 @@ impl Lane {
             }
             QueuedItem::PrepareProgram { program, response } => {
                 // Its host codegen ran off this thread before it was sent.
-                let prepared = backend(engine)
-                    .and_then(|engine| Ok(engine.prepare_program(&program)?));
+                let prepared =
+                    backend(engine).and_then(|engine| Ok(engine.prepare_program(&program)?));
                 let _ = response.send(prepared);
                 LaneCommit::None
             }
             QueuedItem::FinishProgram { prepared, response } => {
-                let registered = backend(engine)
-                    .and_then(|engine| Ok(engine.finish_program(prepared)?));
+                let registered =
+                    backend(engine).and_then(|engine| Ok(engine.finish_program(prepared)?));
                 let _ = response.send(registered);
                 LaneCommit::None
             }
@@ -1852,23 +1852,19 @@ impl Lane {
                         };
                     }
                 };
-                let registered = match Self::register_channel_set(
-                    engine,
-                    engine_idx,
-                    channels,
-                    &plans,
-                ) {
-                    Ok(registered) => registered,
-                    Err(error) => {
-                        if response.send(Err(error)).is_err() {
-                            Self::release_wait_slots([bind.pacing_wait_id]);
+                let registered =
+                    match Self::register_channel_set(engine, engine_idx, channels, &plans) {
+                        Ok(registered) => registered,
+                        Err(error) => {
+                            if response.send(Err(error)).is_err() {
+                                Self::release_wait_slots([bind.pacing_wait_id]);
+                            }
+                            return LaneCommit::BindFinished {
+                                pipeline_id,
+                                waits: false,
+                            };
                         }
-                        return LaneCommit::BindFinished {
-                            pipeline_id,
-                            waits: false,
-                        };
-                    }
-                };
+                    };
                 if response.is_closed() {
                     Self::rollback_channel_set(
                         engine,
@@ -1946,14 +1942,32 @@ impl Lane {
             QueuedItem::Pool { op, response } => {
                 let result = backend(engine).and_then(|engine| {
                     match op {
-                        PoolOp::CommitSegments(_) => Err(::engine::Error::unsupported(engine.kind(), "commit_segments")),
-                        PoolOp::ReleaseSegments(_) => Err(::engine::Error::unsupported(engine.kind(), "release_segments")),
-                        PoolOp::CommitSpan(_) => Err(::engine::Error::unsupported(engine.kind(), "commit_span")),
-                        PoolOp::Rung { .. } => Err(::engine::Error::unsupported(engine.kind(), "set_rung")),
-                        PoolOp::ReleaseSpan(_) => Err(::engine::Error::unsupported(engine.kind(), "release_span")),
-                        PoolOp::Evacuate(_) => Err(::engine::Error::unsupported(engine.kind(), "evacuate")),
-                        PoolOp::SettleCopies => Err(::engine::Error::unsupported(engine.kind(), "settle_copies")),
-                        PoolOp::CheckTable(_) => Err(::engine::Error::unsupported(engine.kind(), "chunk_table")),
+                        PoolOp::CommitSegments(_) => Err(::engine::Error::unsupported(
+                            engine.kind(),
+                            "commit_segments",
+                        )),
+                        PoolOp::ReleaseSegments(_) => Err(::engine::Error::unsupported(
+                            engine.kind(),
+                            "release_segments",
+                        )),
+                        PoolOp::CommitSpan(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "commit_span"))
+                        }
+                        PoolOp::Rung { .. } => {
+                            Err(::engine::Error::unsupported(engine.kind(), "set_rung"))
+                        }
+                        PoolOp::ReleaseSpan(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "release_span"))
+                        }
+                        PoolOp::Evacuate(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "evacuate"))
+                        }
+                        PoolOp::SettleCopies => {
+                            Err(::engine::Error::unsupported(engine.kind(), "settle_copies"))
+                        }
+                        PoolOp::CheckTable(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "chunk_table"))
+                        }
                         PoolOp::Rebind(_) => Ok(()),
                         PoolOp::FlushVm => {
                             crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
@@ -1970,11 +1984,22 @@ impl Lane {
             }
             QueuedItem::HostKv { op, response } => {
                 let result = backend(engine).and_then(|engine| match op {
-                    HostKvOp::Write(_, _) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "write_host_kv"))),
-                    HostKvOp::CopyRead(_, _) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "copy_kv"))),
-                    HostKvOp::Read(_) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "read_host_kv"))),
-                    HostKvOp::ReadTier(_) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "read_tier_slots"))),
-                    HostKvOp::WriteTier(_, _) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "write_tier_slots"))),
+                    HostKvOp::Write(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "write_host_kv"),
+                    )),
+                    HostKvOp::CopyRead(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "copy_kv"),
+                    )),
+                    HostKvOp::Read(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
+                        engine.kind(),
+                        "read_host_kv",
+                    ))),
+                    HostKvOp::ReadTier(_) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "read_tier_slots"),
+                    )),
+                    HostKvOp::WriteTier(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "write_tier_slots"),
+                    )),
                     HostKvOp::TapGroups => {
                         let groups = engine.tap_groups();
                         Ok(serde_json::to_vec(&groups).unwrap_or_default())
@@ -1983,7 +2008,9 @@ impl Lane {
                         .beam_list(instance, beam)
                         .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
                         .map_err(Into::into),
-                    HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(::engine::Error::unsupported(engine.kind(), "reload_weights"))),
+                    HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "reload_weights"),
+                    )),
                     HostKvOp::ExportKvToPool {
                         pool_addr,
                         logical_keys,
@@ -1998,12 +2025,7 @@ impl Lane {
                         logical_keys,
                         local_pages,
                     } => engine
-                        .import_kv_from_pool(
-                            &pool_addr,
-                            &src_layouts,
-                            &logical_keys,
-                            &local_pages,
-                        )
+                        .import_kv_from_pool(&pool_addr, &src_layouts, &logical_keys, &local_pages)
                         .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
                         .map_err(Into::into),
                     HostKvOp::Layout => Ok(Vec::new()),
@@ -2012,9 +2034,8 @@ impl Lane {
                 LaneCommit::None
             }
             QueuedItem::CloseInstance { id, .. } => {
-                let closed = backend(engine).and_then(|engine| {
-                    engine.close_instance(id).map_err(anyhow::Error::from)
-                });
+                let closed = backend(engine)
+                    .and_then(|engine| engine.close_instance(id).map_err(anyhow::Error::from));
                 let shared = crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared);
                 close_books(
                     id,
@@ -2187,21 +2208,19 @@ fn copy_settled_on_landing(
                 "copy_kv",
             )))
         }
-        PreLaunchCopy::ClonePages { kind, pairs } => crate::engine::verbs::settled(
-            if engine.supports_vm_memory() {
+        PreLaunchCopy::ClonePages { kind, pairs } => {
+            crate::engine::verbs::settled(if engine.supports_vm_memory() {
                 engine.clone_pages(kind, &pairs)
             } else {
                 Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
-            },
-        ),
-        PreLaunchCopy::State(_) => crate::engine::verbs::settled(Err(::engine::Error::unsupported(
-            engine.kind(),
-            "copy_state",
-        ))),
+            })
+        }
+        PreLaunchCopy::State(_) => crate::engine::verbs::settled(Err(
+            ::engine::Error::unsupported(engine.kind(), "copy_state"),
+        )),
         PreLaunchCopy::Slots(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
             engine.kind(),
             "copy_slots",
         ))),
     }
 }
-

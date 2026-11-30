@@ -4,7 +4,7 @@
 //! greets it and holds kv of the same layout learns its agent, and reads its
 //! pages straight into its own.
 //!
-//! 
+//!
 use anyhow::Result;
 use futures::future::BoxFuture;
 
@@ -367,11 +367,9 @@ mod imp {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    use crate::{Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId};
     use anyhow::{Context, Result, anyhow, bail};
     use futures::future::BoxFuture;
-    use crate::{
-        Completion, PageSet, PeerConn, RegisteredHandle, TransferId, Transport, WorkerId,
-    };
 
     use super::AgentAccess;
     use super::transfers::{Status, Transfers};
@@ -505,7 +503,7 @@ mod imp {
     use futures::future::BoxFuture;
 
     use super::AgentAccess;
-    
+
     #[allow(unsafe_code)]
     pub unsafe fn open(_name: &str, _handle: engine::KvHandle) -> Result<()> {
         Ok(())

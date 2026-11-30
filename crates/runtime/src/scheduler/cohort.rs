@@ -224,7 +224,11 @@ impl CohortScheduler {
 
     /// Marks `wave_slot` settled at Stage `P-1` `StepSettled`, releasing `lanes`
     /// and rebalancing any idle sequences across cohorts at zero data-movement cost.
-    pub fn on_wave_settled(&mut self, wave_slot: WaveSlot, settled_lanes: &[(ProcessId, StepKind)]) {
+    pub fn on_wave_settled(
+        &mut self,
+        wave_slot: WaveSlot,
+        settled_lanes: &[(ProcessId, StepKind)],
+    ) {
         if let Some(flag) = self.cohort_in_flight.get_mut(wave_slot.0 as usize) {
             *flag = false;
         }
@@ -353,19 +357,30 @@ impl CohortScheduler {
 
     #[must_use]
     pub(crate) fn queued_widest(&self) -> usize {
-        self.cohorts.iter().map(FramePolicy::queued_widest).max().unwrap_or(0)
+        self.cohorts
+            .iter()
+            .map(FramePolicy::queued_widest)
+            .max()
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub(crate) fn sealed_widest(&self) -> usize {
-        self.cohorts.iter().map(FramePolicy::sealed_widest).max().unwrap_or(0)
+        self.cohorts
+            .iter()
+            .map(FramePolicy::sealed_widest)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn refuse_held(&mut self, owner: ProcessId) -> Vec<u64> {
         if self.wave_depth <= 1 {
             return self.cohorts[0].refuse_held(owner);
         }
-        self.cohorts.iter_mut().flat_map(|c| c.refuse_held(owner)).collect()
+        self.cohorts
+            .iter_mut()
+            .flat_map(|c| c.refuse_held(owner))
+            .collect()
     }
 
     #[must_use]
@@ -425,7 +440,11 @@ impl CohortScheduler {
 
     pub(crate) fn on_lane_open(&mut self, lane: ProcessId, owner: ProcessId) {
         self.lane_owner.insert(lane, owner);
-        let idx = if self.wave_depth <= 1 { 0 } else { self.admit_lane(lane).0 as usize };
+        let idx = if self.wave_depth <= 1 {
+            0
+        } else {
+            self.admit_lane(lane).0 as usize
+        };
         self.cohorts[idx].on_lane_open(lane, owner);
     }
 
@@ -444,7 +463,11 @@ impl CohortScheduler {
         if let Some(o) = owner {
             self.lane_owner.insert(stamp.lane, o);
         }
-        let idx = if self.wave_depth <= 1 { 0 } else { self.admit_lane(stamp.lane).0 as usize };
+        let idx = if self.wave_depth <= 1 {
+            0
+        } else {
+            self.admit_lane(stamp.lane).0 as usize
+        };
         self.cohorts[idx].on_fire_reading(
             stamp, owner, fire_id, tokens, rows, readouts, rung_rows, program,
         );
@@ -668,7 +691,8 @@ mod tests {
     }
 
     #[test]
-    fn claim_rider_wave_slot_returns_none_when_all_slots_in_flight_and_process_leave_cleans_owned_lanes() {
+    fn claim_rider_wave_slot_returns_none_when_all_slots_in_flight_and_process_leave_cleans_owned_lanes()
+     {
         let mut sched = CohortScheduler::new(2, 1, 64, 4096);
         let owner = ProcessId::new_v4();
         let lane_a = ProcessId::new_v4();
@@ -715,7 +739,11 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         // 5th chunk waits until one WaveSlot settles.
-        assert!(sched.start_step(prompt_lane, StepKind::PrefillChunk).is_none());
+        assert!(
+            sched
+                .start_step(prompt_lane, StepKind::PrefillChunk)
+                .is_none()
+        );
 
         // Settle WaveSlot 0 -> chunk 5 immediately claims WaveSlot 0!
         sched.on_wave_settled(WaveSlot(0), &[(prompt_lane, StepKind::PrefillChunk)]);

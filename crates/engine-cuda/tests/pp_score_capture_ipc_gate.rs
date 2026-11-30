@@ -98,21 +98,8 @@ impl ForwardHybrid for ScoreMicro {
                 &inputs.write_offset(&row),
             );
             let a = ops::attn::attend(
-                &q,
-                &inputs,
-                &row,
-                Q_HEADS,
-                KV_HEADS,
-                HEAD_DIM,
-                0.125,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                false,
-                true,
+                &q, &inputs, &row, Q_HEADS, KV_HEADS, HEAD_DIM, 0.125, None, None, None, false,
+                None, None, false, true,
             );
             x = ops::linear::matmul(&a, &w(&at("o"), WIDTH, q_plane));
         }

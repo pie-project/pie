@@ -21,19 +21,35 @@ fn a_vocab_split_embedding_lands_its_band() {
     }
     let ctx = Context::bind().expect("a device");
     let (local, hidden, rank) = (4u32, 8u32, 1u32);
-    let table: Vec<f32> = (0..local * hidden).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let table: Vec<f32> = (0..local * hidden)
+        .map(|i| (i as f32) * 0.25 + 1.0)
+        .collect();
     let ids: Vec<i32> = (0..8).collect();
     let mut tb = Buffer::zeroed(&ctx, u64::from(local * hidden) * 2).unwrap();
-    tb.write(0, &table.iter().flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes()).collect::<Vec<u8>>())
-        .unwrap();
+    tb.write(
+        0,
+        &table
+            .iter()
+            .flat_map(|v| f32_to_bf16_bits(*v).to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
     let mut ib = Buffer::zeroed(&ctx, 8 * 4).unwrap();
-    ib.write(0, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    ib.write(
+        0,
+        &ids.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
     let yb = Buffer::zeroed(&ctx, 8 * u64::from(hidden) * 2).unwrap();
     let (pipelines, handles) = (Pipelines::new(), Handles::new());
     let frame = ctx.frame().unwrap();
     {
         let sink = Sink::new(&ctx, &frame, &pipelines, &handles);
-        let t = |b: &Buffer, rows, width, dtype| Tensor::new(handles.bind(b, 0, b.bytes()).unwrap(), rows, width, dtype);
+        let t = |b: &Buffer, rows, width, dtype| {
+            Tensor::new(handles.bind(b, 0, b.bytes()).unwrap(), rows, width, dtype)
+        };
         kernels_metal::gather::embed_vocab_shard(
             &sink,
             t(&ib, 8, 1, Dtype::I32),

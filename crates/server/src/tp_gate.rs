@@ -168,14 +168,7 @@ pub fn assert_tp_logits_within_bounds(
         .zip(candidate.iter())
         .filter(|(r, c)| argmax(r) == argmax(c))
         .count();
-    assert_tp_metrics_within_bounds(
-        label,
-        tp,
-        matches,
-        reference.len(),
-        min_argmax,
-        baseline,
-    )
+    assert_tp_metrics_within_bounds(label, tp, matches, reference.len(), min_argmax, baseline)
 }
 
 #[cfg(test)]

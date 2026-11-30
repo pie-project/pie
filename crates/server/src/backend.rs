@@ -417,13 +417,17 @@ fn open_local_engine(
     measure: bool,
     overrides: &runtime::engine::load::Overrides,
     opened: Option<DriverBox>,
-) -> Result<(
-    DriverBox,
-    engine::Budgets,
-    poem_ir::Platform,
-    &'static str,
-)> {
-    let _ = (group_id, &opened, snapshot_dir, home, cache_dir, max_context, measure, overrides);
+) -> Result<(DriverBox, engine::Budgets, poem_ir::Platform, &'static str)> {
+    let _ = (
+        group_id,
+        &opened,
+        snapshot_dir,
+        home,
+        cache_dir,
+        max_context,
+        measure,
+        overrides,
+    );
     match options {
         #[cfg(not(any(
             feature = "engine-cuda",
@@ -581,7 +585,9 @@ fn open_local_engine(
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
-        EngineOptions::Cpu(_) => anyhow::bail!("CPU engine must be opened via create_cpu_shard_group"),
+        EngineOptions::Cpu(_) => {
+            anyhow::bail!("CPU engine must be opened via create_cpu_shard_group")
+        }
     }
 }
 
@@ -657,10 +663,9 @@ pub(crate) fn create_engine_backend(
     } else {
         overrides
     };
-    let mut backend: runtime::engine::EngineBox =
-        Box::new(shard::group::ShardGroup::solo(shard::Shard::local(
-            Box::new(shard::ShardCore::new(raw_backend)),
-        )));
+    let mut backend: runtime::engine::EngineBox = Box::new(shard::group::ShardGroup::solo(
+        shard::Shard::local(Box::new(shard::ShardCore::new(raw_backend))),
+    ));
     let (loaded, deployment, disk_kv_dir) = land(
         &mut backend,
         snapshot_dir,
@@ -859,7 +864,10 @@ fn resolve_comm_bind_and_advertise(
 fn maybe_wrap_remote_checkpoint(
     endpoint: &str,
     checkpoint: &mut engine::load::Checkpoint,
-    servers: &mut std::collections::HashMap<std::path::PathBuf, checkpoint::stream::SliceStreamServer>,
+    servers: &mut std::collections::HashMap<
+        std::path::PathBuf,
+        checkpoint::stream::SliceStreamServer,
+    >,
     all_loopback: bool,
     auth_token: Option<&String>,
     model_tag: &str,
@@ -952,10 +960,16 @@ fn cap_loopback_vram(
 /// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
 /// ranks share one unified pool, so each takes its share of the capacity the
 /// device states.
-fn loopback_rank_default_budget(platform: poem_ir::Platform, local_ranks: u32, unified: Option<u64>) -> u64 {
+fn loopback_rank_default_budget(
+    platform: poem_ir::Platform,
+    local_ranks: u32,
+    unified: Option<u64>,
+) -> u64 {
     const DISCRETE_SHARE: u64 = 8u64 << 30;
     match (platform, unified) {
-        (poem_ir::Platform::Metal, Some(capacity)) if capacity > 0 => capacity / u64::from(local_ranks.max(1)),
+        (poem_ir::Platform::Metal, Some(capacity)) if capacity > 0 => {
+            capacity / u64::from(local_ranks.max(1))
+        }
         _ => DISCRETE_SHARE,
     }
 }
@@ -969,7 +983,10 @@ fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
         let ctx = engine_metal::device::Context::bind().ok()?;
-        Some(engine_metal::device::ctx::wired_limit().unwrap_or_else(|| ctx.recommended_working_set()))
+        Some(
+            engine_metal::device::ctx::wired_limit()
+                .unwrap_or_else(|| ctx.recommended_working_set()),
+        )
     }
     #[cfg(not(all(feature = "metal", target_vendor = "apple")))]
     None
@@ -1169,7 +1186,11 @@ fn open_gpu_endpoints(
             budgets.push(b);
         }
     }
-    Ok(OpenedEndpoints { shards, kinds, budgets })
+    Ok(OpenedEndpoints {
+        shards,
+        kinds,
+        budgets,
+    })
 }
 
 /// Whether a local engine on `platform` may serve a stage of a GPU group:
@@ -1210,9 +1231,15 @@ fn tp_group_platform(kinds: &[String]) -> Result<poem_ir::Platform> {
 /// coordinator (`Shm`), so one shared-memory slab serves the group's
 /// collectives on the GPU ([`CommTransportKind::MetalShm`]).
 #[cfg(feature = "net")]
-fn same_node_metal_shm(endpoints: &[String], transport: comm::CommTransportKind, kinds: &[String]) -> bool {
+fn same_node_metal_shm(
+    endpoints: &[String],
+    transport: comm::CommTransportKind,
+    kinds: &[String],
+) -> bool {
     let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
-    transport == comm::CommTransportKind::Shm && distinct_procs && kinds.iter().all(|k| k == "metal")
+    transport == comm::CommTransportKind::Shm
+        && distinct_procs
+        && kinds.iter().all(|k| k == "metal")
 }
 
 #[cfg(feature = "net")]
@@ -1239,7 +1266,12 @@ fn open_group_engine(
 ) -> Result<GroupEngine> {
     let plan = engine::wire::ShardGroupPlan {
         replica_id: 0,
-        mesh: engine::wire::MeshDims { dp: 1, ep: 1, pp, tp },
+        mesh: engine::wire::MeshDims {
+            dp: 1,
+            ep: 1,
+            pp,
+            tp,
+        },
         stages,
         wave_depth: pp,
         comm: Default::default(),
@@ -1302,9 +1334,7 @@ pub(crate) fn create_cpu_shard_group(
     use std::collections::BTreeMap;
 
     use comm::{CommConfig, CommTransportKind};
-    use engine::wire::{
-        CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment,
-    };
+    use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use engine_cpu::exchange::MeshComm;
     use poem_compiler::project::{MeshPlan, project_all_stages};
     use shard::remote::RemoteConnectConfig;
@@ -1313,7 +1343,10 @@ pub(crate) fn create_cpu_shard_group(
     validate_snapshot_dir(snapshot_dir)?;
 
     if !pp_shards.is_empty() && pp_shards.len() != pp_degree {
-        anyhow::bail!("--pp-shards lists {} stages, expected {pp_degree}", pp_shards.len());
+        anyhow::bail!(
+            "--pp-shards lists {} stages, expected {pp_degree}",
+            pp_shards.len()
+        );
     }
     let (has_remote, auth_token) =
         load_optional_auth_token(pp_shards, "--pp-shards", auth_token_file)?;
@@ -1330,7 +1363,10 @@ pub(crate) fn create_cpu_shard_group(
         buckets: vec![1, 16, 64, 256, 512],
         max_adapters: 0,
         page_size,
-        max_context: max_context.filter(|&len| len > 0).unwrap_or(2048).max(page_size),
+        max_context: max_context
+            .filter(|&len| len > 0)
+            .unwrap_or(2048)
+            .max(page_size),
         context_declared: false,
         slots: 16,
         max_patches: None,
@@ -1439,7 +1475,10 @@ pub(crate) fn create_cpu_shard_group(
     let mut shard_plans = BTreeMap::new();
 
     for s in 0..pp {
-        let stage_endpoint = pp_shards.get(s as usize).map(String::as_str).unwrap_or("local");
+        let stage_endpoint = pp_shards
+            .get(s as usize)
+            .map(String::as_str)
+            .unwrap_or("local");
         for t in 0..tp {
             let shard_id = s * tp + t;
             let coord = ShardCoord {
@@ -1453,7 +1492,14 @@ pub(crate) fn create_cpu_shard_group(
             };
             let mut comm_cfg = CommConfig::default();
             if has_remote && pp > 1 {
-                push_pp_edge_channels(&mut comm_cfg.channels, s, pp, &edge_addrs, CommTransportKind::Tcp, &auth);
+                push_pp_edge_channels(
+                    &mut comm_cfg.channels,
+                    s,
+                    pp,
+                    &edge_addrs,
+                    CommTransportKind::Tcp,
+                    &auth,
+                );
                 if let Some(ov_addr) = &overlay_addr {
                     let eta_rank = (pp - 1) * tp;
                     let ov_peers = if coord.owns_eta() {
@@ -1461,7 +1507,14 @@ pub(crate) fn create_cpu_shard_group(
                     } else {
                         vec![peer_endpoint(eta_rank, ov_addr)]
                     };
-                    push_overlay_channel(&mut comm_cfg.channels, total_shards, shard_id, ov_peers, CommTransportKind::Tcp, &auth);
+                    push_overlay_channel(
+                        &mut comm_cfg.channels,
+                        total_shards,
+                        shard_id,
+                        ov_peers,
+                        CommTransportKind::Tcp,
+                        &auth,
+                    );
                 }
             }
             let mut req = base_request.clone();
@@ -1564,9 +1617,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     use std::collections::{BTreeMap, HashMap};
 
     use comm::{CommConfig, CommTransportKind};
-    use engine::wire::{
-        CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment,
-    };
+    use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use poem_compiler::project::{MeshPlan, project_all_stages};
 
     let cache_dir = &crate::disk::engine_cache_dir(home);
@@ -1631,7 +1682,10 @@ pub(crate) fn create_gpu_pp_shard_group(
                 buckets: Vec::new(),
                 max_adapters: 0,
                 page_size,
-                max_context: max_context.filter(|&len| len > 0).unwrap_or(defaults.max_context).max(page_size),
+                max_context: max_context
+                    .filter(|&len| len > 0)
+                    .unwrap_or(defaults.max_context)
+                    .max(page_size),
                 context_declared: false,
                 slots: 0,
                 max_patches: None,
@@ -1648,7 +1702,15 @@ pub(crate) fn create_gpu_pp_shard_group(
         CommTransportKind::Tcp
     };
     let overlay_addr = if pp_transport == CommTransportKind::CudaIpc {
-        let (ov_coord, addr) = bind_tcp_coord(None, None, 0, CommId(200), pp, auth_token.as_ref(), "GPU PP overlay")?;
+        let (ov_coord, addr) = bind_tcp_coord(
+            None,
+            None,
+            0,
+            CommId(200),
+            pp,
+            auth_token.as_ref(),
+            "GPU PP overlay",
+        )?;
         edge_coords.push(ov_coord);
         Some(addr)
     } else {
@@ -1677,7 +1739,9 @@ pub(crate) fn create_gpu_pp_shard_group(
         if kind == "metal" {
             stage_res.host_kv_budget = None;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = projected_by_platform.entry(platform) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            projected_by_platform.entry(platform)
+        {
             let base_req = load_request(
                 snapshot_dir,
                 cache_dir,
@@ -1711,7 +1775,14 @@ pub(crate) fn create_gpu_pp_shard_group(
         });
 
         let mut comm_cfg = CommConfig::default();
-        push_pp_edge_channels(&mut comm_cfg.channels, s, pp, &edge_addrs, pp_transport, &auth);
+        push_pp_edge_channels(
+            &mut comm_cfg.channels,
+            s,
+            pp,
+            &edge_addrs,
+            pp_transport,
+            &auth,
+        );
         if let Some(ov_addr) = &overlay_addr {
             push_overlay_channel(
                 &mut comm_cfg.channels,
@@ -1792,9 +1863,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
     #[cfg(unix)]
     use comm::{HandshakePolicy, HostCoordinator};
-    use engine::wire::{
-        CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment,
-    };
+    use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
 
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
@@ -1911,7 +1980,15 @@ pub(crate) fn create_gpu_tp_shard_group(
 
     let mut tp_coords = vec![tp_coord];
     let tp_overlay_addr = if overlay_transport.is_some() {
-        let (ov_coord, addr) = bind_tcp_coord(None, None, 0, CommId(200), tp, auth_token.as_ref(), "GPU TP overlay")?;
+        let (ov_coord, addr) = bind_tcp_coord(
+            None,
+            None,
+            0,
+            CommId(200),
+            tp,
+            auth_token.as_ref(),
+            "GPU TP overlay",
+        )?;
         tp_coords.push(ov_coord);
         Some(addr)
     } else {
@@ -2254,7 +2331,11 @@ mod topology_tests {
         assert!(same_node_metal_shm(&local, Shm, &eps(&["metal", "metal"])));
         assert!(!same_node_metal_shm(&local, Tcp, &eps(&["metal", "metal"])));
         assert!(!same_node_metal_shm(&local, Shm, &eps(&["metal", "cuda"])));
-        assert!(!same_node_metal_shm(&eps(&["local", "local"]), Shm, &eps(&["metal", "metal"])));
+        assert!(!same_node_metal_shm(
+            &eps(&["local", "local"]),
+            Shm,
+            &eps(&["metal", "metal"])
+        ));
     }
 
     #[test]
@@ -2274,19 +2355,37 @@ mod topology_tests {
     fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
         use poem_ir::Platform::{Cuda, Metal};
         let gib = 1u64 << 30;
-        assert_eq!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)), 24 * gib);
+        assert_eq!(
+            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
+            24 * gib
+        );
         assert!(loopback_rank_default_budget(Metal, 2, Some(48 * gib)) > 8_900_000_000);
-        assert_eq!(loopback_rank_default_budget(Cuda, 2, Some(48 * gib)), 8 * gib);
+        assert_eq!(
+            loopback_rank_default_budget(Cuda, 2, Some(48 * gib)),
+            8 * gib
+        );
         assert_eq!(loopback_rank_default_budget(Cuda, 2, None), 8 * gib);
         assert_eq!(loopback_rank_default_budget(Metal, 2, None), 8 * gib);
 
         // An explicit --budget-device stands.
         let mut explicit = engine::Residency::default();
         explicit.device.budget = Some(10 * gib);
-        cap_loopback_vram(&mut explicit, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        cap_loopback_vram(
+            &mut explicit,
+            true,
+            2,
+            None,
+            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
+        );
         assert_eq!(explicit.device.budget, Some(10 * gib));
         let mut unstated = engine::Residency::default();
-        cap_loopback_vram(&mut unstated, true, 2, None, loopback_rank_default_budget(Metal, 2, Some(48 * gib)));
+        cap_loopback_vram(
+            &mut unstated,
+            true,
+            2,
+            None,
+            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
+        );
         assert_eq!(unstated.device.budget, Some(24 * gib));
     }
 
@@ -2390,7 +2489,10 @@ mod topology_tests {
             "PIE_PP_COMM_ADVERTISE",
         ) {
             Ok((Some(b), Some(a))) => {
-                assert!(b.ip().is_unspecified(), "expected unspecified bind, got {b}");
+                assert!(
+                    b.ip().is_unspecified(),
+                    "expected unspecified bind, got {b}"
+                );
                 assert!(
                     !a.ip().is_loopback() && !a.ip().is_unspecified(),
                     "expected routable advertise IP, got {a}"
@@ -2426,8 +2528,14 @@ mod topology_tests {
             resolve_weight_stream_advertise_host("nonexistent.invalid:9100", false, None, None)
                 .unwrap_err()
                 .to_string();
-        assert!(stream_err.contains("PIE_WEIGHT_STREAM_ADVERTISE_HOST"), "{stream_err}");
-        assert!(stream_err.contains("PIE_COMM_ADVERTISE_HOST"), "{stream_err}");
+        assert!(
+            stream_err.contains("PIE_WEIGHT_STREAM_ADVERTISE_HOST"),
+            "{stream_err}"
+        );
+        assert!(
+            stream_err.contains("PIE_COMM_ADVERTISE_HOST"),
+            "{stream_err}"
+        );
 
         // 5. Loopback PIE_COMM_ADVERTISE_HOST is refused for cross-host endpoints.
         let lo_err = resolve_comm_bind_and_advertise(
@@ -2445,7 +2553,10 @@ mod topology_tests {
 
         // 6. IPv6 formatting brackets literal addresses.
         assert_eq!(
-            format_host_port(&IpAddr::V6("2001:db8::1".parse().unwrap()).to_string(), 9100),
+            format_host_port(
+                &IpAddr::V6("2001:db8::1".parse().unwrap()).to_string(),
+                9100
+            ),
             "[2001:db8::1]:9100"
         );
     }

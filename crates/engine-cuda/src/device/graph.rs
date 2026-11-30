@@ -91,7 +91,6 @@ pub fn is_capturing(stream: *mut c_void) -> bool {
 }
 
 impl Graph {
-
     pub fn debug_dot(&self, path: &str) -> bool {
         #[cfg(feature = "device")]
         {

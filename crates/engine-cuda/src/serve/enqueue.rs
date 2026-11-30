@@ -1072,17 +1072,19 @@ impl FireCtx<'_> {
                 Some(lanes) => Cursor::across(&place, lanes),
                 None => Cursor::new(&place),
             };
-            lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
-                walk(
-                    self.trace,
-                    self.compiled,
-                    &p.descriptor,
-                    &mut run,
-                    &mut cursor,
-                    Filter::default(),
-                )
-                .map_err(Fault::from)
-            })
+            lay_overlay(&run)
+                .and_then(|()| lay_gate(&run))
+                .and_then(|()| {
+                    walk(
+                        self.trace,
+                        self.compiled,
+                        &p.descriptor,
+                        &mut run,
+                        &mut cursor,
+                        Filter::default(),
+                    )
+                    .map_err(Fault::from)
+                })
         } else if records {
             if self.arming && !p.bodied {
                 Ok(())
@@ -1139,7 +1141,25 @@ impl FireCtx<'_> {
                     self.cache.eager_unbodied(why);
                 }
                 let mut cursor = Cursor::new(&place);
-                lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
+                lay_overlay(&run)
+                    .and_then(|()| lay_gate(&run))
+                    .and_then(|()| {
+                        walk(
+                            self.trace,
+                            self.compiled,
+                            &p.descriptor,
+                            &mut run,
+                            &mut cursor,
+                            Filter::default(),
+                        )
+                        .map_err(Fault::from)
+                    })
+            }
+        } else {
+            let mut cursor = Cursor::new(&place);
+            lay_overlay(&run)
+                .and_then(|()| lay_gate(&run))
+                .and_then(|()| {
                     walk(
                         self.trace,
                         self.compiled,
@@ -1150,20 +1170,6 @@ impl FireCtx<'_> {
                     )
                     .map_err(Fault::from)
                 })
-            }
-        } else {
-            let mut cursor = Cursor::new(&place);
-            lay_overlay(&run).and_then(|()| lay_gate(&run)).and_then(|()| {
-                walk(
-                    self.trace,
-                    self.compiled,
-                    &p.descriptor,
-                    &mut run,
-                    &mut cursor,
-                    Filter::default(),
-                )
-                .map_err(Fault::from)
-            })
         };
         drop(run);
         #[cfg(feature = "rocm")]

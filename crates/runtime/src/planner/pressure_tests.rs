@@ -183,8 +183,8 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     use crate::inferlet::process::residency::{
         ProcessResidency, register_residency, unregister_residency,
     };
-    use crate::store::kv::write::PageCommit;
     use crate::store::kv::working_set::KvSuspendHandle;
+    use crate::store::kv::write::PageCommit;
     use crate::store::vm::{VmTracker, register_tracker, unregister_tracker};
 
     let model = crate::store::registry::register_model(16, &[32], &[0]);
@@ -273,10 +273,10 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         locus: (model, engine),
     }) as Arc<dyn PoolPort>));
 
-    let alloc_proc = |pid: ProcessId, seq: u64, n_pages: u64| -> (
-        Arc<std::sync::Mutex<ProcessResidency>>,
-        Vec<u32>,
-    ) {
+    let alloc_proc = |pid: ProcessId,
+                      seq: u64,
+                      n_pages: u64|
+     -> (Arc<std::sync::Mutex<ProcessResidency>>, Vec<u32>) {
         let (ws, page_ids) = {
             let mut kv = stores.kv.lock();
             let ws = kv.create_working_set();
@@ -284,7 +284,9 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
             let indexes: Vec<u64> = (0..n_pages).collect();
             let need = kv.write_demand(ws, &indexes).unwrap();
             let mut granted = kv.reserve_device_pages(need).unwrap();
-            let prepared = kv.prepare_write_reserved(ws, &indexes, &mut granted).unwrap();
+            let prepared = kv
+                .prepare_write_reserved(ws, &indexes, &mut granted)
+                .unwrap();
             let ids: Vec<u32> = prepared.targets().iter().map(|t| t.dst().0).collect();
             let commits: Vec<PageCommit> = (0..n_pages)
                 .map(|_| PageCommit {

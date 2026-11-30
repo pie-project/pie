@@ -71,10 +71,14 @@ pub fn tp_publish(ctx: &Ctx<'_>, x: Tensor, slots: TpSlots) -> Result<(), Error>
     const OP: &str = "collective.tp_publish";
     let n = elems(x);
     if n > slots.stride {
-        return Err(crate::encode::refuse(OP, format!("{n} elements past a {}-element slot", slots.stride)));
+        return Err(crate::encode::refuse(
+            OP,
+            format!("{n} elements past a {}-element slot", slots.stride),
+        ));
     }
     ctx.fire(
-        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "copy", x.dtype)?).apply(grid1(n)),
+        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "copy", x.dtype)?)
+            .apply(grid1(n)),
         &[x.arg(), slots.own.arg_mut(), n.arg()],
     )
 }
@@ -94,8 +98,18 @@ pub fn tp_gather_rows(
     const OP: &str = "collective.tp_gather_rows";
     ctx.fire(
         crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "gather_rows", out.dtype)?)
-            .apply(crate::encode::Grid::of([width.max(1), rows.max(1), slots.world], [256.min(width.max(1)), 1, 1])),
-        &[slots.slots.arg(), out.arg_mut(), width.arg(), slots.world.arg(), slots.stride.arg(), row0.arg()],
+            .apply(crate::encode::Grid::of(
+                [width.max(1), rows.max(1), slots.world],
+                [256.min(width.max(1)), 1, 1],
+            )),
+        &[
+            slots.slots.arg(),
+            out.arg_mut(),
+            width.arg(),
+            slots.world.arg(),
+            slots.stride.arg(),
+            row0.arg(),
+        ],
     )
 }
 
@@ -104,7 +118,8 @@ pub fn tp_gather_rows(
 pub fn tp_take(ctx: &Ctx<'_>, src: Tensor, n: u32, out: Tensor) -> Result<(), Error> {
     const OP: &str = "collective.tp_take";
     ctx.fire(
-        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "copy", out.dtype)?).apply(grid1(n)),
+        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "copy", out.dtype)?)
+            .apply(grid1(n)),
         &[src.arg(), out.arg_mut(), n.arg()],
     )
 }
@@ -115,19 +130,35 @@ pub fn tp_sum(ctx: &Ctx<'_>, slots: TpSlots, offset: u32, out: Tensor) -> Result
     const OP: &str = "collective.tp_sum";
     let n = elems(out);
     ctx.fire(
-        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "sum", out.dtype)?).apply(grid1(n)),
-        &[slots.slots.arg(), out.arg_mut(), n.arg(), slots.world.arg(), slots.stride.arg(), offset.arg()],
+        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "sum", out.dtype)?)
+            .apply(grid1(n)),
+        &[
+            slots.slots.arg(),
+            out.arg_mut(),
+            n.arg(),
+            slots.world.arg(),
+            slots.stride.arg(),
+            offset.arg(),
+        ],
     )
 }
 
 /// A chunk of `n` elements of every rank's operand into `out`, rank after
 /// rank: rank r's operand of `total` elements lies at `r * total` of `out`,
 /// the chunk at `offset` within it (an all-gather's second half).
-pub fn tp_gather(ctx: &Ctx<'_>, slots: TpSlots, n: u32, total: u32, offset: u32, out: Tensor) -> Result<(), Error> {
+pub fn tp_gather(
+    ctx: &Ctx<'_>,
+    slots: TpSlots,
+    n: u32,
+    total: u32,
+    offset: u32,
+    out: Tensor,
+) -> Result<(), Error> {
     const OP: &str = "collective.tp_gather";
     ctx.fire(
-        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "gather", out.dtype)?)
-            .apply(crate::encode::Grid::of([n.max(1), slots.world, 1], [256.min(n.max(1)), 1, 1])),
+        crate::encode::Fire::at("tp/exchange.metal", tp_entry(OP, "gather", out.dtype)?).apply(
+            crate::encode::Grid::of([n.max(1), slots.world, 1], [256.min(n.max(1)), 1, 1]),
+        ),
         &[
             slots.slots.arg(),
             out.arg_mut(),

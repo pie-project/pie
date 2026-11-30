@@ -4,9 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use state::reshard::{ReshardPlan, plan};
-use state::shard_layout::{
-    ElementEncoding, LayerKind, LayerLayout, PageAxisOrder, ShardLayout,
-};
+use state::shard_layout::{ElementEncoding, LayerKind, LayerLayout, PageAxisOrder, ShardLayout};
 
 use crate::tcp::{Key, Pages};
 
@@ -198,7 +196,13 @@ pub async fn fetch_resharded_from_pool_tcp(
         fetched_src.insert(src_id, pages);
     }
 
-    let dst_buffers = apply_reshard_plan(&reshard_plan, src_layouts, dst_layouts, &fetched_src, logical_keys.len());
+    let dst_buffers = apply_reshard_plan(
+        &reshard_plan,
+        src_layouts,
+        dst_layouts,
+        &fetched_src,
+        logical_keys.len(),
+    );
     Ok((reshard_plan, dst_buffers, fetched_bytes))
 }
 
@@ -229,13 +233,8 @@ pub async fn push_shard_to_pool_rdma(
         .iter()
         .map(|k| shard_page_key(*k, layout.shard_id))
         .collect();
-    let res = crate::tcp::rdma_reserve_put(
-        pool_addr,
-        &shard_keys,
-        0,
-        expected_page_bytes as u64,
-    )
-    .await?;
+    let res =
+        crate::tcp::rdma_reserve_put(pool_addr, &shard_keys, 0, expected_page_bytes as u64).await?;
     if res.offsets.len() != logical_keys.len() {
         return Err(format!(
             "pool RDMA reservation returned {} offsets for {} pages",
@@ -248,7 +247,11 @@ pub async fn push_shard_to_pool_rdma(
             .base_addr
             .checked_add(remote_off)
             .ok_or_else(|| "pool RDMA remote address overflow".to_string())?;
-        mover.rdma_write(&res.agent_metadata, &data[local_off..local_off + len], remote_addr)?;
+        mover.rdma_write(
+            &res.agent_metadata,
+            &data[local_off..local_off + len],
+            remote_addr,
+        )?;
     }
     crate::tcp::rdma_commit_put(pool_addr, res.reservation_id, meta, Vec::new()).await?;
     Ok(data.len() as u64)
@@ -326,7 +329,13 @@ pub async fn fetch_resharded_from_pool_rdma(
         fetched_src.insert(src_id, pages);
     }
 
-    let dst_buffers = apply_reshard_plan(&reshard_plan, src_layouts, dst_layouts, &fetched_src, logical_keys.len());
+    let dst_buffers = apply_reshard_plan(
+        &reshard_plan,
+        src_layouts,
+        dst_layouts,
+        &fetched_src,
+        logical_keys.len(),
+    );
     Ok((reshard_plan, dst_buffers, fetched_bytes))
 }
 
@@ -362,9 +371,14 @@ pub async fn fetch_resharded_from_pool(
     if let Some(mover) = mover
         && crate::tcp::rdma_info(pool_addr).await.is_ok()
     {
-        let (p, bufs, bytes) =
-            fetch_resharded_from_pool_rdma(pool_addr, src_layouts, dst_layouts, logical_keys, mover)
-                .await?;
+        let (p, bufs, bytes) = fetch_resharded_from_pool_rdma(
+            pool_addr,
+            src_layouts,
+            dst_layouts,
+            logical_keys,
+            mover,
+        )
+        .await?;
         return Ok((p, bufs, bytes, true));
     }
     let (p, bufs, bytes) =
@@ -517,8 +531,7 @@ fn copy_kv_layer_planes(
                             PageAxisOrder::Hnd => (th * page_tokens + tok) * vec_bytes,
                             PageAxisOrder::Nhd => (tok * dst_heads + th) * vec_bytes,
                         };
-                        dp[d_idx..d_idx + vec_bytes]
-                            .copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
+                        dp[d_idx..d_idx + vec_bytes].copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
                     }
                 }
             }
@@ -584,7 +597,14 @@ pub fn push_shard_to_pool_sync(
     let layout = layout.clone();
     let logical_keys = logical_keys.to_vec();
     let (bytes, _) = run_blocking(async move {
-        push_shard_to_pool(&pool_addr, &layout, &logical_keys, data, default_rdma_mover()).await
+        push_shard_to_pool(
+            &pool_addr,
+            &layout,
+            &logical_keys,
+            data,
+            default_rdma_mover(),
+        )
+        .await
     })?;
     Ok(bytes)
 }
@@ -690,8 +710,7 @@ mod tests {
                             PageAxisOrder::Hnd => ((dst_h0 + dh) * page_tokens + tok) * vec_bytes,
                             PageAxisOrder::Nhd => (tok * dst_heads + dst_h0 + dh) * vec_bytes,
                         };
-                        dp[d_idx..d_idx + vec_bytes]
-                            .copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
+                        dp[d_idx..d_idx + vec_bytes].copy_from_slice(&sp[s_idx..s_idx + vec_bytes]);
                     }
                 }
             }

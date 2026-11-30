@@ -3332,7 +3332,8 @@ impl engine::frame::Shell for Shell {
             // A step that ran past a poisoned TP group read slots no peer
             // wrote: refused, with why.
             #[cfg(target_vendor = "apple")]
-            let refused = refused.or_else(|| tp_probe.as_ref().and_then(crate::tp::PoisonProbe::poisoned));
+            let refused =
+                refused.or_else(|| tp_probe.as_ref().and_then(crate::tp::PoisonProbe::poisoned));
             if let Some((tell, checks)) = in_handler.as_ref() {
                 // Each pass's verdict, told where a pass staged after it reads
                 // it (a failed frame commits none of them).

@@ -12,8 +12,7 @@ use engine::caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts,
 };
 use engine::chunk::{
-    ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole,
-    SlotShape,
+    ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
 };
 use engine::error::{Error, Result};
 use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
@@ -102,16 +101,22 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
                 bytes.len()
             )));
         }
-        Ok(bytes[..need].as_chunks::<N>().0.iter().copied().map(f).collect())
+        Ok(bytes[..need]
+            .as_chunks::<N>()
+            .0
+            .iter()
+            .copied()
+            .map(f)
+            .collect())
     }
     match leaf {
         ztensor::Leaf::F32 => decode::<4>("F32", bytes, expected, f32::from_le_bytes),
         ztensor::Leaf::BF16 => decode::<2>("BF16", bytes, expected, |c| {
             f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)
         }),
-        ztensor::Leaf::F16 => {
-            decode::<2>("F16", bytes, expected, |c| f16_to_f32(u16::from_le_bytes(c)))
-        }
+        ztensor::Leaf::F16 => decode::<2>("F16", bytes, expected, |c| {
+            f16_to_f32(u16::from_le_bytes(c))
+        }),
         ztensor::Leaf::F64 => decode::<8>("F64", bytes, expected, |c| f64::from_le_bytes(c) as f32),
         other => Err(Error::Load(format!(
             "cpu backend does not yet decode ztensor leaf {other:?}"
@@ -150,12 +155,7 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
                 param.name
             ))
         })?;
-        let expected: usize = tensor
-            .entry()
-            .shape
-            .iter()
-            .copied()
-            .product::<u64>() as usize;
+        let expected: usize = tensor.entry().shape.iter().copied().product::<u64>() as usize;
         let leaf = match tensor.term() {
             Some(ztensor::Term::Leaf(l)) => *l,
             other => {
@@ -440,10 +440,7 @@ impl CpuBackend {
         let slots_per_chunk = u32::try_from(chunk_bytes / page_bytes.max(1))
             .unwrap_or(1)
             .max(1);
-        let kv_chunks = self
-            .target_capacity_pages
-            .div_ceil(slots_per_chunk)
-            .max(32);
+        let kv_chunks = self.target_capacity_pages.div_ceil(slots_per_chunk).max(32);
         let total_chunks = 1u32.saturating_add(kv_chunks);
         let kv_shape = SlotShape {
             id: ShapeId(0),
@@ -534,7 +531,13 @@ fn output_to_le_bytes(out: &engine_cpu::forward::Output) -> Vec<u8> {
 fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
     let w = out.width;
     let s = out.rows.saturating_sub(1).saturating_mul(w);
-    let slice = |len: usize| if w > 0 && s + w <= len { s..s + w } else { 0..len };
+    let slice = |len: usize| {
+        if w > 0 && s + w <= len {
+            s..s + w
+        } else {
+            0..len
+        }
+    };
     match &out.values {
         Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
         Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
@@ -590,12 +593,9 @@ impl Backend for CpuBackend {
             .verify(&engine::wire::ShardHandshake::default())?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.mesh.is_none() && !plan.comm.channels.is_empty() {
-            let mesh = MeshComm::from_comm_config(
-                plan.coord,
-                &plan.comm,
-                self.auth_token.as_deref(),
-            )
-            .map_err(Error::Load)?;
+            let mesh =
+                MeshComm::from_comm_config(plan.coord, &plan.comm, self.auth_token.as_deref())
+                    .map_err(Error::Load)?;
             self.mesh = Some(mesh);
         }
         let page_size = plan.request.budgets.page_size.max(1);
@@ -612,7 +612,11 @@ impl Backend for CpuBackend {
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
-                Checkpoint::Remote { local_path, stream_addr, model_tag } => {
+                Checkpoint::Remote {
+                    local_path,
+                    stream_addr,
+                    model_tag,
+                } => {
                     let resolved = if local_path.is_file() {
                         local_path.clone()
                     } else {
@@ -629,13 +633,15 @@ impl Backend for CpuBackend {
                                     name: p.name.clone(),
                                     block_group: 1,
                                     cut: match &p.shard {
-                                        poem_ir::Split::Cut { axis, segments, heads } => {
-                                            Some(checkpoint::stream::ParamCut {
-                                                axis: *axis,
-                                                segments: segments.clone(),
-                                                heads: heads.clone(),
-                                            })
-                                        }
+                                        poem_ir::Split::Cut {
+                                            axis,
+                                            segments,
+                                            heads,
+                                        } => Some(checkpoint::stream::ParamCut {
+                                            axis: *axis,
+                                            segments: segments.clone(),
+                                            heads: heads.clone(),
+                                        }),
                                         _ => None,
                                     },
                                 })
@@ -868,7 +874,10 @@ impl CpuBackend {
         let mut results = Vec::with_capacity(mutations.len());
         for m in mutations {
             let res = match m {
-                ShardMutation::AllocPages { kind: PageKind::Record, pages } => {
+                ShardMutation::AllocPages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
                     for id in pages {
                         self.records.insert(id, PageState::Pinned);
                     }
@@ -880,7 +889,10 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
-                ShardMutation::ClonePages { kind: PageKind::Record, pairs } => {
+                ShardMutation::ClonePages {
+                    kind: PageKind::Record,
+                    pairs,
+                } => {
                     for (src, dst) in pairs {
                         if !self.records.contains_key(&src) {
                             return Err(Error::Invalid(format!("unknown source record {src}")));
@@ -905,7 +917,11 @@ impl CpuBackend {
                     }
                     ApplyResult::Unit
                 }
-                ShardMutation::UnpinPages { kind: PageKind::Record, pages, mode } => {
+                ShardMutation::UnpinPages {
+                    kind: PageKind::Record,
+                    pages,
+                    mode,
+                } => {
                     for id in pages {
                         if let Some(state) = self.records.get_mut(&id) {
                             *state = PageState::Unpinned(mode);
@@ -922,9 +938,16 @@ impl CpuBackend {
                     self.reclaim_droppable_if_over_budget();
                     ApplyResult::Unit
                 }
-                ShardMutation::PinPages { kind: PageKind::Record, pages } => {
+                ShardMutation::PinPages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
                     if pages.iter().any(|id| !self.records.contains_key(id)) {
-                        return Err(Error::Exhausted { resource: "state_slots", wanted: 1, available: 0 });
+                        return Err(Error::Exhausted {
+                            resource: "state_slots",
+                            wanted: 1,
+                            available: 0,
+                        });
                     }
                     for id in pages {
                         self.records.insert(id, PageState::Pinned);
@@ -933,14 +956,21 @@ impl CpuBackend {
                 }
                 ShardMutation::PinPages { kind, pages } => {
                     if pages.iter().any(|&p| !self.pages.contains_key(&(kind, p))) {
-                        return Err(Error::Exhausted { resource: "kv_pages", wanted: 1, available: 0 });
+                        return Err(Error::Exhausted {
+                            resource: "kv_pages",
+                            wanted: 1,
+                            available: 0,
+                        });
                     }
                     for p in pages {
                         self.pages.insert((kind, p), PageState::Pinned);
                     }
                     ApplyResult::Unit
                 }
-                ShardMutation::FreePages { kind: PageKind::Record, pages } => {
+                ShardMutation::FreePages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
                     for id in pages {
                         self.records.remove(&id);
                     }
@@ -959,7 +989,10 @@ impl CpuBackend {
                     self.max_fire_tokens = self.max_fire_tokens.max(min_tokens);
                     ApplyResult::U32(self.max_fire_tokens)
                 }
-                ShardMutation::UpdateBudget { device_bytes, yield_ratio } => {
+                ShardMutation::UpdateBudget {
+                    device_bytes,
+                    yield_ratio,
+                } => {
                     if let Some(bytes) = device_bytes {
                         self.target_capacity_pages =
                             u32::try_from((bytes / 4096).max(1)).unwrap_or(u32::MAX);
@@ -1003,7 +1036,11 @@ impl CpuBackend {
                     self.guest.close_channel(id)?;
                     ApplyResult::Unit
                 }
-                ShardMutation::PublishChannel { instance, channel, cell } if self.owns_eta => {
+                ShardMutation::PublishChannel {
+                    instance,
+                    channel,
+                    cell,
+                } if self.owns_eta => {
                     ApplyResult::Bool(self.guest.publish(instance, channel, &cell)?)
                 }
                 ShardMutation::TakeChannel { instance, channel } if self.owns_eta => {
@@ -1016,11 +1053,17 @@ impl CpuBackend {
                 ShardMutation::ResolveStepControl { control, .. } => {
                     ApplyResult::StepControl(Box::new(control))
                 }
-                ShardMutation::ExportKvToPool { pool_addr, logical_keys, pages } => {
+                ShardMutation::ExportKvToPool {
+                    pool_addr,
+                    logical_keys,
+                    pages,
+                } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let layout = self.shard_layout.clone().ok_or_else(|| {
-                            Error::Invalid("ExportKvToPool before Open (missing shard_layout)".into())
+                            Error::Invalid(
+                                "ExportKvToPool before Open (missing shard_layout)".into(),
+                            )
                         })?;
                         if logical_keys.len() != pages.len() {
                             return Err(Error::Invalid(format!(
@@ -1046,7 +1089,10 @@ impl CpuBackend {
                             data.extend_from_slice(bytes);
                         }
                         let transferred = transport::reshard::push_shard_to_pool_sync(
-                            &pool_addr, &layout, &logical_keys, data,
+                            &pool_addr,
+                            &layout,
+                            &logical_keys,
+                            data,
                         )
                         .map_err(Error::Device)?;
                         ApplyResult::KvExported {
@@ -1069,7 +1115,9 @@ impl CpuBackend {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let layout = self.shard_layout.clone().ok_or_else(|| {
-                            Error::Invalid("ImportKvFromPool before Open (missing shard_layout)".into())
+                            Error::Invalid(
+                                "ImportKvFromPool before Open (missing shard_layout)".into(),
+                            )
                         })?;
                         if logical_keys.len() != local_pages.len() {
                             return Err(Error::Invalid(format!(
@@ -1081,7 +1129,10 @@ impl CpuBackend {
                         let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
                         let (buf, transferred) =
                             transport::reshard::fetch_resharded_from_pool_sync(
-                                &pool_addr, &src_layouts, &layout, &logical_keys,
+                                &pool_addr,
+                                &src_layouts,
+                                &layout,
+                                &logical_keys,
                             )
                             .map_err(Error::Device)?;
                         if buf.len() != page_bytes * local_pages.len() {
@@ -1097,7 +1148,9 @@ impl CpuBackend {
                                 buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec(),
                             );
                         }
-                        ApplyResult::KvImported { bytes_transferred: transferred }
+                        ApplyResult::KvImported {
+                            bytes_transferred: transferred,
+                        }
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -1131,8 +1184,7 @@ impl CpuBackend {
         for (step_idx, step_pkt) in packet.steps.into_iter().enumerate() {
             let overlay_mask = match &step_pkt.control {
                 ControlPlan::Overlay {
-                    device_lane_mask,
-                    ..
+                    device_lane_mask, ..
                 } => Some(device_lane_mask.clone()),
                 ControlPlan::Inline(_) => None,
             };
@@ -1241,11 +1293,10 @@ impl CpuBackend {
                     && !lane_pages.is_empty()
                     && prefix_pages <= lane_pages.len()
                     && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
-                        loaded.len() < prefix_pages || loaded[..prefix_pages] != lane_pages[..prefix_pages]
+                        loaded.len() < prefix_pages
+                            || loaded[..prefix_pages] != lane_pages[..prefix_pages]
                     });
-                if needs_hydrate
-                    && let Some(layout) = self.shard_layout.clone()
-                {
+                if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
                     let all_present = lane_pages[..prefix_pages]
                         .iter()
                         .all(|p| self.kv_page_store.contains_key(p));
@@ -1343,11 +1394,10 @@ impl CpuBackend {
                             pass_outputs.push((name, rel_lane, last_row_eta_value(out)));
                         }
                     }
-                    if let Err(err) = self.guest.fire_interpreted(
-                        att.instance,
-                        &pass_outputs,
-                        Stage::Epilogue,
-                    ) {
+                    if let Err(err) =
+                        self.guest
+                            .fire_interpreted(att.instance, &pass_outputs, Stage::Epilogue)
+                    {
                         outcome.fault_lanes(
                             att.lane..att.lane + att.lanes,
                             Some(att.instance),
@@ -1502,9 +1552,7 @@ mod tests {
 
         // Shard::local over CpuBackend.
         let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        local
-            .load(load_request(trace.clone()))
-            .expect("local load");
+        local.load(load_request(trace.clone())).expect("local load");
         let t1 = local
             .submit(&FrameSubmission::of(step_for(
                 0,
@@ -1517,22 +1565,31 @@ mod tests {
         let t2 = local
             .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
             .expect("local decode");
-        assert_eq!(t2.steps[0].readouts[0].values.as_slice(), ref_d_vals.as_slice());
+        assert_eq!(
+            t2.steps[0].readouts[0].values.as_slice(),
+            ref_d_vals.as_slice()
+        );
 
         // Shard::loopback over CpuBackend (dedicated thread + compact binary wire framing).
         let mut loopback =
             Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
-        loopback
-            .load(load_request(trace))
-            .expect("loopback load");
+        loopback.load(load_request(trace)).expect("loopback load");
         let l1 = loopback
-            .submit(&FrameSubmission::of(step_for(0, prompt, vec![0, 1, 2, 3], 0)))
+            .submit(&FrameSubmission::of(step_for(
+                0,
+                prompt,
+                vec![0, 1, 2, 3],
+                0,
+            )))
             .expect("loopback prefill");
         assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
         let l2 = loopback
             .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
             .expect("loopback decode");
-        assert_eq!(l2.steps[0].readouts[0].values.as_slice(), ref_d_vals.as_slice());
+        assert_eq!(
+            l2.steps[0].readouts[0].values.as_slice(),
+            ref_d_vals.as_slice()
+        );
     }
 
     #[test]

@@ -23,9 +23,8 @@ use std::sync::Arc;
 
 use checkpoint::contract::ModelContract;
 use comm::{
-    CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, ExpertMove,
-    GpuComm, GpuExpertExchanger, HandshakePolicy, HostCoordinator, PeerEndpoint, RebalancePlan,
-    SPARE_SLOT,
+    CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, ExpertMove, GpuComm,
+    GpuExpertExchanger, HandshakePolicy, HostCoordinator, PeerEndpoint, RebalancePlan, SPARE_SLOT,
 };
 use engine::placement::{Placement, SPARE};
 use engine_cuda::device::Buffer;
@@ -163,9 +162,7 @@ fn stage_micro(
 /// Exercises both:
 /// - direct simultaneous swap moves (layer 0, auto-staged by `GpuExpertExchanger`), and
 /// - `Placement::moves()` cycle-broken `SPARE_SLOT` sequences (layers > 0).
-fn build_swap_plan(
-    layers: &[(u32, u32, u32, u32)],
-) -> (RebalancePlan, BTreeMap<u32, Vec<i32>>) {
+fn build_swap_plan(layers: &[(u32, u32, u32, u32)]) -> (RebalancePlan, BTreeMap<u32, Vec<i32>>) {
     let mut moves = Vec::new();
     let mut new_tables = BTreeMap::new();
     for (idx, &(layer, experts, slots, stride)) in layers.iter().enumerate() {
@@ -305,9 +302,15 @@ fn run_rank(
     let stream = shell.stream();
     let (layer_specs, planes) = {
         let ep_mut = shell.ep_mut().expect("shell holds EpRank");
-        (ep_mut.layers().collect::<Vec<_>>(), ep_mut.expert_planes_for_comm())
+        (
+            ep_mut.layers().collect::<Vec<_>>(),
+            ep_mut.expert_planes_for_comm(),
+        )
     };
-    assert!(!planes.is_empty(), "micro MoE must have movable expert planes");
+    assert!(
+        !planes.is_empty(),
+        "micro MoE must have movable expert planes"
+    );
     let max_expert_bytes: usize = planes
         .values()
         .map(|ps| ps.iter().map(|p| p.slot_bytes as usize).sum::<usize>())
@@ -368,7 +371,10 @@ fn ep_rebalance_child_helper() {
     eprintln!(
         "ep_rebalance_ipc_gate rank=1: before_vs_after rel_rmse={diff:.6}, rebal_host_syncs={host_syncs}"
     );
-    assert_eq!(host_syncs, 0, "rank 1 GpuComm rebalance incurred host syncs");
+    assert_eq!(
+        host_syncs, 0,
+        "rank 1 GpuComm rebalance incurred host syncs"
+    );
     assert!(
         diff < 1e-4,
         "rank 1 logits changed across live GPU expert slot rebalance: rel_rmse={diff:.6}"
@@ -448,7 +454,10 @@ fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
 
     let status = child.wait().expect("wait EP rank 1 child");
     assert!(status.success(), "EP rank 1 child failed: {status}");
-    assert_eq!(host_syncs, 0, "rank 0 GpuComm rebalance incurred host syncs");
+    assert_eq!(
+        host_syncs, 0,
+        "rank 0 GpuComm rebalance incurred host syncs"
+    );
     assert!(
         rmse_before_oracle < 2.0e-2,
         "EP=2 before rebalance diverged from 1-rank oracle: {rmse_before_oracle:.6}"

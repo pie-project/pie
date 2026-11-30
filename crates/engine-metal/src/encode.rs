@@ -231,14 +231,20 @@ impl Encode for Sink<'_> {
 
     #[cfg(target_vendor = "apple")]
     fn exchange(&self, seq: u64) -> Result<(), Error> {
-        let group = self.tp.ok_or(Error::Unsupported { op: "collective.exchange" })?;
-        if self.dry {
-            return Err(Error::Unsupported { op: "collective.exchange in a dry frame" });
-        }
-        self.frame.exchange(group, seq).map_err(|fault| Error::Backend {
+        let group = self.tp.ok_or(Error::Unsupported {
             op: "collective.exchange",
-            detail: fault.to_string(),
-        })
+        })?;
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.exchange in a dry frame",
+            });
+        }
+        self.frame
+            .exchange(group, seq)
+            .map_err(|fault| Error::Backend {
+                op: "collective.exchange",
+                detail: fault.to_string(),
+            })
     }
 
     fn sync_for_host(&self) -> Result<(), Error> {

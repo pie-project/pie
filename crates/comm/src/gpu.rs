@@ -54,19 +54,31 @@ pub struct GpuComm {
 
 impl std::fmt::Debug for GpuComm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let summary: Vec<_> = self.channels.iter().map(|(&id, (c, _))| (id, c.transport)).collect();
-        f.debug_struct("GpuComm").field("channels", &summary).finish()
+        let summary: Vec<_> = self
+            .channels
+            .iter()
+            .map(|(&id, (c, _))| (id, c.transport))
+            .collect();
+        f.debug_struct("GpuComm")
+            .field("channels", &summary)
+            .finish()
     }
 }
 
 impl GpuComm {
     #[must_use]
     pub fn empty() -> Self {
-        Self { channels: BTreeMap::new() }
+        Self {
+            channels: BTreeMap::new(),
+        }
     }
 
     /// Opens all `CudaIpc`, `Nccl`, `HipIpc`, and `Rccl` channels declared in `config` on `device_ordinal`.
-    pub fn open(config: &CommConfig, auth_token: Option<String>, device_ordinal: i32) -> CommResult<Self> {
+    pub fn open(
+        config: &CommConfig,
+        auth_token: Option<String>,
+        device_ordinal: i32,
+    ) -> CommResult<Self> {
         let gpu_channels: Vec<_> = config
             .channels
             .iter()
@@ -89,13 +101,19 @@ impl GpuComm {
             for ch in gpu_channels {
                 let chan = match ch.transport {
                     #[cfg(feature = "cuda")]
-                    CommTransportKind::CudaIpc => GpuChannel::CudaIpc(
-                        cuda_impl::CudaIpcTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
-                    ),
+                    CommTransportKind::CudaIpc => {
+                        GpuChannel::CudaIpc(cuda_impl::CudaIpcTransport::open(
+                            ch,
+                            auth_token.as_deref(),
+                            device_ordinal,
+                        )?)
+                    }
                     #[cfg(feature = "cuda")]
-                    CommTransportKind::Nccl => GpuChannel::Nccl(
-                        cuda_impl::NcclTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
-                    ),
+                    CommTransportKind::Nccl => GpuChannel::Nccl(cuda_impl::NcclTransport::open(
+                        ch,
+                        auth_token.as_deref(),
+                        device_ordinal,
+                    )?),
                     #[cfg(not(feature = "cuda"))]
                     CommTransportKind::CudaIpc | CommTransportKind::Nccl => {
                         return Err(CommError::Unsupported(
@@ -103,13 +121,19 @@ impl GpuComm {
                         ));
                     }
                     #[cfg(feature = "rocm")]
-                    CommTransportKind::HipIpc => GpuChannel::HipIpc(
-                        rocm_impl::HipIpcTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
-                    ),
+                    CommTransportKind::HipIpc => {
+                        GpuChannel::HipIpc(rocm_impl::HipIpcTransport::open(
+                            ch,
+                            auth_token.as_deref(),
+                            device_ordinal,
+                        )?)
+                    }
                     #[cfg(feature = "rocm")]
-                    CommTransportKind::Rccl => GpuChannel::Rccl(
-                        rocm_impl::RcclTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
-                    ),
+                    CommTransportKind::Rccl => GpuChannel::Rccl(rocm_impl::RcclTransport::open(
+                        ch,
+                        auth_token.as_deref(),
+                        device_ordinal,
+                    )?),
                     #[cfg(not(feature = "rocm"))]
                     CommTransportKind::HipIpc | CommTransportKind::Rccl => {
                         return Err(CommError::Unsupported(
@@ -172,7 +196,10 @@ impl GpuComm {
 
     #[must_use]
     pub fn channel_of_kind(&self, kind: crate::CommGroupKind) -> Option<&CommChannelConfig> {
-        self.channels.values().find(|(c, _)| c.kind == kind).map(|(c, _)| c)
+        self.channels
+            .values()
+            .find(|(c, _)| c.kind == kind)
+            .map(|(c, _)| c)
     }
 
     pub fn rank(&self, comm: CommId) -> CommResult<u32> {
@@ -184,7 +211,10 @@ impl GpuComm {
     }
 
     fn get(&self, comm: CommId) -> CommResult<(&CommChannelConfig, &GpuChannel)> {
-        self.channels.get(&comm).map(|(cfg, c)| (cfg, c)).ok_or(CommError::UnknownChannel(comm))
+        self.channels
+            .get(&comm)
+            .map(|(cfg, c)| (cfg, c))
+            .ok_or(CommError::UnknownChannel(comm))
     }
 
     fn peer_rank_for(ch: &CommChannelConfig, pp_default: u32) -> CommResult<u32> {
@@ -209,9 +239,14 @@ impl GpuComm {
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.all_reduce(op, dtype, ptr, elements, stream)) }
+        {
+            dispatch_channel!(ch, t => t.all_reduce(op, dtype, ptr, elements, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (op, dtype, ptr, elements, stream); match *ch {} }
+        {
+            let _ = (op, dtype, ptr, elements, stream);
+            match *ch {}
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -228,9 +263,22 @@ impl GpuComm {
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.all_gather(dtype, send_ptr, recv_ptr, send_elements, rows, width, stream)) }
+        {
+            dispatch_channel!(ch, t => t.all_gather(dtype, send_ptr, recv_ptr, send_elements, rows, width, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (dtype, send_ptr, recv_ptr, send_elements, rows, width, stream); match *ch {} }
+        {
+            let _ = (
+                dtype,
+                send_ptr,
+                recv_ptr,
+                send_elements,
+                rows,
+                width,
+                stream,
+            );
+            match *ch {}
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -246,55 +294,124 @@ impl GpuComm {
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.reduce_scatter(op, dtype, send_ptr, recv_ptr, recv_elements, stream)) }
+        {
+            dispatch_channel!(ch, t => t.reduce_scatter(op, dtype, send_ptr, recv_ptr, recv_elements, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (op, dtype, send_ptr, recv_ptr, recv_elements, stream); match *ch {} }
+        {
+            let _ = (op, dtype, send_ptr, recv_ptr, recv_elements, stream);
+            match *ch {}
+        }
     }
 
-    pub fn broadcast(&self, comm: CommId, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn broadcast(
+        &self,
+        comm: CommId,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.broadcast(root, ptr, bytes, stream)) }
+        {
+            dispatch_channel!(ch, t => t.broadcast(root, ptr, bytes, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (root, ptr, bytes, stream); match *ch {} }
+        {
+            let _ = (root, ptr, bytes, stream);
+            match *ch {}
+        }
     }
 
-    pub fn send(&self, comm: CommId, dst_rank: u32, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn send(
+        &self,
+        comm: CommId,
+        dst_rank: u32,
+        tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.send(dst_rank, tag, ptr, bytes, stream)) }
+        {
+            dispatch_channel!(ch, t => t.send(dst_rank, tag, ptr, bytes, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (dst_rank, tag, ptr, bytes, stream); match *ch {} }
+        {
+            let _ = (dst_rank, tag, ptr, bytes, stream);
+            match *ch {}
+        }
     }
 
-    pub fn recv(&self, comm: CommId, src_rank: u32, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn recv(
+        &self,
+        comm: CommId,
+        src_rank: u32,
+        tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
         #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
-        { dispatch_channel!(ch, t => t.recv(src_rank, tag, ptr, bytes, stream)) }
+        {
+            dispatch_channel!(ch, t => t.recv(src_rank, tag, ptr, bytes, stream))
+        }
         #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
-        { let _ = (src_rank, tag, ptr, bytes, stream); match *ch {} }
+        {
+            let _ = (src_rank, tag, ptr, bytes, stream);
+            match *ch {}
+        }
     }
 
-    pub fn send_pp(&self, comm: CommId, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn send_pp(
+        &self,
+        comm: CommId,
+        tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let dst_rank = Self::peer_rank_for(self.get(comm)?.0, 1)?;
         self.send(comm, dst_rank, tag, ptr, bytes, stream)
     }
 
-    pub fn recv_pp(&self, comm: CommId, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn recv_pp(
+        &self,
+        comm: CommId,
+        tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let src_rank = Self::peer_rank_for(self.get(comm)?.0, 0)?;
         self.recv(comm, src_rank, tag, ptr, bytes, stream)
     }
 
-    pub fn broadcast_overlay(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+    pub fn broadcast_overlay(
+        &self,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let comm_id = self
             .channel_of_kind(crate::CommGroupKind::OverlayFeedback)
             .map(|cfg| cfg.id)
-            .ok_or_else(|| CommError::InvalidConfig("no OverlayFeedback GPU channel configured".into()))?;
+            .ok_or_else(|| {
+                CommError::InvalidConfig("no OverlayFeedback GPU channel configured".into())
+            })?;
         self.broadcast(comm_id, root, ptr, bytes, stream)
     }
 
     /// Runs local D2D copies directly on `stream` outside any NCCL/RCCL group.
-    pub fn copy_d2d_batch(&self, copies: &[(DevicePtr, DevicePtr, usize)], stream: StreamHandle) -> CommResult<()> {
+    pub fn copy_d2d_batch(
+        &self,
+        copies: &[(DevicePtr, DevicePtr, usize)],
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let is_rocm = matches!(
             self.transport_kind(),
             CommTransportKind::HipIpc | CommTransportKind::Rccl
@@ -362,16 +479,17 @@ impl GpuComm {
             f()
         };
 
-        let issue_p2p = |idx: usize, src: u32, dst: u32, sptr: DevicePtr, dptr: DevicePtr, bytes: usize| {
-            let tag = u32::try_from(idx).unwrap_or(u32::MAX);
-            if src == my_rank {
-                self.send(comm, dst, tag, sptr, bytes, stream)
-            } else if dst == my_rank {
-                self.recv(comm, src, tag, dptr, bytes, stream)
-            } else {
-                Ok(())
-            }
-        };
+        let issue_p2p =
+            |idx: usize, src: u32, dst: u32, sptr: DevicePtr, dptr: DevicePtr, bytes: usize| {
+                let tag = u32::try_from(idx).unwrap_or(u32::MAX);
+                if src == my_rank {
+                    self.send(comm, dst, tag, sptr, bytes, stream)
+                } else if dst == my_rank {
+                    self.recv(comm, src, tag, dptr, bytes, stream)
+                } else {
+                    Ok(())
+                }
+            };
 
         if !batched {
             for (idx, &(src, dst, sptr, dptr, bytes)) in moves.iter().enumerate() {
@@ -442,7 +560,14 @@ mod cuda_impl {
     /// Generates the 3 specialized looped PTX 7.0 reduction kernels (`f32`, `bf16` with NaN
     /// preservation, and `f16`) from one shared template (zero runtime branch overhead).
     fn build_reduce_ptx() -> String {
-        fn kernel(name: &str, shift: u32, extra_regs: &str, load0: &str, load1: &str, store: &str) -> String {
+        fn kernel(
+            name: &str,
+            shift: u32,
+            extra_regs: &str,
+            load0: &str,
+            load1: &str,
+            store: &str,
+        ) -> String {
             format!(
                 r#".visible .entry {name}(
     .param .u64 p_dst, .param .u64 p_peers, .param .u64 p_off,
@@ -475,13 +600,17 @@ DONE:
             )
         }
         let f32_k = kernel(
-            "pie_ipc_reduce_f32", 2, "",
+            "pie_ipc_reduce_f32",
+            2,
+            "",
             "ld.global.f32 %f0, [%rd5];",
             "ld.global.f32 %f1, [%rd5];",
             "ld.param.u64 %rd5, [p_dst]; add.u64 %rd5, %rd5, %rd2; st.global.f32 [%rd5], %f0;",
         );
         let bf16_k = kernel(
-            "pie_ipc_reduce_bf16", 1, ".reg .u16 %h<3>;",
+            "pie_ipc_reduce_bf16",
+            1,
+            ".reg .u16 %h<3>;",
             "ld.global.u16 %h0, [%rd5]; cvt.u32.u16 %r7, %h0; shl.b32 %r7, %r7, 16; mov.b32 %f0, %r7;",
             "ld.global.u16 %h1, [%rd5]; cvt.u32.u16 %r7, %h1; shl.b32 %r7, %r7, 16; mov.b32 %f1, %r7;",
             "mov.b32 %r7, %f0; and.b32 %r10, %r7, 0x7fffffff; setp.gt.u32 %p5, %r10, 0x7f800000; \
@@ -491,7 +620,9 @@ DONE:
              WRITE: cvt.u16.u32 %h2, %r9; ld.param.u64 %rd5, [p_dst]; add.u64 %rd5, %rd5, %rd2; st.global.u16 [%rd5], %h2;",
         );
         let f16_k = kernel(
-            "pie_ipc_reduce_f16", 1, ".reg .b16 %h<3>;",
+            "pie_ipc_reduce_f16",
+            1,
+            ".reg .b16 %h<3>;",
             "ld.global.b16 %h0, [%rd5]; cvt.f32.f16 %f0, %h0;",
             "ld.global.b16 %h1, [%rd5]; cvt.f32.f16 %f1, %h1;",
             "cvt.rn.f16.f32 %h2, %f0; ld.param.u64 %rd5, [p_dst]; add.u64 %rd5, %rd5, %rd2; st.global.b16 [%rd5], %h2;",
@@ -528,18 +659,36 @@ DONE:
     }
 
     fn rt_ok(call: &'static str, code: rt::cudaError_t) -> CommResult<()> {
-        if code == rt::cudaError::cudaSuccess { Ok(()) }
-        else { Err(CommError::Transport(format!("{call} failed with cudaError {}", code as i32))) }
+        if code == rt::cudaError::cudaSuccess {
+            Ok(())
+        } else {
+            Err(CommError::Transport(format!(
+                "{call} failed with cudaError {}",
+                code as i32
+            )))
+        }
     }
 
     fn dr_ok(call: &'static str, code: dr::CUresult) -> CommResult<()> {
-        if code == dr::CUresult::CUDA_SUCCESS { Ok(()) }
-        else { Err(CommError::Transport(format!("{call} failed with CUresult {}", code as i32))) }
+        if code == dr::CUresult::CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(CommError::Transport(format!(
+                "{call} failed with CUresult {}",
+                code as i32
+            )))
+        }
     }
 
     fn nccl_ok(call: &'static str, code: nccl::ncclResult_t) -> CommResult<()> {
-        if code == nccl::ncclResult_t::ncclSuccess { Ok(()) }
-        else { Err(CommError::Transport(format!("{call} failed with ncclResult {}", code as i32))) }
+        if code == nccl::ncclResult_t::ncclSuccess {
+            Ok(())
+        } else {
+            Err(CommError::Transport(format!(
+                "{call} failed with ncclResult {}",
+                code as i32
+            )))
+        }
     }
 
     struct DeviceGuard(Option<i32>);
@@ -548,7 +697,9 @@ DONE:
         fn push(ordinal: i32) -> CommResult<Self> {
             let mut prev: c_int = -1;
             // SAFETY: querying and setting thread-local CUDA device ordinal.
-            let saved = unsafe { (rt::cudaGetDevice(&raw mut prev) == rt::cudaError::cudaSuccess).then_some(prev) };
+            let saved = unsafe {
+                (rt::cudaGetDevice(&raw mut prev) == rt::cudaError::cudaSuccess).then_some(prev)
+            };
             // SAFETY: binding requested CUDA device ordinal.
             rt_ok("cudaSetDevice", unsafe { rt::cudaSetDevice(ordinal) })?;
             Ok(Self(saved))
@@ -558,7 +709,8 @@ DONE:
             let mut prev: c_int = -1;
             // SAFETY: best-effort save/restore inside `Drop`.
             let saved = unsafe {
-                let s = (rt::cudaGetDevice(&raw mut prev) == rt::cudaError::cudaSuccess).then_some(prev);
+                let s = (rt::cudaGetDevice(&raw mut prev) == rt::cudaError::cudaSuccess)
+                    .then_some(prev);
                 let _ = rt::cudaSetDevice(ordinal);
                 s
             };
@@ -570,7 +722,9 @@ DONE:
         fn drop(&mut self) {
             if let Some(prev) = self.0 {
                 // SAFETY: restoring previous thread-local CUDA device.
-                unsafe { let _ = rt::cudaSetDevice(prev); }
+                unsafe {
+                    let _ = rt::cudaSetDevice(prev);
+                }
             }
         }
     }
@@ -585,8 +739,15 @@ DONE:
         nccl_ok("ncclGroupEnd", unsafe { nccl::ncclGroupEnd() })
     }
 
-    pub(super) fn memcpy_d2d_async(dst: DevicePtr, src: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if bytes == 0 { return Ok(()); }
+    pub(super) fn memcpy_d2d_async(
+        dst: DevicePtr,
+        src: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         // SAFETY: caller provides live device addresses valid for `bytes` on `stream`.
         rt_ok("cudaMemcpyAsync(D2D)", unsafe {
             rt::cudaMemcpyAsync(
@@ -600,16 +761,26 @@ DONE:
     }
 
     fn memcpy_2d_d2d_async(
-        dst: DevicePtr, dpitch: usize, src: DevicePtr, spitch: usize,
-        width_bytes: usize, height: usize, stream: StreamHandle,
+        dst: DevicePtr,
+        dpitch: usize,
+        src: DevicePtr,
+        spitch: usize,
+        width_bytes: usize,
+        height: usize,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if width_bytes == 0 || height == 0 { return Ok(()); }
+        if width_bytes == 0 || height == 0 {
+            return Ok(());
+        }
         // SAFETY: caller provides valid 2D device spans and stream.
         rt_ok("cudaMemcpy2DAsync(D2D)", unsafe {
             rt::cudaMemcpy2DAsync(
-                dst as usize as *mut c_void, dpitch,
-                src as usize as *const c_void, spitch,
-                width_bytes, height,
+                dst as usize as *mut c_void,
+                dpitch,
+                src as usize as *const c_void,
+                spitch,
+                width_bytes,
+                height,
                 rt::cudaMemcpyKind::cudaMemcpyDeviceToDevice,
                 stream as usize as rt::cudaStream_t,
             )
@@ -620,21 +791,32 @@ DONE:
         // SAFETY: `addr` points to a 4-byte aligned flag word in a live IPC slab.
         dr_ok("cuStreamWriteValue32_v2", unsafe {
             dr::cuStreamWriteValue32_v2(
-                stream as usize as dr::CUstream, addr, val,
+                stream as usize as dr::CUstream,
+                addr,
+                val,
                 dr::CUstreamWriteValue_flags_enum::CU_STREAM_WRITE_VALUE_DEFAULT as c_uint,
             )
         })
     }
 
-    fn connect_bootstrap(ch: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<HostClient> {
+    fn connect_bootstrap(
+        ch: &CommChannelConfig,
+        auth_token: Option<&str>,
+    ) -> CommResult<HostClient> {
         let peer = ch.peers.first().ok_or_else(|| {
-            CommError::InvalidConfig(format!("GPU channel {:?} has no bootstrap coordinator endpoint", ch.id))
+            CommError::InvalidConfig(format!(
+                "GPU channel {:?} has no bootstrap coordinator endpoint",
+                ch.id
+            ))
         })?;
         let addr = parse_transport_addr(CommTransportKind::Tcp, &peer.address)?;
         let mut hs = CommHandshake::new(ch.id, ch.local_rank, ch.world_size);
         if let CommAuth::SharedSecret { token_id } = &ch.auth {
             let secret = auth_token.ok_or_else(|| {
-                CommError::Auth(format!("GPU channel {:?} requires shared secret `{token_id}`", ch.id))
+                CommError::Auth(format!(
+                    "GPU channel {:?} requires shared secret `{token_id}`",
+                    ch.id
+                ))
             })?;
             hs.credential = Some(secret.to_string());
         }
@@ -646,7 +828,9 @@ DONE:
             Dtype::F32 | Dtype::I32 | Dtype::U32 => Ok(4),
             Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => Ok(2),
             Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 | Dtype::E8m0 => Ok(1),
-            other => Err(CommError::Unsupported(format!("unsupported GPU collective dtype {other:?}"))),
+            other => Err(CommError::Unsupported(format!(
+                "unsupported GPU collective dtype {other:?}"
+            ))),
         }
     }
 
@@ -730,9 +914,15 @@ DONE:
                         let _ = rt::cudaIpcCloseMemHandle(ptr as usize as *mut c_void);
                     }
                 }
-                if !self.local_ptr.is_null() { let _ = rt::cudaFree(self.local_ptr); }
-                if !self.abort_host_ptr.is_null() { let _ = rt::cudaFreeHost(self.abort_host_ptr); }
-                if !self.module.is_null() { let _ = dr::cuModuleUnload(self.module); }
+                if !self.local_ptr.is_null() {
+                    let _ = rt::cudaFree(self.local_ptr);
+                }
+                if !self.abort_host_ptr.is_null() {
+                    let _ = rt::cudaFreeHost(self.abort_host_ptr);
+                }
+                if !self.module.is_null() {
+                    let _ = dr::cuModuleUnload(self.module);
+                }
             }
         }
     }
@@ -749,7 +939,11 @@ DONE:
             Ok(())
         }
 
-        pub(super) fn open(ch: &CommChannelConfig, auth_token: Option<&str>, device_ordinal: i32) -> CommResult<Self> {
+        pub(super) fn open(
+            ch: &CommChannelConfig,
+            auth_token: Option<&str>,
+            device_ordinal: i32,
+        ) -> CommResult<Self> {
             let (world, rank) = (ch.world_size, ch.local_rank);
             if world == 0 || (world as usize) > MAX_IPC_RANKS || rank >= world {
                 return Err(CommError::InvalidConfig(format!(
@@ -762,7 +956,9 @@ DONE:
                 .and_then(|v| v.parse::<u32>().ok())
                 == Some(rank);
             let mut this = Self {
-                rank, world, device_ordinal,
+                rank,
+                world,
+                device_ordinal,
                 local_ptr: core::ptr::null_mut(),
                 abort_host_ptr: core::ptr::null_mut(),
                 abort_dev_ptr: 0,
@@ -781,19 +977,40 @@ DONE:
             // SAFETY: allocating zeroed IPC device slab, host-mapped pinned abort word,
             // exporting IPC handle, and loading PTX module.
             let mem_handle = unsafe {
-                rt_ok("cudaMalloc(ipc_slab)", rt::cudaMalloc(&raw mut this.local_ptr, TOTAL_SLAB_BYTES))?;
-                rt_ok("cudaMemset(ipc_slab)", rt::cudaMemset(this.local_ptr, 0, TOTAL_SLAB_BYTES))?;
-                rt_ok("cudaHostAlloc(ipc_abort)", rt::cudaHostAlloc(&raw mut this.abort_host_ptr, 64, rt::cudaHostAllocMapped))?;
+                rt_ok(
+                    "cudaMalloc(ipc_slab)",
+                    rt::cudaMalloc(&raw mut this.local_ptr, TOTAL_SLAB_BYTES),
+                )?;
+                rt_ok(
+                    "cudaMemset(ipc_slab)",
+                    rt::cudaMemset(this.local_ptr, 0, TOTAL_SLAB_BYTES),
+                )?;
+                rt_ok(
+                    "cudaHostAlloc(ipc_abort)",
+                    rt::cudaHostAlloc(&raw mut this.abort_host_ptr, 64, rt::cudaHostAllocMapped),
+                )?;
                 core::ptr::write_bytes(this.abort_host_ptr, 0, 64);
                 let mut abort_dev_raw: *mut c_void = core::ptr::null_mut();
-                rt_ok("cudaHostGetDevicePointer(ipc_abort)", rt::cudaHostGetDevicePointer(&raw mut abort_dev_raw, this.abort_host_ptr, 0))?;
+                rt_ok(
+                    "cudaHostGetDevicePointer(ipc_abort)",
+                    rt::cudaHostGetDevicePointer(&raw mut abort_dev_raw, this.abort_host_ptr, 0),
+                )?;
                 this.abort_dev_ptr = abort_dev_raw as usize as u64;
-                rt_ok("cudaDeviceSynchronize(ipc_init)", rt::cudaDeviceSynchronize())?;
+                rt_ok(
+                    "cudaDeviceSynchronize(ipc_init)",
+                    rt::cudaDeviceSynchronize(),
+                )?;
                 let mut mem_handle = rt::cudaIpcMemHandle_t { reserved: [0; 64] };
-                rt_ok("cudaIpcGetMemHandle", rt::cudaIpcGetMemHandle(&raw mut mem_handle, this.local_ptr))?;
+                rt_ok(
+                    "cudaIpcGetMemHandle",
+                    rt::cudaIpcGetMemHandle(&raw mut mem_handle, this.local_ptr),
+                )?;
                 let ptx = CString::new(build_reduce_ptx())
                     .map_err(|e| CommError::Transport(format!("ptx cstring: {e}")))?;
-                dr_ok("cuModuleLoadData(ipc_reduce)", dr::cuModuleLoadData(&raw mut this.module, ptx.as_ptr().cast()))?;
+                dr_ok(
+                    "cuModuleLoadData(ipc_reduce)",
+                    dr::cuModuleLoadData(&raw mut this.module, ptx.as_ptr().cast()),
+                )?;
                 for (name, dst) in [
                     ("pie_ipc_reduce_f32", &raw mut this.fn_reduce_f32),
                     ("pie_ipc_reduce_bf16", &raw mut this.fn_reduce_bf16),
@@ -801,7 +1018,10 @@ DONE:
                     ("pie_ipc_wait_flag", &raw mut this.fn_wait_flag),
                 ] {
                     let cname = CString::new(name).unwrap();
-                    dr_ok("cuModuleGetFunction", dr::cuModuleGetFunction(dst, this.module, cname.as_ptr()))?;
+                    dr_ok(
+                        "cuModuleGetFunction",
+                        dr::cuModuleGetFunction(dst, this.module, cname.as_ptr()),
+                    )?;
                 }
                 mem_handle
             };
@@ -813,15 +1033,25 @@ DONE:
                 let mut gathered = vec![0u8; 64 * world as usize];
                 client.all_gather_bytes(ch.id, &send_bytes, &mut gathered)?;
                 for r in 0..world as usize {
-                    if r as u32 == rank { continue; }
+                    if r as u32 == rank {
+                        continue;
+                    }
                     let mut pmh = rt::cudaIpcMemHandle_t { reserved: [0; 64] };
-                    for (dst, &src) in pmh.reserved.iter_mut().zip(&gathered[r * 64..(r + 1) * 64]) {
+                    for (dst, &src) in pmh.reserved.iter_mut().zip(&gathered[r * 64..(r + 1) * 64])
+                    {
                         *dst = src as c_char;
                     }
                     // SAFETY: opening peer IPC handle exchanged over authenticated bootstrap.
                     unsafe {
                         let mut pptr: *mut c_void = core::ptr::null_mut();
-                        rt_ok("cudaIpcOpenMemHandle", rt::cudaIpcOpenMemHandle(&raw mut pptr, pmh, rt::cudaIpcMemLazyEnablePeerAccess))?;
+                        rt_ok(
+                            "cudaIpcOpenMemHandle",
+                            rt::cudaIpcOpenMemHandle(
+                                &raw mut pptr,
+                                pmh,
+                                rt::cudaIpcMemLazyEnablePeerAccess,
+                            ),
+                        )?;
                         this.peer_ptrs[r] = pptr as usize as u64;
                     }
                 }
@@ -859,12 +1089,15 @@ DONE:
 
             // SAFETY: `local_ptr + OFF_PEERS` holds `PEER_TABLE_BYTES = 64` bytes.
             unsafe {
-                rt_ok("cudaMemcpy(peer_table)", rt::cudaMemcpy(
-                    (this.peer_ptrs[rank as usize] + OFF_PEERS) as usize as *mut c_void,
-                    this.peer_ptrs.as_ptr().cast(),
-                    PEER_TABLE_BYTES,
-                    rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
-                ))?;
+                rt_ok(
+                    "cudaMemcpy(peer_table)",
+                    rt::cudaMemcpy(
+                        (this.peer_ptrs[rank as usize] + OFF_PEERS) as usize as *mut c_void,
+                        this.peer_ptrs.as_ptr().cast(),
+                        PEER_TABLE_BYTES,
+                        rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    ),
+                )?;
             }
             Ok(this)
         }
@@ -876,12 +1109,22 @@ DONE:
         fn launch_wait_and_clear(&self, flag_addr: u64, stream: StreamHandle) -> CommResult<()> {
             let mut flag_a = flag_addr;
             let mut abort_a = self.abort_dev_ptr;
-            let mut params: [*mut c_void; 2] = [(&raw mut flag_a).cast(), (&raw mut abort_a).cast()];
+            let mut params: [*mut c_void; 2] =
+                [(&raw mut flag_a).cast(), (&raw mut abort_a).cast()];
             // SAFETY: both kernel parameters match `pie_ipc_wait_flag(u64, u64)` and live through launch.
             dr_ok("cuLaunchKernel(pie_ipc_wait_flag)", unsafe {
                 dr::cuLaunchKernel(
-                    self.fn_wait_flag, 1, 1, 1, 1, 1, 1, 0,
-                    stream as usize as dr::CUstream, params.as_mut_ptr(), core::ptr::null_mut(),
+                    self.fn_wait_flag,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    0,
+                    stream as usize as dr::CUstream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
                 )
             })
         }
@@ -889,13 +1132,17 @@ DONE:
         fn barrier_phase(&self, off: u64, stream: StreamHandle) -> CommResult<()> {
             self.check_aborted()?;
             for p in 0..self.world {
-                if p != self.rank { stream_write_u32(stream, self.flag_addr(p, off, self.rank), 1)?; }
+                if p != self.rank {
+                    stream_write_u32(stream, self.flag_addr(p, off, self.rank), 1)?;
+                }
             }
             if self.fault_after_ready && off == OFF_READY {
                 // Test-only fault hook: flush the ready write to the peer's slab so the peer
                 // advances into waiting on `OFF_DONE`, then hard-exit without Drop.
                 // SAFETY: `stream` is the caller's live CUDA stream.
-                unsafe { let _ = rt::cudaStreamSynchronize(stream as usize as rt::cudaStream_t); }
+                unsafe {
+                    let _ = rt::cudaStreamSynchronize(stream as usize as rt::cudaStream_t);
+                }
                 std::process::exit(99);
             }
             for p in 0..self.world {
@@ -907,40 +1154,93 @@ DONE:
             Ok(())
         }
 
-        fn launch_reduce(&self, dtype: Dtype, op: ReduceOp, dst: u64, peer_off: u64, n: u64, stream: StreamHandle) -> CommResult<()> {
-            if n == 0 { return Ok(()); }
+        fn launch_reduce(
+            &self,
+            dtype: Dtype,
+            op: ReduceOp,
+            dst: u64,
+            peer_off: u64,
+            n: u64,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if n == 0 {
+                return Ok(());
+            }
             let func = match dtype {
                 Dtype::F32 => self.fn_reduce_f32,
                 Dtype::Bf16 => self.fn_reduce_bf16,
                 Dtype::F16 => self.fn_reduce_f16,
-                other => return Err(CommError::Unsupported(format!("CudaIpcTransport reduce unsupported dtype {other:?}"))),
+                other => {
+                    return Err(CommError::Unsupported(format!(
+                        "CudaIpcTransport reduce unsupported dtype {other:?}"
+                    )));
+                }
             };
-            let (mut dst_a, mut peers_a, mut off_a) = (dst, self.peer_ptrs[self.rank as usize] + OFF_PEERS, peer_off);
-            let (mut world_a, mut op_a, mut n_a) = (self.world, match op { ReduceOp::Sum => 0u32, ReduceOp::Max => 1, ReduceOp::Min => 2 }, n);
+            let (mut dst_a, mut peers_a, mut off_a) = (
+                dst,
+                self.peer_ptrs[self.rank as usize] + OFF_PEERS,
+                peer_off,
+            );
+            let (mut world_a, mut op_a, mut n_a) = (
+                self.world,
+                match op {
+                    ReduceOp::Sum => 0u32,
+                    ReduceOp::Max => 1,
+                    ReduceOp::Min => 2,
+                },
+                n,
+            );
             let mut params: [*mut c_void; 6] = [
-                (&raw mut dst_a).cast(), (&raw mut peers_a).cast(), (&raw mut off_a).cast(),
-                (&raw mut world_a).cast(), (&raw mut op_a).cast(), (&raw mut n_a).cast(),
+                (&raw mut dst_a).cast(),
+                (&raw mut peers_a).cast(),
+                (&raw mut off_a).cast(),
+                (&raw mut world_a).cast(),
+                (&raw mut op_a).cast(),
+                (&raw mut n_a).cast(),
             ];
             let threads = 256u32;
             let blocks = u32::try_from(n.div_ceil(u64::from(threads))).unwrap_or(u32::MAX);
             // SAFETY: all 6 kernel parameters match the PTX signature and live through launch.
             dr_ok("cuLaunchKernel(pie_ipc_reduce)", unsafe {
                 dr::cuLaunchKernel(
-                    func, blocks, 1, 1, threads, 1, 1, 0,
-                    stream as usize as dr::CUstream, params.as_mut_ptr(), core::ptr::null_mut(),
+                    func,
+                    blocks,
+                    1,
+                    1,
+                    threads,
+                    1,
+                    1,
+                    0,
+                    stream as usize as dr::CUstream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
                 )
             })
         }
 
-        pub(super) fn all_reduce(&self, op: ReduceOp, dtype: Dtype, ptr: DevicePtr, elements: usize, stream: StreamHandle) -> CommResult<()> {
-            if self.world <= 1 || elements == 0 { return Ok(()); }
+        pub(super) fn all_reduce(
+            &self,
+            op: ReduceOp,
+            dtype: Dtype,
+            ptr: DevicePtr,
+            elements: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if self.world <= 1 || elements == 0 {
+                return Ok(());
+            }
             let elem_bytes = dtype_bytes(dtype)?;
             let max_chunk_elems = STAGE_BYTES / elem_bytes;
             let mut off = 0usize;
             while off < elements {
                 let n = (elements - off).min(max_chunk_elems);
                 let byte_off = (off * elem_bytes) as u64;
-                memcpy_d2d_async(self.peer_ptrs[self.rank as usize], ptr + byte_off, n * elem_bytes, stream)?;
+                memcpy_d2d_async(
+                    self.peer_ptrs[self.rank as usize],
+                    ptr + byte_off,
+                    n * elem_bytes,
+                    stream,
+                )?;
                 self.barrier_phase(OFF_READY, stream)?;
                 self.launch_reduce(dtype, op, ptr + byte_off, 0, n as u64, stream)?;
                 self.barrier_phase(OFF_DONE, stream)?;
@@ -951,29 +1251,61 @@ DONE:
 
         #[allow(clippy::too_many_arguments)]
         pub(super) fn all_gather(
-            &self, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-            send_elements: usize, rows: u32, width: u32, stream: StreamHandle,
+            &self,
+            dtype: Dtype,
+            send_ptr: DevicePtr,
+            recv_ptr: DevicePtr,
+            send_elements: usize,
+            rows: u32,
+            width: u32,
+            stream: StreamHandle,
         ) -> CommResult<()> {
             let elem_bytes = dtype_bytes(dtype)?;
             let send_bytes = send_elements * elem_bytes;
-            if send_bytes == 0 { return Ok(()); }
+            if send_bytes == 0 {
+                return Ok(());
+            }
             if self.world <= 1 {
-                if send_ptr != recv_ptr { memcpy_d2d_async(recv_ptr, send_ptr, send_bytes, stream)?; }
+                if send_ptr != recv_ptr {
+                    memcpy_d2d_async(recv_ptr, send_ptr, send_bytes, stream)?;
+                }
                 return Ok(());
             }
             if rows > 1 && width > 0 {
                 let row_bytes = (width as usize) * elem_bytes;
                 if row_bytes > STAGE_BYTES {
-                    return Err(CommError::SizeMismatch { expected: STAGE_BYTES as u64, actual: row_bytes as u64 });
+                    return Err(CommError::SizeMismatch {
+                        expected: STAGE_BYTES as u64,
+                        actual: row_bytes as u64,
+                    });
                 }
-                let (max_chunk_rows, total_rows, dpitch) = (STAGE_BYTES / row_bytes, rows as usize, row_bytes * self.world as usize);
+                let (max_chunk_rows, total_rows, dpitch) = (
+                    STAGE_BYTES / row_bytes,
+                    rows as usize,
+                    row_bytes * self.world as usize,
+                );
                 let mut row_off = 0usize;
                 while row_off < total_rows {
                     let chunk_rows = (total_rows - row_off).min(max_chunk_rows);
-                    memcpy_d2d_async(self.peer_ptrs[self.rank as usize], send_ptr + (row_off * row_bytes) as u64, chunk_rows * row_bytes, stream)?;
+                    memcpy_d2d_async(
+                        self.peer_ptrs[self.rank as usize],
+                        send_ptr + (row_off * row_bytes) as u64,
+                        chunk_rows * row_bytes,
+                        stream,
+                    )?;
                     self.barrier_phase(OFF_READY, stream)?;
-                    for (k, &peer_ptr) in self.peer_ptrs.iter().enumerate().take(self.world as usize) {
-                        memcpy_2d_d2d_async(recv_ptr + (row_off * dpitch + k * row_bytes) as u64, dpitch, peer_ptr, row_bytes, row_bytes, chunk_rows, stream)?;
+                    for (k, &peer_ptr) in
+                        self.peer_ptrs.iter().enumerate().take(self.world as usize)
+                    {
+                        memcpy_2d_d2d_async(
+                            recv_ptr + (row_off * dpitch + k * row_bytes) as u64,
+                            dpitch,
+                            peer_ptr,
+                            row_bytes,
+                            row_bytes,
+                            chunk_rows,
+                            stream,
+                        )?;
                     }
                     self.barrier_phase(OFF_DONE, stream)?;
                     row_off += chunk_rows;
@@ -982,10 +1314,22 @@ DONE:
                 let mut off = 0usize;
                 while off < send_bytes {
                     let chunk = (send_bytes - off).min(STAGE_BYTES);
-                    memcpy_d2d_async(self.peer_ptrs[self.rank as usize], send_ptr + off as u64, chunk, stream)?;
+                    memcpy_d2d_async(
+                        self.peer_ptrs[self.rank as usize],
+                        send_ptr + off as u64,
+                        chunk,
+                        stream,
+                    )?;
                     self.barrier_phase(OFF_READY, stream)?;
-                    for (k, &peer_ptr) in self.peer_ptrs.iter().enumerate().take(self.world as usize) {
-                        memcpy_d2d_async(recv_ptr + (k * send_bytes + off) as u64, peer_ptr, chunk, stream)?;
+                    for (k, &peer_ptr) in
+                        self.peer_ptrs.iter().enumerate().take(self.world as usize)
+                    {
+                        memcpy_d2d_async(
+                            recv_ptr + (k * send_bytes + off) as u64,
+                            peer_ptr,
+                            chunk,
+                            stream,
+                        )?;
                     }
                     self.barrier_phase(OFF_DONE, stream)?;
                     off += chunk;
@@ -995,18 +1339,32 @@ DONE:
         }
 
         pub(super) fn reduce_scatter(
-            &self, op: ReduceOp, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-            recv_elements: usize, stream: StreamHandle,
+            &self,
+            op: ReduceOp,
+            dtype: Dtype,
+            send_ptr: DevicePtr,
+            recv_ptr: DevicePtr,
+            recv_elements: usize,
+            stream: StreamHandle,
         ) -> CommResult<()> {
             let elem_bytes = dtype_bytes(dtype)?;
-            if recv_elements == 0 { return Ok(()); }
+            if recv_elements == 0 {
+                return Ok(());
+            }
             if self.world <= 1 {
-                if send_ptr != recv_ptr { memcpy_d2d_async(recv_ptr, send_ptr, recv_elements * elem_bytes, stream)?; }
+                if send_ptr != recv_ptr {
+                    memcpy_d2d_async(recv_ptr, send_ptr, recv_elements * elem_bytes, stream)?;
+                }
                 return Ok(());
             }
             let total_bytes = recv_elements * (self.world as usize) * elem_bytes;
             if total_bytes <= STAGE_BYTES {
-                memcpy_d2d_async(self.peer_ptrs[self.rank as usize], send_ptr, total_bytes, stream)?;
+                memcpy_d2d_async(
+                    self.peer_ptrs[self.rank as usize],
+                    send_ptr,
+                    total_bytes,
+                    stream,
+                )?;
                 self.barrier_phase(OFF_READY, stream)?;
                 let shard_off = (self.rank as usize * recv_elements * elem_bytes) as u64;
                 self.launch_reduce(dtype, op, recv_ptr, shard_off, recv_elements as u64, stream)?;
@@ -1019,10 +1377,22 @@ DONE:
                     while off < recv_elements {
                         let n = (recv_elements - off).min(max_chunk);
                         let off_bytes = (off * elem_bytes) as u64;
-                        memcpy_d2d_async(self.peer_ptrs[self.rank as usize], send_ptr + target_base + off_bytes, n * elem_bytes, stream)?;
+                        memcpy_d2d_async(
+                            self.peer_ptrs[self.rank as usize],
+                            send_ptr + target_base + off_bytes,
+                            n * elem_bytes,
+                            stream,
+                        )?;
                         self.barrier_phase(OFF_READY, stream)?;
                         if self.rank == target {
-                            self.launch_reduce(dtype, op, recv_ptr + off_bytes, 0, n as u64, stream)?;
+                            self.launch_reduce(
+                                dtype,
+                                op,
+                                recv_ptr + off_bytes,
+                                0,
+                                n as u64,
+                                stream,
+                            )?;
                         }
                         self.barrier_phase(OFF_DONE, stream)?;
                         off += n;
@@ -1032,17 +1402,37 @@ DONE:
             Ok(())
         }
 
-        pub(super) fn broadcast(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+        pub(super) fn broadcast(
+            &self,
+            root: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
             self.check_aborted()?;
-            if root >= self.world { return Err(CommError::RankOutOfRange { rank: root, world: self.world }); }
-            if self.world <= 1 || bytes == 0 { return Ok(()); }
+            if root >= self.world {
+                return Err(CommError::RankOutOfRange {
+                    rank: root,
+                    world: self.world,
+                });
+            }
+            if self.world <= 1 || bytes == 0 {
+                return Ok(());
+            }
             let mut off = 0usize;
             while off < bytes {
                 let chunk = (bytes - off).min(OVERLAY_BYTES);
                 if self.rank == root {
-                    memcpy_d2d_async(self.peer_ptrs[root as usize] + OFF_OVERLAY, ptr + off as u64, chunk, stream)?;
+                    memcpy_d2d_async(
+                        self.peer_ptrs[root as usize] + OFF_OVERLAY,
+                        ptr + off as u64,
+                        chunk,
+                        stream,
+                    )?;
                     for p in 0..self.world {
-                        if p != root { stream_write_u32(stream, self.flag_addr(p, OFF_OV_READY, root), 1)?; }
+                        if p != root {
+                            stream_write_u32(stream, self.flag_addr(p, OFF_OV_READY, root), 1)?;
+                        }
                     }
                     for p in 0..self.world {
                         if p != root {
@@ -1053,7 +1443,12 @@ DONE:
                 } else {
                     let ready = self.flag_addr(self.rank, OFF_OV_READY, root);
                     self.launch_wait_and_clear(ready, stream)?;
-                    memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[root as usize] + OFF_OVERLAY, chunk, stream)?;
+                    memcpy_d2d_async(
+                        ptr + off as u64,
+                        self.peer_ptrs[root as usize] + OFF_OVERLAY,
+                        chunk,
+                        stream,
+                    )?;
                     stream_write_u32(stream, self.flag_addr(root, OFF_OV_DONE, self.rank), 1)?;
                 }
                 off += chunk;
@@ -1061,14 +1456,33 @@ DONE:
             Ok(())
         }
 
-        pub(super) fn send(&self, dst_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+        pub(super) fn send(
+            &self,
+            dst_rank: u32,
+            _tag: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
             self.check_aborted()?;
-            if dst_rank >= self.world { return Err(CommError::RankOutOfRange { rank: dst_rank, world: self.world }); }
-            if bytes == 0 || dst_rank == self.rank { return Ok(()); }
+            if dst_rank >= self.world {
+                return Err(CommError::RankOutOfRange {
+                    rank: dst_rank,
+                    world: self.world,
+                });
+            }
+            if bytes == 0 || dst_rank == self.rank {
+                return Ok(());
+            }
             let mut off = 0usize;
             while off < bytes {
                 let chunk = (bytes - off).min(STAGE_BYTES);
-                memcpy_d2d_async(self.peer_ptrs[self.rank as usize], ptr + off as u64, chunk, stream)?;
+                memcpy_d2d_async(
+                    self.peer_ptrs[self.rank as usize],
+                    ptr + off as u64,
+                    chunk,
+                    stream,
+                )?;
                 stream_write_u32(stream, self.flag_addr(dst_rank, OFF_READY, self.rank), 1)?;
                 let done = self.flag_addr(self.rank, OFF_DONE, dst_rank);
                 self.launch_wait_and_clear(done, stream)?;
@@ -1077,16 +1491,35 @@ DONE:
             Ok(())
         }
 
-        pub(super) fn recv(&self, src_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
+        pub(super) fn recv(
+            &self,
+            src_rank: u32,
+            _tag: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
             self.check_aborted()?;
-            if src_rank >= self.world { return Err(CommError::RankOutOfRange { rank: src_rank, world: self.world }); }
-            if bytes == 0 || src_rank == self.rank { return Ok(()); }
+            if src_rank >= self.world {
+                return Err(CommError::RankOutOfRange {
+                    rank: src_rank,
+                    world: self.world,
+                });
+            }
+            if bytes == 0 || src_rank == self.rank {
+                return Ok(());
+            }
             let mut off = 0usize;
             while off < bytes {
                 let chunk = (bytes - off).min(STAGE_BYTES);
                 let ready = self.flag_addr(self.rank, OFF_READY, src_rank);
                 self.launch_wait_and_clear(ready, stream)?;
-                memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[src_rank as usize], chunk, stream)?;
+                memcpy_d2d_async(
+                    ptr + off as u64,
+                    self.peer_ptrs[src_rank as usize],
+                    chunk,
+                    stream,
+                )?;
                 stream_write_u32(stream, self.flag_addr(src_rank, OFF_DONE, self.rank), 1)?;
                 off += chunk;
             }
@@ -1103,7 +1536,9 @@ DONE:
             Dtype::U32 => Ok(nccl::ncclDataType_t::ncclUint32),
             Dtype::U8 => Ok(nccl::ncclDataType_t::ncclUint8),
             Dtype::I8 => Ok(nccl::ncclDataType_t::ncclInt8),
-            other => Err(CommError::Unsupported(format!("NcclTransport unsupported dtype {other:?}"))),
+            other => Err(CommError::Unsupported(format!(
+                "NcclTransport unsupported dtype {other:?}"
+            ))),
         }
     }
 
@@ -1137,23 +1572,33 @@ DONE:
                 {
                     let _ = rt::cudaFree(ptr as *mut c_void);
                 }
-                if !self.raw.is_null() { let _ = nccl::ncclCommDestroy(self.raw); }
+                if !self.raw.is_null() {
+                    let _ = nccl::ncclCommDestroy(self.raw);
+                }
             }
         }
     }
 
     impl NcclTransport {
-        pub(super) fn open(ch: &CommChannelConfig, auth_token: Option<&str>, device_ordinal: i32) -> CommResult<Self> {
+        pub(super) fn open(
+            ch: &CommChannelConfig,
+            auth_token: Option<&str>,
+            device_ordinal: i32,
+        ) -> CommResult<Self> {
             let (world, rank) = (ch.world_size, ch.local_rank);
             if world == 0 || rank >= world {
-                return Err(CommError::InvalidConfig(format!("NcclTransport invalid rank {rank} / world {world}")));
+                return Err(CommError::InvalidConfig(format!(
+                    "NcclTransport invalid rank {rank} / world {world}"
+                )));
             }
             let _dev = DeviceGuard::push(device_ordinal)?;
             let mut my_uid = [0u8; 128];
             if rank == 0 {
                 let mut uid = nccl::ncclUniqueId { internal: [0; 128] };
                 // SAFETY: live out-parameter.
-                nccl_ok("ncclGetUniqueId", unsafe { nccl::ncclGetUniqueId(&raw mut uid) })?;
+                nccl_ok("ncclGetUniqueId", unsafe {
+                    nccl::ncclGetUniqueId(&raw mut uid)
+                })?;
                 my_uid = uid.internal.map(|b| b as u8);
             }
             let root_uid = if world == 1 {
@@ -1166,61 +1611,105 @@ DONE:
                 u.copy_from_slice(&gathered[..128]);
                 u
             };
-            let uid = nccl::ncclUniqueId { internal: root_uid.map(|b| b as c_char) };
+            let uid = nccl::ncclUniqueId {
+                internal: root_uid.map(|b| b as c_char),
+            };
             let mut raw: nccl::ncclComm_t = core::ptr::null_mut();
             // SAFETY: valid `uid`, `world`, and `rank` on the bound CUDA device.
             nccl_ok("ncclCommInitRank", unsafe {
                 nccl::ncclCommInitRank(&raw mut raw, world as c_int, uid, rank as c_int)
             })?;
-            Ok(Self { world, device_ordinal, raw, gather_stage: Mutex::new(None) })
+            Ok(Self {
+                world,
+                device_ordinal,
+                raw,
+                gather_stage: Mutex::new(None),
+            })
         }
 
         fn ensure_gather_stage(&self) -> CommResult<*mut c_void> {
             let mut guard = self.gather_stage.lock().unwrap();
-            if let Some(ptr) = *guard { return Ok(ptr as *mut c_void); }
+            if let Some(ptr) = *guard {
+                return Ok(ptr as *mut c_void);
+            }
             let _dev = DeviceGuard::push(self.device_ordinal)?;
             let mut ptr: *mut c_void = core::ptr::null_mut();
             // SAFETY: allocating reusable staging buffer on `self.device_ordinal`.
-            rt_ok("cudaMalloc(nccl_gather_stage)", unsafe { rt::cudaMalloc(&raw mut ptr, STAGE_BYTES) })?;
+            rt_ok("cudaMalloc(nccl_gather_stage)", unsafe {
+                rt::cudaMalloc(&raw mut ptr, STAGE_BYTES)
+            })?;
             *guard = Some(ptr as usize);
             Ok(ptr)
         }
 
-        pub(super) fn all_reduce(&self, op: ReduceOp, dtype: Dtype, ptr: DevicePtr, elements: usize, stream: StreamHandle) -> CommResult<()> {
-            if elements == 0 { return Ok(()); }
+        pub(super) fn all_reduce(
+            &self,
+            op: ReduceOp,
+            dtype: Dtype,
+            ptr: DevicePtr,
+            elements: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if elements == 0 {
+                return Ok(());
+            }
             let dt = nccl_dtype(dtype)?;
             // SAFETY: valid NCCL communicator, live device pointer, and stream.
             nccl_ok("ncclAllReduce", unsafe {
                 nccl::ncclAllReduce(
-                    ptr as usize as *const c_void, ptr as usize as *mut c_void,
-                    elements, dt, nccl_red_op(op), self.raw, stream as usize as nccl::cudaStream_t,
+                    ptr as usize as *const c_void,
+                    ptr as usize as *mut c_void,
+                    elements,
+                    dt,
+                    nccl_red_op(op),
+                    self.raw,
+                    stream as usize as nccl::cudaStream_t,
                 )
             })
         }
 
         #[allow(clippy::too_many_arguments)]
         pub(super) fn all_gather(
-            &self, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-            send_elements: usize, rows: u32, width: u32, stream: StreamHandle,
+            &self,
+            dtype: Dtype,
+            send_ptr: DevicePtr,
+            recv_ptr: DevicePtr,
+            send_elements: usize,
+            rows: u32,
+            width: u32,
+            stream: StreamHandle,
         ) -> CommResult<()> {
-            if send_elements == 0 { return Ok(()); }
+            if send_elements == 0 {
+                return Ok(());
+            }
             let dt = nccl_dtype(dtype)?;
             if rows <= 1 || self.world <= 1 {
                 // SAFETY: valid NCCL communicator and device buffers.
                 return nccl_ok("ncclAllGather", unsafe {
                     nccl::ncclAllGather(
-                        send_ptr as usize as *const c_void, recv_ptr as usize as *mut c_void,
-                        send_elements, dt, self.raw, stream as usize as nccl::cudaStream_t,
+                        send_ptr as usize as *const c_void,
+                        recv_ptr as usize as *mut c_void,
+                        send_elements,
+                        dt,
+                        self.raw,
+                        stream as usize as nccl::cudaStream_t,
                     )
                 });
             }
             let row_bytes = (width as usize) * dtype_bytes(dtype)?;
             let dpitch = row_bytes * (self.world as usize);
             if dpitch > STAGE_BYTES {
-                return Err(CommError::SizeMismatch { expected: STAGE_BYTES as u64, actual: dpitch as u64 });
+                return Err(CommError::SizeMismatch {
+                    expected: STAGE_BYTES as u64,
+                    actual: dpitch as u64,
+                });
             }
             let stage_ptr = self.ensure_gather_stage()?;
-            let (stage_base, max_chunk_rows, total_rows) = (stage_ptr as usize as u64, STAGE_BYTES / dpitch, rows as usize);
+            let (stage_base, max_chunk_rows, total_rows) = (
+                stage_ptr as usize as u64,
+                STAGE_BYTES / dpitch,
+                rows as usize,
+            );
             let mut row_off = 0usize;
             while row_off < total_rows {
                 let chunk_rows = (total_rows - row_off).min(max_chunk_rows);
@@ -1229,14 +1718,22 @@ DONE:
                 nccl_ok("ncclAllGather(multi-row)", unsafe {
                     nccl::ncclAllGather(
                         (send_ptr + (row_off * row_bytes) as u64) as usize as *const c_void,
-                        stage_ptr, chunk_rows * width as usize, dt, self.raw, stream as usize as nccl::cudaStream_t,
+                        stage_ptr,
+                        chunk_rows * width as usize,
+                        dt,
+                        self.raw,
+                        stream as usize as nccl::cudaStream_t,
                     )
                 })?;
                 for k in 0..self.world as usize {
                     memcpy_2d_d2d_async(
-                        recv_ptr + (row_off * dpitch + k * row_bytes) as u64, dpitch,
-                        stage_base + (k * chunk_shard_bytes) as u64, row_bytes,
-                        row_bytes, chunk_rows, stream,
+                        recv_ptr + (row_off * dpitch + k * row_bytes) as u64,
+                        dpitch,
+                        stage_base + (k * chunk_shard_bytes) as u64,
+                        row_bytes,
+                        row_bytes,
+                        chunk_rows,
+                        stream,
                     )?;
                 }
                 row_off += chunk_rows;
@@ -1245,50 +1742,100 @@ DONE:
         }
 
         pub(super) fn reduce_scatter(
-            &self, op: ReduceOp, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-            recv_elements: usize, stream: StreamHandle,
+            &self,
+            op: ReduceOp,
+            dtype: Dtype,
+            send_ptr: DevicePtr,
+            recv_ptr: DevicePtr,
+            recv_elements: usize,
+            stream: StreamHandle,
         ) -> CommResult<()> {
-            if recv_elements == 0 { return Ok(()); }
+            if recv_elements == 0 {
+                return Ok(());
+            }
             let dt = nccl_dtype(dtype)?;
             // SAFETY: valid NCCL communicator and device buffers.
             nccl_ok("ncclReduceScatter", unsafe {
                 nccl::ncclReduceScatter(
-                    send_ptr as usize as *const c_void, recv_ptr as usize as *mut c_void,
-                    recv_elements, dt, nccl_red_op(op), self.raw, stream as usize as nccl::cudaStream_t,
+                    send_ptr as usize as *const c_void,
+                    recv_ptr as usize as *mut c_void,
+                    recv_elements,
+                    dt,
+                    nccl_red_op(op),
+                    self.raw,
+                    stream as usize as nccl::cudaStream_t,
                 )
             })
         }
 
-        pub(super) fn broadcast(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-            if bytes == 0 { return Ok(()); }
+        pub(super) fn broadcast(
+            &self,
+            root: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
             // SAFETY: valid NCCL communicator and device buffer.
             nccl_ok("ncclBroadcast", unsafe {
                 nccl::ncclBroadcast(
-                    ptr as usize as *const c_void, ptr as usize as *mut c_void,
-                    bytes, nccl::ncclDataType_t::ncclUint8, root as c_int,
-                    self.raw, stream as usize as nccl::cudaStream_t,
+                    ptr as usize as *const c_void,
+                    ptr as usize as *mut c_void,
+                    bytes,
+                    nccl::ncclDataType_t::ncclUint8,
+                    root as c_int,
+                    self.raw,
+                    stream as usize as nccl::cudaStream_t,
                 )
             })
         }
 
-        pub(super) fn send(&self, dst_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-            if bytes == 0 { return Ok(()); }
+        pub(super) fn send(
+            &self,
+            dst_rank: u32,
+            _tag: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
             // SAFETY: valid NCCL communicator and device buffer.
             nccl_ok("ncclSend", unsafe {
                 nccl::ncclSend(
-                    ptr as usize as *const c_void, bytes, nccl::ncclDataType_t::ncclUint8,
-                    dst_rank as c_int, self.raw, stream as usize as nccl::cudaStream_t,
+                    ptr as usize as *const c_void,
+                    bytes,
+                    nccl::ncclDataType_t::ncclUint8,
+                    dst_rank as c_int,
+                    self.raw,
+                    stream as usize as nccl::cudaStream_t,
                 )
             })
         }
 
-        pub(super) fn recv(&self, src_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-            if bytes == 0 { return Ok(()); }
+        pub(super) fn recv(
+            &self,
+            src_rank: u32,
+            _tag: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
             // SAFETY: valid NCCL communicator and device buffer.
             nccl_ok("ncclRecv", unsafe {
                 nccl::ncclRecv(
-                    ptr as usize as *mut c_void, bytes, nccl::ncclDataType_t::ncclUint8,
-                    src_rank as c_int, self.raw, stream as usize as nccl::cudaStream_t,
+                    ptr as usize as *mut c_void,
+                    bytes,
+                    nccl::ncclDataType_t::ncclUint8,
+                    src_rank as c_int,
+                    self.raw,
+                    stream as usize as nccl::cudaStream_t,
                 )
             })
         }
@@ -1300,55 +1847,116 @@ DONE:
         use crate::{CommGroupKind, GpuComm};
         use poem_ir::CommId;
 
-        struct TestCtx { ptr: *mut c_void, stream: rt::cudaStream_t }
+        struct TestCtx {
+            ptr: *mut c_void,
+            stream: rt::cudaStream_t,
+        }
         impl TestCtx {
             fn new(bytes: usize) -> Self {
                 let (mut ptr, mut stream) = (core::ptr::null_mut(), core::ptr::null_mut());
                 // SAFETY: allocating test-owned device buffer and non-blocking stream.
                 unsafe {
                     rt_ok("cudaMalloc", rt::cudaMalloc(&raw mut ptr, bytes)).unwrap();
-                    rt_ok("cudaStreamCreateWithFlags", rt::cudaStreamCreateWithFlags(&raw mut stream, rt::cudaStreamNonBlocking)).unwrap();
+                    rt_ok(
+                        "cudaStreamCreateWithFlags",
+                        rt::cudaStreamCreateWithFlags(&raw mut stream, rt::cudaStreamNonBlocking),
+                    )
+                    .unwrap();
                 }
                 Self { ptr, stream }
             }
             fn copy_h2d<T>(&self, dst: *mut c_void, src: &[T]) {
                 // SAFETY: valid host slice and device destination.
                 unsafe {
-                    rt_ok("H2D", rt::cudaMemcpy(dst, src.as_ptr().cast(), size_of_val(src), rt::cudaMemcpyKind::cudaMemcpyHostToDevice)).unwrap();
+                    rt_ok(
+                        "H2D",
+                        rt::cudaMemcpy(
+                            dst,
+                            src.as_ptr().cast(),
+                            size_of_val(src),
+                            rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                        ),
+                    )
+                    .unwrap();
                 }
             }
             fn sync_and_d2h<T>(&self, dst: &mut [T]) {
                 // SAFETY: valid stream, device source, and host destination.
                 unsafe {
                     rt_ok("sync", rt::cudaStreamSynchronize(self.stream)).unwrap();
-                    rt_ok("D2H", rt::cudaMemcpy(dst.as_mut_ptr().cast(), self.ptr, size_of_val(dst), rt::cudaMemcpyKind::cudaMemcpyDeviceToHost)).unwrap();
+                    rt_ok(
+                        "D2H",
+                        rt::cudaMemcpy(
+                            dst.as_mut_ptr().cast(),
+                            self.ptr,
+                            size_of_val(dst),
+                            rt::cudaMemcpyKind::cudaMemcpyDeviceToHost,
+                        ),
+                    )
+                    .unwrap();
                 }
             }
         }
         impl Drop for TestCtx {
             fn drop(&mut self) {
                 // SAFETY: freeing test-owned stream and buffer.
-                unsafe { let _ = rt::cudaStreamDestroy(self.stream); let _ = rt::cudaFree(self.ptr); }
+                unsafe {
+                    let _ = rt::cudaStreamDestroy(self.stream);
+                    let _ = rt::cudaFree(self.ptr);
+                }
             }
         }
 
         fn world1_cfg(transport: CommTransportKind) -> CommChannelConfig {
             CommChannelConfig {
-                id: CommId::DEFAULT_TP, kind: CommGroupKind::Tp, transport,
-                world_size: 1, local_rank: 0, peers: Vec::new(), auth: CommAuth::None,
+                id: CommId::DEFAULT_TP,
+                kind: CommGroupKind::Tp,
+                transport,
+                world_size: 1,
+                local_rank: 0,
+                peers: Vec::new(),
+                auth: CommAuth::None,
             }
         }
 
         #[test]
         fn nccl_transport_world1_smoke_all_reduce_and_broadcast() {
-            let comm = GpuComm::open(&crate::CommConfig { channels: vec![world1_cfg(CommTransportKind::Nccl)] }, None, 0).unwrap();
+            let comm = GpuComm::open(
+                &crate::CommConfig {
+                    channels: vec![world1_cfg(CommTransportKind::Nccl)],
+                },
+                None,
+                0,
+            )
+            .unwrap();
             assert_eq!(comm.transport_kind(), CommTransportKind::Nccl);
-            assert_eq!((comm.rank(CommId::DEFAULT_TP).unwrap(), comm.world_size(CommId::DEFAULT_TP).unwrap()), (0, 1));
+            assert_eq!(
+                (
+                    comm.rank(CommId::DEFAULT_TP).unwrap(),
+                    comm.world_size(CommId::DEFAULT_TP).unwrap()
+                ),
+                (0, 1)
+            );
             let ctx = TestCtx::new(16);
             let host_in = [1.5f32, -2.25, 3.75, 4.0];
             ctx.copy_h2d(ctx.ptr, &host_in);
-            comm.all_reduce(CommId::DEFAULT_TP, ReduceOp::Sum, Dtype::F32, ctx.ptr as usize as u64, 4, ctx.stream as usize as u64).unwrap();
-            comm.broadcast(CommId::DEFAULT_TP, 0, ctx.ptr as usize as u64, 16, ctx.stream as usize as u64).unwrap();
+            comm.all_reduce(
+                CommId::DEFAULT_TP,
+                ReduceOp::Sum,
+                Dtype::F32,
+                ctx.ptr as usize as u64,
+                4,
+                ctx.stream as usize as u64,
+            )
+            .unwrap();
+            comm.broadcast(
+                CommId::DEFAULT_TP,
+                0,
+                ctx.ptr as usize as u64,
+                16,
+                ctx.stream as usize as u64,
+            )
+            .unwrap();
             let mut host_out = [0.0f32; 4];
             ctx.sync_and_d2h(&mut host_out);
             assert_eq!(host_out, host_in);
@@ -1356,27 +1964,52 @@ DONE:
 
         #[test]
         fn cuda_ipc_transport_world1_looped_ptx_reduces_f32_bf16_nan_and_f16() {
-            let ipc = CudaIpcTransport::open(&world1_cfg(CommTransportKind::CudaIpc), None, 0).unwrap();
+            let ipc =
+                CudaIpcTransport::open(&world1_cfg(CommTransportKind::CudaIpc), None, 0).unwrap();
             let ctx = TestCtx::new(64);
             let host_f32 = [1.5f32, -2.5, 3.0, 4.25];
             ctx.copy_h2d(ipc.local_ptr, &host_f32);
-            ipc.launch_reduce(Dtype::F32, ReduceOp::Sum, ctx.ptr as usize as u64, 0, 4, ctx.stream as usize as u64).unwrap();
+            ipc.launch_reduce(
+                Dtype::F32,
+                ReduceOp::Sum,
+                ctx.ptr as usize as u64,
+                0,
+                4,
+                ctx.stream as usize as u64,
+            )
+            .unwrap();
             let mut out_f32 = [0.0f32; 4];
             ctx.sync_and_d2h(&mut out_f32);
             assert_eq!(out_f32, host_f32);
 
             let host_bf16: [u16; 4] = [0x3f80, 0xc000, 0x7fc1, 0x4040];
             ctx.copy_h2d(ipc.local_ptr, &host_bf16);
-            ipc.launch_reduce(Dtype::Bf16, ReduceOp::Sum, ctx.ptr as usize as u64, 0, 4, ctx.stream as usize as u64).unwrap();
+            ipc.launch_reduce(
+                Dtype::Bf16,
+                ReduceOp::Sum,
+                ctx.ptr as usize as u64,
+                0,
+                4,
+                ctx.stream as usize as u64,
+            )
+            .unwrap();
             let mut out_bf16 = [0u16; 4];
             ctx.sync_and_d2h(&mut out_bf16);
-            assert_eq!((out_bf16[0], out_bf16[1], out_bf16[3]), (host_bf16[0], host_bf16[1], host_bf16[3]));
-            assert!((out_bf16[2] & 0x7fff) > 0x7f80, "bf16 NaN corrupted: {:#x}", out_bf16[2]);
+            assert_eq!(
+                (out_bf16[0], out_bf16[1], out_bf16[3]),
+                (host_bf16[0], host_bf16[1], host_bf16[3])
+            );
+            assert!(
+                (out_bf16[2] & 0x7fff) > 0x7f80,
+                "bf16 NaN corrupted: {:#x}",
+                out_bf16[2]
+            );
         }
 
         #[test]
         fn cuda_ipc_all_gather_rejects_oversized_row_without_overflow() {
-            let mut ipc = CudaIpcTransport::open(&world1_cfg(CommTransportKind::CudaIpc), None, 0).unwrap();
+            let mut ipc =
+                CudaIpcTransport::open(&world1_cfg(CommTransportKind::CudaIpc), None, 0).unwrap();
             ipc.world = 2;
             let oversized = ((STAGE_BYTES / 4) + 1) as u32;
             let err = ipc.all_gather(Dtype::F32, 0, 0, oversized as usize * 2, 2, oversized, 0);

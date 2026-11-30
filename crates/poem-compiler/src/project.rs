@@ -112,17 +112,11 @@ fn parse_trunk_layer(name: &str) -> Option<u32> {
     for prefix in ["layers.", "blk.", "blocks.", "layer_", "layer."] {
         let mut search = name;
         while let Some(pos) = search.find(prefix) {
-            let at_boundary = pos == 0
-                || matches!(
-                    search.as_bytes()[pos - 1],
-                    b'.' | b'/' | b'_' | b'-'
-                );
+            let at_boundary =
+                pos == 0 || matches!(search.as_bytes()[pos - 1], b'.' | b'/' | b'_' | b'-');
             let rest = &search[pos + prefix.len()..];
             if at_boundary {
-                let digits: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if !digits.is_empty()
                     && rest[digits.len()..].starts_with(|c: char| !c.is_ascii_alphanumeric())
                     && let Ok(n) = digits.parse::<u32>()
@@ -186,8 +180,7 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
                 Def::Merge(ref arms) => {
                     for &(arm, _) in arms {
                         if let Some(l) = val_layer[arm.0 as usize] {
-                            from_weight_or_op =
-                                Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
+                            from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
                         }
                     }
                 }
@@ -369,7 +362,9 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
     let forbidden = find_cut_forbidden_intervals_with_layers(trace, &node_layers);
     let cut_allowed = |boundary: u32| -> bool {
         // Boundary `b` splits `0..b` from `b..L`; forbidden if `lo < b <= hi`.
-        !forbidden.iter().any(|&(lo, hi)| lo < boundary && boundary <= hi)
+        !forbidden
+            .iter()
+            .any(|&(lo, hi)| lo < boundary && boundary <= hi)
     };
 
     // Build atomic indivisible layer blocks [b_start, b_end).
@@ -504,11 +499,7 @@ pub fn project_all_stages(
                         "explicit stage_cuts[{idx}] = ({lo}, {hi}) is not contiguous from {prev}"
                     ));
                 }
-                if idx > 0
-                    && forbidden
-                        .iter()
-                        .any(|&(flo, fhi)| flo < lo && lo <= fhi)
-                {
+                if idx > 0 && forbidden.iter().any(|&(flo, fhi)| flo < lo && lo <= fhi) {
                     return Err(format!(
                         "explicit cut at layer {lo} splits cache-sharing interval {forbidden:?}"
                     ));
@@ -531,8 +522,8 @@ pub fn project_all_stages(
     let shape = crate::pack::shape(&lowered);
     crate::shard::infer::resolve(&mut lowered, mesh.tp);
     let lowered = crate::tile::tile(crate::pack::pack_as(lowered, &shape));
-    let lowered = crate::shard::shard_with_comm(lowered, mesh.tp, COMM_TP)
-        .map_err(|why| why.to_string())?;
+    let lowered =
+        crate::shard::shard_with_comm(lowered, mesh.tp, COMM_TP).map_err(|why| why.to_string())?;
     let lowered = crate::expert::lower_with_comm(lowered, mesh.ep, mesh.extra_experts, COMM_EP)
         .map_err(|why| why.to_string())?;
 
@@ -562,11 +553,7 @@ pub fn project_all_stages(
             PortKind::HostInput => {
                 // Find all stages reading this guest input.
                 let mut consumers = BTreeSet::new();
-                if let Some(input_idx) = lowered
-                    .inputs
-                    .iter()
-                    .position(|gi| gi.name == port.name)
-                {
+                if let Some(input_idx) = lowered.inputs.iter().position(|gi| gi.name == port.name) {
                     for (node_idx, node) in lowered.nodes.iter().enumerate() {
                         let mut ins = Vec::new();
                         node.op.inputs(&mut ins);
@@ -626,7 +613,10 @@ pub fn project_all_stages(
             mesh.pp,
         )?;
         poem_ir::check(&stage_trace).map_err(|faults| {
-            format!("projected stage {s}/{} trace failed poem_ir::check: {faults:?}", mesh.pp)
+            format!(
+                "projected stage {s}/{} trace failed poem_ir::check: {faults:?}",
+                mesh.pp
+            )
         })?;
         projections.push(RankProjection {
             trace: stage_trace,
@@ -934,13 +924,23 @@ impl<'a> StageBuilder<'a> {
         let ty = decl.ty.clone();
         let def = match &decl.def {
             Def::Input(ri) => Def::Input(match *ri {
-                poem_ir::RuntimeInput::Guest { id, axis, width, dtype } => {
+                poem_ir::RuntimeInput::Guest {
+                    id,
+                    axis,
+                    width,
+                    dtype,
+                } => {
                     let mapped_id = *self.guest_input_map.entry(id).or_insert_with(|| {
                         let next = self.new_inputs.len() as u32;
                         self.new_inputs.push(self.whole.inputs[id as usize].clone());
                         next
                     });
-                    poem_ir::RuntimeInput::Guest { id: mapped_id, axis, width, dtype }
+                    poem_ir::RuntimeInput::Guest {
+                        id: mapped_id,
+                        axis,
+                        width,
+                        dtype,
+                    }
                 }
                 other => other,
             }),
@@ -1179,7 +1179,10 @@ mod tests {
         // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP), Kimi-K3 (AttnRes).
         let cases = [
             ("gemma4-e4b-mini-l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
-            ("qwen38-flash-next-mini-bf16-kv-bf16", MeshPlan::new(2, 2, 2)),
+            (
+                "qwen38-flash-next-mini-bf16-kv-bf16",
+                MeshPlan::new(2, 2, 2),
+            ),
             ("kimik3-mini-bf16-mxfp4-kv-bf16", MeshPlan::new(2, 2, 2)),
         ];
 
@@ -1196,23 +1199,26 @@ mod tests {
             assert_eq!(stages.len(), mesh.pp as usize);
             // Global Facts & decoder_layers must remain 100% invariant across every stage.
             for (s, proj) in stages.iter().enumerate() {
-                assert_eq!(proj.trace.facts, whole.facts, "{dep_name} stage {s} facts drift");
+                assert_eq!(
+                    proj.trace.facts, whole.facts,
+                    "{dep_name} stage {s} facts drift"
+                );
                 assert_eq!(proj.global.decoder_layers, whole.decoder_layers());
                 if s + 1 < mesh.pp as usize {
                     assert!(
-                        proj.trace
-                            .nodes
-                            .iter()
-                            .any(|n| matches!(n.op, Operation::Collective(Collective::Send { .. }))),
+                        proj.trace.nodes.iter().any(|n| matches!(
+                            n.op,
+                            Operation::Collective(Collective::Send { .. })
+                        )),
                         "{dep_name} stage {s} must emit Collective::Send"
                     );
                 }
                 if s > 0 {
                     assert!(
-                        proj.trace
-                            .nodes
-                            .iter()
-                            .any(|n| matches!(n.op, Operation::Collective(Collective::Recv { .. }))),
+                        proj.trace.nodes.iter().any(|n| matches!(
+                            n.op,
+                            Operation::Collective(Collective::Recv { .. })
+                        )),
                         "{dep_name} stage {s} must emit Collective::Recv"
                     );
                 }
@@ -1260,8 +1266,14 @@ mod tests {
             .unwrap();
         let (node_layers, total_layers) = effective_node_layers(&whole);
         let (_, head_w, tail_w) = layer_costs(&whole, &node_layers, total_layers);
-        assert!(head_w > 0, "Stage 0 embedding bytes must be credited to head_w");
-        assert!(tail_w > 0, "Stage P-1 lm_head/norm bytes must be credited to tail_w");
+        assert!(
+            head_w > 0,
+            "Stage 0 embedding bytes must be credited to head_w"
+        );
+        assert!(
+            tail_w > 0,
+            "Stage P-1 lm_head/norm bytes must be credited to tail_w"
+        );
 
         // Directly verify StageBuilder returns Err instead of fabricating Def::Op(u32::MAX)
         // when asked to import a non-struct Def::Op from another stage.

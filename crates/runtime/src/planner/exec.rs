@@ -1406,9 +1406,13 @@ async fn restore(
                 }
                 Err(error) => {
                     if !resumed_kv.is_empty() {
-                        crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-abort", |kv| {
-                            kv.vm_abort_restore(&resumed_kv);
-                        });
+                        crate::store::registry::with_kv_lock(
+                            &stores.kv,
+                            "planner-vm-abort",
+                            |kv| {
+                                kv.vm_abort_restore(&resumed_kv);
+                            },
+                        );
                     }
                     if error.contains("grant mismatch") {
                         planner.requeue_restore(pid);
@@ -1443,7 +1447,11 @@ async fn restore(
             });
         }
         if !rs_working_sets.is_empty() {
-            stores.rs.lock().unwrap().vm_commit_restore(&rs_working_sets);
+            stores
+                .rs
+                .lock()
+                .unwrap()
+                .vm_commit_restore(&rs_working_sets);
         }
         tracing::debug!(
             "vm-restore-done pid={} ms={}",

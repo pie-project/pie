@@ -120,14 +120,20 @@ impl P2pPayload {
     /// Decodes bit-exact bytes produced by [`Self::to_wire_bytes`].
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 9 {
-            return Err(format!("P2P wire payload too short ({} bytes)", bytes.len()));
+            return Err(format!(
+                "P2P wire payload too short ({} bytes)",
+                bytes.len()
+            ));
         }
         let kind = bytes[0];
         let rows = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
         let width = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
         let body = &bytes[9..];
         if !body.len().is_multiple_of(4) {
-            return Err(format!("P2P wire payload misaligned ({} body bytes)", body.len()));
+            return Err(format!(
+                "P2P wire payload misaligned ({} body bytes)",
+                body.len()
+            ));
         }
         match kind {
             0 => {
@@ -295,7 +301,11 @@ impl MeshComm {
     /// - `CommId(1)` = stage-scoped EP `Exchange(ep)` per `(pp_stage, tp_rank)`
     /// - `CommId(100 + s)` = forward PP `P2pPipe` from `(s, t, e)` -> `(s + 1, t, e)`
     #[must_use]
-    pub fn build_grid(pp: usize, tp: usize, ep: usize) -> BTreeMap<(usize, usize, usize), MeshComm> {
+    pub fn build_grid(
+        pp: usize,
+        tp: usize,
+        ep: usize,
+    ) -> BTreeMap<(usize, usize, usize), MeshComm> {
         let mut tp_exchanges: BTreeMap<(usize, usize), Arc<Exchange>> = BTreeMap::new();
         for s in 0..pp {
             for e in 0..ep {
@@ -593,7 +603,10 @@ impl MeshComm {
     /// Looks up a remote collective client if `comm` is bound to cross-process transport.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
-    pub fn remote_collective(&self, comm: CommId) -> Option<(usize, &Arc<Mutex<comm::HostClient>>)> {
+    pub fn remote_collective(
+        &self,
+        comm: CommId,
+    ) -> Option<(usize, &Arc<Mutex<comm::HostClient>>)> {
         match self.endpoints.get(&comm)? {
             CommEndpoint::RemoteCollective { rank, client } => Some((*rank, client)),
             _ => None,

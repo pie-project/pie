@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use fabric::gateway::{
+    Accepted, Priority, Request, WorkerControl, connect_gateway_link, dispatch_codec,
+};
 use futures::StreamExt;
 use ids::{ReqId, SessionId, WorkerId};
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
-use fabric::gateway::{
-    Accepted, Priority, Request, WorkerControl, connect_gateway_link, dispatch_codec,
-};
 
 /// How often the pool tells the gateway what it holds.
 const REPORT_EVERY: Duration = Duration::from_secs(1);
@@ -131,12 +131,7 @@ fn objects(
 }
 
 #[cfg(not(feature = "nixl"))]
-fn objects(
-    _: &str,
-    _: &str,
-    _: &[(String, String)],
-    _: String,
-) -> Result<Arc<dyn crate::Store>> {
+fn objects(_: &str, _: &str, _: &[(String, String)], _: String) -> Result<Arc<dyn crate::Store>> {
     anyhow::bail!("this build keeps no object store: build with the `nixl` feature")
 }
 

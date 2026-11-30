@@ -452,7 +452,8 @@ impl Weights {
                 })
             })
             .collect();
-        let target = StorageTarget::for_backend(BackendKind::Metal, self.partition.0, self.partition.1);
+        let target =
+            StorageTarget::for_backend(BackendKind::Metal, self.partition.0, self.partition.1);
         let overwrite = Overwrite::plan(path, contract, target, &held)?;
         let (store, places) = (&mut self.store, &self.places);
         *torn = true;

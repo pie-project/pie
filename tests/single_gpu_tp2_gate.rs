@@ -26,7 +26,9 @@ use common::{
 #[test]
 fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
     let Some(cuda_zt) = resolve_cuda_zt() else {
-        eprintln!("skipping single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate: missing CUDA .zt");
+        eprintln!(
+            "skipping single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate: missing CUDA .zt"
+        );
         return;
     };
 

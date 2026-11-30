@@ -13,9 +13,9 @@ use fabric::control::{
     BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder,
     ShareGrants,
 };
+use fabric::gateway::Request;
 use ids::{GatewayId, ReqId, WorkerId};
 use tokio::sync::{Notify, mpsc, watch};
-use fabric::gateway::Request;
 
 use crate::admission::{AdmissionDecision, RejectReason};
 use crate::controller::GatewayControl;
@@ -271,8 +271,7 @@ impl Cluster {
             _ => Default::default(),
         };
         // The prompt goes as the blocks its text hashes to.
-        let prompt =
-            client::props::prompt_of(props.iter()).map(client::props::prompt_blocks);
+        let prompt = client::props::prompt_of(props.iter()).map(client::props::prompt_blocks);
         let props = props
             .iter()
             .filter(|(name, _)| name.as_str() != client::props::PROMPT)
@@ -707,8 +706,8 @@ mod tests {
         Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, StateReport,
         WorkerStatus,
     };
-    use ids::{MemberId, SessionId, TenantId};
     use fabric::gateway::Priority;
+    use ids::{MemberId, SessionId, TenantId};
 
     use super::*;
 

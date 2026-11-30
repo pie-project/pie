@@ -524,12 +524,11 @@ impl Session {
             return;
         }
         // The gateway's cluster policy speaks for itself, under its prefix.
-        props.extend(cluster_props.into_iter().map(|(name, value)| {
-            (
-                format!("{}{name}", client::props::CLUSTER_PREFIX),
-                value,
-            )
-        }));
+        props.extend(
+            cluster_props
+                .into_iter()
+                .map(|(name, value)| (format!("{}{name}", client::props::CLUSTER_PREFIX), value)),
+        );
         // A bare `name` runs its latest install, the tenant's own before the
         // system's: how the gateway's fixed routes reach the built-ins.
         let program = match self.launchable(&inferlet).await {
@@ -836,10 +835,7 @@ impl Session {
 
         let uuid_str = process_id.to_string();
 
-        for (i, chunk) in data
-            .chunks(client::message::CHUNK_SIZE_BYTES)
-            .enumerate()
-        {
+        for (i, chunk) in data.chunks(client::message::CHUNK_SIZE_BYTES).enumerate() {
             self.send(ServerMessage::File {
                 process_id: uuid_str.clone(),
                 file_hash: file_hash.clone(),

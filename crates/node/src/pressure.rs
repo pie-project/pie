@@ -240,11 +240,7 @@ pub fn read_pid_rss_bytes(pid: u32) -> u64 {
             (&raw mut info).cast(),
         )
     };
-    if rc == 0 {
-        info.ri_phys_footprint
-    } else {
-        0
-    }
+    if rc == 0 { info.ri_phys_footprint } else { 0 }
 }
 
 #[cfg(windows)]

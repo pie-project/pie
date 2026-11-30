@@ -87,7 +87,13 @@ pub fn embed_tabled(
 /// holds `local` rows of the vocabulary from rank `rank`'s offset): a token
 /// in the band lands its row, any other lands zeros, which the following
 /// all-reduce sums into the whole embedding.
-pub fn embed_vocab_shard(ctx: &Ctx<'_>, ids: Tensor, table: Tensor, rank: u32, y: Tensor) -> Result<(), Error> {
+pub fn embed_vocab_shard(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    table: Tensor,
+    rank: u32,
+    y: Tensor,
+) -> Result<(), Error> {
     const OP: &str = "gather.embed_vocab_shard";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_vocab_shard_bfloat16" });

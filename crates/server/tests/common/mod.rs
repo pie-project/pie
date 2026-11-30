@@ -4,14 +4,25 @@
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
 use std::path::Path;
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
-pub const CUDA_ZT: &str =
-    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
+pub const CUDA_ZT: &str = "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub const PAGE_SIZE: u32 = 16;
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub const DECODE_STEPS: usize = 32;
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub const PROMPT_TOKENS: [u32; 24] = [
     151644, 872, 198, 840, 20772, 1246, 264, 15971, 15897, 36000, 12951, 3941, 14635, 304, 2326,
     2805, 22994, 13, 151645, 198, 151644, 77091, 198, 32313,
@@ -25,7 +36,11 @@ pub fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
         diff_sq += d * d;
         ref_sq += f64::from(x) * f64::from(x);
     }
-    if ref_sq == 0.0 { diff_sq.sqrt() } else { (diff_sq / ref_sq).sqrt() }
+    if ref_sq == 0.0 {
+        diff_sq.sqrt()
+    } else {
+        (diff_sq / ref_sq).sqrt()
+    }
 }
 
 pub fn argmax(logits: &[f32]) -> u32 {
@@ -36,7 +51,10 @@ pub fn argmax(logits: &[f32]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub fn gpu_load_req(
     deployment: &str,
     platform: poem_ir::Platform,
@@ -64,7 +82,9 @@ pub fn gpu_load_req(
             max_clips: None,
         },
         residency: engine::load::Residency {
-            device: engine::load::Allowance { budget: Some(10u64 << 30) },
+            device: engine::load::Allowance {
+                budget: Some(10u64 << 30),
+            },
             device_kv_budget: Some(512 << 20),
             disk_kv_budget: Some(0),
             ..Default::default()
@@ -81,10 +101,15 @@ pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
         ordinal: 0,
         world: engine_cuda::World::default(),
         comm: None,
-        knobs: engine_cuda::Knobs { measuring: engine::rates::Measuring::Skip, ..Default::default() },
+        knobs: engine_cuda::Knobs {
+            measuring: engine::rates::Measuring::Skip,
+            ..Default::default()
+        },
         cache_dir: Some(cache_dir.to_path_buf()),
     };
-    Box::new(engine_cuda::open(boot, runtime::engine::load::contract_for).expect("open engine_cuda"))
+    Box::new(
+        engine_cuda::open(boot, runtime::engine::load::contract_for).expect("open engine_cuda"),
+    )
 }
 
 #[cfg(all(feature = "vulkan", feature = "net"))]
@@ -94,16 +119,25 @@ pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
         toml::Value::String(cache_dir.join("vk-pipelines.bin").display().to_string()),
         toml::Value::String(cache_dir.join("profiles").display().to_string()),
     );
-    Box::new(engine_vulkan::open(boot.as_bytes(), runtime::engine::load::contract_for).expect("open engine_vulkan"))
+    Box::new(
+        engine_vulkan::open(boot.as_bytes(), runtime::engine::load::contract_for)
+            .expect("open engine_vulkan"),
+    )
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub trait TestRunner {
     fn alloc_kv(&mut self, pages: &[u32]);
     fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32>;
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 impl TestRunner for shard::Shard {
     fn alloc_kv(&mut self, pages: &[u32]) {
         self.alloc_pages(engine::wire::PageKind::Kv, pages)
@@ -118,7 +152,10 @@ impl TestRunner for shard::Shard {
     }
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 impl TestRunner for shard::group::ShardGroup {
     fn alloc_kv(&mut self, pages: &[u32]) {
         self.alloc_pages(engine::wire::PageKind::Kv, pages)
@@ -133,7 +170,10 @@ impl TestRunner for shard::group::ShardGroup {
     }
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub fn run_teacher_forced<R: TestRunner + ?Sized>(
     eng: &mut R,
     loaded: &engine::load::Loaded,
@@ -170,7 +210,13 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
                 word,
                 tokens: tokens.to_vec(),
                 positions: (pos..pos + n).collect(),
-                kv: KvDelta { held: pos, folded: pos, write_end: pos + n, readable: pos, set: 0 },
+                kv: KvDelta {
+                    held: pos,
+                    folded: pos,
+                    write_end: pos + n,
+                    readable: pos,
+                    set: 0,
+                },
                 readout: Readout::Last,
                 tables: vec![(kv_shape, pages[..p_len].to_vec())],
                 ..Lane::default()
@@ -178,8 +224,15 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
             ..Step::default()
         };
         let comp = engine::StepComposition::of(&step.lanes);
-        let shape = stated.shapes.fire_shape(&comp).unwrap_or_else(|e| panic!("no rung for {comp}: {e}"));
-        assert!(!stated.eager.contains(&shape.id), "step {comp} matched eager rung {}", shape.id);
+        let shape = stated
+            .shapes
+            .fire_shape(&comp)
+            .unwrap_or_else(|e| panic!("no rung for {comp}: {e}"));
+        assert!(
+            !stated.eager.contains(&shape.id),
+            "step {comp} matched eager rung {}",
+            shape.id
+        );
         step.shape = Some(shape);
         eng.submit_step(step)
     };
@@ -205,14 +258,21 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
     (generated, all_logits)
 }
 
-#[cfg(all(any(feature = "cuda", feature = "rocm", feature = "vulkan"), feature = "net"))]
+#[cfg(all(
+    any(feature = "cuda", feature = "rocm", feature = "vulkan"),
+    feature = "net"
+))]
 pub fn assert_recorded_tallies(group: &shard::group::ShardGroup, label: &str, expected_fires: u64) {
     let per = group.per_shard_live().expect("per_shard_live");
     for (sid, (kind, tallies)) in &per {
         let get = |k: &str| tallies.iter().find(|(n, _)| n == k).map_or(0, |(_, v)| *v);
         eprintln!(
             "{label} shard={sid} ({kind}): unrecorded={} eager={} compiled={} built_in_fire={} fires_folds={}",
-            get("unrecorded"), get("eager"), get("compiled"), get("built_in_fire"), get("fires_folds"),
+            get("unrecorded"),
+            get("eager"),
+            get("compiled"),
+            get("built_in_fire"),
+            get("fires_folds"),
         );
         assert_eq!(get("unrecorded"), 0);
         assert_eq!(get("eager"), 0);

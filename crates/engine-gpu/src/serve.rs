@@ -5631,11 +5631,7 @@ impl<B: Serve> Shell<B> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn collect_host_p2p(
-        &self,
-        p: &Prepared<'_, B>,
-        want_recv: bool,
-    ) -> Result<Vec<HostP2pSlot>> {
+    fn collect_host_p2p(&self, p: &Prepared<'_, B>, want_recv: bool) -> Result<Vec<HostP2pSlot>> {
         let op_name = if want_recv {
             "Collective::Recv"
         } else {
@@ -5685,12 +5681,15 @@ impl<B: Serve> Shell<B> {
                     what: format!("value {} for {op_name} has no arena slot", val_id.0),
                 });
             };
-            let elem_bytes = poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| {
-                Fault::Unbound {
+            let elem_bytes =
+                poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| Fault::Unbound {
                     what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
-                }
-            })? as usize;
-            let transfer_rows = if is_capturing { p.slots.1.rows() } else { live_rows };
+                })? as usize;
+            let transfer_rows = if is_capturing {
+                p.slots.1.rows()
+            } else {
+                live_rows
+            };
             let nbytes = (transfer_rows as usize)
                 .saturating_mul(slot.width as usize)
                 .saturating_mul(elem_bytes);
@@ -5743,12 +5742,10 @@ impl<B: Serve> Shell<B> {
             }
         }
         for s in self.collect_host_p2p(p, true)? {
-            let raw = hc
-                .recv_bytes(s.comm, s.tag)
-                .map_err(|e| Fault::Device {
-                    call: "collective.recv",
-                    why: e.to_string(),
-                })?;
+            let raw = hc.recv_bytes(s.comm, s.tag).map_err(|e| Fault::Device {
+                call: "collective.recv",
+                why: e.to_string(),
+            })?;
             if raw.len() != s.nbytes {
                 return Err(Fault::Device {
                     call: "collective.recv",
@@ -9090,7 +9087,15 @@ impl<B: Serve> Shell<B> {
     fn walk_fill(&self, p: &Prepared<'_, B>) -> Result<Walked<B>> {
         let place = At::new();
         let frame = B::fill_frame(&self.device, p.arm)?;
-        self.walk_into(frame, p, false, false, true, &place, &mut Cursor::new(&place))
+        self.walk_into(
+            frame,
+            p,
+            false,
+            false,
+            true,
+            &place,
+            &mut Cursor::new(&place),
+        )
     }
 
     /// Lays `prepared`'s fill of the armed family whose kernels it runs

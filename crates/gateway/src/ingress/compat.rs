@@ -44,10 +44,10 @@ use axum::{
     routing::{MethodRouter, post},
 };
 use client::{ClientMessage, Props, ServerMessage};
+use fabric::gateway::{Priority, Tokens};
 use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
-use fabric::gateway::{Priority, Tokens};
 
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
@@ -125,10 +125,7 @@ fn props(headers: &HeaderMap, body: &Value) -> Props {
             .iter()
             .find_map(|key| body.get(*key).and_then(Value::as_u64))
     {
-        props.insert(
-            client::props::MAX_TOKENS.to_string(),
-            Value::from(limit),
-        );
+        props.insert(client::props::MAX_TOKENS.to_string(), Value::from(limit));
     }
     props
 }

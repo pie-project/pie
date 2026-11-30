@@ -2560,7 +2560,10 @@ impl Func {
     ) -> Built<Val> {
         let ty = self.ty(x).clone();
         let Ok(dim_idx) = usize::try_from(all_gather_dim) else {
-            return malformed("all_gather", format!("negative all_gather_dim {all_gather_dim}"));
+            return malformed(
+                "all_gather",
+                format!("negative all_gather_dim {all_gather_dim}"),
+            );
         };
         let group_width = replica_groups.first().map_or(1, |g| g.len()) as i64;
         if dim_idx >= ty.dims.len() || group_width <= 0 {
@@ -2581,9 +2584,7 @@ impl Func {
                  channel_handle = #stablehlo.channel_handle<handle = {ch}, type = 1>, \
                  replica_groups = {groups}, use_global_device_ids"
             ),
-            None => format!(
-                "all_gather_dim = {all_gather_dim} : i64, replica_groups = {groups}"
-            ),
+            None => format!("all_gather_dim = {all_gather_dim} : i64, replica_groups = {groups}"),
         };
         Ok(self.op("all_gather", &[x], &attrs, Ty::new(ty.elem, &out_dims)))
     }
@@ -2606,10 +2607,7 @@ impl Func {
             );
         };
         let group_width = replica_groups.first().map_or(1, |g| g.len()) as i64;
-        if dim_idx >= ty.dims.len()
-            || group_width <= 0
-            || ty.dims[dim_idx] % group_width != 0
-        {
+        if dim_idx >= ty.dims.len() || group_width <= 0 || ty.dims[dim_idx] % group_width != 0 {
             return malformed(
                 "reduce_scatter",
                 format!(
@@ -2628,9 +2626,9 @@ impl Func {
                  replica_groups = {groups}, scatter_dimension = {scatter_dimension} : i64, \
                  use_global_device_ids"
             ),
-            None => format!(
-                "replica_groups = {groups}, scatter_dimension = {scatter_dimension} : i64"
-            ),
+            None => {
+                format!("replica_groups = {groups}, scatter_dimension = {scatter_dimension} : i64")
+            }
         };
         let out = self.op_region(
             "reduce_scatter",

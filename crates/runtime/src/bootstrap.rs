@@ -913,13 +913,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 let tracker =
                     std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));
                 let t_ev = std::sync::Arc::clone(&tracker);
-                d.engine_backend.on_evicted(std::sync::Arc::new(move |kind, pages| {
-                    t_ev.on_evicted(kind, pages);
-                }));
+                d.engine_backend
+                    .on_evicted(std::sync::Arc::new(move |kind, pages| {
+                        t_ev.on_evicted(kind, pages);
+                    }));
                 let t_cap = std::sync::Arc::clone(&tracker);
-                d.engine_backend.on_capacity(std::sync::Arc::new(move |update| {
-                    t_cap.on_capacity(update);
-                }));
+                d.engine_backend
+                    .on_capacity(std::sync::Arc::new(move |update| {
+                        t_cap.on_capacity(update);
+                    }));
                 Some(tracker)
             } else {
                 None

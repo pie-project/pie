@@ -95,7 +95,12 @@ impl WorkerControl for ChildWorker {
 
     async fn cancel(self, _: tarpc::context::Context, _: ReqId) {}
     async fn set_executors(self, _: tarpc::context::Context, _: ReqId, _: Vec<WorkerId>) {}
-    async fn set_priority(self, _: tarpc::context::Context, _: ReqId, _: fabric::gateway::Priority) {
+    async fn set_priority(
+        self,
+        _: tarpc::context::Context,
+        _: ReqId,
+        _: fabric::gateway::Priority,
+    ) {
     }
     async fn end_session(self, _: tarpc::context::Context, _: SessionId) {}
     async fn drain(self, _: tarpc::context::Context) {}
@@ -230,7 +235,9 @@ async fn post_generate(addr: SocketAddr, want_model: Option<&str>) -> (u16, Stri
         "POST /v1/generate HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nx-pie-identity: default/gate\r\n{model_hdr}Connection: close\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
     );
-    let mut stream = TcpStream::connect(addr).await.expect("connect gateway http");
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect gateway http");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = String::new();
     stream.read_to_string(&mut buf).await.unwrap();

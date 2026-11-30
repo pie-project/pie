@@ -47,7 +47,8 @@ const PROMPTS: [&str; 3] = [
 const POSITIONS: usize = 33;
 const MIN_ARGMAX_AGREE: usize = 30;
 const DECODE_TOKENS: u32 = 128;
-const METAL_BENIGN_NUDGE: &str = "[kernel]\ndense = [{ use = \"tile\" }]\nsdpa.split_bf16 = false\n";
+const METAL_BENIGN_NUDGE: &str =
+    "[kernel]\ndense = [{ use = \"tile\" }]\nsdpa.split_bf16 = false\n";
 
 fn resolve_metal_zt(env: &str, repo_dir: &str) -> Option<PathBuf> {
     if let Ok(p) = std::env::var(env) {
@@ -252,21 +253,22 @@ fn gate_model(label: &str, zt: &Path) {
     one.stop_graceful(Duration::from_secs(10));
 
     // 1-rank benign perturbation baseline on the same Apple GPU.
-    let baseline = probe_profile_dump(&tmp.path().join("probe-home"), "metal").map(|(device, _)| {
-        let nudged_home = tmp.path().join("one-nudged-home");
-        write_user_profile_override(&nudged_home, "metal", &device, METAL_BENIGN_NUDGE);
-        let nudged_addr = free_loopback_addr();
-        let mut nudged = ProcessGuard::spawn_and_wait(
-            &mut serve_cmd(zt, &nudged_home, nudged_addr),
-            "Server ready",
-            format!("{label} 1-rank nudged pie serve"),
-            Duration::from_secs(600),
-        );
-        let nudged_lp = prompt_logprobs(nudged_addr);
-        nudged.stop_graceful(Duration::from_secs(10));
-        let (stats, _, _, _, _) = compare_prompt_logprobs(label, &reference, &nudged_lp);
-        stats
-    });
+    let baseline =
+        probe_profile_dump(&tmp.path().join("probe-home"), "metal").map(|(device, _)| {
+            let nudged_home = tmp.path().join("one-nudged-home");
+            write_user_profile_override(&nudged_home, "metal", &device, METAL_BENIGN_NUDGE);
+            let nudged_addr = free_loopback_addr();
+            let mut nudged = ProcessGuard::spawn_and_wait(
+                &mut serve_cmd(zt, &nudged_home, nudged_addr),
+                "Server ready",
+                format!("{label} 1-rank nudged pie serve"),
+                Duration::from_secs(600),
+            );
+            let nudged_lp = prompt_logprobs(nudged_addr);
+            nudged.stop_graceful(Duration::from_secs(10));
+            let (stats, _, _, _, _) = compare_prompt_logprobs(label, &reference, &nudged_lp);
+            stats
+        });
 
     // TP=2.
     let (mut serve, mut shard, addr) = spawn_tp2(zt, tmp.path());

@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use engine::wire::Backend;
-use shard::remote::{
-    BackendFactory, RemoteServerConfig, ShardServer, load_auth_token_file,
-};
+use shard::remote::{BackendFactory, RemoteServerConfig, ShardServer, load_auth_token_file};
 
 /// Configuration for running a headless remote shard daemon.
 #[derive(Debug, Clone)]
@@ -117,13 +115,17 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
             #[cfg(feature = "vulkan")]
             "vulkan" => {
                 let cache_dir = crate::disk::engine_cache_dir(&home);
-                let boot_doc =
-                    crate::backend::vulkan_boot_doc(dev_idx(), false, None, &home, &cache_dir, false);
-                let eng = engine_vulkan::open(
-                    boot_doc.as_bytes(),
-                    runtime::engine::load::contract_for,
-                )
-                .map_err(|e| engine::error::Error::Load(e.to_string()))?;
+                let boot_doc = crate::backend::vulkan_boot_doc(
+                    dev_idx(),
+                    false,
+                    None,
+                    &home,
+                    &cache_dir,
+                    false,
+                );
+                let eng =
+                    engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                        .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 Ok(wrap(Box::new(eng)))
             }
             #[cfg(feature = "wgpu")]

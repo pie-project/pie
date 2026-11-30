@@ -15,7 +15,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::ShardEvent;
 use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
-use shard::{ShardCore, Shard};
+use shard::{Shard, ShardCore};
 
 use crate::common_encoder::{Weights, contract_for};
 
@@ -404,15 +404,25 @@ fn run_lora_engine(
 
     let tokens: Vec<u32> = (0..12u32).map(|i| (i * 5 + 3) % VOCAB).collect();
     let positions: Vec<u32> = (0..tokens.len() as u32).collect();
-    let plain_word = trace.facts.word(&poem::Request::new(tokens.len() as u32, false).adapted(false));
-    let adapted_word = trace.facts.word(&poem::Request::new(tokens.len() as u32, false).adapted(true));
+    let plain_word = trace
+        .facts
+        .word(&poem::Request::new(tokens.len() as u32, false).adapted(false));
+    let adapted_word = trace
+        .facts
+        .word(&poem::Request::new(tokens.len() as u32, false).adapted(true));
     let mk_lane = |slot: u32, p: &[u32], adapter: Option<u32>, word: u64| Lane {
         slot,
         word,
         tokens: tokens.clone(),
         positions: positions.clone(),
         tables: vec![(kv_id, p.to_vec())],
-        kv: KvDelta { held: 0, folded: 0, write_end: tokens.len() as u32, readable: 0, set: u64::from(slot) },
+        kv: KvDelta {
+            held: 0,
+            folded: 0,
+            write_end: tokens.len() as u32,
+            readable: 0,
+            set: u64::from(slot),
+        },
         readout: Readout::Last,
         adapter,
         ..Lane::default()
@@ -448,7 +458,10 @@ fn a_lora_adapter_matches_direct_cuda_through_shard_local() {
         .zip(&direct_adapted)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    assert!(max_diff > 1e-3, "LoRA adapter must actually alter logits (max_diff={max_diff})");
+    assert!(
+        max_diff > 1e-3,
+        "LoRA adapter must actually alter logits (max_diff={max_diff})"
+    );
 
     let mut local = Shard::local(Box::new(ShardCore::new(
         try_open_cuda(dir.path()).expect("open cuda for local shard"),
@@ -463,8 +476,24 @@ fn a_lora_adapter_matches_direct_cuda_through_shard_local() {
     drop(loopback);
 
     let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
-    assert_eq!(bits(&local_plain), bits(&direct_plain), "Shard::local plain logits match direct CUDA");
-    assert_eq!(bits(&local_adapted), bits(&direct_adapted), "Shard::local LoRA-adapted logits match direct CUDA bitwise");
-    assert_eq!(bits(&loop_plain), bits(&direct_plain), "Shard::loopback plain logits match direct CUDA");
-    assert_eq!(bits(&loop_adapted), bits(&direct_adapted), "Shard::loopback LoRA-adapted logits match direct CUDA bitwise");
+    assert_eq!(
+        bits(&local_plain),
+        bits(&direct_plain),
+        "Shard::local plain logits match direct CUDA"
+    );
+    assert_eq!(
+        bits(&local_adapted),
+        bits(&direct_adapted),
+        "Shard::local LoRA-adapted logits match direct CUDA bitwise"
+    );
+    assert_eq!(
+        bits(&loop_plain),
+        bits(&direct_plain),
+        "Shard::loopback plain logits match direct CUDA"
+    );
+    assert_eq!(
+        bits(&loop_adapted),
+        bits(&direct_adapted),
+        "Shard::loopback LoRA-adapted logits match direct CUDA bitwise"
+    );
 }

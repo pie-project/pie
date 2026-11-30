@@ -15,16 +15,16 @@ use engine::error::{Error, Result};
 use engine::fire::{FireTicket, FrameId, Lane, Masking, Readout, Step};
 use engine::program::InstanceId;
 use engine::wire::{
-    ApplyAck, ApplyResult, Backend, CohortId, CommId, ControlPlan, FrameAck, FramePacket,
-    MeshDims, PageKind, ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardHandshake,
-    ShardLoadPlan, ShardMutation, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
-    WireError, WireRequest, WireResponse,
+    ApplyAck, ApplyResult, Backend, CohortId, CommId, ControlPlan, FrameAck, FramePacket, MeshDims,
+    PageKind, ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardHandshake, ShardLoadPlan,
+    ShardMutation, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot, WireError,
+    WireRequest, WireResponse,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use shard::remote::{RemoteConnectConfig, RemoteServerConfig, ShardServer};
 use shard::Shard;
+use shard::remote::{RemoteConnectConfig, RemoteServerConfig, ShardServer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
@@ -39,31 +39,50 @@ impl Rng {
         self.0 = x;
         x
     }
-    fn next_u32(&mut self) -> u32 { (self.next_u64() & 0xffff_ffff) as u32 }
-    fn next_usize(&mut self, bound: usize) -> usize { (self.next_u64() as usize) % bound.max(1) }
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() & 0xffff_ffff) as u32
+    }
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound.max(1)
+    }
     fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| (self.next_u64() & 0xff) as u8).collect()
     }
-    fn bytes_up_to(&mut self, max: usize) -> Vec<u8> { let n = self.next_usize(max); self.bytes(n) }
+    fn bytes_up_to(&mut self, max: usize) -> Vec<u8> {
+        let n = self.next_usize(max);
+        self.bytes(n)
+    }
     fn u32_vec(&mut self, len: usize) -> Vec<u32> {
         (0..len).map(|_| self.next_u32()).collect()
     }
-    fn u32_vec_up_to(&mut self, max: usize) -> Vec<u32> { let n = self.next_usize(max); self.u32_vec(n) }
-    fn ascii(&mut self, len: usize) -> String {
-        (0..len).map(|_| (b'a' + (self.next_u64() % 26) as u8) as char).collect()
+    fn u32_vec_up_to(&mut self, max: usize) -> Vec<u32> {
+        let n = self.next_usize(max);
+        self.u32_vec(n)
     }
-    fn ascii_up_to(&mut self, max: usize) -> String { let n = self.next_usize(max); self.ascii(n) }
+    fn ascii(&mut self, len: usize) -> String {
+        (0..len)
+            .map(|_| (b'a' + (self.next_u64() % 26) as u8) as char)
+            .collect()
+    }
+    fn ascii_up_to(&mut self, max: usize) -> String {
+        let n = self.next_usize(max);
+        self.ascii(n)
+    }
 }
 
 struct DummyBackend;
 impl Backend for DummyBackend {
-    fn kind(&self) -> &str { "cpu" }
+    fn kind(&self) -> &str {
+        "cpu"
+    }
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
         plan.handshake.verify(&ShardHandshake::default())?;
         Err(Error::unsupported("cpu", "dummy_open"))
     }
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-        Ok(ApplyAck { results: vec![ApplyResult::Unit; mutations.len()] })
+        Ok(ApplyAck {
+            results: vec![ApplyResult::Unit; mutations.len()],
+        })
     }
     fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
         Ok(FrameAck {
@@ -79,18 +98,34 @@ impl Backend for DummyBackend {
 struct AcceptAnyCert(rustls::crypto::WebPkiSupportedAlgorithms);
 impl ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
-        &self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>],
-        _: &ServerName<'_>, _: &[u8], _: UnixTime,
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         Err(rustls::Error::General("TLS 1.2 disabled".into()))
     }
-    fn verify_tls13_signature(&self, msg: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(msg, cert, dss, &self.0)
     }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> { self.0.supported_schemes() }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
 }
 
 fn tls_connector() -> TlsConnector {
@@ -103,7 +138,11 @@ fn tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
-async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, tag: u8, payload: &[u8]) -> std::io::Result<()> {
+async fn write_raw_frame<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
     let len = (payload.len() + 1) as u32;
     w.write_all(&len.to_le_bytes()).await?;
     w.write_all(&[tag]).await?;
@@ -116,7 +155,9 @@ fn assert_healthy_client(addr: &str, token: &str, cert: [u8; 32]) {
     cfg.expected_cert_sha256 = Some(cert);
     cfg.connect_timeout = Duration::from_secs(5);
     let shard = Shard::connect(addr, cfg).expect("healthy client must still connect after attack");
-    let ack = shard.apply(vec![ShardMutation::EnsureFireTokens(1)]).expect("healthy client apply must succeed");
+    let ack = shard
+        .apply(vec![ShardMutation::EnsureFireTokens(1)])
+        .expect("healthy client apply must succeed");
     assert_eq!(ack.results.len(), 1);
 }
 
@@ -130,8 +171,15 @@ fn wire_types_randomized_serde_roundtrip_property() {
             eta_ir_schema_hash: rng.next_u64(),
             build_abi_stamp: rng.ascii_up_to(24),
         };
-        assert_eq!(rmp_serde::from_slice::<ShardHandshake>(&rmp_serde::to_vec_named(&hs).unwrap()).unwrap(), hs);
-        assert_eq!(rmp_serde::from_slice::<ShardHandshake>(&rmp_serde::to_vec(&hs).unwrap()).unwrap(), hs);
+        assert_eq!(
+            rmp_serde::from_slice::<ShardHandshake>(&rmp_serde::to_vec_named(&hs).unwrap())
+                .unwrap(),
+            hs
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<ShardHandshake>(&rmp_serde::to_vec(&hs).unwrap()).unwrap(),
+            hs
+        );
 
         let coord = ShardCoord {
             dp_rank: rng.next_u32() % 4,
@@ -142,13 +190,21 @@ fn wire_types_randomized_serde_roundtrip_property() {
             tp_rank: rng.next_u32() % 4,
             tp_size: 1 + rng.next_u32() % 4,
         };
-        assert_eq!(rmp_serde::from_slice::<ShardCoord>(&rmp_serde::to_vec(&coord).unwrap()).unwrap(), coord);
+        assert_eq!(
+            rmp_serde::from_slice::<ShardCoord>(&rmp_serde::to_vec(&coord).unwrap()).unwrap(),
+            coord
+        );
 
         let pp = 1 + rng.next_u32() % 4;
         let tp = 1 + rng.next_u32() % 4;
         let plan = ShardGroupPlan {
             replica_id: rng.next_u32(),
-            mesh: MeshDims { dp: 1, ep: 1, pp, tp },
+            mesh: MeshDims {
+                dp: 1,
+                ep: 1,
+                pp,
+                tp,
+            },
             stages: (0..pp)
                 .map(|s| StageAssignment {
                     pp_stage: s,
@@ -163,7 +219,11 @@ fn wire_types_randomized_serde_roundtrip_property() {
             comm: comm::CommConfig::default(),
         };
         assert!(plan.validate().is_ok());
-        assert_eq!(rmp_serde::from_slice::<ShardGroupPlan>(&rmp_serde::to_vec_named(&plan).unwrap()).unwrap(), plan);
+        assert_eq!(
+            rmp_serde::from_slice::<ShardGroupPlan>(&rmp_serde::to_vec_named(&plan).unwrap())
+                .unwrap(),
+            plan
+        );
 
         let n_lanes = 1 + rng.next_usize(4);
         let lanes: Vec<Lane> = (0..n_lanes)
@@ -172,13 +232,23 @@ fn wire_types_randomized_serde_roundtrip_property() {
                 Lane {
                     tokens: rng.u32_vec(rows),
                     positions: (0..rows as u32).collect(),
-                    readout: if rng.next_u32().is_multiple_of(2) { Readout::Last } else { Readout::None },
-                    mask: rng.next_u32().is_multiple_of(3).then(|| Masking::Rows(Vec::new())),
+                    readout: if rng.next_u32().is_multiple_of(2) {
+                        Readout::Last
+                    } else {
+                        Readout::None
+                    },
+                    mask: rng
+                        .next_u32()
+                        .is_multiple_of(3)
+                        .then(|| Masking::Rows(Vec::new())),
                     ..Lane::default()
                 }
             })
             .collect();
-        let step = Step { lanes, ..Step::default() };
+        let step = Step {
+            lanes,
+            ..Step::default()
+        };
         let ctrl = StepControl::from_step(&step, 16);
         let control = if rng.next_u32().is_multiple_of(2) {
             ControlPlan::Inline(ctrl)
@@ -195,11 +265,18 @@ fn wire_types_randomized_serde_roundtrip_property() {
             steps: vec![StepPacket {
                 control,
                 step,
-                inbound_cells: vec![(InstanceId(rng.next_u64()), rng.next_u32() % 4, rng.bytes_up_to(32))],
+                inbound_cells: vec![(
+                    InstanceId(rng.next_u64()),
+                    rng.next_u32() % 4,
+                    rng.bytes_up_to(32),
+                )],
             }],
             barrier: rng.next_u32().is_multiple_of(2),
         };
-        assert_eq!(rmp_serde::from_slice::<FramePacket>(&rmp_serde::to_vec(&pkt).unwrap()).unwrap(), pkt);
+        assert_eq!(
+            rmp_serde::from_slice::<FramePacket>(&rmp_serde::to_vec(&pkt).unwrap()).unwrap(),
+            pkt
+        );
 
         let kind = match rng.next_u32() % 4 {
             0 => PageKind::Kv,
@@ -207,15 +284,38 @@ fn wire_types_randomized_serde_roundtrip_property() {
             2 => PageKind::WindowBuffer,
             _ => PageKind::Record,
         };
-        let mode = if rng.next_u32().is_multiple_of(2) { UnpinMode::Droppable } else { UnpinMode::Preserve };
+        let mode = if rng.next_u32().is_multiple_of(2) {
+            UnpinMode::Droppable
+        } else {
+            UnpinMode::Preserve
+        };
         let muts = vec![
-            ShardMutation::AllocPages { kind, pages: rng.u32_vec_up_to(8) },
-            ShardMutation::ClonePages { kind, pairs: vec![(1, 2)] },
-            ShardMutation::UnpinPages { kind, pages: rng.u32_vec_up_to(8), mode },
-            ShardMutation::PinPages { kind, pages: rng.u32_vec_up_to(8) },
-            ShardMutation::FreePages { kind, pages: rng.u32_vec_up_to(8) },
+            ShardMutation::AllocPages {
+                kind,
+                pages: rng.u32_vec_up_to(8),
+            },
+            ShardMutation::ClonePages {
+                kind,
+                pairs: vec![(1, 2)],
+            },
+            ShardMutation::UnpinPages {
+                kind,
+                pages: rng.u32_vec_up_to(8),
+                mode,
+            },
+            ShardMutation::PinPages {
+                kind,
+                pages: rng.u32_vec_up_to(8),
+            },
+            ShardMutation::FreePages {
+                kind,
+                pages: rng.u32_vec_up_to(8),
+            },
             ShardMutation::EnsureFireTokens(1 + rng.next_u32() % 4096),
-            ShardMutation::UpdateBudget { device_bytes: Some(rng.next_u64()), yield_ratio: 0.75 },
+            ShardMutation::UpdateBudget {
+                device_bytes: Some(rng.next_u64()),
+                yield_ratio: 0.75,
+            },
         ];
         let req = WireRequest::Apply(muts);
         let req_bytes = rmp_serde::to_vec_named(&req).unwrap();
@@ -223,7 +323,10 @@ fn wire_types_randomized_serde_roundtrip_property() {
         assert!(matches!(decoded_req, WireRequest::Apply(v) if v.len() == 7));
 
         let ev = match rng.next_u32() % 4 {
-            0 => ShardEvent::EvictedDroppable { kind, pages: rng.u32_vec_up_to(8) },
+            0 => ShardEvent::EvictedDroppable {
+                kind,
+                pages: rng.u32_vec_up_to(8),
+            },
             1 => ShardEvent::CapacityChanged {
                 target_capacity_pages: rng.next_u32(),
                 pinned_pages: rng.next_u32(),
@@ -233,22 +336,41 @@ fn wire_types_randomized_serde_roundtrip_property() {
             },
             2 => ShardEvent::Fault(rng.ascii_up_to(40)),
             _ => ShardEvent::StepSettled {
-                done: engine::StepDone { frame: FrameId(rng.next_u64()), step: rng.next_u32() },
+                done: engine::StepDone {
+                    frame: FrameId(rng.next_u64()),
+                    step: rng.next_u32(),
+                },
                 outcome: engine::StepOutcome::committed(),
                 outbound_cells: vec![(InstanceId(rng.next_u64()), 0, rng.bytes_up_to(16))],
                 outbound_drained: rng.next_u32().is_multiple_of(2),
             },
         };
-        assert_eq!(rmp_serde::from_slice::<ShardEvent>(&rmp_serde::to_vec(&ev).unwrap()).unwrap(), ev);
+        assert_eq!(
+            rmp_serde::from_slice::<ShardEvent>(&rmp_serde::to_vec(&ev).unwrap()).unwrap(),
+            ev
+        );
 
         let werr = match rng.next_u32() % 5 {
             0 => WireError::Invalid(rng.ascii(20)),
-            1 => WireError::Exhausted { resource: "device memory".into(), wanted: rng.next_u64(), available: rng.next_u64() },
+            1 => WireError::Exhausted {
+                resource: "device memory".into(),
+                wanted: rng.next_u64(),
+                available: rng.next_u64(),
+            },
             2 => WireError::Disconnected(rng.ascii(16)),
-            3 => WireError::Unsupported { verb: "copy_kv".into(), engine: "cuda".into() },
-            _ => WireError::Placement { chunks: rng.u32_vec(4), reason: rng.ascii(12) },
+            3 => WireError::Unsupported {
+                verb: "copy_kv".into(),
+                engine: "cuda".into(),
+            },
+            _ => WireError::Placement {
+                chunks: rng.u32_vec(4),
+                reason: rng.ascii(12),
+            },
         };
-        assert_eq!(rmp_serde::from_slice::<WireError>(&rmp_serde::to_vec_named(&werr).unwrap()).unwrap(), werr);
+        assert_eq!(
+            rmp_serde::from_slice::<WireError>(&rmp_serde::to_vec_named(&werr).unwrap()).unwrap(),
+            werr
+        );
         let _ = CohortId(rng.next_u32());
     }
 }
@@ -257,11 +379,19 @@ fn wire_types_randomized_serde_roundtrip_property() {
 fn wire_decoders_reject_truncated_bitflipped_and_random_garbage_without_panic() {
     let mut rng = Rng(0xdead_beef_9876_5432);
     let seed_hs = rmp_serde::to_vec_named(&ShardHandshake::default()).unwrap();
-    let seed_ev = rmp_serde::to_vec(&ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages: vec![1, 2, 3, 4] }).unwrap();
+    let seed_ev = rmp_serde::to_vec(&ShardEvent::EvictedDroppable {
+        kind: PageKind::Kv,
+        pages: vec![1, 2, 3, 4],
+    })
+    .unwrap();
     let seed_req = rmp_serde::to_vec_named(&WireRequest::Apply(vec![
-        ShardMutation::AllocPages { kind: PageKind::Kv, pages: vec![7, 8, 9] },
+        ShardMutation::AllocPages {
+            kind: PageKind::Kv,
+            pages: vec![7, 8, 9],
+        },
         ShardMutation::EnsureFireTokens(1),
-    ])).unwrap();
+    ]))
+    .unwrap();
     let seed_pkt = rmp_serde::to_vec(&FramePacket {
         frame_id: FrameId(42),
         wave_slot: WaveSlot(1),
@@ -271,7 +401,8 @@ fn wire_decoders_reject_truncated_bitflipped_and_random_garbage_without_panic() 
             inbound_cells: vec![(InstanceId(9), 1, vec![1, 2, 3, 4])],
         }],
         barrier: false,
-    }).unwrap();
+    })
+    .unwrap();
 
     // Every strict truncation of valid payloads must never panic (and must error on incomplete frames).
     for seed in [&seed_hs, &seed_ev, &seed_req, &seed_pkt] {
@@ -343,7 +474,11 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
     let cert = server.cert_sha256();
 
     // 1. Plaintext non-TLS garbage (HTTP, zeros, random) -> rejected cleanly.
-    for junk in [b"GET / HTTP/1.1\r\n\r\n".as_slice(), &[0u8; 64], &[0xffu8; 128]] {
+    for junk in [
+        b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+        &[0u8; 64],
+        &[0xffu8; 128],
+    ] {
         if let Ok(mut s) = StdTcpStream::connect(addr) {
             let _ = s.write_all(junk);
             let _ = s.shutdown(std::net::Shutdown::Write);
@@ -370,7 +505,10 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
 
     // 3. Adversarial TLS frames: zero-len, > MAX_HANDSHAKE_BYTES (unauth OOM attempt),
     //    truncated hello, garbage hello, and post-auth handshake replay + unknown tag.
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
         let conn = tls_connector();
         let sn = ServerName::try_from("pie-shard.local").unwrap();
@@ -382,7 +520,10 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
             let _ = tls.write_all(&0u32.to_le_bytes()).await;
             let _ = tls.flush().await;
             let mut buf = [0u8; 16];
-            let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await.unwrap().unwrap_or(0);
+            let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap_or(0);
             assert_eq!(n, 0, "server must close on zero-length handshake frame");
         }
 
@@ -393,8 +534,13 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
             let _ = tls.write_all(&bad_len.to_le_bytes()).await;
             let _ = tls.flush().await;
             let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await.unwrap();
-            assert!(matches!(res, Ok(0) | Err(_)), "server must reject oversized unauth handshake frame {bad_len}");
+            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "server must reject oversized unauth handshake frame {bad_len}"
+            );
         }
 
         // 3c. Truncated handshake frame (claims 100 bytes, sends 10, closes).
@@ -409,13 +555,17 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
         // 3d. Authenticated session followed by handshake replay (tag 0x00) -> disconnected.
         {
             #[derive(serde::Serialize)]
-            struct ReplayHello<'a> { handshake: ShardHandshake, auth_token: &'a str }
+            struct ReplayHello<'a> {
+                handshake: ShardHandshake,
+                auth_token: &'a str,
+            }
             let tcp = TcpStream::connect(addr).await.unwrap();
             let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
             let hello = rmp_serde::to_vec_named(&ReplayHello {
                 handshake: ShardHandshake::default(),
                 auth_token: token,
-            }).unwrap();
+            })
+            .unwrap();
             write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
             let mut hdr = [0u8; 4];
             tls.read_exact(&mut hdr).await.unwrap();
@@ -425,37 +575,56 @@ fn shard_server_rejects_malformed_oversized_wrong_handshake_and_replay() {
             // Now replay ClientHello (tag 0x00) on the established session!
             write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
             let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await.unwrap();
-            assert!(matches!(res, Ok(0) | Err(_)), "replayed ClientHello after auth must close session");
+            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "replayed ClientHello after auth must close session"
+            );
         }
 
         // 3e. Authenticated session sending malformed TAG_SYNC_REQ & TAG_ASYNC_FIRE payloads.
         {
             #[derive(serde::Serialize)]
-            struct ReplayHello<'a> { handshake: ShardHandshake, auth_token: &'a str }
+            struct ReplayHello<'a> {
+                handshake: ShardHandshake,
+                auth_token: &'a str,
+            }
             let tcp = TcpStream::connect(addr).await.unwrap();
             let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
             let hello = rmp_serde::to_vec_named(&ReplayHello {
                 handshake: ShardHandshake::default(),
                 auth_token: token,
-            }).unwrap();
+            })
+            .unwrap();
             write_raw_frame(&mut tls, 0x00, &hello).await.unwrap();
             let mut hdr = [0u8; 4];
             tls.read_exact(&mut hdr).await.unwrap();
             let mut resp = vec![0u8; u32::from_le_bytes(hdr) as usize];
             tls.read_exact(&mut resp).await.unwrap();
             // Send corrupt msgpack on TAG_SYNC_REQ (0x01) -> structured error response, no panic.
-            write_raw_frame(&mut tls, 0x01, &[0xde, 0xad, 0xbe, 0xef]).await.unwrap();
+            write_raw_frame(&mut tls, 0x01, &[0xde, 0xad, 0xbe, 0xef])
+                .await
+                .unwrap();
             tls.read_exact(&mut hdr).await.unwrap();
             let mut err_resp = vec![0u8; u32::from_le_bytes(hdr) as usize];
             tls.read_exact(&mut err_resp).await.unwrap();
-            assert_eq!(err_resp[0], 0x81, "corrupt sync req must still yield TAG_SYNC_RESP");
+            assert_eq!(
+                err_resp[0], 0x81,
+                "corrupt sync req must still yield TAG_SYNC_RESP"
+            );
             // Then send oversized frame length (300 MiB) -> server disconnects cleanly.
             let _ = tls.write_all(&(300u32 * 1024 * 1024).to_le_bytes()).await;
             let _ = tls.flush().await;
             let mut buf = [0u8; 16];
-            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await.unwrap();
-            assert!(matches!(res, Ok(0) | Err(_)), "oversized post-auth frame must close session");
+            let res = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf))
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "oversized post-auth frame must close session"
+            );
         }
     });
 
@@ -499,8 +668,15 @@ fn shard_server_slowloris_has_bounded_resources_and_recovers() {
             closed += 1;
         }
     }
-    assert_eq!(closed, stalled.len(), "all slowloris connections must be dropped within handshake_timeout");
-    assert!(t0.elapsed() < Duration::from_secs(5), "slowloris cleanup must be bounded");
+    assert_eq!(
+        closed,
+        stalled.len(),
+        "all slowloris connections must be dropped within handshake_timeout"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "slowloris cleanup must be bounded"
+    );
     drop(stalled);
 
     // Server must immediately serve healthy authenticated clients afterward.
@@ -518,9 +694,14 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(async {
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_task = tokio::spawn(transport::tcp::serve(listener, Arc::new(EmptySource)));
 
@@ -561,13 +742,24 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
             let _ = s.write_all(payload).await;
             let _ = s.shutdown().await;
             let mut buf = [0u8; 32];
-            let res = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.unwrap();
-            assert!(matches!(res, Ok(0) | Err(_)), "malformed/oversized bulk frame must close connection");
+            let res = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .unwrap();
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "malformed/oversized bulk frame must close connection"
+            );
         }
 
         // Healthy PIEB request still returns structured refusal ("not found").
-        let err = transport::tcp::fetch_stream(&addr.to_string(), &[[0xAA; 32]], 0).await.err().unwrap();
-        assert!(err.contains("not found"), "expected healthy refusal after attack, got: {err}");
+        let err = transport::tcp::fetch_stream(&addr.to_string(), &[[0xAA; 32]], 0)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("not found"),
+            "expected healthy refusal after attack, got: {err}"
+        );
         srv_task.abort();
     });
 
@@ -598,7 +790,10 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
         let _ = s.write_all(msg);
         let mut status = [0u8; 1];
         assert!(s.read_exact(&mut status).is_ok());
-        assert_eq!(status[0], 0, "expected STATUS_ERR for adversarial PIEZ frame");
+        assert_eq!(
+            status[0], 0,
+            "expected STATUS_ERR for adversarial PIEZ frame"
+        );
     }
 
     // Slowloris saturation (> MAX_ACTIVE_CLIENTS = 32): excess client gets immediate STATUS_ERR.
@@ -610,10 +805,17 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
     }
     std::thread::sleep(Duration::from_millis(100));
     let mut extra = StdTcpStream::connect(saddr).unwrap();
-    extra.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut status = [0u8; 1];
-    extra.read_exact(&mut status).expect("excess client beyond cap must receive immediate rejection");
-    assert_eq!(status[0], 0, "expected STATUS_ERR when concurrent client cap is reached");
+    extra
+        .read_exact(&mut status)
+        .expect("excess client beyond cap must receive immediate rejection");
+    assert_eq!(
+        status[0], 0,
+        "expected STATUS_ERR when concurrent client cap is reached"
+    );
     drop(extra);
     drop(holders);
     drop(srv);

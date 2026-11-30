@@ -3,9 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use client::{
-    GrammarSource, HandleErrorCode, HandleKind, HandleName, HandleOp, Handles, Props,
-};
+use client::{GrammarSource, HandleErrorCode, HandleKind, HandleName, HandleOp, Handles, Props};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

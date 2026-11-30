@@ -74,7 +74,10 @@ mod imp {
     fn page_size() -> usize {
         // SAFETY: POSIX `sysconf(_SC_PAGESIZE)` has no preconditions.
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(ps).ok().filter(|&v| v >= 4096).unwrap_or(16384)
+        usize::try_from(ps)
+            .ok()
+            .filter(|&v| v >= 4096)
+            .unwrap_or(16384)
     }
 
     fn round_up(val: u64, align: u64) -> u64 {
@@ -118,16 +121,22 @@ mod imp {
                 "ShmHeader exceeds OS page size"
             );
             let header_bytes = ps;
-            let slot_stride = round_up(slab_bytes.unwrap_or(DEFAULT_SLAB_BYTES).max(ps as u64), ps as u64);
+            let slot_stride = round_up(
+                slab_bytes.unwrap_or(DEFAULT_SLAB_BYTES).max(ps as u64),
+                ps as u64,
+            );
             let data_bytes = slot_stride * (u64::from(world) + 1);
-            let total_len = header_bytes + usize::try_from(data_bytes).map_err(|_| Fault::Device {
-                call: "MetalShmGroup::open",
-                why: "SHM size overflows usize".into(),
-            })?;
+            let total_len = header_bytes
+                + usize::try_from(data_bytes).map_err(|_| Fault::Device {
+                    call: "MetalShmGroup::open",
+                    why: "SHM size overflows usize".into(),
+                })?;
 
             let fd = if rank == 0 {
                 // SAFETY: unlink stale segment if left by a crashed process.
-                unsafe { libc::shm_unlink(c_name.as_ptr()); }
+                unsafe {
+                    libc::shm_unlink(c_name.as_ptr());
+                }
                 // SAFETY: create new 0600 POSIX SHM segment.
                 let fd = unsafe {
                     libc::shm_open(
@@ -146,7 +155,9 @@ mod imp {
                 if unsafe { libc::ftruncate(fd, total_len as libc::off_t) } != 0 {
                     let err = std::io::Error::last_os_error();
                     // SAFETY: close fd on error.
-                    unsafe { libc::close(fd); }
+                    unsafe {
+                        libc::close(fd);
+                    }
                     return Err(Fault::Device {
                         call: "ftruncate(MetalShm)",
                         why: err.to_string(),
@@ -169,7 +180,9 @@ mod imp {
                             break fd;
                         }
                         // SAFETY: close fd before retrying.
-                        unsafe { libc::close(fd); }
+                        unsafe {
+                            libc::close(fd);
+                        }
                     }
                     if Instant::now() >= deadline {
                         return Err(Fault::Device {
@@ -193,7 +206,9 @@ mod imp {
                 )
             };
             // SAFETY: fd is no longer needed once mapped.
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             if raw == libc::MAP_FAILED || raw.is_null() {
                 return Err(Fault::Device {
                     call: "mmap(MetalShm)",
@@ -206,7 +221,9 @@ mod imp {
             let hdr = unsafe { &*mmap_ptr.as_ptr().cast::<ShmHeader>() };
             if rank == 0 {
                 // SAFETY: rank 0 owns initialization before publishing `MAGIC`.
-                unsafe { std::ptr::write_bytes(mmap_ptr.as_ptr(), 0, header_bytes); }
+                unsafe {
+                    std::ptr::write_bytes(mmap_ptr.as_ptr(), 0, header_bytes);
+                }
                 hdr.world.store(world, Ordering::Relaxed);
                 hdr.ready.store(1, Ordering::Relaxed);
                 hdr.magic.store(MAGIC, Ordering::Release);
@@ -215,7 +232,9 @@ mod imp {
                 while hdr.magic.load(Ordering::Acquire) != MAGIC {
                     if Instant::now() >= deadline {
                         // SAFETY: clean up mapping on timeout.
-                        unsafe { libc::munmap(mmap_ptr.as_ptr().cast(), total_len); }
+                        unsafe {
+                            libc::munmap(mmap_ptr.as_ptr().cast(), total_len);
+                        }
                         return Err(Fault::Device {
                             call: "MetalShmGroup::open",
                             why: "timed out waiting for SHM header magic".into(),
@@ -231,7 +250,9 @@ mod imp {
             while hdr.ready.load(Ordering::Acquire) < world {
                 if Instant::now() >= deadline {
                     // SAFETY: clean up mapping on timeout.
-                    unsafe { libc::munmap(mmap_ptr.as_ptr().cast(), total_len); }
+                    unsafe {
+                        libc::munmap(mmap_ptr.as_ptr().cast(), total_len);
+                    }
                     return Err(Fault::Device {
                         call: "MetalShmGroup::open",
                         why: format!("timed out waiting for all {world} Metal SHM ranks"),
@@ -305,7 +326,10 @@ mod imp {
             if peer >= self.world || peer == self.rank {
                 return Err(Fault::Device {
                     call: "MetalShm::send_d2d",
-                    why: format!("invalid peer {peer} for rank {} world {}", self.rank, self.world),
+                    why: format!(
+                        "invalid peer {peer} for rank {} world {}",
+                        self.rank, self.world
+                    ),
                 });
             }
             if bytes > self.slot_stride {
@@ -355,7 +379,10 @@ mod imp {
             if peer >= self.world || peer == self.rank {
                 return Err(Fault::Device {
                     call: "MetalShm::recv_d2d",
-                    why: format!("invalid peer {peer} for rank {} world {}", self.rank, self.world),
+                    why: format!(
+                        "invalid peer {peer} for rank {} world {}",
+                        self.rank, self.world
+                    ),
                 });
             }
             let idx = (peer as usize) * MAX_RANKS + (self.rank as usize);

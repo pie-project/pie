@@ -101,9 +101,17 @@ struct HipApi {
     hipMalloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     hipFree: unsafe extern "C" fn(*mut c_void) -> c_int,
     hipMemset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> c_int,
-    hipMemcpyAsync: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int,
+    hipMemcpyAsync:
+        unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int,
     hipMemcpy2DAsync: unsafe extern "C" fn(
-        *mut c_void, usize, *const c_void, usize, usize, usize, c_int, *mut c_void,
+        *mut c_void,
+        usize,
+        *const c_void,
+        usize,
+        usize,
+        usize,
+        c_int,
+        *mut c_void,
     ) -> c_int,
     hipIpcGetMemHandle: unsafe extern "C" fn(*mut HipIpcMemHandle, *mut c_void) -> c_int,
     hipIpcOpenMemHandle: unsafe extern "C" fn(*mut *mut c_void, HipIpcMemHandle, c_uint) -> c_int,
@@ -112,13 +120,20 @@ struct HipApi {
     hipStreamWaitValue32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_uint, u32) -> c_int,
     hipModuleLoadData: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
     hipModuleUnload: unsafe extern "C" fn(*mut c_void) -> c_int,
-    hipModuleGetFunction: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
+    hipModuleGetFunction:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
     hipModuleLaunchKernel: unsafe extern "C" fn(
         *mut c_void,
-        c_uint, c_uint, c_uint,
-        c_uint, c_uint, c_uint,
-        c_uint, *mut c_void,
-        *mut *mut c_void, *mut *mut c_void,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
     ) -> c_int,
 }
 
@@ -142,15 +157,22 @@ fn hip() -> CommResult<&'static HipApi> {
                 hipMemset: sym(&lib, b"hipMemset\0").map_err(|e| e.to_string())?,
                 hipMemcpyAsync: sym(&lib, b"hipMemcpyAsync\0").map_err(|e| e.to_string())?,
                 hipMemcpy2DAsync: sym(&lib, b"hipMemcpy2DAsync\0").map_err(|e| e.to_string())?,
-                hipIpcGetMemHandle: sym(&lib, b"hipIpcGetMemHandle\0").map_err(|e| e.to_string())?,
-                hipIpcOpenMemHandle: sym(&lib, b"hipIpcOpenMemHandle\0").map_err(|e| e.to_string())?,
-                hipIpcCloseMemHandle: sym(&lib, b"hipIpcCloseMemHandle\0").map_err(|e| e.to_string())?,
-                hipStreamWriteValue32: sym(&lib, b"hipStreamWriteValue32\0").map_err(|e| e.to_string())?,
-                hipStreamWaitValue32: sym(&lib, b"hipStreamWaitValue32\0").map_err(|e| e.to_string())?,
+                hipIpcGetMemHandle: sym(&lib, b"hipIpcGetMemHandle\0")
+                    .map_err(|e| e.to_string())?,
+                hipIpcOpenMemHandle: sym(&lib, b"hipIpcOpenMemHandle\0")
+                    .map_err(|e| e.to_string())?,
+                hipIpcCloseMemHandle: sym(&lib, b"hipIpcCloseMemHandle\0")
+                    .map_err(|e| e.to_string())?,
+                hipStreamWriteValue32: sym(&lib, b"hipStreamWriteValue32\0")
+                    .map_err(|e| e.to_string())?,
+                hipStreamWaitValue32: sym(&lib, b"hipStreamWaitValue32\0")
+                    .map_err(|e| e.to_string())?,
                 hipModuleLoadData: sym(&lib, b"hipModuleLoadData\0").map_err(|e| e.to_string())?,
                 hipModuleUnload: sym(&lib, b"hipModuleUnload\0").map_err(|e| e.to_string())?,
-                hipModuleGetFunction: sym(&lib, b"hipModuleGetFunction\0").map_err(|e| e.to_string())?,
-                hipModuleLaunchKernel: sym(&lib, b"hipModuleLaunchKernel\0").map_err(|e| e.to_string())?,
+                hipModuleGetFunction: sym(&lib, b"hipModuleGetFunction\0")
+                    .map_err(|e| e.to_string())?,
+                hipModuleLaunchKernel: sym(&lib, b"hipModuleLaunchKernel\0")
+                    .map_err(|e| e.to_string())?,
                 _lib: lib,
             })
         }
@@ -163,7 +185,12 @@ fn hip() -> CommResult<&'static HipApi> {
 struct HiprtcApi {
     _lib: Library,
     hiprtcCreateProgram: unsafe extern "C" fn(
-        *mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char,
+        *mut *mut c_void,
+        *const c_char,
+        *const c_char,
+        c_int,
+        *const *const c_char,
+        *const *const c_char,
     ) -> c_int,
     hiprtcCompileProgram: unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int,
     hiprtcGetCodeSize: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
@@ -184,11 +211,14 @@ fn hiprtc() -> CommResult<&'static HiprtcApi> {
         // SAFETY: symbols match HIPRTC C ABI (`hip/hiprtc.h`).
         unsafe {
             Ok(HiprtcApi {
-                hiprtcCreateProgram: sym(&lib, b"hiprtcCreateProgram\0").map_err(|e| e.to_string())?,
-                hiprtcCompileProgram: sym(&lib, b"hiprtcCompileProgram\0").map_err(|e| e.to_string())?,
+                hiprtcCreateProgram: sym(&lib, b"hiprtcCreateProgram\0")
+                    .map_err(|e| e.to_string())?,
+                hiprtcCompileProgram: sym(&lib, b"hiprtcCompileProgram\0")
+                    .map_err(|e| e.to_string())?,
                 hiprtcGetCodeSize: sym(&lib, b"hiprtcGetCodeSize\0").map_err(|e| e.to_string())?,
                 hiprtcGetCode: sym(&lib, b"hiprtcGetCode\0").map_err(|e| e.to_string())?,
-                hiprtcDestroyProgram: sym(&lib, b"hiprtcDestroyProgram\0").map_err(|e| e.to_string())?,
+                hiprtcDestroyProgram: sym(&lib, b"hiprtcDestroyProgram\0")
+                    .map_err(|e| e.to_string())?,
                 _lib: lib,
             })
         }
@@ -205,12 +235,45 @@ struct RcclApi {
     ncclCommDestroy: unsafe extern "C" fn(*mut c_void) -> c_int,
     ncclGroupStart: unsafe extern "C" fn() -> c_int,
     ncclGroupEnd: unsafe extern "C" fn() -> c_int,
-    ncclAllReduce: unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
-    ncclAllGather: unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, *mut c_void, *mut c_void) -> c_int,
-    ncclReduceScatter: unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
-    ncclBroadcast: unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
-    ncclSend: unsafe extern "C" fn(*const c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
-    ncclRecv: unsafe extern "C" fn(*mut c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
+    ncclAllReduce: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        c_int,
+        c_int,
+        *mut c_void,
+        *mut c_void,
+    ) -> c_int,
+    ncclAllGather: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        c_int,
+        *mut c_void,
+        *mut c_void,
+    ) -> c_int,
+    ncclReduceScatter: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        c_int,
+        c_int,
+        *mut c_void,
+        *mut c_void,
+    ) -> c_int,
+    ncclBroadcast: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        c_int,
+        c_int,
+        *mut c_void,
+        *mut c_void,
+    ) -> c_int,
+    ncclSend:
+        unsafe extern "C" fn(*const c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
+    ncclRecv:
+        unsafe extern "C" fn(*mut c_void, usize, c_int, c_int, *mut c_void, *mut c_void) -> c_int,
 }
 
 // SAFETY: loaded dynamic function pointers are immutable process-wide.
@@ -248,7 +311,9 @@ fn hip_ok(call: &'static str, code: c_int) -> CommResult<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(CommError::Transport(format!("{call} failed with hipError {code}")))
+        Err(CommError::Transport(format!(
+            "{call} failed with hipError {code}"
+        )))
     }
 }
 
@@ -256,7 +321,9 @@ fn rccl_ok(call: &'static str, code: c_int) -> CommResult<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(CommError::Transport(format!("{call} failed with rcclResult {code}")))
+        Err(CommError::Transport(format!(
+            "{call} failed with rcclResult {code}"
+        )))
     }
 }
 
@@ -274,7 +341,9 @@ impl HipDeviceGuard {
     }
 
     fn push_best_effort(ordinal: i32) -> Self {
-        let Ok(api) = hip() else { return Self(None); };
+        let Ok(api) = hip() else {
+            return Self(None);
+        };
         let mut prev: c_int = -1;
         // SAFETY: best-effort save/restore inside `Drop`.
         let saved = unsafe {
@@ -292,7 +361,9 @@ impl Drop for HipDeviceGuard {
             && let Ok(api) = hip()
         {
             // SAFETY: restoring previous thread-local HIP device.
-            unsafe { let _ = (api.hipSetDevice)(prev); }
+            unsafe {
+                let _ = (api.hipSetDevice)(prev);
+            }
         }
     }
 }
@@ -309,8 +380,15 @@ pub(super) fn rccl_group_end() -> CommResult<()> {
     rccl_ok("ncclGroupEnd", unsafe { (api.ncclGroupEnd)() })
 }
 
-pub(super) fn memcpy_d2d_async(dst: DevicePtr, src: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-    if bytes == 0 { return Ok(()); }
+pub(super) fn memcpy_d2d_async(
+    dst: DevicePtr,
+    src: DevicePtr,
+    bytes: usize,
+    stream: StreamHandle,
+) -> CommResult<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
     let api = hip()?;
     // SAFETY: caller provides live HIP device addresses valid for `bytes` on `stream`.
     hip_ok("hipMemcpyAsync(D2D)", unsafe {
@@ -325,17 +403,27 @@ pub(super) fn memcpy_d2d_async(dst: DevicePtr, src: DevicePtr, bytes: usize, str
 }
 
 fn memcpy_2d_d2d_async(
-    dst: DevicePtr, dpitch: usize, src: DevicePtr, spitch: usize,
-    width_bytes: usize, height: usize, stream: StreamHandle,
+    dst: DevicePtr,
+    dpitch: usize,
+    src: DevicePtr,
+    spitch: usize,
+    width_bytes: usize,
+    height: usize,
+    stream: StreamHandle,
 ) -> CommResult<()> {
-    if width_bytes == 0 || height == 0 { return Ok(()); }
+    if width_bytes == 0 || height == 0 {
+        return Ok(());
+    }
     let api = hip()?;
     // SAFETY: caller provides valid 2D HIP device spans and stream.
     hip_ok("hipMemcpy2DAsync(D2D)", unsafe {
         (api.hipMemcpy2DAsync)(
-            dst as usize as *mut c_void, dpitch,
-            src as usize as *const c_void, spitch,
-            width_bytes, height,
+            dst as usize as *mut c_void,
+            dpitch,
+            src as usize as *const c_void,
+            spitch,
+            width_bytes,
+            height,
             HIP_MEMCPY_D2D,
             stream as usize as *mut c_void,
         )
@@ -371,13 +459,19 @@ fn stream_wait_u32_eq(stream: StreamHandle, addr: u64, val: u32) -> CommResult<(
 
 fn connect_bootstrap(ch: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<HostClient> {
     let peer = ch.peers.first().ok_or_else(|| {
-        CommError::InvalidConfig(format!("ROCm GPU channel {:?} has no bootstrap coordinator endpoint", ch.id))
+        CommError::InvalidConfig(format!(
+            "ROCm GPU channel {:?} has no bootstrap coordinator endpoint",
+            ch.id
+        ))
     })?;
     let addr = parse_transport_addr(CommTransportKind::Tcp, &peer.address)?;
     let mut hs = CommHandshake::new(ch.id, ch.local_rank, ch.world_size);
     if let CommAuth::SharedSecret { token_id } = &ch.auth {
         let secret = auth_token.ok_or_else(|| {
-            CommError::Auth(format!("ROCm GPU channel {:?} requires shared secret `{token_id}`", ch.id))
+            CommError::Auth(format!(
+                "ROCm GPU channel {:?} requires shared secret `{token_id}`",
+                ch.id
+            ))
         })?;
         hs.credential = Some(secret.to_string());
     }
@@ -389,7 +483,9 @@ fn dtype_bytes(dtype: Dtype) -> CommResult<usize> {
         Dtype::F32 | Dtype::I32 | Dtype::U32 => Ok(4),
         Dtype::Bf16 | Dtype::F16 | Dtype::I16 | Dtype::U16 => Ok(2),
         Dtype::U8 | Dtype::I8 | Dtype::E4m3 | Dtype::E5m2 | Dtype::E8m0 => Ok(1),
-        other => Err(CommError::Unsupported(format!("unsupported ROCm GPU collective dtype {other:?}"))),
+        other => Err(CommError::Unsupported(format!(
+            "unsupported ROCm GPU collective dtype {other:?}"
+        ))),
     }
 }
 
@@ -501,13 +597,19 @@ fn compile_hip_reduce_code_object() -> CommResult<Vec<u8>> {
     let compile_res = unsafe { (rtc.hiprtcCompileProgram)(prog, 0, core::ptr::null()) };
     if compile_res != 0 {
         // SAFETY: releasing failed HIPRTC program handle.
-        unsafe { let _ = (rtc.hiprtcDestroyProgram)(&raw mut prog); }
-        return Err(CommError::Transport(format!("hiprtcCompileProgram failed ({compile_res})")));
+        unsafe {
+            let _ = (rtc.hiprtcDestroyProgram)(&raw mut prog);
+        }
+        return Err(CommError::Transport(format!(
+            "hiprtcCompileProgram failed ({compile_res})"
+        )));
     }
     let mut size: usize = 0;
     let res = (|| -> CommResult<Vec<u8>> {
         // SAFETY: compiled `prog` handle.
-        hip_ok("hiprtcGetCodeSize", unsafe { (rtc.hiprtcGetCodeSize)(prog, &raw mut size) })?;
+        hip_ok("hiprtcGetCodeSize", unsafe {
+            (rtc.hiprtcGetCodeSize)(prog, &raw mut size)
+        })?;
         let mut code = vec![0u8; size];
         // SAFETY: buffer holds `size` bytes.
         hip_ok("hiprtcGetCode", unsafe {
@@ -516,7 +618,9 @@ fn compile_hip_reduce_code_object() -> CommResult<Vec<u8>> {
         Ok(code)
     })();
     // SAFETY: always release HIPRTC program handle.
-    unsafe { let _ = (rtc.hiprtcDestroyProgram)(&raw mut prog); }
+    unsafe {
+        let _ = (rtc.hiprtcDestroyProgram)(&raw mut prog);
+    }
     res
 }
 
@@ -541,7 +645,9 @@ unsafe impl Sync for HipIpcTransport {}
 impl Drop for HipIpcTransport {
     fn drop(&mut self) {
         let _dev = HipDeviceGuard::push_best_effort(self.device_ordinal);
-        let Ok(api) = hip() else { return; };
+        let Ok(api) = hip() else {
+            return;
+        };
         // SAFETY: best-effort cleanup of resources owned by this transport.
         unsafe {
             for (r, &ptr) in self.peer_ptrs.iter().take(self.world as usize).enumerate() {
@@ -549,15 +655,25 @@ impl Drop for HipIpcTransport {
                     let _ = (api.hipIpcCloseMemHandle)(ptr as usize as *mut c_void);
                 }
             }
-            if !self.peer_ptrs_dev.is_null() { let _ = (api.hipFree)(self.peer_ptrs_dev); }
-            if !self.local_ptr.is_null() { let _ = (api.hipFree)(self.local_ptr); }
-            if !self.module.is_null() { let _ = (api.hipModuleUnload)(self.module); }
+            if !self.peer_ptrs_dev.is_null() {
+                let _ = (api.hipFree)(self.peer_ptrs_dev);
+            }
+            if !self.local_ptr.is_null() {
+                let _ = (api.hipFree)(self.local_ptr);
+            }
+            if !self.module.is_null() {
+                let _ = (api.hipModuleUnload)(self.module);
+            }
         }
     }
 }
 
 impl HipIpcTransport {
-    pub(super) fn open(ch: &CommChannelConfig, auth_token: Option<&str>, device_ordinal: i32) -> CommResult<Self> {
+    pub(super) fn open(
+        ch: &CommChannelConfig,
+        auth_token: Option<&str>,
+        device_ordinal: i32,
+    ) -> CommResult<Self> {
         let (world, rank) = (ch.world_size, ch.local_rank);
         if world == 0 || (world as usize) > MAX_IPC_RANKS || rank >= world {
             return Err(CommError::InvalidConfig(format!(
@@ -569,9 +685,13 @@ impl HipIpcTransport {
 
         let mut local_ptr: *mut c_void = core::ptr::null_mut();
         // SAFETY: allocating zeroed HIP IPC slab.
-        hip_ok("hipMalloc(ipc_slab)", unsafe { (api.hipMalloc)(&raw mut local_ptr, SLAB_BYTES) })?;
+        hip_ok("hipMalloc(ipc_slab)", unsafe {
+            (api.hipMalloc)(&raw mut local_ptr, SLAB_BYTES)
+        })?;
         // SAFETY: `local_ptr` was just allocated for `SLAB_BYTES`.
-        hip_ok("hipMemset(ipc_slab)", unsafe { (api.hipMemset)(local_ptr, 0, SLAB_BYTES) })?;
+        hip_ok("hipMemset(ipc_slab)", unsafe {
+            (api.hipMemset)(local_ptr, 0, SLAB_BYTES)
+        })?;
 
         let mut my_handle = HipIpcMemHandle { reserved: [0; 64] };
         let handle_bytes: [u8; 64] = if world > 1 {
@@ -591,7 +711,9 @@ impl HipIpcTransport {
             let mut gathered = vec![0u8; 64 * world as usize];
             client.all_gather_bytes(ch.id, &handle_bytes, &mut gathered)?;
             for (r, slot) in peer_ptrs.iter_mut().enumerate().take(world as usize) {
-                if r as u32 == rank { continue; }
+                if r as u32 == rank {
+                    continue;
+                }
                 let mut h = HipIpcMemHandle { reserved: [0; 64] };
                 for (dst, &src) in h.reserved.iter_mut().zip(&gathered[r * 64..(r + 1) * 64]) {
                     *dst = src as c_char;
@@ -599,7 +721,11 @@ impl HipIpcTransport {
                 let mut opened: *mut c_void = core::ptr::null_mut();
                 // SAFETY: importing peer IPC memory handle.
                 hip_ok("hipIpcOpenMemHandle", unsafe {
-                    (api.hipIpcOpenMemHandle)(&raw mut opened, h, HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
+                    (api.hipIpcOpenMemHandle)(
+                        &raw mut opened,
+                        h,
+                        HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
+                    )
                 })?;
                 *slot = opened as usize as u64;
             }
@@ -610,7 +736,9 @@ impl HipIpcTransport {
         let mut peer_ptrs_dev: *mut c_void = core::ptr::null_mut();
         let table_bytes = (world as usize) * core::mem::size_of::<u64>();
         // SAFETY: small device array of `world` u64 pointers.
-        hip_ok("hipMalloc(peer_ptrs)", unsafe { (api.hipMalloc)(&raw mut peer_ptrs_dev, table_bytes) })?;
+        hip_ok("hipMalloc(peer_ptrs)", unsafe {
+            (api.hipMalloc)(&raw mut peer_ptrs_dev, table_bytes)
+        })?;
         // SAFETY: synchronous H2D on default stream before any fire.
         hip_ok("hipMemcpyAsync(peer_ptrs)", unsafe {
             (api.hipMemcpyAsync)(
@@ -691,13 +819,24 @@ impl HipIpcTransport {
         Ok(())
     }
 
-    fn launch_reduce(&self, op: ReduceOp, dtype: Dtype, out: DevicePtr, n: u32, stream: StreamHandle) -> CommResult<()> {
+    fn launch_reduce(
+        &self,
+        op: ReduceOp,
+        dtype: Dtype,
+        out: DevicePtr,
+        n: u32,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
         let api = hip()?;
         let func = match dtype {
             Dtype::F32 => self.fn_reduce_f32,
             Dtype::Bf16 => self.fn_reduce_bf16,
             Dtype::F16 => self.fn_reduce_f16,
-            other => return Err(CommError::Unsupported(format!("HipIpc reduce unsupported dtype {other:?}"))),
+            other => {
+                return Err(CommError::Unsupported(format!(
+                    "HipIpc reduce unsupported dtype {other:?}"
+                )));
+            }
         };
         let op_code: u32 = match op {
             ReduceOp::Sum => 0,
@@ -722,8 +861,12 @@ impl HipIpcTransport {
         hip_ok("hipModuleLaunchKernel(reduce)", unsafe {
             (api.hipModuleLaunchKernel)(
                 func,
-                grid, 1, 1,
-                block, 1, 1,
+                grid,
+                1,
+                1,
+                block,
+                1,
+                1,
                 0,
                 stream as usize as *mut c_void,
                 params.as_mut_ptr(),
@@ -733,9 +876,16 @@ impl HipIpcTransport {
     }
 
     pub(super) fn all_reduce(
-        &self, op: ReduceOp, dtype: Dtype, ptr: DevicePtr, elements: usize, stream: StreamHandle,
+        &self,
+        op: ReduceOp,
+        dtype: Dtype,
+        ptr: DevicePtr,
+        elements: usize,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if self.world <= 1 || elements == 0 { return Ok(()); }
+        if self.world <= 1 || elements == 0 {
+            return Ok(());
+        }
         let elem_bytes = dtype_bytes(dtype)?;
         let chunk_elems = (STAGE_BYTES / elem_bytes).max(1);
         let mut off = 0usize;
@@ -754,23 +904,37 @@ impl HipIpcTransport {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn all_gather(
-        &self, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-        send_elements: usize, rows: u32, width: u32, stream: StreamHandle,
+        &self,
+        dtype: Dtype,
+        send_ptr: DevicePtr,
+        recv_ptr: DevicePtr,
+        send_elements: usize,
+        rows: u32,
+        width: u32,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if send_elements == 0 { return Ok(()); }
+        if send_elements == 0 {
+            return Ok(());
+        }
         let elem_bytes = dtype_bytes(dtype)?;
         let chunk_bytes = send_elements * elem_bytes;
         if self.world <= 1 {
             return memcpy_d2d_async(recv_ptr, send_ptr, chunk_bytes, stream);
         }
-        let multi_row = rows > 1 && width > 0 && (rows as usize) * (width as usize) == send_elements;
+        let multi_row =
+            rows > 1 && width > 0 && (rows as usize) * (width as usize) == send_elements;
         let row_bytes = (width as usize) * elem_bytes;
         let total_row_bytes = row_bytes * (self.world as usize);
 
         let mut off = 0usize;
         while off < chunk_bytes {
             let nbytes = (chunk_bytes - off).min(STAGE_BYTES);
-            memcpy_d2d_async(self.peer_ptrs[self.rank as usize], send_ptr + off as u64, nbytes, stream)?;
+            memcpy_d2d_async(
+                self.peer_ptrs[self.rank as usize],
+                send_ptr + off as u64,
+                nbytes,
+                stream,
+            )?;
             self.signal_all_ready(stream)?;
             for r in 0..self.world {
                 let src = self.peer_ptrs[r as usize];
@@ -801,10 +965,17 @@ impl HipIpcTransport {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_scatter(
-        &self, op: ReduceOp, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-        recv_elements: usize, stream: StreamHandle,
+        &self,
+        op: ReduceOp,
+        dtype: Dtype,
+        send_ptr: DevicePtr,
+        recv_ptr: DevicePtr,
+        recv_elements: usize,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if recv_elements == 0 { return Ok(()); }
+        if recv_elements == 0 {
+            return Ok(());
+        }
         let elem_bytes = dtype_bytes(dtype)?;
         let slice_bytes = recv_elements * elem_bytes;
         if self.world <= 1 {
@@ -824,8 +995,11 @@ impl HipIpcTransport {
                 self.signal_all_ready(stream)?;
                 if target == self.rank {
                     self.launch_reduce(
-                        op, dtype, recv_ptr + elem_off as u64,
-                        u32::try_from(n).unwrap_or(u32::MAX), stream,
+                        op,
+                        dtype,
+                        recv_ptr + elem_off as u64,
+                        u32::try_from(n).unwrap_or(u32::MAX),
+                        stream,
                     )?;
                 }
                 self.signal_all_done(stream)?;
@@ -836,16 +1010,36 @@ impl HipIpcTransport {
         Ok(())
     }
 
-    pub(super) fn broadcast(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if root >= self.world { return Err(CommError::RankOutOfRange { rank: root, world: self.world }); }
-        if self.world <= 1 || bytes == 0 { return Ok(()); }
+    pub(super) fn broadcast(
+        &self,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if root >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: root,
+                world: self.world,
+            });
+        }
+        if self.world <= 1 || bytes == 0 {
+            return Ok(());
+        }
         let mut off = 0usize;
         while off < bytes {
             let chunk = (bytes - off).min(OVERLAY_BYTES);
             if self.rank == root {
-                memcpy_d2d_async(self.peer_ptrs[root as usize] + OFF_OVERLAY, ptr + off as u64, chunk, stream)?;
+                memcpy_d2d_async(
+                    self.peer_ptrs[root as usize] + OFF_OVERLAY,
+                    ptr + off as u64,
+                    chunk,
+                    stream,
+                )?;
                 for p in 0..self.world {
-                    if p != root { stream_write_u32(stream, self.flag_addr(p, OFF_OV_READY, root), 1)?; }
+                    if p != root {
+                        stream_write_u32(stream, self.flag_addr(p, OFF_OV_READY, root), 1)?;
+                    }
                 }
                 for p in 0..self.world {
                     if p != root {
@@ -858,7 +1052,12 @@ impl HipIpcTransport {
                 let ready = self.flag_addr(self.rank, OFF_OV_READY, root);
                 stream_wait_u32_eq(stream, ready, 1)?;
                 stream_write_u32(stream, ready, 0)?;
-                memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[root as usize] + OFF_OVERLAY, chunk, stream)?;
+                memcpy_d2d_async(
+                    ptr + off as u64,
+                    self.peer_ptrs[root as usize] + OFF_OVERLAY,
+                    chunk,
+                    stream,
+                )?;
                 stream_write_u32(stream, self.flag_addr(root, OFF_OV_DONE, self.rank), 1)?;
             }
             off += chunk;
@@ -866,13 +1065,32 @@ impl HipIpcTransport {
         Ok(())
     }
 
-    pub(super) fn send(&self, dst_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if dst_rank >= self.world { return Err(CommError::RankOutOfRange { rank: dst_rank, world: self.world }); }
-        if bytes == 0 || dst_rank == self.rank { return Ok(()); }
+    pub(super) fn send(
+        &self,
+        dst_rank: u32,
+        _tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if dst_rank >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: dst_rank,
+                world: self.world,
+            });
+        }
+        if bytes == 0 || dst_rank == self.rank {
+            return Ok(());
+        }
         let mut off = 0usize;
         while off < bytes {
             let chunk = (bytes - off).min(STAGE_BYTES);
-            memcpy_d2d_async(self.peer_ptrs[self.rank as usize], ptr + off as u64, chunk, stream)?;
+            memcpy_d2d_async(
+                self.peer_ptrs[self.rank as usize],
+                ptr + off as u64,
+                chunk,
+                stream,
+            )?;
             stream_write_u32(stream, self.flag_addr(dst_rank, OFF_READY, self.rank), 1)?;
             let done = self.flag_addr(self.rank, OFF_DONE, dst_rank);
             stream_wait_u32_eq(stream, done, 1)?;
@@ -882,16 +1100,35 @@ impl HipIpcTransport {
         Ok(())
     }
 
-    pub(super) fn recv(&self, src_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if src_rank >= self.world { return Err(CommError::RankOutOfRange { rank: src_rank, world: self.world }); }
-        if bytes == 0 || src_rank == self.rank { return Ok(()); }
+    pub(super) fn recv(
+        &self,
+        src_rank: u32,
+        _tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if src_rank >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: src_rank,
+                world: self.world,
+            });
+        }
+        if bytes == 0 || src_rank == self.rank {
+            return Ok(());
+        }
         let mut off = 0usize;
         while off < bytes {
             let chunk = (bytes - off).min(STAGE_BYTES);
             let ready = self.flag_addr(self.rank, OFF_READY, src_rank);
             stream_wait_u32_eq(stream, ready, 1)?;
             stream_write_u32(stream, ready, 0)?;
-            memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[src_rank as usize], chunk, stream)?;
+            memcpy_d2d_async(
+                ptr + off as u64,
+                self.peer_ptrs[src_rank as usize],
+                chunk,
+                stream,
+            )?;
             stream_write_u32(stream, self.flag_addr(src_rank, OFF_DONE, self.rank), 1)?;
             off += chunk;
         }
@@ -908,7 +1145,9 @@ pub(super) fn rccl_dtype(dtype: Dtype) -> CommResult<c_int> {
         Dtype::U32 => Ok(NCCL_UINT32),
         Dtype::U8 => Ok(NCCL_UINT8),
         Dtype::I8 => Ok(NCCL_INT8),
-        other => Err(CommError::Unsupported(format!("RcclTransport unsupported dtype {other:?}"))),
+        other => Err(CommError::Unsupported(format!(
+            "RcclTransport unsupported dtype {other:?}"
+        ))),
     }
 }
 
@@ -953,10 +1192,16 @@ impl Drop for RcclTransport {
 }
 
 impl RcclTransport {
-    pub(super) fn open(ch: &CommChannelConfig, auth_token: Option<&str>, device_ordinal: i32) -> CommResult<Self> {
+    pub(super) fn open(
+        ch: &CommChannelConfig,
+        auth_token: Option<&str>,
+        device_ordinal: i32,
+    ) -> CommResult<Self> {
         let (world, rank) = (ch.world_size, ch.local_rank);
         if world == 0 || rank >= world {
-            return Err(CommError::InvalidConfig(format!("RcclTransport invalid rank {rank} / world {world}")));
+            return Err(CommError::InvalidConfig(format!(
+                "RcclTransport invalid rank {rank} / world {world}"
+            )));
         }
         let api = rccl()?;
         let _dev = HipDeviceGuard::push(device_ordinal)?;
@@ -964,7 +1209,9 @@ impl RcclTransport {
         if rank == 0 {
             let mut uid = RcclUniqueId { internal: [0; 128] };
             // SAFETY: live out-parameter.
-            rccl_ok("ncclGetUniqueId", unsafe { (api.ncclGetUniqueId)(&raw mut uid) })?;
+            rccl_ok("ncclGetUniqueId", unsafe {
+                (api.ncclGetUniqueId)(&raw mut uid)
+            })?;
             my_uid = uid.internal.map(|b| b as u8);
         }
         let root_uid = if world == 1 {
@@ -977,13 +1224,20 @@ impl RcclTransport {
             u.copy_from_slice(&gathered[..128]);
             u
         };
-        let uid = RcclUniqueId { internal: root_uid.map(|b| b as c_char) };
+        let uid = RcclUniqueId {
+            internal: root_uid.map(|b| b as c_char),
+        };
         let mut raw: *mut c_void = core::ptr::null_mut();
         // SAFETY: valid `uid`, `world`, and `rank` on the bound HIP device.
         rccl_ok("ncclCommInitRank", unsafe {
             (api.ncclCommInitRank)(&raw mut raw, world as c_int, uid, rank as c_int)
         })?;
-        Ok(Self { world, device_ordinal, raw, gather_stage: Mutex::new(None) })
+        Ok(Self {
+            world,
+            device_ordinal,
+            raw,
+            gather_stage: Mutex::new(None),
+        })
     }
 
     fn ensure_gather_stage(&self, bytes: usize) -> CommResult<DevicePtr> {
@@ -997,20 +1251,31 @@ impl RcclTransport {
         let _dev = HipDeviceGuard::push(self.device_ordinal)?;
         if let Some(old) = guard.take() {
             // SAFETY: freeing previous staging buffer before growing.
-            unsafe { let _ = (api.hipFree)(old as *mut c_void); }
+            unsafe {
+                let _ = (api.hipFree)(old as *mut c_void);
+            }
         }
         let alloc_bytes = bytes.max(STAGE_BYTES);
         let mut ptr: *mut c_void = core::ptr::null_mut();
         // SAFETY: allocating device staging buffer for multi-row AllGather transpose.
-        hip_ok("hipMalloc(rccl_gather_stage)", unsafe { (api.hipMalloc)(&raw mut ptr, alloc_bytes) })?;
+        hip_ok("hipMalloc(rccl_gather_stage)", unsafe {
+            (api.hipMalloc)(&raw mut ptr, alloc_bytes)
+        })?;
         *guard = Some(ptr as usize);
         Ok(ptr as usize as u64)
     }
 
     pub(super) fn all_reduce(
-        &self, op: ReduceOp, dtype: Dtype, ptr: DevicePtr, elements: usize, stream: StreamHandle,
+        &self,
+        op: ReduceOp,
+        dtype: Dtype,
+        ptr: DevicePtr,
+        elements: usize,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if self.world <= 1 || elements == 0 { return Ok(()); }
+        if self.world <= 1 || elements == 0 {
+            return Ok(());
+        }
         let api = rccl()?;
         let dt = rccl_dtype(dtype)?;
         // SAFETY: valid in-place RCCL AllReduce on live HIP device pointer and stream.
@@ -1029,17 +1294,26 @@ impl RcclTransport {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn all_gather(
-        &self, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-        send_elements: usize, rows: u32, width: u32, stream: StreamHandle,
+        &self,
+        dtype: Dtype,
+        send_ptr: DevicePtr,
+        recv_ptr: DevicePtr,
+        send_elements: usize,
+        rows: u32,
+        width: u32,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if send_elements == 0 { return Ok(()); }
+        if send_elements == 0 {
+            return Ok(());
+        }
         let elem_bytes = dtype_bytes(dtype)?;
         if self.world <= 1 {
             return memcpy_d2d_async(recv_ptr, send_ptr, send_elements * elem_bytes, stream);
         }
         let api = rccl()?;
         let dt = rccl_dtype(dtype)?;
-        let multi_row = rows > 1 && width > 0 && (rows as usize) * (width as usize) == send_elements;
+        let multi_row =
+            rows > 1 && width > 0 && (rows as usize) * (width as usize) == send_elements;
         if !multi_row {
             // SAFETY: valid RCCL AllGather into contiguous `recv_ptr`.
             return rccl_ok("ncclAllGather", unsafe {
@@ -1085,12 +1359,24 @@ impl RcclTransport {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_scatter(
-        &self, op: ReduceOp, dtype: Dtype, send_ptr: DevicePtr, recv_ptr: DevicePtr,
-        recv_elements: usize, stream: StreamHandle,
+        &self,
+        op: ReduceOp,
+        dtype: Dtype,
+        send_ptr: DevicePtr,
+        recv_ptr: DevicePtr,
+        recv_elements: usize,
+        stream: StreamHandle,
     ) -> CommResult<()> {
-        if recv_elements == 0 { return Ok(()); }
+        if recv_elements == 0 {
+            return Ok(());
+        }
         if self.world <= 1 {
-            return memcpy_d2d_async(recv_ptr, send_ptr, recv_elements * dtype_bytes(dtype)?, stream);
+            return memcpy_d2d_async(
+                recv_ptr,
+                send_ptr,
+                recv_elements * dtype_bytes(dtype)?,
+                stream,
+            );
         }
         let api = rccl()?;
         let dt = rccl_dtype(dtype)?;
@@ -1108,9 +1394,22 @@ impl RcclTransport {
         })
     }
 
-    pub(super) fn broadcast(&self, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if root >= self.world { return Err(CommError::RankOutOfRange { rank: root, world: self.world }); }
-        if self.world <= 1 || bytes == 0 { return Ok(()); }
+    pub(super) fn broadcast(
+        &self,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if root >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: root,
+                world: self.world,
+            });
+        }
+        if self.world <= 1 || bytes == 0 {
+            return Ok(());
+        }
         let api = rccl()?;
         // SAFETY: byte-wise RCCL Broadcast on `ptr`.
         rccl_ok("ncclBroadcast", unsafe {
@@ -1126,9 +1425,23 @@ impl RcclTransport {
         })
     }
 
-    pub(super) fn send(&self, dst_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if dst_rank >= self.world { return Err(CommError::RankOutOfRange { rank: dst_rank, world: self.world }); }
-        if bytes == 0 { return Ok(()); }
+    pub(super) fn send(
+        &self,
+        dst_rank: u32,
+        _tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if dst_rank >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: dst_rank,
+                world: self.world,
+            });
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
         let api = rccl()?;
         // SAFETY: byte-wise RCCL P2P Send.
         rccl_ok("ncclSend", unsafe {
@@ -1143,9 +1456,23 @@ impl RcclTransport {
         })
     }
 
-    pub(super) fn recv(&self, src_rank: u32, _tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
-        if src_rank >= self.world { return Err(CommError::RankOutOfRange { rank: src_rank, world: self.world }); }
-        if bytes == 0 { return Ok(()); }
+    pub(super) fn recv(
+        &self,
+        src_rank: u32,
+        _tag: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if src_rank >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: src_rank,
+                world: self.world,
+            });
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
         let api = rccl()?;
         // SAFETY: byte-wise RCCL P2P Recv.
         rccl_ok("ncclRecv", unsafe {
@@ -1188,7 +1515,13 @@ mod tests {
             peers: Vec::new(),
             auth: CommAuth::None,
         };
-        assert!(matches!(RcclTransport::open(&bad, None, 0), Err(CommError::InvalidConfig(_))));
-        assert!(matches!(HipIpcTransport::open(&bad, None, 0), Err(CommError::InvalidConfig(_))));
+        assert!(matches!(
+            RcclTransport::open(&bad, None, 0),
+            Err(CommError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            HipIpcTransport::open(&bad, None, 0),
+            Err(CommError::InvalidConfig(_))
+        ));
     }
 }

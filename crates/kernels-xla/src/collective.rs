@@ -173,15 +173,32 @@ mod tests {
         let rid = f.replica_id();
         let mlir = f.render(&[cp, rid]);
 
-        assert!(mlir.contains("\"stablehlo.all_reduce\""), "missing all_reduce:\n{mlir}");
+        assert!(
+            mlir.contains("\"stablehlo.all_reduce\""),
+            "missing all_reduce:\n{mlir}"
+        );
         assert!(mlir.contains("replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>"));
-        assert!(mlir.contains("\"stablehlo.all_gather\""), "missing all_gather:\n{mlir}");
+        assert!(
+            mlir.contains("\"stablehlo.all_gather\""),
+            "missing all_gather:\n{mlir}"
+        );
         assert!(mlir.contains("all_gather_dim = 1 : i64"));
-        assert!(mlir.contains("\"stablehlo.reduce_scatter\""), "missing reduce_scatter:\n{mlir}");
+        assert!(
+            mlir.contains("\"stablehlo.reduce_scatter\""),
+            "missing reduce_scatter:\n{mlir}"
+        );
         assert!(mlir.contains("scatter_dimension = 1 : i64"));
-        assert!(mlir.contains("\"stablehlo.collective_permute\""), "missing collective_permute:\n{mlir}");
-        assert!(mlir.contains("source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>"));
-        assert!(mlir.contains("\"stablehlo.replica_id\""), "missing replica_id:\n{mlir}");
+        assert!(
+            mlir.contains("\"stablehlo.collective_permute\""),
+            "missing collective_permute:\n{mlir}"
+        );
+        assert!(mlir.contains(
+            "source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 0]]> : tensor<4x2xi64>"
+        ));
+        assert!(
+            mlir.contains("\"stablehlo.replica_id\""),
+            "missing replica_id:\n{mlir}"
+        );
     }
 
     #[test]

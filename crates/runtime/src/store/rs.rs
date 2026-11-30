@@ -532,16 +532,11 @@ impl RsStore {
             } else {
                 ::engine::wire::PageKind::RsBuffer
             };
-            self.pages.attach_vm(
-                std::sync::Arc::clone(&tracker),
-                kind,
-            );
+            self.pages.attach_vm(std::sync::Arc::clone(&tracker), kind);
         }
         if self.wpages.is_shared() {
-            self.wpages.attach_vm(
-                tracker,
-                ::engine::wire::PageKind::WindowBuffer,
-            );
+            self.wpages
+                .attach_vm(tracker, ::engine::wire::PageKind::WindowBuffer);
         }
     }
 

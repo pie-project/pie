@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use fabric::gateway::dispatch_codec;
+use fabric::peer::{Hello, PEER_MAX_FRAME_BYTES, Pages, Peer, PeerClient, Prefill};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use ids::WorkerId;
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
-use fabric::gateway::dispatch_codec;
-use fabric::peer::{Hello, PEER_MAX_FRAME_BYTES, Pages, Peer, PeerClient, Prefill};
 
 /// What this worker says of itself. Its class is the engine and the
 /// deployment, which names the served variant; the page size rides in the
@@ -45,7 +45,10 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
             ranks: 1,
         }),
         identity,
-        kv: transport::agent::access().map(|a| fabric::peer::KvAccess { handle: a.handle, agent: a.agent }),
+        kv: transport::agent::access().map(|a| fabric::peer::KvAccess {
+            handle: a.handle,
+            agent: a.agent,
+        }),
         shard_layouts: runtime::engine::backend::shard_layouts(),
     }
 }
@@ -349,8 +352,8 @@ impl Dialed {
 
 /// The wire's name for how a pass's pages come back.
 fn to_wire(delivery: runtime::offload::prefill::Delivery) -> fabric::peer::Delivery {
-    use runtime::offload::prefill::Delivery as Here;
     use fabric::peer::Delivery as Wire;
+    use runtime::offload::prefill::Delivery as Here;
     match delivery {
         Here::Fetched => Wire::Fetched,
         Here::InPlace => Wire::InPlace,
@@ -359,8 +362,8 @@ fn to_wire(delivery: runtime::offload::prefill::Delivery) -> fabric::peer::Deliv
 }
 
 fn from_wire(delivery: fabric::peer::Delivery) -> runtime::offload::prefill::Delivery {
-    use runtime::offload::prefill::Delivery as Here;
     use fabric::peer::Delivery as Wire;
+    use runtime::offload::prefill::Delivery as Here;
     match delivery {
         Wire::Fetched => Here::Fetched,
         Wire::InPlace => Here::InPlace,
@@ -466,7 +469,11 @@ async fn greet(addr: &str, ours: &Hello, listen: Option<String>) -> Result<Diale
     }
     // Its kv is read in place where both have an agent and one layout.
     let kv = match &theirs.kv {
-        Some(access) => transport::agent::connect(&transport::agent::AgentAccess { handle: access.handle.clone(), agent: access.agent.clone() }).unwrap_or_else(|error| {
+        Some(access) => transport::agent::connect(&transport::agent::AgentAccess {
+            handle: access.handle.clone(),
+            agent: access.agent.clone(),
+        })
+        .unwrap_or_else(|error| {
             tracing::warn!(peer = %addr, %error, "the peer's kv is not readable in place");
             None
         }),

@@ -978,7 +978,6 @@ impl Context {
 }
 
 impl Frame {
-
     /// `len` bytes of `slab` from `at` set to `value`, in a blit pass
     /// (test builds: the guest scratch's poison).
     #[cfg(feature = "test-slot-fill")]

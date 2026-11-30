@@ -74,7 +74,14 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     std::fs::create_dir_all(&home).expect("mkdir home");
 
     let cuda_zt = resolve_cuda_zt().unwrap_or_else(|| {
-        resolve_or_import_artifact("cuda", "PIE_TEST_CUDA_ZT", None, &hf_snap, tmp.path(), &home)
+        resolve_or_import_artifact(
+            "cuda",
+            "PIE_TEST_CUDA_ZT",
+            None,
+            &hf_snap,
+            tmp.path(),
+            &home,
+        )
     });
     let vulkan_zt = resolve_or_import_artifact(
         "vulkan",

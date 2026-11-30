@@ -3020,10 +3020,7 @@ impl KvStore {
 
     /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to the device KV page pool.
     pub fn attach_vm_tracker(&mut self, tracker: Arc<crate::store::vm::VmTracker>) {
-        self.pool.attach_vm(
-            tracker,
-            ::engine::wire::PageKind::Kv,
-        );
+        self.pool.attach_vm(tracker, ::engine::wire::PageKind::Kv);
     }
 
     /// Invalidates any idle prefix-cache entries holding pages autonomously

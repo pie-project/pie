@@ -151,7 +151,9 @@ impl Cluster {
                         .workers
                         .iter()
                         .filter_map(|(&wid, w)| {
-                            w.ep_group.is_some_and(|ep| ep.group == group).then_some(wid)
+                            w.ep_group
+                                .is_some_and(|ep| ep.group == group)
+                                .then_some(wid)
                         })
                         .collect();
                     let all_present = ep_size > 0 && group_members.len() == ep_size as usize;
@@ -159,9 +161,9 @@ impl Cluster {
                     // (no member is still older than the touched rank's previous stale state:
                     // specifically, every sibling is either already non-Unreachable or is `id` itself).
                     let all_siblings_reachable = all_present
-                        && group_members
-                            .iter()
-                            .all(|&wid| wid == id || self.workers[&wid].health != Health::Unreachable);
+                        && group_members.iter().all(|&wid| {
+                            wid == id || self.workers[&wid].health != Health::Unreachable
+                        });
                     if all_siblings_reachable {
                         for wid in group_members {
                             if let Some(w) = self.workers.get_mut(&wid) {

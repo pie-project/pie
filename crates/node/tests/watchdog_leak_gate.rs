@@ -43,9 +43,8 @@ fn pdeath_helper_entry() {
     let Ok(role) = std::env::var("PIE_TEST_PDEATH_ROLE") else {
         return;
     };
-    let pid_file = PathBuf::from(
-        std::env::var("PIE_TEST_PDEATH_PID_FILE").expect("PIE_TEST_PDEATH_PID_FILE"),
-    );
+    let pid_file =
+        PathBuf::from(std::env::var("PIE_TEST_PDEATH_PID_FILE").expect("PIE_TEST_PDEATH_PID_FILE"));
     match role.as_str() {
         "parent" => {
             let exe = std::env::current_exe().expect("current_exe");

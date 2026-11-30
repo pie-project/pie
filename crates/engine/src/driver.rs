@@ -217,7 +217,12 @@ pub trait DeviceDriver: Send {
         Err(Error::unsupported(self.kind(), "close_channel"))
     }
 
-    fn publish_channel(&mut self, _instance: InstanceId, _channel: u32, _cell: &[u8]) -> Result<bool> {
+    fn publish_channel(
+        &mut self,
+        _instance: InstanceId,
+        _channel: u32,
+        _cell: &[u8],
+    ) -> Result<bool> {
         Err(Error::unsupported(self.kind(), "publish_channel"))
     }
 
@@ -227,35 +232,80 @@ pub trait DeviceDriver: Send {
 }
 
 impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
-    fn kind(&self) -> &'static str { (**self).kind() }
-    fn bind_thread(&mut self) -> Result<()> { (**self).bind_thread() }
-    fn configure_shard(&mut self, coord: ShardCoord, comm: &comm::CommConfig, auth_token: Option<&str>) -> Result<()> {
+    fn kind(&self) -> &'static str {
+        (**self).kind()
+    }
+    fn bind_thread(&mut self) -> Result<()> {
+        (**self).bind_thread()
+    }
+    fn configure_shard(
+        &mut self,
+        coord: ShardCoord,
+        comm: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> Result<()> {
         (**self).configure_shard(coord, comm, auth_token)
     }
-    fn load(&mut self, request: LoadRequest) -> Result<DriverLoaded> { (**self).load(request) }
-    fn live(&self) -> Live { (**self).live() }
-    fn host_room(&self) -> Option<HostRoom> { (**self).host_room() }
-    fn fire_ceiling(&self) -> Option<FireCeiling> { (**self).fire_ceiling() }
-    fn committed_covers(&self) -> &'static [&'static str] { (**self).committed_covers() }
-    fn on_complete(&mut self, sink: CompletionSink) { (**self).on_complete(sink) }
-    fn expect_fire(&mut self, step: &Step) { (**self).expect_fire(step) }
+    fn load(&mut self, request: LoadRequest) -> Result<DriverLoaded> {
+        (**self).load(request)
+    }
+    fn live(&self) -> Live {
+        (**self).live()
+    }
+    fn host_room(&self) -> Option<HostRoom> {
+        (**self).host_room()
+    }
+    fn fire_ceiling(&self) -> Option<FireCeiling> {
+        (**self).fire_ceiling()
+    }
+    fn committed_covers(&self) -> &'static [&'static str] {
+        (**self).committed_covers()
+    }
+    fn on_complete(&mut self, sink: CompletionSink) {
+        (**self).on_complete(sink)
+    }
+    fn expect_fire(&mut self, step: &Step) {
+        (**self).expect_fire(step)
+    }
     fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
         (**self).submit(frame_id, frame)
     }
-    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> { (**self).settle_frame(ticket) }
-    fn publish_landed(&mut self) -> Result<()> { (**self).publish_landed() }
+    fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
+        (**self).settle_frame(ticket)
+    }
+    fn publish_landed(&mut self) -> Result<()> {
+        (**self).publish_landed()
+    }
     fn resolve_step_control(&mut self, step: &Step, control: StepControl) -> Result<StepControl> {
         (**self).resolve_step_control(step, control)
     }
-    fn chunk_table(&mut self) -> Result<ChunkTable> { (**self).chunk_table() }
-    fn commit_segments(&mut self, segments: u32) -> Result<()> { (**self).commit_segments(segments) }
-    fn release_segments(&mut self, segments: u32) -> Result<()> { (**self).release_segments(segments) }
-    fn commit_span(&mut self, segments: u32) -> Result<()> { (**self).commit_span(segments) }
-    fn set_rung(&mut self, from: u32, to: u32) -> Result<()> { (**self).set_rung(from, to) }
-    fn evacuate(&mut self, evacuation: &Evacuation) -> Result<()> { (**self).evacuate(evacuation) }
-    fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> { (**self).copy_slots(copy) }
-    fn copy_kv(&mut self, copy: &crate::transfer::KvCopy) -> Result<()> { (**self).copy_kv(copy) }
-    fn settle_copies(&mut self) -> Result<()> { (**self).settle_copies() }
+    fn chunk_table(&mut self) -> Result<ChunkTable> {
+        (**self).chunk_table()
+    }
+    fn commit_segments(&mut self, segments: u32) -> Result<()> {
+        (**self).commit_segments(segments)
+    }
+    fn release_segments(&mut self, segments: u32) -> Result<()> {
+        (**self).release_segments(segments)
+    }
+    fn commit_span(&mut self, segments: u32) -> Result<()> {
+        (**self).commit_span(segments)
+    }
+    fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
+        (**self).set_rung(from, to)
+    }
+    fn evacuate(&mut self, evacuation: &Evacuation) -> Result<()> {
+        (**self).evacuate(evacuation)
+    }
+    fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> {
+        (**self).copy_slots(copy)
+    }
+    fn copy_kv(&mut self, copy: &crate::transfer::KvCopy) -> Result<()> {
+        (**self).copy_kv(copy)
+    }
+    fn settle_copies(&mut self) -> Result<()> {
+        (**self).settle_copies()
+    }
     fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
         (**self).set_weight_residency(residency)
     }
@@ -265,23 +315,50 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     fn write_device_kv_bytes(&mut self, phys_pages: &[u32], bytes: &[u8]) -> Result<()> {
         (**self).write_device_kv_bytes(phys_pages, bytes)
     }
-    fn on_tapped(&mut self, sink: TapSink) { (**self).on_tapped(sink) }
-    fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> { (**self).prewarm_programs(regs) }
+    fn on_tapped(&mut self, sink: TapSink) {
+        (**self).on_tapped(sink)
+    }
+    fn prewarm_programs(&mut self, regs: &[ProgramRegistration]) -> Result<()> {
+        (**self).prewarm_programs(regs)
+    }
     fn register_program(&mut self, reg: &ProgramRegistration) -> Result<(ProgramId, FireFacts)> {
         (**self).register_program(reg)
     }
-    fn close_program(&mut self, id: ProgramId) -> Result<()> { (**self).close_program(id) }
-    fn program_facts(&self, id: ProgramId) -> Result<ProgramFacts> { (**self).program_facts(id) }
-    fn guest_state(&self, id: ProgramId, extents: &BindExtents, geometry: eta_ir::registry::GeometryClass) -> Result<GuestState> {
+    fn close_program(&mut self, id: ProgramId) -> Result<()> {
+        (**self).close_program(id)
+    }
+    fn program_facts(&self, id: ProgramId) -> Result<ProgramFacts> {
+        (**self).program_facts(id)
+    }
+    fn guest_state(
+        &self,
+        id: ProgramId,
+        extents: &BindExtents,
+        geometry: eta_ir::registry::GeometryClass,
+    ) -> Result<GuestState> {
         (**self).guest_state(id, extents, geometry)
     }
-    fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> { (**self).bind_instance(binding) }
-    fn close_instance(&mut self, id: InstanceId) -> Result<u64> { (**self).close_instance(id) }
-    fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> { (**self).beam_list(instance, beam) }
-    fn register_adapter(&mut self, reg: &AdapterRegistration) -> Result<()> { (**self).register_adapter(reg) }
-    fn ring_facts(&self, reg: &ChannelRegistration) -> Result<Option<RingFacts>> { (**self).ring_facts(reg) }
-    fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> { (**self).open_channel(reg) }
-    fn close_channel(&mut self, id: ChannelId) -> Result<()> { (**self).close_channel(id) }
+    fn bind_instance(&mut self, binding: &InstanceBinding) -> Result<BoundInstance> {
+        (**self).bind_instance(binding)
+    }
+    fn close_instance(&mut self, id: InstanceId) -> Result<u64> {
+        (**self).close_instance(id)
+    }
+    fn beam_list(&mut self, instance: InstanceId, beam: u32) -> Result<Vec<u32>> {
+        (**self).beam_list(instance, beam)
+    }
+    fn register_adapter(&mut self, reg: &AdapterRegistration) -> Result<()> {
+        (**self).register_adapter(reg)
+    }
+    fn ring_facts(&self, reg: &ChannelRegistration) -> Result<Option<RingFacts>> {
+        (**self).ring_facts(reg)
+    }
+    fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
+        (**self).open_channel(reg)
+    }
+    fn close_channel(&mut self, id: ChannelId) -> Result<()> {
+        (**self).close_channel(id)
+    }
     fn publish_channel(&mut self, instance: InstanceId, channel: u32, cell: &[u8]) -> Result<bool> {
         (**self).publish_channel(instance, channel, cell)
     }
@@ -316,7 +393,10 @@ pub fn channel_hold_policy_of(eng: &dyn crate::Engine) -> ChannelHoldPolicy {
 }
 
 /// Builds a [`DriverLoaded`] bundle after `Engine::load` completes.
-pub fn driver_loaded_from_engine(eng: &mut dyn crate::Engine, loaded: Loaded) -> Result<DriverLoaded> {
+pub fn driver_loaded_from_engine(
+    eng: &mut dyn crate::Engine,
+    loaded: Loaded,
+) -> Result<DriverLoaded> {
     let readout_facts = eng.readout_facts()?;
     let device_facts = eng.device_facts().cloned();
     let has_completion = eng.completion().is_some();

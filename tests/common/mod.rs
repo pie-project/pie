@@ -96,7 +96,9 @@ pub fn resolve_qwen3_snapshot() -> Option<PathBuf> {
         }
     }
     if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
-        panic!("PIE_REQUIRE_GATES=1 but Qwen3-0.6B HF snapshot not found (set PIE_TEST_QWEN3_SNAPSHOT)");
+        panic!(
+            "PIE_REQUIRE_GATES=1 but Qwen3-0.6B HF snapshot not found (set PIE_TEST_QWEN3_SNAPSHOT)"
+        );
     }
     None
 }
@@ -406,7 +408,10 @@ pub fn query_chat_concurrent(
             .collect();
         let mut results = Vec::with_capacity(prompts.len());
         for h in handles {
-            results.push(h.join().map_err(|_| "client thread panicked".to_string())??);
+            results.push(
+                h.join()
+                    .map_err(|_| "client thread panicked".to_string())??,
+            );
         }
         Ok(results)
     })
@@ -493,7 +498,12 @@ pub fn assert_live_tallies(
     tally_lines
 }
 
-pub fn test_budgets(max_lanes: u32, max_tokens: u32, max_context: u32, page_size: u32) -> engine::load::Budgets {
+pub fn test_budgets(
+    max_lanes: u32,
+    max_tokens: u32,
+    max_context: u32,
+    page_size: u32,
+) -> engine::load::Budgets {
     engine::load::Budgets {
         max_lanes,
         max_tokens,
@@ -510,13 +520,21 @@ pub fn test_budgets(max_lanes: u32, max_tokens: u32, max_context: u32, page_size
     }
 }
 
-pub fn test_residency(dev_gib: u64, dev_kv_mib: u64, drop_host_kv: bool) -> engine::load::Residency {
+pub fn test_residency(
+    dev_gib: u64,
+    dev_kv_mib: u64,
+    drop_host_kv: bool,
+) -> engine::load::Residency {
     engine::load::Residency {
         device: engine::load::Allowance {
             budget: Some(dev_gib << 30),
         },
         device_kv_budget: Some(dev_kv_mib << 20),
-        host_kv_budget: if drop_host_kv { None } else { engine::load::Residency::default().host_kv_budget },
+        host_kv_budget: if drop_host_kv {
+            None
+        } else {
+            engine::load::Residency::default().host_kv_budget
+        },
         disk_kv_budget: Some(0),
         ..Default::default()
     }
@@ -534,8 +552,16 @@ pub fn build_load_req(
         tp,
         ..Default::default()
     };
-    runtime::engine::load::request(&overrides, ckpt, platform, budgets, residency, 0, frames_in_flight)
-        .expect("build LoadRequest")
+    runtime::engine::load::request(
+        &overrides,
+        ckpt,
+        platform,
+        budgets,
+        residency,
+        0,
+        frames_in_flight,
+    )
+    .expect("build LoadRequest")
 }
 
 pub fn single_token_word(loaded: &engine::load::Loaded) -> u64 {
@@ -593,7 +619,11 @@ pub fn make_recorded_step(
         .shapes
         .fire_shape(&comp)
         .unwrap_or_else(|e| panic!("no recorded rung for {comp}: {e}"));
-    assert!(!stated.eager.contains(&shape.id), "step {comp} matched eager rung {}", shape.id);
+    assert!(
+        !stated.eager.contains(&shape.id),
+        "step {comp} matched eager rung {}",
+        shape.id
+    );
     step.shape = Some(shape);
     step
 }
@@ -740,7 +770,12 @@ pub fn assert_per_shard_live(
         let get = |k: &str| tallies.iter().find(|(n, _)| n == k).map_or(0, |(_, v)| *v);
         eprintln!(
             "{label} shard={sid} ({kind}): unrecorded={} eager={} compiled={} built_in_fire={} host_syncs={} fires_folds={}",
-            get("unrecorded"), get("eager"), get("compiled"), get("built_in_fire"), get("host_syncs"), get("fires_folds"),
+            get("unrecorded"),
+            get("eager"),
+            get("compiled"),
+            get("built_in_fire"),
+            get("host_syncs"),
+            get("fires_folds"),
         );
         assert_eq!(get("unrecorded"), 0, "{label} shard={sid} unrecorded");
         assert_eq!(get("eager"), 0, "{label} shard={sid} eager");
@@ -749,7 +784,11 @@ pub fn assert_per_shard_live(
         if require_zero_host_syncs {
             assert_eq!(get("host_syncs"), 0, "{label} shard={sid} host_syncs");
         }
-        assert!(get("fires_folds") >= min_fires, "{label} shard={sid} fires_folds={} < {min_fires}", get("fires_folds"));
+        assert!(
+            get("fires_folds") >= min_fires,
+            "{label} shard={sid} fires_folds={} < {min_fires}",
+            get("fires_folds")
+        );
     }
 }
 
@@ -784,7 +823,9 @@ pub fn start_tcp_pool(cap_bytes: usize) -> (SocketAddr, mpsc::Sender<()>) {
             task.abort();
         });
     });
-    let pool_addr = ready_rx.recv_timeout(Duration::from_secs(10)).expect("pool ready");
+    let pool_addr = ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("pool ready");
     (pool_addr, stop_tx)
 }
 
@@ -810,12 +851,7 @@ pub fn probe_profile_dump(home: &Path, engine: &str) -> Option<(String, String)>
 
 /// Writes a minimal `api = 1` user profile override under
 /// `<home>/profiles/<engine>/user/<device_id>.toml` for subprocess baseline runs.
-pub fn write_user_profile_override(
-    home: &Path,
-    engine: &str,
-    device: &str,
-    body: &str,
-) -> PathBuf {
+pub fn write_user_profile_override(home: &Path, engine: &str, device: &str, body: &str) -> PathBuf {
     let dir = home.join("profiles").join(engine).join("user");
     std::fs::create_dir_all(&dir).expect("mkdir user profiles");
     let path = dir.join(format!("{}.toml", profile::id_of(device)));

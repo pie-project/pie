@@ -16,8 +16,8 @@ use engine_metal::{Buffer, Context};
 
 fn run_worker(rank: u32, shm_name: &str) {
     let ctx = Context::bind().expect("bind Apple Metal context");
-    let mut group =
-        MetalShmGroup::open(&ctx, shm_name, rank, 2, Some(1024 * 1024)).expect("open MetalShmGroup");
+    let mut group = MetalShmGroup::open(&ctx, shm_name, rank, 2, Some(1024 * 1024))
+        .expect("open MetalShmGroup");
 
     // 1. Zero-copy P2P D2D transfer: rank 0 -> rank 1 (4096 u32s = 16 KiB).
     let count = 4096usize;
@@ -47,7 +47,9 @@ fn run_worker(rank: u32, shm_name: &str) {
     }
 
     // 2. Zero-copy ControlPlan::Overlay broadcast: root=1 -> rank 0 (128 token IDs).
-    let ov_tokens: Vec<u32> = (0..128u32).map(|i| 151644u32.wrapping_sub(i * 17)).collect();
+    let ov_tokens: Vec<u32> = (0..128u32)
+        .map(|i| 151644u32.wrapping_sub(i * 17))
+        .collect();
     let ov_bytes = (ov_tokens.len() * 4) as u64;
     let mut tok_buf = Buffer::zeroed(&ctx, ov_bytes).expect("alloc overlay token buffer");
     if rank == 1 {
@@ -77,10 +79,18 @@ fn run_worker(rank: u32, shm_name: &str) {
     let ar_bytes = (ar_count * 4) as u64;
     let mut ar_buf = Buffer::zeroed(&ctx, ar_bytes).expect("alloc allreduce buffer");
     let local: Vec<f32> = (0..ar_count)
-        .map(|i| if rank == 0 { (i as f32) * 1.5 } else { (i as f32) * 0.25 + 1.0 })
+        .map(|i| {
+            if rank == 0 {
+                (i as f32) * 1.5
+            } else {
+                (i as f32) * 0.25 + 1.0
+            }
+        })
         .collect();
     let raw: Vec<u8> = local.iter().flat_map(|v| v.to_le_bytes()).collect();
-    ar_buf.write(0, &raw).expect("upload local allreduce floats");
+    ar_buf
+        .write(0, &raw)
+        .expect("upload local allreduce floats");
     group
         .all_reduce_f32_d2d(&ctx, &mut ar_buf, 0, ar_count)
         .expect("all_reduce_f32_d2d");

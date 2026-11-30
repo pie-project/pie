@@ -711,17 +711,19 @@ impl Serve for Api {
                 .and_then(|()| {
                     #[cfg(not(target_arch = "wasm32"))]
                     shell.run_host_comm_pre(prepared)?;
-                    recording.kept.replay(Some(Box::new(move |refused: Option<String>| {
-                        // What the fire embedded is read back before its
-                        // count is left: its arm may be taken again then.
-                        if let Some(fed) = fed.as_ref() {
-                            fed.landed(refused.is_none());
-                        }
-                        if let Some(done) = done.as_ref() {
-                            done.tell(refused, "vulkan replay");
-                        }
-                        counts.leave();
-                    })))
+                    recording
+                        .kept
+                        .replay(Some(Box::new(move |refused: Option<String>| {
+                            // What the fire embedded is read back before its
+                            // count is left: its arm may be taken again then.
+                            if let Some(fed) = fed.as_ref() {
+                                fed.landed(refused.is_none());
+                            }
+                            if let Some(done) = done.as_ref() {
+                                done.tell(refused, "vulkan replay");
+                            }
+                            counts.leave();
+                        })))
                 })
                 .and_then(|pending| {
                     #[cfg(not(target_arch = "wasm32"))]

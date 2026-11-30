@@ -513,25 +513,34 @@ async fn answer(mut stream: TcpStream, source: &dyn Source) -> std::io::Result<(
             }
             let mut body = vec![0u8; len];
             stream.read_exact(&mut body).await?;
-            let reply: Result<Vec<u8>, String> = match serde_json::from_slice::<RdmaControlReq>(&body) {
-                Ok(RdmaControlReq::Info) => match source.rdma_info() {
-                    Some(info) => serde_json::to_vec(&info).map_err(|e| e.to_string()),
-                    None => Err("RDMA is not enabled on this source".to_string()),
-                },
-                Ok(RdmaControlReq::ReservePut { keys, from, page_bytes }) => source
-                    .rdma_reserve_put(keys, from, page_bytes)
-                    .and_then(|res| serde_json::to_vec(&res).map_err(|e| e.to_string())),
-                Ok(RdmaControlReq::CommitPut { reservation_id, meta, slots }) => source
-                    .rdma_commit_put(reservation_id, meta, slots)
-                    .map(|()| Vec::new()),
-                Ok(RdmaControlReq::LocateGet { keys, from }) => source
-                    .rdma_locate_get(keys, from)
-                    .and_then(|lease| serde_json::to_vec(&lease).map_err(|e| e.to_string())),
-                Ok(RdmaControlReq::ReleaseGet { lease_id }) => {
-                    source.rdma_release_get(lease_id).map(|()| Vec::new())
-                }
-                Err(e) => Err(format!("invalid RDMA control request: {e}")),
-            };
+            let reply: Result<Vec<u8>, String> =
+                match serde_json::from_slice::<RdmaControlReq>(&body) {
+                    Ok(RdmaControlReq::Info) => match source.rdma_info() {
+                        Some(info) => serde_json::to_vec(&info).map_err(|e| e.to_string()),
+                        None => Err("RDMA is not enabled on this source".to_string()),
+                    },
+                    Ok(RdmaControlReq::ReservePut {
+                        keys,
+                        from,
+                        page_bytes,
+                    }) => source
+                        .rdma_reserve_put(keys, from, page_bytes)
+                        .and_then(|res| serde_json::to_vec(&res).map_err(|e| e.to_string())),
+                    Ok(RdmaControlReq::CommitPut {
+                        reservation_id,
+                        meta,
+                        slots,
+                    }) => source
+                        .rdma_commit_put(reservation_id, meta, slots)
+                        .map(|()| Vec::new()),
+                    Ok(RdmaControlReq::LocateGet { keys, from }) => source
+                        .rdma_locate_get(keys, from)
+                        .and_then(|lease| serde_json::to_vec(&lease).map_err(|e| e.to_string())),
+                    Ok(RdmaControlReq::ReleaseGet { lease_id }) => {
+                        source.rdma_release_get(lease_id).map(|()| Vec::new())
+                    }
+                    Err(e) => Err(format!("invalid RDMA control request: {e}")),
+                };
             let mut out = Vec::new();
             match reply {
                 Ok(payload) => {
@@ -659,7 +668,9 @@ pub async fn fetch_stream(addr: &str, keys: &[Key], from: u32) -> Result<Stream,
     if stream.read_u8().await.map_err(io)? != 0 {
         let len = stream.read_u32_le().await.map_err(io)? as usize;
         if len > MAX_ERR_BYTES {
-            return Err(format!("{addr}: peer refusal message too large ({len} bytes)"));
+            return Err(format!(
+                "{addr}: peer refusal message too large ({len} bytes)"
+            ));
         }
         let mut why = vec![0u8; len];
         stream.read_exact(&mut why).await.map_err(io)?;
@@ -670,7 +681,9 @@ pub async fn fetch_stream(addr: &str, keys: &[Key], from: u32) -> Result<Stream,
         .map_err(|_| format!("{addr}: page_bytes exceeds address space"))?;
     let meta_len = stream.read_u32_le().await.map_err(io)? as usize;
     if meta_len > MAX_META_BYTES {
-        return Err(format!("{addr}: answer metadata too large ({meta_len} bytes)"));
+        return Err(format!(
+            "{addr}: answer metadata too large ({meta_len} bytes)"
+        ));
     }
     let mut meta = vec![0u8; meta_len];
     stream.read_exact(&mut meta).await.map_err(io)?;
@@ -864,11 +877,7 @@ pub async fn rdma_commit_put(
 }
 
 /// Acquires a pinned-DRAM read lease for `keys[from..]` at `addr`.
-pub async fn rdma_locate_get(
-    addr: &str,
-    keys: &[Key],
-    from: u32,
-) -> Result<RdmaReadLease, String> {
+pub async fn rdma_locate_get(addr: &str, keys: &[Key], from: u32) -> Result<RdmaReadLease, String> {
     let bytes = rdma_rpc(
         addr,
         &RdmaControlReq::LocateGet {

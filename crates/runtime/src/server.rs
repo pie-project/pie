@@ -419,11 +419,7 @@ impl Session {
             .any(|name| self.blocked(&ahead, *name))
     }
 
-    fn blocked(
-        &self,
-        ahead: &HashSet<client::HandleName>,
-        name: client::HandleName,
-    ) -> bool {
+    fn blocked(&self, ahead: &HashSet<client::HandleName>, name: client::HandleName) -> bool {
         ahead.contains(&name) || self.handles.lent(name)
     }
 

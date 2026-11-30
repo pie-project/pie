@@ -736,10 +736,7 @@ mod deployment_words {
         let base = without_kv("qwen3-0.6b-bf16-kv-bf16");
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-e4m3"), base);
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4"), base);
-        assert_eq!(
-            without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4-tp2"),
-            base
-        );
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4-tp2"), base);
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-tp2"), base);
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-pp2-tp4"), base);
         assert_eq!(

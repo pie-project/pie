@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
-use fabric::control::Role;
 pub use engine::runahead::Runahead;
+use fabric::control::Role;
 use serde::{Deserialize, Serialize};
 
 /// Backend-specific option structs (typed views over `EngineConfig::options`).

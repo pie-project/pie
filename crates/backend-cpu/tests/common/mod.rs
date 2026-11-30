@@ -13,7 +13,11 @@ use poem_ir::{GluAct, RouteScore};
 
 pub fn w_cut(name: impl Into<String>, shape: &[u64], axis: u32, heads: Vec<u64>) -> Weight {
     Weight {
-        shard: Split::Cut { axis, segments: vec![shape[axis as usize]], heads },
+        shard: Split::Cut {
+            axis,
+            segments: vec![shape[axis as usize]],
+            heads,
+        },
         ..Weight::sym(name, shape.iter().copied(), Dtype::F32)
     }
 }
@@ -32,7 +36,11 @@ pub fn rel_rmse(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len());
     let diff: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
     let norm: f32 = want.iter().map(|b| b * b).sum();
-    if norm == 0.0 { diff.sqrt() } else { (diff / norm).sqrt() }
+    if norm == 0.0 {
+        diff.sqrt()
+    } else {
+        (diff / norm).sqrt()
+    }
 }
 
 pub fn bits(v: &[f32]) -> Vec<u32> {
@@ -43,7 +51,13 @@ pub fn make_load_req(trace: Trace) -> LoadRequest {
     LoadRequest {
         trace,
         checkpoint: Checkpoint::None,
-        budgets: Budgets { max_lanes: 4, max_tokens: 64, max_context: 128, page_size: 16, ..Budgets::default() },
+        budgets: Budgets {
+            max_lanes: 4,
+            max_tokens: 64,
+            max_context: 128,
+            page_size: 16,
+            ..Budgets::default()
+        },
         residency: Residency::default(),
         ordinal: 0,
         frames_in_flight: 1,
@@ -57,7 +71,10 @@ pub fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> Frame
             slot,
             tokens: tokens.to_vec(),
             positions: (0..tokens.len() as u32).map(|i| start + i).collect(),
-            kv: KvDelta { held: start, ..KvDelta::default() },
+            kv: KvDelta {
+                held: start,
+                ..KvDelta::default()
+            },
             readout: Readout::Last,
             ..Lane::default()
         }],
@@ -67,12 +84,20 @@ pub fn make_frame(frame_id: u64, slot: u32, tokens: &[u32], start: u32) -> Frame
     FramePacket {
         frame_id: FrameId(frame_id),
         wave_slot: WaveSlot(0),
-        steps: vec![StepPacket { step, control: ControlPlan::Inline(ctrl), inbound_cells: Vec::new() }],
+        steps: vec![StepPacket {
+            step,
+            control: ControlPlan::Inline(ctrl),
+            inbound_cells: Vec::new(),
+        }],
         barrier: false,
     }
 }
 
-pub fn run_oracle(whole_trace: &Trace, weights: &WeightFn, steps: &[(&[u32], u32)]) -> Vec<BTreeMap<String, Vec<f32>>> {
+pub fn run_oracle(
+    whole_trace: &Trace,
+    weights: &WeightFn,
+    steps: &[(&[u32], u32)],
+) -> Vec<BTreeMap<String, Vec<f32>>> {
     let mut fwd = Forward::new(whole_trace.clone(), None, &|name, n| weights(name, n))
         .expect("oracle forward")
         .at_context(128, 16);
@@ -85,7 +110,11 @@ pub fn run_oracle(whole_trace: &Trace, weights: &WeightFn, steps: &[(&[u32], u32
                 .filter_map(|o| match o.values {
                     Values::F32(v) => Some((
                         o.name,
-                        if o.rows > 0 { v[(o.rows - 1) * o.width..o.rows * o.width].to_vec() } else { Vec::new() },
+                        if o.rows > 0 {
+                            v[(o.rows - 1) * o.width..o.rows * o.width].to_vec()
+                        } else {
+                            Vec::new()
+                        },
                     )),
                     _ => None,
                 })
@@ -94,16 +123,59 @@ pub fn run_oracle(whole_trace: &Trace, weights: &WeightFn, steps: &[(&[u32], u32
         .collect()
 }
 
-pub fn moe_routed_block(n: &poem::Value, layer: u32, hidden: u64, experts: u32, top_k: u32, moe_inter: u64) -> poem::Value {
-    let w_router = Weight::sym(format!("layers.{layer}.router"), [u64::from(experts), hidden], Dtype::F32);
+pub fn moe_routed_block(
+    n: &poem::Value,
+    layer: u32,
+    hidden: u64,
+    experts: u32,
+    top_k: u32,
+    moe_inter: u64,
+) -> poem::Value {
+    let w_router = Weight::sym(
+        format!("layers.{layer}.router"),
+        [u64::from(experts), hidden],
+        Dtype::F32,
+    );
     let r_logits = ops::linear::matmul(n, &w_router);
-    let (routes, weights) = ops::linear::moe_route(&r_logits, experts, top_k, RouteScore::Softmax, None, None, None, None, None);
-    let w_gate = w_cut(format!("layers.{layer}.exp_gate"), &[u64::from(experts), moe_inter, hidden], 1, Vec::new());
-    let w_up = w_cut(format!("layers.{layer}.exp_up"), &[u64::from(experts), moe_inter, hidden], 1, Vec::new());
-    let w_down = w_cut(format!("layers.{layer}.exp_down"), &[u64::from(experts), hidden, moe_inter], 2, Vec::new());
+    let (routes, weights) = ops::linear::moe_route(
+        &r_logits,
+        experts,
+        top_k,
+        RouteScore::Softmax,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let w_gate = w_cut(
+        format!("layers.{layer}.exp_gate"),
+        &[u64::from(experts), moe_inter, hidden],
+        1,
+        Vec::new(),
+    );
+    let w_up = w_cut(
+        format!("layers.{layer}.exp_up"),
+        &[u64::from(experts), moe_inter, hidden],
+        1,
+        Vec::new(),
+    );
+    let w_down = w_cut(
+        format!("layers.{layer}.exp_down"),
+        &[u64::from(experts), hidden, moe_inter],
+        2,
+        Vec::new(),
+    );
     let eg = ops::linear::moe_matmul_select(n, &w_gate, &routes, top_k, None);
     let eu = ops::linear::moe_matmul_select(n, &w_up, &routes, top_k, None);
-    let eact = ops::linear::glu(&eg, GluAct::Swiglu, Some(moe_inter as u32), Some(&eu), None, None);
+    let eact = ops::linear::glu(
+        &eg,
+        GluAct::Swiglu,
+        Some(moe_inter as u32),
+        Some(&eu),
+        None,
+        None,
+    );
     let edown = ops::linear::moe_matmul_select(&eact, &w_down, &routes, top_k, None);
     ops::linear::moe_weighted_sum(&edown, &weights)
 }
@@ -111,20 +183,49 @@ pub fn moe_routed_block(n: &poem::Value, layer: u32, hidden: u64, experts: u32, 
 pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {
     struct ThreeStage(bool);
     impl ForwardHybrid for ThreeStage {
-        fn states(&self) -> StateRows { StateRows::new() }
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
         fn forward(&self, inputs: Input) {
             let (hidden, inter, vocab) = (16u64, 16u64, 32u64);
             let embed = Weight::sym("embed_tokens", [vocab, hidden], Dtype::F32);
             let mut h = ops::gather::embed(&inputs.tokens(), &embed, vocab as u32);
             for layer in 0..3u32 {
-                let x = ops::elemwise::rmsnorm(&h, &Weight::sym(format!("layers.{layer}.norm"), [hidden], Dtype::F32), 1e-6);
-                let mid = ops::linear::matmul(&x, &w_cut(format!("layers.{layer}.up"), &[inter, hidden], 0, Vec::new()));
-                h = ops::elemwise::add(&h, &ops::linear::matmul(&mid, &w_cut(format!("layers.{layer}.down"), &[hidden, inter], 1, Vec::new())));
+                let x = ops::elemwise::rmsnorm(
+                    &h,
+                    &Weight::sym(format!("layers.{layer}.norm"), [hidden], Dtype::F32),
+                    1e-6,
+                );
+                let mid = ops::linear::matmul(
+                    &x,
+                    &w_cut(
+                        format!("layers.{layer}.up"),
+                        &[inter, hidden],
+                        0,
+                        Vec::new(),
+                    ),
+                );
+                h = ops::elemwise::add(
+                    &h,
+                    &ops::linear::matmul(
+                        &mid,
+                        &w_cut(
+                            format!("layers.{layer}.down"),
+                            &[hidden, inter],
+                            1,
+                            Vec::new(),
+                        ),
+                    ),
+                );
                 if self.0 && layer == 0 {
                     poem::output("voxels", &h, None);
                 }
             }
-            poem::output("logits", &ops::linear::lm_head(&h, &Weight::sym("lm_head", [vocab, hidden], Dtype::F32)), None);
+            poem::output(
+                "logits",
+                &ops::linear::lm_head(&h, &Weight::sym("lm_head", [vocab, hidden], Dtype::F32)),
+                None,
+            );
         }
     }
     let mut trace = poem::trace_hybrid(name, &ThreeStage(emit_voxels), Platform::Cuda);

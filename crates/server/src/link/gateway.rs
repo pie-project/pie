@@ -4,6 +4,10 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context, Result, anyhow};
 use client::{ClientMessage, ServerMessage};
 use fabric::control::GatewayEndpoint;
+use fabric::gateway::{
+    Accepted, Control, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Priority, Request, Tokens,
+    WorkerControl, connect_gateway_link, dispatch_codec,
+};
 use futures::StreamExt;
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use runtime::server::ClientId;
@@ -12,10 +16,6 @@ use tarpc::serde_transport::tcp;
 use tarpc::serde_transport::unix;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::sync::{Mutex, Notify, mpsc};
-use fabric::gateway::{
-    Accepted, Control, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Priority, Request, Tokens,
-    WorkerControl, connect_gateway_link, dispatch_codec,
-};
 
 /// The room a pushed message's envelope (its request id, the chunk wrapper,
 /// the codec's framing) takes beside its payload in one link frame: a
@@ -284,11 +284,12 @@ impl WorkerControl for WorkerControlServer {
             }
             fabric::control::BudgetScope::Node(n) => runtime::policy::budgets::BudgetScope::Node(n),
         };
-        let to_dir = |d: fabric::control::BudgetDirective| runtime::policy::budgets::BudgetDirective {
-            device_bytes: d.device_bytes,
-            yield_ratio: d.yield_ratio,
-            lease_ms: d.lease_ms,
-        };
+        let to_dir =
+            |d: fabric::control::BudgetDirective| runtime::policy::budgets::BudgetDirective {
+                device_bytes: d.device_bytes,
+                yield_ratio: d.yield_ratio,
+                lease_ms: d.lease_ms,
+            };
         let rows = directives
             .rows
             .into_iter()

@@ -2378,11 +2378,10 @@ impl Shell {
                     what: format!("value {} for {op_name} has no arena slot", val_id.0),
                 });
             };
-            let elem_bytes = poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| {
-                Fault::Unbound {
+            let elem_bytes =
+                poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| Fault::Unbound {
                     what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
-                }
-            })? as usize;
+                })? as usize;
             let nbytes = (live_rows as usize)
                 .saturating_mul(slot.width as usize)
                 .saturating_mul(elem_bytes);
@@ -2407,29 +2406,49 @@ impl Shell {
     /// into their own seat). No host read: the seat may be a placement
     /// buffer with no host contents, and the root's tokens may be its GPU's.
     #[cfg(target_vendor = "apple")]
-    fn tp_overlay(&self, group: &crate::tp::TpGroup, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
-        let rows: u32 = p.lanes.iter().map(|seated| seated.lane.tokens.len() as u32).sum();
+    fn tp_overlay(
+        &self,
+        group: &crate::tp::TpGroup,
+        frame: &mut Frame,
+        p: &Prepared<'_>,
+    ) -> Result<()> {
+        let rows: u32 = p
+            .lanes
+            .iter()
+            .map(|seated| seated.lane.tokens.len() as u32)
+            .sum();
         if rows == 0 {
             return Ok(());
         }
         let (tok_buf, tok_off) = self.inputs[self.arena.current()][p.arm].tokens_seat();
         let bytes = u64::from(rows) * 4;
         frame.next_pass()?;
-        let sink = Sink::new(&self.device, frame, &self.pipelines, &self.handles).with_tp(Some(group));
-        let seat = kernels_metal::Tensor::new(self.handles.bind(tok_buf, tok_off, bytes)?, 1, rows, Dtype::U32);
+        let sink =
+            Sink::new(&self.device, frame, &self.pipelines, &self.handles).with_tp(Some(group));
+        let seat = kernels_metal::Tensor::new(
+            self.handles.bind(tok_buf, tok_off, bytes)?,
+            1,
+            rows,
+            Dtype::U32,
+        );
         let (seq, parity) = group.begin()?;
         let base = group.parity_offset(parity);
         let stride = u32::try_from(group.slot_bytes() / 4).unwrap_or(u32::MAX);
         let root = self.overlay_root % group.world();
         let slot_of = |rank: u32| -> Result<kernels_metal::Tensor> {
             Ok(kernels_metal::Tensor::new(
-                self.handles.bind(group.data(), base + u64::from(rank) * group.slot_bytes(), group.slot_bytes())?,
+                self.handles.bind(
+                    group.data(),
+                    base + u64::from(rank) * group.slot_bytes(),
+                    group.slot_bytes(),
+                )?,
                 1,
                 stride,
                 Dtype::U32,
             ))
         };
-        let run = |r: std::result::Result<(), kernels_metal::Error>| r.map_err(crate::error::kernel);
+        let run =
+            |r: std::result::Result<(), kernels_metal::Error>| r.map_err(crate::error::kernel);
         if group.rank() == root {
             let own = slot_of(root)?;
             run(kernels_metal::collective::tp_take(&sink, seat, rows, own))?;
@@ -2448,18 +2467,16 @@ impl Shell {
         };
         #[cfg(target_vendor = "apple")]
         if let Some(group) = self.tp.as_ref()
-            && hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback).is_some()
+            && hc
+                .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                .is_some()
         {
             return self.tp_overlay(group, frame, p);
         }
         // ControlPlan::Overlay feedback: broadcast token_seat from overlay_root
         // over unified memory when an OverlayFeedback channel is configured.
         if let Some(ov_ch) = hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback) {
-            let live_rows: usize = p
-                .lanes
-                .iter()
-                .map(|seated| seated.lane.tokens.len())
-                .sum();
+            let live_rows: usize = p.lanes.iter().map(|seated| seated.lane.tokens.len()).sum();
             let ov_bytes = live_rows.saturating_mul(4);
             if ov_bytes > 0 {
                 let (tok_buf, tok_off) = self.inputs[self.arena.current()][p.arm].tokens_seat();
@@ -2489,12 +2506,10 @@ impl Shell {
         let mut recvs: Vec<(HostP2pTarget, Vec<u8>)> = Vec::new();
         let mut total_bytes: u64 = 0;
         for s in self.collect_host_p2p(p, true)? {
-            let raw = hc
-                .recv_bytes(s.comm, s.tag)
-                .map_err(|e| Fault::Device {
-                    call: "collective.recv",
-                    why: e.to_string(),
-                })?;
+            let raw = hc.recv_bytes(s.comm, s.tag).map_err(|e| Fault::Device {
+                call: "collective.recv",
+                why: e.to_string(),
+            })?;
             if raw.len() != s.nbytes {
                 return Err(Fault::Device {
                     call: "collective.recv",
