@@ -38,7 +38,7 @@ mod starvation_race_tests;
 pub use acquire::{Acquired, BindRoomWait};
 pub use departure::{Departure, DepartureWatch, follow_restart};
 pub use diagnostics::{PlannerDiagnostics, PlannerQueueEntry};
-pub use error::{ADMISSION_REFUSED, PlannerError, StarveCause, TIERS_FULL};
+pub use error::{ADMISSION_REFUSED, PlannerError, STARVED, StarveCause, TIERS_FULL};
 pub(crate) use global::reset;
 pub use global::{
     assign, engine_of, init_planner, lead_result, place, planner, planner_for, planner_of,
