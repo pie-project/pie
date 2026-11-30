@@ -1455,7 +1455,15 @@ impl PreparedLoad<'_> {
             .iter()
             .map(|out| out.grid.and_then(&grid_chain))
             .collect();
-        if outputs.is_empty() {
+        // A pipeline stage ahead of the last reads nothing out: its fire's
+        // product is the hidden state its `Collective::Send` hands on.
+        let has_pp_send = boot.trace.nodes.iter().any(|n| {
+            matches!(
+                n.op,
+                poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+            )
+        });
+        if outputs.is_empty() && !has_pp_send {
             return Err(Fault::Unbound {
                 what: "no output, so a fire would compute nothing a reader can take".to_string(),
             });

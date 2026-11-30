@@ -256,6 +256,10 @@ impl Shell {
                         + usize::from(request.captures_scores())
             })
             .map(|request| (request.drafts(), request.captures_scores()))
+            // A scored form needs the load's capture seat (its `attn.scores`
+            // outputs): a pipeline stage ahead of the last holds score ops of
+            // its layers but no outputs, so it arms none.
+            .filter(|&(_, scores)| !scores || self.capture.is_some())
             .collect();
         forms.sort_unstable();
         forms.dedup();
