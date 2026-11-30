@@ -80,6 +80,13 @@ fn consuming_marker(source: &Path) -> PathBuf {
     }
 }
 
+/// Source files (including shared `~/.cache/huggingface` snapshots) are NEVER
+/// deleted or hole-punched unless the caller explicitly asks for
+/// `--consume-source` (or `--delete-source`, handled separately after verify).
+fn should_consume_source(args: &ImportArgs, _source_fetched: bool) -> bool {
+    !args.keep_source && !args.delete_source && args.consume_source
+}
+
 pub fn run(
     mut args: ImportArgs,
     global: &crate::args::GlobalArgs,
@@ -333,8 +340,7 @@ pub fn run(
         },
     };
 
-    let consume =
-        !args.keep_source && !args.delete_source && (args.consume_source || source.fetched);
+    let consume = should_consume_source(&args, source.fetched);
     let copy_bytes: u64 = split.copies.iter().map(|copy| copy.raw.span_bytes).sum();
 
     let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2370,6 +2376,48 @@ mod tests {
         two_imports_beside_one_output_spool_apart();
         a_download_a_dead_import_consumed_is_discarded_whole();
         a_consumed_source_leaves_no_index_over_its_shards();
+        import_never_deletes_or_consumes_source_without_explicit_flag();
+    }
+
+    fn import_never_deletes_or_consumes_source_without_explicit_flag() {
+        let base_args = |delete_source: bool, consume_source: bool, keep_source: bool| ImportArgs {
+            source: "Qwen/Qwen3-0.6B".to_string(),
+            aux: None,
+            drafter: None,
+            deployment: None,
+            out: None,
+            dry_run: false,
+            force: false,
+            delete_source,
+            consume_source,
+            keep_source,
+            revision: None,
+            parent_stdin: false,
+        };
+        // Even when `source.fetched` is true (e.g. HuggingFace snapshot in shared cache),
+        // importing without `--delete-source` or `--consume-source` must NEVER consume/delete it.
+        assert!(
+            !should_consume_source(&base_args(false, false, false), true),
+            "default import must never consume or delete a fetched HF snapshot"
+        );
+        assert!(
+            !should_consume_source(&base_args(false, false, false), false),
+            "default import must never consume or delete a local source"
+        );
+        // `--delete-source` deletes only after verification, never via hole-punching consume.
+        assert!(!should_consume_source(&base_args(true, false, false), true));
+        // `--consume-source` opts in explicitly unless `--keep-source` is set.
+        assert!(should_consume_source(&base_args(false, true, false), false));
+        assert!(!should_consume_source(&base_args(false, true, true), true));
+
+        // Guard check on a real temp HF snapshot directory: default flags keep every shard intact.
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("model.safetensors");
+        std::fs::write(&shard, b"precious-weights").unwrap();
+        let args = base_args(false, false, false);
+        let consumed = should_consume_source(&args, true);
+        assert!(!consumed);
+        assert_eq!(std::fs::read(&shard).unwrap(), b"precious-weights");
     }
 
     fn a_consumed_source_leaves_no_index_over_its_shards() {

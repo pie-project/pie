@@ -259,6 +259,14 @@ impl Place {
         }
     }
 
+    fn is_symlink(&self) -> bool {
+        let target = match self {
+            Place::File { path, .. } => path.as_path(),
+            Place::Dir(dir) => dir.as_path(),
+        };
+        std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
     /// Writes `files` and the marker; a file is written beside its place
     /// and renamed over it, so a seed that dies partway leaves it whole.
     fn write(&self, files: &[(String, String)], seeded: &str) -> std::io::Result<()> {
@@ -278,6 +286,9 @@ impl Place {
 /// one file: gone if nobody edited it, else what it was found to be.
 fn earlier(models: &Path, name: &str, ships: &str) -> std::io::Result<Option<Seeded>> {
     let dir = models.join(name);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Some(Seeded::Foreign));
+    }
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -295,10 +306,20 @@ fn earlier(models: &Path, name: &str, ships: &str) -> std::io::Result<Option<See
 }
 
 fn seed(models: &Path) -> std::io::Result<Vec<(String, Seeded)>> {
+    // Cross-build homes that symlink `<home>/models` share an externally
+    // managed directory; never follow the symlink to clobber another build's
+    // packages.
+    if std::fs::symlink_metadata(models).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(Vec::new());
+    }
     std::fs::create_dir_all(models)?;
     let mut outcome = Vec::new();
     for (name, files) in seeds(&embedded_tree()) {
         let place = Place::of(models, &name, &files);
+        if place.is_symlink() {
+            outcome.push((name, Seeded::Foreign));
+            continue;
+        }
         let ships = digest(&files);
         if matches!(place, Place::File { .. })
             && let Some(kept) = earlier(models, &name, &ships)?
@@ -534,6 +555,62 @@ mod tests {
             "{outcome:?}"
         );
         assert!(models.join("mimo_v2").is_dir() && !models.join("mimo_v2.poem").exists());
+        // Under the single-file .poem constitution, a retained directory package is refused
+        // until removed; once removed, re-seeding restores `mimo_v2.poem` and the tree reads.
+        assert!(Tree::read(&models).is_err());
+        std::fs::remove_dir_all(models.join("mimo_v2")).unwrap();
+        seed(&models).unwrap();
         Tree::read(&models).expect("the seeded tree reads");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_never_clobbers_symlinked_models_dir_or_package_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared-models");
+        std::fs::create_dir_all(&shared).unwrap();
+        let sentinel = "# owned by another build\n";
+        std::fs::write(shared.join("qwen_3.poem"), sentinel).unwrap();
+        let digest_of = |text: &str| digest(&[("qwen_3.poem".to_string(), text.to_string())]);
+        std::fs::write(shared.join(".qwen_3.seeded"), digest_of(sentinel)).unwrap();
+
+        // 1. Symlinked `<home>/models` directory must not be mutated.
+        let home_models = tmp.path().join("home-a").join("models");
+        std::fs::create_dir_all(home_models.parent().unwrap()).unwrap();
+        symlink(&shared, &home_models).unwrap();
+        let outcome = seed(&home_models).unwrap();
+        assert!(outcome.is_empty(), "symlinked models dir must be skipped: {outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(shared.join("qwen_3.poem")).unwrap(),
+            sentinel,
+            "symlinked models dir target must remain untouched"
+        );
+
+        // 2. Individual symlinked package file inside a real `models` dir must not be clobbered.
+        let real_models = tmp.path().join("home-b").join("models");
+        std::fs::create_dir_all(&real_models).unwrap();
+        symlink(shared.join("qwen_3.poem"), real_models.join("qwen_3.poem")).unwrap();
+        std::fs::write(real_models.join(".qwen_3.seeded"), digest_of(sentinel)).unwrap();
+        let outcome2 = seed(&real_models).unwrap();
+        assert!(
+            outcome2
+                .iter()
+                .any(|(n, s)| n == "qwen_3" && *s == Seeded::Foreign),
+            "symlinked package must be kept as Foreign: {outcome2:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(real_models.join("qwen_3.poem"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "package symlink must not be replaced by rename"
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join("qwen_3.poem")).unwrap(),
+            sentinel,
+            "symlinked package target must remain untouched"
+        );
     }
 }

@@ -347,11 +347,78 @@ pub(super) fn fixture(model: &str, cache: &Path) -> Fixture {
     fixture_as(model, cache, false)
 }
 
+/// Fixture directory for Poem goldens: isolated under `fixtures-poem` (or
+/// `PIE_GOLDEN_FIXTURES_DIR`) so Poem trace revisions never bloat the shared
+/// `main` `fixtures/` cache.
+fn fixtures_dir(cache: &Path) -> PathBuf {
+    std::env::var_os("PIE_GOLDEN_FIXTURES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cache.join("fixtures-poem"))
+}
+
+/// Maximum total size (bytes) of cached Poem golden fixtures before oldest
+/// unused fixtures are evicted (`PIE_GOLDEN_MAX_GB`, default 16 GiB).
+fn fixtures_max_bytes() -> u64 {
+    const DEFAULT_MAX_GB: u64 = 16;
+    let gb = std::env::var("PIE_GOLDEN_MAX_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_GB);
+    gb.saturating_mul(1024 * 1024 * 1024)
+}
+
+/// Prunes superseded `{model}-*.{zt,serving.zt}` fixtures for `model` and
+/// evicts oldest `.zt` fixtures in `dir` when total size exceeds `max_bytes`.
+fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) {
+    let prefix = format!("{model}-");
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".zt") || name == keep_name {
+            continue;
+        }
+        // Any older hash key for this same model is superseded immediately.
+        if name.starts_with(&prefix) {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            entries.push((path, meta.len(), mtime));
+        }
+    }
+    if max_bytes == 0 {
+        return;
+    }
+    let keep_bytes = std::fs::metadata(dir.join(keep_name)).map_or(0, |m| m.len());
+    let mut total: u64 = keep_bytes + entries.iter().map(|(_, len, _)| *len).sum::<u64>();
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// [`fixture`], the checkpoint a serving artifact where `serving`: the same
 /// bytes, laid as a deployed model's file lays them.
 fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
     let trace = trace_of(model);
-    let dir = cache.join("fixtures");
+    let dir = fixtures_dir(cache);
     std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
     // A deployment with a plane the load serves in another form than bf16
     // (packed codes, fp8) loads from a serving artifact alone: a load
@@ -369,8 +436,10 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
     // for another trace (a plane renamed or reshaped, another drafter, a
     // seeding changed) is another file, never served for this one.
     let key = fixture_key(&trace, serving);
-    let container = dir.join(format!("{model}-{key:016x}.{suffix}"));
+    let file_name = format!("{model}-{key:016x}.{suffix}");
+    let container = dir.join(&file_name);
     if !container.exists() {
+        prune_fixtures_dir(&dir, model, &file_name, fixtures_max_bytes());
         let partial = dir.join(format!("{model}.{suffix}.{}", std::process::id()));
         if encoded {
             let floats = dir.join(format!("{model}-{key:016x}.floats.zt"));
@@ -4136,4 +4205,33 @@ fn golden_windowed_arms() {
             armed.last_refusal
         );
     }
+}
+
+#[test]
+fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
+    let tmp = std::env::temp_dir().join(format!("pie-h3-golden-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dir = fixtures_dir(&tmp);
+    assert_eq!(dir, tmp.join("fixtures-poem"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create two older fixtures for other models and one stale key for `qwen3-micro-text`.
+    let old_other = dir.join("llama-0000000000000001.zt");
+    let newer_other = dir.join("gemma-0000000000000002.zt");
+    let stale_qwen = dir.join("qwen3-micro-text-00000000000000aa.zt");
+    let fresh_qwen = dir.join("qwen3-micro-text-00000000000000bb.zt");
+    std::fs::write(&old_other, vec![1u8; 4096]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&newer_other, vec![2u8; 4096]).unwrap();
+    std::fs::write(&stale_qwen, vec![3u8; 4096]).unwrap();
+    std::fs::write(&fresh_qwen, vec![4u8; 4096]).unwrap();
+
+    // Budget 8192 bytes: stale qwen key is pruned first, then oldest other (`llama`) is evicted
+    // so `fresh_qwen` + `newer_other` fit within 8192 bytes.
+    prune_fixtures_dir(&dir, "qwen3-micro-text", "qwen3-micro-text-00000000000000bb.zt", 8192);
+    assert!(!stale_qwen.exists(), "stale key for same model must be pruned");
+    assert!(!old_other.exists(), "oldest fixture must be evicted to satisfy size cap");
+    assert!(newer_other.exists(), "newer fixture within cap must remain");
+    assert!(fresh_qwen.exists(), "active fixture must never be evicted");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
