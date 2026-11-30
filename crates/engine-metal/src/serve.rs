@@ -443,6 +443,9 @@ pub struct Shell {
     /// The tensor-parallel group this rank's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<crate::tp::TpGroup>,
+    /// This shard's tensor-parallel rank: where its band of a vocab-split
+    /// table starts.
+    tp_rank: u32,
 }
 
 /// The longest a load waits for the Neural Engine's programs.
@@ -2038,6 +2041,7 @@ impl PreparedLoad<'_> {
             pre_resolved_prologues: false,
             #[cfg(target_vendor = "apple")]
             tp: None,
+            tp_rank: 0,
         };
         shell.settle_ane()?;
         if let Some(&(tokens, bytes)) = shell.arena.rs_rooms().last() {
@@ -2057,52 +2061,22 @@ impl Shell {
         self.rows_wanted = wanted;
     }
 
-    /// Opens this rank's tensor-parallel group from `spec` (its slots sized
-    /// here, where `spec` leaves them zero: the widest operand a collective
-    /// of this trace publishes at the top rung, which every rank of one
-    /// trace lays alike).
+    /// Opens this rank's tensor-parallel group from `spec`; its slots, where
+    /// `spec` leaves them zero, are [`crate::tp::SLOT_BYTES`] on every rank
+    /// (a wider operand goes in row chunks), so no rank's own sizing parts
+    /// it from its peers.
     #[cfg(target_vendor = "apple")]
     pub fn attach_tp(&mut self, mut spec: crate::tp::GroupSpec) -> Result<()> {
         if spec.slot_bytes == 0 {
-            spec.slot_bytes = self.tp_slot_bytes();
+            spec.slot_bytes = crate::tp::SLOT_BYTES;
         }
         self.tp = Some(crate::tp::TpGroup::open(&self.device, &spec)?);
         Ok(())
     }
 
-    /// The widest operand a TP collective of this trace publishes at the top
-    /// rung, in bytes.
-    fn tp_slot_bytes(&self) -> u64 {
-        use poem_ir::{Collective, Dim, Operation, Ty};
-        let tokens = u64::from(self.arena.rung_tokens().last().copied().unwrap_or(1).max(1));
-        let bytes_of = |v: poem_ir::ValueId| -> u64 {
-            let Some(decl) = self.trace.values.get(v.0 as usize) else { return 0 };
-            let Ty::Tensor { shape, dtype } = &decl.ty else { return 0 };
-            let elem = poem_compiler::arena::elem_bytes(*dtype).unwrap_or(4);
-            shape
-                .iter()
-                .map(|dim| match dim {
-                    Dim::Const(n) => *n,
-                    Dim::TokensTimes(k) => tokens * u64::from(*k),
-                    Dim::LanesPlus(k) => tokens + u64::from(*k),
-                    _ => tokens,
-                })
-                .product::<u64>()
-                * elem
-        };
-        self.trace
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Collective(Collective::AllReduce { buf, .. }) => Some(bytes_of(*buf)),
-                Operation::Collective(Collective::AllGather { x, .. } | Collective::ReduceScatter { x, .. }) => {
-                    Some(bytes_of(*x))
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            .max(4096)
+    /// This shard's tensor-parallel rank (see `tp_rank`).
+    pub fn set_tp_rank(&mut self, rank: u32) {
+        self.tp_rank = rank;
     }
 
     /// Attaches a host-bridged `comm` channel for cross-process / heterogeneous PP.

@@ -83,6 +83,31 @@ pub fn embed_tabled(
     )
 }
 
+/// A tensor-parallel rank's band of a vocab-split embedding table (`table`
+/// holds `local` rows of the vocabulary from rank `rank`'s offset): a token
+/// in the band lands its row, any other lands zeros, which the following
+/// all-reduce sums into the whole embedding.
+pub fn embed_vocab_shard(ctx: &Ctx<'_>, ids: Tensor, table: Tensor, rank: u32, y: Tensor) -> Result<(), Error> {
+    const OP: &str = "gather.embed_vocab_shard";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_vocab_shard_bfloat16" });
+    let local = nonzero(OP, "this rank's band of the embedding table", table.rows)?;
+    ctx.fire(
+        Fire::at("gather/embed.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, y.width, y.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg_mut(),
+            stated(OP, y.width)?.arg(),
+            stated(OP, local)?.arg(),
+            stated(OP, rank.saturating_mul(local))?.arg(),
+        ],
+    )
+}
+
 /// The row-table arguments of `embed.metal`: the address table, its rows a
 /// block (0: the contiguous table), the hit counters and whether to count.
 fn row_args(

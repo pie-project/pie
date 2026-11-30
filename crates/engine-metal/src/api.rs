@@ -104,9 +104,10 @@ pub struct Metal {
     /// This rank of its tensor-parallel group and the group's ranks: the
     /// share of each cut weight the load lands.
     tp: (u32, u32),
-    /// This shard is the last pipeline stage (or the only one): the one that
-    /// reads rows out to the lanes' guests. A stage ahead of it hands its
-    /// hidden state on and reads nothing out.
+    /// This shard reads rows out to the lanes' guests: the last pipeline
+    /// stage's (or the only one's) first tensor-parallel rank. A stage ahead
+    /// hands its hidden state on, and the other ranks of a TP group compute
+    /// their share; neither reads out, and no guest attaches there.
     reads_out: bool,
 }
 
@@ -742,7 +743,7 @@ impl Engine for Metal {
     ) -> EngineResult<()> {
         let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         self.overlay_root = overlay_root;
-        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1);
+        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1) && coord.tp_rank == 0;
         self.tp = (coord.tp_rank, coord.tp_size.max(1));
         if let Some(shell) = self.shell.as_mut() {
             shell.set_overlay_root(overlay_root);
@@ -987,6 +988,7 @@ impl Engine for Metal {
         if let Some(hc) = self.host_comm.as_ref() {
             shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
         }
+        shell.set_tp_rank(self.tp.0);
         #[cfg(target_vendor = "apple")]
         if let Some(spec) = self.tp_spec.clone() {
             shell.attach_tp(spec).map_err(fault)?;
@@ -1767,7 +1769,7 @@ impl Metal {
                 let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
                 index >= first && index < first + count && !a.adapter_only
             });
-            // Guests attach on the last stage alone, the one that reads out.
+            // Guests attach on the shard that reads out alone.
             if listed && !served && self.reads_out {
                 return Err(Error::unsupported("metal", "row-selected readout"));
             }

@@ -32,6 +32,10 @@
 /// The most ranks one group holds.
 pub const MAX_RANKS: usize = 8;
 
+/// One rank's slot, on every rank alike: an operand wider goes in row
+/// chunks, one exchange each. Every rank of a group must lay the same.
+pub const SLOT_BYTES: u64 = 16 << 20;
+
 /// How a TP rank opens its group: what the bootstrap hands it.
 #[derive(Clone, Debug)]
 pub struct GroupSpec {
@@ -671,6 +675,10 @@ mod tests {
         .unwrap();
         let pipelines = Pipelines::new();
         let handles = Handles::new();
+        if mode == "gather" {
+            gather_rows(rank, &ctx, &group, &pipelines, &handles);
+            return;
+        }
         let mut bufs: Vec<Buffer> = (0..ITERS).map(|_| Buffer::zeroed(&ctx, u64::from(N) * 4).unwrap()).collect();
         let mut pending = Vec::new();
         for (iter, buf) in bufs.iter_mut().enumerate() {
@@ -719,6 +727,54 @@ mod tests {
             }
         }
         println!("rank {rank}: done, wrong={bad}");
+    }
+
+    /// A column-split 3 x 4 operand on each rank, gathered row by row into
+    /// rows 1..4 of a 4 x 8 output (a chunk past the first row): each row
+    /// is every rank's row side by side, in rank order.
+    fn gather_rows(rank: u32, ctx: &Context, group: &TpGroup, pipelines: &Pipelines, handles: &Handles) {
+        let (rows, width) = (3u32, 4u32);
+        let cell = |w: u32, r: u32, c: u32| (w * 1000 + r * 10 + c) as f32;
+        let mut x = Buffer::zeroed(ctx, u64::from(rows * width) * 4).unwrap();
+        x.write(0, &(0..rows * width).flat_map(|i| cell(rank, i / width, i % width).to_le_bytes()).collect::<Vec<u8>>())
+            .unwrap();
+        let y = Buffer::zeroed(ctx, u64::from((rows + 1) * 2 * width) * 4).unwrap();
+        let frame = ctx.frame().unwrap();
+        {
+            let sink = Sink::new(ctx, &frame, pipelines, handles).with_tp(Some(group));
+            let tx = Tensor::new(handles.bind(&x, 0, x.bytes()).unwrap(), rows, width, Dtype::F32);
+            let ty = Tensor::new(handles.bind(&y, 0, y.bytes()).unwrap(), rows + 1, 2 * width, Dtype::F32);
+            let (seq, parity) = group.begin().unwrap();
+            let s = slots(handles, group, parity);
+            collective::tp_publish(&sink, tx, s).unwrap();
+            sink.exchange(seq).unwrap();
+            collective::tp_gather_rows(&sink, s, rows, width, 1, ty).unwrap();
+        }
+        frame.commit().unwrap();
+        let got = y.as_slice(0, ((rows + 1) * 2 * width * 4) as usize).unwrap();
+        let mut bad = 0;
+        for r in 0..rows {
+            for w in 0..2 {
+                for c in 0..width {
+                    let at = (((r + 1) * 2 * width + w * width + c) * 4) as usize;
+                    if f32::from_le_bytes(got[at..at + 4].try_into().unwrap()) != cell(w, r, c) {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        println!("rank {rank}: done, wrong={bad}");
+    }
+
+    /// Two ranks gather a column-split value row by row through the group.
+    #[test]
+    fn two_ranks_gather_a_column_split_value_row_by_row() {
+        if !crate::device::present() {
+            return;
+        }
+        let (a, b) = run_pair("gather");
+        assert!(a.contains("rank 0: done, wrong=0"), "rank 0: {a}");
+        assert!(b.contains("rank 1: done, wrong=0"), "rank 1: {b}");
     }
 
     fn run_pair(mode: &str) -> (String, String) {
