@@ -1444,7 +1444,7 @@ mod tests {
         }
         let dev = crate::device::Context::bind(0, None).expect("bind cuda device 0");
         let props = dev.device();
-        let major = props.cc_major as u32;
+        let major = props.cc_major;
         let minor = 0u32;
 
         // Helper: bf16 <-> f32 conversion matching IEEE truncation/round-to-nearest.
@@ -1476,6 +1476,7 @@ mod tests {
             let mut d_a: *mut c_void = std::ptr::null_mut();
             let mut d_b: *mut c_void = std::ptr::null_mut();
             let mut d_c: *mut c_void = std::ptr::null_mut();
+            // SAFETY: CUDA device 0 is bound; host slices `h_a`/`h_b` live across the synchronous copies and match the allocated device buffer byte sizes.
             unsafe {
                 assert_eq!(
                     rt::cudaMalloc(&raw mut d_a, h_a.len() * 4),
@@ -1521,6 +1522,7 @@ mod tests {
                 (&raw mut nv).cast(),
                 (&raw mut kv).cast(),
             ];
+            // SAFETY: `func` is a valid loaded CUfunction for `floor_matmul_f32`; `params` points to live argument storage matching its ABI, and device pointers are freed after synchronizing.
             unsafe {
                 assert_eq!(
                     crate::device::dr::cuLaunchKernel(
@@ -1585,6 +1587,7 @@ mod tests {
             let mut d_x: *mut c_void = std::ptr::null_mut();
             let mut d_w: *mut c_void = std::ptr::null_mut();
             let mut d_y: *mut c_void = std::ptr::null_mut();
+            // SAFETY: CUDA device 0 is bound; host slices `h_x`/`h_w` live across the synchronous copies and match the allocated device buffer byte sizes.
             unsafe {
                 assert_eq!(
                     rt::cudaMalloc(&raw mut d_x, h_x.len() * 2),
@@ -1632,6 +1635,7 @@ mod tests {
                 (&raw mut ev).cast(),
                 (&raw mut po).cast(),
             ];
+            // SAFETY: `func` is a valid loaded CUfunction for `floor_rmsnorm_bf16`; `params` points to live argument storage matching its ABI, and device pointers are freed after synchronizing.
             unsafe {
                 assert_eq!(
                     crate::device::dr::cuLaunchKernel(

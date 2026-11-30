@@ -1697,12 +1697,15 @@ fn warn_once_no_kernel_catalog(kind: &str, rank_count: usize) -> bool {
         .lock()
         .expect("kernel consensus warn set lock poisoned");
     if warned.insert(kind.to_owned()) {
+        #[cfg(not(target_arch = "wasm32"))]
         tracing::warn!(
             backend = kind,
             ranks = rank_count,
             "kernel_consensus_digest unavailable on all `{kind}` ranks (no kernel catalog); \
              allowing ShardGroup::open without catalog consensus"
         );
+        #[cfg(target_arch = "wasm32")]
+        let _ = rank_count;
         true
     } else {
         false

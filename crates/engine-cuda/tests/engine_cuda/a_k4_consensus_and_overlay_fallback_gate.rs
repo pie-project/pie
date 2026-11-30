@@ -35,6 +35,7 @@ impl EnvGuard {
     fn set_pie_home(dir: &Path) -> Self {
         let prev = std::env::var_os("PIE_HOME");
         #[allow(unsafe_code)]
+        // SAFETY: test-only serialized environment mutation restored on Drop.
         unsafe {
             std::env::set_var("PIE_HOME", dir);
         }
@@ -45,6 +46,7 @@ impl EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         #[allow(unsafe_code)]
+        // SAFETY: restores the prior `PIE_HOME` value captured before the test mutated it.
         unsafe {
             match &self.prev {
                 Some(v) => std::env::set_var("PIE_HOME", v),

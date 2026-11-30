@@ -86,18 +86,21 @@ fn upload_bytes(bytes: &[u8]) -> Buffer {
 
 fn upload_bf16(data: &[u16]) -> Buffer {
     #[allow(unsafe_code)]
+    // SAFETY: `data` is a contiguous initialized `u16` slice of `data.len() * 2` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 2) };
     upload_bytes(bytes)
 }
 
 fn upload_f32(data: &[f32]) -> Buffer {
     #[allow(unsafe_code)]
+    // SAFETY: `data` is a contiguous initialized `f32` slice of `data.len() * 4` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
     upload_bytes(bytes)
 }
 
 fn upload_u32(data: &[u32]) -> Buffer {
     #[allow(unsafe_code)]
+    // SAFETY: `data` is a contiguous initialized `u32` slice of `data.len() * 4` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
     upload_bytes(bytes)
 }
@@ -105,16 +108,20 @@ fn upload_u32(data: &[u32]) -> Buffer {
 fn readback_bf16(buf: &Buffer, len: usize) -> Vec<f32> {
     let mut raw = vec![0u8; len * 2];
     buf.read(0, &mut raw).expect("readback bf16");
-    raw.chunks_exact(2)
-        .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
         .collect()
 }
 
 fn readback_f32(buf: &Buffer, len: usize) -> Vec<f32> {
     let mut raw = vec![0u8; len * 4];
     buf.read(0, &mut raw).expect("readback f32");
-    raw.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -131,6 +138,7 @@ impl NvrtcMod {
                 .unwrap_or_else(|e| panic!("NVRTC compile `{rel_path}` failed: {e}"));
         let mut module: dr::CUmodule = core::ptr::null_mut();
         #[allow(unsafe_code)]
+        // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image on the bound CUDA device.
         unsafe {
             assert_eq!(
                 dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
@@ -145,6 +153,7 @@ impl NvrtcMod {
         let cname = CString::new(name).unwrap();
         let mut f: dr::CUfunction = core::ptr::null_mut();
         #[allow(unsafe_code)]
+        // SAFETY: `self.module` is a live loaded CUmodule and `cname` is a NUL-terminated entrypoint.
         unsafe {
             assert_eq!(
                 dr::cuModuleGetFunction(&raw mut f, self.module, cname.as_ptr()),
@@ -166,6 +175,7 @@ impl NvrtcMod {
     ) {
         let f = self.func(name);
         let cu_stream: dr::CUstream = stream.cast();
+        // SAFETY: caller guarantees `args` matches `f`'s kernel ABI and buffers outlive the synchronized launch.
         unsafe {
             assert_eq!(
                 dr::cuLaunchKernel(
@@ -195,6 +205,7 @@ impl NvrtcMod {
 impl Drop for NvrtcMod {
     fn drop(&mut self) {
         #[allow(unsafe_code)]
+        // SAFETY: `self.module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
         unsafe {
             let _ = dr::cuModuleUnload(self.module);
         }
@@ -302,6 +313,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
             (&raw mut al_f32).cast(),
         ];
         #[allow(unsafe_code)]
+        // SAFETY: `args` points to live device pointers/scalars matching `pie_gdn_gates` ABI.
         unsafe {
             m.launch("pie_gdn_gates", (rows, 1, 1), (32, 1, 1), &mut args, stream);
         }
@@ -357,6 +369,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_eps).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_hc_rmsnorm_f32` ABI.
             unsafe {
                 m.launch(
                     "pie_hc_rmsnorm_f32",
@@ -401,6 +414,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_s).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_hc_mix_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_hc_mix_bf16",
@@ -450,6 +464,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_s).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_hc_inject_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_hc_inject_bf16",
@@ -498,6 +513,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_s).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_ple_gate_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_ple_gate_bf16",
@@ -556,6 +572,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_f32).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_modulate_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_modulate_bf16",
@@ -618,6 +635,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_wf32).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_mla_latents_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_mla_latents_bf16",
@@ -686,6 +704,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 ..PieSeqKvMeta::default()
             };
             #[allow(unsafe_code)]
+            // SAFETY: `PieSeqKvMeta` is a `#[repr(C)]` plain-old-data struct fully initialized above.
             let meta_bytes = unsafe {
                 std::slice::from_raw_parts(
                     (&raw const meta).cast::<u8>(),
@@ -714,6 +733,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_scale).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_mla_decode_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_mla_decode_bf16",
@@ -798,6 +818,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
             (&raw mut p_ws).cast(),
         ];
         #[allow(unsafe_code)]
+        // SAFETY: `args` points to live device pointers/scalars matching `pie_p2p_all_reduce_bf16` ABI.
         unsafe {
             m.launch(
                 "pie_p2p_all_reduce_bf16",
@@ -846,6 +867,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_scale).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_lora_add_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_lora_add_bf16",
@@ -885,6 +907,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
                 (&raw mut p_k).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `args` points to live device pointers/scalars matching `pie_moe_combine_bf16` ABI.
             unsafe {
                 m.launch(
                     "pie_moe_combine_bf16",

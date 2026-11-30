@@ -60,6 +60,7 @@ fn gen_bf16(tag: &str, len: usize, scale: f32, bias: f32) -> (Vec<u16>, Vec<f32>
 fn upload_bf16(data: &[u16]) -> Buffer {
     let mut buf = Buffer::zeroed(data.len() * 2).expect("alloc bf16");
     #[allow(unsafe_code)]
+    // SAFETY: `data` is a contiguous initialized `u16` slice of `data.len() * 2` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 2) };
     buf.write(0, bytes).expect("upload bf16");
     buf
@@ -68,6 +69,7 @@ fn upload_bf16(data: &[u16]) -> Buffer {
 fn upload_f32(data: &[f32]) -> Buffer {
     let mut buf = Buffer::zeroed(data.len() * 4).expect("alloc f32");
     #[allow(unsafe_code)]
+    // SAFETY: `data` is a contiguous initialized `f32` slice of `data.len() * 4` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
     buf.write(0, bytes).expect("upload f32");
     buf
@@ -76,8 +78,10 @@ fn upload_f32(data: &[f32]) -> Buffer {
 fn readback_bf16(buf: &Buffer, len: usize) -> Vec<f32> {
     let mut raw = vec![0u8; len * 2];
     buf.read(0, &mut raw).expect("readback bf16");
-    raw.chunks_exact(2)
-        .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
         .collect()
 }
 
@@ -155,6 +159,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
+    // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image and CUDA device 0 is bound.
     unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
@@ -169,6 +174,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         let cname = CString::new(lowered).unwrap();
         let mut f: dr::CUfunction = core::ptr::null_mut();
         #[allow(unsafe_code)]
+        // SAFETY: `module` is a live loaded CUmodule and `cname` is a NUL-terminated entrypoint name.
         unsafe {
             assert_eq!(
                 dr::cuModuleGetFunction(&raw mut f, module, cname.as_ptr()),
@@ -209,6 +215,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
             numAttrs: 0,
         };
         #[allow(unsafe_code)]
+        // SAFETY: `func` belongs to the live `module` and `args` points to valid parameter values for `name`.
         unsafe {
             assert_eq!(
                 dr::cuLaunchKernelEx(
@@ -683,6 +690,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
     );
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }

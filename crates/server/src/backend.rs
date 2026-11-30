@@ -959,6 +959,7 @@ fn cap_loopback_vram(
 /// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
 /// ranks share one unified pool, so each takes its share of the capacity the
 /// device states.
+#[cfg(any(feature = "net", test))]
 fn loopback_rank_default_budget(
     platform: poem_ir::Platform,
     local_ranks: u32,
@@ -975,6 +976,7 @@ fn loopback_rank_default_budget(
 
 /// The unified memory the GPU states it can hold: the operator's wired
 /// limit if set, else Metal's recommended working set. `None` off Metal.
+#[cfg(any(feature = "net", test))]
 fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
     if platform != poem_ir::Platform::Metal {
         return None;

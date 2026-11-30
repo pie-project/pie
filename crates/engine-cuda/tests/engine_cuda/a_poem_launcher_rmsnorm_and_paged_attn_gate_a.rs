@@ -498,6 +498,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
+    // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image on the bound CUDA device and entry names are NUL-terminated.
     let (fn_prep, fn_work_scalar, fn_work_warp, fn_work_gqa_d128_g4, fn_work_gqa_d64_g4, fn_merge) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
@@ -701,6 +702,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let upload_u16 = |data: &[u16]| -> Buffer {
             let mut b = Buffer::zeroed(data.len() * 2).expect("alloc u16");
             #[allow(unsafe_code)]
+            // SAFETY: `data` is a contiguous initialized `u16` slice of `data.len() * 2` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 2) };
             b.write(0, bytes).expect("upload u16");
             b
@@ -708,6 +710,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let upload_u32 = |data: &[u32]| -> Buffer {
             let mut b = Buffer::zeroed(data.len() * 4).expect("alloc u32");
             #[allow(unsafe_code)]
+            // SAFETY: `data` is a contiguous initialized `u32` slice of `data.len() * 4` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
             b.write(0, bytes).expect("upload u32");
             b
@@ -732,6 +735,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         };
         let mut d_meta = Buffer::zeroed(core::mem::size_of::<PieSeqKvMeta>()).expect("d_meta");
         #[allow(unsafe_code)]
+        // SAFETY: `PieSeqKvMeta` is a `#[repr(C)]` plain-old-data struct fully initialized above.
         let meta_bytes = unsafe {
             std::slice::from_raw_parts(
                 (&raw const meta_host).cast::<u8>(),
@@ -790,6 +794,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             };
             // Launch `pie_paged_step_prepare` STRICTLY ONCE for all 4 layers!
             #[allow(unsafe_code)]
+            // SAFETY: `fn_prep` belongs to the live `module` and `prep_args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -850,6 +855,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                     numAttrs: 0,
                 };
                 #[allow(unsafe_code)]
+                // SAFETY: `fn_work` belongs to the live `module` and `work_args` matches its kernel ABI.
                 unsafe {
                     assert_eq!(
                         dr::cuLaunchKernelEx(
@@ -884,6 +890,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                         numAttrs: 0,
                     };
                     #[allow(unsafe_code)]
+                    // SAFETY: `fn_merge` belongs to the live `module` and `merge_args` matches its kernel ABI.
                     unsafe {
                         assert_eq!(
                             dr::cuLaunchKernelEx(
@@ -915,8 +922,10 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let mut out_bytes = vec![0u8; q_h.len() * 2];
         d_out.read(0, &mut out_bytes).expect("read out");
         let gpu_out: Vec<f32> = out_bytes
-            .chunks_exact(2)
-            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
             .collect();
         let cos = cosine(&ref_out, &gpu_out);
         eprintln!(
@@ -934,6 +943,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             let mut graph: rt::cudaGraph_t = core::ptr::null_mut();
             let mut exec: rt::cudaGraphExec_t = core::ptr::null_mut();
             #[allow(unsafe_code)]
+            // SAFETY: `stream` is valid on the bound device; captured launches reference live device buffers.
             unsafe {
                 assert_eq!(
                     rt::cudaStreamBeginCapture(
@@ -969,8 +979,10 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             let mut out2_bytes = vec![0u8; q_h.len() * 2];
             d_out.read(0, &mut out2_bytes).expect("read out 2");
             let gpu_out2: Vec<f32> = out2_bytes
-                .chunks_exact(2)
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
                 .collect();
             let cos2 = cosine(&ref_out, &gpu_out2);
             eprintln!(
@@ -983,6 +995,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             );
 
             #[allow(unsafe_code)]
+            // SAFETY: `exec` and `graph` were created above and the stream has synchronized.
             unsafe {
                 let _ = rt::cudaGraphExecDestroy(exec);
                 let _ = rt::cudaGraphDestroy(graph);
@@ -991,6 +1004,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
     }
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }
@@ -1026,6 +1040,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
+    // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image on the bound CUDA device and entry names are NUL-terminated.
     let (fn_res_rms, fn_glu, fn_ln, fn_bias, fn_softcap) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
@@ -1057,6 +1072,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
     let upload_bf16 = |vals: &[u16]| -> Buffer {
         let mut b = Buffer::zeroed(vals.len() * 2).expect("alloc bf16");
         #[allow(unsafe_code)]
+        // SAFETY: `vals` is a contiguous initialized `u16` slice of `vals.len() * 2` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 2) };
         b.write(0, bytes).expect("upload bf16");
         b
@@ -1065,8 +1081,10 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
         let mut bytes = vec![0u8; count * 2];
         buf.read(0, &mut bytes).expect("read bf16");
         bytes
-            .chunks_exact(2)
-            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
             .collect()
     };
 
@@ -1137,6 +1155,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_res_rms` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -1179,6 +1198,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 let t0 = std::time::Instant::now();
                 for _ in 0..iters {
                     #[allow(unsafe_code)]
+                    // SAFETY: `fn_res_rms` belongs to the live `module` and `args` remains valid across benchmark iterations.
                     unsafe {
                         let _ = dr::cuLaunchKernelEx(
                             &raw const cfg,
@@ -1240,6 +1260,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_ln` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -1325,6 +1346,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_glu` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -1380,6 +1402,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_bias` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -1411,6 +1434,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 (&raw mut cap).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `fn_softcap` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(
@@ -1435,6 +1459,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
     }
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }

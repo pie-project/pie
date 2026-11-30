@@ -3016,7 +3016,6 @@ dependencies = [
 name = "inferlet"
 version = "0.6.0"
 dependencies = [
- "blake3",
  "eta-compiler",
  "inferlet-macros",
  "pie-eta-dsl",
