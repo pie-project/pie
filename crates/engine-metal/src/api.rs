@@ -93,6 +93,10 @@ pub struct Metal {
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
     overlay_root: u32,
+    /// This shard is the last pipeline stage (or the only one): the one that
+    /// reads rows out to the lanes' guests. A stage ahead of it hands its
+    /// hidden state on and reads nothing out.
+    reads_out: bool,
 }
 
 impl Metal {
@@ -130,6 +134,7 @@ impl Metal {
             torn: false,
             host_comm: None,
             overlay_root: 0,
+            reads_out: true,
         }
     }
 
@@ -701,6 +706,7 @@ impl Engine for Metal {
     ) -> EngineResult<()> {
         let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         self.overlay_root = overlay_root;
+        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1);
         if let Some(shell) = self.shell.as_mut() {
             shell.set_overlay_root(overlay_root);
         }
@@ -1695,7 +1701,8 @@ impl Metal {
                 let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
                 index >= first && index < first + count && !a.adapter_only
             });
-            if listed && !served {
+            // Guests attach on the last stage alone, the one that reads out.
+            if listed && !served && self.reads_out {
                 return Err(Error::unsupported("metal", "row-selected readout"));
             }
         }

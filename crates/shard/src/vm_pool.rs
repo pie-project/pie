@@ -159,6 +159,8 @@ pub struct VmPool {
     last_pressure_failed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
+    /// The kv capacity (pages) last stated in a `CapacityChanged`.
+    reported_kv_target: Option<u32>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
@@ -195,6 +197,7 @@ impl VmPool {
             last_pressure: 0.0, last_pressure_failed: false,
             #[cfg(not(target_arch = "wasm32"))]
             last_pressure_at: None,
+            reported_kv_target: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_tick_at: None,
             current_rung_idx: 0,
@@ -330,6 +333,7 @@ impl VmPool {
         self.guest_channels.clear();
         self.guest_instances.clear();
         self.guest_pairs.clear();
+        self.reported_kv_target = None;
         self.initialized = true;
     }
 
@@ -558,6 +562,19 @@ impl VmPool {
         }
     }
 
+    /// A `CapacityChanged` when the kv the pool can hand out moved since the
+    /// last one stated. Guest state (instance scratch, channel slots) takes
+    /// chunks beside kv, so binding or closing a guest moves it; the runtime
+    /// sizes its kv pool by the last stated figure, and a pool that states
+    /// more than it holds is refused at the shard.
+    pub fn capacity_event_if_changed(&mut self) -> Option<ShardEvent> {
+        if !self.initialized || self.kv_shape.is_none() { return None; }
+        let target = self.target_kv_capacity_pages();
+        if self.reported_kv_target == Some(target) { return None; }
+        self.reported_kv_target = Some(target);
+        Some(self.capacity_event(self.last_pressure as f32, None))
+    }
+
     fn take_free_logical_below(&mut self, phys_limit: u32) -> Option<u32> {
         let chosen = self.free_logical.iter().copied().find(|&l| self.table.physical(l).is_some_and(|p| p < phys_limit))?;
         self.free_logical.remove(&chosen);
@@ -602,6 +619,25 @@ impl VmPool {
             && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
         {
             return Ok(slot);
+        }
+        // Short only of what the pressure governor trimmed: live state is
+        // never given up for a yield, so the slot comes from the budget
+        // before it, and the debt this leaves (`pinned_pages` past
+        // `target_capacity_pages`) has the runtime preempt by priority until
+        // the pool is back within the trimmed target.
+        let trimmed = self.budget_chunks;
+        let hard = self.hard_budget_chunks();
+        if hard > trimmed {
+            self.budget_chunks = hard;
+            let mut slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
+            while slot.is_none() && self.try_commit_more_segments(engine)? {
+                slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
+            }
+            self.budget_chunks = trimmed;
+            if let Some(slot) = slot {
+                events.push(self.capacity_event(self.last_pressure as f32, None));
+                return Ok(slot);
+            }
         }
         Err(Error::Exhausted { resource: "kv_pages", wanted: 1, available: 0 })
     }
@@ -1213,16 +1249,25 @@ impl VmPool {
         }
     }
 
-    fn compute_effective_budget_chunks(&self, engine: &dyn DeviceDriver, pressure: f64) -> (u32, Option<i64>) {
+    /// The budget before the pressure governor's yield: the stated
+    /// `budget_device`, else the pool less the held weights.
+    fn hard_budget_chunks(&self) -> u32 {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
         let min_top = self.facts.act_chunks.first().map_or(0, |&(_, c)| c).max(self.facts.act_span_chunks.unwrap_or(0));
         let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
-        let hard_chunks = match self.base_device_bytes {
+        match self.base_device_bytes {
             Some(bytes) => u32::try_from(bytes / chunk_bytes).unwrap_or(max_chunks).clamp(min_floor, max_chunks),
             None => max_chunks
                 .saturating_sub(u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0))
                 .clamp(min_floor, max_chunks),
-        };
+        }
+    }
+
+    fn compute_effective_budget_chunks(&self, engine: &dyn DeviceDriver, pressure: f64) -> (u32, Option<i64>) {
+        let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
+        let min_top = self.facts.act_chunks.first().map_or(0, |&(_, c)| c).max(self.facts.act_span_chunks.unwrap_or(0));
+        let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
+        let hard_chunks = self.hard_budget_chunks();
         let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
         let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
         let mut target_bytes = engine::memory::target(floor_bytes, ceiling_bytes, f64::from(self.yield_ratio), pressure);
@@ -1785,6 +1830,51 @@ mod tests {
         let (mut pool, eng) = (VmPool::new(), MockPoolEngine::new(total));
         pool.init(&facts, dev_domain(), Some(eng.table.clone()));
         (pool, eng)
+    }
+
+    /// Guest state takes chunks beside kv: binding it lowers the kv the pool
+    /// can hand out, closing it raises it, and each move is stated once so
+    /// the runtime's kv pool follows (Metal served 4 x 256 tokens at 134
+    /// stated pages and failed at 69 real ones).
+    #[test]
+    fn guest_chunks_restate_the_kv_capacity_once_per_move() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        let target = |e: Option<ShardEvent>| match e {
+            Some(ShardEvent::CapacityChanged { target_capacity_pages, .. }) => Some(target_capacity_pages),
+            _ => None,
+        };
+        let first = target(pool.capacity_event_if_changed()).expect("first statement");
+        assert!(pool.capacity_event_if_changed().is_none(), "unchanged: not stated again");
+
+        let meta = pool.instance_shape.unwrap();
+        let mut ev = Vec::new();
+        let run = pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev).unwrap();
+        let lowered = target(pool.capacity_event_if_changed()).expect("guest bind restates");
+        assert!(lowered < first, "{lowered} < {first}");
+
+        pool.free_scratch_place(ScratchPlace::Chunks { run: 2, pieces: vec![run] });
+        assert_eq!(target(pool.capacity_event_if_changed()), Some(first));
+    }
+
+    /// A live page short only of what the pressure governor trimmed comes
+    /// from the budget before the trim, with the debt stated for the runtime
+    /// to preempt by: a yield never fails live state (Metal under macOS
+    /// pressure trimmed 355 chunks to 260 and failed every lane of a frame).
+    #[test]
+    fn a_live_page_short_of_a_yield_trim_is_seated_and_stated_as_debt() {
+        let (mut pool, mut eng) = init_pool(6, 0, 0, false);
+        pool.budget_chunks = 3;
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2, 3, 4], &mut ev).unwrap();
+        ev.clear();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev).unwrap();
+        assert_eq!(pool.budget_chunks, 3, "the trimmed target stands");
+        assert!(ev.iter().any(|e| matches!(e,
+            ShardEvent::CapacityChanged { target_capacity_pages, pinned_pages, .. }
+                if pinned_pages >= target_capacity_pages)), "{ev:?}");
+        pool.budget_chunks = 6;
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[6, 7, 8, 9, 10], &mut ev).unwrap();
+        assert!(pool.alloc_pages(&mut eng, PageKind::Kv, &[11], &mut ev).is_err(), "past the hard budget is refused");
     }
 
     #[test]

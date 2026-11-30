@@ -26,8 +26,10 @@ use crate::error::Error;
 use crate::recipe::{BlobCache, TensorRecipe};
 
 const MAGIC: &[u8; 4] = b"PIEZ";
+const STREAM_PROTOCOL_TAG: &[u8] = b"piez-v2";
 const MAX_REQ_BYTES: usize = 16 << 20;
 const MAX_KEY_BYTES: usize = 1024;
+const MAX_ATTRS_BYTES: usize = 16 << 20;
 const MAX_HDR_BYTES: usize = 64 * 1024;
 const MAX_TENSOR_PAYLOAD_BYTES: u64 = 16 << 30;
 const MAX_ACTIVE_CLIENTS: usize = 32;
@@ -71,6 +73,8 @@ pub struct RankSliceRequest {
     pub have_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_backend: Option<String>,
 }
 
 /// Result of materializing a remote rank's `.zt` into [`BlobCache`].
@@ -178,12 +182,75 @@ fn send_err(stream: &mut TcpStream, msg: &str) {
     let _ = stream.flush();
 }
 
-struct PreparedTensor {
+#[derive(Debug, Serialize, Deserialize)]
+struct StreamObjectHeader {
     name: String,
-    local_shape: Vec<u64>,
-    leaf_str: String,
+    shape: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    term: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attrs_cbor: Option<Vec<u8>>,
+}
+
+struct PreparedObject {
+    header: StreamObjectHeader,
     bytes: Vec<u8>,
     digest: u64,
+}
+
+fn rewrite_stamp_backend_if_plain(
+    attrs: &mut ztensor::format::cbor::Value,
+    target_backend: &str,
+) {
+    let ztensor::format::cbor::Value::Map(top) = attrs else {
+        return;
+    };
+    for (k, v) in top.iter_mut() {
+        if k.as_text() == Some(crate::serving::PROFILE)
+            && let ztensor::format::cbor::Value::Map(fields) = v
+        {
+            for (fk, fv) in fields.iter_mut() {
+                if fk.as_text() == Some(crate::serving::Field::Backend.key()) {
+                    *fv = ztensor::format::cbor::Value::Text(target_backend.to_string());
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn resolve_source_object_name(src: &ztensor::Source, requested: &str) -> Option<String> {
+    if src.get(requested).is_some() {
+        return Some(requested.to_string());
+    }
+    crate::term::plane_of(requested)
+        .into_iter()
+        .map(|(obj, _)| obj)
+        .find(|obj| src.get(obj).is_some())
+}
+
+fn encode_opt_cbor(val: Option<&ztensor::format::cbor::Value>) -> Result<Option<Vec<u8>>, Error> {
+    val.map(|v| ztensor::format::cbor::encode(v).map_err(|e| io_err("encode cbor", e)))
+        .transpose()
+}
+
+fn hash_prepared(hasher: &mut Xxh3, obj: &PreparedObject) {
+    hasher.update(obj.header.name.as_bytes());
+    if let Some(term) = &obj.header.term {
+        hasher.update(term.as_bytes());
+    }
+    if let Some(layout) = &obj.header.layout {
+        hasher.update(layout.as_bytes());
+    }
+    if let Some(attrs) = &obj.header.attrs_cbor {
+        hasher.update(attrs);
+    }
+    for &d in &obj.header.shape {
+        hasher.update(&d.to_le_bytes());
+    }
+    hasher.update(&obj.digest.to_le_bytes());
 }
 
 fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>) {
@@ -221,7 +288,10 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         }
     }
 
-    let src = match ztensor::Source::open(zt_path) {
+    let src = match ztensor::Source::options()
+        .vocabulary(&crate::serving::vocabulary())
+        .open(zt_path)
+    {
         Ok(s) => s,
         Err(e) => {
             send_err(&mut stream, &format!("open canonical .zt: {e}"));
@@ -229,88 +299,212 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         }
     };
 
-    let mut prepared = Vec::with_capacity(req.params.len());
+    let mut prepared = Vec::with_capacity(req.params.len() + 8);
     let mut manifest_hasher = Xxh3::new();
+    manifest_hasher.update(STREAM_PROTOCOL_TAG);
     manifest_hasher.update(req.model_tag.as_bytes());
     manifest_hasher.update(&req.tp_rank.to_le_bytes());
     manifest_hasher.update(&req.tp_world.to_le_bytes());
+    if let Some(tb) = &req.target_backend {
+        manifest_hasher.update(tb.as_bytes());
+    }
 
-    for param in &req.params {
-        let tensor = match src.tensor(&param.name) {
+    // 1. Copy canonical `__meta__/*` sidecar objects first (sorted by name) so
+    //    the materialized rank `.zt` preserves model config/tokenizer metadata
+    //    while keeping all serving tensors in one contiguous run after metadata.
+    let mut meta_names: Vec<String> = src
+        .names()
+        .filter(|name| crate::file::meta::is_meta(name))
+        .map(str::to_string)
+        .collect();
+    meta_names.sort();
+    for name in meta_names {
+        let tensor = match src.tensor(&name) {
             Ok(t) => t,
             Err(e) => {
-                send_err(&mut stream, &format!("missing tensor `{}`: {e}", param.name));
+                send_err(&mut stream, &format!("read metadata `{name}`: {e}"));
                 return;
             }
         };
-        let Some(leaf) = tensor.term().and_then(|t| t.leaf()) else {
-            send_err(&mut stream, &format!("tensor `{}` has non-leaf encoding", param.name));
-            return;
-        };
-        let Some(elem_bytes) = leaf.width() else {
-            send_err(&mut stream, &format!("tensor `{}` has sub-byte leaf unsupported for streaming", param.name));
-            return;
-        };
-        let raw = match tensor.bytes() {
-            Ok(b) => b,
+        let bytes = match tensor.bytes() {
+            Ok(b) => b.into_owned(),
             Err(e) => {
-                send_err(&mut stream, &format!("read tensor `{}`: {e}", param.name));
+                send_err(&mut stream, &format!("read metadata bytes `{name}`: {e}"));
                 return;
             }
         };
-        let cut_tuple = param
-            .cut
-            .as_ref()
-            .map(|c| (c.axis, c.segments.as_slice(), c.heads.as_slice()));
-        let recipe = match TensorRecipe::for_tp_cut(
-            &param.name,
-            0,
-            tensor.shape(),
-            elem_bytes,
-            param.block_group.max(1),
-            cut_tuple,
-            req.tp_rank,
-            req.tp_world,
-        ) {
-            Ok(r) => r,
+        let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
+            Ok(a) => a,
             Err(e) => {
-                send_err(&mut stream, &format!("slice recipe `{}`: {e}", param.name));
+                send_err(&mut stream, &format!("encode metadata attrs `{name}`: {e}"));
                 return;
             }
         };
-        let local_shape = match compute_local_shape(
-            tensor.shape(),
-            param.cut.as_ref(),
-            req.tp_rank,
-            req.tp_world,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                send_err(&mut stream, &format!("local shape `{}`: {e}", param.name));
-                return;
-            }
-        };
-        let mut sliced = vec![0u8; recipe.slice.total_bytes() as usize];
-        if let Err(e) = recipe.read_into(&raw, &mut sliced) {
-            send_err(&mut stream, &format!("materialize `{}`: {e}", param.name));
-            return;
-        }
-        let digest = xxh3_64(&sliced);
-        let lstr = leaf_name(leaf);
-        manifest_hasher.update(param.name.as_bytes());
-        manifest_hasher.update(lstr.as_bytes());
-        for &d in &local_shape {
-            manifest_hasher.update(&d.to_le_bytes());
-        }
-        manifest_hasher.update(&digest.to_le_bytes());
-        prepared.push(PreparedTensor {
-            name: param.name.clone(),
-            local_shape,
-            leaf_str: lstr,
-            bytes: sliced,
+        let digest = xxh3_64(&bytes);
+        let obj = PreparedObject {
+            header: StreamObjectHeader {
+                name,
+                shape: tensor.shape().to_vec(),
+                term: tensor.term().map(ToString::to_string),
+                layout: tensor.layout().map(str::to_string),
+                attrs_cbor,
+            },
+            bytes,
             digest,
-        });
+        };
+        hash_prepared(&mut manifest_hasher, &obj);
+        prepared.push(obj);
     }
+
+    // 2. Resolve, sort, and deduplicate requested serving tensors so canonical
+    //    `.zt` writers receive strictly ascending names and multi-plane objects
+    //    referenced by companion plane names are streamed once.
+    let mut resolved: Vec<(String, &ParamSliceRequest)> = Vec::with_capacity(req.params.len());
+    for param in &req.params {
+        let Some(obj_name) = resolve_source_object_name(&src, &param.name) else {
+            send_err(&mut stream, &format!("missing tensor `{}`", param.name));
+            return;
+        };
+        resolved.push((obj_name, param));
+    }
+    resolved.sort_by(|a, b| a.0.cmp(&b.0));
+    resolved.dedup_by(|a, b| a.0 == b.0);
+
+    let mut has_custom_layout = false;
+    for (obj_name, param) in resolved {
+        let tensor = match src.tensor(&obj_name) {
+            Ok(t) => t,
+            Err(e) => {
+                send_err(&mut stream, &format!("missing tensor `{obj_name}`: {e}"));
+                return;
+            }
+        };
+        let needs_slice = param.cut.is_some() && req.tp_world > 1;
+        let obj = if needs_slice {
+            let Some(leaf) = tensor.term().and_then(|t| t.leaf()) else {
+                send_err(&mut stream, &format!("tensor `{obj_name}` has non-leaf encoding"));
+                return;
+            };
+            let Some(elem_bytes) = leaf.width() else {
+                send_err(&mut stream, &format!("tensor `{obj_name}` has sub-byte leaf unsupported for streaming"));
+                return;
+            };
+            let raw = match tensor.bytes() {
+                Ok(b) => b,
+                Err(e) => {
+                    send_err(&mut stream, &format!("read tensor `{obj_name}`: {e}"));
+                    return;
+                }
+            };
+            let cut_tuple = param
+                .cut
+                .as_ref()
+                .map(|c| (c.axis, c.segments.as_slice(), c.heads.as_slice()));
+            let recipe = match TensorRecipe::for_tp_cut(
+                &obj_name,
+                0,
+                tensor.shape(),
+                elem_bytes,
+                param.block_group.max(1),
+                cut_tuple,
+                req.tp_rank,
+                req.tp_world,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_err(&mut stream, &format!("slice recipe `{obj_name}`: {e}"));
+                    return;
+                }
+            };
+            let local_shape = match compute_local_shape(
+                tensor.shape(),
+                param.cut.as_ref(),
+                req.tp_rank,
+                req.tp_world,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_err(&mut stream, &format!("local shape `{obj_name}`: {e}"));
+                    return;
+                }
+            };
+            let mut sliced = vec![0u8; recipe.slice.total_bytes() as usize];
+            if let Err(e) = recipe.read_into(&raw, &mut sliced) {
+                send_err(&mut stream, &format!("materialize `{obj_name}`: {e}"));
+                return;
+            }
+            let digest = xxh3_64(&sliced);
+            PreparedObject {
+                header: StreamObjectHeader {
+                    name: obj_name,
+                    shape: local_shape,
+                    term: Some(leaf_name(leaf)),
+                    layout: None,
+                    attrs_cbor: None,
+                },
+                bytes: sliced,
+                digest,
+            }
+        } else {
+            let bytes = match tensor.bytes() {
+                Ok(b) => b.into_owned(),
+                Err(e) => {
+                    send_err(&mut stream, &format!("read tensor `{obj_name}`: {e}"));
+                    return;
+                }
+            };
+            let layout = tensor.layout().map(str::to_string);
+            if layout.is_some() {
+                has_custom_layout = true;
+            }
+            let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
+                Ok(a) => a,
+                Err(e) => {
+                    send_err(&mut stream, &format!("encode tensor attrs `{obj_name}`: {e}"));
+                    return;
+                }
+            };
+            let digest = xxh3_64(&bytes);
+            PreparedObject {
+                header: StreamObjectHeader {
+                    name: obj_name,
+                    shape: tensor.shape().to_vec(),
+                    term: tensor.term().map(ToString::to_string),
+                    layout,
+                    attrs_cbor,
+                },
+                bytes,
+                digest,
+            }
+        };
+        hash_prepared(&mut manifest_hasher, &obj);
+        prepared.push(obj);
+    }
+
+    // 3. Carry top-level canonical `.zt` manifest attributes (`pie.serving/1`
+    //    stamp, package identity, provenance) so remote shards recognize the
+    //    materialized rank `.zt` as a valid serving artifact instead of falling
+    //    back to raw checkpoint format recognition.
+    let file_attrs_cbor: Vec<u8> = match src.attributes() {
+        Some(attrs) => {
+            let mut attrs = attrs.clone();
+            if let Some(target) = req.target_backend.as_deref()
+                && !has_custom_layout
+            {
+                rewrite_stamp_backend_if_plain(&mut attrs, target);
+            }
+            match ztensor::format::cbor::encode(&attrs) {
+                Ok(encoded) => encoded,
+                Err(e) => {
+                    send_err(&mut stream, &format!("encode manifest attributes: {e}"));
+                    return;
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    manifest_hasher.update(&(file_attrs_cbor.len() as u64).to_le_bytes());
+    manifest_hasher.update(&file_attrs_cbor);
 
     let manifest_key = format!("{:016x}.zt", manifest_hasher.digest());
     if req.have_key.as_deref() == Some(manifest_key.as_str()) {
@@ -322,20 +516,22 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     if stream.write_all(&[STATUS_STREAM]).is_err()
         || write_u32(&mut stream, manifest_key.len() as u32).is_err()
         || stream.write_all(manifest_key.as_bytes()).is_err()
+        || write_u32(&mut stream, file_attrs_cbor.len() as u32).is_err()
+        || (!file_attrs_cbor.is_empty() && stream.write_all(&file_attrs_cbor).is_err())
         || write_u32(&mut stream, prepared.len() as u32).is_err()
     {
         return;
     }
-    for t in &prepared {
-        let header = match serde_json::to_vec(&(&t.name, &t.local_shape, &t.leaf_str)) {
+    for obj in &prepared {
+        let header = match serde_json::to_vec(&obj.header) {
             Ok(h) => h,
             Err(_) => return,
         };
         if write_u32(&mut stream, header.len() as u32).is_err()
             || stream.write_all(&header).is_err()
-            || write_u64(&mut stream, t.bytes.len() as u64).is_err()
-            || stream.write_all(&t.bytes).is_err()
-            || write_u64(&mut stream, t.digest).is_err()
+            || write_u64(&mut stream, obj.bytes.len() as u64).is_err()
+            || stream.write_all(&obj.bytes).is_err()
+            || write_u64(&mut stream, obj.digest).is_err()
         {
             return;
         }
@@ -426,9 +622,13 @@ impl Drop for SliceStreamServer {
 
 fn request_index_key(req: &RankSliceRequest) -> String {
     let mut h = Xxh3::new();
+    h.update(STREAM_PROTOCOL_TAG);
     h.update(req.model_tag.as_bytes());
     h.update(&req.tp_rank.to_le_bytes());
     h.update(&req.tp_world.to_le_bytes());
+    if let Some(tb) = &req.target_backend {
+        h.update(tb.as_bytes());
+    }
     for p in &req.params {
         h.update(p.name.as_bytes());
         h.update(&p.block_group.to_le_bytes());
@@ -516,45 +716,138 @@ pub fn fetch_rank_slices_to_cache(
             stream.read_exact(&mut key_buf).map_err(|e| io_err("read manifest_key", e))?;
             let manifest_key = String::from_utf8(key_buf)
                 .map_err(|e| io_err("utf8 manifest_key", e))?;
+            let attrs_len = read_u32(&mut stream)? as usize;
+            if attrs_len > MAX_ATTRS_BYTES {
+                return Err(Error::Checkpoint(format!(
+                    "streamed manifest attributes too large ({attrs_len} bytes)"
+                )));
+            }
+            let file_attrs = if attrs_len > 0 {
+                let mut attrs_buf = vec![0u8; attrs_len];
+                stream
+                    .read_exact(&mut attrs_buf)
+                    .map_err(|e| io_err("read manifest attributes", e))?;
+                Some(
+                    ztensor::format::cbor::decode(&attrs_buf)
+                        .map_err(|e| io_err("decode manifest attributes", e))?,
+                )
+            } else {
+                None
+            };
             let count = read_u32(&mut stream)? as usize;
 
+            let is_serving_artifact = file_attrs
+                .as_ref()
+                .is_some_and(|a| crate::serving::stated_profile(a).is_some());
             let tmp_zt = cache_dir.join(format!("stream-{}-{}.tmp", std::process::id(), xxh3_64(manifest_key.as_bytes())));
-            let mut writer = ztensor::Writer::create(&tmp_zt)
-                .map_err(|e| io_err("create temp rank .zt", e))?;
+            let mut writer = if is_serving_artifact {
+                ztensor::Writer::options()
+                    .canonical(false)
+                    .align(4096)
+                    .blocks(crate::serving::BLOCK_BYTES)
+                    .vocabulary(&crate::serving::vocabulary())
+                    .create(&tmp_zt)
+            } else {
+                ztensor::Writer::options()
+                    .vocabulary(&crate::serving::vocabulary())
+                    .create(&tmp_zt)
+            }
+            .map_err(|e| io_err("create temp rank .zt", e))?;
+            if let Some(attrs) = file_attrs {
+                writer.set_attributes(attrs);
+            }
             let mut bytes_transferred = 0u64;
 
             for _ in 0..count {
                 let hdr_len = read_u32(&mut stream)? as usize;
                 if hdr_len == 0 || hdr_len > MAX_HDR_BYTES {
-                    let _ = fs::remove_file(&tmp_zt);
+                    writer.abandon();
                     return Err(Error::Checkpoint(format!("invalid streamed tensor header length {hdr_len}")));
                 }
                 let mut hdr_buf = vec![0u8; hdr_len];
-                stream.read_exact(&mut hdr_buf).map_err(|e| io_err("read tensor header", e))?;
-                let (name, local_shape, leaf_str): (String, Vec<u64>, String) =
-                    serde_json::from_slice(&hdr_buf).map_err(|e| io_err("decode tensor header", e))?;
-                let leaf = ztensor::Leaf::parse(&leaf_str).ok_or_else(|| {
-                    Error::Checkpoint(format!("unknown leaf `{leaf_str}` for `{name}`"))
-                })?;
-                let payload_len = read_u64(&mut stream)?;
+                if let Err(e) = stream.read_exact(&mut hdr_buf) {
+                    writer.abandon();
+                    return Err(io_err("read tensor header", e));
+                }
+                let hdr: StreamObjectHeader = match serde_json::from_slice(&hdr_buf) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        writer.abandon();
+                        return Err(io_err("decode tensor header", e));
+                    }
+                };
+                let term = match hdr.term.as_deref() {
+                    Some(t) => match ztensor::Term::parse(t) {
+                        Ok(parsed) => Some(parsed),
+                        Err(e) => {
+                            writer.abandon();
+                            return Err(Error::Checkpoint(format!(
+                                "invalid term `{t}` for `{}`: {e}",
+                                hdr.name
+                            )));
+                        }
+                    },
+                    None => None,
+                };
+                let obj_attrs = match hdr.attrs_cbor.as_deref() {
+                    Some(bytes) => match ztensor::format::cbor::decode(bytes) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            writer.abandon();
+                            return Err(io_err(&format!("decode attrs for `{}`", hdr.name), e));
+                        }
+                    },
+                    None => None,
+                };
+                let payload_len = match read_u64(&mut stream) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        writer.abandon();
+                        return Err(e);
+                    }
+                };
                 if payload_len > MAX_TENSOR_PAYLOAD_BYTES {
-                    let _ = fs::remove_file(&tmp_zt);
-                    return Err(Error::Checkpoint(format!("streamed tensor `{name}` payload too large ({payload_len} bytes)")));
+                    writer.abandon();
+                    return Err(Error::Checkpoint(format!("streamed tensor `{}` payload too large ({payload_len} bytes)", hdr.name)));
                 }
                 let mut payload = vec![0u8; payload_len as usize];
-                stream.read_exact(&mut payload).map_err(|e| io_err("read tensor payload", e))?;
-                let want_digest = read_u64(&mut stream)?;
+                if let Err(e) = stream.read_exact(&mut payload) {
+                    writer.abandon();
+                    return Err(io_err("read tensor payload", e));
+                }
+                let want_digest = match read_u64(&mut stream) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        writer.abandon();
+                        return Err(e);
+                    }
+                };
                 let got_digest = xxh3_64(&payload);
                 if got_digest != want_digest {
-                    let _ = fs::remove_file(&tmp_zt);
+                    writer.abandon();
                     return Err(Error::Checkpoint(format!(
-                        "checksum mismatch for streamed tensor `{name}`: got {got_digest:016x}, want {want_digest:016x}"
+                        "checksum mismatch for streamed tensor `{}`: got {got_digest:016x}, want {want_digest:016x}",
+                        hdr.name
                     )));
                 }
                 bytes_transferred = bytes_transferred.saturating_add(payload_len);
-                writer
-                    .add(&name, local_shape, leaf, &payload)
-                    .map_err(|e| io_err(&format!("write tensor `{name}`"), e))?;
+                let res = writer.object(&hdr.name, |mut o| {
+                    o = o.shape(hdr.shape);
+                    if let Some(t) = term {
+                        o = o.term(t);
+                    }
+                    if let Some(l) = hdr.layout {
+                        o = o.layout(l);
+                    }
+                    if let Some(a) = obj_attrs {
+                        o = o.attributes(a);
+                    }
+                    o.bytes(&payload)
+                });
+                if let Err(e) = res {
+                    writer.abandon();
+                    return Err(io_err(&format!("write tensor `{}`", hdr.name), e));
+                }
             }
             writer.finish().map_err(|e| io_err("finish rank .zt", e))?;
 
@@ -631,6 +924,7 @@ mod tests {
             params: params.clone(),
             have_key: None,
             auth_token: Some("wrong-token".into()),
+            target_backend: None,
         };
         assert!(fetch_rank_slices_to_cache(&addr, &bad_req, &cache_r0, 1 << 20).is_err());
 
@@ -642,6 +936,7 @@ mod tests {
             params: params.clone(),
             have_key: None,
             auth_token: Some("secret-token".into()),
+            target_backend: None,
         };
         let req_r1 = RankSliceRequest { tp_rank: 1, ..req_r0.clone() };
 
@@ -678,5 +973,123 @@ mod tests {
             .map(|e| e.unwrap().metadata().unwrap().len())
             .sum();
         assert_eq!(head_bytes_after - head_bytes_before, 0);
+    }
+
+    /// A request lists its tensors in a trace's order (`layers.0.qkv` before
+    /// `layers.0.q_norm`), and the rank's `.zt` takes names sorted: the
+    /// stream sends them sorted, so a cross-host PP stage without the weights
+    /// materializes them. It failed "canonical form requires sorted insertion".
+    #[test]
+    fn a_request_out_of_name_order_materializes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zt_path = tmp.path().join("canonical.zt");
+        let bytes = |n: usize, at: f32| -> Vec<u8> {
+            (0..n).flat_map(|i| (at + i as f32).to_le_bytes()).collect()
+        };
+        let mut writer = ztensor::Writer::create(&zt_path).unwrap();
+        writer.add("layers.0.q_norm", vec![4], ztensor::Leaf::F32, &bytes(4, 0.0)).unwrap();
+        writer.add("layers.0.qkv", vec![2, 4], ztensor::Leaf::F32, &bytes(8, 10.0)).unwrap();
+        writer.finish().unwrap();
+        let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
+        let whole = |name: &str| ParamSliceRequest { name: name.into(), block_group: 1, cut: None };
+        let req = RankSliceRequest {
+            model_tag: "order".into(),
+            tp_rank: 0,
+            tp_world: 1,
+            params: vec![whole("layers.0.qkv"), whole("layers.0.q_norm"), whole("layers.0.qkv")],
+            have_key: None,
+            auth_token: None,
+            target_backend: None,
+        };
+        let mat = fetch_rank_slices_to_cache(&srv.addr().to_string(), &req, &tmp.path().join("blobs"), 1 << 20)
+            .unwrap_or_else(|why| panic!("an out-of-order request materializes: {why}"));
+        let src = ztensor::Source::open(&mat.path).unwrap();
+        assert_eq!(src.tensor("layers.0.q_norm").unwrap().bytes().unwrap().as_ref(), &bytes(4, 0.0));
+        assert_eq!(src.tensor("layers.0.qkv").unwrap().bytes().unwrap().as_ref(), &bytes(8, 10.0));
+    }
+
+    #[test]
+    fn streamed_serving_artifact_preserves_stamp_meta_blocks_and_cross_backend_plain() {
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = tmp.path().join("canonical.serving.zt");
+        let stamp = crate::serving::Stamp::of("cuda", "qwen3-0.6b-bf16-kv-bf16")
+            .with_package("qwen3_dense", "sha256:abc123");
+        let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
+        let layer_w = vec![0x3cu8; 4096];
+        let mut provenance = BTreeMap::new();
+        provenance.insert(crate::file::meta::SOURCE_KEY.to_string(), "Qwen/Qwen3-0.6B".to_string());
+
+        crate::file::emit::write(
+            &canonical,
+            &stamp,
+            &provenance,
+            4096,
+            &[
+                crate::file::emit::Object::leaf(
+                    &crate::file::meta::meta_name("config.json"),
+                    vec![meta_cfg.len() as u64],
+                    ztensor::Leaf::U8,
+                    meta_cfg,
+                ),
+                crate::file::emit::Object::leaf(
+                    "layers.0.qkv",
+                    vec![64, 32],
+                    ztensor::Leaf::BF16,
+                    &layer_w,
+                ),
+            ],
+            |o, p, _| panic!("unexpected streamed payload {o}/{p}"),
+        )
+        .unwrap();
+
+        let srv = SliceStreamServer::bind(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            canonical,
+            None,
+        )
+        .unwrap();
+        let req = RankSliceRequest {
+            model_tag: "qwen3-0.6b-bf16-kv-bf16-pp1of2".into(),
+            tp_rank: 0,
+            tp_world: 1,
+            params: vec![ParamSliceRequest {
+                name: "layers.0.qkv".into(),
+                block_group: 1,
+                cut: None,
+            }],
+            have_key: None,
+            auth_token: None,
+            target_backend: Some("metal".into()),
+        };
+        let mat = fetch_rank_slices_to_cache(
+            &srv.addr().to_string(),
+            &req,
+            &tmp.path().join("blobs"),
+            64 << 20,
+        )
+        .expect("stream serving artifact");
+
+        // 1. Recognized as a stamped serving artifact with target backend & package intact.
+        let got_stamp = crate::file::serve::stamp_of(&mat.path)
+            .expect("decode stamp")
+            .expect("streamed .zt must carry pie.serving/1 stamp");
+        assert_eq!(got_stamp.backend, "metal");
+        assert_eq!(got_stamp.package, "qwen3_dense");
+        assert_eq!(got_stamp.package_digest, "sha256:abc123");
+        got_stamp
+            .check(&crate::serving::Stamp::of("metal", "qwen3-0.6b-bf16-kv-bf16-pp1of2"))
+            .expect("PP stage deployment matches canonical serving stamp");
+
+        // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.
+        let artifact = crate::file::serve::Artifact::open(&mat.path).expect("Artifact::open");
+        assert!(crate::serving::tiling_fault(&artifact.spans(), artifact.alignment()).is_none());
+        assert!(artifact.blocks("layers.0.qkv").is_ok());
+        assert_eq!(
+            artifact.object(&crate::file::meta::meta_name("config.json")).unwrap(),
+            meta_cfg
+        );
+        assert_eq!(artifact.plane("layers.0.qkv").unwrap(), layer_w.as_slice());
     }
 }

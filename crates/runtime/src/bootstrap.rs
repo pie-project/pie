@@ -902,10 +902,13 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         .into_iter()
         .map(|mut d| {
             let vm_tracker = if d.engine_backend.supports_vm_memory() {
+                // The shard boots a pooled driver at its first rung and
+                // raises it on `EnsureFireTokens`: the first fire wider than
+                // this asks for the rung that holds it.
                 let initial_max_tokens = d
                     .chunks
                     .act_chunks
-                    .last()
+                    .first()
                     .map_or(u32::MAX, |&(tokens, _)| tokens);
                 let tracker =
                     std::sync::Arc::new(crate::store::vm::VmTracker::new(initial_max_tokens));

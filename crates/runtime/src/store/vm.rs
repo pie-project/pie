@@ -117,6 +117,12 @@ impl VmTracker {
         self.state.lock().unwrap().debt_handler = Some(handler);
     }
 
+    /// The kv pages the shard last stated it can hand out (`0`: none stated).
+    #[must_use]
+    pub fn target_capacity_pages(&self) -> u32 {
+        self.target_capacity_pages.load(Ordering::Acquire)
+    }
+
     /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
     #[must_use]
     pub fn active_pin_debt(&self) -> u32 {

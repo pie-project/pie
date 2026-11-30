@@ -15,39 +15,26 @@ use engine::wire::{
 };
 use engine::{StepDone, StepOutcome};
 
-fn arm_boot_activation_rung(
+/// Backs the activation span at boot where the driver backs it on demand,
+/// and leaves the driver at its first (narrowest) activation rung: fires
+/// raise it through `EnsureFireTokens` to the rung that holds them, as the
+/// runtime's own pool does. A rung armed wider than a fire needs changes
+/// which recorded body serves it, and on a backend whose kernels are chosen
+/// per rung (Metal's dense ladder) that changes the logits.
+fn commit_boot_activation_span(
     driver: &mut dyn DeviceDriver,
     act_rungs: &[(u32, u32)],
     span_on_demand: bool,
     seg_chunks: u32,
     act_span_chunks: Option<u32>,
-) -> Result<usize> {
-    let (Some(&(first_tokens, _)), Some(&(_, widest_chunks))) = (act_rungs.first(), act_rungs.last()) else {
-        return Ok(0);
+) {
+    let Some(&(_, widest_chunks)) = act_rungs.last() else {
+        return;
     };
     let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
     if span_on_demand && span_chunks > 0 {
         let _ = driver.commit_span(span_chunks.div_ceil(seg_chunks));
     }
-    for idx in (1..act_rungs.len()).rev() {
-        let target_tokens = act_rungs[idx].0;
-        if target_tokens <= first_tokens {
-            return Ok(idx);
-        }
-        match driver.set_rung(first_tokens, target_tokens) {
-            Ok(()) => return Ok(idx),
-            Err(Error::Exhausted { .. }) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                tracing::debug!(
-                    first_tokens,
-                    target_tokens,
-                    "boot activation rung exhausted under concurrent device pressure; stepping down"
-                );
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(0)
 }
 
 fn push_event(sink: &Arc<Mutex<Option<EventSink>>>, events: &Arc<Mutex<Vec<ShardEvent>>>, ev: ShardEvent) {
@@ -430,7 +417,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         } else if let engine::load::Checkpoint::Remote { local_path, stream_addr, model_tag } =
             &plan.request.checkpoint
         {
-            if local_path.is_file() {
+            let force_stream = std::env::var_os("PIE_FORCE_WEIGHT_STREAM").is_some();
+            if !force_stream && local_path.is_file() {
                 plan.request.checkpoint = engine::load::Checkpoint::Path(local_path.clone());
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -467,6 +455,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         params,
                         have_key: None,
                         auth_token: self.auth_token.clone(),
+                        target_backend: Some(self.driver.kind().to_string()),
                     };
                     let mat = checkpoint::stream::fetch_rank_slices_to_cache(
                         stream_addr,
@@ -528,14 +517,14 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                 info.initial_chunk_table.take(),
             );
             if info.supports_pool {
-                let armed_idx = arm_boot_activation_rung(
+                commit_boot_activation_span(
                     &mut self.driver,
                     &act_rungs,
                     span_on_demand,
                     seg_chunks,
                     act_span_chunks,
-                )?;
-                self.vm_pool.set_current_rung_idx(armed_idx);
+                );
+                self.vm_pool.set_current_rung_idx(0);
             }
             self.vm_pool.boot_weights(&mut self.driver)?;
             info.loaded.caps.chunks = self.vm_pool.logical_chunk_facts();
@@ -587,7 +576,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         prewarm_batch.clear();
                         results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
                     }
-                    results.push(self.apply_one(other)?);
+                    let result = self.apply_one(other);
+                    if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+                        self.emit(event);
+                    }
+                    results.push(result?);
                 }
             }
         }
@@ -723,6 +716,99 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         })
     }
 
+    fn fire_local(
+        &mut self,
+        client_frame_id: engine::fire::FrameId,
+        frame: &FrameSubmission,
+        _page_size: u32,
+        barrier: bool,
+    ) -> Result<engine::fire::FrameTicket> {
+        if frame.steps.is_empty() {
+            return Err(Error::Invalid("FrameSubmission carries no steps".into()));
+        }
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+        let needs_rewrite = self.vm_pool.is_initialized()
+            || (!self.stated_steps.shapes.is_empty()
+                && frame.steps.iter().any(|s| s.shape.is_none()));
+        let rewritten;
+        let submission: &FrameSubmission = if needs_rewrite {
+            let mut steps = frame.steps.clone();
+            for step in &mut steps {
+                if self.vm_pool.is_initialized() {
+                    self.vm_pool.translate_step(step)?;
+                }
+                if step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                    let comp = engine::StepComposition::of(&step.lanes);
+                    let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
+                        Error::Invalid(format!(
+                            "shard {} has no covering recorded rung for step: {gap}",
+                            self.driver.kind()
+                        ))
+                    })?;
+                    if self.stated_steps.eager.contains(&shape.id) {
+                        return Err(Error::Invalid(format!(
+                            "shard {} matched eager rung {} for step {comp}",
+                            self.driver.kind(),
+                            shape.id
+                        )));
+                    }
+                    step.shape = Some(shape);
+                }
+            }
+            rewritten = FrameSubmission { steps };
+            &rewritten
+        } else {
+            frame
+        };
+
+        let sync_settle = !self.asynchronous || barrier;
+        if self.has_completion {
+            for s in &submission.steps {
+                self.driver.expect_fire(s);
+            }
+        }
+        if sync_settle {
+            self.sync_emitted.store(0, Ordering::Release);
+            self.sync_frame.store(client_frame_id.0, Ordering::Release);
+        }
+        let mut ticket = match self.driver.submit(client_frame_id, submission) {
+            Ok(t) => t,
+            Err(err) => {
+                if sync_settle {
+                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+        if sync_settle {
+            let settle_res = self.driver.settle_frame(&mut ticket);
+            if settle_res.is_ok() && self.has_completion {
+                let _ = self.driver.publish_landed();
+            }
+            self.sync_frame.store(u64::MAX, Ordering::Release);
+            settle_res?;
+            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
+            for idx in already..ticket.steps.len() {
+                self.emit(ShardEvent::StepSettled {
+                    done: StepDone {
+                        frame: client_frame_id,
+                        step: u32::try_from(idx).unwrap_or(u32::MAX),
+                    },
+                    outcome: StepOutcome::committed(),
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
+            }
+        }
+        Ok(engine::fire::FrameTicket {
+            id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+        })
+    }
+
     fn drain_events(&mut self) -> Vec<ShardEvent> {
         if self.vm_pool.is_initialized() {
             let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
@@ -824,6 +910,81 @@ mod tests {
         }
     }
 
+    /// Boot leaves a pooled driver at its first rung, and a fire raises it
+    /// only to the rung that holds it: on Metal, serving a 55-token prefill
+    /// at the widest rung (4096) instead of 64 changed the logits against
+    /// the runtime's own pool, which raises on demand.
+    #[test]
+    fn boot_leaves_the_first_rung_and_a_fire_raises_only_to_its_rung() {
+        use engine::chunk::{ChunkFacts, ChunkTable, Growth, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape};
+        struct RungDriver {
+            rungs: Vec<(u32, u32)>,
+            spans: Vec<u32>,
+            table: ChunkTable,
+        }
+        impl DeviceDriver for RungDriver {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("mock", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::unsupported("mock", "submit"))
+            }
+            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
+                self.rungs.push((from, to));
+                Ok(())
+            }
+            fn commit_span(&mut self, segments: u32) -> Result<()> {
+                self.spans.push(segments);
+                Ok(())
+            }
+            fn chunk_table(&mut self) -> Result<ChunkTable> {
+                Ok(self.table.clone())
+            }
+            fn evacuate(&mut self, ev: &engine::chunk::Evacuation) -> Result<()> {
+                self.table.apply(ev)
+            }
+        }
+        let act = vec![(1, 0), (16, 1), (64, 1), (4096, 2)];
+        let facts = ChunkFacts {
+            chunk_bytes: 2048,
+            total_chunks: 8,
+            segment_chunks: 8,
+            segments: SegmentFacts { committed: 1, max: 1, growth: Growth::Fixed },
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List { tokens: 16, rate: 1, window: None },
+                slot_bytes: 1024,
+                slots_per_chunk: 2,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            act_chunks: act.clone(),
+            ..ChunkFacts::default()
+        };
+        let mut drv = RungDriver { rungs: Vec::new(), spans: Vec::new(), table: ChunkTable::identity(8) };
+        let mut pool = crate::vm_pool::VmPool::new();
+        pool.set_capabilities(true, false);
+        pool.init(
+            &facts,
+            engine::transfer::MemoryDomain::Device { ordinal: 0, reach: engine::transfer::DeviceReach::Private },
+            Some(drv.table.clone()),
+        );
+        // What `open` does for a pooled driver.
+        commit_boot_activation_span(&mut drv, &act, true, 8, None);
+        pool.set_current_rung_idx(0);
+        assert_eq!(drv.spans, vec![1], "the span is still backed at boot");
+        assert!(drv.rungs.is_empty(), "boot arms no wider rung: {:?}", drv.rungs);
+        assert_eq!(pool.max_fire_tokens(), 1);
+        let mut events = Vec::new();
+        assert_eq!(pool.ensure_fire_tokens(&mut drv, 55, &mut events).unwrap(), 64);
+        assert_eq!(drv.rungs, vec![(1, 64)]);
+    }
+
     #[test]
     fn shard_core_completion_does_not_mutate_channel_mirror_behind_driver() {
         let words = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
@@ -861,45 +1022,6 @@ mod tests {
             other => panic!("unexpected TakeChannel ack: {other:?}"),
         }
         assert_eq!(words[0].load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn boot_activation_rung_steps_down_on_exhausted() {
-        struct CapDriver {
-            max_tokens: u32,
-            attempted: Vec<(u32, u32)>,
-        }
-        impl DeviceDriver for CapDriver {
-            fn kind(&self) -> &'static str {
-                "cpu"
-            }
-            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
-                Err(Error::unsupported("cpu", "load"))
-            }
-            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
-                Err(Error::unsupported("cpu", "submit"))
-            }
-            fn set_rung(&mut self, from: u32, to: u32) -> Result<()> {
-                self.attempted.push((from, to));
-                if to > self.max_tokens {
-                    Err(Error::Exhausted {
-                        resource: "act_rung",
-                        wanted: u64::from(to),
-                        available: u64::from(self.max_tokens),
-                    })
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let mut drv = CapDriver {
-            max_tokens: 128,
-            attempted: Vec::new(),
-        };
-        let rungs = [(32, 1), (128, 2), (512, 4)];
-        let idx = arm_boot_activation_rung(&mut drv, &rungs, false, 1, None).unwrap();
-        assert_eq!(idx, 1);
-        assert_eq!(drv.attempted, vec![(32, 512), (32, 128)]);
     }
 
     #[test]
@@ -945,5 +1067,58 @@ mod tests {
             .expect("coalesced prewarm apply");
         assert_eq!(ack.results.len(), 3);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn fire_local_submits_directly_with_exact_frame_id_and_sync_settle() {
+        struct LocalSubmitDriver {
+            submitted: Arc<Mutex<Vec<(FrameId, usize)>>>,
+            live: engine::live::Live,
+        }
+        impl DeviceDriver for LocalSubmitDriver {
+            fn kind(&self) -> &'static str {
+                "cuda"
+            }
+            fn live(&self) -> engine::live::Live {
+                self.live.clone()
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("cuda", "load"))
+            }
+            fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
+                self.submitted.lock().unwrap().push((frame_id, frame.steps.len()));
+                self.live.tally(engine::live::Tally::FiresFolds, frame.steps.len() as u64);
+                Ok(FrameTicket {
+                    id: frame_id,
+                    steps: vec![engine::fire::FireTicket::default(); frame.steps.len()],
+                    refused: Vec::new(),
+                })
+            }
+        }
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let live = engine::live::Live::armed();
+        let mut core = ShardCore::new(LocalSubmitDriver {
+            submitted: Arc::clone(&submitted),
+            live: live.clone(),
+        });
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let settled_cb = Arc::clone(&settled);
+        core.set_event_sink(Arc::new(move |ev| {
+            if let ShardEvent::StepSettled { done, .. } = ev {
+                settled_cb.lock().unwrap().push(done);
+            }
+        }));
+        let frame = FrameSubmission {
+            steps: vec![engine::fire::Step::default()],
+        };
+        let ticket = core.fire_local(FrameId(42), &frame, 16, true).unwrap();
+        assert_eq!(ticket.id, FrameId(42));
+        assert_eq!(ticket.steps.len(), 1);
+        assert_eq!(*submitted.lock().unwrap(), vec![(FrameId(42), 1)]);
+        assert_eq!(
+            *settled.lock().unwrap(),
+            vec![StepDone { frame: FrameId(42), step: 0 }]
+        );
+        assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
     }
 }

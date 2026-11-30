@@ -429,14 +429,35 @@ async fn serve(
             });
         }
         cfg.validate()?;
+        let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<String>();
+        let fault_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fault_tx)));
+        let _fault_guard = server::on_fatal_shard_fault(std::sync::Arc::new(move |reason| {
+            if let Some(tx) = fault_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(reason);
+            }
+        }));
         let handle = server::run(cfg, &pie::paths::pie_home()).await?;
         tracing::info!(url = %handle.url(), "pie cluster runtime serving");
         println!("✓ Cluster runtime ready at {}", handle.url());
+        let handle = std::sync::Arc::new(tokio::sync::Mutex::new(Some(handle)));
+        let h_sig = std::sync::Arc::clone(&handle);
+        let h_flt = std::sync::Arc::clone(&handle);
         return Ok(ctx
-            .run_until_signal(async move {
-                handle.drain(std::time::Duration::from_secs(15)).await;
-                handle.shutdown().await;
-            })
+            .run_until_signal_or_fault(
+                fault_rx,
+                async move {
+                    if let Some(h) = h_sig.lock().await.take() {
+                        h.drain(std::time::Duration::from_secs(15)).await;
+                        h.shutdown().await;
+                    }
+                },
+                async move {
+                    if let Some(h) = h_flt.lock().await.take() {
+                        h.drain(std::time::Duration::from_secs(2)).await;
+                        h.shutdown().await;
+                    }
+                },
+            )
             .await);
     }
 
@@ -449,6 +470,13 @@ async fn serve(
     }
     apply_serve_overrides(&mut worker, diag, args)?;
 
+    let (fault_tx, fault_rx) = tokio::sync::oneshot::channel::<String>();
+    let fault_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fault_tx)));
+    let _fault_guard = server::on_fatal_shard_fault(std::sync::Arc::new(move |reason| {
+        if let Some(tx) = fault_tx.lock().ok().and_then(|mut g| g.take()) {
+            let _ = tx.send(reason);
+        }
+    }));
     let handle =
         server::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
             .await?;
@@ -481,8 +509,24 @@ async fn serve(
         });
     }
 
+    let handle = std::sync::Arc::new(tokio::sync::Mutex::new(Some(handle)));
+    let h_sig = std::sync::Arc::clone(&handle);
+    let h_flt = std::sync::Arc::clone(&handle);
     Ok(ctx
-        .run_until_signal(async move { handle.shutdown().await })
+        .run_until_signal_or_fault(
+            fault_rx,
+            async move {
+                if let Some(h) = h_sig.lock().await.take() {
+                    h.shutdown().await;
+                }
+            },
+            async move {
+                if let Some(h) = h_flt.lock().await.take() {
+                    h.drain(std::time::Duration::from_secs(2)).await;
+                    h.shutdown().await;
+                }
+            },
+        )
         .await)
 }
 

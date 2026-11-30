@@ -738,7 +738,8 @@ impl Shell {
         // A buffering step with a prompt's rows composes at its stated rung,
         // where the walk recorded it: the stamped shape's,
         // else the rung its lanes' rows make (`Shell::buffered_rung`).
-        let at = self.forced_bucket.take().or_else(|| match shape {
+        let forced = self.forced_bucket.take();
+        let mut at = forced.or_else(|| match shape {
             Some(shape) => self.stamped_bucket(shape),
             None => {
                 let buffers = lanes
@@ -750,6 +751,20 @@ impl Shell {
                     .flatten()
             }
         });
+        // Scored classes are armed at the lattice's octaves (`scored_buckets`)
+        // alone, matching Metal; a live scored fire pads up to the next octave
+        // and replays its recorded body there.
+        if forced.is_none()
+            && !self.budget.buckets.is_empty()
+            && lanes
+                .iter()
+                .any(|seated| self.trace.facts.holds(seated.lane.word, poem_ir::Builtin::Scores))
+        {
+            let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
+            if let Some(octave) = engine::load::armed::scored_bucket(&self.budget.buckets, rows) {
+                at = Some(octave);
+            }
+        }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];

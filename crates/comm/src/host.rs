@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -79,6 +79,23 @@ impl Stream {
         };
         r.map_err(|e| CommError::Disconnected(format!("read EOF/error: {e}")))
     }
+
+    fn try_clone(&self) -> CommResult<Self> {
+        match self {
+            Stream::Tcp(s) => s.try_clone().map(Stream::Tcp),
+            #[cfg(unix)]
+            Stream::Uds(s) => s.try_clone().map(Stream::Uds),
+        }
+        .map_err(|e| CommError::Transport(format!("stream try_clone: {e}")))
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Stream::Tcp(s) => { let _ = s.shutdown(Shutdown::Both); }
+            #[cfg(unix)]
+            Stream::Uds(s) => { let _ = s.shutdown(Shutdown::Both); }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +110,7 @@ enum WireReq {
     Barrier,
     EpAnnounce { is_busy: bool },
     EpArrive { local_tokens: u32 },
+    WatchFault,
     Close,
 }
 
@@ -150,6 +168,9 @@ struct CoordState {
     barrier: BarrierEpoch<(), ()>,
     p2p: BTreeMap<(u32, u32, u32), VecDeque<Vec<u8>>>,
     rendezvous: Option<RendezvousState>,
+    /// Persistent fault-watcher streams (TCP or UDS) notified and closed immediately
+    /// when any peer disconnects or the coordinator aborts.
+    watchers: Vec<(u32, Stream)>,
 }
 
 impl CoordState {
@@ -172,6 +193,7 @@ impl CoordState {
             barrier: BarrierEpoch::default(),
             p2p: BTreeMap::new(),
             rendezvous,
+            watchers: Vec::new(),
         })
     }
 
@@ -192,10 +214,18 @@ struct CoordShared {
 
 impl CoordShared {
     fn mark_peer_disconnected(&self, rank: u32, detail: &str) {
-        let mut st = self.state.lock().expect("comm lock poisoned");
-        if st.faulted.is_none() {
-            st.faulted = Some(format!("peer rank {rank} disconnected: {detail}"));
-            self.cv.notify_all();
+        let (reason, watchers) = {
+            let mut st = self.state.lock().expect("comm lock poisoned");
+            if st.faulted.is_none() {
+                st.faulted = Some(format!("peer rank {rank} disconnected: {detail}"));
+                self.cv.notify_all();
+            }
+            let reason = st.faulted.clone().unwrap_or_default();
+            (reason, std::mem::take(&mut st.watchers))
+        };
+        for (_, mut s) in watchers {
+            let _ = s.write_frame(&WireResp::Err(CommError::Disconnected(reason.clone())));
+            s.shutdown_both();
         }
     }
 }
@@ -351,10 +381,14 @@ impl HostCoordinator {
 impl Drop for HostCoordinator {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        {
+        let watchers = {
             let mut st = self.shared.state.lock().expect("comm lock poisoned");
             if st.faulted.is_none() { st.faulted = Some("coordinator shutting down".into()); }
             self.shared.cv.notify_all();
+            std::mem::take(&mut st.watchers)
+        };
+        for (_, s) in watchers {
+            s.shutdown_both();
         }
         if let Some(h) = self.accept_thread.take() { let _ = h.join(); }
         #[cfg(unix)]
@@ -382,8 +416,33 @@ fn handle_peer(mut stream: Stream, shared: Arc<CoordShared>) {
             }
         };
         if matches!(req, WireReq::Close) {
+            {
+                let mut st = shared.state.lock().expect("comm lock poisoned");
+                st.watchers.retain(|(r, _)| *r != rank);
+            }
             let _ = stream.write_frame(&WireResp::Unit);
             return;
+        }
+        if matches!(req, WireReq::WatchFault) {
+            let faulted_now = {
+                let mut st = shared.state.lock().expect("comm lock poisoned");
+                if let Some(reason) = st.faulted.clone() {
+                    Some(reason)
+                } else if shared.shutdown.load(Ordering::Acquire) {
+                    Some("coordinator shutting down".into())
+                } else {
+                    if let Ok(cloned) = stream.try_clone() {
+                        st.watchers.push((rank, cloned));
+                    }
+                    None
+                }
+            };
+            if let Some(reason) = faulted_now {
+                let _ = stream.write_frame(&WireResp::Err(CommError::Disconnected(reason)));
+                return;
+            }
+            // Keep reading on this connection so peer death delivers immediate EOF.
+            continue;
         }
         let resp = dispatch_req(&shared, rank, req).unwrap_or_else(WireResp::Err);
         if stream.write_frame(&resp).is_err() {
@@ -500,7 +559,7 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
                 st = shared.cv.wait_timeout(st, rem).expect("comm lock poisoned").0;
             }
         }
-        WireReq::Close => Ok(WireResp::Unit),
+        WireReq::WatchFault | WireReq::Close => Ok(WireResp::Unit),
     }
 }
 
@@ -574,6 +633,54 @@ impl HostClient {
 
     pub fn close(self) {
         let _ = self.rpc(&WireReq::Close);
+    }
+
+    /// Transitions this connected client into a persistent peer-fault watcher.
+    /// The returned `(FaultWatcherReader, FaultWatcherCloser)` pair lets a background
+    /// thread block for immediate peer-EOF/abort notification (over TCP or UDS)
+    /// while the owner can cleanly close the watch on normal drop.
+    pub fn into_fault_watcher(self) -> CommResult<(FaultWatcherReader, FaultWatcherCloser)> {
+        let mut stream = self.stream.into_inner().expect("comm lock poisoned");
+        stream.write_frame(&WireReq::WatchFault)?;
+        let closer_stream = stream.try_clone()?;
+        Ok((
+            FaultWatcherReader { stream },
+            FaultWatcherCloser { stream: Mutex::new(Some(closer_stream)) },
+        ))
+    }
+}
+
+/// Blocking reader half of a persistent [`HostCoordinator`] fault watch.
+pub struct FaultWatcherReader {
+    stream: Stream,
+}
+
+impl FaultWatcherReader {
+    /// Blocks until the coordinator reports a peer disconnect/abort or the
+    /// underlying socket closes, returning a human-readable fault reason.
+    pub fn wait_for_fault(mut self) -> String {
+        match self.stream.read_frame::<WireResp>() {
+            Ok(WireResp::Err(err)) => err.to_string(),
+            Ok(WireResp::Unit) => "fault watch closed".into(),
+            Ok(other) => format!("unexpected fault watch reply: {other:?}"),
+            Err(err) => err.to_string(),
+        }
+    }
+}
+
+/// Shutdown handle for a persistent [`HostCoordinator`] fault watch.
+pub struct FaultWatcherCloser {
+    stream: Mutex<Option<Stream>>,
+}
+
+impl FaultWatcherCloser {
+    /// Sends `Close` and shuts down the socket so normal teardown neither
+    /// leaves the watcher thread blocked nor poisons sibling ranks.
+    pub fn close(&self) {
+        if let Some(mut s) = self.stream.lock().expect("comm lock poisoned").take() {
+            let _ = s.write_frame(&WireReq::Close);
+            s.shutdown_both();
+        }
     }
 }
 

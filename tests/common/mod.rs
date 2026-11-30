@@ -444,20 +444,31 @@ pub fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Validates `shard serving live tallies` lines emitted by `ShardGroup::drop`:
-/// every `(id_token, backend)` pair must be present, and every emitted stage/rank
-/// line must report zero unrecorded/eager/compiled/built_in_fire fires (plus
+/// Validates `shard serving live tallies` lines emitted by `ShardGroup`:
+/// at least one tally line and every `(id_token, backend)` pair must be present,
+/// no engine `BodyTally::eager_unbodied` / `BodyTally::sealed_declines` warnings
+/// may appear, and every emitted stage/rank line must report zero
+/// unrecorded/eager/compiled/built_in_fire fires and `fires_folds > 0` (plus
 /// `host_syncs=0` when `require_zero_host_syncs` is true).
 pub fn assert_live_tallies(
     logs_snapshot: &str,
     required_shards: &[(&str, &str)],
     require_zero_host_syncs: bool,
 ) -> Vec<String> {
+    assert!(
+        !logs_snapshot.contains("BodyTally::eager_unbodied")
+            && !logs_snapshot.contains("BodyTally::sealed_declines"),
+        "engine reported eager_unbodied or sealed_declines warning in logs:\n{logs_snapshot}"
+    );
     let mut tally_lines: Vec<String> = logs_snapshot
         .lines()
         .filter(|l| l.contains("shard serving live tallies"))
         .map(str::to_string)
         .collect();
+    assert!(
+        !tally_lines.is_empty(),
+        "missing `shard serving live tallies` line in logs (refusing vacuous pass):\n{logs_snapshot}"
+    );
     tally_lines.sort();
     for (id_token, backend) in required_shards {
         let want_backend = format!("backend={backend}");
